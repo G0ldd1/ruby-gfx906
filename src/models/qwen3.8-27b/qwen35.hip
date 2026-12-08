@@ -1965,6 +1965,7 @@ __global__ void k_moe_out(const float * __restrict__ dn, int K, int n, const flo
 }
 
 #include "qwen4_vision_rope.inc"
+static bool q4_ple_locked = false;   // the n-gram table is mlocked (G9_PLE_LOCK)
 #include "qwen4.inc"
 
 // ---------------------------------------------------------------- host
@@ -2060,6 +2061,13 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
         if (pemb_t_ && (pemb_t_->ne[0] != c.ple_dim || !ggml_get_type_traits(pemb_t_->type)->to_float))
             throw std::runtime_error("qwen4: per_layer_token_embd row width / type");
         if (pemb_t_) fprintf(stderr, "qwen4: n-gram table %s, %.2f GB (host mmap)\n", pf_ ? pf_->path().c_str() : f.path().c_str(), pemb_t_->nbytes / 1e9);
+        // G9_PLE_LOCK=1: mlock the table, so no row can leave RAM; ple_prep's per-row madvise is then skipped
+        if (pemb_t_ && getenv("G9_PLE_LOCK") && atoi(getenv("G9_PLE_LOCK")) != 0) {
+            const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE), a = (uintptr_t) (pf_ ? *pf_ : f).data(*pemb_t_), a0 = a & ~(pg - 1);
+            q4_ple_locked = mlock((const void *) a0, a + pemb_t_->nbytes - a0) == 0;
+            if (q4_ple_locked) fprintf(stderr, "qwen4: n-gram table locked in RAM\n");
+            else perror("qwen4: G9_PLE_LOCK: n-gram table not locked (ulimit -l; Docker: --ulimit memlock=-1)");
+        }
         if (o.n_slots > 1) throw std::runtime_error("qwen4: n_slots > 1 not drafted (PLE / indexer state per slot)");
     }
     const int hd = c.head_dim;

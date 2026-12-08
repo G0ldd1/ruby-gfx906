@@ -149,7 +149,7 @@ void Qwen35::ple_prep(const int32_t * toks, int n) {
     for (int j = 0; j < NP; ++j) ple_all_[j] = ptok_[j];
     for (int i = 0; i < n; ++i) ple_all_[NP + i] = toks && toks[i] >= 0 ? toks[i] : c.ple_img;
     ple_n_ = n;
-    if (q4_ple_pf() && pemb_t_ && n <= 64) {   // decode / forward_n (a prefill chunk's gather is long anyway)
+    if (q4_ple_pf() && !q4_ple_locked && pemb_t_ && n <= 64) {   // decode / forward_n (a prefill chunk's gather is long anyway)
         const GGUFFile & pf = pf_ ? *pf_ : f_;
         const uint8_t * base = pf.data(*pemb_t_);
         const size_t rb = ggml_row_size(pemb_t_->type, c.ple_dim), pg = 4096;
