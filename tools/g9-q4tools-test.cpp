@@ -90,6 +90,15 @@ int main(int argc, char ** argv) {
             show("F call", call, pp);
             show("G text, call", "Reading it now.\n" + call, pp);
         }
+        {   // a value that holds a </parameter> line (tools.py endtag: an XML file) is one call with the whole value
+            const std::string v = "<a>\n</parameter>\n</a>";
+            const std::string hc = "<tool_call>\n<function=read_file>\n<parameter=file_path>\n" + v + "\n</parameter>\n</function>\n</tool_call>";
+            const std::string got = show("H a value holding a </parameter> line", (think ? "I should read it.</think>\n\n" : "") + hc, pp);
+            const std::string want = "read_file{\"file_path\":" + js(v) + "}";
+            if (got.size() < want.size() || got.compare(got.size() - want.size(), want.size(), want) != 0) {
+                ++fails; printf("  FAIL: want one call %s\n", want.c_str());
+            } else printf("  ok: one call, the whole value\n");
+        }
         if (!tx) continue;
         // the server's text: one piece a sampled token, the template's single-token preserved tokens printed
         std::vector<int32_t> keep;

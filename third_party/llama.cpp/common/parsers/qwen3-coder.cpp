@@ -100,8 +100,16 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
         // Tool call parser
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
             auto arg_close  = p.tool_arg_close(p.literal("\n</parameter>\n"));
+            // ruby: a string value ends at a </parameter> line followed by the next parameter or the end of the function,
+            // so a value that itself holds a </parameter> line (an XML file, a note about this format) still parses.
+            // Upstream ended it at the first such line: the rest failed the call, and the reply came out as text.
+            // The grammar (the ac delimiter) is unchanged; the sampler lets go of it at such a line (release_if_cut).
+            // The close looks ahead too: streamed, "...\n</parameter>\n</" must not close the value before the next bytes
+            // tell </function> from </a> (a closed value cannot grow: the client would get a cut-off argument).
+            auto arg_close_str = p.tool_arg_close(p.literal("\n</parameter>\n") + p.peek(p.literal("<parameter=") | p.literal("</function>")));
             auto arg_string = p.rule("xml-arg-string",
-                p.ac(p.tool_arg_string_value(p.until("\n</parameter>\n")) + arg_close, "\n</parameter>\n"));
+                p.ac(p.tool_arg_string_value(p.until_one_of({ "\n</parameter>\n<parameter=", "\n</parameter>\n</function>" })) +
+                     arg_close_str, "\n</parameter>\n"));
 
             auto tool_choice = p.choice();
             foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {

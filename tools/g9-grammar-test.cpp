@@ -73,10 +73,11 @@ int main(int argc, char ** argv) {
         CHECK(!walk(c, "<parameter=bogus>") && c.constrained(), "an invented parameter name is still refused, not released");
         common_chat_parser_params pp(cp);
         pp.parser = cp.parser;
-        bool call = false;
-        try { call = !common_chat_parse(common_chat_input("x\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=command>\n<a>\n</parameter>\n</a>\n</parameter>\n</function>\n</tool_call>"), false, pp).tool_calls.empty(); }
+        bool whole = false;   // the parser ends a value only at a </parameter> line before <parameter= or </function>
+        try { const auto m = common_chat_parse(common_chat_input("x\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=command>\n<a>\n</parameter>\n</a>\n</parameter>\n</function>\n</tool_call>"), false, pp);
+              whole = m.tool_calls.size() == 1 && m.tool_calls[0].arguments == "{\"command\":\"<a>\\n</parameter>\\n</a>\"}"; }
         catch (const std::exception &) {}
-        CHECK(!call, "the released reply is not read as a cut-off call");
+        CHECK(whole, "the released reply is read as one call with the whole value, not a cut-off one");
     }
     {   // response_format: a grammar that is not lazy (from the JSON schema), free while thinking
         common_chat_params jp;
