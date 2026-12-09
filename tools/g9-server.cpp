@@ -762,6 +762,10 @@ static std::string rand_id(const char * pre) {
     return b;
 }
 
+// Global sampling defaults from --temp/--top-p/--top-k/--min-p; <0 = built-in default.
+static float g_cli_temp = -1.f, g_cli_top_p = -1.f, g_cli_min_p = -1.f;
+static int g_cli_top_k = -1;
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME] [--no-think]\n"
@@ -798,6 +802,10 @@ int main(int argc, char ** argv) {
         else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
         else if (a == "--batch-max") bmax = std::max(1, std::stoi(next()));
         else if (a == "--mmproj") mmproj = next();
+        else if (a == "--temp") g_cli_temp = std::stof(next());
+        else if (a == "--top-p") g_cli_top_p = std::stof(next());
+        else if (a == "--top-k") g_cli_top_k = std::stoi(next());
+        else if (a == "--min-p") g_cli_min_p = std::stof(next());
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
@@ -974,8 +982,10 @@ int main(int argc, char ** argv) {
                         images.size(), images.size() == 1 ? "" : "s", hits, ems, vis->encoder_backend(), toks.size(), encode_ms);
             }
             stream = body.value("stream", false);
-            g.sp.temp = body.value("temperature", 0.6f);
-            g.sp.top_p = body.value("top_p", 0.95f);
+            // Sampling defaults: --temp/--top-p/--top-k/--min-p override globally at startup;
+            // unset flags keep the built-in defaults. Request parameters win.
+            g.sp.temp = body.value("temperature", g_cli_temp >= 0 ? g_cli_temp : 0.6f);
+            g.sp.top_p = body.value("top_p", g_cli_top_p >= 0 ? g_cli_top_p : 0.95f);
             g.sp.top_k = body.value("top_k", 20);
             g.sp.min_p = body.value("min_p", 0.0f);
             if (body.contains("seed") && body["seed"].is_number_integer()) g.sp.seed = body["seed"].get<uint32_t>();
