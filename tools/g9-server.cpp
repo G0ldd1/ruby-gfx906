@@ -928,12 +928,18 @@ int main(int argc, char ** argv) {
             if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("enable_thinking")) think = body["chat_template_kwargs"]["enable_thinking"].get<bool>();
             if (body.contains("enable_thinking")) think = body["enable_thinking"].get<bool>();
             in.enable_thinking = think;
+            json re;
+            if (body.contains("reasoning_effort")) re = body["reasoning_effort"];
+            if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("reasoning_effort"))
+                re = body["chat_template_kwargs"]["reasoning_effort"];
             if (ink_chat) {   // the Inkling template reads reasoning_effort (none .. max or 0 .. 0.99), not enable_thinking
-                json re;
-                if (body.contains("reasoning_effort")) re = body["reasoning_effort"];
-                if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("reasoning_effort")) re = body["chat_template_kwargs"]["reasoning_effort"];
                 if (re.is_null() && !think) re = 0;
                 if (!re.is_null()) in.chat_template_kwargs["reasoning_effort"] = re.dump();
+            } else if (re.is_string()) {
+                // Other jinja templates (e.g. Qwen4: off/low/high/xhigh) read reasoning_effort too.
+                // Qwen4 raises on enable_thinking=true with effort=off, so turn thinking off instead.
+                if (re.get<std::string>() == "off") in.enable_thinking = false;
+                else in.chat_template_kwargs["reasoning_effort"] = re.dump();
             }
             ink_tools = ink_chat && !in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
             *cp = common_chat_templates_apply(tx.templates(), in);
