@@ -67,3 +67,8 @@ reads. A fix is planned for 2.0.1. Use the layer split for Qwen4.
 **16 GB cards:** use the layer split. It is the mode the release gate checks on two cards capped at 16 GB, its replies
 match one card, and it fits Qwen4 UD-Q4_K_XL on two 16 GB cards. The tensor split is not available for Qwen4 and
 has not been tested with 16 GB limits.
+
+**PCIe link:** the layer split passes only a small activation between the cards at the cut, so a slower link barely
+matters. A user report on 2 × Radeon Pro VII 16 GB at PCIe 3.0 x8 each (150 W) measured Qwen4-35B-A3B prefill at
+2,116–2,141 tok/s on a 21k-token prompt, in the same range as PCIe 4.0 x16. Measure prefill with a warm page cache:
+the first prompt after the model files were pushed out of RAM is slower (1,348 tok/s in that report).
