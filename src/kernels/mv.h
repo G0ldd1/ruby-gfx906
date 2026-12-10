@@ -39,6 +39,9 @@ bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, con
 // two one-column matvecs in one launch (blockIdx.z = which): oa = A . ya, ob = B . yb, each with mv_q8's arithmetic.
 // v4 layouts with a fast kernel, A and B of one type and layout only: false (nothing run) otherwise. G9_PAIR=0: off.
 bool mv_q8_pair(const DevMat & A, const void * ya, float * oa, const DevMat & B, const void * yb, float * ob, hipStream_t s);
+// four one-column matvecs in one launch (blockIdx.z the matrix): one quant type, K and row-group shape, N may differ.
+// false (nothing run) otherwise. The same per-row arithmetic as mv_q8_pair.
+bool mv_q8_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s);
 // MoE prefill: n items (expert e, row r0) on the device (int pairs), one launch: out rows r0 .. r0 + nt - 1 (os floats
 // apart) = W[e] . y rows r0 .. (ys q8_1 blocks apart), nt = mv_q8_items_nt(W) columns an item (the same per-column
 // arithmetic as mv_q8). v4 quant layouts only: nt 0 / false (nothing run) for ROW or float matrices.

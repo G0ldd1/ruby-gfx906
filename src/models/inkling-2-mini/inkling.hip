@@ -1939,13 +1939,20 @@ void Inkling::layer(int vi, const float * const * msgs) {
     float * q = q_.as<float>(), * rr = rr_.as<float>();
     if (c.rel_length > 64 || D != 128) throw std::runtime_error("inkling: k_qr / k_kv sizes");
     const bool fz = fuse_ && T == 1;
-    if (!(fz && mv_q8_pair(M(p + "attn_q.weight"), qq, q, M(p + "attn_gate.weight"), qq, gate_.as<float>(), st_))) {
-        mvq(M(p + "attn_q.weight"), xq, qq, q);
-        mvq(M(p + "attn_gate.weight"), xq, qq, gate_.as<float>());
-    }
-    if (!(fz && mv_q8_pair(M(p + "attn_k.weight"), qk, kc_.as<float>(), M(p + "attn_v.weight"), qv, vc_.as<float>(), st_))) {
-        mvq(M(p + "attn_k.weight"), xk, qk, kc_.as<float>());
-        mvq(M(p + "attn_v.weight"), xv, qv, vc_.as<float>());
+    // G9_INK_QUAD (default 1): the q, gate, k and v matvecs in one launch; 0: the two pair launches
+    static const bool quad = !getenv("G9_INK_QUAD") || atoi(getenv("G9_INK_QUAD")) != 0;
+    const DevMat * qW[4] = {&M(p + "attn_q.weight"), &M(p + "attn_gate.weight"), &M(p + "attn_k.weight"), &M(p + "attn_v.weight")};
+    const void * qY[4] = {qq, qq, qk, qv};
+    float * qO[4] = {q, gate_.as<float>(), kc_.as<float>(), vc_.as<float>()};
+    if (!(fz && quad && mv_q8_quad(qW, qY, qO, st_))) {
+        if (!(fz && mv_q8_pair(M(p + "attn_q.weight"), qq, q, M(p + "attn_gate.weight"), qq, gate_.as<float>(), st_))) {
+            mvq(M(p + "attn_q.weight"), xq, qq, q);
+            mvq(M(p + "attn_gate.weight"), xq, qq, gate_.as<float>());
+        }
+        if (!(fz && mv_q8_pair(M(p + "attn_k.weight"), qk, kc_.as<float>(), M(p + "attn_v.weight"), qv, vc_.as<float>(), st_))) {
+            mvq(M(p + "attn_k.weight"), xk, qk, kc_.as<float>());
+            mvq(M(p + "attn_v.weight"), xv, qv, vc_.as<float>());
+        }
     }
     const float * dk = vs.swa ? nullptr : dk_.as<float>(), * dv = vs.swa ? nullptr : dv_.as<float>();
     static const bool fp32_multi = !getenv("G9_INK_MVMULTI") || atoi(getenv("G9_INK_MVMULTI")) != 0;   // 0: a launch each (A/B)
