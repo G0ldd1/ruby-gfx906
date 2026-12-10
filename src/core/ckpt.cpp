@@ -19,11 +19,16 @@ CheckpointStore::~CheckpointStore() {
 }
 
 void CheckpointStore::clear() {
-    for (auto & it : items_) {
+    discard_from(0);
+}
+
+void CheckpointStore::discard_from(size_t first_length) {
+    items_.remove_if([&](const Item & it) {
+        if (it.prefix.size() < first_length) return false;
         if (it.vram) free_vram_.push_back(it.vram);
         if (it.host) { (void) hipHostFree(it.host); host_used_ -= per_; }
-    }
-    items_.clear();
+        return true;
+    });
 }
 
 void CheckpointStore::copy_out(void * dst, hipMemcpyKind k, hipStream_t s) {
@@ -54,14 +59,23 @@ void * CheckpointStore::alloc_host() {
     return p;
 }
 
-void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, const std::string & ident) {
-    // the same prefix and ident again: refresh it (same tokens with another ident is another checkpoint)
+void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, const std::string & ident, bool before_tail) {
+    // Refresh only if the state belongs to the same tokens and image spans.
     for (auto it = items_.begin(); it != items_.end(); ++it)
-        if (it->prefix == prefix && it->ident == ident) { items_.splice(items_.begin(), items_, it); return; }
+        if (it->prefix == prefix && it->ident == ident) {
+            if (!before_tail) it->before_tail = false;
+            items_.splice(items_.begin(), items_, it);
+            return;
+        }
     Item item;
+    if (before_tail) {   // the previous before-tail checkpoint: replaced in its own buffer
+        auto old = std::find_if(items_.begin(), items_.end(), [](const Item & i) { return i.before_tail; });
+        if (old != items_.end()) { item = std::move(*old); items_.erase(old); }
+    }
     item.prefix = prefix;
     item.ident = ident;
-    if (free_vram_.empty() && !items_.empty()) {
+    item.before_tail = before_tail;
+    if (!item.vram && !item.host && free_vram_.empty() && !items_.empty()) {
         // demote the least recently used VRAM checkpoint to host (or drop it when the host budget is spent)
         for (auto it = items_.rbegin(); it != items_.rend(); ++it) {
             if (!it->vram) continue;
@@ -78,11 +92,13 @@ void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, c
             break;
         }
     }
-    if (!free_vram_.empty()) {
-        item.vram = free_vram_.back();
-        free_vram_.pop_back();
+    if (!item.vram && !item.host) {
+        if (!free_vram_.empty()) { item.vram = free_vram_.back(); free_vram_.pop_back(); }
+        else item.host = alloc_host();
+    }
+    if (item.vram) {
         copy_out(item.vram, hipMemcpyDeviceToDevice, s);
-    } else if ((item.host = alloc_host())) {
+    } else if (item.host) {
         copy_out(item.host, hipMemcpyDeviceToHost, s);
         sync_all(s);
     } else {

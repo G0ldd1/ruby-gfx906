@@ -83,6 +83,7 @@ function(g9_tool name)
 endfunction()
 
 g9_tool(g9-info)
+g9_tool(g9-checkpoint-test)
 g9_tool(g9-repack-test)
 g9_tool(g9-mvtest)
 g9_tool(g9-dqtest)

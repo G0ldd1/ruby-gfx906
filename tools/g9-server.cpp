@@ -209,6 +209,10 @@ struct GenEngine {
 // main() sets both from mtp_settings() (mtp_head.h).
 static int draft_vocab = 0;
 static float mtp_gap = 0;
+// --edit-checkpoint (or G9_EDIT_CHECKPOINT=1), default off: a prompt's prefill also keeps a checkpoint 128 .. 255 tokens before
+// its end (CheckpointStore::prefill), so an edit to the last message re-prefills only the tail. It adds a prefill boundary,
+// which changes Qwen4's greedy output against an unsplit prefill; off, the prefill boundaries are the release's.
+static bool edit_checkpoint = false;
 
 class Engine : public GenEngine {
 public:
@@ -498,7 +502,8 @@ private:
             }
             if (a < e) feed_text(a, e);
         };
-        if ((int) L < N - 1) {
+        if (edit_checkpoint) S.ck->prefill(T, (int) L, st, feed, [&] { m.prepare_checkpoint(); });
+        else if ((int) L < N - 1) {
             feed((int) L, N - 1);
             m.prepare_checkpoint();
             S.ck->save(std::vector<int32_t>(T.begin(), T.end() - 1), st);
@@ -871,9 +876,20 @@ public:
             // requests split the prefill at the same place.
             int z = 0;
             for (auto & im : r.imgs) z = std::max(z, im.at + im.nx);
-            if ((int) L < z && z < N - 1) { feed((int) L, z); ck_save(std::vector<int32_t>(T.begin(), T.begin() + z), req); L = z; }
-            // checkpoint after N - 1 tokens (the next turn shares the prompt, rarely the reply's rendering)
-            if ((int) L < N - 1) { feed((int) L, N - 1); ck_save(std::vector<int32_t>(T.begin(), T.end() - 1), req); }
+            auto feed_images = [&](int a, int e) {
+                if (a < z && z <= e && z < N - 1) {
+                    feed(a, z);
+                    ck_save(std::vector<int32_t>(T.begin(), T.begin() + z), req);
+                    a = z;
+                }
+                feed(a, e);
+            };
+            if (edit_checkpoint) {
+                ck_->prefill(T, (int) L, m.stream(), feed_images, [] {}, [&](size_t n) { return img_ident(req, n); });
+            } else if ((int) L < N - 1) {
+                feed_images((int) L, N - 1);
+                ck_save(std::vector<int32_t>(T.begin(), T.end() - 1), req);
+            }
             feed(std::max((int) L, N - 1), N);
             cur_imgs_ = req;
             Sampler smp(r.sp, m.n_vocab());
@@ -1037,11 +1053,12 @@ static int64_t file_size(const std::string & p) {
 
 int main(int argc, char ** argv) {
     g9diag::log_init();   // stderr unchanged; its last 200 lines kept for /v1/diag
+    if (const char * e = getenv("G9_EDIT_CHECKPOINT")) edit_checkpoint = atoi(e) != 0;   // --edit-checkpoint also turns it on
     if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == '-') return g9rag::rag_main(argc, argv);   // no chat model: --embed / --rerank only
     if (argc < 2) {
         fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D|auto] [--mtp-file F|none] [--alias NAME] [--no-think]\n"
                         "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
-                        "                 [--draft-vocab N] [--mtp-gap G] [--video-fps F] [--video-max-frames N] [--video-dir D]\n"
+                        "                 [--draft-vocab N] [--mtp-gap G] [--edit-checkpoint] [--video-fps F] [--video-max-frames N] [--video-dir D]\n"
                         "                 [--embed EMB.gguf] [--rerank RERANK.gguf] [--embed-ctx N]\n"
                         "                 [--temp T] [--top-p P] [--top-k K] [--min-p P] [--presence-penalty P]\n"
                         "                 [--frequency-penalty P] [--repeat-penalty P] [--repeat-last-n N]   (request defaults)\n"
@@ -1079,6 +1096,7 @@ int main(int argc, char ** argv) {
         else if (a == "--mtp-gap") gap_arg = std::stof(next());
         else if (a == "--mtp-file") mtp_file = next();
         else if (a == "--draft-vocab") vocab_arg = std::max(0, std::stoi(next()));
+        else if (a == "--edit-checkpoint") edit_checkpoint = true;
         else if (a == "--no-warmup") setenv("G9_WARMUP", "0", 1);   // no load-time warm-up (Engine / InkEngine warmup)
         else if (a == "--alias") alias = next();
         else if (a == "--no-think") think_default = false;

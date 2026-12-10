@@ -78,6 +78,24 @@ int main() {
             set_state(0); check(c.name, "unchanged A, edited question: restore", k.restore(Q2, {A}), P.size(), 11, keep);
             set_state(0); check_miss(c.name, "B against A's checkpoint", k.restore(Q1, {B}));
         }
+        {   // both snapshots from --edit-checkpoint must identify the image in their prefix
+            CheckpointStore ck({{g_dev, NB}}, c.n_vram, c.host);
+            Caller k{ck};
+            std::vector<int32_t> tokens = P;
+            tokens.resize(600, 9);   // cut 384, end 599, image ends at 7
+            for (const ImgKey & image : {A, B}) {
+                const int v = image.id == ha ? 11 : 22;
+                const ImgKey & other = v == 11 ? B : A;
+                ck.prefill(tokens, 0, g_s, [&](int, int) { set_state(v); }, [] {},
+                           [&](size_t n) { return img_ident({image}, n); });
+                for (size_t n : {size_t(384), size_t(599)}) {
+                    const std::vector<int32_t> pre(tokens.begin(), tokens.begin() + n);
+                    set_state(0); check(c.name, "edited snapshot: matching image", k.restore(pre, {image}), n, v, true);
+                    set_state(0); check_miss(c.name, "edited snapshot: other image", k.restore(pre, {other}));
+                    set_state(0); check_miss(c.name, "edited snapshot: empty identity", ck.restore_longest(pre, g_s));
+                }
+            }
+        }
         {   // text and images in one store; more checkpoints than VRAM slots (spill, LRU)
             CheckpointStore ck({{g_dev, NB}}, c.n_vram, c.host);
             Caller k{ck};
