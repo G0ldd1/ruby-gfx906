@@ -320,6 +320,8 @@ int main(int argc, char ** argv) {
         }
         fprintf(stderr, "batch %d%s: %d tokens a slot; alone %.1f tok/s, batched %.1f tok/s total (%.1f a slot, %.2fx); %d of %d slots token- and logit-identical\n",
                 B, pipe ? " (2 groups in flight)" : "", n_gen, B * n_gen / t_alone, B * n_gen / t_b, n_gen / t_b, t_alone / t_b, same, B);
+        // kmap reads the last decode line: here a batched step is one "token" (B tokens, one a slot)
+        fprintf(stderr, "decode %d tokens %.2f s (%.2f tok/s) (batched steps of %d slots)\n", n_gen, t_b, n_gen / t_b, B);
         return same == B ? 0 : 2;
     }
     if (pp > 0) {

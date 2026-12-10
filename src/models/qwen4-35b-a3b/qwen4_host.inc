@@ -15,6 +15,7 @@ float * Qwen35::q4_inj() { return hinj_.as<float>() + (size_t) hinj_p_ * (hinj_.
 // G9_HC_FUSE (default 1): the 2-launch mixer (k_q4_hcdown + k_q4_hcup) where it applies; 0: the 5-launch one.
 // G9_HC_DM: down split-K partials a stream (default 3: 12 partials)
 static bool q4_hc_fuse() { static const bool on = !getenv("G9_HC_FUSE") || atoi(getenv("G9_HC_FUSE")) != 0; return on; }
+static bool q4_hc_b() { static const bool on = !getenv("G9_HC_B") || atoi(getenv("G9_HC_B")) != 0; return on; }   // q4-slotsmax
 static int q4_hc_dm() { static const int m = getenv("G9_HC_DM") ? std::max(1, std::min(4, atoi(getenv("G9_HC_DM")))) : 3; return m; }
 
 void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo) {
@@ -49,6 +50,20 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         if (hf && nt == 1 && m == 3 && split_ == 0 && comm_ == nullptr && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
             k_q4_hcf<3><<<dim3((unsigned) Wd.L.n_rg * 12), 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg,
                 R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo);
+        } else if (g_q4_slots && nt > 1 && nt <= 8 && m == 3 && q4_hc_b()) {
+            // q4-slotsmax: the down half for all B columns at once (k_hc_norm_b + k_hc_down_b, qwen4_slots.inc), then k_q4_hcup
+            block_q8_1 * yqd = (block_q8_1 *) hgate_.p;   // [nt][hc][E / 32] q8_1 (hgate_ is the unfused path's; not used here)
+            k_hc_norm_b<<<dim3(Q4_HC, nt), 256, 0, st_>>>(R, bo, io, nw, yqd, sc, c.eps);
+            const dim3 gdb((unsigned) Wd.L.n_rg, 12);
+            if (nt <= 2) k_hc_down_b<3, 2><<<gdb, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, yqd, hl, ps, NL, nt);
+            else if (nt <= 4) k_hc_down_b<3, 4><<<gdb, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, yqd, hl, ps, NL, nt);
+            else k_hc_down_b<3, 8><<<gdb, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, yqd, hl, ps, NL, nt);
+            // the up half stays k_q4_hcup (its C columns a block: grid (E / 64, nz) keeps the CUs busy; one block for all
+            // columns was 40 us a mixer at B = 8 against 27)
+            if (C >= 8) k_q4_hcup<12, 8><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
+            else if (C >= 4) k_q4_hcup<12, 4><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
+            else if (C >= 2) k_q4_hcup<12, 2><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
+            else k_q4_hcup<12, 1><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
         } else if (hp == 2 && nt > 1) {
             const unsigned nz2 = (unsigned) ((nt + 1) / 2);
             const dim3 gd2((unsigned) Wd.L.n_rg, 4 * m, nz2), gu2(E / 64, nz2);
@@ -494,7 +509,14 @@ bool Qwen35::q4_moe(int il, int nt) {
     if (r1 && NE <= 256 && nt <= 64)
     {
         const float * ws = Vv(L(il, "ffn_gate_inp_shexp.weight"));
-        k_q4_router<<<dim3((NE + (ws ? 1 : 0) + 3) / 4, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K,
+        // decode_batch B > 1: k_q4_router_b reads the router weights once for all columns (G9_ROUTER_B=0: k_q4_router)
+        static const bool rb = !getenv("G9_ROUTER_B") || atoi(getenv("G9_ROUTER_B")) != 0;
+        const int nrb = (NE + (ws ? 1 : 0) + 3) / 4;
+        if (rb && g_q4_slots && nt > 1 && nt <= 8)
+            k_q4_router_b<<<nrb + nt, 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K, c.expert_weights_scale, ws,
+                                                     ids, wts, sg, nrb, nt);
+        else
+        k_q4_router<<<dim3(nrb, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K,
                                                                            c.expert_weights_scale, ws, ids, wts, sg);
     }
     else {

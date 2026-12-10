@@ -49,6 +49,7 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
             throw std::runtime_error("qwen4: past " + std::to_string(lim) + " tokens QSA selects blocks (G9_QSA_DENSE=1 runs dense)");
     }
     const int keep = slot_;
+    struct Slots { Slots() { g_q4_slots = true; } ~Slots() { g_q4_slots = false; } } slots_on;   // q4-slotsmax kernels (qwen4_slots.inc)
     for (int b = 0; b < B; ++b) embed_row(f_, *emb_, toks[b], hrow_.data() + (size_t) b * E);
     go_far();   // layer split: the first layers' card (no-op on one card)
     q4_embed(hrow_.data(), B);
@@ -148,7 +149,10 @@ void Qwen35::q4_gdn_b(int il, const int * slots, int B) {
             float * cs = st_conv(s)[il].as<float>();
             tab.c[b] = {cs + p * half, cs + (p ^ 1) * half, st_ssm(s)[il].as<float>()};
         }
-        auto * kb = gpf ? ((ff32 ? k_gdn_head_b<128, 2, true> : fbf ? k_gdn_head_b<128, 1, true> : k_gdn_head_b<128, 0, true>))
+        // q4-slotsmax: B > 1 without the state prefetch (62 VGPRs: two 512-thread blocks a CU; the prefetching body is one;
+        // B = 4 +2.7 %, bit-identical). G9_GDN_BPF=1: prefetch at B > 1 too.
+        static const bool bpf = getenv("G9_GDN_BPF") && atoi(getenv("G9_GDN_BPF")) != 0;
+        auto * kb = gpf && (B == 1 || bpf) ? ((ff32 ? k_gdn_head_b<128, 2, true> : fbf ? k_gdn_head_b<128, 1, true> : k_gdn_head_b<128, 0, true>))
                         : ((ff32 ? k_gdn_head_b<128, 2, false> : fbf ? k_gdn_head_b<128, 1, false> : k_gdn_head_b<128, 0, false>));
         kb<<<dim3(H, B), 512, 0, st_>>>(tab, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
             Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv, qs, Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), zb, zs,

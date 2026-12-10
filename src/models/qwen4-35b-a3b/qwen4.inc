@@ -371,3 +371,4 @@ __global__ void __launch_bounds__(256) k_moe_route2(const float * __restrict__ l
 }
 
 #include "qwen4_dec.inc"
+#include "qwen4_slots.inc"   // q4-slotsmax: decode_batch B > 1 kernels
