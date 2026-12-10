@@ -243,9 +243,7 @@ public:
         Qwen35 & m = *m_;
         const hipStream_t st = m.stream();
         const int NM = Qwen35::NMAX;
-        // the GEMM prefill: a typical first prompt (its kernels depend on the length). G9_WARMUP_LEN: a longer one
-        const int wl = getenv("G9_WARMUP_LEN") ? atoi(getenv("G9_WARMUP_LEN")) : 160;
-        std::vector<int32_t> w(std::max(wl, 2 * NM + 2));
+        std::vector<int32_t> w(160);   // the GEMM prefill: a typical first prompt (its kernels depend on the length)
         for (size_t i = 0; i < w.size(); ++i) w[i] = 1000 + (int32_t) (i * 7 % 997);
         m.reset();
         if (m.pchunk() > 0) { m.prefill(w.data(), (int) w.size(), mtp_d_ > 0); m.reset(); }
