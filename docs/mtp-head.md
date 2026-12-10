@@ -54,8 +54,8 @@ this head is in use; each one can be overridden:
 | Adaptive depth gap | 4: draft k+1 only while draft k's top-1 logit leads its top-2 by at least 4 | `--mtp-gap G`, `G9_MTP_GAP` (0 = always draft to depth D) |
 | Draft vocab | 65536: the draft scores the first 65536 token ids only | `--draft-vocab N`, `G9_MTP_VOCAB` (0 = full) |
 
-The docker image passes `--mtp auto`: the head file's depth, else 1, as before. A model's built-in head keeps the
-old defaults (depth 1 in docker; `--mtp` off in g9-server and g9-gen unless given). In g9-gen the head's depth
+The docker image passes `--mtp auto`: the head file's depth, else 1 (Qwen4: 2, see below), as before. A model's
+built-in head keeps the old defaults (depth 1 in docker, Qwen4 2; `--mtp` off in g9-server and g9-gen unless given). In g9-gen the head's depth
 applies to greedy runs (`--temp 0`), since its MTP path is greedy only. g9-server drafts with MTP for sampled
 requests too; the gap applies to greedy requests.
 
@@ -99,3 +99,28 @@ hyper-connection's down and inject weights are joined, and the norms get +1. Las
 with llama.cpp's reference rounding. `scripts/mtp-head.py compare A.gguf B.gguf` compares two heads tensor by tensor,
 and `scripts/mtp-head.py strip IN.gguf OUT.gguf` makes a head file from any GGUF that has the MTP block (e.g. a
 llama.cpp `--mtp` export).
+
+## Speculation controller (Qwen4)
+
+On Qwen4 at `--mtp 2` (what `--mtp auto` gives there), `src/core/spec_ctl.h` picks the drafts each cycle:
+
+- **Depth.** It starts at 1 and goes to 2 while the running acceptance of the head's first draft is at least 0.85.
+  It drops back to 1 below 0.75.
+- **Prompt lookup.** When the last 3 or 4 tokens occurred earlier in the prompt or the reply, the tokens that
+  followed them are the drafts (up to 4), provided their first token is also the head's draft. While lookup drafts
+  are accepted less than 70 % of the time, at most 2 are taken. Under 40 % they are skipped, except one cycle in 8.
+
+The verify step and the accept rule are the same as with fixed MTP. Greedy output is plain decode's, byte for byte.
+Sampled output keeps the model's distribution, because every draft is a fixed token.
+
+| Workload (greedy, B=1, 512 tokens) | Depth 1 | Controller |
+|---|---|---|
+| chat | 140.3 | 140.8 |
+| chat, thinking | 144.0 | 143.5 |
+| code | 165.2 | 166.7 |
+| file edit (returns the file) | 170.1 | 203.4 |
+| tool calls | 171.1 | 183.6 |
+| proofreading | 170.3 | 216.4 |
+
+Speeds are in tok/s, measured on MI50 Qwen4-35B-A3B UD-Q4_K_XL, same session. `G9_SPEC_ADAPT=0` turns the
+controller off. The `G9_NGRAM*` and `G9_SPEC_*` variables in docs/env.md tune it.

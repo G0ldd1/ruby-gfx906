@@ -16,6 +16,7 @@ struct MtpHead {
     bool autop = false;  // found next to the model
     int depth = 0;       // recommended draft depth (0: the file recommends none)
     float gap = 0;       // recommended G9_MTP_GAP
+    int def_depth = 0;   // --mtp auto's depth when no head file gives one (Qwen4: 2, the speculation controller picks 1 or 2)
     float def_gap = 0;   // the model's default gap at depth >= 3 when nothing else sets one (Qwen3.8-27B: 2)
     int vocab = 0;       // recommended draft vocab
     std::string note;    // what was found or skipped, for the log (may be empty)

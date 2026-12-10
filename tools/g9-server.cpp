@@ -40,6 +40,7 @@
 #include "json-schema-to-grammar.h"
 #include "fit.h"
 #include "mtp_head.h"
+#include "spec_ctl.h"
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cctype>
@@ -329,6 +330,7 @@ private:
         int32_t y = -1;                           // the last token emitted, not yet fed
         const float * ph = nullptr;               // MTP: the hidden state the next draft starts from
         std::vector<int32_t> pt;                  // MTP: tokens since ph
+        SpecCtl ctl;                              // MTP: depth and lookup drafts (spec_ctl.h)
         std::unique_ptr<Sampler> smp;
         std::mt19937 rng;
         int max_new = 0;
@@ -521,6 +523,8 @@ private:
         S.smp = std::make_unique<Sampler>(j.r.sp, m.n_vocab());
         if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
         S.mtp_live = S.mode != 0;
+        S.ctl = SpecCtl();
+        S.ctl.init(mtp_d_, m.cfg().qwen4);
         S.ph = m.hpend();
         int32_t y;
         if (S.mode == 2) {
@@ -547,9 +551,10 @@ private:
         m.use_slot(s);
         const int Dmax = mtp_d_, NM = Qwen35::NMAX, V = m.n_vocab();
         if (m.n_past() + Dmax + 1 >= n_ctx_) { out.finish = "length"; S.done = true; return; }
-        std::vector<int32_t> d(NM), in(NM), ys(NM);
+        std::vector<int32_t> d(NM), in(NM), ys(NM), nd(NM);
         std::vector<float> vs(NM);
         const int np = (int) S.pt.size();
+        SpecCtl & ctl = S.ctl;
         // gap g (as g9-gen): adaptive depth, draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
         const float gap = mtp_gap;
         int32_t tk2[2]; float tv2[2];
@@ -558,10 +563,19 @@ private:
             m.topk_rows(lg, 0, 1, 2, tk2, tv2, m.mtp_nlog()); d[k] = tk2[0];
             return tv2[0] - tv2[1] >= gap;
         };
-        const float * lgd = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, true);
-        bool more = draft(lgd, 0);
-        int dd = 1;
-        for (int k = 1; k < Dmax && more; ++k, ++dd) {
+        // lookup drafts over cur then y (spec_ctl.h; G9_NGRAM): fixed tokens like the MTP head's, so the accept rules
+        // below are unchanged (greedy: plain decode's text; sampled: draft k kept with p(draft), else a draw without it)
+        const int nh = (int) S.cur.size() + 1;
+        int ng = ctl.lookup([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), NM - 1);
+        if (ng > 0 && m.n_past() + ng + 1 >= n_ctx_) ng = 0;
+        const bool d0 = ng == 0 || ctl.mtp_first();
+        const float * lgd = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, d0);
+        bool more = d0 ? draft(lgd, 0) : false;
+        const int32_t md0 = d0 ? d[0] : -1;
+        ng = ctl.take(ng, nd.data(), md0);
+        if (ng > 0) std::copy(nd.begin(), nd.begin() + ng, d.begin());
+        int dd = ng > 0 ? ng : 1;
+        for (int k = 1; ng == 0 && k < std::min(Dmax, ctl.mtp_depth()) && more; ++k, ++dd) {
             lgd = m.mtp(m.mtp_h(), &d[k - 1], 1, m.n_past() + k, true);
             more = draft(lgd, k);
         }
@@ -598,6 +612,7 @@ private:
             S.smp->accept(nxt);
         }
         m.commit(a + 1);
+        ctl.seen(md0, md0 >= 0 && (a > 0 ? d[0] : nxt) == md0, ng, a);
         S.cur.push_back(S.y);
         for (int k = 0; k < a; ++k) S.cur.push_back(d[k]);
         S.mtp_n = S.cur.size();
