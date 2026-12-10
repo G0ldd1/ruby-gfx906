@@ -1446,6 +1446,9 @@ __global__ void __launch_bounds__(256) k_softcap_am(float * __restrict__ x, int 
     am_block(v, id, sv, si);
     if (threadIdx.x == 0) { dst[0] = id; dst[1] = dpos ? *dpos + 1 : pos_lit; *cnt = 0u; }
 }
+// the decode graph's input from the host, as kernel arguments: an 8-byte host-to-device copy into dst is not ordered
+// before the graph's first kernel on ROCm (g9-kld, chain on: mean KLD 0.026 vs 0.0058 with a sync after the copy)
+__global__ void k_set_tok(int * __restrict__ dst, int tok, int pos) { dst[0] = tok; dst[1] = pos; }
 // the decode graph's input from the device: out[0 .. E) = the q8_0 embedding row of st[0] (d * q, ggml's to_float),
 // out[E] = st[1] (the position, int bits)
 __global__ void k_embed_q8(const uint8_t * __restrict__ emb, int64_t rb, const int * __restrict__ st, float * __restrict__ out, int E) {
@@ -2060,9 +2063,7 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
     // decode: one graph launch (captured on the first decode). G9_INK_GRAPH=0: the kernels one by one (A/B)
     static const bool use_graph = (!getenv("G9_INK_GRAPH") || atoi(getenv("G9_INK_GRAPH")) != 0) && !getenv("G9_INK_CHECK");
     if (nt == 1 && !all && use_graph && chain_) {   // the graph embeds on the device: only {token, position} goes up
-        int * h = hst_ + 4 + 2 * (hin_++ & 15);
-        h[0] = toks[0]; h[1] = n_past_;
-        G9_CK(hipMemcpyAsync(dst_.p, h, 8, hipMemcpyHostToDevice, st_));
+        k_set_tok<<<1, 1, 0, st_>>>((int *) dst_.p, toks[0], n_past_);
         launch_decode();
         n_past_ += 1;
         nt_ = 1;
