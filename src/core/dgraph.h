@@ -19,11 +19,11 @@
 
 namespace g9 {
 
-// per-token values of one slot (32 bytes). tok: the token this step embeds (a greedy chain's last kernel may write the
+// per-token values of one column (32 bytes). tok: the token this step embeds (a greedy chain's last kernel may write the
 // next one here on the device); pos: its position; seq: the sequence length after it (pos + 1 unless an engine says
-// otherwise); ring: an engine's ring offset (SWA / KV ring), if it keeps one; temp .. rng: sampling values, if the step
-// samples on the device.
-struct DStepSlot { int tok, pos, seq, ring; float temp, top_p; int top_k; uint32_t rng; };
+// otherwise); kv: the engine's state slot of this column (multi-sequence batches: which KV cache / conv state the
+// column reads and writes); temp .. rng: sampling values, if the step samples on the device.
+struct DStepSlot { int tok, pos, seq, kv; float temp, top_p; int top_k; uint32_t rng; };
 constexpr int DSTEP_SLOTS = 32;
 struct DStep { DStepSlot s[DSTEP_SLOTS]; int nslot, gen, pad0, pad1; };
 static_assert(sizeof(DStepSlot) == 32, "DStepSlot layout");
@@ -38,8 +38,8 @@ public:
     int * pos(int slot = 0) const { return &dev()->s[slot].pos; }
     // slot's token and position (seq = pos + 1), and nslot = max(nslot, slot + 1): one tiny kernel on s
     void set(hipStream_t s, int slot, int tok, int pos);
-    // slots 0 .. n - 1 (n <= 8) and nslot = n, one kernel
-    void set_n(hipStream_t s, int n, const int * toks, const int * pos);
+    // columns 0 .. n - 1 (n <= 8) and nslot = n, one kernel; kv: each column's state slot (null: the column index)
+    void set_n(hipStream_t s, int n, const int * toks, const int * pos, const int * kv = nullptr);
 private:
     DevBuf b_;
 };

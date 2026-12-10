@@ -10,10 +10,10 @@ __global__ void k_dstep_set(DStep * d, int slot, int tok, int pos) {
     if (d->nslot < slot + 1) d->nslot = slot + 1;
     d->gen += 1;
 }
-struct Set8 { int tok[8], pos[8]; };
+struct Set8 { int tok[8], pos[8], kv[8]; };
 __global__ void k_dstep_set_n(DStep * d, int n, Set8 v) {
     const int i = threadIdx.x;
-    if (i < n) { DStepSlot & s = d->s[i]; s.tok = v.tok[i]; s.pos = v.pos[i]; s.seq = v.pos[i] + 1; }
+    if (i < n) { DStepSlot & s = d->s[i]; s.tok = v.tok[i]; s.pos = v.pos[i]; s.seq = v.pos[i] + 1; s.kv = v.kv[i]; }
     if (i == 0) { d->nslot = n; d->gen += 1; }
 }
 } // namespace
@@ -29,10 +29,10 @@ void DStepBuf::set(hipStream_t s, int slot, int tok, int pos) {
     k_dstep_set<<<1, 1, 0, s>>>(dev(), slot, tok, pos);
 }
 
-void DStepBuf::set_n(hipStream_t s, int n, const int * toks, const int * pos) {
+void DStepBuf::set_n(hipStream_t s, int n, const int * toks, const int * pos, const int * kv) {
     if (n < 1 || n > 8) throw std::runtime_error("dstep: set_n takes 1 .. 8 slots");
     Set8 v{};
-    for (int i = 0; i < n; ++i) { v.tok[i] = toks[i]; v.pos[i] = pos[i]; }
+    for (int i = 0; i < n; ++i) { v.tok[i] = toks[i]; v.pos[i] = pos[i]; v.kv[i] = kv ? kv[i] : i; }
     k_dstep_set_n<<<1, 64, 0, s>>>(dev(), n, v);
 }
 

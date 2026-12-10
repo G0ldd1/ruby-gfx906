@@ -41,7 +41,7 @@ dg_.launch(DGraphs::key(batch, variant), stream, [&] { /* launch the whole step 
   `G9_GRAPH`.
 - **`invalidate()`.** Drops every graph, so each key is captured again on its next use.
 - **`captures()` / `replays()`.** Counters for tests and logs.
-- **Slot fields.** `DStepSlot` (32 bytes) holds `{tok, pos, seq, ring, temp, top_p, top_k, rng}`. Slot `s` lives at
+- **Slot fields.** `DStepSlot` (32 bytes) holds `{tok, pos, seq, kv, temp, top_p, top_k, rng}`. Slot `s` lives at
   `step_.dev()->s[s]`.
   - `step_.tok(s)` and `step_.pos(s)` give device pointers to kernels.
   - `set_n` writes up to 8 slots in one launch.

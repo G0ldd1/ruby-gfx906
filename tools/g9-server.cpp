@@ -20,8 +20,8 @@
 // short, encoded in pairs with timestamps (src/text/video.h). /v1/models meta.video says whether video works.
 // Inkling 2 Mini files (arch inkling2_loop) run on InkEngine: one sequence at a time (requests queue), the prompt in
 // chunks (Inkling::forward), plain sampling; prefix reuse and checkpoints (conv states + SWA rings, ~0.2 GB each)
-// as a Qwen slot. --mtp and --slots > 1 are refused. --mmproj (still images): the rows enter at ordinary sequential
-// positions after the input norm (Inkling::forward_rows); a span is reused whole (its image SHA-256 and row count) or recomputed.
+// as a Qwen slot. --slots N (2 .. 8): InkSlots, up to N requests decoding together (Inkling::decode_batch), each slot
+// its own KV cache of --ctx tokens. --mtp and --mmproj are refused.
 #include "httplib.h"
 #include <nlohmann/json.hpp>
 #include "chat.h"
@@ -1010,6 +1010,309 @@ private:
     std::mutex mu_;
 };
 
+// Inkling 2 Mini with --slots N > 1: Engine's scheduler for Inkling. One engine thread owns the GPU: a new request takes
+// the idle slot sharing the longest prefix with its prompt (else the least recently used), restores that slot's longest
+// checkpoint if needed and prefills the rest (the other slots wait for it); then every step the active slots decode
+// together (Inkling::decode_batch, one graph a batch size). Per token the reply rules of InkEngine (control-token text,
+// stop strings in text blocks only, the forced tool block, the grammar's pick among allowed tokens). Greedy runs from
+// the device top-1 of each row (no greedy chain: that is the single-slot InkEngine's).
+class InkSlots : public GenEngine {
+public:
+    InkSlots(const std::string & path, int n_ctx, bool kv_q8, int n_slots) : n_ctx_(n_ctx) {
+        tx = std::make_unique<Text>(path);
+        G9_CK(hipSetDevice(0));
+        f_.open(path);
+        mc_ = load_config(f_);
+        InkOptions o; o.n_ctx = n_ctx; o.kv_q8 = kv_q8; o.n_slots = std::max(2, std::min(8, n_slots));
+        if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
+        m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
+        S_.resize(m_->n_slots());
+        const int nv = std::max(1, 4 / (int) S_.size());
+        for (int s = 0; s < (int) S_.size(); ++s) {   // a store a slot (each slot's state keeps its addresses)
+            m_->use_slot(s);
+            S_[s].ck = std::make_unique<CheckpointStore>(m_->state_regions(), nv, ((size_t) 4 << 30) / S_.size());
+        }
+        m_->use_slot(0);
+        warmup();
+        th_ = std::thread([this] { G9_CK(hipSetDevice(0)); loop(); });
+    }
+    ~InkSlots() {
+        { std::lock_guard<std::mutex> lk(qm_); stop_ = true; }
+        qcv_.notify_all();
+        if (th_.joinable()) th_.join();
+    }
+    // G9_WARMUP (default 1): a dummy prompt through slot 0, then one batched step of each size 2 .. N (their graphs
+    // captured at load), then every slot reset
+    void warmup() {
+        if (getenv("G9_WARMUP") && atoi(getenv("G9_WARMUP")) == 0) return;
+        const auto t0 = clk::now();
+        Inkling & m = *m_;
+        const int n = std::min(m.n_ubatch() + 160, n_ctx_ - 64);
+        if (n < 2) return;
+        std::vector<int32_t> w(n);
+        for (int i = 0; i < n; ++i) w[i] = 1000 + (int32_t) ((int64_t) i * 7 % 997);
+        m.use_slot(0); m.reset();
+        for (int a = 0; a < n;) { const int k = std::min(m.n_ubatch(), n - a); m.forward(&w[a], k, false); a += k; }
+        std::vector<int> sl, tk;
+        for (int s = 0; s < (int) S_.size(); ++s) { sl.push_back(s); tk.push_back(w[s]); }
+        for (int B = 2; B <= (int) S_.size(); ++B) m.decode_batch(sl.data(), tk.data(), B);
+        std::vector<int32_t> ki(S_.size()); std::vector<float> kv(S_.size());
+        m.topk_rows((int) S_.size(), 1, ki.data(), kv.data());
+        for (int s = 0; s < (int) S_.size(); ++s) { m.use_slot(s); m.reset(); }
+        m.use_slot(0);
+        G9_CK(hipStreamSynchronize(m.stream()));
+        fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
+    }
+    int n_slots() const override { return (int) S_.size(); }
+    int n_embd() const override { return mc_.ink.n_embd; }
+    GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
+        if (T.empty()) throw std::runtime_error("empty prompt");
+        if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
+        if (!r.imgs.empty()) throw std::runtime_error("this model takes no images");
+        auto j = std::make_shared<Job>();
+        j->T = T; j->r = r;
+        { std::lock_guard<std::mutex> lk(qm_); q_.push_back(j); }
+        qcv_.notify_one();
+        for (;;) {
+            std::string t;
+            bool fin;
+            {
+                std::unique_lock<std::mutex> lk(j->mu);
+                j->cv.wait(lk, [&] { return j->fresh || j->fin; });
+                t = j->text; fin = j->fin; j->fresh = false;
+            }
+            if (fin) break;
+            if (!j->cancel && !on_text(t, false)) j->cancel = true;
+        }
+        if (!j->err.empty()) throw std::runtime_error(j->err);
+        fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, %d generated (%s), %.1f tok/s\n", j->out.n_prompt, j->out.n_reused,
+                j->out.t_prompt, j->out.n_gen, j->out.finish.c_str(), j->out.t_gen > 0 ? j->out.n_gen / j->out.t_gen : 0.0);
+        on_text(j->out.text, true);
+        return j->out;
+    }
+
+private:
+    struct Slot {
+        std::vector<int32_t> cur;          // the tokens the slot's state holds
+        std::unique_ptr<CheckpointStore> ck;
+        std::shared_ptr<Job> job;
+        uint64_t used = 0;
+        bool done = false, thought = false;
+        int32_t y = -1;                    // the last token emitted, not yet fed
+        std::unique_ptr<Sampler> smp;
+        int max_new = 0, tkK = 0;          // tkK: the device top-K the sampler draws from (0: the full row)
+        size_t maxstop = 0;
+        clk::time_point t1;
+    };
+
+    void publish(Job & j, const std::string & t, bool fin) {
+        { std::lock_guard<std::mutex> lk(j.mu); if (fin) j.fin = true; else { j.text = t; j.fresh = true; } }
+        j.cv.notify_one();
+    }
+
+    // the token for slot S from row b of the last forward / decode_batch (ki / kv: that row's top tkK, when tkK > 0)
+    int32_t pick(Slot & S, int b, const int32_t * ki, const float * kv, std::vector<float> & lg) {
+        const GenReq & r = S.job->r;
+        int32_t y;
+        if (S.tkK > 0) y = S.smp->sample_topk(ki, kv, S.tkK);
+        else { m_->logits_to_host(lg.data(), b); y = S.smp->sample(lg.data()); }
+        if (r.ink_call >= 0 && (y == r.ink_text || (y == r.ink_think && S.thought))) y = r.ink_call;
+        if (y == r.ink_think) S.thought = true;
+        if (!S.smp->allowed(y)) {   // the grammar refuses it: the sampler's pick among the allowed tokens
+            if (S.tkK > 0) m_->logits_to_host(lg.data(), b);
+            int32_t ai[64]; float av[64];
+            const int n = S.smp->topk_allowed(lg.data(), 64, ai, av);
+            if (n) y = S.smp->sample_topk(ai, av, n);
+        }
+        S.smp->accept(y);
+        return y;
+    }
+
+    // emit token y for slot S (lg: its row when logprobs are asked); false: the request is done
+    bool emit(Slot & S, int32_t y, const std::vector<float> & lg) {
+        Job & j = *S.job;
+        GenOut & out = j.out;
+        const GenReq & r = j.r;
+        if (S.done) return false;
+        if (j.cancel) { out.finish = "cancelled"; S.done = true; return false; }
+        if (tx->is_eog(y)) { out.finish = "stop"; S.done = true; return false; }
+        if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
+        out.text += tx->piece(y, true);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
+        ++out.n_gen;
+        // a request's stop string ends the reply in a text block only; the template's own stops ("<|...") anywhere
+        static const std::string TXB = "<|content_text|>";
+        const size_t tb = out.text.rfind("<|content_");
+        const bool in_text = tb != std::string::npos && out.text.compare(tb, TXB.size(), TXB) == 0;
+        for (auto & s : r.stop) {
+            const bool ctl = s.compare(0, 2, "<|") == 0;
+            if (!ctl && !in_text) continue;
+            size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
+            if (!ctl) from = std::max(from, tb + TXB.size());
+            const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
+            if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; out.finish = "stop"; S.done = true; return false; }
+        }
+        if (out.n_gen >= S.max_new) { out.finish = "length"; S.done = true; return false; }
+        const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), S.maxstop ? S.maxstop - 1 : 0)));
+        publish(j, out.text.substr(0, safe), false);
+        return true;
+    }
+
+    void finish(int s) {
+        Slot & S = S_[s];
+        Job & j = *S.job;
+        j.out.t_gen = std::chrono::duration<double>(clk::now() - S.t1).count();
+        publish(j, "", true);
+        S.job.reset();
+        S.smp.reset();
+        S.used = ++tick_;
+    }
+
+    void start(int s) {
+        Slot & S = S_[s];
+        Job & j = *S.job;
+        GenOut & out = j.out;
+        const std::vector<int32_t> & T = j.T;
+        const GenReq & r = j.r;
+        const int N = (int) T.size();
+        out.n_prompt = N;
+        out.finish = "length";
+        S.max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
+        S.maxstop = 0;
+        for (auto & x : r.stop) S.maxstop = std::max(S.maxstop, x.size());
+        S.done = false; S.thought = false;
+        Inkling & m = *m_;
+        m.use_slot(s);
+        const auto t0 = clk::now();
+        size_t L = 0;
+        while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
+        if (L < S.cur.size() || L >= (size_t) N || m.n_past() != (int) S.cur.size()) {
+            const std::vector<int32_t> pre(T.begin(), T.begin() + std::min<size_t>(L, N - 1));
+            const size_t rr = S.ck->restore_longest(pre, m.stream());
+            if (rr == 0) m.reset();
+            m.set_n_past((int) rr);
+            S.cur.assign(T.begin(), T.begin() + rr);
+            L = rr;
+        }
+        out.n_reused = (int) L;
+        auto feed = [&](int a, int e) {
+            while (a < e) {
+                const int n = std::min(m.n_ubatch(), e - a);
+                m.forward(&T[a], n, false);
+                S.cur.insert(S.cur.end(), T.begin() + a, T.begin() + a + n);
+                a += n;
+            }
+        };
+        if ((int) L < N - 1) { feed((int) L, N - 1); S.ck->save(std::vector<int32_t>(T.begin(), T.end() - 1), m.stream()); }
+        feed(std::max((int) L, N - 1), N);
+        S.smp = std::make_unique<Sampler>(r.sp, m.n_vocab());
+        if (r.grammar) S.smp->set_tool_grammar(*tx, *r.grammar);
+        static const bool topk_env = !getenv("G9_INK_TOPK") || atoi(getenv("G9_INK_TOPK")) != 0;
+        S.tkK = topk_env && !r.grammar && r.logprobs < 0 && r.ink_call < 0 ? S.smp->topk_needed() : 0;
+        std::vector<float> lg(m.n_vocab());
+        int32_t ki[64]; float kv[64];
+        if (S.tkK > 0) m.topk_to_host(S.tkK, ki, kv);
+        S.t1 = clk::now();
+        out.t_prompt = std::chrono::duration<double>(S.t1 - t0).count();
+        // row 0 of the last forward: logits_to_host(out, 0) reads it (the forward's one row)
+        if (S.tkK > 0) S.y = S.smp->sample_topk(ki, kv, S.tkK), S.y = fix_first(S, S.y, lg);
+        else S.y = pick(S, 0, nullptr, nullptr, lg);
+        emit(S, S.y, lg);
+    }
+    // the first token's rules after a top-K draw (as pick)
+    int32_t fix_first(Slot & S, int32_t y, std::vector<float> & lg) {
+        const GenReq & r = S.job->r;
+        if (r.ink_call >= 0 && (y == r.ink_text || (y == r.ink_think && S.thought))) y = r.ink_call;
+        if (y == r.ink_think) S.thought = true;
+        if (!S.smp->allowed(y)) {
+            m_->logits_to_host(lg.data(), 0);
+            int32_t ai[64]; float av[64];
+            const int n = S.smp->topk_allowed(lg.data(), 64, ai, av);
+            if (n) y = S.smp->sample_topk(ai, av, n);
+        }
+        S.smp->accept(y);
+        return y;
+    }
+
+    // one decode step of the active slots: decode_batch (chunks of up to 8), one top-K over the rows, then each picks
+    void step(const std::vector<int> & act) {
+        Inkling & m = *m_;
+        std::vector<float> lg(m.n_vocab());
+        for (size_t c0 = 0; c0 < act.size(); c0 += 8) {
+            const int B = (int) std::min(act.size() - c0, (size_t) 8);
+            std::vector<int> sl(act.begin() + c0, act.begin() + c0 + B), tk(B);
+            for (int b = 0; b < B; ++b) tk[b] = S_[sl[b]].y;
+            m.decode_batch(sl.data(), tk.data(), B);
+            int K = 1;
+            for (int b = 0; b < B; ++b) K = std::max(K, S_[sl[b]].tkK);
+            std::vector<int32_t> ki((size_t) B * K); std::vector<float> kv((size_t) B * K);
+            m.topk_rows(B, K, ki.data(), kv.data());
+            for (int b = 0; b < B; ++b) {
+                Slot & S = S_[sl[b]];
+                S.cur.push_back(S.y);
+                // the device top-K is sorted: the sampler's top tkK are the row's first tkK
+                const int32_t y = pick(S, b, &ki[(size_t) b * K], &kv[(size_t) b * K], lg);
+                S.y = y;
+                if (emit(S, y, lg) && (int) S.cur.size() + 1 >= n_ctx_) { S.job->out.finish = "length"; S.done = true; }
+            }
+        }
+    }
+
+    void loop() {
+        for (;;) {
+            std::vector<int> started;
+            {
+                std::unique_lock<std::mutex> lk(qm_);
+                auto busy = [&] { for (auto & S : S_) if (S.job) return true; return false; };
+                qcv_.wait(lk, [&] { return stop_ || !q_.empty() || busy(); });
+                if (stop_) return;
+                while (!q_.empty()) {
+                    int best = -1; size_t bl = 0;
+                    for (int s = 0; s < (int) S_.size(); ++s) {
+                        if (S_[s].job) continue;
+                        size_t L = 0;
+                        const auto & c = S_[s].cur; const auto & T = q_.front()->T;
+                        while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
+                        if (best < 0 || L > bl || (L == bl && S_[s].used < S_[best].used)) { best = s; bl = L; }
+                    }
+                    if (best < 0) break;
+                    S_[best].job = q_.front(); q_.pop_front();
+                    started.push_back(best);
+                }
+            }
+            for (int s : started) {
+                try { start(s); }
+                catch (const std::exception & e) {
+                    S_[s].job->err = e.what(); S_[s].done = true; S_[s].cur.clear();
+                    m_->use_slot(s); m_->reset();
+                }
+            }
+            std::vector<int> act;
+            for (int s = 0; s < (int) S_.size(); ++s) {
+                if (S_[s].job && S_[s].done) finish(s);
+                else if (S_[s].job) act.push_back(s);
+            }
+            if (act.empty()) continue;
+            try { step(act); }
+            catch (const std::exception & e) {
+                for (int s : act) { S_[s].job->err = e.what(); S_[s].done = true; S_[s].cur.clear(); m_->use_slot(s); m_->reset(); }
+            }
+            for (int s : act) if (S_[s].job && S_[s].done) finish(s);
+        }
+    }
+
+    GGUFFile f_;
+    ModelConfig mc_;
+    std::unique_ptr<Inkling> m_;
+    std::vector<Slot> S_;
+    int n_ctx_;
+    uint64_t tick_ = 0;
+    std::mutex qm_;
+    std::condition_variable qcv_;
+    std::deque<std::shared_ptr<Job>> q_;
+    bool stop_ = false;
+    std::thread th_;
+};
+
 // GET /metrics (Prometheus text). llama.cpp's metric names where one exists, so dashboards made for llama-server
 // work; ruby_* otherwise. Token and time counters grow when a request finishes.
 struct Metrics {
@@ -1175,11 +1478,13 @@ int main(int argc, char ** argv) {
         arch = mc.arch;
         if (arch != Arch::QWEN35 && arch != Arch::INKLING) throw std::runtime_error("unsupported architecture");
         if (arch == Arch::INKLING) {
-            if (n_slots > 1) throw std::runtime_error("Inkling: no --slots > 1");
+            if (!mmproj.empty()) throw std::runtime_error("Inkling: no --mmproj");
+            if (n_slots > 8) { fprintf(stderr, "g9-server: Inkling: --slots 8 at most\n"); n_slots = 8; }
             if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
             mtp_d = 0;
-            n_ctx = fit_ctx(fit_ink(ff, mc.ink, getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch, 4, kv_q8),
-                            n_ctx, ctx_given, 1, argv[1]);
+            n_ctx = fit_ctx(fit_ink(ff, mc.ink, getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch,
+                                    n_slots > 1 ? std::max(1, 4 / n_slots) : 4, kv_q8),
+                            n_ctx, ctx_given, n_slots, argv[1]);
         }
         if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && !bmax_given) bmax = n_slots;   // Qwen4 batches all its slots (up to 8)
         if (mc.arch == Arch::QWEN35) {   // the MTP head (built-in, --mtp-file, or a matching mtp-*.gguf next to the model)
@@ -1196,7 +1501,8 @@ int main(int argc, char ** argv) {
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     std::unique_ptr<GenEngine> engp;
     try {
-        if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8);
+        if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots);
+        else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8);
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;

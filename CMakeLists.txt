@@ -89,6 +89,7 @@ g9_tool(g9-mvtest)
 g9_tool(g9-dqtest)
 g9_tool(g9-kld llama-common)
 g9_tool(g9-gen g9text)
+g9_tool(g9-inkbatch-test g9text)   # Inkling slots: decode_batch vs solo decode, batch speed
 g9_tool(g9-lab g9text)   # live kernel-swap bench (interposes hipLaunchKernel in this binary only; scripts/lab.sh)
 if (TARGET g9-lab)
     target_link_libraries(g9-lab PRIVATE ${CMAKE_DL_LIBS})

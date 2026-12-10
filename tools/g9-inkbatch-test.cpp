@@ -1,0 +1,155 @@
+// g9-inkbatch-test MODEL.gguf [--slots S] [-n N] [--ctx C] [--speed-only]: Inkling slots and decode_batch on the GPU.
+// 1. identity: S chat prompts, each greedy N tokens alone on its own slot (decode); then the same prompts again with
+//    every step a decode_batch of all S slots, fed the solo run's tokens (teacher-forced, so positions match): per step
+//    and slot KL(solo || batch) of the softmax, top-1 agreement, max |logit diff|. Then a free greedy batched run: the
+//    first token where each slot's text leaves its solo text (none: identical).
+// 2. speed: greedy (device top-1) at B = 1 (the single decode), 2, 4, .. S slots: aggregate and per-slot tok/s.
+#include "gguf_file.h"
+#include "config.h"
+#include "inkling.h"
+#include "text.h"
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <hip/hip_runtime.h>
+
+using namespace g9;
+using clk = std::chrono::steady_clock;
+
+static int amax(const std::vector<float> & v) {
+    int b = 0;
+    for (int i = 1; i < (int) v.size(); ++i) if (v[i] > v[b]) b = i;
+    return b;
+}
+static double kl(const std::vector<float> & p, const std::vector<float> & q) {   // KL(softmax p || softmax q)
+    double mp = -1e30, mq = -1e30;
+    for (size_t i = 0; i < p.size(); ++i) { mp = std::max(mp, (double) p[i]); mq = std::max(mq, (double) q[i]); }
+    double zp = 0, zq = 0;
+    for (size_t i = 0; i < p.size(); ++i) { zp += std::exp(p[i] - mp); zq += std::exp(q[i] - mq); }
+    const double lp = mp + std::log(zp), lq = mq + std::log(zq);
+    double k = 0;
+    for (size_t i = 0; i < p.size(); ++i) { const double a = p[i] - lp; k += std::exp(a) * (a - (q[i] - lq)); }
+    return k;
+}
+
+int main(int argc, char ** argv) {
+    if (argc < 2) { fprintf(stderr, "usage: g9-inkbatch-test MODEL.gguf [--slots S] [-n N] [--ctx C] [--speed-only]\n"); return 1; }
+    int S = 4, N = 64, ctx = 4096;
+    bool speed_only = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--slots") S = atoi(argv[++i]);
+        else if (a == "-n") N = atoi(argv[++i]);
+        else if (a == "--ctx") ctx = atoi(argv[++i]);
+        else if (a == "--speed-only") speed_only = true;
+    }
+    const char * Q[8] = {"Write a haiku about the sea.", "Explain how a hash map works, briefly.", "List three prime numbers above 100.",
+                         "What is the capital of Australia, and why not Sydney?", "Translate 'good morning' into French and German.",
+                         "Give a one-line Python function that reverses a string.", "Describe the colour blue to someone who cannot see.",
+                         "Why is the sky dark at night?"};
+    Text tx(argv[1]);
+    GGUFFile f;
+    f.open(argv[1]);
+    ModelConfig mc = load_config(f);
+    if (mc.arch != Arch::INKLING) { fprintf(stderr, "not an Inkling model\n"); return 1; }
+    InkOptions io; io.n_ctx = ctx; io.n_slots = S;
+    Inkling m(f, mc.ink, io);
+    S = m.n_slots();
+    const int V = m.n_vocab();
+    std::vector<std::vector<int32_t>> P(S);
+    for (int s = 0; s < S; ++s) P[s] = tx.chat_tokens({{"user", Q[s % 8]}}, true, false, nullptr);
+    auto prefill = [&](int s) {
+        m.use_slot(s); m.reset();
+        const auto & T = P[s];
+        for (size_t a = 0; a < T.size();) { const int k = std::min((int) (T.size() - a), m.n_ubatch()); m.forward(&T[a], k, false); a += k; }
+    };
+    int fails = 0;
+    if (!speed_only) {
+        // solo
+        std::vector<std::vector<int32_t>> tok(S);
+        std::vector<std::vector<std::vector<float>>> lg(S);
+        std::vector<float> row(V);
+        for (int s = 0; s < S; ++s) {
+            prefill(s);
+            m.logits_to_host(row.data());
+            for (int i = 0; i < N; ++i) {
+                const int y = amax(row);
+                tok[s].push_back(y);
+                m.decode(y);
+                m.logits_to_host(row.data());
+                lg[s].push_back(row);
+            }
+        }
+        // teacher-forced batch: step i feeds tok[s][i] to every slot (the solo run's logits lg[s][i] follow it)
+        for (int s = 0; s < S; ++s) prefill(s);
+        std::vector<int> sl(S), tk(S);
+        for (int s = 0; s < S; ++s) sl[s] = s;
+        double ksum = 0, kmax = 0, dmax = 0;
+        int agree = 0, tot = 0;
+        for (int i = 0; i < N; ++i) {
+            for (int s = 0; s < S; ++s) tk[s] = tok[s][i];
+            m.decode_batch(sl.data(), tk.data(), S);
+            for (int s = 0; s < S; ++s) {
+                m.logits_to_host(row.data(), s);
+                const double k = kl(lg[s][i], row);
+                ksum += k; kmax = std::max(kmax, k);
+                for (int v = 0; v < V; ++v) dmax = std::max(dmax, (double) std::fabs(row[v] - lg[s][i][v]));
+                agree += amax(row) == amax(lg[s][i]); ++tot;
+            }
+        }
+        printf("teacher-forced batch of %d vs solo, %d steps: mean KL %.3g, max KL %.3g, top-1 same %d / %d, max |logit diff| %.4g\n", S, N,
+               ksum / tot, kmax, agree, tot, dmax);
+        for (int s = 0; s < S; ++s) if (m.n_past_of(s) != (int) P[s].size() + N) { printf("FAIL slot %d n_past %d\n", s, m.n_past_of(s)); ++fails; }
+        // free greedy batch
+        for (int s = 0; s < S; ++s) prefill(s);
+        std::vector<int32_t> ids(S); std::vector<float> vals(S);
+        std::vector<std::vector<int32_t>> bt(S);
+        for (int s = 0; s < S; ++s) tk[s] = tok[s][0];
+        for (int i = 0; i < N; ++i) {
+            for (int s = 0; s < S; ++s) bt[s].push_back(tk[s]);
+            if (i + 1 == N) break;
+            m.decode_batch(sl.data(), tk.data(), S);
+            m.topk_rows(S, 1, ids.data(), vals.data());
+            for (int s = 0; s < S; ++s) tk[s] = ids[s];
+        }
+        for (int s = 0; s < S; ++s) {
+            int d = -1;
+            for (int i = 0; i < N; ++i) if (bt[s][i] != tok[s][i]) { d = i; break; }
+            std::string a, b;
+            for (int i = 0; i < N; ++i) { a += tx.piece(tok[s][i]); b += tx.piece(bt[s][i]); }
+            if (d < 0) printf("slot %d: free greedy batch text IDENTICAL to solo (%d tokens, %zu bytes)\n", s, N, a.size());
+            else printf("slot %d: free greedy batch leaves solo at token %d of %d\n", s, d, N);
+        }
+        // B = 1 through decode_batch is the single decode: bit-identical
+        prefill(0);
+        m.logits_to_host(row.data());
+        { int s0 = 0, y = tok[0][0]; m.decode_batch(&s0, &y, 1); std::vector<float> r1(V); m.logits_to_host(r1.data());
+          const bool same = memcmp(r1.data(), lg[0][0].data(), (size_t) V * 4) == 0;
+          printf("decode_batch B=1 vs decode: %s\n", same ? "bit-identical" : "DIFFERS");
+          if (!same) ++fails; }
+    }
+    // speed: greedy, device top-1, B columns
+    const int NS = std::max(N, 128);
+    for (int B : {1, 2, 4, 8}) {
+        if (B > S) break;
+        for (int s = 0; s < B; ++s) prefill(s);
+        std::vector<int> sl(B), tk(B);
+        std::vector<int32_t> ids(B); std::vector<float> vals(B);
+        for (int s = 0; s < B; ++s) { sl[s] = s; tk[s] = 1000 + 37 * s; }
+        for (int w = 0; w < 4; ++w) { m.decode_batch(sl.data(), tk.data(), B); m.topk_rows(B, 1, ids.data(), vals.data()); }   // warm (graph capture)
+        G9_CK(hipDeviceSynchronize());
+        const auto t0 = clk::now();
+        for (int i = 0; i < NS; ++i) {
+            m.decode_batch(sl.data(), tk.data(), B);
+            if (B == 1) m.topk_to_host(1, ids.data(), vals.data()); else m.topk_rows(B, 1, ids.data(), vals.data());
+            for (int s = 0; s < B; ++s) tk[s] = ids[s];
+        }
+        const double dt = std::chrono::duration<double>(clk::now() - t0).count();
+        printf("speed B=%d: %d steps %.3f s, %.1f tok/s aggregate, %.1f tok/s a slot\n", B, NS, dt, B * NS / dt, NS / dt);
+    }
+    printf("%s\n", fails ? "FAIL" : "done");
+    return fails ? 1 : 0;
+}
