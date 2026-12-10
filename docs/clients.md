@@ -86,4 +86,6 @@ What the server supports:
 | `n` > 1 | Not supported |
 | `/v1/completions` (legacy text completion) | Not supported: use chat completions |
 
+**Sampling defaults.** A request that leaves out `temperature`, `top_p`, `top_k` or `min_p` gets Qwen's recommended values (0.6 / 0.95 / 20 / 0). To change them for every request that doesn't send its own, set server-wide defaults on the container, for example `ARGS="--top-k 40 --min-p 0.05"` (llama-server's defaults); a value a request sends still wins. Qwen4-35B-A3B at 4-bit sometimes switches language for a word in non-English replies (in German: a Chinese or Russian word in about 1 short answer in 15 at temperature 0.7, measured). Upstream llama.cpp does the same with the same file, and `min_p` 0.05 does not remove it: these are likely words to the model, not sampling noise.
+
 Each response also carries a `timings` object (prompt and decode speed, MTP drafts accepted a cycle).
