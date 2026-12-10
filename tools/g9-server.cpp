@@ -1001,6 +1001,8 @@ int main(int argc, char ** argv) {
     float gap_arg = -1;
     bool think_default = true, kv_q8 = false, ctx_given = false, bmax_given = false;
     SamplerParams sp_def;   // --temp ... --repeat-last-n: what a request gets for the fields it leaves out
+    sp_def.min_p = 0.05f;   // Qwen's 0 let a rare stray token from another script into non-English replies (issue 22:
+                            // a CJK character in German text at T 0.7); llama-server's default. --min-p 0 restores it
     g9rag::Rag rag;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
