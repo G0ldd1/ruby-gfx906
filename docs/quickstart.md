@@ -106,7 +106,7 @@ Set these with `-e NAME=value` on `docker run`:
 | `MTP` | auto | MTP draft depth (0 = off). `auto`: the depth an MTP head file next to the model recommends (Qwen4-35B-A3B: 3, see [mtp-head.md](mtp-head.md)), else 1, which is fastest for chat with a built-in head (2 for code). Files without an MTP head turn it off. |
 | `KV` | f16 | `q8_0` halves the KV cache: about twice the context and faster decoding in long chats. Recommended on 16 GB cards and for long chats |
 | `MMPROJ` | none | Vision projector GGUF in `/models` (e.g. `mmproj-Qwen3.8-27B-BF16.gguf`) to accept images |
-| `SLOTS` | 1 | Requests decoded at the same time (`--slots`): Qwen4-35B-A3B up to 8 (MTP off above 1), Qwen3.8-27B up to 4; Inkling one at a time |
+| `SLOTS` | 1 | Requests decoded at the same time (`--slots`): Qwen4-35B-A3B up to 8, Qwen3.8-27B up to 4; Inkling one at a time. MTP runs while a request is alone on the server and turns off while requests share the slots. Agent frameworks: give each concurrent agent its own slot, or the agents evict each other's prompt cache and re-prefill it every step |
 | `PORT` | 8080 | Port inside the container |
 | `API_KEY` | none | Require `Authorization: Bearer <key>`. Set one if the port is reachable from other machines. |
 | `ALIAS` | file name | Model name shown on `/v1/models` |
