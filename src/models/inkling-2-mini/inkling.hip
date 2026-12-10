@@ -1424,8 +1424,8 @@ __device__ __forceinline__ void am_block(float & v, int & id, float * sv, int * 
 // k_softcap of one logits row, and its argmax over the first nv values: the last block to finish writes dst[0] = the
 // token, dst[1] = the position after this forward (*dpos + 1 inside the decode graph, else pos_lit)
 __global__ void __launch_bounds__(256) k_softcap_am(float * __restrict__ x, int n, int nv, float cap, float * __restrict__ pv,
-                                                    int * __restrict__ pi, unsigned * __restrict__ cnt, int * __restrict__ dst,
-                                                    const int * __restrict__ dpos, int pos_lit) {
+                                                    int * __restrict__ pi, unsigned * __restrict__ cnt, int * dst,
+                                                    const int * dpos, int pos_lit) {
     __shared__ float sv[4];
     __shared__ int si[4];
     __shared__ bool slast;
@@ -1444,11 +1444,8 @@ __global__ void __launch_bounds__(256) k_softcap_am(float * __restrict__ x, int 
     v = -INFINITY; id = 0x7fffffff;
     for (int b = threadIdx.x; b < (int) gridDim.x; b += 256) am_take(v, id, pv[b], pi[b]);
     am_block(v, id, sv, si);
-    if (threadIdx.x == 0) { dst[0] = id; dst[1] = dpos ? *dpos + 1 : pos_lit; *cnt = 0u; }
+    if (threadIdx.x == 0) { const int np = dpos ? *dpos + 1 : pos_lit; dst[0] = id; dst[1] = np; dst[2] = np + 1; *cnt = 0u; }
 }
-// the decode graph's input from the host, as kernel arguments: an 8-byte host-to-device copy into dst is not ordered
-// before the graph's first kernel on ROCm (g9-kld, chain on: mean KLD 0.026 vs 0.0058 with a sync after the copy)
-__global__ void k_set_tok(int * __restrict__ dst, int tok, int pos) { dst[0] = tok; dst[1] = pos; }
 // the decode graph's input from the device: out[0 .. E) = the q8_0 embedding row of st[0] (d * q, ggml's to_float),
 // out[E] = st[1] (the position, int bits)
 __global__ void k_embed_q8(const uint8_t * __restrict__ emb, int64_t rb, const int * __restrict__ st, float * __restrict__ out, int E) {
@@ -1461,6 +1458,12 @@ __global__ void k_embed_q8(const uint8_t * __restrict__ emb, int64_t rb, const i
 }
 
 } // namespace
+
+// decode steps as graphs (dgraph.h): G9_GRAPH (all engines) and G9_INK_GRAPH (this one), default on; G9_INK_CHECK off
+static bool ink_graphs() {
+    static const bool on = DGraphs::enabled() && (!getenv("G9_INK_GRAPH") || atoi(getenv("G9_INK_GRAPH")) != 0) && !getenv("G9_INK_CHECK");
+    return on;
+}
 
 bool inkling_is_mat(const TensorInfo & t) {
     const std::string & n = t.name;
@@ -1555,9 +1558,8 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
         const size_t eb = ggml_row_size(emb_->type, emb_->ne[0]) * emb_->ne[1];
         emb_dev_.alloc(eb);
         G9_CK(hipMemcpy(emb_dev_.p, f.data(*emb_), eb, hipMemcpyHostToDevice));
-        dst_.alloc(64);
+        step_.alloc();
         amp_.alloc((size_t) nb(c.n_vocab) * 8 + 64);
-        G9_CK(hipMemset(dst_.p, 0, 64));
         G9_CK(hipMemset(amp_.p, 0, amp_.n));
         G9_CK(hipHostMalloc((void **) &hst_, (4 + 32) * sizeof(int), hipHostMallocDefault));
         for (auto & e : ev_) G9_CK(hipEventCreateWithFlags(&e, hipEventDisableTiming));
@@ -1566,10 +1568,6 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
 }
 
 Inkling::~Inkling() {
-    for (int i = 0; i < NGRAPH; ++i) {
-        if (gexec_[i]) (void) hipGraphExecDestroy(gexec_[i]);
-        if (graph_[i]) (void) hipGraphDestroy(graph_[i]);
-    }
     for (auto & e : ev_) if (e) (void) hipEventDestroy(e);
     if (hst_) (void) hipHostFree(hst_);
     if (tkh_) (void) hipHostFree(tkh_);
@@ -2079,10 +2077,12 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
     const int E = c.n_embd;
     if (nt < 1 || nt > T_) throw std::runtime_error("inkling: forward of 1 .. n_ubatch tokens");
     if (n_past_ + nt > o_.n_ctx) throw std::runtime_error("inkling: context full");
-    // decode: one graph launch (captured on the first decode). G9_INK_GRAPH=0: the kernels one by one (A/B)
-    static const bool use_graph = (!getenv("G9_INK_GRAPH") || atoi(getenv("G9_INK_GRAPH")) != 0) && !getenv("G9_INK_CHECK");
-    if (nt == 1 && !all && use_graph && chain_) {   // the graph embeds on the device: only {token, position} goes up
-        k_set_tok<<<1, 1, 0, st_>>>((int *) dst_.p, toks[0], n_past_);
+    // decode: one graph launch (dgraph.h, captured on the first decode of each variant). G9_GRAPH=0 (all engines) or
+    // G9_INK_GRAPH=0: the kernels one by one (A/B)
+    const bool use_graph = ink_graphs();
+    if (nt == 1 && !all && chain_) {   // the step embeds on the device: only {token, position} goes up (DStepBuf::set:
+        // a kernel; an 8-byte host-to-device copy is not ordered before the replay's first kernel on ROCm)
+        step_.set(st_, 0, toks[0], n_past_);
         launch_decode();
         n_past_ += 1;
         nt_ = 1;
@@ -2099,15 +2099,9 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
         std::memcpy(hrow_.data() + E, &n_past_, sizeof(int));
         G9_CK(hipMemcpyAsync(stg_.p, hrow_.data(), (size_t) (E + 1) * 4, hipMemcpyHostToDevice, st_));
         const int gi = dsl_ ? 2 : asplit_ ? 1 : 0;
-        if (!gexec_[gi]) {
-            dpos_ = (const int *) (stg_.as<float>() + E);
-            G9_CK(hipStreamBeginCapture(st_, hipStreamCaptureModeRelaxed));
-            run(stg_.as<float>(), 1, false);
-            G9_CK(hipStreamEndCapture(st_, &graph_[gi]));
-            dpos_ = nullptr;
-            G9_CK(hipGraphInstantiate(&gexec_[gi], graph_[gi], nullptr, nullptr, 0));
-        }
-        G9_CK(hipGraphLaunch(gexec_[gi], st_));
+        dpos_ = (const int *) (stg_.as<float>() + E);
+        dg_.launch(DGraphs::key(1, gi), st_, [&] { run(stg_.as<float>(), 1, false); });
+        dpos_ = nullptr;
     } else {
         G9_CK(hipMemcpyAsync(inp_.p, hrow_.data(), (size_t) nt * E * 4, hipMemcpyHostToDevice, st_));
         run(inp_.as<float>(), nt, all);
@@ -2124,17 +2118,15 @@ void Inkling::launch_decode() {
     asplit_ = att_sp_ > 1 && n_past_ + 1 > att_smin_;
     dsl_ = da && kvq_ == 0 && c.head_dim == 128 && n_past_ + 1 > damin;
     const int gi = dsl_ ? 2 : asplit_ ? 1 : 0;
-    if (!gexec_[gi]) {
-        dpos_ = (const int *) (stg_.as<float>() + c.n_embd);
-        G9_CK(hipStreamBeginCapture(st_, hipStreamCaptureModeRelaxed));
+    auto step = [&] {   // the whole step: embed step_'s token, the layers, the argmax into step_ (next token, position)
         k_embed_q8<<<1, 256, 0, st_>>>((const uint8_t *) emb_dev_.p, (int64_t) ggml_row_size(emb_->type, emb_->ne[0]),
-                                       (const int *) dst_.p, stg_.as<float>(), c.n_embd);
+                                       step_.tok(), stg_.as<float>(), c.n_embd);
         run(stg_.as<float>(), 1, false);
-        G9_CK(hipStreamEndCapture(st_, &graph_[gi]));
-        dpos_ = nullptr;
-        G9_CK(hipGraphInstantiate(&gexec_[gi], graph_[gi], nullptr, nullptr, 0));
-    }
-    G9_CK(hipGraphLaunch(gexec_[gi], st_));
+    };
+    dpos_ = step_.pos();   // the position from the step struct
+    if (ink_graphs()) dg_.launch(DGraphs::key(1, 8 + gi), st_, step);
+    else step();
+    dpos_ = nullptr;
 }
 
 void Inkling::decode_next() {
@@ -2147,7 +2139,7 @@ void Inkling::decode_next() {
 }
 
 void Inkling::argmax_async(int slot) {
-    G9_CK(hipMemcpyAsync(hst_ + (slot & 3), dst_.p, 4, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipMemcpyAsync(hst_ + (slot & 3), step_.tok(), 4, hipMemcpyDeviceToHost, st_));
     G9_CK(hipEventRecord(ev_[slot & 3], st_));
 }
 
@@ -2229,7 +2221,7 @@ void Inkling::run(const float * in, int nt, bool all) {
         float * pv = amp_.as<float>();
         int * pi = (int *) (pv + nb(c.n_vocab));
         k_softcap_am<<<nb(c.n_vocab), 256, 0, st_>>>(logit_.as<float>(), c.n_vocab, c.n_vocab_unpadded, c.softcap, pv, pi,
-                                                    (unsigned *) (pi + nb(c.n_vocab)), (int *) dst_.p, dpos_, n_past_ + nt);
+                                                    (unsigned *) (pi + nb(c.n_vocab)), step_.tok(), dpos_, n_past_ + nt);
     } else
         k_softcap<<<nb((int64_t) nt_ * c.n_vocab), 256, 0, st_>>>(logit_.as<float>(), (int64_t) nt_ * c.n_vocab, c.softcap);
     flush();

@@ -10,6 +10,7 @@
 #include "ckpt.h"
 #include <vector>
 #include "config.h"
+#include "dgraph.h"
 #include "gguf_file.h"
 #include "model.h"
 
@@ -151,15 +152,15 @@ private:
     bool convf_ = !getenv("G9_INK_CONVF") || atoi(getenv("G9_INK_CONVF")) != 0;
     // [0]: unsplit attention, [1]: split (decode past G9_ATT_SMIN keys), each captured when first needed
     static constexpr int NGRAPH = 3;   // 0 / 1: k_attn unsplit / split; 2: k_attn_dec
-    // greedy chain: emb_dev_ the q8_0 embedding, dst_ {token, position} the next decode embeds (written by the last
+    // greedy chain: emb_dev_ the q8_0 embedding, step_ slot 0 {token, position} the next decode embeds (written by the last
     // forward's argmax, or from the host), amp_ the argmax partials and their counter, hst_ pinned token slots
     bool chain_ = false;
-    DevBuf emb_dev_, dst_, amp_;
+    DevBuf emb_dev_, amp_;
+    DStepBuf step_;   // the decode step's per-token values (slot 0: {token, position}, written by the host or the argmax)
     int * hst_ = nullptr;      // [4] tokens read back, [16][2] staged {token, position} from the host (a ring)
     int hin_ = 0;
     hipEvent_t ev_[4] = {};
-    hipGraph_t graph_[NGRAPH] = {};
-    hipGraphExec_t gexec_[NGRAPH] = {};
+    DGraphs dg_;   // the decode step graphs: key (1, attention variant (+ 8: the chain's step, which embeds on the device))
 };
 
 } // namespace g9
