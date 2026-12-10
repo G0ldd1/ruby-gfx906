@@ -915,7 +915,13 @@ public:
             Sampler smp(r.sp, m.n_vocab());
             if (r.grammar) smp.set_tool_grammar(*tx, *r.grammar);   // response_format (a lazy grammar from <|content_text|>)
             std::vector<float> lg(m.n_vocab());
-            m.logits_to_host(lg.data());
+            // sampling with top_k <= 64 (no grammar, logprobs or forced tool block): the device top-K, K values to the
+            // host (the same token as the sampler over all logits). G9_INK_TOPK=0: the full row (A/B)
+            static const bool topk_env = !getenv("G9_INK_TOPK") || atoi(getenv("G9_INK_TOPK")) != 0;
+            const int tkK = topk_env && !r.grammar && r.logprobs < 0 && r.ink_call < 0 ? smp.topk_needed() : 0;
+            int32_t tki[64]; float tkv[64];
+            auto fetch = [&] { if (tkK > 0) m.topk_to_host(tkK, tki, tkv); else m.logits_to_host(lg.data()); };
+            fetch();
             auto t1 = clk::now();
             out.t_prompt = std::chrono::duration<double>(t1 - t0).count();
             const int max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
@@ -938,7 +944,7 @@ public:
                     if (launched < max_new) { m.decode_next(); m.argmax_async(read & 1); ++launched; }
                     ++read; got.push_back(y);
                 } else
-                    y = smp.sample(lg.data());
+                    y = tkK > 0 ? smp.sample_topk(tki, tkv, tkK) : smp.sample(lg.data());
                 if (r.ink_call >= 0 && (y == r.ink_text || (y == r.ink_think && thought))) y = r.ink_call;
                 if (y == r.ink_think) thought = true;
                 if (!smp.allowed(y)) {   // the grammar refuses it: the sampler's pick among the allowed tokens
@@ -972,7 +978,7 @@ public:
                 if (chain) continue;   // decoded already (cur_ below)
                 m.decode(y);
                 cur_.push_back(y);
-                m.logits_to_host(lg.data());
+                fetch();
             }
             if (chain) {   // the tokens the queued decodes fed: 0 .. launched - 1 (one may not be read yet)
                 G9_CK(hipStreamSynchronize(m.stream()));

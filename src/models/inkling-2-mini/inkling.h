@@ -51,6 +51,8 @@ public:
     // copy to a pinned slot (0 .. 3) after the last forward; argmax_wait(slot) waits for it.
     bool chain_ok() const { return chain_; }
     void decode_next();
+    // the K (1 .. 64) largest logits of the last forward's last row, sorted, ties to the lower id (Qwen35's k_topk)
+    void topk_to_host(int K, int32_t * ids, float * vals);
     void argmax_async(int slot);
     int argmax_wait(int slot);
     int n_vocab_padded() const { return c_.n_vocab; }
@@ -112,6 +114,8 @@ private:
     // more than G9_ATT_SMIN keys (default 2048), the last block to finish merges; fewer keys: one block a head, the
     // unsplit path (bit-identical). G9_ATT_SPLIT=1: off (A/B).
     DevBuf apart_, acnt_;
+    DevBuf tkv_, tki_;         // topk_to_host candidates
+    float * tkh_ = nullptr;    // pinned: values at 0, ids at 64
     int att_sp_ = getenv("G9_ATT_SPLIT") ? atoi(getenv("G9_ATT_SPLIT")) : 8;
     int att_smin_ = getenv("G9_ATT_SMIN") ? atoi(getenv("G9_ATT_SMIN")) : 2048;
     bool asplit_ = false;

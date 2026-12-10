@@ -1367,6 +1367,46 @@ __global__ void k_softcap(float * __restrict__ x, int64_t n, float cap) {
 
 inline unsigned nb(int64_t n) { return (unsigned) ((n + 255) / 256); }
 
+// top-K, two passes (Qwen35's k_topk): blocks of 1024 threads x P values in registers, K rounds of a block argmax
+// (ties: the lower id), the winner knocked out each round
+template <int P>
+__global__ void __launch_bounds__(1024) k_topk(const float * __restrict__ x, const int * __restrict__ xi, int n, int K,
+                                               float * __restrict__ ov, int * __restrict__ oi) {
+    __shared__ float rv[16]; __shared__ int ri[16]; __shared__ int win;
+    const int t = threadIdx.x, base = blockIdx.x * 1024 * P;
+    float v[P]; int id[P];
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        const int i = base + p * 1024 + t;
+        v[p] = i < n ? x[i] : -INFINITY; id[p] = i < n ? (xi ? xi[i] : i) : 0x7fffffff;
+    }
+    for (int k = 0; k < K; ++k) {
+        float bv = v[0]; int bi = id[0];
+#pragma unroll
+        for (int p = 1; p < P; ++p) if (v[p] > bv || (v[p] == bv && id[p] < bi)) { bv = v[p]; bi = id[p]; }
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) {
+            const float a = __shfl_xor(bv, o, 64); const int ai = __shfl_xor(bi, o, 64);
+            if (a > bv || (a == bv && ai < bi)) { bv = a; bi = ai; }
+        }
+        if ((t & 63) == 0) { rv[t >> 6] = bv; ri[t >> 6] = bi; }
+        __syncthreads();
+        if (t < 64) {
+            bv = t < 16 ? rv[t] : -INFINITY; bi = t < 16 ? ri[t] : 0x7fffffff;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) {
+                const float a = __shfl_xor(bv, o, 64); const int ai = __shfl_xor(bi, o, 64);
+                if (a > bv || (a == bv && ai < bi)) { bv = a; bi = ai; }
+            }
+            if (t == 0) { ov[blockIdx.x * K + k] = bv; oi[blockIdx.x * K + k] = bi; win = bi; }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int p = 0; p < P; ++p) if (id[p] == win) v[p] = -INFINITY;
+        __syncthreads();
+    }
+}
+
 // greedy chain: the larger (value, index), the lower index among equal values (llama.cpp's greedy: first maximum)
 __device__ __forceinline__ void am_take(float & v, int & id, float v2, int id2) {
     if (v2 > v || (v2 == v && id2 < id)) { v = v2; id = id2; }
@@ -1529,6 +1569,7 @@ Inkling::~Inkling() {
     }
     for (auto & e : ev_) if (e) (void) hipEventDestroy(e);
     if (hst_) (void) hipHostFree(hst_);
+    if (tkh_) (void) hipHostFree(tkh_);
     if (st_) (void) hipStreamDestroy(st_);
 }
 
@@ -2088,6 +2129,25 @@ void Inkling::decode_next() {
 void Inkling::argmax_async(int slot) {
     G9_CK(hipMemcpyAsync(hst_ + (slot & 3), dst_.p, 4, hipMemcpyDeviceToHost, st_));
     G9_CK(hipEventRecord(ev_[slot & 3], st_));
+}
+
+void Inkling::topk_to_host(int K, int32_t * ids, float * vals) {
+    if (K < 1 || K > 64) throw std::runtime_error("inkling: top-k 1 .. 64");
+    const int n = c_.n_vocab_unpadded, nb = (n + 4095) / 4096, m = nb * K;
+    if (!tkh_) {
+        tkv_.alloc((size_t) 2 * nb * 64 * 4 + 1024); tki_.alloc((size_t) 2 * nb * 64 * 4 + 1024);
+        G9_CK(hipHostMalloc((void **) &tkh_, 128 * 4, hipHostMallocDefault));
+    }
+    const float * src = logit_.as<float>() + (size_t) (all_ ? nt_ - 1 : 0) * c_.n_vocab;
+    float * cv = tkv_.as<float>(); int * ci = (int *) tki_.p;
+    k_topk<4><<<nb, 1024, 0, st_>>>(src, nullptr, n, K, cv, ci);
+    float * fv = cv + m; int * fi = ci + m;
+    if (m <= 4096) k_topk<4><<<1, 1024, 0, st_>>>(cv, ci, m, K, fv, fi);
+    else k_topk<16><<<1, 1024, 0, st_>>>(cv, ci, m, K, fv, fi);
+    G9_CK(hipMemcpyAsync(tkh_, fv, K * 4, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipMemcpyAsync(tkh_ + 64, fi, K * 4, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipStreamSynchronize(st_));
+    memcpy(vals, tkh_, (size_t) K * 4); memcpy(ids, tkh_ + 64, (size_t) K * 4);
 }
 
 int Inkling::argmax_wait(int slot) {
