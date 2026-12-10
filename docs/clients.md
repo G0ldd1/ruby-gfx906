@@ -77,7 +77,7 @@ What the server supports:
 | `stream`, `stream_options.include_usage` | Yes |
 | Thinking | On by default. `reasoning_content` in responses and stream deltas. Turn it off per request with `"chat_template_kwargs": {"enable_thinking": false}`, or for the whole server with `--no-think`. |
 | Tool calls (`tools`, `tool_choice`, streamed or not, tool results sent back) | Yes |
-| `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Yes (defaults 0.6 / 0.95 / 20 / 0.05) |
+| `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Yes (defaults 0.6 / 0.95 / 20 / 0) |
 | `max_tokens`, `max_completion_tokens`, `stop` | Yes |
 | Images (`image_url` content parts, data URLs) | Yes, when the server is started with `--mmproj` |
 | Fields sent as `null`, and fields Ruby doesn't use (`n`, `user`, `logit_bias`, penalties, `metadata`) | Ignored safely |
@@ -86,6 +86,6 @@ What the server supports:
 | `n` > 1 | Not supported |
 | `/v1/completions` (legacy text completion) | Not supported: use chat completions |
 
-**Sampling defaults.** A request that leaves out `temperature`, `top_p`, `top_k` or `min_p` gets Qwen's recommended values (0.6 / 0.95 / 20) and `min_p` 0.05, llama-server's default. With `min_p` 0, an occasional stray token from another language can slip into non-English output (seen in German: a single Chinese character mid-sentence). Change the server-wide defaults with `ARGS`, for example `ARGS="--min-p 0 --top-k 40"`; a value a request sends still wins.
+**Sampling defaults.** A request that leaves out `temperature`, `top_p`, `top_k` or `min_p` gets Qwen's recommended values (0.6 / 0.95 / 20 / 0). Without `min_p`, an occasional stray token from another language can slip into non-English output (seen in German: a single Chinese character mid-sentence). If your client doesn't send these fields, set server-wide defaults instead, for example `ARGS="--top-k 40 --min-p 0.05"` on the container (llama-server's defaults); a value a request sends still wins.
 
 Each response also carries a `timings` object (prompt and decode speed, MTP drafts accepted a cycle).
