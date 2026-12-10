@@ -1944,20 +1944,13 @@ void Inkling::layer(int vi, const float * const * msgs) {
     const DevMat * qW[4] = {&M(p + "attn_q.weight"), &M(p + "attn_gate.weight"), &M(p + "attn_k.weight"), &M(p + "attn_v.weight")};
     const void * qY[4] = {qq, qq, qk, qv};
     float * qO[4] = {q, gate_.as<float>(), kc_.as<float>(), vc_.as<float>()};
-    if (!(fz && quad && mv_q8_quad(qW, qY, qO, st_))) {
-        if (!(fz && mv_q8_pair(M(p + "attn_q.weight"), qq, q, M(p + "attn_gate.weight"), qq, gate_.as<float>(), st_))) {
-            mvq(M(p + "attn_q.weight"), xq, qq, q);
-            mvq(M(p + "attn_gate.weight"), xq, qq, gate_.as<float>());
-        }
-        if (!(fz && mv_q8_pair(M(p + "attn_k.weight"), qk, kc_.as<float>(), M(p + "attn_v.weight"), qv, vc_.as<float>(), st_))) {
-            mvq(M(p + "attn_k.weight"), xk, qk, kc_.as<float>());
-            mvq(M(p + "attn_v.weight"), xv, qv, vc_.as<float>());
-        }
-    }
     const float * dk = vs.swa ? nullptr : dk_.as<float>(), * dv = vs.swa ? nullptr : dv_.as<float>();
     static const bool fp32_multi = !getenv("G9_INK_MVMULTI") || atoi(getenv("G9_INK_MVMULTI")) != 0;   // 0: a launch each (A/B)
-    if (T == 1 && E >= 1024 && fp32_multi) {   // the small fp32 projections in one launch
-        MvJobs J{};
+    // G9_INK_QUADF (default 1): the fp32 jobs in the quad launch
+    static const bool quadf = !getenv("G9_INK_QUADF") || atoi(getenv("G9_INK_QUADF")) != 0;
+    F32Jobs J{};
+    J.K = E;
+    {
         auto add = [&](const float * W, int N, const float * x, float * y) {
             J.W[J.nj] = W; J.x[J.nj] = x; J.y[J.nj] = y; J.n0[J.nj + 1] = J.n0[J.nj] + N; ++J.nj;
         };
@@ -1967,7 +1960,26 @@ void Inkling::layer(int vi, const float * const * msgs) {
             add(V(p + "attn_k_conv_proj.weight"), c.l_cache * HK, xk, dk_.as<float>());
             add(V(p + "attn_v_conv_proj.weight"), c.l_cache * HK, xv, dv_.as<float>());
         }
-        k_mv_f32_multi<<<J.n0[J.nj], 256, 0, st_>>>(J, E);
+    }
+    const bool qf = fz && quad && quadf && fp32_multi && E >= 1024;
+    bool fdone = false;
+    if (fz && quad && mv_q8_quad(qW, qY, qO, st_, qf ? &J : nullptr)) fdone = qf;
+    else {
+        if (!(fz && mv_q8_pair(M(p + "attn_q.weight"), qq, q, M(p + "attn_gate.weight"), qq, gate_.as<float>(), st_))) {
+            mvq(M(p + "attn_q.weight"), xq, qq, q);
+            mvq(M(p + "attn_gate.weight"), xq, qq, gate_.as<float>());
+        }
+        if (!(fz && mv_q8_pair(M(p + "attn_k.weight"), qk, kc_.as<float>(), M(p + "attn_v.weight"), qv, vc_.as<float>(), st_))) {
+            mvq(M(p + "attn_k.weight"), xk, qk, kc_.as<float>());
+            mvq(M(p + "attn_v.weight"), xv, qv, vc_.as<float>());
+        }
+    }
+    if (fdone) {
+    } else if (T == 1 && E >= 1024 && fp32_multi) {   // the small fp32 projections in one launch
+        MvJobs Mj{};
+        for (int i = 0; i < J.nj; ++i) { Mj.W[i] = J.W[i]; Mj.x[i] = J.x[i]; Mj.y[i] = J.y[i]; Mj.n0[i + 1] = J.n0[i + 1]; }
+        Mj.nj = J.nj;
+        k_mv_f32_multi<<<Mj.n0[Mj.nj], 256, 0, st_>>>(Mj, E);
     } else {
         mvd(V(p + "attn_rel.weight"), E, H * c.rel_length, xq, rr);
         mvd(V(p + "attn_sink_proj.weight"), E, H, xq, sink_.as<float>());

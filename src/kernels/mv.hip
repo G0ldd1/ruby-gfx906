@@ -604,28 +604,70 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAS
     mv_fast_body<T, 1, 0>(b ? W1 : W0, b ? y1 : y0, 0, b ? o1 : o0, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
 }
 
-struct QuadArgs { const uint8_t * W[4]; const block_q8_1 * y[4]; float * o[4]; int N[4]; int nrg[4]; };
+struct QuadArgs { const uint8_t * W[4]; const block_q8_1 * y[4]; float * o[4]; int N[4]; int nrg[4]; F32Jobs f; };
+// z >= 4: the fp32 jobs, RB = blockDim / 256 rows a block; each row's 256 threads sum as k_mv_f32_multi (thread t:
+// k = t, t + 256, .. in 9-stride batches, one FMA chain; then the wave sums, then the 4 waves in order)
+__device__ __forceinline__ void quad_f32(const F32Jobs & f, int z) {
+    __shared__ float sh[8];
+    const int RB = blockDim.x >> 8, h = threadIdx.x >> 8, t = threadIdx.x & 255, nr = f.n0[f.nj];
+    const int r0 = ((z - 4) * (int) gridDim.x + (int) blockIdx.x) * RB;
+    if (r0 >= nr) return;   // the whole block
+    const int rg = r0 + h;
+    const bool ok = rg < nr;
+    int i = 0;
+    float s = 0.0f;
+    if (ok) {
+        while (i + 1 < f.nj && rg >= f.n0[i + 1]) ++i;
+        const float * __restrict__ w = f.W[i] + (int64_t) (rg - f.n0[i]) * f.K, * __restrict__ x = f.x[i];
+        const int n = f.K;
+        for (int k0 = t; k0 < n; k0 += 9 * 256) {
+            float va[9], vb[9];
+#pragma unroll
+            for (int u = 0; u < 9; ++u) { const int k = k0 + u * 256; va[u] = k < n ? w[k] : 0.0f; vb[u] = k < n ? x[k] : 0.0f; }
+#pragma unroll
+            for (int u = 0; u < 9; ++u) if (k0 + u * 256 < n) s = fmaf(va[u], vb[u], s);   // mv.hip is built without contraction: the FMA of inkling.hip's strided_dot by hand
+        }
+    }
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+    if ((threadIdx.x & 63) == 0) sh[threadIdx.x >> 6] = s;
+    __syncthreads();
+    if (t == 0 && ok) {
+        float a = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) a += sh[4 * h + j];
+        f.y[i][rg - f.n0[i]] = a;
+    }
+}
 template <ggml_type T>
 __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_fast_quad(QuadArgs a, int nsb_full, int rem,
         int W_tail, size_t rg_bytes) {
     const int z = blockIdx.z;
+    if (z >= 4) { quad_f32(a.f, z); return; }
     if ((int) blockIdx.x >= a.nrg[z]) return;   // the whole block: past this matrix's row groups
     mv_fast_body<T, 1, 0>(a.W[z], a.y[z], 0, a.o[z], 0, a.N[z], nsb_full, rem, W_tail, rg_bytes, 0);
 }
 
 template <ggml_type T>
-static bool launch_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s) {
+static bool launch_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s, const F32Jobs * f) {
     if constexpr (Fast<T>::ok) {
         QuadArgs a{};
         int mx = 0;
         const int S = waves_for(W[0]->L);
+        if (f && (64 * S) % 256 != 0) return false;
         for (int i = 0; i < 4; ++i) {
             if (waves_for(W[i]->L) != S) return false;
             a.W[i] = W[i]->mat(0); a.y[i] = (const block_q8_1 *) y[i]; a.o[i] = o[i]; a.N[i] = (int) W[i]->L.N; a.nrg[i] = (int) W[i]->L.n_rg;
             mx = std::max(mx, a.nrg[i]);
         }
         const V4Layout & L = W[0]->L;
-        k_mv_fast_quad<T><<<dim3((unsigned) mx, 1, 4), 64 * S, S * 64 * sizeof(float), s>>>(a, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes);
+        int zf = 0;
+        if (f) {   // the fp32 rows in extra z slices of mx blocks, RB rows a block
+            a.f = *f;
+            const int RB = 64 * S / 256, nfb = (f->n0[f->nj] + RB - 1) / RB;
+            zf = (nfb + mx - 1) / mx;
+        }
+        k_mv_fast_quad<T><<<dim3((unsigned) mx, 1, 4 + zf), 64 * S, S * 64 * sizeof(float), s>>>(a, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes);
         return true;
     }
     return false;
@@ -660,7 +702,7 @@ bool mv_q8_pair(const DevMat & A, const void * ya, float * oa, const DevMat & B,
     }
 }
 
-bool mv_q8_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s) {
+bool mv_q8_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s, const F32Jobs * f) {
     static const bool off = getenv("G9_PAIR") && atoi(getenv("G9_PAIR")) == 0;
     if (off || g_generic) return false;
     const V4Layout & a = W[0]->L;
@@ -671,7 +713,7 @@ bool mv_q8_quad(const DevMat * const W[4], const void * const y[4], float * cons
             return false;
     }
     switch (a.type) {
-#define C(T) case T: return launch_quad<T>(W, y, o, s);
+#define C(T) case T: return launch_quad<T>(W, y, o, s, f);
         C(GGML_TYPE_Q4_0) C(GGML_TYPE_Q4_1) C(GGML_TYPE_Q5_0) C(GGML_TYPE_Q5_1) C(GGML_TYPE_Q8_0) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0)
         C(GGML_TYPE_MXFP4) C(GGML_TYPE_NVFP4) C(GGML_TYPE_Q2_K) C(GGML_TYPE_Q3_K) C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_Q6_K)
         C(GGML_TYPE_IQ2_XXS) C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ3_S) C(GGML_TYPE_IQ1_S)
