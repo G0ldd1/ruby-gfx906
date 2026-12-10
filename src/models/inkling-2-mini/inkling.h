@@ -44,10 +44,15 @@ public:
     // nt <= n_ubatch tokens at n_past ..: device logits, softcapped, of the last token, or (all) of each token
     // ([nt] rows of n_vocab_padded floats)
     const float * forward(const int * toks, int nt, bool all);
-    // a prefill chunk with image rows: rows[t] non-null is token t's raw projected image row (n_embd floats, host),
-    // which enters the stream after token_embd_norm (the reference normalizes token embeddings only); toks[t] is
-    // ignored there. Never the captured one-token graph. Last token's logits, as forward(toks, nt, false).
-    const float * forward_rows(const int * toks, const float * const * rows, int nt);
+    // greedy chain (G9_INK_CHAIN, default on; needs the q8_0 embedding, kept on the device): every forward of one
+    // logits row also takes its argmax on the device (the lowest index among equal maxima, as llama.cpp's greedy
+    // sampler). decode_next() decodes that token without the host: the next decode can be queued before the host has
+    // read the token, so the host's work and the graph launch overlap the GPU. argmax_async(slot) queues the token's
+    // copy to a pinned slot (0 .. 3) after the last forward; argmax_wait(slot) waits for it.
+    bool chain_ok() const { return chain_; }
+    void decode_next();
+    void argmax_async(int slot);
+    int argmax_wait(int slot);
     int n_vocab_padded() const { return c_.n_vocab; }
     void logits_to_host(float * out) const;                // the last forward's last token: n_vocab() floats, synchronous
     void logits_to_host(float * out, int t) const;         // token t of the last forward(all): n_vocab() floats
@@ -65,6 +70,7 @@ private:
     void layer(int vi, const float * const * msgs);
     const float * const * img_rows_ = nullptr;   // forward_rows: this chunk's image rows (null: text only)
     void flush();                                           // launch a pending post conv (pend_)
+    void launch_decode();                                   // the decode graph for n_past_ (its input staged)
     void run(const float * in, int nt, bool all);           // the forward pass on the embedded rows in (device), n_past_ unchanged        // curp_ <- visit vi on curp_ (msgs: 4 messages or null)
     float * pool_new();                                    // fresh [T][n_embd] rows for this chunk (stream / block states)
     void attn_res(const std::vector<const float *> & states, const float * q, int nq, float * out);   // out [nq][T][n]
@@ -141,6 +147,13 @@ private:
     bool convf_ = !getenv("G9_INK_CONVF") || atoi(getenv("G9_INK_CONVF")) != 0;
     // [0]: unsplit attention, [1]: split (decode past G9_ATT_SMIN keys), each captured when first needed
     static constexpr int NGRAPH = 3;   // 0 / 1: k_attn unsplit / split; 2: k_attn_dec
+    // greedy chain: emb_dev_ the q8_0 embedding, dst_ {token, position} the next decode embeds (written by the last
+    // forward's argmax, or from the host), amp_ the argmax partials and their counter, hst_ pinned token slots
+    bool chain_ = false;
+    DevBuf emb_dev_, dst_, amp_;
+    int * hst_ = nullptr;      // [4] tokens read back, [16][2] staged {token, position} from the host (a ring)
+    int hin_ = 0;
+    hipEvent_t ev_[4] = {};
     hipGraph_t graph_[NGRAPH] = {};
     hipGraphExec_t gexec_[NGRAPH] = {};
 };

@@ -164,7 +164,11 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
     // weights as Inkling's constructor loads them: the dense attention / expert matrices and output repacked, the
     // rest fp32 arrays, the embedding on the host
     for (auto & t : f.tensors()) {
-        if (t.name == "token_embd.weight") continue;
+        if (t.name == "token_embd.weight") {   // on the device too for the greedy chain (q8_0; G9_INK_CHAIN=0: host only)
+            const char * ch = getenv("G9_INK_CHAIN");
+            if (t.type == GGML_TYPE_Q8_0 && (!ch || atoi(ch) != 0)) p.weights += ggml_row_size(t.type, t.ne[0]) * t.ne[1];
+            continue;
+        }
         const std::string & n = t.name;
         bool mat = n == "output.weight" || n.find("_exps.weight") != std::string::npos;
         for (const char * s : {".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight", ".attn_gate.weight"})

@@ -161,6 +161,24 @@ int main(int argc, char ** argv) {
         if (!chat && !pfile) printf("%s", prompt.c_str());
         fflush(stdout);
         int n = 0;
+        if (m.chain_ok() && smp.topk_needed() == 1) {
+            // greedy chain: the token is the device argmax; decode n + 2 is queued before the host reads token n, so the
+            // printing and the graph launch overlap the GPU (the same decodes as below: n_gen of them, the last unused)
+            int launched = 0;
+            m.argmax_async(0);
+            if (launched < n_gen) { m.decode_next(); m.argmax_async(1); ++launched; }
+            for (; n < n_gen; ++n) {
+                const int32_t t = m.argmax_wait(n & 1);
+                if (launched < n_gen) { m.decode_next(); m.argmax_async(n & 1); ++launched; }
+                smp.accept(t);
+                if (tx.is_eog(t)) break;
+                printf("%s", tx.piece(t).c_str());
+                if (chat && tx.piece(t, true) == "<|end_message|>") printf("\n\n");
+                fflush(stdout);
+            }
+            G9_CK(hipStreamSynchronize(m.stream()));
+            n_gen = 0;   // the loop below is skipped
+        }
         for (; n < n_gen; ++n) {
             const int32_t t = smp.sample(lg.data());
             smp.accept(t);

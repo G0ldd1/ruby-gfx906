@@ -1367,6 +1367,56 @@ __global__ void k_softcap(float * __restrict__ x, int64_t n, float cap) {
 
 inline unsigned nb(int64_t n) { return (unsigned) ((n + 255) / 256); }
 
+// greedy chain: the larger (value, index), the lower index among equal values (llama.cpp's greedy: first maximum)
+__device__ __forceinline__ void am_take(float & v, int & id, float v2, int id2) {
+    if (v2 > v || (v2 == v && id2 < id)) { v = v2; id = id2; }
+}
+// a 256-thread block's (value, index) maximum, to thread 0
+__device__ __forceinline__ void am_block(float & v, int & id, float * sv, int * si) {
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) am_take(v, id, __shfl_xor(v, o, 64), __shfl_xor(id, o, 64));
+    const int w = threadIdx.x >> 6, l = threadIdx.x & 63;
+    __syncthreads();
+    if (l == 0) { sv[w] = v; si[w] = id; }
+    __syncthreads();
+    if (threadIdx.x == 0) for (int k = 1; k < 4; ++k) am_take(v, id, sv[k], si[k]);
+}
+// k_softcap of one logits row, and its argmax over the first nv values: the last block to finish writes dst[0] = the
+// token, dst[1] = the position after this forward (*dpos + 1 inside the decode graph, else pos_lit)
+__global__ void __launch_bounds__(256) k_softcap_am(float * __restrict__ x, int n, int nv, float cap, float * __restrict__ pv,
+                                                    int * __restrict__ pi, unsigned * __restrict__ cnt, int * __restrict__ dst,
+                                                    const int * __restrict__ dpos, int pos_lit) {
+    __shared__ float sv[4];
+    __shared__ int si[4];
+    __shared__ bool slast;
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    float v = -INFINITY;
+    int id = 0x7fffffff;
+    if (i < n) { const float y = tanhf(x[i] / cap) * cap; x[i] = y; if (i < nv) { v = y; id = i; } }
+    am_block(v, id, sv, si);
+    if (threadIdx.x == 0) { pv[blockIdx.x] = v; pi[blockIdx.x] = id; }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) slast = atomicAdd(cnt, 1u) == gridDim.x - 1;
+    __syncthreads();
+    if (!slast) return;
+    __threadfence();
+    v = -INFINITY; id = 0x7fffffff;
+    for (int b = threadIdx.x; b < (int) gridDim.x; b += 256) am_take(v, id, pv[b], pi[b]);
+    am_block(v, id, sv, si);
+    if (threadIdx.x == 0) { dst[0] = id; dst[1] = dpos ? *dpos + 1 : pos_lit; *cnt = 0u; }
+}
+// the decode graph's input from the device: out[0 .. E) = the q8_0 embedding row of st[0] (d * q, ggml's to_float),
+// out[E] = st[1] (the position, int bits)
+__global__ void k_embed_q8(const uint8_t * __restrict__ emb, int64_t rb, const int * __restrict__ st, float * __restrict__ out, int E) {
+    const uint8_t * row = emb + (int64_t) st[0] * rb;
+    for (int i = threadIdx.x; i < E; i += blockDim.x) {
+        const uint8_t * b = row + (int64_t) (i / 32) * 34;
+        out[i] = (float) (int8_t) b[2 + i % 32] * __half2float(*(const __half *) b);
+    }
+    if (threadIdx.x == 0) ((int *) out)[E] = st[1];
+}
+
 } // namespace
 
 bool inkling_is_mat(const TensorInfo & t) {
@@ -1456,6 +1506,19 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     if (att_sp_ < 1) att_sp_ = 1;
     apart_.alloc((size_t) H * std::max(att_sp_, 16) * (c.head_dim + 2) * 4); acnt_.alloc((size_t) H * 4);
     G9_CK(hipMemsetAsync(acnt_.p, 0, (size_t) H * 4, st_));   // on st_: ordered before the first attention launch
+    // greedy chain: the q8_0 embedding on the device (after the buffers above, which keep their addresses)
+    chain_ = emb_->type == GGML_TYPE_Q8_0 && emb_->ne[0] == E && (!getenv("G9_INK_CHAIN") || atoi(getenv("G9_INK_CHAIN")) != 0);
+    if (chain_) {
+        const size_t eb = ggml_row_size(emb_->type, emb_->ne[0]) * emb_->ne[1];
+        emb_dev_.alloc(eb);
+        G9_CK(hipMemcpy(emb_dev_.p, f.data(*emb_), eb, hipMemcpyHostToDevice));
+        dst_.alloc(64);
+        amp_.alloc((size_t) nb(c.n_vocab) * 8 + 64);
+        G9_CK(hipMemset(dst_.p, 0, 64));
+        G9_CK(hipMemset(amp_.p, 0, amp_.n));
+        G9_CK(hipHostMalloc((void **) &hst_, (4 + 32) * sizeof(int), hipHostMallocDefault));
+        for (auto & e : ev_) G9_CK(hipEventCreateWithFlags(&e, hipEventDisableTiming));
+    }
     reset();
 }
 
@@ -1464,6 +1527,8 @@ Inkling::~Inkling() {
         if (gexec_[i]) (void) hipGraphExecDestroy(gexec_[i]);
         if (graph_[i]) (void) hipGraphDestroy(graph_[i]);
     }
+    for (auto & e : ev_) if (e) (void) hipEventDestroy(e);
+    if (hst_) (void) hipHostFree(hst_);
     if (st_) (void) hipStreamDestroy(st_);
 }
 
@@ -1951,12 +2016,18 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
     const int E = c.n_embd;
     if (nt < 1 || nt > T_) throw std::runtime_error("inkling: forward of 1 .. n_ubatch tokens");
     if (n_past_ + nt > o_.n_ctx) throw std::runtime_error("inkling: context full");
-    for (int t = 0; t < nt; ++t) {
-        if (img_rows_ && img_rows_[t]) std::memcpy(hrow_.data() + (size_t) t * E, img_rows_[t], (size_t) E * 4);
-        else embed_row(f_, *emb_, toks[t], hrow_.data() + (size_t) t * E);
-    }
     // decode: one graph launch (captured on the first decode). G9_INK_GRAPH=0: the kernels one by one (A/B)
     static const bool use_graph = (!getenv("G9_INK_GRAPH") || atoi(getenv("G9_INK_GRAPH")) != 0) && !getenv("G9_INK_CHECK");
+    if (nt == 1 && !all && use_graph && chain_) {   // the graph embeds on the device: only {token, position} goes up
+        int * h = hst_ + 4 + 2 * (hin_++ & 15);
+        h[0] = toks[0]; h[1] = n_past_;
+        G9_CK(hipMemcpyAsync(dst_.p, h, 8, hipMemcpyHostToDevice, st_));
+        launch_decode();
+        n_past_ += 1;
+        nt_ = 1;
+        return logit_.as<float>();
+    }
+    for (int t = 0; t < nt; ++t) embed_row(f_, *emb_, toks[t], hrow_.data() + (size_t) t * E);
     asplit_ = nt == 1 && !all && att_sp_ > 1 && n_past_ + 1 > att_smin_;
     // k_attn_dec (G9_INK_DA, default 1; graph 2) past G9_INK_DA_MIN keys (default 384): below it k_attn is as fast or
     // faster in the engine (UD tg128: short prompt 84.4 vs 83.3, 319-token 81.1 vs 81.0, 786-token 75.8 vs 78.9 tok/s)
@@ -1985,11 +2056,43 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
     return logit_.as<float>();
 }
 
-const float * Inkling::forward_rows(const int * toks, const float * const * rows, int nt) {
-    img_rows_ = rows;
-    try { forward(toks, nt, false); } catch (...) { img_rows_ = nullptr; throw; }
-    img_rows_ = nullptr;
-    return logit_.as<float>();
+void Inkling::launch_decode() {
+    const InklingConfig & c = c_;
+    static const bool da = !getenv("G9_INK_DA") || atoi(getenv("G9_INK_DA")) != 0;
+    static const int damin = getenv("G9_INK_DA_MIN") ? atoi(getenv("G9_INK_DA_MIN")) : 384;
+    asplit_ = att_sp_ > 1 && n_past_ + 1 > att_smin_;
+    dsl_ = da && kvq_ == 0 && c.head_dim == 128 && n_past_ + 1 > damin;
+    const int gi = dsl_ ? 2 : asplit_ ? 1 : 0;
+    if (!gexec_[gi]) {
+        dpos_ = (const int *) (stg_.as<float>() + c.n_embd);
+        G9_CK(hipStreamBeginCapture(st_, hipStreamCaptureModeRelaxed));
+        k_embed_q8<<<1, 256, 0, st_>>>((const uint8_t *) emb_dev_.p, (int64_t) ggml_row_size(emb_->type, emb_->ne[0]),
+                                       (const int *) dst_.p, stg_.as<float>(), c.n_embd);
+        run(stg_.as<float>(), 1, false);
+        G9_CK(hipStreamEndCapture(st_, &graph_[gi]));
+        dpos_ = nullptr;
+        G9_CK(hipGraphInstantiate(&gexec_[gi], graph_[gi], nullptr, nullptr, 0));
+    }
+    G9_CK(hipGraphLaunch(gexec_[gi], st_));
+}
+
+void Inkling::decode_next() {
+    if (!chain_) throw std::runtime_error("inkling: decode_next needs the greedy chain");
+    if (n_past_ + 1 > o_.n_ctx) throw std::runtime_error("inkling: context full");
+    launch_decode();
+    n_past_ += 1;
+    nt_ = 1;
+    all_ = false;
+}
+
+void Inkling::argmax_async(int slot) {
+    G9_CK(hipMemcpyAsync(hst_ + (slot & 3), dst_.p, 4, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipEventRecord(ev_[slot & 3], st_));
+}
+
+int Inkling::argmax_wait(int slot) {
+    G9_CK(hipEventSynchronize(ev_[slot & 3]));
+    return hst_[slot & 3];
 }
 
 void Inkling::run(const float * in, int nt, bool all) {
@@ -2042,7 +2145,13 @@ void Inkling::run(const float * in, int nt, bool all) {
     if (!all) nt_ = 1;
     rms_q8(1, xs, ow, inp_.as<float>(), q8n_.p);
     mvq(M("output.weight"), inp_.as<float>(), q8n_.p, logit_.as<float>());
-    k_softcap<<<nb((int64_t) nt_ * c.n_vocab), 256, 0, st_>>>(logit_.as<float>(), (int64_t) nt_ * c.n_vocab, c.softcap);
+    if (chain_ && nt_ == 1) {
+        float * pv = amp_.as<float>();
+        int * pi = (int *) (pv + nb(c.n_vocab));
+        k_softcap_am<<<nb(c.n_vocab), 256, 0, st_>>>(logit_.as<float>(), c.n_vocab, c.n_vocab_unpadded, c.softcap, pv, pi,
+                                                    (unsigned *) (pi + nb(c.n_vocab)), (int *) dst_.p, dpos_, n_past_ + nt);
+    } else
+        k_softcap<<<nb((int64_t) nt_ * c.n_vocab), 256, 0, st_>>>(logit_.as<float>(), (int64_t) nt_ * c.n_vocab, c.softcap);
     flush();
 }
 

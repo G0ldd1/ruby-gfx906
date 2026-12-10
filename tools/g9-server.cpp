@@ -923,8 +923,22 @@ public:
             for (auto & x : r.stop) maxstop = std::max(maxstop, x.size());
             out.finish = "length";
             bool thought = false;
+            // greedy chain (plain greedy: no penalties, grammar, logprobs or forced tool block): the token is the device
+            // argmax, and decode i + 2 is queued before the host reads token i (its text, stops and streaming overlap
+            // the GPU). A decode can run one token past the end: the state then holds that token too (cur_ says so).
+            static const bool chain_env = !getenv("G9_INK_CHAIN") || atoi(getenv("G9_INK_CHAIN")) != 0;
+            const bool chain = chain_env && m.chain_ok() && smp.topk_needed() == 1 && !r.grammar && r.logprobs < 0 && r.ink_call < 0;
+            int read = 0, launched = 0;
+            std::vector<int32_t> got;   // the tokens read so far (chain)
+            if (chain) { m.argmax_async(0); if (launched < max_new) { m.decode_next(); m.argmax_async(1); ++launched; } }
             while (out.n_gen < max_new) {
-                int32_t y = smp.sample(lg.data());
+                int32_t y;
+                if (chain) {
+                    y = m.argmax_wait(read & 1);
+                    if (launched < max_new) { m.decode_next(); m.argmax_async(read & 1); ++launched; }
+                    ++read; got.push_back(y);
+                } else
+                    y = smp.sample(lg.data());
                 if (r.ink_call >= 0 && (y == r.ink_text || (y == r.ink_think && thought))) y = r.ink_call;
                 if (y == r.ink_think) thought = true;
                 if (!smp.allowed(y)) {   // the grammar refuses it: the sampler's pick among the allowed tokens
@@ -955,9 +969,14 @@ public:
                 if (out.n_gen >= max_new) break;
                 const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
                 if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; break; }
+                if (chain) continue;   // decoded already (cur_ below)
                 m.decode(y);
                 cur_.push_back(y);
                 m.logits_to_host(lg.data());
+            }
+            if (chain) {   // the tokens the queued decodes fed: 0 .. launched - 1 (one may not be read yet)
+                G9_CK(hipStreamSynchronize(m.stream()));
+                for (int i = 0; i < launched; ++i) cur_.push_back(i < read ? got[i] : m.argmax_wait(i & 1));
             }
             out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
         } catch (...) {
