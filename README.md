@@ -275,17 +275,6 @@ Ruby repacks the GGUF weights at load, runs decode, prefill and MTP on its own g
 result over an OpenAI-compatible API. [How Ruby runs a model](docs/architecture.md) has the diagram and a map of the
 code.
 
-## How it's built
-
-<img alt="Every GPU job behind Ruby since 29 November 2026 on two MI50s, by day and by project." src="assets/gpu-work-light.svg" width="100%">
-
-If anyone was curious, this has been my GPU usage mapped. Maybe eventually I can mess around with my own engine 😂
-
-Real recording started on 3 December, when every GPU job began going through a queue that logs it (which card it
-used is logged from 5 December; before that the bars are drawn on GPU 0). Everything earlier, from 29 November, is
-mapped from the output files the runs left behind (their file times), so those days show when work ran, not how
-long a card was busy.
-
 ## Help and feedback
 
 Ruby is a one-person project. If it's useful to you, please star it and share it with anyone running MI50s or other
