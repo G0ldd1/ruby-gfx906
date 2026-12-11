@@ -604,21 +604,21 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAS
     mv_fast_body<T, 1, 0>(b ? W1 : W0, b ? y1 : y0, 0, b ? o1 : o0, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
 }
 
-struct QuadArgs { const uint8_t * W[4]; const block_q8_1 * y[4]; float * o[4]; int N[4]; int nrg[4]; F32Jobs f; };
+struct QuadArgs { const uint8_t * W[4]; const block_q8_1 * y[4]; float * o[4]; int N[4]; int nrg[4]; F32Jobs f; int64_t ys[4]; };
 // z >= 4: the fp32 jobs, RB = blockDim / 256 rows a block; each row's 256 threads sum as k_mv_f32_multi (thread t:
 // k = t, t + 256, .. in 9-stride batches, one FMA chain; then the wave sums, then the 4 waves in order)
 __device__ __forceinline__ void quad_f32(const F32Jobs & f, int z) {
     __shared__ float sh[8];
-    const int RB = blockDim.x >> 8, h = threadIdx.x >> 8, t = threadIdx.x & 255, nr = f.n0[f.nj];
+    const int RB = blockDim.x >> 8, h = threadIdx.x >> 8, t = threadIdx.x & 255, nr = f.n0[f.nj], nc = f.nt > 1 ? f.nt : 1;
     const int r0 = ((z - 4) * (int) gridDim.x + (int) blockIdx.x) * RB;
-    if (r0 >= nr) return;   // the whole block
-    const int rg = r0 + h;
-    const bool ok = rg < nr;
+    if (r0 >= nr * nc) return;   // the whole block
+    const int ra = r0 + h, col = ra / nr, rg = ra - col * nr;   // nt columns: rows nr apart a column
+    const bool ok = ra < nr * nc;
     int i = 0;
     float s = 0.0f;
     if (ok) {
         while (i + 1 < f.nj && rg >= f.n0[i + 1]) ++i;
-        const float * __restrict__ w = f.W[i] + (int64_t) (rg - f.n0[i]) * f.K, * __restrict__ x = f.x[i];
+        const float * __restrict__ w = f.W[i] + (int64_t) (rg - f.n0[i]) * f.K, * __restrict__ x = f.x[i] + (int64_t) col * f.K;
         const int n = f.K;
         for (int k0 = t; k0 < n; k0 += 9 * 256) {
             float va[9], vb[9];
@@ -636,21 +636,22 @@ __device__ __forceinline__ void quad_f32(const F32Jobs & f, int z) {
         float a = 0.0f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) a += sh[4 * h + j];
-        f.y[i][rg - f.n0[i]] = a;
+        f.y[i][(int64_t) col * (f.n0[i + 1] - f.n0[i]) + rg - f.n0[i]] = a;
     }
 }
-template <ggml_type T>
+template <ggml_type T, int NT = 1>
 __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_fast_quad(QuadArgs a, int nsb_full, int rem,
         int W_tail, size_t rg_bytes) {
     const int z = blockIdx.z;
     if (z >= 4) { quad_f32(a.f, z); return; }
     if ((int) blockIdx.x >= a.nrg[z]) return;   // the whole block: past this matrix's row groups
-    mv_fast_body<T, 1, 0>(a.W[z], a.y[z], 0, a.o[z], 0, a.N[z], nsb_full, rem, W_tail, rg_bytes, 0);
+    mv_fast_body<T, NT, 0>(a.W[z], a.y[z], NT > 1 ? a.ys[z] : 0, a.o[z], NT > 1 ? a.N[z] : 0, a.N[z], nsb_full, rem, W_tail, rg_bytes, 0);
 }
 
 template <ggml_type T>
-static bool launch_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s, const F32Jobs * f) {
+static bool launch_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s, const F32Jobs * f, int nt) {
     if constexpr (Fast<T>::ok) {
+        if (nt < 1 || nt > 8) return false;
         QuadArgs a{};
         int mx = 0;
         const int S = waves_for(W[0]->L);
@@ -658,16 +659,30 @@ static bool launch_quad(const DevMat * const W[4], const void * const y[4], floa
         for (int i = 0; i < 4; ++i) {
             if (waves_for(W[i]->L) != S) return false;
             a.W[i] = W[i]->mat(0); a.y[i] = (const block_q8_1 *) y[i]; a.o[i] = o[i]; a.N[i] = (int) W[i]->L.N; a.nrg[i] = (int) W[i]->L.n_rg;
+            a.ys[i] = W[i]->L.K / 32;
             mx = std::max(mx, a.nrg[i]);
         }
         const V4Layout & L = W[0]->L;
         int zf = 0;
         if (f) {   // the fp32 rows in extra z slices of mx blocks, RB rows a block
             a.f = *f;
-            const int RB = 64 * S / 256, nfb = (f->n0[f->nj] + RB - 1) / RB;
+            a.f.nt = nt;
+            const int RB = 64 * S / 256, nfb = (f->n0[f->nj] * nt + RB - 1) / RB;
             zf = (nfb + mx - 1) / mx;
         }
-        k_mv_fast_quad<T><<<dim3((unsigned) mx, 1, 4 + zf), 64 * S, S * 64 * sizeof(float), s>>>(a, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes);
+        const dim3 g((unsigned) mx, 1, 4 + zf);
+        const size_t sm = (size_t) nt * S * 64 * sizeof(float);
+        const int nsb = (int) L.nsb_full;
+        switch (nt) {
+            case 1: k_mv_fast_quad<T, 1><<<g, 64 * S, sm, s>>>(a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
+            case 2: k_mv_fast_quad<T, 2><<<g, 64 * S, sm, s>>>(a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
+            case 3: k_mv_fast_quad<T, 3><<<g, 64 * S, sm, s>>>(a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
+            case 4: k_mv_fast_quad<T, 4><<<g, 64 * S, sm, s>>>(a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
+            case 5: k_mv_fast_quad<T, 5><<<g, 64 * S, sm, s>>>(a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
+            case 6: k_mv_fast_quad<T, 6><<<g, 64 * S, sm, s>>>(a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
+            case 7: k_mv_fast_quad<T, 7><<<g, 64 * S, sm, s>>>(a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
+            default: k_mv_fast_quad<T, 8><<<g, 64 * S, sm, s>>>(a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
+        }
         return true;
     }
     return false;
@@ -702,7 +717,7 @@ bool mv_q8_pair(const DevMat & A, const void * ya, float * oa, const DevMat & B,
     }
 }
 
-bool mv_q8_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s, const F32Jobs * f) {
+bool mv_q8_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s, const F32Jobs * f, int nt) {
     static const bool off = getenv("G9_PAIR") && atoi(getenv("G9_PAIR")) == 0;
     if (off || g_generic) return false;
     const V4Layout & a = W[0]->L;
@@ -713,7 +728,7 @@ bool mv_q8_quad(const DevMat * const W[4], const void * const y[4], float * cons
             return false;
     }
     switch (a.type) {
-#define C(T) case T: return launch_quad<T>(W, y, o, s, f);
+#define C(T) case T: return launch_quad<T>(W, y, o, s, f, nt);
         C(GGML_TYPE_Q4_0) C(GGML_TYPE_Q4_1) C(GGML_TYPE_Q5_0) C(GGML_TYPE_Q5_1) C(GGML_TYPE_Q8_0) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0)
         C(GGML_TYPE_MXFP4) C(GGML_TYPE_NVFP4) C(GGML_TYPE_Q2_K) C(GGML_TYPE_Q3_K) C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_Q6_K)
         C(GGML_TYPE_IQ2_XXS) C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ3_S) C(GGML_TYPE_IQ1_S)

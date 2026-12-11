@@ -698,15 +698,21 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
         const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int R, int T,
         const int * __restrict__ dpos, float * __restrict__ q, const float * __restrict__ qs, const float * __restrict__ rr,
         const float * __restrict__ rs, int nr, float rthr, const float * __restrict__ taus, const float * __restrict__ bias, int ext,
-        float * __restrict__ tbl, int H) {
+        float * __restrict__ tbl, int H, const DStepSlot * __restrict__ bs = nullptr, int64_t cst = 0, int64_t kvs = 0) {
     if (dpos) pos0 = *dpos;
     if ((int) blockIdx.x < 2 * HK) {
         const int bx = blockIdx.x;
         __shared__ float sh[2];
+        int t0 = 0;
+        if (bs) {   // decode_batch: column blockIdx.y alone (k_kv's)
+            t0 = blockIdx.y; T = t0 + 1;
+            const int sl = bs[t0].kv;
+            sk += sl * cst; sv += sl * cst; kc += sl * kvs; vc += sl * kvs; pos0 = bs[t0].pos - t0;
+        }
         const bool isv = bx >= HK;
         const int hk = isv ? bx - HK : bx, C = HK * 128, c = hk * 128 + threadIdx.x;
         const float * dyn = isv ? dv : dk;
-        for (int t = 0; t < T; ++t) {
+        for (int t = t0; t < T; ++t) {
             const float y = conv1((isv ? vp : kp) + (int64_t) t * C, isv ? wv : wk, isv ? sv : sk, C, c,
                                   dyn ? dyn + (int64_t) t * HK * 4 + hk * 4 : nullptr, scale);
             const float ss = sum128(y * y, sh);
@@ -720,7 +726,7 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
     } else {
         const int bx = blockIdx.x - 2 * HK;
         __shared__ float sh[2], rv[64];
-        const int t = threadIdx.x, tok = blockIdx.y, pos = pos0 + tok;
+        const int t = threadIdx.x, tok = blockIdx.y, pos = bs ? bs[tok].pos : pos0 + tok;
         const float tau = taus ? taus[pos] : 1.0f;
         if (bx < H) {
             const int64_t i = (int64_t) tok * H * 128 + bx * 128 + t;
@@ -2016,9 +2022,15 @@ void Inkling::layer(int vi, const float * const * msgs) {
             add(V(p + "attn_v_conv_proj.weight"), c.l_cache * HK, xv, dv_.as<float>());
         }
     }
-    const bool qf = fz && quad && quadf && fp32_multi && E >= 1024;
+    // decode_batch (G9_INK_BQUAD = most columns, default 4; 0 off): the quad launch over the T columns (each column's sums
+    // the single path's), k_kvqr over the columns. Measured (inkbatch-test): B 2 136.6 -> 143.8, 4 170.3 -> 176.5,
+    // 8 213.5 -> 202.2 tok/s (the NT 8 quad slower than fastn), hence 4
+    static const int bqmax = getenv("G9_INK_BQUAD") ? atoi(getenv("G9_INK_BQUAD")) : 4;
+    const bool bquad = bqmax > 0 && T <= bqmax;
+    const bool fq = fz || (bat_ && bquad);
+    const bool qf = fq && quad && quadf && fp32_multi && E >= 1024;
     bool fdone = false;
-    if (fz && quad && mv_q8_quad(qW, qY, qO, st_, qf ? &J : nullptr)) fdone = qf;
+    if (fq && quad && mv_q8_quad(qW, qY, qO, st_, qf ? &J : nullptr, T)) fdone = qf;
     else {
         if (!(fz && mv_q8_pair(M(p + "attn_q.weight"), qq, q, M(p + "attn_gate.weight"), qq, gate_.as<float>(), st_))) {
             mvq(M(p + "attn_q.weight"), xq, qq, q);
@@ -2056,7 +2068,13 @@ void Inkling::layer(int vi, const float * const * msgs) {
     // K / V: conv (+ dynamic taps), K clip / V rms norm, into the f16 (or q8_0) cache; q clip (x tau); r clip (x tau) + the table
     const float cscale = 1.0f / sqrtf((dk ? 2.0f : 1.0f) * c.l_cache + 1.0f);
     const int ring = vs.swa ? vs.kv_rows : 0;
-    if (bat_) {   // decode_batch: a block a (kv head, K or V) and column
+    if (bat_ && bquad) {   // decode_batch: k_kvqr over the columns (k_kv's and k_qr's bodies, a column each)
+        auto * kkv = kvq_ ? k_kvqr<true> : k_kvqr<false>;
+        kkv<<<dim3(2 * HK + 2 * H, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
+            dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, nullptr, q, V(p + "attn_q_clip.weight"), rr,
+            V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext,
+            tbl_.as<float>(), H, bs, (int64_t) convn_, kvs);
+    } else if (bat_) {   // decode_batch: a block a (kv head, K or V) and column
         auto * kkv = kvq_ ? k_kv<true> : k_kv<false>;
         kkv<<<dim3(2 * HK, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
                                               dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, nullptr, bs,
@@ -2072,7 +2090,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
         kkv<<<2 * HK + 2 * H, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
             dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, dpos_, q, V(p + "attn_q_clip.weight"), rr,
             V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext,
-            tbl_.as<float>(), H);
+            tbl_.as<float>(), H, nullptr, 0, 0);
     } else {
         auto * kkv = kvq_ ? k_kv<true> : k_kv<false>;
         kkv<<<2 * HK, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK, dk, dv,
@@ -2081,7 +2099,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
     // G9_INK_RTBL (default 1): prefill, the table by k_rtbl (k_qr's sums, 8 tokens a block); 0: k_qr's table
     static const bool rtb = !getenv("G9_INK_RTBL") || atoi(getenv("G9_INK_RTBL")) != 0;
     const bool rt = T > 1 && !bat_ && !fz && rtb && c.rel_length % 4 == 0 && c.rel_length <= 64 && (uintptr_t) V(p + "attn_rel_bias.weight") % 16 == 0;
-    if (!fz) k_qr<<<dim3(2 * H, T), 128, 0, st_>>>(q, V(p + "attn_q_clip.weight"), c.qk_clip, rr, V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip,
+    if (!fz && !(bat_ && bquad)) k_qr<<<dim3(2 * H, T), 128, 0, st_>>>(q, V(p + "attn_q_clip.weight"), c.qk_clip, rr, V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip,
                                           vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext, pos0, tbl_.as<float>(), H, dpos_,
                                           rt ? rvb_.as<float>() : nullptr, bs);
     if (rt) k_rtbl<<<dim3(H, (T + 7) / 8), 256, 0, st_>>>(rvb_.as<float>(), V(p + "attn_rel_bias.weight"), c.rel_length, ext, pos0, T, H,
