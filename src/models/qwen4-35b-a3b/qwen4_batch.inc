@@ -6,6 +6,8 @@
 // indexer cache. Every per-column launch is decode()'s with the column's pointers, and the multi-column kernels give
 // each column the same sums as one column, so a greedy request gives the same tokens alone or batched.
 
+#include "qwen4_slots_qsa.inc"   // q4-slotsmax: the QSA selection kernels for B columns (generated copies)
+
 // dense attention for B columns at once: the one-column kernels' bodies, a grid dimension over the columns (each
 // column's own KV cache, length and position from the table), so the columns' small launches run side by side.
 struct AttnBCol { uint8_t * kc, * vc; const __half * K, * V; int pos, n_kv, CH, nch; };
@@ -191,6 +193,11 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B) {
     static const bool ab = !getenv("G9_ATTN_B") || atoi(getenv("G9_ATTN_B")) != 0;
     bool dense = ab && !kvq8_ && !attn_old_ && !img_pos_ && c.n_head == 8 * c.n_head_kv && c.n_head <= 48;
     for (int b = 0; dense && b < B; ++b) { use_slot(slots[b]); dense = !(qsa_on_ && n_past_ + 1 > (P > 0 ? c.idx_topk + P - 1 : o_.n_ctx)); }
+    // q4-slotsmax: every column past the dense range (VRAM f16 KV): q4_attn_col's selection launches once for all B
+    // columns (qwen4_slots_qsa.inc), not once a column (G9_QSA_B=0: off)
+    static const bool qb = !getenv("G9_QSA_B") || atoi(getenv("G9_QSA_B")) != 0;
+    bool selb = qb && !dense && B > 1 && qsa_on_ && P > 0 && !kvh_ && !kvq8_ && !img_pos_ && !attn_old_ && c.n_head == 8 * c.n_head_kv;
+    for (int b = 0; selb && b < B; ++b) { use_slot(slots[b]); selb = n_past_ + 1 > c.idx_topk + P - 1; }
     for (int b = 0; b < B; ++b) {
         use_slot(slots[b]);
         const int pb = n_past_;
@@ -201,9 +208,37 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B) {
                 k_idx_pool<<<j1 - j0, 128, 0, st_>>>(ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")), ip_[il].as<__half>(), j0, P, DI,
                                                      c.eps, rp, pos_off_, qsa_W_, q4_pool_pos_.as<int>());
         }
-        if (!dense) q4_attn_col(il, b);
+        if (!dense && !selb) q4_attn_col(il, b);
     }
     use_slot(keep);
+    if (selb) {   // q4_attn_col's selection path (prep at the ring row, indexer query, scores, top-K, attention) for B columns
+        const int nh = c.n_head, nkv = c.n_head_kv, NHI = c.idx_heads;
+        const size_t rowb = (size_t) nkv * kv_rb_;
+        AttnBTab pt{};
+        QsaBTab qt{};
+        int nbmax = 0;
+        for (int b = 0; b < B; ++b) {
+            use_slot(slots[b]);
+            const int pb = n_past_;
+            const size_t row = (size_t) (pb % qsa_W_);
+            pt.c[b].kc = (uint8_t *) kv_k_[il].p + row * rowb; pt.c[b].vc = (uint8_t *) kv_v_[il].p + row * rowb;
+            pt.c[b].pos = pb + pos_off_;
+            qt.ip[b] = ip_[il].as<__half>(); qt.K[b] = (const uint8_t *) kv_k_[il].p; qt.V[b] = (const uint8_t *) kv_v_[il].p;
+            qt.pb[b] = pb; qt.pos[b] = pb + pos_off_;
+            nbmax = std::max(nbmax, (pb + 1) / P);
+        }
+        use_slot(keep);
+        k_attn_prep_b<<<dim3(nh + nkv, B), hd, (hd + 8) * 4, st_>>>(pt, qg_.as<float>(), kk_.as<float>(), vv_.as<float>(), Vv(L(il, "attn_q_norm.weight")),
+            Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), nh, nkv, hd, c.eps, rp);
+        mv(L(il, "indexer.q_proj.weight"), xn_.as<float>(), E, qir_.as<float>(), B);
+        k_idx_q_b<<<dim3(NHI, B), DI, 0, st_>>>(qir_.as<float>(), Vv(L(il, "indexer.q_norm.weight")), qiq_.as<float>(), NHI, c.eps, rp, qt);
+        k_qsa_score_b<4><<<dim3((nbmax + 255) / 256, B), 256, 0, st_>>>(qt, qiq_.as<float>(), qsc_.as<float>(), qsa_ldsc_, P, 1.0f / sqrtf((float) DI));
+        k_qsa_topk_b<<<B, 1024, 0, st_>>>(qt, qsc_.as<float>(), qsa_ldsc_, P, qsa_kb_, qsel_.as<int>(), qsa_ldsel_);
+        k_attn_sel_b<8, false><<<dim3(nkv, QSA_NCH, B), 256, 0, st_>>>(q_.as<float>(), qt, qsel_.as<int>(), qsa_ldsel_, qsa_kb_, nullptr, 0, 1,
+            qpart_.as<float>(), nkv, B * nh, c.attn_scale, nh);
+        // attn_combine picks k_attn_combine<1, 16> for one column's nh <= 48 rows: the same kernel for B nh rows
+        k_attn_combine<1, 16><<<dim3(B * nh, 4), 1024, 0, st_>>>(qpart_.as<float>(), gate_.as<float>(), ao_.as<float>(), QSA_NCH, B * nh);
+    }
     if (dense && !q4_attn_dense_b(il, slots, B)) throw std::runtime_error("qwen4: batched attention");
     mv(L(il, "attn_output.weight"), ao_.as<float>(), (int64_t) c.n_head * hd, t_.as<float>(), B);
 }
