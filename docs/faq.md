@@ -81,14 +81,19 @@ Ruby is developed on Linux. Windows and WSL are untested.
 ## Why does going back to an earlier chat read the whole prompt again?
 
 Ruby reuses the part of a prompt that the slot already holds: a follow-up turn in the same chat, or a regenerated
-reply, starts where the shared part ends. A slot holds one conversation at a time. If you switch to a different chat
-and later come back, the earlier chat's prompt is read again from the start (the saved state of a Qwen model keeps
-its recurrent layers, not its attention cache, so it cannot be resumed once another chat has used the slot).
+reply, starts where the shared part ends. A slot holds one conversation at a time, and a Qwen model's saved state
+keeps its recurrent layers, so once another chat has used the slot the earlier chat is read again from the start.
 
-To keep several chats warm, give the server more slots: `-e SLOTS=4` (or `--slots 4`). A request goes to the slot
-whose conversation matches it the longest, so up to four chats resume without reading their prompts again. The cost:
-each slot needs its own KV cache (less context fits), and Qwen4 does not run MTP with more than one slot (single-chat
-decode about 124 instead of about 145 tok/s on an MI50, Q4_K_XL). Resuming any earlier chat from one slot is planned: see [known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24).
+Since 2.1, `--chat-resume MB` (Docker: `-e G9_CHAT_RESUME_MB=4096`) fixes that for Qwen models: when a slot moves to
+another conversation, the one it leaves is kept in up to MB of host RAM, and going back to it restores it instead of
+reading it again (a 12K-token Qwen4 chat: 13.4 s -> 0.9 s to the first word). Each kept chat costs host RAM (the
+server logs how much, e.g. about 1.4 GB for a 16K-token Qwen3.8-27B chat); the oldest goes first when the budget is
+full. `--sys-checkpoint` (`G9_SYS_CHECKPOINT=1`) helps new chats that share a long system prompt and tools.
+Chat resume is off with `--kv-host`, a two-card split, and image prompts.
+
+More slots also keep chats warm: `-e SLOTS=4` (or `--slots 4`), and a request goes to the slot whose conversation
+matches it the longest. Each slot needs its own KV cache, so less context fits. Qwen4 runs MTP whenever one request
+is running and decodes without it while several share the card.
 
 ## How were the numbers measured?
 

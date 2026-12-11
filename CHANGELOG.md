@@ -1,19 +1,31 @@
 # Changelog
 
-Ruby 2.0: see the [release notes](https://github.com/G0ldd1/ruby-gfx906/releases) and the README.
+Ruby 2.1: see the [release notes](https://github.com/G0ldd1/ruby-gfx906/releases) and the README.
+
+## 2.1
+
+**v2.1.0:** several chats at once get faster and exact, seeds become reliable, and going back to a chat is instant.
+- **Qwen4-35B-A3B slots:** the router, the GDN head, the hc mixer, the QSA block selection (also with host KV and a
+  q8_0 KV cache) and the indexer cache writes run batched for all slots. One MI50, release image, 190 W: `SLOTS=4`
+  about 285 tok/s total, `SLOTS=8` about 340; every reply equals the same request run alone.
+- **Inkling 2 Mini slots** (`--slots N`, up to 8): per-slot state and one captured decode step a batch size; images
+  work with slots. `SLOTS=4`: 156 tok/s total vs 79 for one chat. Inkling decode is also about 6 % faster (one launch
+  for the q, gate, k and v matvecs, the argmax on the device, top-K on the device for sampled replies).
+- **Seeded sampling** ([#24](https://github.com/G0ldd1/ruby-gfx906/issues/24)): a request with a `seed` gives the same
+  text alone, alongside other requests, or with MTP on or off. A sampled token comes from a draw keyed on the seed
+  and the token's place in the reply, and sampled MTP keeps a draft only when it is that same draw. The text for a
+  given seed differs from 2.0.1's; temperature 0 is unchanged.
+- **`--chat-resume MB`** (`G9_CHAT_RESUME_MB`, opt-in, Qwen): when a slot moves to another conversation, the one it
+  leaves is kept in up to MB of host RAM (KV rows and recurrent state; the server logs the size of each, e.g. about
+  1.4 GB for a 16K-token Qwen3.8-27B chat); going back to it restores it instead of reading it again. A 12K-token
+  Qwen4 chat: 13.4 s -> 0.9 s to the first word. The switching request pays the copy; the oldest conversation goes
+  first when the budget is full. Off with `--kv-host`, a layer or tensor split, and image prompts.
+- **`--sys-checkpoint`** (`G9_SYS_CHECKPOINT`, opt-in, Qwen): a checkpoint where the system prompt and tools end, so a
+  new conversation with the same ones reads only its own messages.
+- **Qwen4 prefill:** experts read 4 tokens' activations behind one wait, and the GDN conv window slides over 8 tokens
+  a block; both bit-exact. pp512 1718 -> 1808 tok/s.
 
 ## 2.0
-
-**Next:** a request with a `seed` now gives the same text whether it runs alone, alongside other requests
-(`--slots`), or with MTP on or off (one of the [known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24)). A
-sampled token comes from a draw keyed on the seed and the token's place in the reply, and sampled MTP keeps a draft
-only when it is that same draw. The text for a given seed differs from 2.0.1's; temperature 0 is unchanged.
-Two opt-in prompt checkpoints for Qwen (docs/env.md):
-- `--chat-resume MB` (`G9_CHAT_RESUME_MB`): when a slot moves to another conversation, the one it leaves is kept in up
-  to MB of host RAM (KV rows and recurrent state); going back to it restores instead of reading it again (a 26K-token
-  Qwen4 chat: 25 s -> 0.4 s). The switching request pays the copy (about 0.1 to 0.7 s for 26K tokens on Qwen4).
-- `--sys-checkpoint` (`G9_SYS_CHECKPOINT`): a checkpoint where the system prompt and tools end, so a new conversation
-  with the same ones reads only its own messages (a 22.5K-token shared system prompt on Qwen4: 25 s -> 3.8 s).
 
 **v2.0.1:** Qwen4-35B-A3B's MTP gets a speculation controller. With the MTP head built into the model file,
 `MTP=auto` now drafts 1 or 2 tokens a step depending on how often recent drafts were accepted, and adds drafts copied

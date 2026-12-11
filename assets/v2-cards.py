@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ruby 2.0 README cards: assets/v2-{hero,vision,gpus}-{light,dark}.svg.
+"""Ruby 2.0 / 2.1 README cards: assets/v2-{hero,vision,gpus}-{light,dark}.svg and assets/v21-slots-{light,dark}.svg.
 Every number comes from N below; fill it from the release bench (scratch/relbench/rel.out) and the two-card run
 (scratch/tsplit/SUMMARY) before committing. python3 v2-cards.py OUTDIR"""
 import os, sys
@@ -12,6 +12,8 @@ N = {
     # two cards: Qwen4 UD-Q4_K_XL, layer split vs one card, same session (scratch/tsplit/SUMMARY, 2026-12-09)
     "pp4k_one": 1574, "pp4k_split": 2320, "c8_one": 276, "c8_split": 423,
     # single chat, no slots: Qwen4 layer split vs one card (MTP 1, same run); Qwen3.8-27B UD-IQ3_XXS tensor split vs one card (MTP 1)
+    # 2.1 slots card: the 2.1.0 release image on one MI50 at 190 W (scratch/r210: image checks and smoke test, 2026-12-11)
+    "s1_q4": 150, "s4_q4": 285, "s8_q4": 340, "s1_ink": 79, "s4_ink": 156, "res_cold": 13.4, "res_back": 0.9,
     "q4_dec_one": 151.6, "q4_dec_split": 144.2, "q38_dec_one": 55.7, "q38_dec_ts": 74.7,
 }
 THEMES = {
@@ -129,9 +131,31 @@ def gpus(t):
     return "\n".join(o)
 
 
+def slots(t):
+    h = 250
+    o = head(t, h, f"Ruby 2.1: several chats at once. Qwen4-35B-A3B {N['s4_q4']} tok/s with 4 slots and {N['s8_q4']} with 8, "
+                   f"Inkling 2 Mini {N['s4_ink']} with 4, replies identical to one chat; back to a chat in {N['res_back']} s", "NEW IN RUBY 2.1")
+    o += [f'<text x="28" y="70" font-size="28" font-weight="700" fill="{t["ink"]}">Several chats at once, every reply exact</text>',
+          f'<text x="932" y="38" font-size="13" text-anchor="end" fill="{t["ink2"]}">one MI50 32 GB · release image · tok/s in total</text>']
+    tw, gap = 214, 12
+    x = 28
+    o += tile(t, x, 92, tw, "Qwen4, 4 chats", N["s4_q4"], "tok/s", "", f'one chat {N["s1_q4"]} tok/s')
+    o.append(f'<text x="{x + tw - 16}" y="120" font-size="14" font-weight="700" text-anchor="end" fill="{t["good"]}">{N["s4_q4"] / N["s1_q4"]:.1f}×</text>')
+    o += tile(t, x + (tw + gap), 92, tw, "Qwen4, 8 chats", N["s8_q4"], "tok/s", "", f'one chat {N["s1_q4"]} tok/s')
+    o.append(f'<text x="{x + (tw + gap) + tw - 16}" y="120" font-size="14" font-weight="700" text-anchor="end" fill="{t["good"]}">{N["s8_q4"] / N["s1_q4"]:.1f}×</text>')
+    o += tile(t, x + 2 * (tw + gap), 92, tw, "Inkling, 4 chats", N["s4_ink"], "tok/s", "", f'one chat {N["s1_ink"]} tok/s')
+    o.append(f'<text x="{x + 2 * (tw + gap) + tw - 16}" y="120" font-size="14" font-weight="700" text-anchor="end" fill="{t["good"]}">{N["s4_ink"] / N["s1_ink"]:.1f}×</text>')
+    o += tile(t, x + 3 * (tw + gap), 92, tw, "Back to a chat", N["res_back"], "s", "", f'was {N["res_cold"]} s (12K tokens)')
+    o.append(f'<text x="28" y="234" font-size="13" fill="{t["ink2"]}">Same text as one chat at a time, also with a seed and MTP on or off · going back to a chat: --chat-resume (opt-in, Qwen)</text>')
+    o.append("</svg>")
+    return "\n".join(o)
+
+
 os.makedirs(OUT, exist_ok=True)
 for name, t in THEMES.items():
     for card, fn in (("hero", hero), ("vision", vision), ("gpus", gpus)):
         with open(os.path.join(OUT, f"v2-{card}-{name}.svg"), "w", encoding="utf-8", newline="\n") as f:
             f.write(fn(t))
+    with open(os.path.join(OUT, f"v21-slots-{name}.svg"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(slots(t))
 print("wrote", OUT)

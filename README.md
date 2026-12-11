@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img alt="v2.0.1" src="https://img.shields.io/badge/release-v2.0.1-d4143f">
+  <img alt="v2.1.0" src="https://img.shields.io/badge/release-v2.1.0-d4143f">
   <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
   <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
   <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-1%20or%202%20MI50%2032%20GB-success">
@@ -48,8 +48,8 @@ Every kernel is checked against llama.cpp on the same file with a KLD gate, at s
 | Ruby 1.1.8 (built-in head) | 153 | 158 | 187 | 1719 | 1573 |
 | llama.cpp | 67.4 | 67.6 | 67.0 | 960 | 1150 |
 
-Speed depends on the text: an edit repeats much of its input, so MTP drafts more of it. Several chats at once: 306
-tok/s in total with 8 slots. Seven Qwen4 quants are tested, UD-IQ2_M to UD-Q5_K_XL, and context goes up to 1M
+Speed depends on the text: an edit repeats much of its input, so MTP drafts more of it. Several chats at once: about
+340 tok/s in total with 8 slots in 2.1 (306 in 2.0). Seven Qwen4 quants are tested, UD-IQ2_M to UD-Q5_K_XL, and context goes up to 1M
 tokens with the KV cache in host RAM. Details: [Qwen4-35B-A3B](models/qwen4-35b-a3b/README.md).
 
 <picture>
@@ -122,6 +122,23 @@ Details: [models/inkling-2-mini](models/inkling-2-mini).
 
 Each model folder has the logs and the scripts to reproduce these numbers; every run over time, with its commit
 and notes, is in [bench/](bench/README.md).
+
+## What's in 2.1.0
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/v21-slots-dark.svg">
+  <img alt="New in Ruby 2.1: several chats at once. Qwen4-35B-A3B about 285 tok/s in total with 4 slots and 340 with 8, Inkling 2 Mini 156 with 4, every reply identical to running it alone; going back to a chat in 0.9 s with --chat-resume." src="assets/v21-slots-light.svg" width="100%">
+</picture>
+
+- **Several chats at once, faster and exact.** Qwen4-35B-A3B decodes its slots in batched kernels: about 285 tok/s
+  total with `SLOTS=4` and 340 with `SLOTS=8` on one MI50 (release image, 190 W), every reply identical to running it
+  alone. **Inkling 2 Mini gets slots too** (`SLOTS=4`: 156 tok/s total vs 79 for one chat), images included.
+- **Seeds you can rely on.** A request with a `seed` gives the same text alone, next to other chats, and with MTP on or
+  off. The text for a given seed differs from 2.0.1; temperature 0 is unchanged.
+- **Going back to a chat is instant** (opt-in, Qwen): `--chat-resume MB` keeps the conversations a slot lets go in
+  host RAM, so returning to one restores it instead of reading it again (a 12K-token Qwen4 chat: 13.4 s -> 0.9 s to
+  the first word). `--sys-checkpoint` lets new chats that share a long system prompt and tools skip reading it.
+- **Faster:** Qwen4 prefill +5 % (pp512 1808 tok/s), Inkling decode +6 % (same card, same session as 2.0.1).
 
 ## What's in 2.0.1
 
@@ -250,13 +267,24 @@ with a simulated 16 GB limit). Other gfx906 cards should work but are untested.
 
 ## What's next
 
-**Known issues, limits and what's planned** are kept in one place: [issue #24](https://github.com/G0ldd1/ruby-gfx906/issues/24). What 2.0.1 changed is in the [changelog](CHANGELOG.md).
+**Known issues, limits and what's planned** are kept in one place: [issue #24](https://github.com/G0ldd1/ruby-gfx906/issues/24). What 2.1.0 changed is in the [changelog](CHANGELOG.md).
 
 ## How it works
 
 Ruby repacks the GGUF weights at load, runs decode, prefill and MTP on its own gfx906 kernels, and serves the
 result over an OpenAI-compatible API. [How Ruby runs a model](docs/architecture.md) has the diagram and a map of the
 code.
+
+## How it's built
+
+<img alt="Every GPU job behind Ruby since 29 November 2026 on two MI50s, by day and by project." src="assets/gpu-work-light.svg" width="100%">
+
+If anyone was curious, this has been my GPU usage mapped. Maybe eventually I can mess around with my own engine 😂
+
+Real recording started on 3 December, when every GPU job began going through a queue that logs it (which card it
+used is logged from 5 December; before that the bars are drawn on GPU 0). Everything earlier, from 29 November, is
+mapped from the output files the runs left behind (their file times), so those days show when work ran, not how
+long a card was busy.
 
 ## Help and feedback
 
