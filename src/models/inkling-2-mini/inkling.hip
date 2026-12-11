@@ -1701,7 +1701,7 @@ void Inkling::control(int nc, const float * const * x, const float * const * msg
 bool Inkling::mmq_dense(const DevMat & W, const void * xq, float * out) {
     static const bool on = !getenv("G9_INK_DMMQ") || atoi(getenv("G9_INK_DMMQ")) != 0;
     const int t8 = (nt_ + 7) & ~7;
-    if (!on || nt_ < 8 || t8 > T_) return false;
+    if (!on || bat_ || nt_ < 8 || t8 > T_) return false;   // decode_batch: the matvec kernels (solo-identical)
     const int nc = mv_mmq_cols(W);
     if (!nc) return false;
     if (nc != dit_nc_) {   // items (matrix 0 | rows << 16, first row) for each chunk size t, rows padded to 8
