@@ -74,15 +74,15 @@ Quality is the mean KL divergence against llama.cpp's own output (0 is identical
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
-| UD-IQ2_M | 26.6 GB | 80.7 (1.5×) | 111.2 (2.1×) | 1158 (1.2×) | 0.0106 (0.0112) |
-| UD-IQ3_XXS | 28.7 GB | 104.4 (1.9×) | 133.3 (2.5×) | 1696 (1.8×) | 0.0109 (0.0108) |
+| UD-IQ2_M | 26.6 GB | 80.7 (1.5×) | 111.2 (2.1×) | 1166 (1.2×) | 0.0106 (0.0112) |
+| UD-IQ3_XXS | 28.7 GB | 104.4 (1.9×) | 133.3 (2.5×) | 1742 (1.8×) | 0.0109 (0.0108) |
 | UD-Q3_K_XL | 30.9 GB | 99.9 (1.8×) | 138.1 (2.4×) | 1767 (1.7×) | 0.0129 (0.0126) |
-| UD-IQ4_XS | 32.0 GB | 87.7 (1.5×) | 122.6 (2.1×) | 1626 (1.4×) | 0.0185 (0.0190) |
+| UD-IQ4_XS | 32.0 GB | 87.7 (1.5×) | 122.6 (2.1×) | 1649 (1.5×) | 0.0185 (0.0190) |
 | UD-Q4_K_M | 35.2 GB | 121.3 (2.0×) | 152.5 (2.6×) | 1748 (1.6×) | 0.0166 (0.0183) |
-| **UD-Q4_K_XL** | 36.2 GB | **127.2 (2.1×)** | **160.9 (2.7×)** | **1718 (1.5×)** | 0.0164 (0.0176) |
+| **UD-Q4_K_XL** | 36.2 GB | **127.2 (2.1×)** | **160.9 (2.7×)** | **1807 (1.6×)** | 0.0164 (0.0176) |
 | UD-Q5_K_XL | 43.2 GB | 109.9 (1.8×) | 132.7 (2.2×) | 1606 (1.4×) | 0.0176 (0.0187) |
 
-Against upstream llama.cpp (54 to 60 tok/s decode). Sizes are both file parts; the per-layer embeddings part stays
+Against upstream llama.cpp (54 to 60 tok/s decode). Prefill is Ruby 2.1 (cool card, release image) for IQ2_M, IQ3_XXS, IQ4_XS and Q4_K_XL, and 2.0 for the other three. Sizes are both file parts; the per-layer embeddings part stays
 in system RAM. Quality in brackets is llama.cpp's own noise (its default batch against batch 1); every quant is within it. Context to 1M tokens, logs, and the memory table:
 [models/qwen4-35b-a3b](models/qwen4-35b-a3b).
 
@@ -138,39 +138,11 @@ and notes, is in [bench/](bench/README.md).
 - **Going back to a chat is instant** (opt-in, Qwen): `--chat-resume MB` keeps the conversations a slot lets go in
   host RAM, so returning to one restores it instead of reading it again (a 12K-token Qwen4 chat: 13.4 s -> 0.9 s to
   the first word). `--sys-checkpoint` lets new chats that share a long system prompt and tools skip reading it.
-- **Faster:** Qwen4 prefill +5 % (pp512 1808 tok/s), Inkling decode +6 % (same card, same session as 2.0.1).
+- **Faster:** Qwen4 prefill +5 % (pp512 1807 tok/s), Inkling decode +6 % (same card, same session as 2.0.1).
 
-## What's in 2.0.1
+Earlier releases: [Releases](https://github.com/G0ldd1/ruby-gfx906/releases) and the [changelog](CHANGELOG.md).
 
-- **Faster Qwen4 MTP without a head file.** `MTP=auto` drafts 1 or 2 tokens a step and copies drafts from the prompt
-  when the reply repeats it: an edit through the server 169 -> 209 tok/s, tool calls 170 -> 188 (g9-gen), same text.
-  With the 12-07 head file nothing changes. The rest is in the [changelog](CHANGELOG.md).
-- **`--edit-checkpoint`** (opt-in, by @AIndoria): agents that edit the last message of a long prompt skip reading it
-  again. **Inkling 2 Mini reads still images** (by @AIndoria). A Qwen tool-call parser fix.
-
-## What's in 2.0
-
-- **Two GPUs.** One model across two cards with the layer split (`-e G9_SPLIT=1,0`): replies identical to one card,
-  long prompts and several chats at once get faster, and Qwen4-35B-A3B UD-Q4_K_XL fits on two 16 GB cards. For
-  Qwen3.8-27B, an opt-in tensor split speeds up a single chat. See [Two GPUs](#two-gpus).
-- **Several chats at once on Qwen4.** Up to 8 slots (`SLOTS=8`), each with its own KV cache in host RAM.
-- **Video.** `video_url` in a chat for Qwen4-35B-A3B and Qwen3.8-27B; the vision encoder can run on the GPU
-  (`G9_VISION_GPU=1`, opt-in). See [Images and video](#images-and-video).
-- **More APIs.** Ollama (`/api/chat`, `/api/generate`, `/api/tags`, ...), Anthropic Messages (`/v1/messages`),
-  structured output (`response_format`), `logprobs`, a required or named `tool_choice`, `/tokenize`, embeddings and
-  reranking (`/v1/embeddings`, `/v1/rerank`). Every endpoint: [docs/api.md](docs/api.md).
-- **Sampling.** Server defaults (`--temp`, `--top-p`, `--top-k`, `--min-p`), presence, frequency and repeat
-  penalties, and `reasoning_effort` on every model.
-- **Model management.** `ruby pull` picks a quant for your cards and downloads it, `ruby serve` runs several models
-  behind one port. See [Model management](#model-management).
-- **Faster MTP.** A separate MTP head file for Qwen4 ([docs/mtp-head.md](docs/mtp-head.md)) and adaptive draft depth
-  on Qwen3.8-27B.
-- **Ruby-Harness 2.0.** File and picture attachments, one-file install, `/issue` bug reports. See
-  [Ruby-Harness](#ruby-harness).
-
-The 1.x releases are in [CHANGELOG.md](CHANGELOG.md).
-
-Everything Ruby does:
+## What Ruby does
 
 - **Models:** Qwen4-35B-A3B (text, images, video, MTP; 7 UD quants), Qwen3.8-27B (text, images, video, MTP) and
   Inkling 2 Mini (text and still images), plus [7 tested fine-tunes](docs/fine-tunes.md)

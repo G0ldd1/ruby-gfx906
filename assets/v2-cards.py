@@ -7,7 +7,7 @@ import os, sys
 OUT = sys.argv[1] if len(sys.argv) > 1 else "."
 N = {
     # hero: Qwen4-35B-A3B UD-Q4_K_XL, one MI50, release bench (server, 256 tokens, best MTP depth per task)
-    "edit": 232, "edit_x": 232.2 / 67.0, "chat": 167, "chat_x": 166.8 / 67.4, "pp512": 1721, "pp512_x": 1720.5 / 960.36,
+    "edit": 232, "edit_x": 232.2 / 67.0, "chat": 167, "chat_x": 166.8 / 67.4, "pp512": 1807, "pp512_x": 1806.9 / 960.36,
     "llama_edit": 67.0, "llama_chat": 67.4, "llama_pp": 960,   # release bench 2026-12-09 (bench/results.csv), llama.cpp 15dd330
     # two cards: Qwen4 UD-Q4_K_XL, layer split vs one card, same session (scratch/tsplit/SUMMARY, 2026-12-09)
     "pp4k_one": 1574, "pp4k_split": 2320, "c8_one": 276, "c8_split": 423,

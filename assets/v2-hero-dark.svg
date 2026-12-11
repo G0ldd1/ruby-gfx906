@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 232" width="960" height="232" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
-<title>Ruby 2.0: Qwen4-35B-A3B on one MI50, 232 tok/s editing and 167 tok/s chat with MTP, 1721 tok/s prefill.</title>
+<title>Ruby 2.0: Qwen4-35B-A3B on one MI50, 232 tok/s editing and 167 tok/s chat with MTP, 1807 tok/s prefill.</title>
 <rect x="0.5" y="0.5" width="959" height="231" rx="8" fill="#14161A" stroke="#2C2C2A"/>
 <rect x="0" y="0" width="6" height="232" rx="3" fill="#F0446F"/>
 <text x="28" y="38" font-size="12" font-weight="600" letter-spacing="1.2" fill="#F0446F">NEW IN RUBY 2.0</text>
@@ -19,8 +19,8 @@
 <text x="352" y="192" font-size="12" fill="#898781">llama.cpp 67.4 tok/s</text>
 <rect x="640" y="92" width="292" height="118" rx="6" fill="#1C1F24"/>
 <text x="658" y="120" font-size="13" font-weight="600" fill="#C3C2B7">Prefill, 512 tokens</text>
-<text x="658" y="164" fill="#F0EFEC"><tspan font-size="40" font-weight="700">1721</tspan><tspan font-size="15" font-weight="600" fill="#C3C2B7" dx="6">tok/s</tspan></text>
+<text x="658" y="164" fill="#F0EFEC"><tspan font-size="40" font-weight="700">1807</tspan><tspan font-size="15" font-weight="600" fill="#C3C2B7" dx="6">tok/s</tspan></text>
 <rect x="844" y="134" width="70" height="30" rx="15" fill="#173A28"/>
-<text x="879" y="154" font-size="16" font-weight="700" text-anchor="middle" fill="#3FB97A">1.8×</text>
+<text x="879" y="154" font-size="16" font-weight="700" text-anchor="middle" fill="#3FB97A">1.9×</text>
 <text x="658" y="192" font-size="12" fill="#898781">llama.cpp 960 tok/s</text>
 </svg>

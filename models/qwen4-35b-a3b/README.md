@@ -28,7 +28,7 @@ to a junction of 40 C or less before every run), build 3a2578e, 2026-12-05:
 |---|--:|--:|--:|
 | Decode, 128 tokens | 59.9 tok/s | **127.2 tok/s** | **2.1×** |
 | Decode with MTP depth 1 | 59.9 tok/s | **160.9 tok/s** | **2.7×** |
-| Prefill, 512 tokens | 1150 tok/s | **1718 tok/s** | **1.5×** |
+| Prefill, 512 tokens | 1150 tok/s | **1807 tok/s** | **1.6×** |
 
 - llama.cpp runs with `-ngl 99 -fa 1 -ot per_layer_token_embd=CPU` (the per-layer embeddings on the host, as in Ruby).
 - MTP speed depends on how often the draft is accepted, so on the text.
@@ -43,12 +43,12 @@ not counted in VRAM. Raw logs for each quant: [quants/](quants).
 
 | Quant | Size (both parts) | Decode | Decode with MTP | llama.cpp decode | Prefill (pp512) | llama.cpp prefill | Max context in VRAM, f16 / q8_0 KV |
 |---|--:|--:|--:|--:|--:|--:|--:|
-| UD-IQ2_M | 26.6 GB | 80.7 (1.5×) | 111.2 (2.1×) | 52.8 | 1158 (1.2×) | 978 | 868,352 / 1,630,208 |
-| UD-IQ3_XXS | 28.7 GB | 104.4 (1.9×) | 133.3 (2.5×) | 54.2 | 1696 (1.8×) | 944 | – / 1,436,672 |
+| UD-IQ2_M | 26.6 GB | 80.7 (1.5×) | 111.2 (2.1×) | 52.8 | 1166 (1.2×) | 978 | 868,352 / 1,630,208 |
+| UD-IQ3_XXS | 28.7 GB | 104.4 (1.9×) | 133.3 (2.5×) | 54.2 | 1742 (1.8×) | 944 | – / 1,436,672 |
 | UD-Q3_K_XL | 30.9 GB | 99.9 (1.8×) | 138.1 (2.4×) | 56.9 | 1767 (1.7×) | 1044 | 660,480 / 1,241,088 |
-| UD-IQ4_XS | 32.0 GB | 87.7 (1.5×) | 122.6 (2.1×) | 58.9 | 1626 (1.4×) | 1123 | 612,352 / 1,150,976 |
+| UD-IQ4_XS | 32.0 GB | 87.7 (1.5×) | 122.6 (2.1×) | 58.9 | 1649 (1.5×) | 1123 | 612,352 / 1,150,976 |
 | UD-Q4_K_M | 35.2 GB | 121.3 (2.0×) | 152.5 (2.6×) | 59.8 | 1748 (1.6×) | 1100 | 459,776 / 863,232 |
-| **UD-Q4_K_XL** (v1.1 headline) | 36.2 GB | 127.2 (2.1×) | 160.9 (2.7×) | 59.9 | 1718 (1.5×) | 1150 | 405,504 / – |
+| **UD-Q4_K_XL** (v1.1 headline) | 36.2 GB | 127.2 (2.1×) | 160.9 (2.7×) | 59.9 | 1807 (1.6×) | 1150 | 405,504 / – |
 | UD-Q5_K_XL | 43.2 GB | 109.9 (1.8×) | 132.7 (2.2×) | 59.8 | 1606 (1.4×) | 1126 | 265,216 / 497,664 |
 
 - All tokens per second. MTP is depth 1.
