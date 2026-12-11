@@ -896,6 +896,104 @@ __global__ void __launch_bounds__(256) k_gdn_pf_pre2(int nt, const block_q8_1 * 
     }
 }
 
+// pre3 (ruby): k_gdn_pf_pre2 for TQ consecutive tokens a block (grid (ceil(nt / TQ), 4)), the conv window sliding in
+// registers: a channel's KC - 1 + TQ rows are read once (pre2 read KC rows a token for every channel: 71 % memory-unit
+// busy). blockIdx.y: 0 alpha / beta, 1 the q / k vectors (a wave a vector: lane ln has channels ln and ln + 64, so the
+// l2norm sums are pre2's step 3 as they were), 2 / 3 the two halves of the v channels. Every output is pre2's sum in
+// pre2's order (bit-identical). The block holding token nt - 1 writes the new window of its channels.
+template <int SV, int TQ>
+__global__ void __launch_bounds__(256) k_gdn_pf_pre3(int nt, const block_q8_1 * __restrict__ xq, const uint8_t * __restrict__ wa,
+        const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt, const float * __restrict__ sa,
+        const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin, const float * __restrict__ cw, int KC, int key_dim,
+        float * __restrict__ qs, float * __restrict__ ks, float * __restrict__ vs, float * __restrict__ gs, int Hk, int H, float eps,
+        float * __restrict__ sout) {
+    static_assert(SV == 128, "pre3: two 64-element halves a vector");
+    const int t = threadIdx.x, wv = t / 64, ln = t % 64, tk0 = blockIdx.x * TQ, part = blockIdx.y;
+    const int ntq = min(TQ, nt - tk0);
+    const bool last = tk0 + ntq == nt;
+    // conv + silu of channel ch for the block's tokens: o[j] (token tk0 + j), pre2's sum order (win[i] * cw[i], i < KC)
+    auto conv = [&](int ch, float (&o)[TQ]) {
+        float win[TQ + 7];
+#pragma unroll
+        for (int i = 0; i < TQ + 7; ++i) {
+            if (i >= KC - 1 + ntq) break;
+            const int r = tk0 - (KC - 1) + i;
+            win[i] = r < 0 ? sin[ch * (KC - 1) + KC - 1 + r] : qkv[(int64_t) r * conv_dim + ch];
+        }
+        float w8[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) if (i < KC) w8[i] = cw[ch * KC + i];
+#pragma unroll
+        for (int j = 0; j < TQ; ++j) {
+            if (j >= ntq) break;
+            float s = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) if (i < KC) s += win[j + i] * w8[i];
+            o[j] = s / (1.0f + expf(-s));
+        }
+        if (last)
+            for (int i = 0; i < KC - 1; ++i) {
+                const int r = nt - (KC - 1) + i;
+                sout[ch * (KC - 1) + i] = r < 0 ? sin[ch * (KC - 1) + KC - 1 + r] : qkv[(int64_t) r * conv_dim + ch];
+            }
+    };
+    if (part == 0) {   // 1. alpha (d even) / beta (d odd) of head d / 2, every token of the block
+        for (int j = 0; j < ntq; ++j) {
+            const int tk = tk0 + j;
+            for (int d = wv; d < 2 * H; d += 4) {
+                const int h = d / 2;
+                float p = 0.0f;
+                if (ln < nbE) {
+                    const uint8_t * w = (d & 1 ? wb : wa) + (int64_t) h * rowb + (int64_t) ln * 34;
+                    const block_q8_1 & xb = xq[(int64_t) tk * nbE + ln];
+                    __half_raw hr; hr.x = *(const uint16_t *) w;
+                    const float d8_0 = __half2float(__half(hr));
+                    int sumi = 0;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) sumi = __builtin_amdgcn_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xb.qs + 4 * k), sumi, false);
+                    p = d8_0 * __low2float(xb.ds) * (float) sumi;
+                }
+#pragma unroll
+                for (int o = 32; o > 0; o >>= 1) p += __shfl_xor(p, o, 64);
+                if (ln == 0) {
+                    float * g = gs + ((int64_t) tk * H + h) * 2;
+                    if (!(d & 1)) { const float x = p + dt[h]; const float sp = x > 20.0f ? x : log1pf(expf(x)); g[0] = sp * sa[h]; }
+                    else g[1] = 1.0f / (1.0f + expf(-p));
+                }
+            }
+        }
+    } else if (part == 1) {   // 2 + 3. q / k: conv + silu, then the l2norm (vector u < Hk: q of head u, else k of head u - Hk)
+        for (int u = wv; u < 2 * Hk; u += 4) {
+            const int hk = u < Hk ? u : u - Hk, c0 = (u < Hk ? 0 : key_dim) + hk * SV + ln;
+            float oa[TQ], oc[TQ];
+            conv(c0, oa);
+            conv(c0 + 64, oc);
+#pragma unroll
+            for (int j = 0; j < TQ; ++j) {
+                if (j >= ntq) break;
+                const float a = oa[j], c = oc[j];
+                float s0 = a * a, s1 = c * c;
+#pragma unroll
+                for (int o = 32; o > 0; o >>= 1) { s0 += __shfl_xor(s0, o, 64); s1 += __shfl_xor(s1, o, 64); }
+                float ss = 0.0f;
+                ss += s0; ss += s1;
+                const float sc = rsqrtf(ss / SV + eps / SV);
+                float * dst = (u < Hk ? qs : ks) + ((int64_t) (tk0 + j) * Hk + hk) * SV;
+                dst[ln] = (a * sc) * (1.0f / sqrtf((float) SV));
+                dst[ln + 64] = (c * sc) * (1.0f / sqrtf((float) SV));
+            }
+        }
+    } else {   // 2. v channels, half part - 2 of them
+        const int nv = conv_dim - 2 * key_dim, v0 = (part - 2) * (nv / 2), v1 = part == 2 ? nv / 2 : nv;
+        for (int cv = v0 + t; cv < v1; cv += 256) {
+            float o[TQ];
+            conv(2 * key_dim + cv, o);
+#pragma unroll
+            for (int j = 0; j < TQ; ++j) if (j < ntq) vs[(int64_t) (tk0 + j) * H * SV + cv] = o[j];
+        }
+    }
+}
+
 // scan: the recurrence of k_gdn_head_n step 4 (same lanes, same order), the state in registers; reads S, writes it back
 template <int SV>
 __global__ void __launch_bounds__(512) k_gdn_pf_scan(int nt, float * __restrict__ S, const float * __restrict__ qs,
@@ -3132,7 +3230,13 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
         float * qs = gpf_.as<float>(), * ks = qs + (size_t) nt * KD, * vs = ks + (size_t) nt * KD, * gs = vs + (size_t) nt * HS,
               * so = gs + (size_t) nt * H * 2;
         static const bool pre2 = !getenv("G9_GDN_PRE") || atoi(getenv("G9_GDN_PRE")) != 0;   // 0: a block a (head, token)
-        if (pre2 && fq8 && E / 32 <= 64)
+        // G9_GDN_PRE3=0: pre2 (pre3: the conv window slides over 8 tokens a block; same sums)
+        static const bool pre3 = !getenv("G9_GDN_PRE3") || atoi(getenv("G9_GDN_PRE3")) != 0;
+        if (pre2 && pre3 && fq8 && E / 32 <= 64 && c.ssm_conv <= 8)
+            k_gdn_pf_pre3<128, 8><<<dim3((nt + 7) / 8, 4), 256, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, Wa.mat(0), Wb.mat(0),
+                E / 32, (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), c.conv_dim(),
+                cs + pin * half, Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, KD, qs, ks, vs, gs, Hk, H, c.eps, cs + (pin ^ 1) * half);
+        else if (pre2 && fq8 && E / 32 <= 64)
             k_gdn_pf_pre2<128><<<nt, 256, (size_t) 2 * KD * sizeof(float), st_>>>(nt, (const block_q8_1 *) q8_.p, Wa.mat(0), Wb.mat(0),
                 E / 32, (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), c.conv_dim(),
                 cs + pin * half, Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, KD, qs, ks, vs, gs, Hk, H, c.eps, cs + (pin ^ 1) * half);
