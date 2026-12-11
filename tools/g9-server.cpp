@@ -524,7 +524,8 @@ private:
         if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
         S.mtp_live = S.mode != 0;
         S.ctl = SpecCtl();
-        S.ctl.init(mtp_d_, m.cfg().qwen4);
+        S.ctl.init(mtp_d_, m.cfg().qwen4, draft_vocab);
+        S.ctl.toks(T.begin(), T.end());
         S.ph = m.hpend();
         int32_t y;
         if (S.mode == 2) {
@@ -569,6 +570,7 @@ private:
         int ng = ctl.lookup([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), NM - 1);
         if (ng > 0 && m.n_past() + ng + 1 >= n_ctx_) ng = 0;
         const bool d0 = ng == 0 || ctl.mtp_first();
+        m.mtp_vocab = ctl.draft_vocab();
         const float * lgd = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, d0);
         bool more = d0 ? draft(lgd, 0) : false;
         const int32_t md0 = d0 ? d[0] : -1;
@@ -613,6 +615,8 @@ private:
         }
         m.commit(a + 1);
         ctl.seen(md0, md0 >= 0 && (a > 0 ? d[0] : nxt) == md0, ng, a);
+        for (int k = 0; k < a; ++k) ctl.tok(d[k]);
+        ctl.tok(nxt);
         S.cur.push_back(S.y);
         for (int k = 0; k < a; ++k) S.cur.push_back(d[k]);
         S.mtp_n = S.cur.size();

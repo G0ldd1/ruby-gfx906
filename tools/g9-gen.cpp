@@ -396,7 +396,8 @@ int main(int argc, char ** argv) {
         std::vector<int32_t> d(NM), in(NM), ys(NM), nd(NM); std::vector<float> vs(NM);
         // spec_ctl.h: the depth (1 .. --mtp) from the acceptance so far, and lookup drafts (Qwen4 default; G9_SPEC_ADAPT)
         SpecCtl ctl;
-        ctl.init(mtp_d, mc.qwen.qwen4);
+        ctl.init(mtp_d, mc.qwen.qwen4, ms.vocab);
+        ctl.toks(toks.begin(), toks.end()); ctl.tok(y);
         std::vector<int32_t> hs;   // prompt + output, the pending token last (the lookup's history)
         if (ctl.ngk > 0) { hs.assign(toks.begin(), toks.end()); hs.push_back(y); }
         // G9_MTP_PROF=1: GPU time a cycle by phase (events; every phase ends in its top-k's stream sync):
@@ -428,6 +429,7 @@ int main(int argc, char ** argv) {
             int ng = ctl.lookup([&](int i) { return hs[i]; }, (int) hs.size(), nd.data(), NM - 1);
             if (ng > 0 && m.n_past() + ng + 1 > n_ctx) ng = 0;
             const bool d0 = ng == 0 || ctl.mtp_first();   // the MTP head drafts token 0 (else it only takes the pairs)
+            m.mtp_vocab = ctl.draft_vocab();
             pbeg();
             const float * lgd = m.mtp(ph, pt.data(), np, m.n_past() - np + 1, d0);
             pmid();
@@ -461,6 +463,8 @@ int main(int argc, char ** argv) {
             y = ys[a];
             if (!done) emit(y);
             if (ctl.ngk > 0) { for (int k = 0; k < a; ++k) hs.push_back(d[k]); hs.push_back(y); }
+            for (int k = 0; k < a; ++k) ctl.tok(d[k]);
+            ctl.tok(y);
             ph = m.h_n(0);
             pt.assign(d.begin(), d.begin() + a); pt.push_back(y);
         }
@@ -473,8 +477,8 @@ int main(int argc, char ** argv) {
         for (int k = 0; k < NM; ++k) fprintf(stderr, " %d", hist[k]);
         fprintf(stderr, "\n");
         if (ctl.adapt || ctl.ngk > 0)
-            fprintf(stderr, "spec: depth 2 in %ld of %ld cycles (adapt %d); lookup (k >= %d) %ld cycles, %ld drafts, %ld accepted (%.1f %%)\n",
-                    ctl.n_d2, ctl.n_cyc, (int) ctl.adapt, ctl.ngk, ctl.n_ng, ctl.n_ng_dr, ctl.n_ng_acc, 100.0 * ctl.n_ng_acc / std::max(1L, ctl.n_ng_dr));
+            fprintf(stderr, "spec: depth 2 in %ld of %ld cycles (adapt %d), draft vocab %d in %ld; lookup (k >= %d) %ld cycles, %ld drafts, %ld accepted (%.1f %%)\n",
+                    ctl.n_d2, ctl.n_cyc, (int) ctl.adapt, ctl.vfix > 0 ? ctl.vfix : ctl.vcut, ctl.n_vcut, ctl.ngk, ctl.n_ng, ctl.n_ng_dr, ctl.n_ng_acc, 100.0 * ctl.n_ng_acc / std::max(1L, ctl.n_ng_dr));
         if (gap > 0) fprintf(stderr, "adaptive depth (gap %.2f): %.2f drafts a cycle\n", gap, (double) dsum / std::max(1, cycles));
         if (prof) {
             const char * nm[7] = {"draft body", "draft lm_head", "draft top-k", "verify body", "verify lm_head", "verify top-k", "commit + host"};

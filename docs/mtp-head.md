@@ -124,3 +124,8 @@ Sampled output keeps the model's distribution, because every draft is a fixed to
 
 Speeds are in tok/s, measured on MI50 Qwen4-35B-A3B UD-Q4_K_XL, same session. `G9_SPEC_ADAPT=0` turns the
 controller off. The `G9_NGRAM*` and `G9_SPEC_*` variables in docs/env.md tune it.
+
+With no draft vocab fixed (by `--draft-vocab`, `G9_MTP_VOCAB` or a head file), the controller also chooses the
+draft vocab. The draft scores token ids below 98304 while fewer than 5 % of the recent tokens are at or above that
+id, and the full vocab otherwise; CJK text falls back to the full vocab. Against the full vocab this gives +2 to
++4 % on English chat, code, edits and tool calls, and leaves Chinese unchanged.
