@@ -62,7 +62,7 @@ as one card, MTP equal to plain decode, and concurrent replies equal to solo one
 **Not on Qwen4 in 2.0.** Ruby refuses `G9_TSPLIT` with Qwen4-35B-A3B. With two or more slots its replies differed from
 solo replies (and with eight, requests failed), and with one slot it was slower than one card (MTP 1: 146.5 vs
 151.6 tok/s), since Qwen4 reads only about 3 B parameters a token and the extra synchronisation outweighs the halved
-reads. A fix is planned for a later release. Use the layer split for Qwen4.
+reads. Use the layer split for Qwen4; what's planned is in [known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24).
 
 **16 GB cards:** use the layer split. It is the mode the release gate checks on two cards capped at 16 GB, its replies
 match one card, and it fits Qwen4 UD-Q4_K_XL on two 16 GB cards. The tensor split is not available for Qwen4 and

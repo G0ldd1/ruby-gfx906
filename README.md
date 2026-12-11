@@ -185,7 +185,7 @@ Ruby runs one model across two cards in two ways:
 
 A single chat does not get faster with the layer split: each token still passes every layer in turn. The tensor
 split is refused on Qwen4 in 2.0 (with several slots its replies differed from solo ones, and with one it was slower
-than one card); a fix is planned for a later release. Numbers and settings: [docs/multi-gpu.md](docs/multi-gpu.md).
+than one card); see [known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24). Numbers and settings: [docs/multi-gpu.md](docs/multi-gpu.md).
 
 ## Images and video
 
@@ -250,12 +250,7 @@ with a simulated 16 GB limit). Other gfx906 cards should work but are untested.
 
 ## What's next
 
-**New models:** Qwen3.8-Flash-Next (on two 32 GB cards), the Qwen3.5-9B family, and the Bonsai models (Bonsai 8B at
-1 bit, Ternary Bonsai 9B and 27B). Follow them in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions).
-
-**Next:** the tensor split for Qwen4; going back to an earlier chat without reading its prompt again (today
-`SLOTS=4` keeps four chats warm, see the [FAQ](docs/faq.md)); MTP with several slots on Qwen4. Also planned: several
-requests at once for Inkling and faster Qwen prefill. What 2.0.1 changed is in the [changelog](CHANGELOG.md).
+**Known issues, limits and what's planned** are kept in one place: [issue #24](https://github.com/G0ldd1/ruby-gfx906/issues/24). What 2.0.1 changed is in the [changelog](CHANGELOG.md).
 
 ## How it works
 
