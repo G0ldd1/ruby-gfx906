@@ -2,7 +2,7 @@
 // decode_batch, one slot a column. Each is the original's text with only the column's pointers / position taken from
 // QsaBTab (blockIdx of the column: k_idx_q y, k_qsa_score y, k_qsa_topk x, k_attn_sel z), so every column's values
 // are bit-identical to its own q4_attn_col launches. Regenerate when qwen4_qsa.inc's kernels change.
-struct QsaBTab { const __half * ip[8]; const uint8_t * K[8]; const uint8_t * V[8]; int pb[8]; int pos[8]; };
+struct QsaBTab { const __half * ip[8]; const uint8_t * K[8]; const uint8_t * V[8]; const int * map[8]; int pb[8]; int pos[8]; int hcb[8]; };
 
 __global__ void __launch_bounds__(128) k_idx_q_b(const float * __restrict__ qr, const float * __restrict__ qn, float * __restrict__ qo,
                                                int nh, float eps, RopeP rp, QsaBTab qt) {
@@ -138,9 +138,11 @@ __global__ void __launch_bounds__(1024) k_qsa_topk_b(QsaBTab qt, const float * _
 
 template <int G, bool Q8>
 __global__ void __launch_bounds__(256) k_attn_sel_b(const float * __restrict__ q, QsaBTab qt,
-        const int * __restrict__ sel, int ldsel, int KB, const int * __restrict__ map, int hcb, int Wb,
+        const int * __restrict__ sel, int ldsel, int KB, int Wb,
         float * __restrict__ part, int n_head_kv, int rows, float scale, int n_head) {
     const uint8_t * __restrict__ K = qt.K[blockIdx.z], * __restrict__ V = qt.V[blockIdx.z];
+    const int * __restrict__ map = qt.map[blockIdx.z];
+    const int hcb = qt.hcb[blockIdx.z];
     constexpr int HD = 256, RB = Q8 ? 16 + HD : 2 * HD;
     __shared__ float qs[G][HD], sc[G][32], ml[G][2];
     __shared__ int prow[32];

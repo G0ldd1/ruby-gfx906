@@ -15,11 +15,11 @@ struct AttnBTab { AttnBCol c[8]; };
 
 __global__ void k_attn_prep_b(AttnBTab tab, const float * __restrict__ qg, const float * __restrict__ kin, const float * __restrict__ vin,
         const float * __restrict__ qn, const float * __restrict__ kn, float * __restrict__ qout, float * __restrict__ gate,
-        int n_head, int n_head_kv, int hd, float eps, RopeP rp) {
+        int n_head, int n_head_kv, int hd, float eps, RopeP rp, int q8 = 0) {
     const int b = blockIdx.y;   // the body offsets its rows by blockIdx.y: undo it for the per-column cache rows and positions
-    const int64_t back = (int64_t) b * n_head_kv * 2 * hd;
+    const int64_t back = (int64_t) b * n_head_kv * (q8 ? 16 + hd : 2 * hd);
     const int p = tab.c[b].pos - b;
-    attn_prep_body(qg, kin, vin, qn, kn, qout, gate, tab.c[b].kc - back, tab.c[b].vc - back, n_head, n_head_kv, hd, eps, rp, p, p, p, p, 0, nullptr);
+    attn_prep_body(qg, kin, vin, qn, kn, qout, gate, tab.c[b].kc - back, tab.c[b].vc - back, n_head, n_head_kv, hd, eps, rp, p, p, p, p, q8, nullptr);
 }
 
 template <int G>
@@ -193,10 +193,12 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B) {
     static const bool ab = !getenv("G9_ATTN_B") || atoi(getenv("G9_ATTN_B")) != 0;
     bool dense = ab && !kvq8_ && !attn_old_ && !img_pos_ && c.n_head == 8 * c.n_head_kv && c.n_head <= 48;
     for (int b = 0; dense && b < B; ++b) { use_slot(slots[b]); dense = !(qsa_on_ && n_past_ + 1 > (P > 0 ? c.idx_topk + P - 1 : o_.n_ctx)); }
-    // q4-slotsmax: every column past the dense range (VRAM f16 KV): q4_attn_col's selection launches once for all B
-    // columns (qwen4_slots_qsa.inc), not once a column (G9_QSA_B=0: off)
-    static const bool qb = !getenv("G9_QSA_B") || atoi(getenv("G9_QSA_B")) != 0;
-    bool selb = qb && !dense && B > 1 && qsa_on_ && P > 0 && !kvh_ && !kvq8_ && !img_pos_ && !attn_old_ && c.n_head == 8 * c.n_head_kv;
+    // q4-slotsmax: every column past the dense range: q4_attn_col's selection launches once for all B columns
+    // (qwen4_slots_qsa.inc), not once a column; host KV: each column's kvh_get on its slot between top-K and the
+    // attention, as before (G9_QSA_B=0: off; 2: VRAM f16 KV only)
+    static const int qb = getenv("G9_QSA_B") ? atoi(getenv("G9_QSA_B")) : 1;
+    bool selb = qb > 0 && !dense && B > 1 && qsa_on_ && P > 0 && !img_pos_ && !attn_old_ && c.n_head == 8 * c.n_head_kv &&
+                (qb == 1 || (!kvh_ && !kvq8_)) && (!kvh_ || qsa_S_ >= qsa_kb_);
     for (int b = 0; selb && b < B; ++b) { use_slot(slots[b]); selb = n_past_ + 1 > c.idx_topk + P - 1; }
     for (int b = 0; b < B; ++b) {
         use_slot(slots[b]);
@@ -225,16 +227,27 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B) {
             pt.c[b].pos = pb + pos_off_;
             qt.ip[b] = ip_[il].as<__half>(); qt.K[b] = (const uint8_t *) kv_k_[il].p; qt.V[b] = (const uint8_t *) kv_v_[il].p;
             qt.pb[b] = pb; qt.pos[b] = pb + pos_off_;
+            qt.map[b] = kvh_ ? kmap_[il].as<int>() : nullptr; qt.hcb[b] = kvh_ ? hc_ / P : 0;
             nbmax = std::max(nbmax, (pb + 1) / P);
         }
         use_slot(keep);
         k_attn_prep_b<<<dim3(nh + nkv, B), hd, (hd + 8) * 4, st_>>>(pt, qg_.as<float>(), kk_.as<float>(), vv_.as<float>(), Vv(L(il, "attn_q_norm.weight")),
-            Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), nh, nkv, hd, c.eps, rp);
+            Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), nh, nkv, hd, c.eps, rp, kvq8_ ? 1 : 0);
         mv(L(il, "indexer.q_proj.weight"), xn_.as<float>(), E, qir_.as<float>(), B);
         k_idx_q_b<<<dim3(NHI, B), DI, 0, st_>>>(qir_.as<float>(), Vv(L(il, "indexer.q_norm.weight")), qiq_.as<float>(), NHI, c.eps, rp, qt);
         k_qsa_score_b<4><<<dim3((nbmax + 255) / 256, B), 256, 0, st_>>>(qt, qiq_.as<float>(), qsc_.as<float>(), qsa_ldsc_, P, 1.0f / sqrtf((float) DI));
         k_qsa_topk_b<<<B, 1024, 0, st_>>>(qt, qsc_.as<float>(), qsa_ldsc_, P, qsa_kb_, qsel_.as<int>(), qsa_ldsel_);
-        k_attn_sel_b<8, false><<<dim3(nkv, QSA_NCH, B), 256, 0, st_>>>(q_.as<float>(), qt, qsel_.as<int>(), qsa_ldsel_, qsa_kb_, nullptr, 0, 1,
+        if (kvh_) {   // each column's selected blocks into its slot's VRAM cache (S >= KB: kvh_get never splits one query)
+            for (int b = 0; b < B; ++b) {
+                use_slot(slots[b]);
+                if (!kvh_get(il, b, 1)) throw std::runtime_error("qwen4: batched QSA host KV");
+            }
+            use_slot(keep);
+        }
+        const int Wb = kvh_ ? qsa_W_ / P : 1;
+        if (kvq8_) k_attn_sel_b<8, true><<<dim3(nkv, QSA_NCH, B), 256, 0, st_>>>(q_.as<float>(), qt, qsel_.as<int>(), qsa_ldsel_, qsa_kb_, Wb,
+            qpart_.as<float>(), nkv, B * nh, c.attn_scale, nh);
+        else k_attn_sel_b<8, false><<<dim3(nkv, QSA_NCH, B), 256, 0, st_>>>(q_.as<float>(), qt, qsel_.as<int>(), qsa_ldsel_, qsa_kb_, Wb,
             qpart_.as<float>(), nkv, B * nh, c.attn_scale, nh);
         // attn_combine picks k_attn_combine<1, 16> for one column's nh <= 48 rows: the same kernel for B nh rows
         k_attn_combine<1, 16><<<dim3(B * nh, 4), 1024, 0, st_>>>(qpart_.as<float>(), gate_.as<float>(), ao_.as<float>(), QSA_NCH, B * nh);
