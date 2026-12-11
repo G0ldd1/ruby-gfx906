@@ -26,7 +26,10 @@ struct MtpHead {
 MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, const QwenConfig & c, const std::string & arg);
 
 // the effective draft settings: explicit flag > environment > head file > the model's default > off. Returns the log line.
-struct MtpSettings { int depth; float gap; int vocab; };
+// spec: run the speculation controller where the model has one (Qwen4). Off when the depth is a head file's: its
+// recorded depth / gap / draft vocab were tuned for that head (fixed depth 3 + gap 4 + vocab 65536 for the 12-07 Qwen4
+// head beat the controller on code / edits / tool calls), so --mtp auto with a head file keeps 2.0's behaviour.
+struct MtpSettings { int depth; float gap; int vocab; bool spec = true; };
 std::string mtp_settings(const MtpHead & h, bool has_head, int depth_arg, float gap_arg, int vocab_arg, bool greedy_only,
                          bool greedy, MtpSettings & s);
 

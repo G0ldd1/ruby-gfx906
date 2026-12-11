@@ -209,6 +209,7 @@ struct GenEngine {
 // acceptance changes. 0: the full vocabulary. --mtp-gap G (or G9_MTP_GAP, or ruby.mtp.gap): adaptive depth for greedy MTP.
 // main() sets both from mtp_settings() (mtp_head.h).
 static int draft_vocab = 0;
+static bool spec_on = true;   // MtpSettings::spec: off when the depth is a head file's
 static float mtp_gap = 0;
 // --edit-checkpoint (or G9_EDIT_CHECKPOINT=1), default off: a prompt's prefill also keeps a checkpoint 128 .. 255 tokens before
 // its end (CheckpointStore::prefill), so an edit to the last message re-prefills only the tail. It adds a prefill boundary,
@@ -524,7 +525,7 @@ private:
         if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
         S.mtp_live = S.mode != 0;
         S.ctl = SpecCtl();
-        S.ctl.init(mtp_d_, m.cfg().qwen4, draft_vocab);
+        S.ctl.init(mtp_d_, m.cfg().qwen4 && spec_on, draft_vocab);
         S.ctl.toks(T.begin(), T.end());
         S.ph = m.hpend();
         int32_t y;
@@ -1161,7 +1162,7 @@ int main(int argc, char ** argv) {
             MtpSettings ms{};
             fprintf(stderr, "g9-server: %s\n",
                     mtp_settings(hd, mc.qwen.has_mtp || !hd.path.empty(), mtp_d, gap_arg, vocab_arg, false, true, ms).c_str());
-            mtp_d = ms.depth; mtp_gap = ms.gap; draft_vocab = ms.vocab; mtp_file = mtp_d > 0 ? hd.path : "";
+            mtp_d = ms.depth; mtp_gap = ms.gap; draft_vocab = ms.vocab; spec_on = ms.spec; mtp_file = mtp_d > 0 ? hd.path : "";
         }
         if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && n_slots > 1 && getenv("G9_KV_HOST") && atoi(getenv("G9_KV_HOST")))
             setenv("G9_KV_SLOTS", "4096", 0);   // host KV: a smaller VRAM block cache a slot (the fit and the model read it)

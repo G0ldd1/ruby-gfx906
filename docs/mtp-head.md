@@ -125,6 +125,11 @@ Sampled output keeps the model's distribution, because every draft is a fixed to
 Speeds are in tok/s, measured on MI50 Qwen4-35B-A3B UD-Q4_K_XL, same session. `G9_SPEC_ADAPT=0` turns the
 controller off. The `G9_NGRAM*` and `G9_SPEC_*` variables in docs/env.md tune it.
 
+A head file that records a depth (`ruby.mtp.depth`, as `scripts/mtp-head.py` writes) turns the controller off: `--mtp auto`
+then runs the file's depth, gap and draft vocab as in 2.0. For the 12-07 Qwen4 head (depth 3, gap 4, vocab 65536) those
+settings beat the controller on code, edits and tool calls. To run the controller with a head file anyway, pass
+`--mtp 2 --mtp-gap 0 --draft-vocab 0`.
+
 With no draft vocab fixed (by `--draft-vocab`, `G9_MTP_VOCAB` or a head file), the controller also chooses the
 draft vocab. The draft scores token ids below 98304 while fewer than 5 % of the recent tokens are at or above that
 id, and the full vocab otherwise; CJK text falls back to the full vocab. Against the full vocab this gives +2 to

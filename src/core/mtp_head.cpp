@@ -95,9 +95,9 @@ std::string mtp_settings(const MtpHead & h, bool has_head, int depth_arg, float 
     const char * ds;
     if (depth_arg >= 0) { s.depth = depth_arg; ds = "--mtp"; }
     else if (depth_arg == -2) {   // --mtp auto
-        if (rec && h.depth > 0) { s.depth = h.depth; ds = "auto: the head file's"; }
+        if (rec && h.depth > 0) { s.depth = h.depth; s.spec = false; ds = "auto: the head file's"; }
         else { s.depth = has_head ? (h.def_depth > 0 ? h.def_depth : 1) : 0; ds = has_head ? "auto" : "auto: no head"; }
-    } else if (rec && h.depth > 0 && (!greedy_only || greedy)) { s.depth = h.depth; ds = "the head file's"; }
+    } else if (rec && h.depth > 0 && (!greedy_only || greedy)) { s.depth = h.depth; s.spec = false; ds = "the head file's"; }
     else if (rec && h.depth > 0) { s.depth = 0; ds = "off: MTP here is greedy, pass --temp 0 or --mtp"; }
     else { s.depth = 0; ds = "default"; }
     if (!has_head) s.depth = 0;
@@ -114,7 +114,8 @@ std::string mtp_settings(const MtpHead & h, bool has_head, int depth_arg, float 
     else { s.vocab = 0; vs = "full"; }
     std::string head = rec ? h.path + (h.autop ? " (found next to the model)" : " (--mtp-file)") : has_head ? "built-in" : "none";
     char b[256];
-    snprintf(b, sizeof b, " | depth %d (%s), gap %g (%s), draft vocab %d (%s)", s.depth, ds, s.gap, gs, s.vocab, vs);
+    snprintf(b, sizeof b, " | depth %d (%s), gap %g (%s), draft vocab %d (%s)%s", s.depth, ds, s.gap, gs, s.vocab, vs,
+             !s.spec && h.def_depth > 0 ? ", controller off (the head file's settings)" : "");
     std::string r = "MTP head: " + head + b;
     if (!h.note.empty()) r += "\n  " + h.note;
     return r;

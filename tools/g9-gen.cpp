@@ -396,7 +396,7 @@ int main(int argc, char ** argv) {
         std::vector<int32_t> d(NM), in(NM), ys(NM), nd(NM); std::vector<float> vs(NM);
         // spec_ctl.h: the depth (1 .. --mtp) from the acceptance so far, and lookup drafts (Qwen4 default; G9_SPEC_ADAPT)
         SpecCtl ctl;
-        ctl.init(mtp_d, mc.qwen.qwen4, ms.vocab);
+        ctl.init(mtp_d, mc.qwen.qwen4 && ms.spec, ms.vocab);
         ctl.toks(toks.begin(), toks.end()); ctl.tok(y);
         std::vector<int32_t> hs;   // prompt + output, the pending token last (the lookup's history)
         if (ctl.ngk > 0) { hs.assign(toks.begin(), toks.end()); hs.push_back(y); }
