@@ -200,10 +200,27 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B) {
     bool selb = qb > 0 && !dense && B > 1 && qsa_on_ && P > 0 && !img_pos_ && !attn_old_ && c.n_head == 8 * c.n_head_kv &&
                 (qb == 1 || (!kvh_ && !kvq8_)) && (!kvh_ || qsa_S_ >= qsa_kb_);
     for (int b = 0; selb && b < B; ++b) { use_slot(slots[b]); selb = n_past_ + 1 > c.idx_topk + P - 1; }
+    // q4-slotsmax: the indexer cache rows of all B columns in two launches, not two a column (G9_IDX_B=0: off)
+    static const bool ixb = !getenv("G9_IDX_B") || atoi(getenv("G9_IDX_B")) != 0;
+    const bool idxb = ixb && idx_on_ && B > 1;
+    if (idxb) {
+        IdxBTab it{};
+        bool pool = false;
+        for (int b = 0; b < B; ++b) {
+            use_slot(slots[b]);
+            const int pb = n_past_, j0 = pb / P, j1 = (pb + 1) / P;
+            it.ik[b] = ik_[il].as<__half>(); it.ip[b] = ip_[il].as<__half>(); it.pp[b] = q4_pool_pos_.as<int>();
+            it.pb[b] = pb; it.j0[b] = j1 > j0 ? j0 : -1; it.pos_off[b] = pos_off_;
+            pool = pool || j1 > j0;
+        }
+        use_slot(keep);
+        k_idx_raw_b<<<B, DI, 0, st_>>>(it, kidx_.as<float>(), DI, qsa_W_);
+        if (pool) k_idx_pool_b<<<dim3(1, B), 128, 0, st_>>>(it, Vv(L(il, "indexer.k_norm.weight")), P, DI, c.eps, rp, qsa_W_);
+    }
     for (int b = 0; b < B; ++b) {
         use_slot(slots[b]);
         const int pb = n_past_;
-        if (idx_on_) {   // qsa_index for one token at row pb
+        if (idx_on_ && !idxb) {   // qsa_index for one token at row pb
             k_idx_raw<<<1, DI, 0, st_>>>(kidx_.as<float>() + (size_t) b * DI, ik_[il].as<__half>(), pb, DI, qsa_W_);
             const int j0 = pb / P, j1 = (pb + 1) / P;
             if (j1 > j0)
