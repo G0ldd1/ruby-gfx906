@@ -2,6 +2,23 @@
 
 Ruby 2.0: see the [release notes](https://github.com/G0ldd1/ruby-gfx906/releases) and the README.
 
+## 2.0
+
+**v2.0.1:** Qwen4-35B-A3B's MTP gets a speculation controller. With the MTP head built into the model file,
+`MTP=auto` now drafts 1 or 2 tokens a step depending on how often recent drafts were accepted, and adds drafts copied
+from the prompt when the reply repeats it (edits, tool calls, rewrites). The text is the same as plain decode. One
+request through the server, one MI50: an edit 169 -> 209 tok/s. With g9-gen: tool calls 170 -> 188, code 164 -> 173,
+proofreading 169 -> 218, chat 140 -> 144. With the separate 12-07 head file (`mtp-Qwen4-35B-A3B-1207-Q8_0.gguf`), the
+file's own settings run, unchanged from 2.0 (see [docs/mtp-head.md](docs/mtp-head.md)). Also:
+- Qwen tool calls: a string argument holding a `</parameter>` line no longer splits the call.
+- `--edit-checkpoint` (opt-in): a client that edits or replaces the last message of a long prompt no longer makes
+  the server read the whole prompt again (a 19K-token Qwen4 prompt: 17.6 s -> 0.24 s). By
+  [@AIndoria](https://github.com/AIndoria) ([#17](https://github.com/G0ldd1/ruby-gfx906/pull/17)).
+- Still images on Inkling 2 Mini (`--mmproj`, `image_url`), by [@AIndoria](https://github.com/AIndoria)
+  ([#21](https://github.com/G0ldd1/ruby-gfx906/pull/21)).
+- Docs from [#22](https://github.com/G0ldd1/ruby-gfx906/issues/22), thanks to @TFas: MTP with shared slots, the
+  server-wide sampling defaults, and PCIe 3.0 x8 does not hold the layer split back.
+
 ## 1.1
 
 **v1.1.8:** the Docker image now ships the per-model tune tables (`tune/`); every earlier image ran without them.

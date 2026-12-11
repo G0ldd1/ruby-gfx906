@@ -88,7 +88,7 @@ its recurrent layers, not its attention cache, so it cannot be resumed once anot
 To keep several chats warm, give the server more slots: `-e SLOTS=4` (or `--slots 4`). A request goes to the slot
 whose conversation matches it the longest, so up to four chats resume without reading their prompts again. The cost:
 each slot needs its own KV cache (less context fits), and Qwen4 does not run MTP with more than one slot (single-chat
-decode about 124 instead of about 145 tok/s on an MI50, Q4_K_XL). Resuming any earlier chat from one slot is planned for 2.0.1.
+decode about 124 instead of about 145 tok/s on an MI50, Q4_K_XL). Resuming any earlier chat from one slot is planned for a later release.
 
 ## How were the numbers measured?
 
