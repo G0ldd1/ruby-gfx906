@@ -21,7 +21,8 @@
 // Inkling 2 Mini files (arch inkling2_loop) run on InkEngine: one sequence at a time (requests queue), the prompt in
 // chunks (Inkling::forward), plain sampling; prefix reuse and checkpoints (conv states + SWA rings, ~0.2 GB each)
 // as a Qwen slot. --slots N (2 .. 8): InkSlots, up to N requests decoding together (Inkling::decode_batch), each slot
-// its own KV cache of --ctx tokens (no images there yet). --mtp is refused. --mmproj (still images, one slot): the rows
+// its own KV cache of --ctx tokens; each column of a batched step runs decode's kernels, so a reply is the one it would
+// get alone. --mtp is refused. --mmproj (still images, any --slots): the rows
 // enter at ordinary sequential positions after the input norm (Inkling::forward_rows); a span is reused whole (its
 // image SHA-256 and row count) or recomputed.
 #include "httplib.h"
@@ -1070,7 +1071,6 @@ public:
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
         if (T.empty()) throw std::runtime_error("empty prompt");
         if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
-        if (!r.imgs.empty()) throw std::runtime_error("this model takes no images");
         auto j = std::make_shared<Job>();
         j->T = T; j->r = r;
         { std::lock_guard<std::mutex> lk(qm_); q_.push_back(j); }
@@ -1096,6 +1096,7 @@ public:
 private:
     struct Slot {
         std::vector<int32_t> cur;          // the tokens the slot's state holds
+        std::vector<ImgKey> cur_imgs;      // the image spans it holds (InkEngine's cur_imgs_)
         std::unique_ptr<CheckpointStore> ck;
         std::shared_ptr<Job> job;
         uint64_t used = 0;
@@ -1182,29 +1183,72 @@ private:
         S.maxstop = 0;
         for (auto & x : r.stop) S.maxstop = std::max(S.maxstop, x.size());
         S.done = false; S.thought = false;
+        for (auto & im : r.imgs) {   // image rows (InkEngine's rules): sequential spans inside the prompt, not its last token
+            if (!im.seq || im.ny != 1 || !im.embd) throw std::runtime_error("internal: Inkling takes sequential image rows only");
+            if (im.at < 0 || im.at + im.nx >= N) throw std::runtime_error("internal: an image span outside the prompt");
+            if ((int) im.embd->size() != im.nx * mc_.ink.n_embd) throw std::runtime_error("internal: image rows are not the decoder width");
+            if (im.id.empty()) throw std::runtime_error("internal: an image span without its identity");
+        }
         Inkling & m = *m_;
         m.use_slot(s);
         const auto t0 = clk::now();
+        // prefix reuse and checkpoints as InkEngine: a span is reused whole (position, rows, image SHA-256) or recomputed
+        auto uncut = [&](size_t n) {
+            for (auto & im : r.imgs) if ((size_t) im.at < n && n < (size_t) (im.at + im.nx)) return (size_t) im.at;
+            return n;
+        };
+        std::vector<ImgKey> req;
+        for (auto & im : r.imgs) req.push_back({im.at, im.nx, im.id});
         size_t L = 0;
         while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
+        L = std::min(L, img_agree(S.cur_imgs, req, L));
+        if (!r.imgs.empty()) L = uncut(L);
         if (L < S.cur.size() || L >= (size_t) N || m.n_past() != (int) S.cur.size()) {
             const std::vector<int32_t> pre(T.begin(), T.begin() + std::min<size_t>(L, N - 1));
-            const size_t rr = S.ck->restore_longest(pre, m.stream());
+            size_t rr = S.ck->restore_longest(pre, m.stream(), [&](const std::vector<int32_t> & p, const std::string & id) { return id == img_ident(req, p.size()); });
+            if (rr > 0 && uncut(rr) != rr) rr = 0;
             if (rr == 0) m.reset();
             m.set_n_past((int) rr);
             S.cur.assign(T.begin(), T.begin() + rr);
             L = rr;
         }
+        S.cur_imgs.clear();
+        for (auto & k : req) if ((size_t) k.at < L) S.cur_imgs.push_back(k);
         out.n_reused = (int) L;
+        out.enc_hits = r.enc_hits;
+        for (auto & im : r.imgs) {
+            out.img_rows += im.nx;
+            out.img_rows_reused += std::max(0, std::min((int) L, im.at + im.nx) - im.at);
+        }
+        std::vector<const float *> rows;   // forward_rows: a chunk's image rows (null: a text token)
         auto feed = [&](int a, int e) {
             while (a < e) {
                 const int n = std::min(m.n_ubatch(), e - a);
-                m.forward(&T[a], n, false);
+                bool img = false;
+                if (!r.imgs.empty()) {
+                    rows.assign(n, nullptr);
+                    for (auto & im : r.imgs)
+                        for (int t = std::max(a, im.at); t < std::min(a + n, im.at + im.nx); ++t) {
+                            rows[t - a] = im.embd->data() + (size_t) (t - im.at) * mc_.ink.n_embd;
+                            img = true;
+                        }
+                }
+                if (img) m.forward_rows(&T[a], rows.data(), n);
+                else m.forward(&T[a], n, false);
                 S.cur.insert(S.cur.end(), T.begin() + a, T.begin() + a + n);
                 a += n;
             }
         };
-        if ((int) L < N - 1) { feed((int) L, N - 1); S.ck->save(std::vector<int32_t>(T.begin(), T.end() - 1), m.stream()); }
+        auto ck_save = [&](const std::vector<int32_t> & p) { S.ck->save(p, m.stream(), img_ident(req, p.size())); };
+        int z = 0;   // a checkpoint where the last image span ends (InkEngine's)
+        for (auto & im : r.imgs) z = std::max(z, im.at + im.nx);
+        if ((int) L < N - 1) {
+            int a = (int) L;
+            if (a < z && z < N - 1) { feed(a, z); ck_save(std::vector<int32_t>(T.begin(), T.begin() + z)); a = z; }
+            feed(a, N - 1);
+            ck_save(std::vector<int32_t>(T.begin(), T.end() - 1));
+        }
+        S.cur_imgs = req;
         feed(std::max((int) L, N - 1), N);
         S.smp = std::make_unique<Sampler>(r.sp, m.n_vocab());
         if (r.grammar) S.smp->set_tool_grammar(*tx, *r.grammar);
@@ -1480,7 +1524,6 @@ int main(int argc, char ** argv) {
         arch = mc.arch;
         if (arch != Arch::QWEN35 && arch != Arch::INKLING) throw std::runtime_error("unsupported architecture");
         if (arch == Arch::INKLING) {
-            if (!mmproj.empty() && n_slots > 1) throw std::runtime_error("Inkling: --mmproj with --slots 1 only (for now)");
             if (n_slots > 8) { fprintf(stderr, "g9-server: Inkling: --slots 8 at most\n"); n_slots = 8; }
             if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
             mtp_d = 0;
