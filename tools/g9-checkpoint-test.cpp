@@ -72,7 +72,7 @@ static void test_recomputed_prefix(int device_slots, size_t host_budget) {
 // --sys-checkpoint: a checkpoint where the shared system part ends, so a new conversation restores there
 static void test_sys_cut() {
     for (bool tail : {false, true}) {
-        Session s(2, 0);
+        Session s(2, 64);   // with the tail cut, 3 checkpoints: the sys one spills to host
         std::vector<int32_t> a(9000), b;
         std::iota(a.begin(), a.end(), 3);
         b = a;
