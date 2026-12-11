@@ -156,6 +156,7 @@ int main(int argc, char ** argv) {
             m.forward(toks.data() + j0, n, false);
         }
         for (int32_t t : toks) smp.accept(t);
+        smp.begin_reply();
         m.logits_to_host(lg.data());
         auto t1 = clk::now();
         if (!chat && !pfile) printf("%s", prompt.c_str());
@@ -521,6 +522,7 @@ int main(int argc, char ** argv) {
         } catch (const std::exception & e) { fprintf(stderr, "g9-gen: chunked prefill off (%s)\n", e.what()); m.reset(); s = 0; }
         for (; s < P; ++s) m.decode(toks[s]);
         for (int32_t t : toks) smp.accept(t);
+        smp.begin_reply();
     }
     const int K = smp.topk_needed();
     std::vector<int32_t> tki(64); std::vector<float> tkv(64);

@@ -1,3 +1,4 @@
+#include <random>
 #include "text.h"
 #include "llama.h"
 #include "common.h"
@@ -275,7 +276,8 @@ Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
         if (p.top_p < 1.f) llama_sampler_chain_add(chain_, llama_sampler_init_top_p(p.top_p, 1));
         if (p.min_p > 0.f) llama_sampler_chain_add(chain_, llama_sampler_init_min_p(p.min_p, 1));
         llama_sampler_chain_add(chain_, llama_sampler_init_temp(p.temp));
-        llama_sampler_chain_add(chain_, llama_sampler_init_dist(p.seed));
+        ctr_ = true;   // the draw itself: draw_ctr
+        seed_ = p.seed == 0xFFFFFFFFu ? ((uint64_t) std::random_device{}() << 32 | std::random_device{}()) : p.seed;
     }
     cand_.resize(sizeof(llama_token_data) * n_vocab);
     k_need_ = p.temp <= 0.f ? 1 : p.top_k > 0 && p.top_k <= 64 ? p.top_k : 0;
@@ -345,7 +347,7 @@ int32_t Sampler::sample(const float * logits) {
     for (int i = 0; i < n_vocab_; ++i) c[i] = {i, logits[i], 0.f};
     llama_token_data_array a{c, (size_t) n_vocab_, -1, false};
     llama_sampler_apply(chain_, &a);
-    return a.data[a.selected].id;
+    return ctr_ ? draw_ctr(a) : a.data[a.selected].id;
 }
 
 int32_t Sampler::sample_topk(const int32_t * ids, const float * vals, int k) {
@@ -353,7 +355,33 @@ int32_t Sampler::sample_topk(const int32_t * ids, const float * vals, int k) {
     for (int i = 0; i < k; ++i) c[i] = {ids[i], vals[i], 0.f};
     llama_token_data_array a{c, (size_t) k, -1, true};   // sorted, largest first
     llama_sampler_apply(chain_, &a);
-    return a.data[a.selected].id;
+    return ctr_ ? draw_ctr(a) : a.data[a.selected].id;
+}
+
+static uint64_t mix64(uint64_t x) {   // splitmix64's finaliser
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 27; x *= 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+// u = f(seed, index, attempt) in [0, 1), then the first token, largest logit first (ties: lower id), whose running sum
+// of exp(logit - max) passes u times the total. Only the kept tokens' logits and u decide it, not their order in a.
+int32_t Sampler::draw_ctr(const llama_token_data_array & a) {
+    std::vector<std::pair<float, int32_t>> v;
+    v.reserve(a.size);
+    for (size_t i = 0; i < a.size; ++i) if (a.data[i].logit > -INFINITY) v.push_back({a.data[i].logit, a.data[i].id});
+    if (v.empty()) return a.data[0].id;
+    std::sort(v.begin(), v.end(), [](const std::pair<float, int32_t> & x, const std::pair<float, int32_t> & y) {
+        return x.first != y.first ? x.first > y.first : x.second < y.second; });
+    std::vector<double> e(v.size());
+    double tot = 0;
+    for (size_t i = 0; i < v.size(); ++i) { e[i] = std::exp((double) v[i].first - (double) v[0].first); tot += e[i]; }
+    uint64_t x = mix64(seed_ ^ mix64(0x9E3779B97F4A7C15ull * (uint64_t) (pos_ + 1)));
+    x = mix64(x + 0xD1B54A32D192ED03ull * (uint64_t) att_++);
+    const double u = (double) (x >> 11) * 0x1.0p-53 * tot;
+    double cum = 0;
+    for (size_t i = 0; i < v.size(); ++i) { cum += e[i]; if (u < cum) return v[i].second; }
+    return v.back().second;
 }
 
 bool Sampler::release_if_cut(int32_t wanted) {
@@ -388,6 +416,8 @@ void Sampler::accept(int32_t tok) {
         }
     }
     llama_sampler_accept(chain_, tok);
+    ++pos_;
+    att_ = 0;
 }
 
 } // namespace g9

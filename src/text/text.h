@@ -10,6 +10,7 @@
 struct llama_model;
 struct llama_vocab;
 struct llama_sampler;
+struct llama_token_data_array;
 struct common_chat_templates;
 struct common_chat_templates_deleter;
 struct common_chat_params;
@@ -97,6 +98,11 @@ public:
     int topk_needed() const { return k_need_; }
     int32_t sample_topk(const int32_t * ids, const float * vals, int k);
     void accept(int32_t tok);
+    // Sampled tokens (temp > 0) come from a counter draw: u from (seed, the reply's token index, the attempt at that
+    // index) and the token by inverse CDF over the kept tokens, largest logit first. The same seed and logits give the
+    // same text whether a request runs alone, with others (slots) or with MTP (whose verify keeps a draft only when it
+    // is this draw). accept() moves to the next index; begin_reply() starts the count after any prompt accept()s.
+    void begin_reply() { pos_ = 0; att_ = 0; }
     // The template's lazy tool-call grammar (as llama-server): idle until <tool_call> outside the thinking, then only
     // well-formed calls of the request's tools. A picked token is checked with allowed(); a rejected one is picked again
     // over the allowed tokens (topk_allowed on the full logits, then sample_topk). accept() advances the grammar.
@@ -121,6 +127,11 @@ private:
     int n_vocab_;
     int k_need_ = 0;
     bool pen_ = false;   // penalties in the chain: accept() feeds it the reply's tokens
+    bool ctr_ = false;   // temp > 0: the counter draw ends the chain (no llama dist sampler)
+    uint64_t seed_ = 0;
+    int64_t pos_ = 0;    // the reply's token index
+    int att_ = 0;        // draws at this index (a token the grammar refuses is drawn again)
+    int32_t draw_ctr(const llama_token_data_array & a);
 };
 
 } // namespace g9

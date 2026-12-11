@@ -4,6 +4,11 @@ Ruby 2.0: see the [release notes](https://github.com/G0ldd1/ruby-gfx906/releases
 
 ## 2.0
 
+**Next:** a request with a `seed` now gives the same text whether it runs alone, alongside other requests
+(`--slots`), or with MTP on or off (one of the [known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24)). A
+sampled token comes from a draw keyed on the seed and the token's place in the reply, and sampled MTP keeps a draft
+only when it is that same draw. The text for a given seed differs from 2.0.1's; temperature 0 is unchanged.
+
 **v2.0.1:** Qwen4-35B-A3B's MTP gets a speculation controller. With the MTP head built into the model file,
 `MTP=auto` now drafts 1 or 2 tokens a step depending on how often recent drafts were accepted, and adds drafts copied
 from the prompt when the reply repeats it (edits, tool calls, rewrites). The text is the same as plain decode. One

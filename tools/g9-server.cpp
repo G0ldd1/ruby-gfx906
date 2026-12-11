@@ -131,19 +131,6 @@ static size_t utf8_ok(const std::string & s) {
     return s.size();
 }
 
-// the request's sampling distribution over the K largest logits (sorted, largest first): llama.cpp's chain order
-// top_k -> top_p -> min_p (on the raw logits' softmax) -> temp -> softmax. Returns (id, p) of the kept tokens.
-static std::vector<std::pair<int32_t, float>> sample_dist(const int32_t * ids, const float * v, int K, const SamplerParams & sp) {
-    int n = sp.top_k > 0 ? std::min(K, sp.top_k) : K;
-    std::vector<double> p(n);
-    auto soft = [&](double t) { double s = 0; for (int i = 0; i < n; ++i) { p[i] = std::exp((v[i] - v[0]) / t); s += p[i]; } for (int i = 0; i < n; ++i) p[i] /= s; };
-    if (sp.top_p < 1.f) { soft(1.0); double c = 0; int k = 0; while (k < n) { c += p[k++]; if (c >= sp.top_p) break; } n = std::max(1, k); }
-    if (sp.min_p > 0.f) { soft(1.0); int k = 1; while (k < n && p[k] >= sp.min_p * p[0]) ++k; n = k; }
-    soft(std::max(1e-6, (double) sp.temp));
-    std::vector<std::pair<int32_t, float>> r(n);
-    for (int i = 0; i < n; ++i) r[i] = {ids[i], (float) p[i]};
-    return r;
-}
 // logprobs: token t's log-probability under the model's raw logits (log-softmax, temperature 1, before any sampler or
 // grammar), and the n most likely tokens with theirs
 static TokLogprob token_logprob(const float * lg, int V, int32_t t, int n) {
@@ -164,16 +151,6 @@ static TokLogprob token_logprob(const float * lg, int V, int32_t t, int n) {
     }
     return r;
 }
-static int32_t draw(const std::vector<std::pair<int32_t, float>> & d, std::mt19937 & rng, int32_t skip = -1) {
-    double tot = 0;
-    for (auto & e : d) if (e.first != skip) tot += e.second;
-    if (tot <= 0) return d[0].first;
-    double u = std::uniform_real_distribution<double>(0.0, tot)(rng);
-    for (auto & e : d) { if (e.first == skip) continue; u -= e.second; if (u <= 0) return e.first; }
-    for (auto it = d.rbegin(); it != d.rend(); ++it) if (it->first != skip) return it->first;
-    return d[0].first;
-}
-
 // One request: the HTTP thread that made it waits here and streams its text; the engine thread fills it in.
 struct Job {
     std::vector<int32_t> T;
@@ -336,7 +313,6 @@ private:
         std::vector<int32_t> pt;                  // MTP: tokens since ph
         SpecCtl ctl;                              // MTP: depth and lookup drafts (spec_ctl.h)
         std::unique_ptr<Sampler> smp;
-        std::mt19937 rng;
         int max_new = 0;
         size_t maxstop = 0;
         clk::time_point t1;
@@ -406,22 +382,6 @@ private:
         const int n = allowed_row(S, row, ki, kv);
         return n ? S.smp->sample_topk(ki.data(), kv.data(), n) : t;
     }
-    // sample_dist with the disallowed tokens taken out (sampled MTP: accept / draw from the constrained distribution)
-    std::vector<std::pair<int32_t, float>> dist_for(Slot & S, const int32_t * ids, const float * v, int K, const float * row) {
-        auto d = sample_dist(ids, v, K, S.job->r.sp);
-        if (!S.smp->constrained() || (!S.smp->allowed(ids[0]) && S.smp->release_if_cut(ids[0]))) return d;
-        d.erase(std::remove_if(d.begin(), d.end(), [&](const std::pair<int32_t, float> & e) { return !S.smp->allowed(e.first); }), d.end());
-        if (d.empty()) {
-            std::vector<int32_t> ki; std::vector<float> kv;
-            const int n = allowed_row(S, row, ki, kv);
-            return n ? sample_dist(ki.data(), kv.data(), n, S.job->r.sp) : sample_dist(ids, v, K, S.job->r.sp);
-        }
-        float s = 0.f;
-        for (auto & e : d) s += e.second;
-        if (s > 0.f) for (auto & e : d) e.second /= s;
-        return d;
-    }
-
     // the next token from logits row `row` (device) for a slot decoding plainly
     int32_t pick(Slot & S, const float * row) {
         Qwen35 & m = *m_;
@@ -531,17 +491,7 @@ private:
         S.ctl.init(mtp_d_, m.cfg().qwen4 && spec_on, draft_vocab);
         S.ctl.toks(T.begin(), T.end());
         S.ph = m.hpend();
-        int32_t y;
-        if (S.mode == 2) {
-            S.rng.seed(j.r.sp.seed == 0xFFFFFFFFu ? std::random_device{}() : j.r.sp.seed);
-            const int K = std::min(64, j.r.sp.top_k > 0 ? j.r.sp.top_k : 64);
-            std::vector<int32_t> ki(K); std::vector<float> kv(K);
-            m.topk_rows(row, 0, 1, K, ki.data(), kv.data());
-            y = draw(dist_for(S, ki.data(), kv.data(), K, row), S.rng);
-            S.smp->accept(y);
-        } else {
-            y = pick(S, row);
-        }
+        const int32_t y = pick(S, row);
         S.pt.assign(1, y);
         S.y = y;
         emit(S, y, row);
@@ -601,20 +551,29 @@ private:
             }
             nxt = a < D ? ys[a] : constrain(S, ys[D], L + (size_t) D * V);
             S.smp->accept(nxt);
-        } else {   // sampled MTP: accept draft k with p(draft), else draw from p without it
-            const int K = std::min(64, j.r.sp.top_k > 0 ? j.r.sp.top_k : 64);
+        } else {   // sampled MTP: draft k kept only when it is the sampler's own draw at that index (as plain decode)
+            const int K = S.smp->topk_needed();
             std::vector<int32_t> ki((size_t) (D + 1) * K);
-            std::vector<float> kv((size_t) (D + 1) * K);
-            m.topk_rows(m.logits_n(0), V, D + 1, K, ki.data(), kv.data());
+            std::vector<float> kv((size_t) (D + 1) * K), lg;
+            const float * L = m.logits_n(0);
+            if (K) m.topk_rows(L, V, D + 1, K, ki.data(), kv.data());
+            auto target = [&](int r) {
+                const float * row = L + (size_t) r * V;
+                int32_t t;
+                if (K) t = S.smp->sample_topk(&ki[(size_t) r * K], &kv[(size_t) r * K], K);
+                else {
+                    lg.resize(V);
+                    G9_CK(hipMemcpy(lg.data(), row, (size_t) V * 4, hipMemcpyDeviceToHost));
+                    t = S.smp->sample(lg.data());
+                }
+                return constrain(S, t, row);
+            };
             for (; a < D; ++a) {
-                const auto pd = dist_for(S, ki.data() + (size_t) a * K, kv.data() + (size_t) a * K, K, m.logits_n(0) + (size_t) a * V);
-                float p = 0.f;
-                for (auto & e : pd) if (e.first == d[a]) p = e.second;
-                if (std::uniform_real_distribution<float>(0.f, 1.f)(S.rng) < p) { S.smp->accept(d[a]); continue; }   // accepted
-                nxt = draw(pd, S.rng, d[a]);
-                break;
+                const int32_t t = target(a);
+                if (t != d[a]) { nxt = t; break; }
+                S.smp->accept(t);
             }
-            if (nxt < 0) nxt = draw(dist_for(S, ki.data() + (size_t) a * K, kv.data() + (size_t) a * K, K, m.logits_n(0) + (size_t) a * V), S.rng);
+            if (nxt < 0) nxt = target(D);
             S.smp->accept(nxt);
         }
         m.commit(a + 1);
