@@ -3593,6 +3593,20 @@ std::vector<StateRegion> Qwen35::state_regions() {
     return r;
 }
 
+std::vector<StateRegion> Qwen35::seq_regions(int n) {
+    std::vector<StateRegion> r;
+    if (kvh_ || split_ || ts_ || q4_pool_pos_.p || n < 0 || n > o_.n_ctx) return r;
+    const size_t kb = (size_t) n * c_.n_head_kv * kv_rb_;
+    for (size_t il = 0; il < kv_k_.size(); ++il)
+        if (kv_k_[il].p) { r.push_back({kv_k_[il].p, kb}); r.push_back({kv_v_[il].p, kb}); }
+    if (idx_on_) {
+        const size_t DI = c_.idx_dim, P = c_.idx_pool;
+        for (size_t il = 0; il < ik_.size(); ++il) if (ik_[il].p) r.push_back({ik_[il].p, (size_t) n * DI * 2});
+        for (size_t il = 0; il < ip_.size(); ++il) if (ip_[il].p) r.push_back({ip_[il].p, (size_t) n / P * DI * 2});
+    }
+    return r;
+}
+
 void Qwen35::commit(int a) {
     if (ts_fan()) { ts_run([=](Qwen35 & r) { r.commit(a); }); return; }
     const QwenConfig & c = c_;

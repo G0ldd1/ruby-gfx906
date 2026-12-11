@@ -88,6 +88,11 @@ public:
     int h_width() const { return c_.qwen4 ? c_.hcw() : c_.n_embd; }   // floats an MTP h row (qwen4exp: the hc-wide residual)
     bool has_mtp() const { return mtp_on_; }
     std::vector<StateRegion> state_regions();       // recurrent state + the pending MTP h (CheckpointStore)
+    // chat resume (g9-server): the current slot's per-row buffers for rows [0, n), each a prefix of its buffer: K and V of
+    // every attention layer (the MTP head's too) and, qwen4, the indexer's raw keys and the pooled keys of complete
+    // blocks. Empty when they are not plain prefixes on one card: host KV, a layer or tensor split, or a slot that has
+    // read an image (its pool position table).
+    std::vector<StateRegion> seq_regions(int n);
     void prepare_checkpoint();
     void restore_checkpoint_prefix(const int32_t * tokens, int n);
     void set_n_past(int n);   // host KV: rows past n come from the ring again

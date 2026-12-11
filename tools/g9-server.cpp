@@ -86,6 +86,7 @@ struct GenReq {
     std::shared_ptr<const common_chat_params> grammar;   // tools with tool_choice auto: its lazy tool-call grammar
     // Inkling, tool_choice required: a text block, or a second thinking block, opens a tool block instead
     int32_t ink_call = -1, ink_text = -1, ink_think = -1;   // <|content_invoke_tool_json|>, <|content_text|>, <|content_thinking|>
+    int sys_end = 0;             // --sys-checkpoint: prompt tokens of the system prompt and tools (0: none found)
 };
 
 // RFC 4648 base64 (padding optional, whitespace skipped); throws on other characters
@@ -195,6 +196,17 @@ static float mtp_gap = 0;
 // its end (CheckpointStore::prefill), so an edit to the last message re-prefills only the tail. It adds a prefill boundary,
 // which changes Qwen4's greedy output against an unsplit prefill; off, the prefill boundaries are the release's.
 static bool edit_checkpoint = false;
+// --sys-checkpoint (or G9_SYS_CHECKPOINT=1), default off: a prompt's prefill also keeps a checkpoint where the system prompt
+// and tools end (GenReq::sys_end), so a new conversation that shares them restores there and reads only its own messages.
+// Like --edit-checkpoint it adds a prefill boundary (Qwen4's greedy text can differ from an unsplit prefill); every request
+// with those system prompt and tools splits at the same place, restored or not, so restored and cold replies agree.
+static bool sys_checkpoint = false;
+// --chat-resume MB (or G9_CHAT_RESUME_MB), default 0 (off): pinned host RAM for conversations that slots let go
+// (ConvArchive), so returning to an earlier chat restores its KV rows and recurrent state on any slot instead of reading
+// its prompt again. G9_CHAT_RESUME_MIN (default 512): a conversation is kept only when its checkpoint holds at least this
+// many tokens past what the new request shares with it.
+static size_t chat_resume_mb = 0;
+static int chat_resume_min = 512;
 
 class Engine : public GenEngine {
 public:
@@ -218,6 +230,15 @@ public:
             S_[s].ck = std::make_unique<CheckpointStore>(m_->state_regions(), nv, ((size_t) 4 << 30) / n_slots);
         }
         m_->use_slot(0);
+        if (chat_resume_mb > 0) {   // the KV rows must be plain prefixes on one card, the state copied on the model's stream
+            bool one_card = !m_->seq_regions(1).empty();
+            for (auto & r : m_->state_regions()) one_card = one_card && !r.s;
+            if (one_card) {
+                arch_ = std::make_unique<ConvArchive>(chat_resume_mb << 20, S_[0].ck->bytes_per_checkpoint());
+                fprintf(stderr, "g9-server: chat resume: up to %zu MB of host RAM for conversations slots let go (%.0f MB state a checkpoint)\n",
+                        chat_resume_mb, S_[0].ck->bytes_per_checkpoint() / 1048576.0);
+            } else fprintf(stderr, "g9-server: chat resume off: host KV or a split (the KV rows are not one card's)\n");
+        }
         warmup();
         G9_CK(hipGetDevice(&dev_));   // the model's card (a layer split: the home card)
         th_ = std::thread([this] { G9_CK(hipSetDevice(dev_)); loop(); });   // HIP's current card is per thread
@@ -422,11 +443,38 @@ private:
         // ---- prefix reuse
         size_t L = 0;
         while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
+        // chat resume: the request leaves the slot's conversation, whose rows past L are about to be rewritten
+        if (arch_ && L < S.cur.size()) archive(s, S, L);
         // restore a checkpoint when the state went past the shared prefix, covers all of T, is stale after an error, or
         // (MTP) the slot decoded plainly past mtp_n: its MTP KV has no rows for those tokens, so prefill them again
         const bool mtp_stale = mtp_d_ > 0 && L > S.mtp_n;
-        if (L < S.cur.size() || L >= (size_t) N || m.n_past() != (int) S.cur.size() || mtp_stale) {
-            std::vector<int32_t> pre(T.begin(), T.begin() + std::min<size_t>(mtp_stale ? std::min(L, S.mtp_n) : L, N - 1));
+        const bool rewind = L < S.cur.size() || L >= (size_t) N || m.n_past() != (int) S.cur.size() || mtp_stale;
+        std::vector<int32_t> pre;
+        if (rewind) pre.assign(T.begin(), T.begin() + std::min<size_t>(mtp_stale ? std::min(L, S.mtp_n) : L, N - 1));
+        // chat resume: a kept conversation that covers more of T than this slot can give
+        bool resumed = false;
+        if (arch_ && j.r.imgs.empty()) {
+            ConvArchive::Ref ref;
+            const size_t ak = arch_->find(T, (size_t) N - 1, ref);
+            std::vector<StateRegion> rows;
+            if (ak > (rewind ? S.ck->longest(pre) : L) && !(rows = m.seq_regions((int) ak)).empty()) {
+                const auto ta = clk::now();
+                arch_->load(ref, rows, m.state_regions(), st);
+                m.set_n_past((int) ak);
+                m.restore_checkpoint_prefix(T.data(), (int) ak);
+                m.set_pos_off(0);
+                S.ck->clear();   // the slot's checkpoints were taken over the rows just replaced
+                m.prepare_checkpoint();
+                S.ck->save(std::vector<int32_t>(T.begin(), T.begin() + ak), st);
+                S.cur.assign(T.begin(), T.begin() + ak);
+                S.mtp_n = mtp_d_ > 0 ? ak : 0;
+                L = ak;
+                resumed = true;
+                fprintf(stderr, "g9-server: slot %d: chat resume: %zu tokens restored from host RAM in %.1f ms\n",
+                        s, ak, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+            }
+        }
+        if (!resumed && rewind) {
             const size_t rr = S.ck->restore_longest(pre, st);
             if (rr == 0) m.reset();
             m.set_n_past((int) rr);
@@ -468,7 +516,9 @@ private:
             }
             if (a < e) feed_text(a, e);
         };
-        if (edit_checkpoint) S.ck->prefill(T, (int) L, st, feed, [&] { m.prepare_checkpoint(); });
+        const int sys_cut = sys_checkpoint && j.r.imgs.empty() ? j.r.sys_end : 0;
+        if (edit_checkpoint || sys_cut > (int) L)
+            S.ck->prefill(T, (int) L, st, feed, [&] { m.prepare_checkpoint(); }, {}, sys_cut, edit_checkpoint);
         else if ((int) L < N - 1) {
             feed((int) L, N - 1);
             m.prepare_checkpoint();
@@ -495,6 +545,34 @@ private:
         S.pt.assign(1, y);
         S.y = y;
         emit(S, y, row);
+    }
+
+    // chat resume: slot s's conversation past `keep` tokens is about to be rewritten. Its checkpoints past keep +
+    // chat_resume_min - 1 that the slot's KV rows still back (a prefix of cur; with MTP, of the rows its MTP KV holds) go
+    // to host RAM with rows [0, the longest). Not after an error (the state may not hold cur) or with image rows.
+    void archive(int s, Slot & S, size_t keep) {
+        Qwen35 & m = *m_;
+        if (m.n_past() != (int) S.cur.size()) return;
+        const size_t lim = mtp_d_ > 0 ? std::min(S.cur.size(), S.mtp_n) : S.cur.size();
+        std::vector<ConvArchive::Point> pts;
+        size_t n = 0;
+        S.ck->each_prefix_of(S.cur, keep + (size_t) std::max(1, chat_resume_min) - 1, lim,
+                             [&](size_t k, const void * p, bool host) { pts.push_back({k, p, host}); n = std::max(n, k); });
+        // the live state too when it is past the last checkpoint (MTP: only while its MTP state is current): a next prompt
+        // that repeats the reply (tool-call turns keep it) resumes where the slot stopped, as the slot itself would
+        if (lim == S.cur.size() && n < lim && lim >= keep + (size_t) std::max(1, chat_resume_min)) {
+            m.prepare_checkpoint();
+            pts.push_back({lim, nullptr, false});
+            n = lim;
+        }
+        if (pts.empty() || std::any_of(S.cur.begin(), S.cur.begin() + n, [](int32_t t) { return t < 0; })) return;
+        const auto rows = m.seq_regions((int) n);
+        if (rows.empty()) return;
+        const auto ta = clk::now();
+        const bool ok = arch_->put(S.cur, rows, pts, m.stream(), m.state_regions());
+        fprintf(stderr, "g9-server: slot %d: chat resume: %s %zu tokens (%zu checkpoint%s) in %.1f ms; %zu kept, %.0f MB\n",
+                s, ok ? "kept" : "could not keep", n, pts.size(), pts.size() == 1 ? "" : "s",
+                std::chrono::duration<double, std::milli>(clk::now() - ta).count(), arch_->entries(), arch_->bytes_used() / 1048576.0);
     }
 
     // one MTP cycle for slot s (greedy: mode 1, sampled: mode 2), the only active slot
@@ -734,6 +812,7 @@ private:
     ModelConfig mc_;
     std::unique_ptr<Qwen35> m_;
     std::vector<Slot> S_;
+    std::unique_ptr<ConvArchive> arch_;   // chat resume (G9_CHAT_RESUME_MB), else none
     int mtp_d_, n_ctx_, bmax_;
     uint64_t tick_ = 0;
     const bool prof_ = getenv("G9_SRV_PROF") != nullptr;   // step profile in the request log (syncs after decode)
@@ -1407,11 +1486,15 @@ static int64_t file_size(const std::string & p) {
 int main(int argc, char ** argv) {
     g9diag::log_init();   // stderr unchanged; its last 200 lines kept for /v1/diag
     if (const char * e = getenv("G9_EDIT_CHECKPOINT")) edit_checkpoint = atoi(e) != 0;   // --edit-checkpoint also turns it on
+    if (const char * e = getenv("G9_SYS_CHECKPOINT")) sys_checkpoint = atoi(e) != 0;     // --sys-checkpoint also turns it on
+    if (const char * e = getenv("G9_CHAT_RESUME_MB")) chat_resume_mb = (size_t) std::max(0, atoi(e));   // --chat-resume MB
+    if (const char * e = getenv("G9_CHAT_RESUME_MIN")) chat_resume_min = std::max(1, atoi(e));
     if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == '-') return g9rag::rag_main(argc, argv);   // no chat model: --embed / --rerank only
     if (argc < 2) {
         fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D|auto] [--mtp-file F|none] [--alias NAME] [--no-think]\n"
                         "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
-                        "                 [--draft-vocab N] [--mtp-gap G] [--edit-checkpoint] [--video-fps F] [--video-max-frames N] [--video-dir D]\n"
+                        "                 [--draft-vocab N] [--mtp-gap G] [--edit-checkpoint] [--sys-checkpoint] [--chat-resume MB]\n"
+                        "                 [--video-fps F] [--video-max-frames N] [--video-dir D]\n"
                         "                 [--embed EMB.gguf] [--rerank RERANK.gguf] [--embed-ctx N]\n"
                         "                 [--temp T] [--top-p P] [--top-k K] [--min-p P] [--presence-penalty P]\n"
                         "                 [--frequency-penalty P] [--repeat-penalty P] [--repeat-last-n N]   (request defaults)\n"
@@ -1450,6 +1533,8 @@ int main(int argc, char ** argv) {
         else if (a == "--mtp-file") mtp_file = next();
         else if (a == "--draft-vocab") vocab_arg = std::max(0, std::stoi(next()));
         else if (a == "--edit-checkpoint") edit_checkpoint = true;
+        else if (a == "--sys-checkpoint") sys_checkpoint = true;
+        else if (a == "--chat-resume") chat_resume_mb = (size_t) std::max(0, std::stoi(next()));
         else if (a == "--no-warmup") setenv("G9_WARMUP", "0", 1);   // no load-time warm-up (Engine / InkEngine warmup)
         else if (a == "--alias") alias = next();
         else if (a == "--no-think") think_default = false;
@@ -1663,6 +1748,27 @@ int main(int argc, char ** argv) {
             else throw std::invalid_argument("stop must be a string or a list of strings");
         }
     };
+    // --sys-checkpoint: where the system prompt and tools end in a prompt's tokens. The template is rendered again with the
+    // first other message's text changed; the boundary is where the two token lists part (inside that message's header,
+    // the same for every conversation with this system prompt and tools). 0 when there is nothing before that message,
+    // or under 256 tokens.
+    auto sys_boundary = [&](common_chat_templates_inputs in, const std::vector<int32_t> & toks) -> int {
+        size_t i = 0;
+        while (i < in.messages.size() && (in.messages[i].role == "system" || in.messages[i].role == "developer")) ++i;
+        if (i >= in.messages.size() || (i == 0 && in.tools.empty())) return 0;
+        common_chat_msg & mm = in.messages[i];
+        if (!mm.content.empty()) mm.content.insert(0, "~#");
+        else if (!mm.content_parts.empty()) mm.content_parts[0].text.insert(0, "~#");
+        else return 0;
+        const auto t0 = clk::now();
+        const std::vector<int32_t> alt = tx.prompt_tokens(common_chat_templates_apply(tx.templates(), in));
+        const size_t lim = std::min(alt.size(), toks.size());
+        const int b = (int) (std::mismatch(toks.begin(), toks.begin() + lim, alt.begin()).first - toks.begin());
+        if (getenv("G9_SYS_CHECKPOINT_LOG"))
+            fprintf(stderr, "g9-server: sys checkpoint at %d of %zu tokens (%.1f ms)\n", b, toks.size(),
+                    std::chrono::duration<double, std::milli>(clk::now() - t0).count());
+        return b >= 256 && b < (int) toks.size() - 1 ? b : 0;
+    };
     auto prepare = [&](json body) {
         Prep p;
         GenReq & g = p.g;
@@ -1822,7 +1928,10 @@ int main(int argc, char ** argv) {
             if (n < 0 || n > 20) throw std::invalid_argument("top_logprobs must be 0 .. 20");
             g.logprobs = n;
         }
-        if (images.empty()) p.toks = tx.prompt_tokens(cp);
+        if (images.empty()) {
+            p.toks = tx.prompt_tokens(cp);
+            if (sys_checkpoint && !ink_chat) g.sys_end = sys_boundary(in, p.toks);
+        }
         else {   // text tokens + image rows (encoded here, outside the engine thread)
             std::vector<VisionSeg> segs;
             const auto te = clk::now();
