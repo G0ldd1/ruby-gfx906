@@ -58,8 +58,8 @@ context there.
 
 For Qwen4-35B-A3B, download both parts of the model into `~/models`, and also the MTP head file with Qwen's
 2026-12-07 MTP update (873 MiB): Ruby finds it next to the model and drafts faster with it. Where to get it, and how
-to check or build it: [mtp-head.md](mtp-head.md). The download location is still to be announced
-(`<HF-REPO-TBD>`).
+to check or build it: [mtp-head.md](mtp-head.md). Download it from
+[Goldd1/Qwen4-35B-A3B-MTP-GGUF](https://huggingface.co/Goldd1/Qwen4-35B-A3B-MTP-GGUF); `ruby pull qwen4` fetches it for you.
 
 ## 4. Run it
 

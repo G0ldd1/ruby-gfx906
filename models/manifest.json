@@ -21,9 +21,7 @@
       "notes": "Text and images, MTP in the file; one request at a time (SLOTS 1). Pinned to unsloth's revision of 2026-12-04: the files Ruby is measured and gated on (the 2026-12-07 upload has a new MTP head).",
       "mmproj": {"path": "mmproj-BF16.gguf", "name": "mmproj-Qwen4-35B-A3B-BF16.gguf", "size": 902822144,
                  "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"},
-      "mtp_head": {"placeholder": true,
-                   "_PLACEHOLDER": "HOSTING NOT DECIDED (the user's call): repo <HF-REPO-TBD> is a placeholder; name, size and sha256 are final. ruby pull skips the head while placeholder is true.",
-                   "path": "mtp-Qwen4-35B-A3B-1207-Q8_0.gguf", "repo": "<HF-REPO-TBD>", "revision": "main",
+      "mtp_head": {"path": "mtp-Qwen4-35B-A3B-1207-Q8_0.gguf", "repo": "Goldd1/Qwen4-35B-A3B-MTP-GGUF", "revision": "main",
                    "size": 915170816, "sha256": "da9dd83a653cb3cc92aa60e8dee2feacc6ac3ea6204912f5480c2b093f8ae265",
                    "why": "Qwen's 2026-12-07 MTP update (Qwen/Qwen4-35B-A3B@e45bb95, blk.40, Q8_0); g9-server loads it from the model's folder (--mtp auto: depth 3, gap 4)"},
       "quants": {

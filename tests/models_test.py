@@ -155,8 +155,8 @@ def check_plan(tmp):
     rc, out = run_ruby(["pull", "qwen4", "-n", "--vram", "16,16", "--quant", "UD-IQ4_XS"] + base, mounts=[tmp])
     res(rc == 0 and "layer split" in out, "plan.quant-override-split", "UD-IQ4_XS (too big for one 16 GB card) splits" if rc == 0 else out[-300:])
     rc, out = run_ruby(["pull", "qwen4", "-n", "--vram", "32"] + base, mounts=[tmp])
-    res(rc == 0 and "placeholder" in out and "PLACEHOLDER.gguf" not in out, "plan.mtp-head-placeholder",
-        "the head is skipped while its manifest entry is a placeholder")
+    res(rc == 0 and "mtp-Qwen4-35B-A3B-1207-Q8_0.gguf" in out and "[MTP head]" in out and "MTP=auto" in out,
+        "plan.mtp-head", "the separate MTP head is planned and MTP=auto is used" if rc == 0 else out[-300:])
     rc, out = run_ruby(["pull", "qwen4", "-n", "--vram", "32", "--ctx", "2000000"] + base, mounts=[tmp])
     res(rc != 0 and "does not fit" in out, "plan.ctx-too-big", out.strip().splitlines()[-1] if out.strip() else "")
     rc, out = run_ruby(["pull", "inkling", "-n", "--vram", "8"] + base, mounts=[tmp])

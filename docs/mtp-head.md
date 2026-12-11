@@ -12,7 +12,7 @@ drafts with it; the model file itself stays as it is.
 | Contents | the MTP block only (`blk.40.*`, 30 tensors): Q8_0 matrices, F32 norms and router, BF16 indexer projections |
 | Source | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), commit `e45bb9529f2e` ("Update MTP weights"), the `mtp.*` tensors |
 | Licence | Apache-2.0, as the Qwen model |
-| Download | **`https://huggingface.co/<HF-REPO-TBD>/resolve/main/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf`** (placeholder: hosting is not decided yet) |
+| Download | [Goldd1/Qwen4-35B-A3B-MTP-GGUF](https://huggingface.co/Goldd1/Qwen4-35B-A3B-MTP-GGUF) |
 
 Every tensor is byte-identical to `blk.40` of ggml-org's `mtp-Qwen4-35B-A3B-Q8_0.gguf`, which llama.cpp's
 `convert_hf_to_gguf.py --mtp --outtype q8_0` made from the same commit. That file also carries the 1 GB token
@@ -24,7 +24,7 @@ for byte, from Qwen's own safetensors. Check the download with
 
 ```bash
 cd ~/models    # the folder with Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf and -00002-of-00002.gguf
-curl -L -O https://huggingface.co/<HF-REPO-TBD>/resolve/main/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf
+curl -L -O https://huggingface.co/Goldd1/Qwen4-35B-A3B-MTP-GGUF/resolve/main/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf
 ```
 
 Nothing else changes: start the container (or `g9-server`) as before. The load log says which head is in use, and
