@@ -44,7 +44,8 @@ COPY src src
 COPY tools tools
 RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
-      -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm -DRUBY_PORTABLE=${RUBY_PORTABLE} \n      -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx906 -DGPU_TARGETS=gfx906 \
+      -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm -DRUBY_PORTABLE=${RUBY_PORTABLE} \
+      -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx906 -DGPU_TARGETS=gfx906 \
     && ninja -C build ${BUILD_JOBS:+-j$BUILD_JOBS} g9-server g9-gen g9-info \
     && cp build/bin/g9-server build/bin/g9-gen build/bin/g9-info /usr/local/bin/ \
     && rm -rf build
