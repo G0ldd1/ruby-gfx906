@@ -182,7 +182,7 @@ template <> struct Mmqk<GGML_TYPE_Q4_K> {
             s[k] = d * (float) sc; s[2 + k] = dmin * (float) m;
         }
     }
-    static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], const CAS int * yq, float & acc) {
+    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], YP yq, float & acc) {
 #pragma unroll
         for (int ib = 0; ib < 2; ++ib) {
             int t = 0;
@@ -214,7 +214,7 @@ template <> struct Mmqk<GGML_TYPE_Q5_K> {
             s[k] = d * (float) sc; s[2 + k] = dmin * (float) m;
         }
     }
-    static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], const CAS int * yq, float & acc) {
+    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], YP yq, float & acc) {
         Mmqk<GGML_TYPE_Q4_K>::dot(q, s, yq, acc);
     }
 };
@@ -240,7 +240,7 @@ template <> struct Mmqk<GGML_TYPE_Q6_K> {
 #pragma unroll
         for (int k = 0; k < 4; ++k) s[k] = d * (float) (int8_t) rd8_(w, B0 + 192 + o + k);
     }
-    static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], const CAS int * yq, float & acc) {
+    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], YP yq, float & acc) {
 #pragma unroll
         for (int ib = 0; ib < 2; ++ib) {
             int ta = 0, tb = 0;
@@ -281,7 +281,7 @@ template <> struct Mmqk<GGML_TYPE_IQ4_XS> {
         }
         s[2] = s[3] = 0.0f;
     }
-    static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], const CAS int * yq, float & acc) {
+    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], YP yq, float & acc) {
 #pragma unroll
         for (int ib = 0; ib < 2; ++ib) {
             int t = 0;
@@ -319,7 +319,7 @@ template <> struct Mmqk<GGML_TYPE_IQ3_XXS> {
         }
         s[2] = s[3] = 0.0f;
     }
-    static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], const CAS int * yq, float & acc) {
+    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], YP yq, float & acc) {
         Mmqk<GGML_TYPE_IQ4_XS>::dot(q, s, yq, acc);
     }
 };
@@ -349,7 +349,7 @@ template <> struct Mmqk<GGML_TYPE_IQ3_S> {
         }
         s[2] = s[3] = 0.0f;
     }
-    static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], const CAS int * yq, float & acc) {
+    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], YP yq, float & acc) {
         Mmqk<GGML_TYPE_IQ4_XS>::dot(q, s, yq, acc);
     }
 };
@@ -382,7 +382,7 @@ static __device__ __forceinline__ void mmqk_load(const uint8_t * sb, int lane, u
 }
 
 // block b of a v4 superblock: decode its 4 chunks, dot each against the nr columns
-template <ggml_type T, int NC, int b>
+template <ggml_type T, int NC, int b, int TB = 1>
 static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, const CAS int * yb, int64_t yc, int nr, float (&acc)[NC],
         const uint32_t * lds) {
     constexpr int BS = QT<T>::bs, W = g_of(BS) * BS / 4;
@@ -399,14 +399,28 @@ static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, 
         const CAS int * yj = yb + (b * 8 + 2 * c) * 9;
 #pragma unroll
         for (int cc = 0; cc < NC / 8; ++cc)
-            if (cc * 8 < nr)
+            if (cc * 8 < nr) {
+                if constexpr (TB == 1) {
 #pragma unroll
-                for (int t = 0; t < 8; ++t) Mmqk<T>::dot(q, s, yj + (int64_t) (cc * 8 + t) * yc, acc[cc * 8 + t]);
+                    for (int t = 0; t < 8; ++t) Mmqk<T>::dot(q, s, yj + (int64_t) (cc * 8 + t) * yc, acc[cc * 8 + t]);
+                } else {   // TB tokens' 18 words loaded together (one s_waitcnt), then their dots in the same order
+#pragma unroll
+                    for (int t0 = 0; t0 < 8; t0 += TB) {
+                        int yv[TB][18];
+#pragma unroll
+                        for (int u = 0; u < TB; ++u)
+#pragma unroll
+                            for (int i = 0; i < 18; ++i) yv[u][i] = yj[(int64_t) (cc * 8 + t0 + u) * yc + i];
+#pragma unroll
+                        for (int u = 0; u < TB; ++u) Mmqk<T>::dot(q, s, (const int *) yv[u], acc[cc * 8 + t0 + u]);
+                    }
+                }
+            }
     }
 }
 
 // items[blockIdx.y] = (e | nr << 16, r0); out row r0 + t (os floats apart), weight row blockIdx.x * 64 + lane
-template <ggml_type T, int NC>
+template <ggml_type T, int NC, int TB = 1>
 __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQK_WPE))) k_mmqk_items(const uint8_t * __restrict__ W0,
         size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
         int N, int nsb, size_t rg_bytes) {
@@ -428,8 +442,8 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQK
     for (int j = 0; j < nsb; ++j) {
         const uint8_t * sb = base + (size_t) j * W * 256;
         const CAS int * yj = y0 + (int64_t) j * G * 8 * 9;
-        mmqk_block<T, NC, 0>(sb, lane, yj, yc, nr, acc, lgrid);
-        if constexpr (G > 1) mmqk_block<T, NC, 1>(sb, lane, yj, yc, nr, acc, lgrid);
+        mmqk_block<T, NC, 0, TB>(sb, lane, yj, yc, nr, acc, lgrid);
+        if constexpr (G > 1) mmqk_block<T, NC, 1, TB>(sb, lane, yj, yc, nr, acc, lgrid);
         static_assert(G <= 2, "K-quant MMQ: at most 2 blocks a v4 superblock");
     }
     const int row = blockIdx.x * 64 + lane;
