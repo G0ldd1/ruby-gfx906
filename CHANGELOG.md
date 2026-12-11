@@ -8,6 +8,12 @@ Ruby 2.0: see the [release notes](https://github.com/G0ldd1/ruby-gfx906/releases
 (`--slots`), or with MTP on or off (one of the [known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24)). A
 sampled token comes from a draw keyed on the seed and the token's place in the reply, and sampled MTP keeps a draft
 only when it is that same draw. The text for a given seed differs from 2.0.1's; temperature 0 is unchanged.
+Two opt-in prompt checkpoints for Qwen (docs/env.md):
+- `--chat-resume MB` (`G9_CHAT_RESUME_MB`): when a slot moves to another conversation, the one it leaves is kept in up
+  to MB of host RAM (KV rows and recurrent state); going back to it restores instead of reading it again (a 26K-token
+  Qwen4 chat: 25 s -> 0.4 s). The switching request pays the copy (about 0.1 to 0.7 s for 26K tokens on Qwen4).
+- `--sys-checkpoint` (`G9_SYS_CHECKPOINT`): a checkpoint where the system prompt and tools end, so a new conversation
+  with the same ones reads only its own messages (a 22.5K-token shared system prompt on Qwen4: 25 s -> 3.8 s).
 
 **v2.0.1:** Qwen4-35B-A3B's MTP gets a speculation controller. With the MTP head built into the model file,
 `MTP=auto` now drafts 1 or 2 tokens a step depending on how often recent drafts were accepted, and adds drafts copied
