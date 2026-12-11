@@ -21,7 +21,9 @@
 // Inkling 2 Mini files (arch inkling2_loop) run on InkEngine: one sequence at a time (requests queue), the prompt in
 // chunks (Inkling::forward), plain sampling; prefix reuse and checkpoints (conv states + SWA rings, ~0.2 GB each)
 // as a Qwen slot. --slots N (2 .. 8): InkSlots, up to N requests decoding together (Inkling::decode_batch), each slot
-// its own KV cache of --ctx tokens. --mtp and --mmproj are refused.
+// its own KV cache of --ctx tokens (no images there yet). --mtp is refused. --mmproj (still images, one slot): the rows
+// enter at ordinary sequential positions after the input norm (Inkling::forward_rows); a span is reused whole (its
+// image SHA-256 and row count) or recomputed.
 #include "httplib.h"
 #include <nlohmann/json.hpp>
 #include "chat.h"
@@ -1478,7 +1480,7 @@ int main(int argc, char ** argv) {
         arch = mc.arch;
         if (arch != Arch::QWEN35 && arch != Arch::INKLING) throw std::runtime_error("unsupported architecture");
         if (arch == Arch::INKLING) {
-            if (!mmproj.empty()) throw std::runtime_error("Inkling: no --mmproj");
+            if (!mmproj.empty() && n_slots > 1) throw std::runtime_error("Inkling: --mmproj with --slots 1 only (for now)");
             if (n_slots > 8) { fprintf(stderr, "g9-server: Inkling: --slots 8 at most\n"); n_slots = 8; }
             if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
             mtp_d = 0;

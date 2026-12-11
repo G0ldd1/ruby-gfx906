@@ -63,6 +63,10 @@ public:
     // nt <= n_ubatch tokens at n_past ..: device logits, softcapped, of the last token, or (all) of each token
     // ([nt] rows of n_vocab_padded floats)
     const float * forward(const int * toks, int nt, bool all);
+    // a prefill chunk with image rows: rows[t] non-null is token t's raw projected image row (n_embd floats, host),
+    // which enters the stream after token_embd_norm (the reference normalizes token embeddings only); toks[t] is
+    // ignored there. Never the captured one-token graph. Last token's logits, as forward(toks, nt, false).
+    const float * forward_rows(const int * toks, const float * const * rows, int nt);
     // greedy chain (G9_INK_CHAIN, default on; needs the q8_0 embedding, kept on the device): every forward of one
     // logits row also takes its argmax on the device (the lowest index among equal maxima, as llama.cpp's greedy
     // sampler). decode_next() decodes that token without the host: the next decode can be queued before the host has

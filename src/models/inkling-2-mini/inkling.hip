@@ -2127,7 +2127,7 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
     // decode: one graph launch (dgraph.h, captured on the first decode of each variant). G9_GRAPH=0 (all engines) or
     // G9_INK_GRAPH=0: the kernels one by one (A/B)
     const bool use_graph = ink_graphs();
-    if (nt == 1 && !all && chain_) {   // the step embeds on the device: only {token, position} goes up (DStepBuf::set:
+    if (nt == 1 && !all && chain_ && !img_rows_) {   // the step embeds on the device: only {token, position} goes up (DStepBuf::set:
         // a kernel; an 8-byte host-to-device copy is not ordered before the replay's first kernel on ROCm)
         step_.set(st_, 0, toks[0], n_past_);
         launch_decode();
@@ -2135,7 +2135,10 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
         nt_ = 1;
         return logit_.as<float>();
     }
-    for (int t = 0; t < nt; ++t) embed_row(f_, *emb_, toks[t], hrow_.data() + (size_t) t * E);
+    for (int t = 0; t < nt; ++t) {
+        if (img_rows_ && img_rows_[t]) std::memcpy(hrow_.data() + (size_t) t * E, img_rows_[t], (size_t) E * 4);
+        else embed_row(f_, *emb_, toks[t], hrow_.data() + (size_t) t * E);
+    }
     asplit_ = nt == 1 && !all && att_sp_ > 1 && n_past_ + 1 > att_smin_;
     // k_attn_dec (G9_INK_DA, default 1; graph 2) past G9_INK_DA_MIN keys (default 384): below it k_attn is as fast or
     // faster in the engine (UD tg128: short prompt 84.4 vs 83.3, 319-token 81.1 vs 81.0, 786-token 75.8 vs 78.9 tok/s)
@@ -2155,6 +2158,13 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
     }
     n_past_ += nt;
     nt_ = all ? nt : 1;
+    return logit_.as<float>();
+}
+
+const float * Inkling::forward_rows(const int * toks, const float * const * rows, int nt) {
+    img_rows_ = rows;
+    try { forward(toks, nt, false); } catch (...) { img_rows_ = nullptr; throw; }
+    img_rows_ = nullptr;
     return logit_.as<float>();
 }
 
