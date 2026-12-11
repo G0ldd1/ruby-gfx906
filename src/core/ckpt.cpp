@@ -1,5 +1,7 @@
 #include "ckpt.h"
 #include <algorithm>
+#include <cstring>
+#include <stdexcept>
 
 namespace g9 {
 
@@ -125,6 +127,171 @@ size_t CheckpointStore::restore_longest(const std::vector<int32_t> & tokens, hip
     const size_t n = best->prefix.size();
     items_.splice(items_.begin(), items_, best);
     return n;
+}
+
+} // namespace g9
+
+namespace g9 {
+
+size_t CheckpointStore::longest(const std::vector<int32_t> & tokens) const {
+    size_t best = 0;
+    for (const auto & it : items_) {
+        const auto & p = it.prefix;
+        if (!it.ident.empty() || p.size() > tokens.size() || p.size() <= best) continue;
+        if (std::equal(p.begin(), p.end(), tokens.begin())) best = p.size();
+    }
+    return best;
+}
+
+void CheckpointStore::each_prefix_of(const std::vector<int32_t> & tokens, size_t min_len, size_t max_len,
+                                     const std::function<void(size_t, const void *, bool)> & f) const {
+    for (const auto & it : items_) {
+        const auto & p = it.prefix;
+        if (!it.ident.empty() || p.size() <= min_len || p.size() > max_len || p.size() > tokens.size()) continue;
+        if (!std::equal(p.begin(), p.end(), tokens.begin())) continue;
+        if (it.vram) f(p.size(), it.vram, false);
+        else if (it.host) f(p.size(), it.host, true);
+    }
+}
+
+// ---------------------------------------------------------------- ConvArchive
+
+static uint64_t fnv64(const int32_t * t, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) { h ^= (uint32_t) t[i]; h *= 1099511628211ull; }
+    return h;
+}
+static constexpr size_t HASH_N = 64;   // tokens the quick-reject hash covers
+
+ConvArchive::ConvArchive(size_t budget, size_t state_bytes) : budget_(budget), per_(state_bytes) {}
+
+ConvArchive::~ConvArchive() {
+    for (auto & e : items_) { give(e.rows); for (auto & p : e.pts) give(p.second); }
+    items_.clear();
+    for (uint8_t * p : free_) (void) hipHostFree(p);
+}
+
+void ConvArchive::give(Chunks & c) {
+    for (uint8_t * p : c.c) { free_.push_back(p); used_ -= chunk_; }
+    c.c.clear();
+    c.bytes = 0;
+}
+
+bool ConvArchive::take(size_t bytes, Chunks & out) {
+    const size_t need = (bytes + chunk_ - 1) / chunk_;
+    if ((out.c.size() + need) * chunk_ > budget_) return false;
+    while (used_ + need * chunk_ > budget_ && !items_.empty()) {   // the least recently used conversations go first
+        Entry & e = items_.back();
+        give(e.rows);
+        for (auto & p : e.pts) give(p.second);
+        items_.pop_back();
+    }
+    if (used_ + need * chunk_ > budget_) return false;
+    for (size_t i = 0; i < need; ++i) {
+        uint8_t * p = nullptr;
+        if (!free_.empty()) { p = free_.back(); free_.pop_back(); }
+        else {
+            const hipError_t err = hipHostMalloc((void **) &p, chunk_);
+            if (err == hipErrorOutOfMemory) { (void) hipGetLastError(); return false; }   // the caller gives back what it took
+            G9_CK(err);
+            pinned_ += chunk_;
+        }
+        out.c.push_back(p);
+        used_ += chunk_;
+    }
+    out.bytes += bytes;
+    return true;
+}
+
+void ConvArchive::copy(Chunks & c, size_t off, const void * src, size_t bytes, hipMemcpyKind k, hipStream_t s) {
+    const uint8_t * p = (const uint8_t *) src;
+    while (bytes) {
+        const size_t ci = off / chunk_, co = off % chunk_, n = std::min(bytes, chunk_ - co);
+        if (k == hipMemcpyHostToHost) memcpy(c.c[ci] + co, p, n);
+        else G9_CK(hipMemcpyAsync(c.c[ci] + co, p, n, k, s));
+        p += n; off += n; bytes -= n;
+    }
+}
+
+void ConvArchive::copy_back(const Chunks & c, size_t off, void * dst, size_t bytes, hipStream_t s) const {
+    uint8_t * p = (uint8_t *) dst;
+    while (bytes) {
+        const size_t ci = off / chunk_, co = off % chunk_, n = std::min(bytes, chunk_ - co);
+        G9_CK(hipMemcpyAsync(p, c.c[ci] + co, n, hipMemcpyHostToDevice, s));
+        p += n; off += n; bytes -= n;
+    }
+}
+
+bool ConvArchive::put(const std::vector<int32_t> & tokens, const std::vector<StateRegion> & rows, const std::vector<Point> & pts, hipStream_t s,
+                      const std::vector<StateRegion> & live) {
+    size_t n = 0;
+    for (auto & p : pts) n = std::max(n, p.n);
+    if (!n || n > tokens.size() || rows.empty()) return false;
+    size_t rb = 0;
+    for (auto & r : rows) rb += r.bytes;
+    const auto chunks = [&](size_t b) { return (b + chunk_ - 1) / chunk_; };
+    if ((chunks(rb) + pts.size() * chunks(per_)) * chunk_ > budget_) return false;   // never fits: keep what is there
+    size_t lb = 0;
+    for (auto & r : live) lb += r.bytes;
+    for (auto & p : pts) if (!p.src && lb != per_) return false;                    // live regions that are not one state
+    for (auto it = items_.begin(); it != items_.end();) {   // a conversation this one extends (or repeats)
+        if (it->tokens.size() <= n && std::equal(it->tokens.begin(), it->tokens.end(), tokens.begin())) {
+            give(it->rows);
+            for (auto & p : it->pts) give(p.second);
+            it = items_.erase(it);
+        } else ++it;
+    }
+    Entry e;
+    e.id = next_id_++;
+    e.tokens.assign(tokens.begin(), tokens.begin() + n);
+    e.hash = fnv64(e.tokens.data(), std::min(n, HASH_N));
+    rb = 0;
+    for (auto & r : rows) { e.row_off.push_back(rb); rb += r.bytes; }
+    auto fail = [&] { give(e.rows); for (auto & p : e.pts) give(p.second); return false; };
+    if (!take(rb, e.rows)) return fail();
+    for (size_t i = 0; i < rows.size(); ++i) copy(e.rows, e.row_off[i], rows[i].dev, rows[i].bytes, hipMemcpyDeviceToHost, s);
+    for (auto & p : pts) {
+        e.pts.emplace_back(p.n, Chunks{});
+        if (!take(per_, e.pts.back().second)) { G9_CK(hipStreamSynchronize(s)); return fail(); }
+        if (p.src) { copy(e.pts.back().second, 0, p.src, per_, p.host ? hipMemcpyHostToHost : hipMemcpyDeviceToHost, s); continue; }
+        size_t off = 0;
+        for (auto & r : live) { copy(e.pts.back().second, off, r.dev, r.bytes, hipMemcpyDeviceToHost, s); off += r.bytes; }
+    }
+    G9_CK(hipStreamSynchronize(s));
+    items_.push_front(std::move(e));
+    return true;
+}
+
+size_t ConvArchive::find(const std::vector<int32_t> & T, size_t max_n, Ref & ref) const {
+    size_t best = 0;
+    const uint64_t th = T.size() >= HASH_N ? fnv64(T.data(), HASH_N) : 0;
+    for (const auto & e : items_) {
+        if (e.tokens.size() >= HASH_N && (T.size() < HASH_N || e.hash != th)) continue;
+        const size_t lim = std::min(e.tokens.size(), T.size());
+        const size_t lcp = (size_t) (std::mismatch(e.tokens.begin(), e.tokens.begin() + lim, T.begin()).first - e.tokens.begin());
+        for (size_t k = 0; k < e.pts.size(); ++k) {
+            const size_t n = e.pts[k].first;
+            if (n <= best || n > lcp || n > max_n) continue;
+            best = n; ref.entry = e.id; ref.point = (int) k;
+        }
+    }
+    return best;
+}
+
+void ConvArchive::load(const Ref & ref, const std::vector<StateRegion> & rows, const std::vector<StateRegion> & state, hipStream_t s) {
+    auto it = std::find_if(items_.begin(), items_.end(), [&](const Entry & e) { return e.id == ref.entry; });
+    if (it == items_.end() || ref.point < 0 || ref.point >= (int) it->pts.size() || rows.size() != it->row_off.size())
+        throw std::runtime_error("chat resume: archive entry gone");
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const size_t room = (i + 1 < rows.size() ? it->row_off[i + 1] : it->rows.bytes) - it->row_off[i];
+        if (rows[i].bytes > room) throw std::runtime_error("chat resume: rows past the kept ones");
+        copy_back(it->rows, it->row_off[i], rows[i].dev, rows[i].bytes, s);
+    }
+    size_t off = 0;
+    for (auto & r : state) { copy_back(it->pts[ref.point].second, off, r.dev, r.bytes, s); off += r.bytes; }
+    if (off != per_) throw std::runtime_error("chat resume: state size");
+    G9_CK(hipStreamSynchronize(s));
+    items_.splice(items_.begin(), items_, it);
 }
 
 } // namespace g9
