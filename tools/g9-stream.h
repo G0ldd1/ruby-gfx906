@@ -9,8 +9,10 @@
 // tool call was sent. Which steps saw those bytes does not matter.
 #pragma once
 #include "chat.h"
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <cstdio>
 #include <functional>
 #include <mutex>
@@ -30,9 +32,11 @@ struct KeepAlive {
     bool done = false, ok = true;
     std::thread th;
     std::string ping;
+    std::shared_ptr<std::atomic<bool>> dead;   // set when a write fails: the engine checks it at chunk/step boundaries
 
-    KeepAlive(std::function<bool(const char *, size_t)> w, std::chrono::milliseconds every, std::string ping_text = ":\n\n")
-        : out(std::move(w)), ping(std::move(ping_text)) {
+    KeepAlive(std::function<bool(const char *, size_t)> w, std::chrono::milliseconds every, std::string ping_text = ":\n\n",
+              std::shared_ptr<std::atomic<bool>> dead_flag = nullptr)
+        : out(std::move(w)), ping(std::move(ping_text)), dead(std::move(dead_flag)) {
         if (every.count() <= 0) return;
         th = std::thread([this, every] {
             std::unique_lock<std::mutex> lk(mu);
@@ -40,13 +44,17 @@ struct KeepAlive {
                 if (cv.wait_until(lk, last + every, [this] { return done; })) break;
                 if (std::chrono::steady_clock::now() < last + every) continue;   // something was written meanwhile
                 ok = out(ping.data(), ping.size());
+                if (!ok && dead) dead->store(true);
                 last = std::chrono::steady_clock::now();
             }
         });
     }
     bool write(const std::string & s) {
         std::lock_guard<std::mutex> lk(mu);
-        if (ok) ok = out(s.data(), s.size());
+        if (ok) {
+            ok = out(s.data(), s.size());
+            if (!ok && dead) dead->store(true);
+        }
         last = std::chrono::steady_clock::now();
         return ok;
     }

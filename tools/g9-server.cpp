@@ -92,6 +92,7 @@ struct GenReq {
     // Inkling, tool_choice required: a text block, or a second thinking block, opens a tool block instead
     int32_t ink_call = -1, ink_text = -1, ink_think = -1;   // <|content_invoke_tool_json|>, <|content_text|>, <|content_thinking|>
     int sys_end = 0;             // --sys-checkpoint: prompt tokens of the system prompt and tools (0: none found)
+    std::shared_ptr<std::atomic<bool>> gone;   // streaming: set by the writer when the client is gone; checked at chunk/step boundaries
 };
 
 // RFC 4648 base64 (padding optional, whitespace skipped); throws on other characters
@@ -302,7 +303,7 @@ public:
         if (mtp_d_ > 0) for (auto & S : S_) S.hb.alloc((size_t) HBC * m_->h_width() * 4);
         if (sched_ && n_slots > 1) {
             m_->yield_fn = [this](bool in_chunk) { breathe(in_chunk); };
-            m_->yield_want = [this] { return !decoding().empty(); };
+            m_->yield_want = [this] { gone_check(cur_rs_); return !decoding().empty(); };
         }
         open_reader(o);
         G9_CK(hipGetDevice(&dev_));   // the model's card (a layer split: the home card)
@@ -429,7 +430,7 @@ private:
         Job & j = *S.job;
         GenOut & out = j.out;
         if (S.done) return false;
-        if (j.cancel) { out.finish = "cancelled"; S.done = true; return false; }
+        if (j.cancel || (j.r.gone && j.r.gone->load())) { j.cancel = true; out.finish = "cancelled"; S.done = true; return false; }
         if (tx->is_eog(t)) { out.finish = "stop"; S.done = true; return false; }
         if (row && j.r.logprobs >= 0) {   // only when the request asks: the row to the host, then its log-softmax
             std::vector<float> lg(m_->n_vocab());
@@ -511,6 +512,7 @@ private:
     const float * read(int s, Qwen35 & m) {
         const bool own_m = &m == m_.get();
         Slot & S = S_[s];
+        cur_rs_ = s;
         Job & j = *S.job;
         GenOut & out = j.out;
         const std::vector<int32_t> & T = j.T;
@@ -1263,6 +1265,7 @@ private:
         rd_->card_shared = true;   // never a kernel that needs more blocks resident than its CUs hold
         rd_->yield_fn = [](bool) {};
         rd_->yield_want = [this] {   // between two layers
+            gone_check(rd_slot_);
             rd_->set_cus(rd_share_ ? rd_cus_ : 0);
             rd_left_ = rd_total_ - std::min(rd_total_, (size_t) rd_->n_past());
             return false;
@@ -1400,6 +1403,14 @@ private:
     std::condition_variable rcv_;
     bool rd_go_ = false, rstop_ = false, rd_done_ = false;   // rd_done_: under qm_
     int rd_slot_ = -1, rd_cus_ = 40;       // the slot lent to it (-1: idle)
+    int cur_rs_ = -1;                      // the slot read() is working on now (the main yield_want's gone check)
+    void gone_check(int s) {               // client gone mid-prefill: abort at the next layer boundary
+        if (s < 0 || s >= (int) S_.size()) return;
+        Slot & SL = S_[s];
+        if (!SL.job) return;
+        auto g = SL.job->r.gone;
+        if (g && g->load()) throw std::runtime_error("client gone");
+    }
     const float * rd_row_ = nullptr;
     std::string rd_err_;
     size_t rd_total_ = 0;
@@ -1829,7 +1840,7 @@ private:
         GenOut & out = j.out;
         const GenReq & r = j.r;
         if (S.done) return false;
-        if (j.cancel) { out.finish = "cancelled"; S.done = true; return false; }
+        if (j.cancel || (r.gone && r.gone->load())) { j.cancel = true; out.finish = "cancelled"; S.done = true; return false; }
         if (tx->is_eog(y)) { out.finish = "stop"; S.done = true; return false; }
         if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
         out.text += tx->piece(y, true);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
@@ -2723,6 +2734,7 @@ int main(int argc, char ** argv) {
             }
             return json{{"content", c}};
         };
+        p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
@@ -2739,7 +2751,7 @@ int main(int argc, char ** argv) {
         res.set_chunked_content_provider("text/event-stream", [&eng, p, id, created, alias, usage, timings, want_lp, lp_json](size_t, httplib::DataSink & sink) {
             // G9_SSE_PING: seconds of silence before a keep-alive comment (default 15, 0 off)
             const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
-            KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping));
+            KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping), ":\n\n", p.g.gone);
             auto send = [&](const json & j) { return ka.write("data: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
             auto chunk = [&](const json & delta, const json & fin) {
                 return json{{"id", id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", alias},
@@ -2859,6 +2871,7 @@ int main(int argc, char ** argv) {
                 } else p = prepare(o);
             } else p = prepare(g9api::ollama_chat_to_oai(body));
         } catch (const std::exception & e) { ollama_err(res, 400, e.what()); return; }
+        p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p); } catch (const std::exception & e) { ollama_err(res, 500, e.what()); return; }
@@ -2984,6 +2997,7 @@ int main(int argc, char ** argv) {
             for (auto & s : user_stops) if (s == o.stop_word) return s;
             return "";
         };
+        p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p); } catch (const std::exception & e) { anth_err(res, 500, e.what(), "api_error"); return; }
@@ -3003,7 +3017,7 @@ int main(int argc, char ** argv) {
         res.set_chunked_content_provider("text/event-stream", [&eng, p, id, model, usage, stop_seq](size_t, httplib::DataSink & sink) {
             const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
             KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping),
-                         "event: ping\ndata: {\"type\": \"ping\"}\n\n");
+                         "event: ping\ndata: {\"type\": \"ping\"}\n\n", p.g.gone);
             auto send = [&](const char * ev, const json & j) { return ka.write(std::string("event: ") + ev + "\ndata: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
             send("message_start", json{{"type", "message_start"},
                                        {"message", {{"id", id}, {"type", "message"}, {"role", "assistant"}, {"model", model}, {"content", json::array()},
