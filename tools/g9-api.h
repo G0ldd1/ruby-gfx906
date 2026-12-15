@@ -320,8 +320,9 @@ inline json anthropic_to_oai(json b, bool need_max_tokens = true) {
         if (b.contains(k)) { if (!b.at(k).is_number()) throw bad_request(std::string(k) + " must be a number"); o[k] = b.at(k); }
     if (b.contains("stream")) o["stream"] = b.at("stream").get<bool>();
     // output_config.effort (Claude Code, llama-swap's -xhigh / -low / -off presets), else a top-level reasoning_effort:
-    // passed on as reasoning_effort, which /v1/chat/completions maps to the template (off / none: thinking off). It
-    // decides thinking on its own, so a thinking block in the same request is ignored (a preset beats the client).
+    // passed on as reasoning_effort, which /v1/chat/completions maps to the template (off / none: thinking off).
+    // An explicit thinking: {type: "disabled"} always keeps thinking off (drops effort to avoid a 400 conflict or
+    // silently re-enabling thinking); otherwise effort decides thinking on its own (a preset beats enabled/adaptive).
     json effort;
     if (b.contains("output_config")) {
         const json & oc = b.at("output_config");
@@ -329,16 +330,18 @@ inline json anthropic_to_oai(json b, bool need_max_tokens = true) {
         if (oc.contains("effort")) effort = oc.at("effort");
     }
     if (effort.is_null() && b.contains("reasoning_effort")) effort = b.at("reasoning_effort");
-    if (!effort.is_null()) {
-        if (!effort.is_string() && !effort.is_number()) throw bad_request("output_config.effort must be a string");
-        o["reasoning_effort"] = effort;
-    }
+    if (!effort.is_null() && !effort.is_string() && !effort.is_number())
+        throw bad_request("output_config.effort must be a string");
+    bool think_disabled = false;
     if (b.contains("thinking")) {
         const json & t = b.at("thinking");
         const std::string ty = t.is_object() ? t.value("type", "") : "";
         if (ty != "enabled" && ty != "adaptive" && ty != "disabled") throw bad_request("thinking.type must be enabled, adaptive or disabled");
-        if (effort.is_null()) o["enable_thinking"] = ty != "disabled";
+        think_disabled = (ty == "disabled");
+        if (think_disabled) o["enable_thinking"] = false;
+        else if (effort.is_null()) o["enable_thinking"] = true;
     }
+    if (!effort.is_null() && !think_disabled) o["reasoning_effort"] = effort;
     return o;
 }
 

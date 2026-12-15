@@ -221,6 +221,7 @@ struct GenEngine {
     virtual int n_slots() const = 0;
     virtual int n_embd() const = 0;
     virtual bool kv_host() const { return false; }
+    virtual json slots_json(int id_offset = 0) const { (void) id_offset; return json::array(); }
     // run one request: on_text(text so far, final) as text arrives (in the calling thread); it returns false to cancel
     virtual GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) = 0;
 };
@@ -266,14 +267,12 @@ static size_t chat_resume_mb = 0;
 static size_t vision_vram = 0;   // --mmproj: what the vision model will take of the card, loaded after the engine
 static int chat_resume_min = 512;
 
-// Live per-slot telemetry for GET /slots (llama-server compatible, lock-free for dashboards).
+// Live per-slot telemetry for GET /slots (llama-server compatible, lock-free and per-Engine so --cards does not collide).
 struct LiveSlot {
     std::atomic<bool> processing{false}, speculative{false};
     std::atomic<int> id_task{0}, n_ctx{0}, n_prompt_tokens{0}, n_prompt_cache{0}, n_prompt_processed{0}, n_decoded{0}, max_tokens{0};
-    std::atomic<const Qwen35 *> pf_model{nullptr};
 };
-static LiveSlot g_live_[8];
-static std::atomic<int> g_live_n_{0}, g_live_seq_{0};
+static std::atomic<int> g_live_seq_{0};
 
 class Engine : public GenEngine {
 public:
@@ -291,12 +290,12 @@ public:
         if (mtp_d_ > 0 && !m_->has_mtp()) { fprintf(stderr, "g9-server: no MTP head: --mtp off\n"); mtp_d_ = 0; }
         if (draft_vocab > 0) m_->mtp_vocab = draft_vocab;   // the draft lm_head scores only ids 0 .. N - 1 (the verify is exact)
         S_.resize(n_slots);
-        g_live_n_.store(std::min(n_slots, 8), std::memory_order_relaxed);
-        for (int s = 0; s < std::min(n_slots, 8); ++s) {
-            g_live_[s].n_ctx.store(n_ctx, std::memory_order_relaxed);
-            g_live_[s].speculative.store(mtp_d_ > 0, std::memory_order_relaxed);
-            g_live_[s].processing.store(false, std::memory_order_relaxed);
-            g_live_[s].n_prompt_cache.store(0, std::memory_order_relaxed);
+        live_ = std::make_unique<LiveSlot[]>(n_slots);
+        for (int s = 0; s < n_slots; ++s) {
+            live_[s].n_ctx.store(n_ctx, std::memory_order_relaxed);
+            live_[s].speculative.store(mtp_d_ > 0, std::memory_order_relaxed);
+            live_[s].processing.store(false, std::memory_order_relaxed);
+            live_[s].n_prompt_cache.store(0, std::memory_order_relaxed);
         }
         const int nv = std::max(1, 4 / n_slots);   // checkpoints a slot kept in VRAM (~160 MB each); the rest go to host RAM
         for (int s = 0; s < n_slots; ++s) {        // each slot's state buffers keep their addresses, so a store per slot
@@ -455,7 +454,7 @@ private:
         out.text += tx->piece(t, std::binary_search(j.r.keep.begin(), j.r.keep.end(), t));
         ++out.n_gen;
         const int lsi = (int) (&S - S_.data());
-        if (lsi >= 0 && lsi < 8) g_live_[lsi].n_decoded.store(out.n_gen, std::memory_order_relaxed);
+        if (lsi >= 0 && lsi < (int) S_.size()) live_[lsi].n_decoded.store(out.n_gen, std::memory_order_relaxed);
         for (auto & s : j.r.stop) {
             const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
             const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
@@ -483,10 +482,9 @@ private:
         fprintf(stderr, "\n");
         pf_steps_ = pf_cols_ = 0; pf_dec_ = pf_pick_ = pf_emit_ = 0;
         publish(j, "", true);
-        if (s >= 0 && s < 8) {
-            g_live_[s].pf_model.store(nullptr, std::memory_order_relaxed);
-            g_live_[s].n_prompt_cache.store((int) S.cur.size(), std::memory_order_relaxed);
-            g_live_[s].processing.store(false, std::memory_order_release);
+        if (s >= 0 && s < (int) S_.size()) {
+            live_[s].n_prompt_cache.store((int) S.cur.size(), std::memory_order_relaxed);
+            live_[s].processing.store(false, std::memory_order_release);
         }
         S.job.reset();
         S.smp.reset();
@@ -603,23 +601,24 @@ private:
             L = rr;
         }
         out.n_reused = (int) L;
-        if (s >= 0 && s < 8) {
-            auto & ls = g_live_[s];
-            ls.id_task.store(g_live_seq_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-            ls.n_prompt_tokens.store(N, std::memory_order_relaxed);
-            ls.n_prompt_cache.store((int) L, std::memory_order_relaxed);
-            ls.n_prompt_processed.store(0, std::memory_order_relaxed);
-            ls.n_decoded.store(0, std::memory_order_relaxed);
-            ls.max_tokens.store(S.max_new, std::memory_order_relaxed);
-            ls.pf_model.store(&m, std::memory_order_relaxed);
-            ls.processing.store(true, std::memory_order_release);
-        }
+        auto & ls = live_[s];
+        ls.id_task.store(g_live_seq_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        ls.n_prompt_tokens.store(N, std::memory_order_relaxed);
+        ls.n_prompt_cache.store((int) L, std::memory_order_relaxed);
+        ls.n_prompt_processed.store(0, std::memory_order_relaxed);
+        ls.n_decoded.store(0, std::memory_order_relaxed);
+        ls.max_tokens.store(S.max_new, std::memory_order_relaxed);
+        ls.processing.store(true, std::memory_order_release);
         // ---- prefill T[L..N): forward_n chunks (+ MTP pairs); checkpoint after N - 1 tokens
         int nl = 0;
+        auto mark_pf = [&](int pos) {
+            ls.n_prompt_processed.store(std::max(0, pos - (int) L), std::memory_order_relaxed);
+        };
         auto feed_text = [&](int a, int e) {
             if (m.pchunk() > 0 && e - a > NM && !getenv("G9_PREFILL_N")) {   // GEMM prefill
                 m.prefill(&T[a], e - a, mtp_d_ > 0);
                 if (!own_m) m.set_cus(rd_cus_);   // back on st
+                mark_pf(e);
                 return;
             }
             while (a < e) {
@@ -634,6 +633,7 @@ private:
                     m.mtp(m.hcat(), &T[a], n, a, false);
                 }
                 nl = n; a += n;
+                mark_pf(a);
             }
         };
         auto feed = [&](int a, int e) {   // T[a, e): text runs and whole images
@@ -646,6 +646,7 @@ private:
                 if (!own_m) m.set_cus(rd_cus_);
                 nl = 1;
                 a = z;
+                mark_pf(a);
             }
             if (a < e) feed_text(a, e);
         };
@@ -662,10 +663,7 @@ private:
         S.mtp_n = mtp_d_ > 0 ? T.size() : 0;
         const float * row = m.logits_n(nl - 1);
         G9_CK(hipStreamSynchronize(st));   // the stream is non-blocking: the prefill is done here, not just queued (prompt ms / decode tok/s)
-        if (s >= 0 && s < 8) {
-            g_live_[s].pf_model.store(nullptr, std::memory_order_relaxed);
-            g_live_[s].n_prompt_processed.store(std::max(0, N - (int) L), std::memory_order_relaxed);
-        }
+        mark_pf(N);
         S.t1 = clk::now();
         out.t_prompt = std::chrono::duration<double>(S.t1 - t0).count();
         return row;
@@ -1452,7 +1450,36 @@ private:
     std::deque<std::shared_ptr<Job>> q_;
     bool stop_ = false;
     std::thread th_;
+    std::unique_ptr<LiveSlot[]> live_;
     int dev_ = 0;
+public:
+    json slots_json(int id_offset = 0) const override {
+        json arr = json::array();
+        const int ns = (int) S_.size();
+        for (int s = 0; s < ns; ++s) {
+            const auto & ls = live_[s];
+            const bool proc = ls.processing.load(std::memory_order_acquire);
+            const int pt = ls.n_prompt_tokens.load(std::memory_order_relaxed);
+            const int pc = ls.n_prompt_cache.load(std::memory_order_relaxed);
+            const int pp = ls.n_prompt_processed.load(std::memory_order_relaxed);
+            const int nd = ls.n_decoded.load(std::memory_order_relaxed);
+            const int mt = ls.max_tokens.load(std::memory_order_relaxed);
+            const int rem = (proc && mt > 0) ? std::max(0, mt - nd) : -1;
+            arr.push_back(json{
+                {"id", id_offset + s},
+                {"id_task", proc ? ls.id_task.load(std::memory_order_relaxed) : 0},
+                {"n_ctx", ls.n_ctx.load(std::memory_order_relaxed)},
+                {"speculative", ls.speculative.load(std::memory_order_relaxed)},
+                {"is_processing", proc},
+                {"n_prompt_tokens", proc ? pt : 0},
+                {"n_prompt_tokens_cache", pc},
+                {"n_prompt_tokens_processed", proc ? pp : 0},
+                {"params", {{"n_predict", mt}}},
+                {"next_token", json::array({json{{"n_decoded", proc ? nd : 0}, {"n_remain", rem}}})},
+            });
+        }
+        return arr;
+    }
 };
 
 // Inkling 2 Mini: one sequence, requests in turn (the HTTP thread runs its request under the lock)
@@ -1478,6 +1505,15 @@ public:
     int n_slots() const override { return per_ * (int) C_.size(); }
     int n_embd() const override { return C_[0].e->n_embd(); }
     bool kv_host() const override { return C_[0].e->kv_host(); }
+    json slots_json(int id_offset = 0) const override {
+        json arr = json::array();
+        int off = id_offset;
+        for (const auto & c : C_) {
+            for (auto & item : c.e->slots_json(off)) arr.push_back(std::move(item));
+            off += c.e->n_slots();
+        }
+        return arr;
+    }
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
         int c;
         {
@@ -2414,37 +2450,7 @@ int main(int argc, char ** argv) {
     svr.Get("/", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
     svr.Get("/health", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
     svr.Get("/slots", [&](const httplib::Request &, httplib::Response & res) {
-        json arr = json::array();
-        const int ns = std::max(1, std::min(g_live_n_.load(std::memory_order_relaxed), 8));
-        for (int s = 0; s < ns; ++s) {
-            const auto & ls = g_live_[s];
-            const bool proc = ls.processing.load(std::memory_order_acquire);
-            const int pt = ls.n_prompt_tokens.load(std::memory_order_relaxed);
-            const int pc = ls.n_prompt_cache.load(std::memory_order_relaxed);
-            int pp = ls.n_prompt_processed.load(std::memory_order_relaxed);
-            const int nd = ls.n_decoded.load(std::memory_order_relaxed);
-            const int mt = ls.max_tokens.load(std::memory_order_relaxed);
-            if (proc && nd == 0) {
-                if (const Qwen35 * pm = ls.pf_model.load(std::memory_order_relaxed)) {
-                    const int cur_past = pm->n_past();
-                    if (cur_past > pc) pp = std::max(pp, std::min(pt - pc, cur_past - pc));
-                }
-            }
-            const int rem = (proc && mt > 0) ? std::max(0, mt - nd) : -1;
-            arr.push_back(json{
-                {"id", s},
-                {"id_task", proc ? ls.id_task.load(std::memory_order_relaxed) : 0},
-                {"n_ctx", ls.n_ctx.load(std::memory_order_relaxed)},
-                {"speculative", ls.speculative.load(std::memory_order_relaxed)},
-                {"is_processing", proc},
-                {"n_prompt_tokens", proc ? pt : 0},
-                {"n_prompt_tokens_cache", pc},
-                {"n_prompt_tokens_processed", proc ? pp : 0},
-                {"params", {{"n_predict", mt}}},
-                {"next_token", json::array({json{{"n_decoded", proc ? nd : 0}, {"n_remain", rem}}})},
-            });
-        }
-        res.set_content(arr.dump(), "application/json");
+        res.set_content(eng.slots_json().dump(), "application/json");
     });
     diag.routes(svr);
     svr.Get("/metrics", [&](const httplib::Request &, httplib::Response & res) {

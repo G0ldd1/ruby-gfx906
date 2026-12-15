@@ -94,11 +94,17 @@ int main() {
               o["messages"][1]["content"] == "found\nLoaded tool: Read\nLoaded tool: Grep\n[image omitted: images are not supported in tool results]\nsr",
               "anth.tool_result tool_reference / image / text-bearing blocks -> text");
     }
-    CHECK(!throws([] { g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":[{"type":"tool_reference","tool_name":"Read"}]}]})")); }),
-          "anth.tool_reference outside a tool_result still refused");
-    {   // effort: output_config.effort, else reasoning_effort; it decides thinking, a thinking block is then ignored
+    {   // tool_reference in a top-level user message becomes text too; unknown block types are still refused
+        json o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":[{"type":"tool_reference","tool_name":"Read"}]}]})"));
+        CHECK(o["messages"][0]["role"] == "user" && o["messages"][0]["content"] == "Loaded tool: Read", "anth.tool_reference in user message -> text");
+    }
+    CHECK(throws([] { g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":[{"type":"unknown_block"}]}]})")); }),
+          "anth.unknown user block refused");
+    {   // effort: output_config.effort, else reasoning_effort; explicit thinking: disabled always keeps thinking off
         json o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":"x"}],"output_config":{"effort":"off"},"reasoning_effort":"high","thinking":{"type":"enabled","budget_tokens":1024}})"));
-        CHECK(o["reasoning_effort"] == "off" && !o.contains("enable_thinking"), "anth.output_config.effort wins over reasoning_effort and thinking");
+        CHECK(o["reasoning_effort"] == "off" && !o.contains("enable_thinking"), "anth.output_config.effort wins over reasoning_effort and thinking enabled");
+        o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":"x"}],"output_config":{"effort":"high"},"thinking":{"type":"disabled"}})"));
+        CHECK(o["enable_thinking"] == false && !o.contains("reasoning_effort"), "anth.thinking disabled wins over output_config.effort");
         o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":"x"}],"reasoning_effort":"xhigh"})"));
         CHECK(o["reasoning_effort"] == "xhigh", "anth.top-level reasoning_effort");
         o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":"x"}],"thinking":{"type":"adaptive"}})"));
