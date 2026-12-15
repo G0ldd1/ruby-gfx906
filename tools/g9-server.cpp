@@ -327,6 +327,11 @@ struct LiveSlot {
 };
 static std::atomic<int> g_live_seq_{0};
 
+// live prefill progress for panels (defined with the Metrics below; declared here for the engines)
+static void pf_begin(int slot, int total, double rate_hint);
+static void pf_mark(int n_past);
+static void pf_end();
+
 class Engine : public GenEngine {
 public:
     bool kv_host() const override { return m_->kv_host(); }
@@ -373,7 +378,7 @@ public:
         const bool share = sched_ && n_slots > 1;
         m_->yield_fn = [this, share](bool in_chunk) { gone_check(m_->slot()); if (share) breathe(in_chunk); };
         m_->yield_want = [this, share] { gone_check(m_->slot()); return share && !decoding().empty(); };
-        m_->chunk_done = [this] { mark_read(m_->slot(), m_->n_past()); };
+        m_->chunk_done = [this] { mark_read(m_->slot(), m_->n_past()); pf_mark(m_->n_past()); };
         open_reader(o);
         G9_CK(hipGetDevice(&dev_));   // the model's card (a layer split: the home card)
         th_ = std::thread([this] { G9_CK(hipSetDevice(dev_)); loop(); });   // HIP's current card is per thread
@@ -539,6 +544,8 @@ private:
         j.out.t_gen = std::chrono::duration<double>(clk::now() - S.t1).count();
         const GenOut & o = j.out;
         const double wait = std::max(0.0, std::chrono::duration<double>(S.t1 - j.t_in).count() - o.t_prompt);
+        if (o.t_prompt > 0 && o.n_prompt - o.n_reused > 0)   // the last prefill's measured rate, for the next estimate
+            last_pf_rate_ = (double) (o.n_prompt - o.n_reused) / o.t_prompt;
         fprintf(stderr, "g9-server: slot %d: waited %.2f s, read %.2f s, wrote %.2f s: prompt %d (%d reused), %d generated (%s), %.1f tok/s, %s%s",
                 s, wait, o.t_prompt, o.t_gen, o.n_prompt, o.n_reused, o.n_gen, o.finish.c_str(), o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0,
                 S.mode == 0 ? "plain" : S.mode == 1 ? "greedy" : "sampled", S.mode && !o.cycles ? " (MTP off: shared)" : "");
@@ -1364,8 +1371,10 @@ private:
     void read_prompt(int s) {
         Slot & S = S_[s];
         S.reading = true;
+        pf_begin(s, (int) S.need, last_pf_rate_);
         try { start(s); }
         catch (const std::exception & e) { m_->drop_n(); fail(s, e.what()); }
+        pf_end();
         S.reading = false; S.ready = true;
         if (S.done) finish(s);
     }
@@ -1427,7 +1436,7 @@ private:
         rd_->set_cus(rd_cus_);
         rd_->card_shared = true;   // never a kernel that needs more blocks resident than its CUs hold
         rd_->yield_fn = [](bool) {};
-        rd_->chunk_done = [this] { mark_read(rd_slot_, rd_->n_past()); };
+        rd_->chunk_done = [this] { mark_read(rd_slot_, rd_->n_past()); pf_mark(rd_->n_past()); };
         rd_->yield_want = [this] {   // between two layers
             gone_check(rd_slot_);
             rd_->set_cus(rd_share_ ? rd_cus_ : 0);
@@ -1450,7 +1459,8 @@ private:
                 try { rd_row_ = read(s, *rd_); }
                 catch (const std::exception & e) { rd_->drop_n(); rd_err_ = e.what()[0] ? e.what() : "prefill failed"; }
                 rd_->set_cus(rd_cus_);
-                G9_CK(hipStreamSynchronize(rd_->stream()));
+                try { G9_CK(hipStreamSynchronize(rd_->stream())); } catch (...) {}
+                pf_end();   // the reader finished this prompt (ok or failed)
                 if (rd_fr_) { fprintf(stderr, "g9-server: the reader holds %.2f GB of VRAM after its first prompt, %.2f GB free\n", (rd_fr_ - std::min(rd_fr_, device_free_bytes())) / 1e9, device_free_bytes() / 1e9); rd_fr_ = 0; }
                 { std::lock_guard<std::mutex> lk(qm_); rd_done_ = true; }
                 qcv_.notify_one();
@@ -1468,6 +1478,7 @@ private:
         S.reading = true;
         rd_total_ = S.job->T.size(); rd_left_ = S.need;
         rd_slot_ = s;
+        pf_begin(s, (int) S.need, last_pf_rate_);   // live prefill gauges while the reader works
         { std::lock_guard<std::mutex> lk(rmu_); rd_go_ = true; }
         rcv_.notify_one();
         sw_.end([] { return "handing a prompt to the reader"; });
@@ -1583,6 +1594,7 @@ private:
     const bool prof_ = getenv("G9_SRV_PROF") != nullptr;   // step profile in the request log (syncs after decode)
     int pf_steps_ = 0, pf_cols_ = 0;
     double pf_dec_ = 0, pf_pick_ = 0, pf_emit_ = 0;
+    double last_pf_rate_ = 0;              // last prefill's measured rate (tok/s), for the next prefill's estimate
     std::mutex qm_;
     std::condition_variable qcv_;
     std::deque<std::shared_ptr<Job>> q_;
@@ -2068,6 +2080,8 @@ private:
         Slot & S = S_[s];
         Job & j = *S.job;
         j.out.t_gen = std::chrono::duration<double>(clk::now() - S.t1).count();
+        if (j.out.t_prompt > 0 && j.out.n_prompt - j.out.n_reused > 0)
+            last_pf_rate_ = (double) (j.out.n_prompt - j.out.n_reused) / j.out.t_prompt;
         publish(j, "", true);
         S.job.reset();
         S.smp.reset();
@@ -2231,6 +2245,7 @@ private:
                     }
                     if (best < 0) break;
                     S_[best].job = q_.front(); q_.pop_front();
+                    pf_begin(best, (int) q_.front()->T.size(), last_pf_rate_);
                     started.push_back(best);
                 }
             }
@@ -2240,6 +2255,7 @@ private:
                     S_[s].job->err = e.what(); S_[s].done = true; S_[s].cur.clear();
                     m_->use_slot(s); m_->reset();
                 }
+                pf_end();
             }
             std::vector<int> act;
             for (int s = 0; s < (int) S_.size(); ++s) {
@@ -2261,6 +2277,7 @@ private:
     std::vector<Slot> S_;
     int n_ctx_;
     uint64_t tick_ = 0;
+    double last_pf_rate_ = 0;              // last prefill's measured rate (tok/s), for the next estimate
     std::mutex qm_;
     std::condition_variable qcv_;
     std::deque<std::shared_ptr<Job>> q_;
@@ -2275,8 +2292,69 @@ struct Metrics {
     uint64_t req_ok = 0, req_err = 0, n_prompt = 0, n_reused = 0, n_gen = 0;
     double t_prompt = 0, t_gen = 0;
     std::atomic<int> inflight{0};
+    // Live prefill progress for panels (ruby_prefill_* gauges): the engine calls pf_begin/pf_end around a prompt's
+    // read and pf_mark from chunk_done at every chunk boundary, so the rate and progress are the real ones.
+    std::mutex pf_mu;
+    int pf_total = 0, pf_slot = -1, pf_base = 0, pf_done = 0;
+    double pf_rate = 0.0, pf_t0 = 0.0;   // pf_t0: steady_clock seconds at pf_begin (elapsed = now - pf_t0)
+    bool pf_active = false, pf_base_set = false;
+    // per-slot copies of the same state (labeled gauges ruby_prefill_*{slot="N"}); the unlabeled
+    // gauges above stay exactly as they were, so old consumers see no change
+    static constexpr int PF_SLOTS = 16;
+    bool pf_act_s[PF_SLOTS] = {};
+    int pf_tot_s[PF_SLOTS] = {}, pf_done_s[PF_SLOTS] = {};
+    double pf_rate_s[PF_SLOTS] = {};
 };
 static Metrics g_met;
+// engine side: call from the engine thread only
+static void pf_begin(int slot, int total, double rate_hint) {
+    std::lock_guard<std::mutex> lk(g_met.pf_mu);
+    g_met.pf_total = std::max(1, total); g_met.pf_slot = slot; g_met.pf_done = 0;
+    g_met.pf_rate = rate_hint > 0 ? rate_hint : 1200.0;   // until the first chunk boundary measures the real one
+    g_met.pf_t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    g_met.pf_base_set = false; g_met.pf_active = true;
+    if (slot >= 0 && slot < Metrics::PF_SLOTS) {
+        g_met.pf_act_s[slot] = true; g_met.pf_tot_s[slot] = g_met.pf_total; g_met.pf_done_s[slot] = 0;
+        g_met.pf_rate_s[slot] = g_met.pf_rate;
+    }
+}
+static void pf_mark(int n_past) {   // chunk boundary: rate = tokens since last chunk / time since last chunk (windowed)
+    static double last_n = 0, last_t = 0;  // previous chunk boundary for windowed rate
+    std::lock_guard<std::mutex> lk(g_met.pf_mu);
+    if (!g_met.pf_active) return;
+    if (!g_met.pf_base_set) {
+        g_met.pf_base = n_past;
+        last_n = n_past;
+        last_t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        g_met.pf_base_set = true;
+        return;
+    }
+    g_met.pf_done = n_past - g_met.pf_base;
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now > last_t && n_past > last_n) {
+        double rate = (double) (n_past - last_n) / (now - last_t);
+        g_met.pf_rate = rate;
+        last_n = n_past;
+        last_t = now;
+        int s = g_met.pf_slot;
+        if (s >= 0 && s < Metrics::PF_SLOTS && g_met.pf_act_s[s]) {
+            g_met.pf_done_s[s] = g_met.pf_done;
+            g_met.pf_rate_s[s] = rate;
+        }
+    }
+}
+static void pf_end() {
+    std::lock_guard<std::mutex> lk(g_met.pf_mu);
+    if (g_met.pf_slot >= 0 && g_met.pf_slot < Metrics::PF_SLOTS) g_met.pf_act_s[g_met.pf_slot] = false;
+    g_met.pf_active = false; g_met.pf_slot = -1;
+}
+// metrics side: what to publish (0..1 progress, tokens done, tokens total, tok/s, slot)
+static void pf_snapshot(double & prog, int & done, int & total, double & rate, int & slot) {
+    std::lock_guard<std::mutex> lk(g_met.pf_mu);
+    if (!g_met.pf_active || g_met.pf_total <= 0) { prog = 0; done = 0; total = 0; rate = 0; slot = -1; return; }
+    done = g_met.pf_done; total = g_met.pf_total; slot = g_met.pf_slot; rate = g_met.pf_rate;
+    prog = std::min(1.0, (double) g_met.pf_done / g_met.pf_total);
+}
 static GenOut gen_counted(GenEngine & eng, const std::vector<int32_t> & T, const GenReq & r,
                           const std::function<bool(const std::string &, bool)> & on_text) {
     struct In { In() { ++g_met.inflight; } ~In() { --g_met.inflight; } } in;
@@ -2614,6 +2692,43 @@ int main(int argc, char ** argv) {
         const int inf = g_met.inflight.load();
         put("llamacpp:requests_processing", "gauge", "Requests running.", std::min(inf, eng.n_slots()));
         put("llamacpp:requests_deferred", "gauge", "Requests waiting for a slot.", std::max(0, inf - eng.n_slots()));
+        {
+            // self-heal: nothing running but pf state left over (a cancelled read that missed its pf_end)
+            if (inf <= 0) {
+                std::lock_guard<std::mutex> lk(g_met.pf_mu);
+                for (int i = 0; i < Metrics::PF_SLOTS; ++i) g_met.pf_act_s[i] = false;
+                g_met.pf_active = false; g_met.pf_slot = -1;
+            }
+        }
+        {
+            double prog = 0; int done = 0, total = 0, slot = -1; double rate = 0;
+            pf_snapshot(prog, done, total, rate, slot);
+            put("ruby_prefill_progress", "gauge", "Pre-fill progress 0..1 of the prompt being read (time-based estimate).", prog);
+            put("ruby_prefill_tokens_done", "gauge", "Prompt tokens read so far of the current request.", done);
+            put("ruby_prefill_tokens_total", "gauge", "Prompt tokens to read of the current request (0: idle).", total);
+            put("ruby_prefill_tok_s", "gauge", "Pre-fill rate of the current request (tok/s, last measured).", rate);
+            put("ruby_prefill_slot", "gauge", "Slot reading a prompt (-1: none).", slot);
+        }
+        {
+            // per-slot labeled gauges: what each slot is doing right now (old unlabeled ones above unchanged)
+            std::lock_guard<std::mutex> lk(g_met.pf_mu);
+            int nsl = std::min(eng.n_slots(), Metrics::PF_SLOTS);
+            for (int s = 0; s < nsl; ++s) {
+                char nm[64]; double prog = 0, rate = 0; int done = 0, tot = 0;
+                if (g_met.pf_act_s[s] && g_met.pf_tot_s[s] > 0) {
+                    done = g_met.pf_done_s[s]; tot = g_met.pf_tot_s[s]; rate = g_met.pf_rate_s[s];
+                    prog = std::min(1.0, (double) done / tot);
+                }
+                snprintf(nm, sizeof nm, "ruby_prefill_progress{slot=\"%d\"}", s);
+                put(nm, "gauge", "Pre-fill progress 0..1 of slot.", prog);
+                snprintf(nm, sizeof nm, "ruby_prefill_tok_s{slot=\"%d\"}", s);
+                put(nm, "gauge", "Pre-fill rate of slot (tok/s).", rate);
+                snprintf(nm, sizeof nm, "ruby_prefill_tokens_done{slot=\"%d\"}", s);
+                put(nm, "gauge", "Tokens read by slot.", (double) done);
+                snprintf(nm, sizeof nm, "ruby_prefill_tokens_total{slot=\"%d\"}", s);
+                put(nm, "gauge", "Tokens to read by slot.", (double) tot);
+            }
+        }
         put("ruby_ctx_tokens", "gauge", "Context length of a slot.", n_ctx);
         put("ruby_slots", "gauge", "Slots.", eng.n_slots());
         put("ruby_kv_host", "gauge", "1 if the KV cache is in host RAM (--kv-host / G9_KV_HOST).", eng.kv_host() ? 1 : 0);
