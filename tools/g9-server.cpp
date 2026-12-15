@@ -188,25 +188,70 @@ static TokLogprob token_logprob(const float * lg, int V, int32_t t, int n) {
 // numbered runs of the prompt (3 or more lines numbered n, n + 1, ...) without their numbers, tokenized on their own and
 // put end to end with -1 between them, are a second place for those lookups (G9_LOOKUP_STRIP, default on; 0: off). It only
 // picks drafts: the replies are the same.
+// The same for (G9_LOOKUP_STRIP=1: not these) grep -n's "12:text" / "12-text" and "path:12:text" / "path-12-text" (3 or more
+// such lines, the numbers rising within a file; lines next to each other in the file stay together) and a unified diff's
+// hunks, once as the new file has them and once as the old one had.
 static std::vector<int32_t> lookup_strip(const Text & tx, const std::vector<int32_t> & T) {
     std::vector<int32_t> alt;
-    static const bool on = !getenv("G9_LOOKUP_STRIP") || atoi(getenv("G9_LOOKUP_STRIP")) != 0;
+    static const int on = getenv("G9_LOOKUP_STRIP") ? atoi(getenv("G9_LOOKUP_STRIP")) : 2;
     if (!on || T.size() < 16) return alt;
     std::string s;
     s.reserve(T.size() * 4);
     for (int32_t t : T) if (t >= 0) s += tx.piece(t); else if (s.empty() || s.back() != '\n') s += '\n';   // an image's rows (negative ids) end a numbered run
     static const char * arrow = "\xe2\x86\x92";   // U+2192
-    if (s.find(arrow) == std::string::npos && s.find('\t') == std::string::npos) return alt;
+    if (on < 2 && s.find(arrow) == std::string::npos && s.find('\t') == std::string::npos) return alt;
+    auto put = [&](const std::string & seg) {
+        if (seg.empty()) return;
+        const std::vector<int32_t> v = tx.tokenize(seg, false, false);
+        if (!alt.empty()) alt.push_back(-1);
+        alt.insert(alt.end(), v.begin(), v.end());
+    };
     std::string seg;
     int nl = 0;
     long prev = -2;
     auto flush = [&] {
-        if (nl >= 3) {
-            const std::vector<int32_t> v = tx.tokenize(seg, false, false);
-            if (!alt.empty()) alt.push_back(-1);
-            alt.insert(alt.end(), v.begin(), v.end());
-        }
+        if (nl >= 3) put(seg);
         seg.clear(); nl = 0; prev = -2;
+    };
+    std::vector<std::string> gs;   // grep: the stretches of lines that follow each other
+    std::string gp;                // the file of the last line
+    int gl = 0;
+    long gn = -2;
+    auto gflush = [&] {
+        if (gl >= 3) for (auto & x : gs) put(x);
+        gs.clear(); gp.clear(); gl = 0; gn = -2;
+    };
+    std::string dn, dold;             // a diff hunk: the new file's lines, the old one's
+    int dl = 0;
+    bool hunk = false, del = false;
+    auto dflush = [&] {
+        if (dl >= 3) { put(dn); if (del) put(dold); }
+        dn.clear(); dold.clear(); dl = 0; hunk = del = false;
+    };
+    const auto digit = [&](size_t i) { return s[i] >= '0' && s[i] <= '9'; };
+    // "12:" / "12-" at i, or "path:12:" / "path-12-": the number, the text's start, the path
+    const auto grep = [&](size_t i, size_t e, std::string & path, size_t & body) -> long {
+        const auto num = [&](size_t k, char sep) -> long {
+            size_t d = k;
+            while (d < e && d - k < 8 && digit(d)) ++d;
+            if (d == k || d >= e || (sep ? s[d] != sep : s[d] != ':' && s[d] != '-')) return -1;
+            body = d + 1;
+            return atol(s.c_str() + k);
+        };
+        path.clear();
+        if (i >= e) return -1;
+        if (digit(i)) if (const long v = num(i, 0); v >= 0) return v;
+        if (!gp.empty() && e - i > gp.size() + 2 && s.compare(i, gp.size(), gp) == 0) {
+            const char c = s[i + gp.size()];
+            if (c == ':' || c == '-') if (const long v = num(i + gp.size() + 1, c); v >= 0) { path = gp; return v; }
+        }
+        bool named = false;
+        for (size_t k = i; k + 2 < e && k - i < 512 && s[k] != ' ' && s[k] != '\t'; ++k) {
+            if (s[k] == '.' || s[k] == '/') named = true;
+            if (named && k > i && (s[k] == ':' || s[k] == '-') && digit(k + 1))
+                if (const long v = num(k + 1, s[k]); v >= 0) { path = s.substr(i, k - i); return v; }
+        }
+        return -1;
     };
     for (size_t i = 0; i < s.size();) {
         size_t e = s.find('\n', i);
@@ -226,9 +271,32 @@ static std::vector<int32_t> lookup_strip(const Text & tx, const std::vector<int3
             flush();
             if (num >= 0) { seg.append(s, body, e - body); nl = 1; prev = num; }
         }
+        if (on >= 2) {
+            const char c = i < e ? s[i] : ' ';
+            if (num < 0 && e - i >= 4 && s.compare(i, 4, "@@ -") == 0) { dflush(); hunk = true; }
+            else if (hunk) {
+                const bool head = c == '-' && e - i >= 4 && s.compare(i, 4, "--- ") == 0 && s.compare(e, 5, "\n+++ ") == 0;   // the next file
+                if (num < 0 && !head && (c == ' ' || c == '+' || c == '-')) {
+                    const size_t b = std::min(i + 1, e);
+                    if (c != '-') { if (!dn.empty()) dn += '\n'; dn.append(s, b, e - b); }
+                    if (c != '+') { if (!dold.empty()) dold += '\n'; dold.append(s, b, e - b); }
+                    del |= c == '-'; ++dl;
+                } else if (c != '\\') dflush();
+            }
+            if (!hunk) {
+                std::string path;
+                const long g = num >= 0 ? -1 : grep(i, e, path, body);
+                if (g >= 0 && (gl == 0 || path != gp || g > gn)) {
+                    if (gl > 0 && path == gp && g == gn + 1) gs.back() += '\n'; else gs.emplace_back();
+                    gs.back().append(s, body, e - body);
+                    gp = path; gn = g; ++gl;
+                } else if (g >= 0) { gflush(); gs.emplace_back(s, body, e - body); gp = path; gn = g; gl = 1; }
+                else if (!(gl > 0 && e - i == 2 && s.compare(i, 2, "--") == 0)) gflush();
+            }
+        }
         i = e + 1;
     }
-    flush();
+    flush(); gflush(); dflush();
     return alt;
 }
 
@@ -236,7 +304,7 @@ static std::vector<int32_t> lookup_strip(const Text & tx, const std::vector<int3
 struct Job {
     std::unique_ptr<Sampler> resume_sampler;
     std::vector<int32_t> T;
-    std::vector<int32_t> alt;       // the prompt's numbered lines without their numbers (lookup_strip), for LookupCtl
+    LookupIndex alt;                // the prompt's numbered lines without their numbers (lookup_strip), for LookupCtl
     const std::chrono::steady_clock::time_point t_in = std::chrono::steady_clock::now();
     GenReq r;
     bool gone() const { return r.gone && r.gone->load(std::memory_order_relaxed); }
@@ -383,6 +451,13 @@ static std::atomic<int> g_live_seq_{0};
 
 // live prompt-read gauges for /metrics (ruby_prefill_*), a state a slot: g9-server-gauge.h
 static g9gauge::Prefill g_pf;
+
+// G9_SPEC_TRACE=FILE: for tuning the draft rules off the GPU. A request: "T" and its prompt, "A" and its lookup_strip tokens;
+// a cycle: "C n_past lookup_drafts bucket drafts draft_ms cycle_ms accepted", each head draft's lead, "|", the tokens emitted
+static FILE * spec_trace() {
+    static FILE * const f = getenv("G9_SPEC_TRACE") ? fopen(getenv("G9_SPEC_TRACE"), "a") : nullptr;
+    return f;
+}
 
 class Engine : public GenEngine {
 public:
@@ -565,9 +640,9 @@ public:
         static const bool lk_strip_on = !getenv("G9_LOOKUP_STRIP") || atoi(getenv("G9_LOOKUP_STRIP")) != 0;
         if (mtp_d_ > 0 && lk_on && lk_strip_on && (mc_.qwen.qwen4 || !mc_.qwen.moe)) {   // in this thread, before the queue: the engine never waits for it
             const auto ta = clk::now();
-            j->alt = lookup_strip(*tx, T);
+            j->alt.extend(lookup_strip(*tx, T));
             if (getenv("G9_LOOKUP_LOG"))
-                fprintf(stderr, "g9-server: lookup: %zu tokens of numbered lines without their numbers (%.1f ms)\n", j->alt.size(),
+                fprintf(stderr, "g9-server: lookup: %zu tokens of numbered lines without their numbers (%.1f ms)\n", j->alt.tok.size(),
                         std::chrono::duration<double, std::milli>(clk::now() - ta).count());
         }
         { std::lock_guard<std::mutex> lk(qm_); q_.push_back(j); }
@@ -617,6 +692,8 @@ private:
         bool keep_pairs = false;                  // settle: append the cycle's pairs to hb
         bool lk_run = false;                      // the last cycle took a long lookup's drafts, all of them
         SpecCtl ctl;                              // MTP: depth and lookup drafts (spec_ctl.h)
+        LookupIndex ix;                           // cur's tokens, for the long lookups
+        LookupTrail trail;                        // Qwen4: the copy this reply is making
         CopyCtl::Reply copy;                      // dense models: this reply's copied stretches
         std::unique_ptr<Sampler> smp;
         int max_new = 0;
@@ -943,6 +1020,8 @@ private:
         S.bl_ok = mtp_d_ > 0;
         S.ctl = SpecCtl();
         S.copy = CopyCtl::Reply();
+        S.trail = LookupTrail();
+        if (S.bl_ok) S.ix.sync(S.cur);
         S.lk_run = false;
         if (getenv("G9_DFLASH_LOG") && S.sw.n[0] + S.sw.n[1])   // the slot's last reply
             fprintf(stderr, "g9-server: drafts: mtp %ld cycles %.0f tok/s, dflash2 %ld cycles %.0f tok/s, %ld switches\n", S.sw.n[0], 1e3 * S.sw.rate(0), S.sw.n[1], 1e3 * S.sw.rate(1), S.sw.n_sw);
@@ -952,6 +1031,11 @@ private:
                     lkc_.arm[b][0].n, 1e3 * lkc_.arm[b][0].rate(), lkc_.arm[b][1].n, 1e3 * lkc_.arm[b][1].rate());
         S.ctl.init(mtp_d_, m.cfg().qwen4 && spec_on, draft_vocab);
         S.ctl.toks(T.begin(), T.end());
+        if (FILE * f = spec_trace()) {
+            fprintf(f, "T"); for (int32_t t : T) fprintf(f, " %d", t);
+            fprintf(f, "\nA"); for (int32_t t : j.alt.tok) fprintf(f, " %d", t);
+            fputc('\n', f);
+        }
         S.ph = m.hpend();
         const int32_t y = pick(S, row);
         S.pt.assign(1, y);
@@ -986,16 +1070,18 @@ private:
                 std::chrono::duration<double, std::milli>(clk::now() - ta).count(), arch_->entries(), arch_->bytes_used() / 1048576.0);
     }
 
-    // the long lookup (LookupCtl) of slot S's tokens then y (nh of them): the match in those tokens, or the one in the
-    // request's numbered lines without their numbers (Job::alt, lookup_strip) when that is longer
-    int lk_find(const Slot & S, int nh, int32_t * out, int nmax, int & c) const {
+    // the long lookup of slot S's tokens then y (nh of them), in those tokens or in the request's numbered lines without
+    // their numbers (Job::alt, lookup_strip): Qwen4's follows its copies (LookupTrail), a dense model's takes the longest match
+    int lk_find(Slot & S, int nh, int32_t * out, int nmax, int & c) const {
         auto h = [&](int i) { return i < nh - 1 ? S.cur[i] : S.y; };
-        const int len = LookupCtl::find(h, nh, out, nmax, c);
-        const std::vector<int32_t> & a = S.job->alt;
-        if (a.empty() || len >= LookupCtl::CAP) return len;
+        S.ix.extend(S.cur);
+        if (m_->cfg().qwen4) return S.trail.offer(S.ix, S.job->alt, h, nh, out, nmax, c);
+        int at = -1;
+        const int len = LookupCtl::find_ix(S.ix, true, h, nh, out, nmax, c, at);
+        if (S.job->alt.tok.empty() || len >= LookupCtl::CAP) return len;
         int32_t o2[Qwen35::NMAX];
         int c2 = 0;
-        const int l2 = LookupCtl::find_in(a, h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), c2);
+        const int l2 = LookupCtl::find_ix(S.job->alt, false, h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), c2, at);
         if (l2 <= len) return len;
         std::copy(o2, o2 + c2, out);
         c = c2;
@@ -1080,6 +1166,7 @@ private:
                 settle(s, d, lc, -1, lc, -1);
                 const int got = (int) (out.accepted - acc0);
                 S.lk_run = got == lc;
+                trace(S, lc, 9, lc, 0, std::chrono::duration<double, std::milli>(clk::now() - r0).count(), got, nullptr);
                 lkc_.seen(LookupCtl::bucket(len), true, got + 1, std::chrono::duration<double, std::milli>(clk::now() - r0).count());
                 return;
             }
@@ -1090,13 +1177,14 @@ private:
         SpecCtl & ctl = S.ctl;
         // gap g (as g9-gen): adaptive depth, draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
         const float gap = mtp_gap;
-        int32_t tk2[2]; float tv2[2];
+        int32_t tk2[2]; float tv2[2], ld[Qwen35::NMAX] = {};   // ld: each head draft's lead
         const bool rerank = pen_drafts(S);
         auto draft = [&](const float * lg, int k) {
             if (rerank) return pen_draft(S, lg, d, k, gap);
             if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return true; }
             m.topk_rows(lg, 0, 1, 2, tk2, tv2, m.mtp_nlog()); d[k] = tk2[0];
-            return tv2[0] - tv2[1] >= gap;
+            ld[k] = tv2[0] - tv2[1];
+            return ld[k] >= gap;
         };
         // lookup drafts over cur then y (spec_ctl.h; G9_NGRAM): fixed tokens like the MTP head's, so the accept rules
         // below are unchanged (greedy: plain decode's text; sampled: draft k kept with p(draft), else a draw without it)
@@ -1130,15 +1218,27 @@ private:
             more = draft(lgd, k);
         }
         const int D = dd;   // drafts this cycle
+        const auto lt1 = clk::now();
         in[0] = S.y;
         for (int k = 0; k < D; ++k) in[k + 1] = d[k];
         m.forward_n(in.data(), D + 1);
         const long acc0 = out.accepted;
         settle(s, d, D, md0, ng, -1);
         const double lms = std::chrono::duration<double, std::milli>(clk::now() - lt0).count();
+        trace(S, ng, lb, D, std::chrono::duration<double, std::milli>(lt1 - lt0).count(), lms, (int) (out.accepted - acc0), ld);
         if (lb >= 0) lkc_.seen(lb, ng > 0, (int) (out.accepted - acc0) + 1, lms);   // dense: for the log only
         S.lk_run = S.lk_run && ng == NM - 1 && out.accepted - acc0 == D;
         if (dense && lk_on) cpc_.seen(ng > 0, D + 1, lms);
+    }
+    void trace(const Slot & S, int ng, int lb, int D, double dms, double ms, int got, const float * ld) {
+        FILE * f = spec_trace();
+        if (!f) return;
+        fprintf(f, "C %d %d %d %d %.3f %.3f %d", (int) S.cur.size() - got - 1, ng, lb, D, dms, ms, got);
+        for (int k = 0; ld && k < (ng > 0 ? 1 : D); ++k) fprintf(f, " %.2f", ld[k]);
+        fprintf(f, " |");
+        for (int k = got; k > 0; --k) fprintf(f, " %d", S.cur[S.cur.size() - k]);
+        fprintf(f, " %d\n", S.y);
+        fflush(f);
     }
     LookupCtl lkc_;   // lookup or head drafts, by measured rate, over all replies
     CopyCtl cpc_;     // the same choice on a dense model
