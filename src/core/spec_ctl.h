@@ -134,13 +134,13 @@ struct LookupCtl {
     template <class H> static int find_in(const std::vector<int32_t> & a, const H & h, int n, int32_t * out, int nmax, int & c) {
         c = 0;
         const int na = (int) a.size();
-        if (n < MIN + 1 || na < MIN + 1) return 0;
+        if (n < MIN + 1 || na < MIN + 1 || nmax <= 0) return 0;
         const int32_t l0 = h(n - 1), l1 = h(n - 2);
         int best = 0, at = -1;
         for (int i = na - 2; i >= MIN - 1 && best < CAP; --i) {
-            if (a[i] != l0 || a[i - 1] != l1) continue;
+            if (a[i + 1] < 0 || a[i] != l0 || a[i - 1] != l1) continue;
             int q = 2;
-            while (q < CAP && q <= i && q < n && a[i - q] == h(n - 1 - q)) ++q;
+            while (q < CAP && q <= i && q < n && a[i - q] >= 0 && a[i - q] == h(n - 1 - q)) ++q;
             if (q > best) { best = q; at = i; }
         }
         if (best < MIN) return 0;

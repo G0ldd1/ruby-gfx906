@@ -422,10 +422,12 @@ public:
         for (auto & im : r.imgs) if (im.seq) throw std::runtime_error("internal: sequential image rows on the M-RoPE engine");
         auto j = std::make_shared<Job>();
         j->T = T; j->r = r;
-        if (mtp_d_ > 0) {   // in this thread, before the queue: the engine never waits for it
+        static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
+        static const bool lk_strip_on = !getenv("G9_LOOKUP_STRIP") || atoi(getenv("G9_LOOKUP_STRIP")) != 0;
+        if (mtp_d_ > 0 && lk_on && lk_strip_on && (mc_.qwen.qwen4 || !mc_.qwen.moe)) {   // in this thread, before the queue: the engine never waits for it
             const auto ta = clk::now();
             j->alt = lookup_strip(*tx, T);
-            if (getenv("G9_LOOKUP_LOG") && !j->alt.empty())
+            if (getenv("G9_LOOKUP_LOG"))
                 fprintf(stderr, "g9-server: lookup: %zu tokens of numbered lines without their numbers (%.1f ms)\n", j->alt.size(),
                         std::chrono::duration<double, std::milli>(clk::now() - ta).count());
         }
@@ -784,13 +786,14 @@ private:
         if (m.n_past() + Dmax + 1 >= n_ctx_) { out.finish = "length"; S.done = true; return; }
         std::vector<int32_t> d(NM), in(NM), ys(NM), nd(NM);
         std::vector<float> vs(NM);
-        // a lookup run (G9_LOOKUP_RUN, default on; Qwen4): after a cycle that took a long lookup's drafts and kept all of
-        // them, a match with NMAX - 1 tokens to offer is checked without the MTP head (whose draft 0 only confirms the
+        // a lookup run (G9_LOOKUP_RUN, default on; Qwen4): after a cycle that took a long lookup's NMAX - 1 drafts and kept
+        // all of them, a match with NMAX - 1 tokens to offer is checked without the MTP head (whose draft 0 only confirms the
         // match): the pairs wait in the slot's rows (hb, as DFlash2 cycles keep them) and the head reads them in one pass
         // when the run ends (feed_pairs: past 32 pairs on the prefill's GEMMs). Not near the host KV's next copy, or with
         // hb nearly full. It only picks drafts: the replies are the same.
+        static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
         static const bool lk_run_on = !getenv("G9_LOOKUP_RUN") || atoi(getenv("G9_LOOKUP_RUN")) != 0;
-        if (lk_run_on && S.lk_run && m.cfg().qwen4 && S.ctl.ngk == 0 && (!getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0) &&
+        if (lk_run_on && lk_on && S.lk_run && m.cfg().qwen4 && S.ctl.ngk == 0 &&
             S.pt.size() + NM + 1 <= (size_t) HBC && m.rows_to_flush() > NM + 1) {
             const auto r0 = clk::now();
             const int nh = (int) S.cur.size() + 1;
@@ -828,7 +831,6 @@ private:
         // below are unchanged (greedy: plain decode's text; sampled: draft k kept with p(draft), else a draw without it)
         const int nh = (int) S.cur.size() + 1;
         int ng = ctl.lookup([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), LKMAX);
-        static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
         const bool dense = !m.cfg().qwen4 && !m.cfg().moe;   // CopyCtl chooses
         int lc = 0, lb = -1;   // a long match (LookupCtl): its tokens, its length's bucket
         const auto lt0 = clk::now();
@@ -849,7 +851,7 @@ private:
         ng = ctl.take(ng, nd.data(), md0);
         if (lb >= 0 && nd[0] != md0) lb = -1;   // the head disagrees: no offer
         if (lb >= 0 && dense) ng = cpc_.pick(S.copy, lc, Dmax);
-        else if (lb >= 0 && lkc_.pick(lb)) { ng = lc; S.lk_run = true; }
+        else if (lb >= 0 && lkc_.pick(lb)) { ng = lc; S.lk_run = lc == NM - 1; }
         if (ng > 0) std::copy(nd.begin(), nd.begin() + ng, d.begin());
         int dd = ng > 0 ? ng : 1;
         for (int k = 1; ng == 0 && k < std::min(Dmax, ctl.mtp_depth()) && more; ++k, ++dd) {
@@ -864,7 +866,7 @@ private:
         settle(s, d, D, md0, ng, -1);
         const double lms = std::chrono::duration<double, std::milli>(clk::now() - lt0).count();
         if (lb >= 0) lkc_.seen(lb, ng > 0, (int) (out.accepted - acc0) + 1, lms);   // dense: for the log only
-        S.lk_run = S.lk_run && ng > 0 && out.accepted - acc0 == D;
+        S.lk_run = S.lk_run && ng == NM - 1 && out.accepted - acc0 == D;
         if (dense && lk_on) cpc_.seen(ng > 0, D + 1, lms);
     }
     LookupCtl lkc_;   // lookup or head drafts, by measured rate, over all replies
