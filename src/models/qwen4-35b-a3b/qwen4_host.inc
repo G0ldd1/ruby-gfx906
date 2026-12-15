@@ -268,6 +268,26 @@ bool Qwen35::ple_ahead(const int32_t * toks, int n, PleAhead & ah) {
     return true;
 }
 
+// the n-gram rows of n tokens into dst (n x E floats); all: the NP predecessors, then the n tokens
+void Qwen35::ple_rows(const int64_t * all, int n, float * dst) const {
+    const QwenConfig & c = c_;
+    const int PD = c.ple_dim, E = c.n_embd, nh = (c.ple_ngram - 1) * c.ple_heads_per;
+    const GGUFFile & pf = pf_ ? *pf_ : f_;
+    const uint8_t * base = pf.data(*pemb_t_);
+    const size_t rb = ggml_row_size(pemb_t_->type, PD);
+    const auto * tr = ggml_get_type_traits(pemb_t_->type);
+    int64_t rows[64];
+    for (int i = 0; i < n; ++i) {
+        q4_ple_rows(c, all, i, rows);
+        for (int h = 0; h < nh; ++h) {
+            float * d = dst + (size_t) i * E + (size_t) h * PD;
+            const uint8_t * src = base + (size_t) rows[h] * rb;
+            if (pemb_t_->type == GGML_TYPE_F32) memcpy(d, src, (size_t) PD * 4);
+            else tr->to_float(src, d, PD);
+        }
+    }
+}
+
 void Qwen35::ple_gather() {
     const QwenConfig & c = c_;
     const int PD = c.ple_dim, E = c.n_embd, n = ple_n_, nh = (c.ple_ngram - 1) * c.ple_heads_per;
@@ -278,6 +298,10 @@ void Qwen35::ple_gather() {
     const auto * tr = ggml_get_type_traits(pemb_t_->type);
     int64_t rows[64];
     const int NP = c.ple_ngram - 1;
+    const float * rsrc = prow_.data();
+    if (ple_pre_ && !ple_B_) { rsrc = ple_pre_; ple_pre_ = nullptr; }   // G9_PLE_PIPE: gathered during the chunk before
+    else {
+    ple_pre_ = nullptr;
     if (pla_need_) while (pla_->at < pla_need_) std::this_thread::sleep_for(std::chrono::microseconds(50));
     for (int i = 0; i < n; ++i) {   // decode_batch (ple_B_): column i's own window
         if (ple_B_) q4_ple_rows(c, ple_bat_.data() + (size_t) i * (NP + 1), 0, rows);
@@ -289,6 +313,7 @@ void Qwen35::ple_gather() {
             else tr->to_float(src, dst, PD);
         }
     }
+    }
     // TODO(perf): random 72-byte reads from an 11.5 GB mmap; upstream prefetches the rows (llama_prefetch_rows)
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     q4_table_us += (int64_t) (ms * 1e3);
@@ -296,10 +321,13 @@ void Qwen35::ple_gather() {
     ple_n_ = 0; ple_B_ = 0;
     float * pin = q4_stage(1, n);   // the embedding upload of this token / chunk (queued first) has to be done
     if (pin) {
-        memcpy(pin, prow_.data(), (size_t) n * E * 4);
+        memcpy(pin, rsrc, (size_t) n * E * 4);
         G9_CK(hipMemcpyAsync(pemb_.p, pin, (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
         G9_CK(hipEventRecord(pin_ev_, st_));
-    } else G9_CK(hipMemcpyAsync(pemb_.p, prow_.data(), (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
+    } else {
+        if (rsrc != prow_.data()) memcpy(prow_.data(), rsrc, (size_t) n * E * 4);
+        G9_CK(hipMemcpyAsync(pemb_.p, prow_.data(), (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
+    }
 }
 
 void Qwen35::ple_apply(int nt, const int * slots) {
@@ -526,10 +554,41 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
     PleAhead ahead;
     const bool ask = ple_ahead(toks, n, ahead);
     struct Need { int & v; ~Need() { v = 0; } } need{pla_need_};
+    // G9_PLE_PIPE (default 1): chunk k + 1's n-gram rows are gathered on a host thread while chunk k runs, so the GPU does
+    // not wait for the host gather at the PLE layer (64K prompt, measured: 62 gaps of ~11 ms). The same rows, the same bits.
+    static const bool ple_pipe = !getenv("G9_PLE_PIPE") || atoi(getenv("G9_PLE_PIPE")) != 0;
+    const bool ppipe = ple_pipe && c.ple_layer >= 0 && pemb_t_ && nch > 1;
+    const int PNP = c.ple_ngram - 1;
+    const std::vector<int64_t> ptok0(ptok_.end() - std::min<size_t>(ptok_.size(), (size_t) std::max(PNP, 0)), ptok_.end());
+    std::vector<float> pbuf[2];
+    int pnext = -1;
+    auto prep_rows = [&, toks](int s0, int n0, std::vector<float> & dst) {
+        std::vector<int64_t> all((size_t) PNP + n0);
+        for (int j = 0; j < PNP + n0; ++j) {
+            const int i = s0 - PNP + j;
+            all[j] = i >= 0 ? (toks[i] >= 0 ? toks[i] : c.ple_img) : ptok0[(size_t) (PNP + i)];
+        }
+        if (ask) while (ahead.at < s0 + n0 && !ahead.stop) std::this_thread::sleep_for(std::chrono::microseconds(50));
+        dst.resize((size_t) n0 * E);
+        ple_rows(all.data(), n0, dst.data());
+    };
+    std::thread pth;
+    struct PJoin { std::thread & t; const float *& pre; ~PJoin() { if (t.joinable()) t.join(); pre = nullptr; } } pjoin{pth, ple_pre_};
     for (int s = 0, ci = 0; s < n; s += P, ++ci) {
         pla_need_ = 0;   // pf_yield may run a decode round or read another prompt on this object
         if (ci) pf_yield(false);
         P = (n - s + nch - ci - 1) / (nch - ci);
+        if (ppipe) {
+            const bool ready = pnext == s;
+            if (pth.joinable()) pth.join();
+            ple_pre_ = ready ? pbuf[ci & 1].data() : nullptr;
+            if (s + P < n) {
+                const int s1 = s + P, P1 = (n - s1 + nch - ci - 2) / (nch - ci - 1);
+                std::vector<float> & dst = pbuf[(ci + 1) & 1];
+                pth = std::thread([&prep_rows, &dst, s1, P1] { prep_rows(s1, P1, dst); });
+                pnext = s1;
+            }
+        }
         go_far();
         gemm_->begin();
         for (int i = 0; i < P; ++i) embed_row(f_, *emb_, toks[s + i], hrow_.data() + (size_t) i * E);
