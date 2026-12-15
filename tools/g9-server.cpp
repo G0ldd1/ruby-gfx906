@@ -245,11 +245,14 @@ static std::vector<int32_t> lookup_strip(const Text & tx, const std::vector<int3
             const char c = s[i + gp.size()];
             if (c == ':' || c == '-') if (const long v = num(i + gp.size() + 1, c); v >= 0) { path = gp; return v; }
         }
-        bool named = false;
-        for (size_t k = i; k + 2 < e && k - i < 512 && s[k] != ' ' && s[k] != '\t'; ++k) {
-            if (s[k] == '.' || s[k] == '/') named = true;
-            if (named && k > i && (s[k] == ':' || s[k] == '-') && digit(k + 1))
-                if (const long v = num(k + 1, s[k]); v >= 0) { path = s.substr(i, k - i); return v; }
+        for (const char c : {':', '-'}) {   // a name may hold "-2-" itself: the form with colons first
+            size_t name = i; bool dot = false, slash = false;
+            for (size_t k = i; k + 2 < e && k - i < 512 && s[k] != ' ' && s[k] != '\t'; ++k) {
+                if (s[k] == '/') { slash = true; dot = false; name = k + 1; }
+                if (s[k] == '.' && k > name) dot = true;
+                if ((c == ':' ? dot || slash : dot) && k > i && s[k] == c && digit(k + 1))
+                    if (const long v = num(k + 1, c); v >= 0) { path = s.substr(i, k - i); return v; }
+            }
         }
         return -1;
     };
