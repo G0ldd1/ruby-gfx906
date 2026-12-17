@@ -151,6 +151,44 @@ __global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nquery, in
     }
 }
 
+// One wave writes 64 columns of a single-query decode. All S x 9 chunk pairs fit
+// in one wave. Lanes 0..S-1 reduce their state's chunks in the reference order,
+// then broadcast the normalized weights to the lanes holding the state values.
+template<int S>
+__global__ void k_mix_wave(Ptrs st, const float * __restrict__ part, float * __restrict__ out) {
+    static_assert(S * 9 <= 64, "one lane per chunk");
+    const int t = blockIdx.y, l = threadIdx.x, i = t * 2304 + blockIdx.x * 64 + l;
+    float state[S];
+#pragma unroll
+    for (int j = 0; j < S; ++j) state[j] = st.p[j][i];
+    const int a = (t * S * 9 + (l < S * 9 ? l : 0)) * 5;
+    const float v = part[a], d = part[a + 1];
+    const int first = (l < S ? l : 0) * 9;
+    float ss = 0.0f, dot = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        ss += __shfl(v, first + j, 64);
+        dot += __shfl(d, first + j, 64);
+    }
+    const float sc = rsqrtf(ss / 2304 + 1e-6f);
+    float p = dot * sc * rsqrtf(2304.f);
+    // Match the rounding at k_ares_out's LDS store. Otherwise HIP can contract
+    // the last multiply with the max subtraction below, changing decode logits.
+    asm("" : "+v"(p));
+    float m = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < S; ++j) m = fmaxf(m, __shfl(p, j, 64));
+    const float ex = expf(p - m);
+    float z = 0.0f;
+#pragma unroll
+    for (int j = 0; j < S; ++j) z += __shfl(ex, j, 64);
+    const float wt = ex / z * sc;
+    float r = 0.0f;
+#pragma unroll
+    for (int j = 0; j < S; ++j) r += __shfl(wt, j, 64) * state[j];
+    out[i] = r;
+}
+
 // pass 2, blocks over (n, token): each block sums the chunks (rms scale, logits q_j . norm(s) / sqrt(n)), redoes the
 // softmax over the states (S <= 16), then the weighted sums; out [nq][T][n]
 // (the chunk partials go through LDS, loaded by all threads at once, and each thread's state values are loaded before
@@ -1754,6 +1792,14 @@ void Inkling::attn_res(const std::vector<const float *> & states, const float * 
         k_ares_dot<1><<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
     else k_ares_dot<0><<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
     if (n == 2304 && (nt_ == 1 || bat_)) {
+        if (nq == 1) {
+            switch (S) {
+                case 2: k_mix_wave<2><<<dim3(36, nt_), 64, 0, st_>>>(ps, ares_.as<float>(), out); return;
+                case 3: k_mix_wave<3><<<dim3(36, nt_), 64, 0, st_>>>(ps, ares_.as<float>(), out); return;
+                case 4: k_mix_wave<4><<<dim3(36, nt_), 64, 0, st_>>>(ps, ares_.as<float>(), out); return;
+                case 5: k_mix_wave<5><<<dim3(36, nt_), 64, 0, st_>>>(ps, ares_.as<float>(), out); return;
+            }
+        }
         switch (S) {
             case 2: k_ares_out<2><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
             case 3: k_ares_out<3><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
