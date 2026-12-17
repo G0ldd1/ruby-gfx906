@@ -837,7 +837,7 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
 // K and V int8 (2 16-byte loads each) and both scales loaded at the top of the step; V dequantized (e x d_v x int8).
 // q.k: 1 the int8 K in f32 (x d_k after the 32 FMAs); 2 q quantized q8_0 too (a lane's 32 dims, once a block) and
 // q.k = d_q d_k sum sdot4 (llama.cpp's q8_0 attention, and Qwen's KD path, do the same).
-template <bool SP, int KQ>
+template <bool SP, int KQ, bool DecodeQ8 = false>
 __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
         int HK, int gqa, int pos0, int nswa, int ring, int R, const float * __restrict__ tbl, int ext, const float * __restrict__ sink,
         float scale, const float * __restrict__ gate, float * __restrict__ o, const int * __restrict__ dpos, Q8B * __restrict__ oq,
@@ -884,6 +884,10 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
     const __half * ksc = (const __half *) (kq8 + (int64_t) HK * R * D), * vsc = (const __half *) (vq8 + (int64_t) HK * R * D);
     float m = -INFINITY, z = 0.0f;
     for (int kp = ks + w * 16 + g; kp <= ke; kp += 64) {
+        // Start the short relative-bias read alongside K/V, before the dot product.
+        const int dist = pos - kp;
+        float bias = 0.0f;
+        if constexpr (DecodeQ8) if (dist < ext) bias = tbl[(int64_t) h * ext + dist];
         const int64_t row = ((int64_t) hk * R + (ring ? kp % ring : kp)) * D + part * DL;
         float s = 0.0f;
         uint4 vw[KQ ? 2 : 1];
@@ -917,11 +921,20 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
                 s *= dk;
             }
         }
-        s += __shfl_xor(s, 1, 64);
-        s += __shfl_xor(s, 2, 64);
-        s *= scale;
-        const int dist = pos - kp;
-        if (dist < ext) s += tbl[(int64_t) h * ext + dist];
+        if constexpr (DecodeQ8) {
+            // The four lanes of a key always participate together. DPP xor 1 then 2
+            // preserves the reduction order without two dependent LDS permutes.
+            s += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s), 0xB1, 15, 15, false));
+            s += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s), 0x4E, 15, 15, false));
+            s *= scale;
+            asm("" : "+v"(s));   // round before adding bias, as in the reference
+            if (dist < ext) s += bias;
+        } else {
+            s += __shfl_xor(s, 1, 64);
+            s += __shfl_xor(s, 2, 64);
+            s *= scale;
+            if (dist < ext) s += tbl[(int64_t) h * ext + dist];
+        }
         const float mn = fmaxf(m, s), cf = expf(m - mn), e = expf(s - mn);
         z = z * cf + e; m = mn;
         if constexpr (KQ == 0) {
@@ -1351,7 +1364,10 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float * __restrict__ q, 
 
 // k_attn for the cache type (kvq_: 0 f16, 1 / 2 q8_0)
 template <bool SP>
-static decltype(&k_attn<SP, 0>) attn_kernel(int kq) { return kq == 2 ? k_attn<SP, 2> : kq == 1 ? k_attn<SP, 1> : k_attn<SP, 0>; }
+static decltype(&k_attn<SP, 0>) attn_kernel(int kq, bool decode) {
+    if (decode && kq == 1) return k_attn<SP, 1, true>;
+    return kq == 2 ? k_attn<SP, 2> : kq == 1 ? k_attn<SP, 1> : k_attn<SP, 0>;
+}
 
 // router, token blockIdx.x: s = sigmoid(l); the K largest s + b (ties: lower id), in that order; weights
 // s / (sum + 1e-20) * scale. A block of 256 (n <= 256): each expert counts the keys ranked above it.
@@ -2301,14 +2317,14 @@ void Inkling::layer(int vi, const float * const * msgs) {
                 vs.kv_rows, tbl_.as<float>(), ext, sc, sink_.as<float>(), gate_.as<float>(), att_.as<float>(), nullptr, apart_.as<float>(),
                 (unsigned *) acnt_.p, nullptr, bs, kvs, dlo);
         if (sp_ok)
-            attn_kernel<true>(kvq_)<<<dim3(H, T, att_sp_), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
+            attn_kernel<true>(kvq_, true)<<<dim3(H, T, att_sp_), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
                 vs.kv_rows, tbl_.as<float>(), ext, sink_.as<float>(), sc, gate_.as<float>(), att_.as<float>(), nullptr, nullptr, att_smin_,
                 apart_.as<float>(), (unsigned *) acnt_.p, bs, kvs, dlo, slo);
-        attn_kernel<false>(kvq_)<<<dim3(H, T, 1), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
+        attn_kernel<false>(kvq_, true)<<<dim3(H, T, 1), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
             vs.kv_rows, tbl_.as<float>(), ext, sink_.as<float>(), sc, gate_.as<float>(), att_.as<float>(), nullptr, nullptr, att_smin_,
             apart_.as<float>(), (unsigned *) acnt_.p, bs, kvs, dlo, slo);
     } else {
-    auto * katt = nsp > 1 ? attn_kernel<true>(kvq_) : attn_kernel<false>(kvq_);
+    auto * katt = nsp > 1 ? attn_kernel<true>(kvq_, true) : attn_kernel<false>(kvq_, T == 1);
     katt<<<dim3(H, T, nsp), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring, vs.kv_rows,
                                         tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), gate_.as<float>(), att_.as<float>(), dpos_,
                                         aq ? (Q8B *) q8_.p : nullptr, att_smin_, apart_.as<float>(), (unsigned *) acnt_.p, nullptr, 0, 0, 0);
