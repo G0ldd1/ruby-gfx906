@@ -41,6 +41,10 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
 // cache (G9_INK_KV=q8_0 counts too)
 FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int ckpt, bool kv_q8 = false);
 
+// Flint: n_ubatch the prefill chunk, swa_keep the extra ring rows (FlintOptions), ckpt the checkpoints kept in VRAM (g9-server). Sets G9_LAYOUT=v4
+// (unless set) as Flint's constructor does, so the sizes are the ones it loads.
+FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int ckpt, int swa_keep);
+
 // The context to run with. ctx_given: the user passed --ctx (then too big is an error; the default is lowered to
 // what fits, with a note). Throws std::runtime_error with a readable message when nothing fits.
 int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path);

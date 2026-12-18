@@ -7,7 +7,7 @@
 
 namespace g9 {
 
-enum class Arch { QWEN35, INKLING };
+enum class Arch { QWEN35, INKLING, FLINT };
 
 // Qwen3.8 dense hybrid (arch "qwen35"): gated-delta-net layers + full attention every N, optional MTP (nextn) blocks.
 // Its MoE variant (arch "qwen35moe", Qwen3.6-35B-A3B): the same blocks, every FFN a routed MoE plus a shared expert.
@@ -87,10 +87,25 @@ struct InklingConfig {
     std::vector<int> eval_block() const;  // block index for each evaluation
 };
 
+// Flint (arch "flint", RecursiveSI): attention + MoE. q / k RMS-normed per head, attention sinks, sliding-window
+// layers (window n_swa keys) that also carry RoPE (NEOX, has_rope); the full-attention layers have no RoPE. The first
+// n_dense_lead layers a dense SwiGLU FFN, the others a sigmoid-routed MoE (top n_expert_used, weights renormalised)
+// plus an ungated shared expert. llama.cpp src/models/flint.cpp is the reference.
+struct FlintConfig {
+    int n_layer = 0, n_embd = 0, n_ff = 0, n_vocab = 0, n_ctx_train = 0;
+    int n_head = 0, n_head_kv = 0, head_dim = 0, n_swa = 0, n_dense_lead = 0;
+    int n_expert = 0, n_expert_used = 0, expert_ff = 0, shexp_ff = 0, gating = 0;
+    bool weights_norm = true;
+    float weights_scale = 1.0f, eps = 1e-6f, rope_base = 10000.0f;
+    std::vector<bool> is_swa, has_rope;   // per layer
+    int n_full() const { int n = 0; for (bool b : is_swa) n += !b; return n; }
+};
+
 struct ModelConfig {
     Arch arch;
     QwenConfig qwen;
     InklingConfig ink;
+    FlintConfig flint;
     std::string summary() const;
 };
 

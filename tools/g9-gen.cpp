@@ -5,6 +5,8 @@
 #include "config.h"
 #include "qwen35.h"
 #include "inkling.h"
+#include "flint.h"
+#include "flint_spec.h"
 #include "text.h"
 #include "fit.h"
 #include "mtp_head.h"
@@ -124,6 +126,132 @@ int main(int argc, char ** argv) {
     GGUFFile f;
     f.open(argv[1]);
     ModelConfig mc = load_config(f);
+    if (mc.arch == Arch::FLINT) {   // Flint: plain decode, the prompt in chunks of G9_FLINT_UB tokens
+        if (mtp_d < 0) mtp_d = 0;
+        if (mtp_d || check_n || batch || !image.empty()) { fprintf(stderr, "g9-gen: Flint runs plain decode, --pp, --depth and --check-pf only\n"); return 1; }
+        if (depth + std::max(pp, (int) toks.size() + n_gen) > n_ctx) { fprintf(stderr, "depth + prompt + n exceeds ctx %d\n", n_ctx); return 1; }
+        FlintOptions fo; fo.n_ctx = n_ctx;
+        if (getenv("G9_FLINT_UB")) fo.n_ubatch = atoi(getenv("G9_FLINT_UB"));
+        FlintSpec fs; fs.init(0);   // G9_FLINT_SPEC=k: drafts copied from the context, k a cycle at most (flint_spec.h)
+        fs.dmax = std::max(0, std::min(fs.dmax, fo.n_ubatch - 1));
+        if (fs.dmax > 0) fo.spec_rows = fs.dmax + 1;
+        if (check_pf_) fo.all_logits = true;
+        try {
+        Flint m(f, mc.flint, fo);
+        if (check_pf_) {
+            const int V = m.n_vocab();
+            std::vector<std::vector<float>> la;
+            std::vector<float> row(V), all((size_t) toks.size() * V);
+            for (int32_t t : toks) { m.decode(t); m.logits_to_host(row.data()); la.push_back(row); }
+            m.reset();
+            for (size_t j0 = 0; j0 < toks.size(); j0 += m.n_ubatch()) {
+                const int n = (int) std::min(toks.size() - j0, (size_t) m.n_ubatch());
+                m.forward(toks.data() + j0, n, true);
+                for (int t = 0; t < n; ++t) m.logits_to_host(all.data() + (j0 + t) * V, t);
+            }
+            return check_pf(la, all, V);
+        }
+        print_vram_use("g9-gen");
+        auto fill = [&](int n, uint32_t r) {   // n random tokens through forward in n_ubatch chunks
+            std::vector<int32_t> rt(n);
+            for (auto & t : rt) { r = r * 1664525u + 1013904223u; t = (int32_t) (r % (uint32_t) m.n_vocab()); }
+            for (int j0 = 0; j0 < n; j0 += m.n_ubatch()) m.forward(rt.data() + j0, std::min(m.n_ubatch(), n - j0), false);
+        };
+        if (pp > 0) {   // warm-up + 2 timed runs, after depth tokens (untimed)
+            for (int run = 0; run < 3; ++run) {
+                m.reset();
+                if (depth > 0) { fill(depth, 777u); G9_CK(hipStreamSynchronize(m.stream())); }
+                auto a = clk::now();
+                fill(pp, 12345u);
+                G9_CK(hipStreamSynchronize(m.stream()));
+                const double s = std::chrono::duration<double>(clk::now() - a).count();
+                fprintf(stderr, "pp%d @ depth %d run %d: %.3f s (%.1f tok/s)\n", pp, depth, run, s, pp / s);
+            }
+            return 0;
+        }
+        if (depth > 0) { fill(depth, 777u); G9_CK(hipStreamSynchronize(m.stream())); }
+        Sampler smp(sp, m.n_vocab());
+        std::vector<float> lg(m.n_vocab());
+        auto t0 = clk::now();
+        for (size_t j0 = 0; j0 < toks.size(); j0 += m.n_ubatch()) {
+            const int n = (int) std::min(toks.size() - j0, (size_t) m.n_ubatch());
+            m.forward(toks.data() + j0, n, false);
+        }
+        for (int32_t t : toks) smp.accept(t);
+        smp.begin_reply();
+        m.logits_to_host(lg.data());
+        auto t1 = clk::now();
+        if (!chat && !pfile) printf("%s", prompt.c_str());
+        fflush(stdout);
+        int n = 0;
+        if (fs.dmax > 0) {   // speculative: the pending token and the drafts copied from the context in one forward
+            std::vector<int32_t> hist(toks.begin(), toks.end());
+            fs.begin();
+            int32_t t = smp.sample(lg.data());
+            for (bool done = false; !done;) {
+                smp.accept(t);
+                fs.tok(t);
+                if (tx.is_eog(t)) break;
+                printf("%s", tx.piece(t).c_str());
+                fflush(stdout);
+                if (++n >= n_gen) break;
+                hist.push_back(t);
+                int32_t dr[8], rows[8];
+                const int nd = fs.choose(dr, std::min({fs.find(hist.data(), (int) hist.size(), dr), n_gen - n, m.verify_rows(fs.dmax + 1) - 1}));
+                ++fs.steps;
+                const auto ta = clk::now();
+                if (nd == 0) {
+                    m.decode(t); m.logits_to_host(lg.data()); t = smp.sample(lg.data());
+                    fs.time(0, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+                    continue;
+                }
+                rows[0] = t;
+                std::copy(dr, dr + nd, rows + 1);
+                const int p0 = m.n_past();
+                m.forward(rows, nd + 1, true);
+                int j = 0;
+                for (;;) {
+                    m.logits_to_host(lg.data(), j);
+                    const int32_t u = smp.sample(lg.data());
+                    if (j < nd && u == dr[j]) {   // the draft is the sampler's own pick: kept
+                        smp.accept(u);
+                        fs.tok(u);
+                        ++j;
+                        if (tx.is_eog(u)) { done = true; break; }
+                        printf("%s", tx.piece(u).c_str());
+                        hist.push_back(u);
+                        if (++n >= n_gen) { done = true; break; }
+                        continue;
+                    }
+                    t = u;
+                    break;
+                }
+                fflush(stdout);
+                fs.seen(nd, j);
+                m.set_n_past(p0 + j + 1);
+                if (!done) fs.time(nd, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+            }
+        } else
+        for (; n < n_gen; ++n) {
+            const int32_t t = smp.sample(lg.data());
+            smp.accept(t);
+            if (tx.is_eog(t)) break;
+            printf("%s", tx.piece(t).c_str());
+            fflush(stdout);
+            m.decode(t);
+            m.logits_to_host(lg.data());
+        }
+        auto t2 = clk::now();
+        if (fs.dmax > 0)
+            fprintf(stderr, "\n\nspec: %ld steps, %ld verifies, %ld drafts, %ld kept (%.0f %%), %.2f tokens a step, copy rate %.2f, ms %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f\n",
+                    fs.steps, fs.cyc, fs.drafted, fs.kept, fs.drafted ? 100.0 * fs.kept / fs.drafted : 0.0, fs.steps ? (double) n / fs.steps : 0.0, fs.rate(),
+                    fs.ms[0], fs.ms[1], fs.ms[2], fs.ms[3], fs.ms[4], fs.ms[5], fs.ms[6], fs.ms[7]);
+        const double tp = std::chrono::duration<double>(t1 - t0).count(), tg = std::chrono::duration<double>(t2 - t1).count();
+        fprintf(stderr, "\n\nprefill %zu tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", toks.size(), tp,
+                toks.size() / tp, n, tg, n / tg);
+        } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
+        return 0;
+    }
     if (mc.arch == Arch::INKLING) {   // Inkling 2 Mini: plain decode only (prompt token by token)
         if (mtp_d < 0) mtp_d = 0;
         if (mtp_d || check_n || batch || depth || pp || !image.empty()) {

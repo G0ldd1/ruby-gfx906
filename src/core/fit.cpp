@@ -1,4 +1,5 @@
 #include "fit.h"
+#include "flint.h"
 #include "device.h"
 #include "mv.h"
 #include <algorithm>
@@ -189,6 +190,33 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
     fprintf(stderr, "fit: layer split: most that fits --ctx %d%s\n", mx, n_slots > 1 ? " per slot" : "");
     if (n_ctx > mx) fprintf(stderr, "fit: --ctx %d does not fit on the two cards; using --ctx %d (the most that fits)\n", n_ctx, mx);
     return ctx;
+}
+
+FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int ckpt, int swa_keep) {
+    setenv("G9_LAYOUT", "v4", 0);   // before the first pick_layout (it reads G9_LAYOUT once)
+    FitPlan p;
+    for (auto & t : f.tensors()) {
+        if (t.name == "token_embd.weight") continue;   // embedded on the host
+        if (flint_is_mat(t)) { p.weights += mat_bytes(t); continue; }
+        const size_t n = (size_t) t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
+        p.weights += ((n * 4 + 255) & ~(size_t) 255) + 256;
+        if (t.name.find("ffn_gate_inp") != std::string::npos) p.weights += ((n * 2 + 255) & ~(size_t) 255) + 256;   // the BF16 decode router
+    }
+    // full-attention layers keep n_ctx rows, the sliding-window ones a ring of n_swa + n_ubatch rows (f16 K and V)
+    const int T = std::max(1, n_ubatch), HK = c.n_head_kv, D = c.head_dim, E = c.n_embd, H = c.n_head;
+    const int nf = c.n_full(), ns = c.n_layer - nf;
+    const size_t row = (size_t) 2 * HK * D * 2;
+    p.per_token = (size_t) nf * row;
+    const size_t ring = (size_t) ns * (c.n_swa + T + std::max(0, swa_keep)) * row;
+    p.per_slot = ring + (size_t) std::max(0, ckpt) * ring;
+    // chunk buffers as the constructor sizes them (the largest), then the engine spare
+    const size_t F = c.expert_ff, KU = c.n_expert_used, rows = (size_t) T * KU + 7 * c.n_expert, FF = std::max(c.n_ff, c.shexp_ff);
+    p.fixed = (size_t) c.n_vocab * 4 + rows * (2 * F + E) * 4 * 2 + (size_t) T * H * D * 4 * 3 + (size_t) T * E * 4 * 12 +
+              (size_t) T * FF * 4 * 3 + SPARE + MISC;
+    p.free = device_free_bytes();
+    p.total = device_total_bytes();
+    p.ink = true;   // the Inkling hints: no MTP, no q8_0 KV, one sequence
+    return p;
 }
 
 FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int ckpt, bool kv_q8) {
