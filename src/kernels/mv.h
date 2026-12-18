@@ -31,6 +31,7 @@ void mv_f32(const DevMat & W, int64_t mat, const float * x, int64_t x_stride, fl
 
 // MoE decode: out + z * oz = W[ids[z]] . (y + z * yz q8_1 blocks) for z < nz, one launch; ids on the device (no host
 // sync). v4 quant layouts only: false (nothing run) for ROW or float matrices.
+bool mv_q8_gate8(const DevMat & W, const int * ids, int rows, const void * y, float * out, hipStream_t s);
 bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s);
 // mv_q8_ids of two matrices of one type and layout (MoE gate and up) in one launch, each with mv_q8_ids's arithmetic:
 // oa + z oz = A[ids[z]] . y_z, ob + z oz = B[ids[z]] . y_z. false (nothing run) otherwise or G9_IDS2=0.

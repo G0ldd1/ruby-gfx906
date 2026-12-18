@@ -945,6 +945,30 @@ static int ids_waves(const V4Layout & L) {
     return want > 0 ? (int) std::min<int64_t>(std::min(want, 8), std::max<int64_t>(1, L.nsb())) : waves_for(L);
 }
 
+template <ggml_type T>
+__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_gate8(const uint8_t * __restrict__ W0, size_t mat_bytes,
+        const int * __restrict__ ids, const block_q8_1 * __restrict__ y, int64_t yz, float * __restrict__ out, int64_t oz, int N, int nsb_full, int rem,
+        int W_tail, size_t rg_bytes) {
+    const int z = blockIdx.z;
+    mv_fast_body<T, 1, 0>(W0 + (size_t) ids[z] * mat_bytes, y + (z / 8) * yz, 0, out + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
+}
+
+bool mv_q8_gate8(const DevMat & W, const int * ids, int rows, const void * y, float * out, hipStream_t s) {
+    const V4Layout & L = W.L;
+    if (L.row || g_generic || rows < 2 || rows > 4) return false;
+    const int S = ids_waves(L);
+    const dim3 grid((unsigned) L.n_rg, 1, (unsigned) (8 * rows));
+    auto launch = [&](auto tag) {
+        k_mv_gate8<decltype(tag)::value><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(
+            W.d, L.mat_bytes, ids, (const block_q8_1 *) y, L.K / QK8, out, L.N,
+            (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes);
+    };
+    if (L.type == GGML_TYPE_NVFP4) launch(std::integral_constant<ggml_type, GGML_TYPE_NVFP4>{});
+    else if (L.type == GGML_TYPE_Q8_0) launch(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{});
+    else return false;
+    return true;
+}
+
 bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s) {
     const V4Layout & L = W.L;
     if (L.row || !W.quant() || nz < 1) return false;

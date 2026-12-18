@@ -8,6 +8,7 @@
 #include "config.h"
 #include "inkling.h"
 #include "text.h"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -33,6 +34,56 @@ static double kl(const std::vector<float> & p, const std::vector<float> & q) {  
     double k = 0;
     for (size_t i = 0; i < p.size(); ++i) { const double a = p[i] - lp; k += std::exp(a) * (a - (q[i] - lq)); }
     return k;
+}
+
+// Exercise each row count up to --slots, including the exact pinned buffer limit at 8 x 64.
+// The device produces the rows, then we replace them with known ties and out-of-range padding.
+static bool check_topk(Inkling & m) {
+    const int S = m.n_slots(), V = m.n_vocab(), stride = m.n_vocab_padded();
+    const int cap = std::min(64, V);
+    std::vector<float> rows((size_t) S * stride);
+    std::vector<std::vector<int>> expected(S);
+    std::vector<int> sl(S), token(S), order(V);
+    for (int b = 0; b < S; ++b) {
+        sl[b] = S - 1 - b;
+        token[b] = b % V;
+        float * row = rows.data() + (size_t) b * stride;
+        for (int i = 0; i < V; ++i) {
+            order[i] = i;
+            row[i] = b == 0 ? 1.0f : (float) ((i * (2 * b + 1) + b) % 4095);
+        }
+        if (b) row[V - b] = 10000.0f + b;
+        std::fill(row + V, row + stride, 1e9f);
+        std::partial_sort(order.begin(), order.begin() + cap, order.end(), [row](int i, int j) {
+            return row[i] == row[j] ? i < j : row[i] > row[j];
+        });
+        expected[b].assign(order.begin(), order.begin() + cap);
+    }
+    std::vector<int32_t> ids(S * cap + 1);
+    std::vector<float> vals(S * cap + 1);
+    for (int B = 1; B <= S; ++B) {
+        for (int b = 0; b < B; ++b) { m.use_slot(sl[b]); m.reset(); }
+        const float * dst = m.decode_batch(sl.data(), token.data(), B);
+        G9_CK(hipMemcpyAsync(const_cast<float *>(dst), rows.data(), (size_t) B * stride * sizeof(float), hipMemcpyHostToDevice, m.stream()));
+        for (int K = 1; K <= cap; ++K) {
+            ids[B * K] = -1;
+            vals[B * K] = -1.0f;
+            m.topk_rows(B, K, ids.data(), vals.data());
+            if (ids[B * K] != -1 || vals[B * K] != -1.0f) {
+                fprintf(stderr, "topk overrun B=%d K=%d\n", B, K);
+                return false;
+            }
+            for (int b = 0; b < B; ++b) for (int j = 0; j < K; ++j) {
+                const int id = expected[b][j], i = b * K + j;
+                if (ids[i] != id || vals[i] != rows[(size_t) b * stride + id]) {
+                    fprintf(stderr, "topk B=%d K=%d row=%d rank=%d got %d expected %d\n", B, K, b, j, ids[i], id);
+                    return false;
+                }
+            }
+        }
+    }
+    printf("topk: PASS all %d row counts x %d K values (ties, padding, bounds)\n", S, cap);
+    return true;
 }
 
 int main(int argc, char ** argv) {
@@ -131,6 +182,7 @@ int main(int argc, char ** argv) {
           printf("decode_batch B=1 vs decode: %s\n", same ? "bit-identical" : "DIFFERS");
           if (!same) ++fails; }
     }
+    if (!speed_only && !check_topk(m)) ++fails;
     // speed: greedy, device top-1, B columns
     const int NS = std::max(N, 128);
     for (int B : {1, 2, 4, 8}) {

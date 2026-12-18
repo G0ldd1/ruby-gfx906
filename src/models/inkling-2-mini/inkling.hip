@@ -116,8 +116,11 @@ __device__ __forceinline__ float conv1(const float * __restrict__ x, const float
 // (mw[z] * sc[ids[z]]) * dn[z][i]) by the same thread, then the conv reads it.
 struct ConvP { const float * x; const float * w; float * st; const float * res; float scale;
                const float * dn; const int * ids; const float * mw; const float * sc; int K; };
-__global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nq, int n, float * __restrict__ part, ConvP cv) {
-    __shared__ float sh[5][4];
+template<int Q = 0>
+__global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nquery, int n, float * __restrict__ part, ConvP cv) {
+    const int nq = Q ? Q : nquery;
+    constexpr int parts = Q ? Q + 1 : 5;
+    __shared__ float sh[parts][4];
     const int s = blockIdx.x, ch = blockIdx.y, CH = gridDim.y, t = blockIdx.z, i = ch * 256 + threadIdx.x;
     float a[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     if (i < n) {
@@ -140,7 +143,7 @@ __global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nq, int n,
     }
     const int w = threadIdx.x >> 6, l = threadIdx.x & 63;
 #pragma unroll
-    for (int j = 0; j < 5; ++j) { a[j] = wave_sum(a[j]); if (l == 0) sh[j][w] = a[j]; }
+    for (int j = 0; j < parts; ++j) { a[j] = wave_sum(a[j]); if (l == 0) sh[j][w] = a[j]; }
     __syncthreads();
     if (threadIdx.x <= nq) {
         const int j = threadIdx.x;
@@ -152,14 +155,19 @@ __global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nq, int n,
 // softmax over the states (S <= 16), then the weighted sums; out [nq][T][n]
 // (the chunk partials go through LDS, loaded by all threads at once, and each thread's state values are loaded before
 // the barrier; the same sums in the same order)
-__global__ void k_ares_out(Ptrs st, int S, int CH, const float * __restrict__ part, int nq, int n, float eps, float * __restrict__ out) {
-    __shared__ float wt[4][MAXS], lg[4][MAXS], scs[MAXS], pv[MAXS * 16 * 5];
+// A 2304-wide decode uses nine chunks. Specialize the small reductions
+// without changing the order of the softmax or weighted sum.
+template<int Fixed = 0>
+__global__ void k_ares_out(Ptrs st, int states, int chunks, const float * __restrict__ part, int nq, int n, float eps, float * __restrict__ out) {
+    const int S = Fixed ? Fixed : states, CH = Fixed ? 9 : chunks;
+    constexpr int limit = Fixed ? Fixed : MAXS;
+    __shared__ float wt[4][limit], lg[4][limit], scs[limit], pv[Fixed ? Fixed * 9 * 5 : MAXS * 16 * 5];
     const int t = threadIdx.x, tok = blockIdx.y, T = gridDim.y, i = blockIdx.x * 256 + t;
     part += (int64_t) tok * S * CH * 5;
     for (int k = t; k < S * CH * 5; k += 256) pv[k] = part[k];
-    float v[MAXS];
+    float v[limit];
 #pragma unroll
-    for (int s = 0; s < MAXS; ++s) v[s] = s < S && i < n ? st.p[s][(int64_t) tok * n + i] : 0.0f;
+    for (int s = 0; s < limit; ++s) v[s] = s < S && i < n ? st.p[s][(int64_t) tok * n + i] : 0.0f;
     __syncthreads();
     if (t < S) {
         float a[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -185,7 +193,7 @@ __global__ void k_ares_out(Ptrs st, int S, int CH, const float * __restrict__ pa
     for (int j = 0; j < nq; ++j) {
         float a = 0.0f;
 #pragma unroll
-        for (int s = 0; s < MAXS; ++s) if (s < S) a += wt[j][s] * v[s];
+        for (int s = 0; s < limit; ++s) if (s < S) a += wt[j][s] * v[s];
         out[(int64_t) j * T * n + o] = a;
     }
 }
@@ -386,6 +394,35 @@ __global__ void k_mv_f32(const float * __restrict__ W, const float * __restrict_
 }
 
 // the same, a block a row (long rows: the router, the control down projections)
+// One weight row for all active router columns. Keep strided_dot's nine products
+// and the four wave sums in their single-column order.
+template<int B>
+__global__ void k_router_cols(const float * __restrict__ W, const float * __restrict__ x, float * __restrict__ y, int N) {
+    __shared__ float sh[B][4];
+    constexpr int E = 2304;
+    const int t = threadIdx.x;
+    const float * w = W + blockIdx.x * E;
+    float a[B] = {};
+#pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        const int k = j * 256 + t;
+#pragma unroll
+        for (int b = 0; b < B; ++b) a[b] += w[k] * x[b * E + k];
+    }
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+        const float v = wave_sum(a[b]);
+        if ((t & 63) == 0) sh[b][t >> 6] = v;
+    }
+    __syncthreads();
+    if (t < B) {
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) s += sh[t][j];
+        y[t * N + blockIdx.x] = s;
+    }
+}
+
 __global__ void k_mv_f32_blk(const float * __restrict__ W, const float * __restrict__ x, float * __restrict__ y, int K, int N) {
     __shared__ float sh[4];
     x += (int64_t) blockIdx.y * K; y += (int64_t) blockIdx.y * N;
@@ -1280,6 +1317,36 @@ static decltype(&k_attn<SP, 0>) attn_kernel(int kq) { return kq == 2 ? k_attn<SP
 
 // router, token blockIdx.x: s = sigmoid(l); the K largest s + b (ties: lower id), in that order; weights
 // s / (sum + 1e-20) * scale. A block of 256 (n <= 256): each expert counts the keys ranked above it.
+// Rank an expert against eight disjoint sets of 16 keys. Each lane counts
+// greater keys and equal keys with a smaller expert id.
+__global__ void __launch_bounds__(1024) k_rank128(const float * __restrict__ lg, const float * __restrict__ b, float scale,
+                                                int * __restrict__ ids, float * __restrict__ wts) {
+    __shared__ float keys[128], pw[8];
+    __shared__ int pi[8];
+    const int t = threadIdx.x, e = t / 8, seg = t % 8;
+    const float sv = 1.0f / (1.0f + expf(-lg[blockIdx.x * 128 + e]));
+    const float key = sv + (b ? b[e] : 0.0f);
+    if (seg == 0) keys[e] = key;
+    __syncthreads();
+    int rank = 0;
+#pragma unroll
+    for (int j = seg; j < 128; j += 8) {
+        const float v = keys[j];
+        rank += v > key || (v == key && j < e);
+    }
+#pragma unroll
+    for (int i = 1; i < 8; i *= 2) rank += __shfl_xor(rank, i, 8);
+    if (seg == 0 && rank < 8) { pi[rank] = e; pw[rank] = sv; }
+    __syncthreads();
+    if (t < 8) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) sum += pw[k];
+        ids[blockIdx.x * 8 + t] = pi[t];
+        wts[blockIdx.x * 8 + t] = pw[t] / (sum + 1e-20f) * scale;
+    }
+}
+
 __global__ void __launch_bounds__(256) k_route(const float * __restrict__ lg, const float * __restrict__ b, int n, int K, float scale,
                                                int * __restrict__ ids, float * __restrict__ wts) {
     __shared__ __attribute__((aligned(16))) float ks[256];
@@ -1404,7 +1471,10 @@ inline unsigned nb(int64_t n) { return (unsigned) ((n + 255) / 256); }
 // (ties: the lower id), the winner knocked out each round
 template <int P>
 __global__ void __launch_bounds__(1024) k_topk(const float * __restrict__ x, const int * __restrict__ xi, int n, int K,
-                                               float * __restrict__ ov, int * __restrict__ oi) {
+                                               float * __restrict__ ov, int * __restrict__ oi, int xs = 0, int os = 0) {
+    x += blockIdx.y * xs;
+    if (xi) xi += blockIdx.y * xs;
+    ov += blockIdx.y * os; oi += blockIdx.y * os;
     __shared__ float rv[16]; __shared__ int ri[16]; __shared__ int win;
     const int t = threadIdx.x, base = blockIdx.x * 1024 * P;
     float v[P]; int id[P];
@@ -1437,6 +1507,31 @@ __global__ void __launch_bounds__(1024) k_topk(const float * __restrict__ x, con
 #pragma unroll
         for (int p = 0; p < P; ++p) if (id[p] == win) v[p] = -INFINITY;
         __syncthreads();
+    }
+}
+
+// Merge up to 64 lists produced in pass one. Equal logits still use the smaller token id.
+__global__ void k_merge64(const float * __restrict__ cv, const int * __restrict__ ci, int nb, int K,
+                          float * __restrict__ fv, int * __restrict__ fi) {
+    __shared__ float vs[4096];
+    __shared__ int is[4096];
+    const int t = threadIdx.x, offset = blockIdx.x * nb * K;
+    for (int p = t; p < nb * K; p += 256) { vs[p] = cv[offset + p]; is[p] = ci[offset + p]; }
+    __syncthreads();
+    if (t >= 64) return;
+    int pos = t * K;
+    for (int k = 0; k < K; ++k) {
+        const int id = t < nb ? is[pos] : 0x7fffffff;
+        int bi = id;
+        float bv = t < nb ? vs[pos] : -INFINITY;
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) {
+            const float a = __shfl_xor(bv, o, 64);
+            const int ai = __shfl_xor(bi, o, 64);
+            if (a > bv || (a == bv && ai < bi)) { bv = a; bi = ai; }
+        }
+        if (t == 0) { fv[blockIdx.x * K + k] = bv; fi[blockIdx.x * K + k] = bi; }
+        pos += id == bi;
     }
 }
 
@@ -1655,8 +1750,18 @@ void Inkling::attn_res(const std::vector<const float *> & states, const float * 
         }
         else flush();
     }
-    k_ares_dot<<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
-    k_ares_out<<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out);
+    if ((nt_ == 1 || bat_) && nq == 1)
+        k_ares_dot<1><<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
+    else k_ares_dot<0><<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
+    if (n == 2304 && (nt_ == 1 || bat_)) {
+        switch (S) {
+            case 2: k_ares_out<2><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
+            case 3: k_ares_out<3><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
+            case 4: k_ares_out<4><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
+            case 5: k_ares_out<5><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
+        }
+    }
+    k_ares_out<0><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out);
 }
 
 void Inkling::mvd(const float * W, int K, int N, const float * x, float * out) {
@@ -1664,6 +1769,12 @@ void Inkling::mvd(const float * W, int K, int N, const float * x, float * out) {
     // G9_INK_F32G (default 1): 32+ tokens through k_gemm_f32 (changes the sums: KLD-gated); 0: k_mv_f32_blk8
     static const bool gm = !getenv("G9_INK_F32G") || atoi(getenv("G9_INK_F32G")) != 0;
     if (bat_) {   // decode_batch: decode's kernels, a column each (blockIdx.y)
+        if (K == 2304 && nt_ >= 2 && nt_ <= 4) {
+            if (nt_ == 2) k_router_cols<2><<<N, 256, 0, st_>>>(W, x, out, N);
+            if (nt_ == 3) k_router_cols<3><<<N, 256, 0, st_>>>(W, x, out, N);
+            if (nt_ == 4) k_router_cols<4><<<N, 256, 0, st_>>>(W, x, out, N);
+            return;
+        }
         if (K >= 1024) k_mv_f32_blk<<<dim3(N, nt_), 256, 0, st_>>>(W, x, out, K, N);
         else k_mv_f32<<<dim3((N + 3) / 4, nt_), 256, 0, st_>>>(W, x, out, K, N);
         return;
@@ -1796,16 +1907,21 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
     int * ids = sel_.as<int>();
     float * wts = (float *) (sel_.as<int>() + (size_t) T_ * 32);
     if (c.n_expert > 256 || K > 32) throw std::runtime_error("inkling: router sizes");
-    k_route<<<T, 256, 0, st_>>>(route_.as<float>(), Vf(p + "exp_probs_b.bias"), c.n_expert, K, c.expert_weights_scale, ids, wts);
+    if (c.n_expert == 128 && K == 8 && (T == 1 || bat_))
+        k_rank128<<<T, 1024, 0, st_>>>(route_.as<float>(), Vf(p + "exp_probs_b.bias"), c.expert_weights_scale, ids, wts);
+    else k_route<<<T, 256, 0, st_>>>(route_.as<float>(), Vf(p + "exp_probs_b.bias"), c.n_expert, K, c.expert_weights_scale, ids, wts);
     const DevMat & Wgu = M(p + "ffn_gate_up_exps.weight");
     const DevMat & Wdn = M(p + "ffn_down_exps.weight");
     if (!Wgu.quant() || !Wdn.quant()) throw std::runtime_error("inkling: float expert matrices not supported");
     const float * sgu = Vf(p + "ffn_gate_up_exps.scale"), * sdn = Vf(p + "ffn_down_exps.scale");
     if (bat_ && T > 1) {   // decode_batch: each column's K experts as decode runs them (no host sync); down: all T K at once
         const size_t xr = (size_t) (E / QK8) * Q8_BYTES;
-        for (int t = 0; t < T; ++t)
-            if (!mv_q8_ids(Wgu, ids + t * K, K, (const char *) xq + t * xr, 0, gu_.as<float>() + (size_t) t * K * 2 * F, 2 * F, st_))
-                throw std::runtime_error("inkling: no grouped kernel for gate_up");
+        // The eight selected experts for a token share its activation row.
+        if (K != 8 || !mv_q8_gate8(Wgu, ids, T, xq, gu_.as<float>(), st_)) {
+            for (int t = 0; t < T; ++t)
+                if (!mv_q8_ids(Wgu, ids + t * K, K, (const char *) xq + t * xr, 0, gu_.as<float>() + (size_t) t * K * 2 * F, 2 * F, st_))
+                    throw std::runtime_error("inkling: no grouped kernel for gate_up");
+        }
         k_situ<<<dim3(nb(F), T * K), 256, 0, st_>>>(gu_.as<float>(), F, ids, sgu, c.situ_beta, c.situ_linear_beta, nullptr, (Q8B *) q8h_.p);
         if (!mv_q8_ids(Wdn, ids, T * K, q8h_.p, F / QK8, dn_.as<float>(), E, st_)) throw std::runtime_error("inkling: no grouped kernel for down");
         k_moe_sum<<<dim3(nb(E), T), 256, 0, st_>>>(dn_.as<float>(), K, E, ids, wts, sdn, nullptr, out);
@@ -2302,18 +2418,18 @@ void Inkling::topk_rows(int B, int K, int32_t * ids, float * vals) {
         tkv_.alloc((size_t) 8 * 2 * nb * 64 * 4 + 1024); tki_.alloc((size_t) 8 * 2 * nb * 64 * 4 + 1024);
         G9_CK(hipHostMalloc((void **) &tkh_, 8 * 128 * 4, hipHostMallocDefault));
     }
-    for (int b = 0; b < B; ++b) {
-        const float * src = logit_.as<float>() + (size_t) b * c_.n_vocab;
-        float * cv = tkv_.as<float>() + (size_t) b * 2 * nb * 64; int * ci = (int *) tki_.p + (size_t) b * 2 * nb * 64;
-        k_topk<4><<<nb, 1024, 0, st_>>>(src, nullptr, n, K, cv, ci);
-        float * fv = cv + m; int * fi = ci + m;
-        if (m <= 4096) k_topk<4><<<1, 1024, 0, st_>>>(cv, ci, m, K, fv, fi);
-        else k_topk<16><<<1, 1024, 0, st_>>>(cv, ci, m, K, fv, fi);
-        G9_CK(hipMemcpyAsync(tkh_ + b * 128, fv, K * 4, hipMemcpyDeviceToHost, st_));
-        G9_CK(hipMemcpyAsync(tkh_ + b * 128 + 64, fi, K * 4, hipMemcpyDeviceToHost, st_));
-    }
+    // Keep the B candidate rows contiguous. The final B x K winners
+    // fit in each half of the existing 8 x 128 host buffer.
+    float * cv = tkv_.as<float>(), * fv = cv + B * m;
+    int * ci = tki_.as<int>(), * fi = ci + B * m;
+    k_topk<4><<<dim3(nb, B), 1024, 0, st_>>>(logit_.as<float>(), nullptr, n, K, cv, ci, c_.n_vocab, m);
+    if (nb <= 64 && K >= 16) k_merge64<<<B, 256, 0, st_>>>(cv, ci, nb, K, fv, fi);
+    else if (m <= 4096) k_topk<4><<<dim3(1, B), 1024, 0, st_>>>(cv, ci, m, K, fv, fi, m, K);
+    else k_topk<16><<<dim3(1, B), 1024, 0, st_>>>(cv, ci, m, K, fv, fi, m, K);
+    G9_CK(hipMemcpyAsync(tkh_, fv, B * K * 4, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipMemcpyAsync(tkh_ + 512, fi, B * K * 4, hipMemcpyDeviceToHost, st_));
     G9_CK(hipStreamSynchronize(st_));
-    for (int b = 0; b < B; ++b) { memcpy(vals + b * K, tkh_ + b * 128, (size_t) K * 4); memcpy(ids + b * K, tkh_ + b * 128 + 64, (size_t) K * 4); }
+    memcpy(vals, tkh_, B * K * 4); memcpy(ids, tkh_ + 512, B * K * 4);
 }
 
 void Inkling::decode_next() {
