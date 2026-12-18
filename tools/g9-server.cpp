@@ -92,6 +92,10 @@ struct GenReq {
     std::shared_ptr<const common_chat_params> grammar;   // tools with tool_choice auto: its lazy tool-call grammar
     // Inkling, tool_choice required: a text block, or a second thinking block, opens a tool block instead
     int32_t ink_call = -1, ink_text = -1, ink_think = -1;   // <|content_invoke_tool_json|>, <|content_text|>, <|content_thinking|>
+    bool think_room = false, think_open = false;   // G9_THINK_ROOM: close the thinking early enough to leave room for the answer
+    int think_max = 0;           // the client's own thinking budget (0: none)
+    std::string think_msg;       // the sentence that closes the thinking (reasoning_budget_message, else G9_THINK_WRAP)
+    int32_t think_start = -1, think_end = -1;
     int sys_end = 0;             // --sys-checkpoint: prompt tokens of the system prompt and tools (0: none found)
     std::shared_ptr<std::atomic<bool>> gone;   // streaming: set once the client has left (KeepAlive)
 };
@@ -223,6 +227,11 @@ struct Job {
     std::atomic<bool> cancel{false};
     GenOut out;
     std::string err;
+    // G9_THINK_ROOM: the reply so far, and what the first part measured once the thinking was closed and the job continued
+    std::vector<int32_t> ids;
+    int think_budget = 0, n_think = 0, gen0 = 0, n_prompt0 = 0, n_reused0 = 0;
+    bool in_think = false, wrap = false;
+    double t_prompt0 = 0, t_gen0 = 0;
 };
 
 // Where a step of the engine thread that took too long spent its time (G9_SLOW_MS, default 250; 0: off). One log line:
@@ -609,18 +618,53 @@ private:
             if (p != std::string::npos) { out.text.resize(p); out.finish = "stop"; out.stop_word = s; S.done = true; return false; }
         }
         if (out.n_gen >= S.max_new) { out.finish = "length"; S.done = true; }
+        if (j.think_budget > 0) {
+            j.ids.push_back(t);
+            if (t == j.r.think_end) j.in_think = false;
+            else if (t == j.r.think_start) j.in_think = true;
+            else if (j.in_think) ++j.n_think;
+            if (!S.done && j.in_think && j.n_think >= j.think_budget && utf8_ok(out.text) == out.text.size()) { j.wrap = true; S.done = true; }
+        }
         // hold back a possible stop-string start and an unfinished UTF-8 character
         const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), S.maxstop ? S.maxstop - 1 : 0)));
         publish(j, out.text.substr(0, safe), false);
         return !S.done;
     }
 
+    // the thinking reached its budget: the reply so far and a closing sentence with </think> join the prompt, and the job goes
+    // back to the front of the queue; its slot holds all but the last token, so it answers at once. false: no room left
+    bool wrap_think(int s) {
+        Slot & S = S_[s];
+        std::shared_ptr<Job> jp = S.job;
+        Job & j = *jp;
+        GenOut & o = j.out;
+        j.wrap = false; j.think_budget = 0;
+        std::vector<int32_t> w = tx->tokenize("\n\n" + j.r.think_msg + "\n", false, false);
+        for (int32_t t : tx->tokenize("</think>\n\n", false, true)) w.push_back(t);
+        if (S.max_new - o.n_gen - (int) w.size() < 1 || (int) (j.T.size() + j.ids.size() + w.size()) + 9 > n_ctx_) return false;
+        fprintf(stderr, "g9-server: slot %d: thinking closed at %d tokens, %d left for the answer\n", s, j.n_think, S.max_new - o.n_gen - (int) w.size());
+        j.n_prompt0 = o.n_prompt; j.n_reused0 = o.n_reused; j.t_prompt0 = o.t_prompt;
+        j.t_gen0 = std::chrono::duration<double>(clk::now() - S.t1).count();
+        for (int32_t t : w) o.text += tx->piece(t, std::binary_search(j.r.keep.begin(), j.r.keep.end(), t));
+        o.n_gen += (int) w.size();
+        j.gen0 = o.n_gen;
+        S.job.reset();
+        S.smp.reset();
+        S.used = ++tick_;
+        std::lock_guard<std::mutex> lk(qm_);
+        j.T.insert(j.T.end(), j.ids.begin(), j.ids.end());
+        j.T.insert(j.T.end(), w.begin(), w.end());
+        q_.push_front(jp);
+        return true;
+    }
+
     void finish(int s) {
         Slot & S = S_[s];
+        if (S.job->wrap) { if (wrap_think(s)) return; S.job->out.finish = "length"; }
         Job & j = *S.job;
-        j.out.t_gen = std::chrono::duration<double>(clk::now() - S.t1).count();
+        j.out.t_gen = j.t_gen0 + std::chrono::duration<double>(clk::now() - S.t1).count();
         const GenOut & o = j.out;
-        const double wait = std::max(0.0, std::chrono::duration<double>(S.t1 - j.t_in).count() - o.t_prompt);
+        const double wait = std::max(0.0, std::chrono::duration<double>(S.t1 - j.t_in).count() - o.t_prompt - j.t_gen0);
         fprintf(stderr, "g9-server: slot %d: waited %.2f s, read %.2f s, wrote %.2f s: prompt %d (%d reused), %d generated (%s), %.1f tok/s, %s%s",
                 s, wait, o.t_prompt, o.t_gen, o.n_prompt, o.n_reused, o.n_gen, o.finish.c_str(), o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0,
                 S.mode == 0 ? "plain" : S.mode == 1 ? "greedy" : "sampled", S.mode && !o.cycles ? " (MTP off: shared)" : "");
@@ -687,7 +731,14 @@ private:
         out.n_prompt = N;
         gone_check(s);   // before anything of the slot changes
         S.kept = 0;
-        S.max_new = std::min(j.r.max_tokens, n_ctx_ - N - 8);
+        S.max_new = j.gen0 + std::min(j.r.max_tokens - j.gen0, n_ctx_ - N - 8);
+        if (j.gen0) out.n_prompt = j.n_prompt0;
+        else if (j.r.think_room && j.r.think_end >= 0 && j.r.logprobs < 0) {
+            // three quarters for the thinking, at least 512 tokens for the answer; a cap under 1024 is left as it is
+            j.think_budget = S.max_new >= 1024 ? S.max_new - std::min(std::max(512, S.max_new / 4), S.max_new / 2) : 0;
+            if (j.r.think_max > 0) j.think_budget = j.think_budget ? std::min(j.think_budget, j.r.think_max) : j.r.think_max;
+            j.in_think = j.r.think_open; j.n_think = 0; j.ids.clear();
+        }
         S.maxstop = 0;
         for (auto & x : j.r.stop) S.maxstop = std::max(S.maxstop, x.size());
         S.done = false;
@@ -752,7 +803,7 @@ private:
             S.cur.assign(T.begin(), T.begin() + rr);
             L = rr;
         }
-        out.n_reused = (int) L;
+        out.n_reused = j.gen0 ? j.n_reused0 : (int) L;
         if (ckpt_drop_past()) S.ck->drop_after(L);   // after archive() took what chat resume keeps of them
         S.dirty = true;   // until the prompt is read
         auto & ls = live_[s];
@@ -820,7 +871,7 @@ private:
         G9_CK(hipStreamSynchronize(st));   // the stream is non-blocking: the prefill is done here, not just queued (prompt ms / decode tok/s)
         mark_pf(N);
         S.t1 = clk::now();
-        out.t_prompt = std::chrono::duration<double>(S.t1 - t0).count();
+        out.t_prompt = j.t_prompt0 + std::chrono::duration<double>(S.t1 - t0).count();
         return row;
     }
     // ---- the first token, from its logits row
@@ -834,6 +885,7 @@ private:
         S.mode = j.r.sp.penalties() ? 0 : mtp_d_ > 0 && j.r.sp.temp <= 0.f ? 1 : mtp_d_ > 0 && !getenv("G9_NO_SMTP") ? 2 : 0;
         S.smp = std::make_unique<Sampler>(j.r.sp, m.n_vocab());
         if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
+        if (j.r.grammar && j.gen0) S.smp->accept(j.r.think_end);   // the thinking is over: the grammar holds from here
         S.bl_ok = mtp_d_ > 0;
         S.ctl = SpecCtl();
         S.copy = CopyCtl::Reply();
@@ -3281,6 +3333,18 @@ int main(int argc, char ** argv) {
             g.enc_hits = hits;
             fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (%s encoder), %zu prompt tokens, encode %.1f ms\n",
                     images.size(), images.size() == 1 ? "" : "s", hits, ems, vis->encoder_backend(), p.toks.size(), encode_ms);
+        }
+        static const bool think_room = getenv("G9_THINK_ROOM") && atoi(getenv("G9_THINK_ROOM")) != 0;
+        if (think_room && !ink_chat) {
+            auto one = [&](const char * t) { const auto v = tx.tokenize(t, false, true); return v.size() == 1 ? v[0] : -1; };
+            g.think_room = true;
+            static const std::string msg = getenv("G9_THINK_WRAP") && *getenv("G9_THINK_WRAP") ? getenv("G9_THINK_WRAP") : "I have thought about this long enough; time to give my answer.";
+            g.think_msg = body.contains("reasoning_budget_message") && body["reasoning_budget_message"].is_string() && body["reasoning_budget_message"].get<std::string>().size() <= 2000 ? body["reasoning_budget_message"].get<std::string>() : msg;
+            g.think_start = one("<think>"); g.think_end = one("</think>");
+            const size_t a = cp.generation_prompt.rfind("<think>"), b = cp.generation_prompt.rfind("</think>");
+            g.think_open = a != std::string::npos && (b == std::string::npos || b < a);
+            for (const char * k : {"reasoning_budget_tokens", "thinking_token_budget", "thinking_budget", "thinking_budget_tokens"})
+                if (body.contains(k) && body[k].is_number_integer() && body[k].get<int64_t>() > 0) { g.think_max = (int) std::min<int64_t>(body[k].get<int64_t>(), 1 << 30); break; }
         }
         p.stream = body.value("stream", false);
         sampler_from(body, g);
