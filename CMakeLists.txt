@@ -138,3 +138,7 @@ add_executable(g9-grammar-test EXCLUDE_FROM_ALL tools/g9-grammar-test.cpp src/te
 target_link_libraries(g9-grammar-test PRIVATE llama-common)
 target_include_directories(g9-grammar-test PRIVATE src/text)
 set_target_properties(g9-grammar-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_executable(g9-flint-tools-test EXCLUDE_FROM_ALL tools/g9-flint-tools-test.cpp src/text/text.cpp)
+target_link_libraries(g9-flint-tools-test PRIVATE llama-common)
+target_include_directories(g9-flint-tools-test PRIVATE src/text)
+set_target_properties(g9-flint-tools-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
