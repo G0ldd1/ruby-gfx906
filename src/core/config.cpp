@@ -317,6 +317,48 @@ static InklingConfig load_inkling(const GGUFFile & f) {
     return c;
 }
 
+static FlintConfig load_flint(const GGUFFile & f) {
+    FlintConfig c;
+    c.n_layer = (int) f.get_int(".block_count");
+    c.n_embd = (int) f.get_int(".embedding_length");
+    c.n_ff = (int) f.get_int(".feed_forward_length");
+    c.n_ctx_train = (int) f.get_int(".context_length");
+    c.n_head = (int) f.get_int(".attention.head_count");
+    c.n_head_kv = (int) f.get_int(".attention.head_count_kv");
+    c.head_dim = (int) f.get_int(".attention.key_length");
+    need(f.get_int(".attention.value_length") == c.head_dim, "flint: key_length != value_length");
+    c.n_swa = (int) f.get_int(".attention.sliding_window");
+    c.n_dense_lead = (int) f.get_int(".leading_dense_block_count");
+    c.n_expert = (int) f.get_int(".expert_count");
+    c.n_expert_used = (int) f.get_int(".expert_used_count");
+    c.expert_ff = (int) f.get_int(".expert_feed_forward_length");
+    c.shexp_ff = (int) f.get_int(".expert_shared_feed_forward_length");
+    c.gating = (int) f.get_int(".expert_gating_func");
+    c.weights_norm = f.get_int(".expert_weights_norm", 0) != 0;
+    c.weights_scale = (float) f.get_f(".expert_weights_scale", 1.0);
+    if (c.weights_scale == 0.0f) c.weights_scale = 1.0f;
+    c.eps = (float) f.get_f(".attention.layer_norm_rms_epsilon");
+    c.rope_base = (float) f.get_f(".rope.freq_base", 10000.0);
+    const auto sw = f.get_int_arr(".attention.sliding_window_pattern", c.n_layer), rp = f.get_int_arr(".attention.rope_pattern", c.n_layer);
+    need((int) sw.size() == c.n_layer && (int) rp.size() == c.n_layer, "flint: per-layer pattern length");
+    for (int i = 0; i < c.n_layer; ++i) { c.is_swa.push_back(sw[i] != 0); c.has_rope.push_back(rp[i] != 0); }
+    const TensorInfo & emb = f.at("token_embd.weight");
+    c.n_vocab = (int) emb.ne[1];
+    need(emb.ne[0] == c.n_embd, "flint: token_embd shape");
+    need(c.head_dim == 128, "flint: head_dim 128 only");
+    need(c.n_head % c.n_head_kv == 0 && c.n_head / c.n_head_kv == 8, "flint: 8 q heads a kv head only");
+    need(c.gating == 2, "flint: sigmoid expert gating only");
+    need(c.n_expert <= 256 && c.n_expert_used <= 32, "flint: router sizes");
+    need(!f.find("blk." + std::to_string(c.n_dense_lead) + ".exp_probs_b.bias"), "flint: expert bias not supported");
+    for (int b = 0; b < c.n_layer; ++b) {
+        const std::string p = "blk." + std::to_string(b) + ".";
+        need(f.at(p + "attn_q.weight").ne[1] == c.n_head * c.head_dim, p + "attn_q shape");
+        need(f.at(p + "attn_k.weight").ne[1] == c.n_head_kv * c.head_dim, p + "attn_k shape");
+        if (b >= c.n_dense_lead) need(f.at(p + "ffn_gate_exps.weight").ne[2] == c.n_expert, p + "ffn_gate_exps shape");
+    }
+    return c;
+}
+
 ModelConfig load_config(const GGUFFile & f) {
     ModelConfig m;
     if (f.arch() == "qwen35" || f.arch() == "qwen35moe" || f.arch() == "qwen4exp") {   // qwen4exp: QwenConfig::qwen4
@@ -325,6 +367,9 @@ ModelConfig load_config(const GGUFFile & f) {
     } else if (f.arch() == "inkling2" || f.arch() == "inkling2_loop") {
         m.arch = Arch::INKLING;
         m.ink = load_inkling(f);
+    } else if (f.arch() == "flint") {
+        m.arch = Arch::FLINT;
+        m.flint = load_flint(f);
     } else {
         throw std::runtime_error("config: unsupported architecture " + f.arch() +
                                  (f.arch() == "qwen3" ? " for chat (an embedding or reranker model? give it to --embed / --rerank)" : ""));
@@ -353,6 +398,13 @@ std::string ModelConfig::summary() const {
           << "  state per sequence " << c.gdn_state_bytes() / 1e6 << " MB, f16 KV " << c.kv_bytes_per_token(4, 4) / 1024.0 << " KiB/token"
           << ", eps " << c.eps << "\n  attention blocks:";
         for (int i = 0; i < c.n_layer_all; ++i) if (!c.is_recr[i]) o << " " << i;
+    } else if (arch == Arch::FLINT) {
+        const auto & c = flint;
+        o << "flint: " << c.n_layer << " layers (" << c.n_dense_lead << " dense), embd " << c.n_embd << ", vocab " << c.n_vocab << ", ctx " << c.n_ctx_train
+          << "\n  attention: " << c.n_head << " q / " << c.n_head_kv << " kv heads x " << c.head_dim << ", window " << c.n_swa << " (" << c.n_layer - c.n_full()
+          << " layers, RoPE base " << c.rope_base << "), " << c.n_full() << " full layers without RoPE, sinks"
+          << "\n  moe: " << c.n_expert << " experts, top " << c.n_expert_used << " (sigmoid" << (c.weights_norm ? ", renormalised" : "") << ", scale "
+          << c.weights_scale << "), expert ff " << c.expert_ff << ", shared ff " << c.shexp_ff << ", dense ff " << c.n_ff << ", eps " << c.eps;
     } else {
         const auto & c = ink;
         o << c.arch_key << ": " << c.n_block << " blocks, " << c.n_eval << " evaluations (blocks " << c.loop_start << "-" << c.loop_end - 1
