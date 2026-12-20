@@ -55,6 +55,7 @@ The server runs one model. The `model` field of a request is not checked: any na
 
 Errors: `{"error": {"message", "type", "code"}}` with status 400 (bad request), 401, 404, or 500.
 A prompt longer than the context is a 400 with `code: "context_length_exceeded"` (Anthropic: `prompt is too long: N tokens > M maximum`), before any stream starts (`G9_CTX_400`).
+With `G9_CTX_ROOM=N` the same 400 comes as soon as the prompt leaves fewer than N tokens for the reply (or fewer than `max_tokens`, when that is smaller).
 
 ### Structured output
 
