@@ -2333,6 +2333,42 @@ void Qwen35::set_n_past(int n) {
     if (kvh_) kvh_rewind(n);
 }
 
+// Only the standard MMQ items prefill has an R11 reader. Match launch_mmqk's tune precedence.
+static bool q4_r11_mmq_ok(const V4Layout & v) {
+    static const int kq = getenv("G9_MMQ_KQ") ? atoi(getenv("G9_MMQ_KQ")) : 0;
+    const int tk = tune_get(TUNE_MMQ_K, v.type, v.N, v.K);
+    return (tk >= 0 ? tk : kq) != 1;
+}
+
+// Opt in a whole layer at a time, before the one and only upload. Never repack shared or draft weights.
+static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig & c) {
+    std::set<std::string> names;
+    const char * flag = getenv("G9_R11_PACK");
+    const int E = c.n_embd, F = c.expert_ff, ne = c.n_expert;
+    if (!flag || strcmp(flag, "1") || !c.qwen4 || !c.moe || c.gate_up_merged || c.n_expert_used != 8 ||
+        E != Q4_E || F != 512 || c.shexp_ff != F || ne < 8 || getenv("G9_MOE_LOOP") ||
+        (getenv("G9_MOE_FUSE") && !atoi(getenv("G9_MOE_FUSE"))) || (getenv("G9_MOE_MMQ") && !atoi(getenv("G9_MOE_MMQ")))) return names;
+    const bool q6f = getenv("G9_Q6_FUSE") && atoi(getenv("G9_Q6_FUSE")) != 0;
+    auto fits = [](const TensorInfo & t, int k, int n, int m) {
+        if (t.ne[0] != k || t.ne[1] != n || t.ne[2] != m || t.ne[3] != 1) return false;
+        const V4Layout v = weight_layout(t);
+        if (v.row || v.rem || v.n_rg != n / 64) return false;
+        if (m == 1) return t.type == GGML_TYPE_Q8_0;
+        return mv_mmq_cols(DevMat{v, nullptr}) > 0 && q4_r11_mmq_ok(v);
+    };
+    for (int i = 0; i < c.n_layer; ++i) {
+        const auto & g = f.at(L(i, "ffn_gate_exps.weight")), & u = f.at(L(i, "ffn_up_exps.weight")), & d = f.at(L(i, "ffn_down_exps.weight"));
+        const bool g6 = q6f && g.type == GGML_TYPE_Q6_K && d.type == GGML_TYPE_Q6_K;
+        if (g.type != u.type || !(g.type == GGML_TYPE_Q4_K || g.type == GGML_TYPE_Q5_K || g6) ||
+            !(d.type == GGML_TYPE_Q5_K || d.type == GGML_TYPE_Q6_K)) continue;
+        if (!fits(g, E, F, ne) || !fits(u, E, F, ne) || !fits(d, F, E, ne) ||
+            !fits(f.at(L(i, "ffn_gate_shexp.weight")), E, F, 1) || !fits(f.at(L(i, "ffn_up_shexp.weight")), E, F, 1) ||
+            !fits(f.at(L(i, "ffn_down_shexp.weight")), F, E, 1)) continue;
+        names.insert({g.name, u.name, d.name});
+    }
+    return names;
+}
+
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : Qwen35(f, c, o, nullptr) {}
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o, const TsRankArg * peer_of) : f_(f), c_(qwen_slice(f, c0)), o_(o) {
@@ -2453,7 +2489,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                 if (b < 0 || ((!o.load_mtp || ext_head) && b >= n_trunk)) return true;   // ext_head: --mtp-file replaces the built-in head
             }
             return far_layer(t);
-        }, true, cut, ts_rank_);
+        }, true, cut, ts_rank_, split_ || comm_ ? std::set<std::string>{} : q4_r11_names(f, c));
     if (split_) { DevScope d(dev_far_); wf_.load(f, is_mat, [&](const TensorInfo & t) { return !far_layer(t); }); }
     for (int d : {dev_far_, -1}) {
         if (d >= 0 && !split_) continue;
@@ -3286,6 +3322,9 @@ void Qwen35::layer_moe(int il, int nt) {
     const bool mrg = c.gate_up_merged;
     const DevMat & Wg = M(L(il, mrg ? "ffn_gate_up_exps.weight" : "ffn_gate_exps.weight")), & Wd = M(L(il, "ffn_down_exps.weight"));
     const DevMat & Wu = mrg ? Wg : M(L(il, "ffn_up_exps.weight"));
+    const bool packed = Wg.L.r11 || Wu.L.r11 || Wd.L.r11;
+    if (packed && (nt <= mv_cols_ || !Wg.L.r11 || !Wu.L.r11 || !Wd.L.r11))
+        throw std::runtime_error("qwen4: R11 weights reached an incompatible MoE path");
     if (!Wg.quant() || !Wu.quant() || !Wd.quant()) throw std::runtime_error("qwen35: float expert matrices are not supported");
     const int64_t GS = mrg ? 2 * (int64_t) F : F;   // floats between rows of mg_ (and mu_)
     float * gp = mg_.as<float>(), * up = mrg ? gp + F : mu_.as<float>();
@@ -3364,6 +3403,10 @@ void Qwen35::layer_moe(int il, int nt) {
             step[j] = nc > 0 ? nc : mv_q8_items_nt(*Wm[j]);
             items = items && step[j] > 0;
         }
+        // A live tune change must never send packed bytes to a v4-only reader.
+        if (packed && (!items || !mm[0] || !mm[1] || !mm[2] ||
+                       !q4_r11_mmq_ok(Wg.L) || !q4_r11_mmq_ok(Wu.L) || !q4_r11_mmq_ok(Wd.L)))
+            throw std::runtime_error("qwen4: R11 prefill requires standard MMQ items");
         // G9_MOE_DEV (default: on with the layer split, off on one card): with MMQ for every expert matrix the rows and items
         // are built on the device (k_moe_group) and the kernels launched for the most rows / items a chunk can have: no ids
         // readback and stream sync a layer, so the host keeps queueing (a layer split's two cards run different chunks at once)

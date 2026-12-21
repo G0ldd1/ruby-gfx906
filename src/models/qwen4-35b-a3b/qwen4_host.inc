@@ -695,6 +695,15 @@ bool Qwen35::q4_moe(int il, int nt) {
     block_q8_1 * hq = (block_q8_1 *) mhq_.p, * shq = (block_q8_1 *) q8b_.p;
     const block_q8_1 * y8 = (const block_q8_1 *) q8_.p;
     float * out = t_.as<float>();
+    // The layout belongs to the weights (also for readers sharing them).
+    // Cover every fused width before any v4-only grouped, paired or test path.
+    if (Wg.L.r11 || Wu.L.r11 || Wd.L.r11) {
+        if (!Wg.L.r11 || !Wu.L.r11 || !Wd.L.r11 || e8 || ts != GGML_TYPE_Q8_0)
+            throw std::runtime_error("qwen4: incompatible R11 expert layouts");
+        auto * run = nt == 1 ? q4_r11_moe<false> : q4_r11_moe<true>;
+        run(nt, Wg, Wu, Wd, Sg, Su, Sd, ids, wts, sg, y8, hq, shq, out, st_);
+        return true;
+    }
 #define Q4_GU(TG_, TS_) k_q4_gu<TG_, TS_><<<dim3(F / 64, nz + nt), 512, 0, st_>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K,         y8, Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq)
 #define Q4_DN(TD_, TS_) k_q4_down<TD_, TS_><<<dim3(E / 64, nt), 64 * (K + 1), 0, st_>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg,         K, F, hq, Sd.mat(0), Sd.L.rg_bytes, shq, out)
     const bool s8 = ts == GGML_TYPE_Q8_0;

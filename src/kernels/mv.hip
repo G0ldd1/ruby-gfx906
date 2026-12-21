@@ -840,12 +840,12 @@ int mv_mmq_cols(const DevMat & W) {
     return env == 8 || env == 32 || env == 64 ? env : 16;
 }
 
-template <ggml_type T>
+template <ggml_type T, bool R11 = false>
 static void launch_mmqk(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
     const V4Layout & L = W.L;
     static const int kq_env = getenv("G9_MMQ_KQ") ? atoi(getenv("G9_MMQ_KQ")) : 0;
     const int tk = tune_get(TUNE_MMQ_K, L.type, L.N, L.K);
-    if constexpr (T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K)   // k_mmq_kq: K-quants only
+    if constexpr (!R11 && (T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K))
     if ((tk >= 0 ? tk : kq_env) == 1) {   // k_mmq_kq: 128-row tiles, 256 threads
         for (int i0 = 0; i0 < n; i0 += 65535) {
             const dim3 grid((unsigned) (L.n_rg + 1) / 2, (unsigned) std::min(65535, n - i0)), blk(64, KQ_NW);
@@ -865,14 +865,14 @@ static void launch_mmqk(const DevMat & W, int nc, const int2 * it, int n, const 
         // a token). Qwen4 35B pp ABBA vs 1: 512 +4.4 %, 1024 +3.5 %, 4K +2.8 %, 16K +1.2 %, 32K +1.6 %; bit-identical
         static const int tb = getenv("G9_MMQK_TB") ? atoi(getenv("G9_MMQK_TB")) : 4;
         constexpr bool kq3 = T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K;
-        if (kq3 && tb == 2 && nc == 8) k_mmqk_items<T, 8, kq3 ? 2 : 1><<<grid, 64, 0, s>>>(G9_MA);
-        else if (kq3 && tb == 4 && nc == 8) k_mmqk_items<T, 8, kq3 ? 4 : 1><<<grid, 64, 0, s>>>(G9_MA);
-        else if (kq3 && tb == 2 && nc == 16) k_mmqk_items<T, 16, kq3 ? 2 : 1><<<grid, 64, 0, s>>>(G9_MA);
-        else if (kq3 && tb == 4 && nc == 16) k_mmqk_items<T, 16, kq3 ? 4 : 1><<<grid, 64, 0, s>>>(G9_MA);
-        else if (nc == 8) k_mmqk_items<T, 8><<<grid, 64, 0, s>>>(G9_MA);
-        else if (nc == 16) k_mmqk_items<T, 16><<<grid, 64, 0, s>>>(G9_MA);
-        else if (nc == 64) k_mmqk_items<T, 64><<<grid, 64, 0, s>>>(G9_MA);
-        else k_mmqk_items<T, 32><<<grid, 64, 0, s>>>(G9_MA);
+        if (kq3 && tb == 2 && nc == 8) k_mmqk_items<T, 8, kq3 ? 2 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+        else if (kq3 && tb == 4 && nc == 8) k_mmqk_items<T, 8, kq3 ? 4 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+        else if (kq3 && tb == 2 && nc == 16) k_mmqk_items<T, 16, kq3 ? 2 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+        else if (kq3 && tb == 4 && nc == 16) k_mmqk_items<T, 16, kq3 ? 4 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+        else if (nc == 8) k_mmqk_items<T, 8, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+        else if (nc == 16) k_mmqk_items<T, 16, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+        else if (nc == 64) k_mmqk_items<T, 64, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+        else k_mmqk_items<T, 32, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
 #undef G9_MA
     }
 }
@@ -896,6 +896,14 @@ bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, in
     if (!nc || n < 1) return false;
     const int2 * it = (const int2 *) items;
     const block_q8_1 * yb = (const block_q8_1 *) y;
+    if (W.L.r11) {
+        switch (W.L.type) {
+            case GGML_TYPE_Q4_K: launch_mmqk<GGML_TYPE_Q4_K, true>(W, nc, it, n, yb, ys, out, os, s); return true;
+            case GGML_TYPE_Q5_K: launch_mmqk<GGML_TYPE_Q5_K, true>(W, nc, it, n, yb, ys, out, os, s); return true;
+            case GGML_TYPE_Q6_K: launch_mmqk<GGML_TYPE_Q6_K, true>(W, nc, it, n, yb, ys, out, os, s); return true;
+            default: return false;
+        }
+    }
     switch (W.L.type) {
         case GGML_TYPE_NVFP4: launch_mmq<GGML_TYPE_NVFP4>(W, nc, it, n, yb, ys, out, os, s); return true;
         case GGML_TYPE_Q8_0:  launch_mmq<GGML_TYPE_Q8_0>(W, nc, it, n, yb, ys, out, os, s); return true;

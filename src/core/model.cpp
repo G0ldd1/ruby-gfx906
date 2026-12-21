@@ -19,11 +19,11 @@ V4Layout weight_layout(const TensorInfo & t) {
 
 void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo &)> & is_mat,
                    const std::function<bool(const TensorInfo &)> & skip, bool verbose,
-                   const std::function<TensorSlice(const TensorInfo &)> & slice, int part) {
+                   const std::function<TensorSlice(const TensorInfo &)> & slice, int part, const std::set<std::string> & r11) {
     auto t0 = std::chrono::steady_clock::now();
     struct Item { const TensorInfo * t; bool mat; V4Layout L; size_t off, bytes; bool deq = false; TensorSlice cut; TensorInfo sh; };
     std::vector<Item> items;
-    size_t total = 0, stage = 0;
+    size_t total = 0, stage = 0, repacked = 0;
     for (auto & t : f.tensors()) {
         if (skip(t)) continue;
         Item it{&t, is_mat(t), {}, 0, 0};
@@ -50,6 +50,10 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
             const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3]);
             it.deq = raw != GGML_TYPE_COUNT && raw != t.type;
             it.bytes = it.L.bytes;
+            if (!r11.empty() && r11.count(t.name)) {
+                it.L.r11 = true;
+                repacked += it.bytes;
+            }
         } else {
             it.bytes = (size_t) t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] * 4;
         }
@@ -105,6 +109,7 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         else vecs_[t.name] = (const float *) d;
     }
     G9_CK(hipHostFree(host));
+    if (repacked) fprintf(stderr, "qwen4: G9_R11_PACK=1 active (%zu repacked bytes)\n", repacked);
     if (verbose) {
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         fprintf(stderr, "weights: %zu matrices + %zu arrays, %.2f GB on the device, %.1f s\n", mats_.size(), vecs_.size(), total / 1e9, s);
