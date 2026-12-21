@@ -285,11 +285,15 @@ def clean_model(path, spec=SPEC,
     return path
 
 
-# ---- running the tools (the engine binaries need the ROCm container: scripts/run.sh, G9_MOUNT=/mnt) ----
+# ---- running the tools (the engine binaries need the ROCm container: scripts/run.sh) ----
+# G9_MOUNT is left to scripts/run.sh, which sources the untracked scripts/local.env AFTER inheriting the environment,
+# so on a host that has that file its value wins over anything the caller exported; with no local.env, the inherited
+# value applies, and with neither, the checkout parent is the default. A default baked in here would silence that last
+# case on every host without a local.env, and substituting our own parent here would be wrong on hosts whose models
+# sit outside the checkout parent - the corpus rows read absolute model paths that must fall inside the single mount.
 
 def run(cmd, env=None):
     e = dict(os.environ)
-    e["G9_MOUNT"] = e.get("G9_MOUNT", "/mnt")
     extra_env = e.get("G9_ENV", "")
     if env:
         e.update(env)
