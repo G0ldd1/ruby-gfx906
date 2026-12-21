@@ -54,6 +54,8 @@ public:
     // scalar or array of numbers/bools; a scalar is broadcast to n (when n > 0)
     std::vector<int64_t> get_int_arr(const std::string & key, size_t n = 0) const;
     std::vector<double>  get_f_arr(const std::string & key, size_t n = 0) const;
+    bool        is_array(const std::string & key) const;                // a one-element array is still an array
+    int64_t     arr_len(const std::string & key) const;                 // entries of a string array; -1 when absent or not an array
     std::vector<std::string> keys() const;
     std::string describe(const std::string & key) const;                // printable value
 

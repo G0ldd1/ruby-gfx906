@@ -19,6 +19,14 @@ struct FitPlan {
     size_t need(int n_ctx, int n_slots) const;
     int max_ctx(int n_slots) const;   // largest context (a multiple of 1024) that fits; 0: not even the weights fit
 };
+// One context position across a set of blocks: the K/V rows each block caches, plus the indexer key each block keeps.
+// Sparse attention charges both halves - qwen4's pooled indexer today, NemoChonk's DSA when its parser lands (ticket 6).
+// A block with no separate indexer key passes 0 for it; bytes_per_element is 1 for an fp8 key, 2 for bf16 / f16 rows.
+struct CacheCharge {
+    size_t kv = 0, indexer = 0;
+    size_t total() const { return kv + indexer; }
+};
+CacheCharge cache_charge(int n_blocks, int kv_elements_per_block, int indexer_elements_per_block, int bytes_per_element);
 
 // ckpt_per_slot: recurrent-state checkpoints a slot keeps in VRAM (g9-server); mtp_path: a separate MTP GGUF (--mtp-file)
 FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path = "");

@@ -369,13 +369,13 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
         hc_pre(L(il, "hc_attn_"), hres_.as<float>(), nt, true, pend);
         dfl_tap(il, nt);
         part(PMIX);
-        if (c.is_recr[il]) {
+        if (c.is_recr(il)) {
             if (mode == 0) layer_gdn(il); else if (mode == 1) layer_gdn_n(il, nt); else layer_gdn_pf(il, nt);
         } else {
             if (idx_on_) qsa_index(il, nt, pbase);
             layer_attn(il, pos4, nt, pbase);
         }
-        part(c.is_recr[il] ? PGDN : PATT);
+        part(c.is_recr(il) ? PGDN : PATT);
         ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
         hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), nt, true, t_.as<float>());
         part(PMIX);

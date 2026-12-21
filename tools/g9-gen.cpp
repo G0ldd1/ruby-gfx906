@@ -57,7 +57,7 @@ static int check_pf(const std::vector<std::vector<float>> & la, const std::vecto
     return ok ? 0 : 1;
 }
 
-int main(int argc, char ** argv) {
+static int run(int argc, char ** argv) {
     if (argc < 2) { fprintf(stderr, "usage: g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] ...\n"); return 1; }
     std::string prompt = "The capital of France is";
     bool chat = false, think = true, show = false;
@@ -106,6 +106,14 @@ int main(int argc, char ** argv) {
         else if (a == "--seed") sp.seed = (uint32_t) std::stoul(next());
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
+    GGUFFile f;
+    f.open(argv[1]);
+    ModelConfig mc = load_config_or_exit(f, "g9-gen");
+    if (mc.arch != Arch::QWEN35 && mc.arch != Arch::INKLING) {
+        fprintf(stderr, "g9-gen: %s cannot be run by this tool (%s)\n", f.arch().c_str(),
+                mc.arch == Arch::NEMOTRON || mc.arch == Arch::MUSE ? "metadata parsed, no runtime wired" : "architecture not supported");
+        return 1;
+    }
     Text tx(argv[1]);
     std::vector<int32_t> toks;
     std::string rendered;
@@ -121,9 +129,6 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "\n");
     }
 
-    GGUFFile f;
-    f.open(argv[1]);
-    ModelConfig mc = load_config(f);
     if (mc.arch == Arch::INKLING) {   // Inkling 2 Mini: plain decode only (prompt token by token)
         if (mtp_d < 0) mtp_d = 0;
         if (mtp_d || check_n || batch || depth || pp || !image.empty()) {
@@ -199,7 +204,6 @@ int main(int argc, char ** argv) {
         } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
         return 0;
     }
-    if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-gen: unsupported architecture\n"); return 1; }
     if (kv_host) setenv("G9_KV_HOST", "1", 1);   // fit_qwen and the constructor read it
     MtpSettings ms{};
     try {   // the MTP head (built-in, --mtp-file, or a matching mtp-*.gguf next to the model) and its draft settings
@@ -603,4 +607,15 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "\n\nprefill %zu tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", toks.size(), tp,
             toks.size() / tp, n, tg, n / tg);
     return 0;
+}
+
+
+// Nothing in this tool may end the process with an uncaught exception: a file it cannot run is a clean exit 1.
+int main(int argc, char ** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "g9-gen: %s\n", e.what());
+        return 1;
+    }
 }

@@ -104,7 +104,11 @@ int main(int argc, char ** argv) {
     try {
         GGUFFile f;
         f.open(argv[1]);
-        if (lays) { layouts(f, load_config(f)); return 0; }
+        if (lays) {
+            ModelConfig lm = load_config(f);
+            if (lm.arch == Arch::NEMOTRON || lm.arch == Arch::MUSE) { printf("%s: tensor layouts are not classified (metadata only, no runtime wired)\n", f.arch().c_str()); return 0; }
+            layouts(f, lm); return 0;
+        }
         printf("%s\n  arch %s, %zu tensors, %.2f GB\n", f.path().c_str(), f.arch().c_str(), f.tensors().size(), f.file_size() / 1e9);
         for (auto & m : f.missing_files()) printf("  not found: %s (the Qwen4 n-gram table is looked for at load: G9_PLE)\n", m.c_str());
         if (keys) for (auto & k : f.keys()) if (k.rfind("tokenizer.", 0) != 0) printf("  %s = %s\n", k.c_str(), f.describe(k).c_str());
@@ -112,7 +116,7 @@ int main(int argc, char ** argv) {
         printf("%s\n", mc.summary().c_str());
         std::map<std::string, std::pair<size_t, int>> hist;
         size_t total = 0, unsup = 0, gap = 0;
-        const bool qwen = mc.arch == Arch::QWEN35;
+        const bool qwen = mc.arch == Arch::QWEN35, ink = mc.arch == Arch::INKLING;   // NEMOTRON: metadata only, no kernel map
         for (auto & t : f.tensors()) {
             auto & h = hist[type_name(t.type)];
             h.first += t.nbytes; h.second++; total += t.nbytes;
@@ -123,7 +127,7 @@ int main(int argc, char ** argv) {
                 catch (std::exception & e) { note = e.what(); unsup += t.nbytes; }
             }
             // a matrix the engine uploads (not the host-side embeddings): decode and prefill kernels (model.h)
-            if (note.empty() && (qwen ? qwen35_is_mat(t, mc.qwen.qwen4) : inkling_is_mat(t)) && t.name != "per_layer_token_embd.weight" &&
+            if (note.empty() && (qwen || ink) && (qwen ? qwen35_is_mat(t, mc.qwen.qwen4) : inkling_is_mat(t)) && t.name != "per_layer_token_embd.weight" &&
                 t.name != "token_embd.weight") {
                 note = matrix_kernel_gap(t);
                 if (!note.empty()) gap += t.nbytes;
@@ -136,7 +140,16 @@ int main(int argc, char ** argv) {
         for (auto & [k, v] : hist) printf(" %s %.1f%% (%d)", k.c_str(), 100.0 * v.first / total, v.second);
         printf("\n  matrices without a v4 layout: %.3f GB\n", unsup / 1e9);
         printf("  matrices without a decode or prefill kernel: %.3f GB%s\n", gap / 1e9, gap ? " (Qwen: the load stops, G9_LOAD_CHECK; else the first prompt fails)" : "");
-        if (fit && qwen) fit_report(argv[1], f, mc.qwen, fit_gb);
+        if (fit) {
+            if (qwen || mc.arch == Arch::NEMOTRON) fit_report(argv[1], f, mc.qwen, fit_gb);
+            else if (mc.arch == Arch::MUSE) {
+                // an explicit request gets an explicit answer: the estimate would need the hybrid cache's real cost
+                // model, which does not exist yet, so no number is printed and the status is distinct from success.
+                fprintf(stderr, "g9-info: muse-glimmer: no fit estimate is available for this architecture yet"
+                                " (metadata is parsed; the hybrid cache cost model is not implemented)\n");
+                return 2;
+            }
+        }
     } catch (std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
         return 1;

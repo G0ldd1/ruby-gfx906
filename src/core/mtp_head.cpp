@@ -22,7 +22,8 @@ static std::string mismatch(const std::string & path, const GGUFFile & f, const 
     if (load_checks()) {   // G9_LOAD_CHECK: each head tensor's shape as the model's own (its built-in head, else its last attention layer)
         const std::string pre = "blk." + std::to_string(c.n_layer) + ".";
         int la = -1;
-        for (int i = 0; i < c.n_layer; ++i) if (!c.is_recr[i]) la = i;
+        for (int i = 0; i < c.n_layer; ++i) if (c.is_attn(i)) la = i;   // the last real Attention block
+        if (la < 0) return "no Attention block in the trunk to check the head's tensor shapes against (not verified)";
         for (auto & t : m.tensors()) {
             if (t.name.rfind(pre, 0) != 0) continue;
             const std::string sfx = t.name.substr(pre.size());

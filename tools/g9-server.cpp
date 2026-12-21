@@ -353,11 +353,11 @@ public:
     void set_slot_base(int b) { pf_off_ = b; }   // --cards: the slot ids of this card's gauges start at b
     Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax, int dev = 0)
         : mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
-        tx = std::make_unique<Text>(path);
-        G9_CK(hipSetDevice(dev));   // the llama backend init leaves another card current when several are visible
         f_.open(path);
         mc_ = load_config(f_);
-        if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: only qwen35 so far");
+        if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: qwen35 models only (this file is " + f_.arch() + ")");
+        tx = std::make_unique<Text>(path);
+        G9_CK(hipSetDevice(dev));   // the llama backend init leaves another card current when several are visible
         if (n_slots < 1) n_slots = 1;
         QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8; o.n_slots = n_slots; o.dflash_path = dflash_path;
         m_ = std::make_unique<Qwen35>(f_, mc_.qwen, o);
@@ -2751,7 +2751,7 @@ static int ink_card(const std::string & cards_arg) {
     return c[0];
 }
 
-int main(int argc, char ** argv) {
+static int run(int argc, char ** argv) {
     std::string cards_arg = getenv("G9_CARDS") ? getenv("G9_CARDS") : "";   // --cards A,B
     g9diag::log_init();   // stderr unchanged; its last 200 lines kept for /v1/diag
     if (const char * e = getenv("G9_EDIT_CHECKPOINT")) edit_checkpoint = atoi(e) != 0;   // --edit-checkpoint also turns it on
@@ -2844,7 +2844,9 @@ int main(int argc, char ** argv) {
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
-        if (arch != Arch::QWEN35 && arch != Arch::INKLING) throw std::runtime_error("unsupported architecture");
+        if (arch != Arch::QWEN35 && arch != Arch::INKLING)
+            throw std::runtime_error(ff.arch() + " cannot be served by this build (" +
+                                   (arch == Arch::NEMOTRON || arch == Arch::MUSE ? "metadata parsed, no runtime wired" : "architecture not supported") + ")");
         if (arch == Arch::INKLING) {
             ink_dev = ink_card(cards_arg);
             if (ink_dev) G9_CK(hipSetDevice(ink_dev));   // the fit reads this card's free VRAM
@@ -3696,4 +3698,15 @@ int main(int argc, char ** argv) {
     svr.set_socket_options([](auto s) { int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *) &one, sizeof one); });
     if (!svr.listen(host, port)) { fprintf(stderr, "g9-server: cannot listen on %s:%d\n", host.c_str(), port); return 1; }
     return 0;
+}
+
+
+// An unsupported or metadata-only model must be reported and exit 1, never end the process on an uncaught throw.
+int main(int argc, char ** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "g9-server: %s\n", e.what());
+        return 1;
+    }
 }

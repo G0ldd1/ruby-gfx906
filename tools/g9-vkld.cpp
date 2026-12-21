@@ -63,7 +63,7 @@ static common_chat_params case_params(const Text & tx, const Vision & vis, const
     return tx.chat_params({{"user", content}}, true, false);
 }
 
-int main(int argc, char ** argv) {
+static int run(int argc, char ** argv) {
     if (argc < 5) { fprintf(stderr, "usage: g9-vkld MODEL.gguf MMPROJ.gguf CASES.txt REF.vref [--ref] [-n N] [--ctx N] [--threads N]\n"); return 1; }
     bool ref = false;
     int n_gen = 64, n_ctx = 8192, nth = (int) std::thread::hardware_concurrency();
@@ -74,6 +74,10 @@ int main(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--threads")) nth = atoi(argv[++i]);
         else { fprintf(stderr, "unknown arg %s\n", argv[i]); return 1; }
     }
+    GGUFFile f;
+    f.open(argv[1]);
+    ModelConfig mc = load_config_or_exit(f, "g9-vkld");
+    if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-vkld: qwen35 models only (this file is %s)\n", f.arch().c_str()); return 1; }
     const std::vector<Case> cases = load_cases(argv[3]);
     Text tx(argv[1]);
     const int V = tx.n_vocab();
@@ -133,10 +137,6 @@ int main(int argc, char ** argv) {
     int32_t nc = 0, rv = 0;
     in.read((char *) &nc, 4); in.read((char *) &rv, 4);
     if (!in || strcmp(magic, "g9vref01") || nc != (int32_t) cases.size() || rv != V) { fprintf(stderr, "g9-vkld: %s does not match the cases / vocab\n", argv[4]); return 1; }
-    GGUFFile f;
-    f.open(argv[1]);
-    ModelConfig mc = load_config(f);
-    if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-vkld: only qwen35 so far\n"); return 1; }
     QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = false;
     Qwen35 m(f, mc.qwen, o);
     Vision vis(argv[2], tx, nth);
@@ -192,4 +192,15 @@ int main(int argc, char ** argv) {
            mean, sd, all.empty() ? 0 : all[all.size() / 2], all.empty() ? 0 : all[std::min(all.size() - 1, all.size() * 99 / 100)],
            all.empty() ? 0 : all.back(), st, nk, mean <= 0.01 && st >= 95.0 ? "PASS" : "FAIL");
     return 0;
+}
+
+
+// Nothing in this tool may end the process with an uncaught exception: a file it cannot run is a clean exit 1.
+int main(int argc, char ** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "g9-vkld: %s\n", e.what());
+        return 1;
+    }
 }

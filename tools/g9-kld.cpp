@@ -41,8 +41,14 @@ int main(int argc, char ** argv) {
     const int off = tail ? first : 0;   // --prefill host logits start at this position
 
     GGUFFile f;
-    f.open(argv[1]);
-    ModelConfig mc = load_config(f);
+    ModelConfig mc;
+    try {
+        f.open(argv[1]);
+        mc = load_config(f);
+    } catch (const std::exception & e) {   // a config the tool cannot run must exit cleanly, not abort
+        fprintf(stderr, "g9-kld: %s\n", e.what());
+        return 1;
+    }
     const bool add_bos = f.get_int("tokenizer.ggml.add_bos_token", 0) != 0;
     const int bos = (int) f.get_int("tokenizer.ggml.bos_token_id", -1);
     std::unique_ptr<Qwen35> qm;
@@ -50,10 +56,13 @@ int main(int argc, char ** argv) {
     if (mc.arch == Arch::QWEN35) {
         QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0;
         qm.reset(new Qwen35(f, mc.qwen, o));
-    } else {
+    } else if (mc.arch == Arch::INKLING) {
         InkOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true;   // --prefill: chunks of G9_INK_UB (1024) tokens through Inkling::forward
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         im.reset(new Inkling(f, mc.ink, o));
+    } else {
+        fprintf(stderr, "g9-kld: arch %s parses but has no KLD forward wired (Qwen35 and Inkling only)\n", f.arch().c_str());
+        return 2;
     }
     const int m_vocab = qm ? qm->n_vocab() : im->n_vocab();
     if (m_vocab != n_vocab) { fprintf(stderr, "vocab %d vs base %d\n", m_vocab, n_vocab); return 1; }
