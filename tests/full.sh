@@ -9,10 +9,44 @@
 #   I. long context and load: a ~200K-token streamed prompt with keep-alives (host KV), a slots soak (solo == concurrent)
 GATE=$T/gate.conf; [ -f "$T/gate.local" ] && GATE=$T/gate.local
 KLDD=${G9_KLD:-$HOME/LLMs/gfx906-engine/kld}
+KLDD=$(realpath -m "$KLDD")   # resolved once: the verifier and g9-kld must be handed the same absolute base path
+. $T/kld_gate.sh   # kld_gate_row: verify the pinned base, then measure it (see the file for the contract)
+kld_gate_entry_guard   # production entry point: inherited proof mode or fixture overrides are reported and cleared
 NODE=${G9_TEST_NODE:-$(command -v node || echo $HOME/.local/opt/node/bin/node)}
 export G9_TEST_OPENAI=${G9_TEST_OPENAI:-$HOME/.local/opt/node/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/openai/index.mjs}
 export G9_TEST_ANTHROPIC=${G9_TEST_ANTHROPIC:-$HOME/.local/opt/node/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@anthropic-ai/sdk/index.mjs}
 [ -x build/bin/g9-kld ] || bash scripts/build.sh g9-kld > "$OUT/G-build.log" 2>&1 || res G.build FAIL "g9-kld did not build (G-build.log)"
+# ticket 3: the layer-kind and KV-count contracts of the engine core. The synthetic fixtures are a hard gate;
+# the real-file rows report themselves as unavailable when those files are not on this machine.
+[ -x build/bin/g9-info ] || bash scripts/build.sh g9-info > "$OUT/G-build-info.log" 2>&1 || res G.build-info FAIL "g9-info did not build (G-build-info.log)"
+KCDIR="$(dirname "$T")/build/kindcontract-${TLAB:-gate}"   # inside the checkout, so scripts/run.sh sees the fixtures
+G9_CONTRACT_WORK="$KCDIR" timeout 1800 python3 -I "$T/kindcontract.py" > "$OUT/G-kindcontract.txt" 2>&1; kc=$?
+# the summary carries "mandatory M/M, synthetic S/S, real R/R, unavailable U": the gate needs the exit status and both
+# complete counts. Real rows and unavailable files are independent of it, so their absence cannot hide a missing synthetic.
+KCSUM=$(grep '^== kindcontract:' "$OUT/G-kindcontract.txt" | tail -1)
+KCOK=$(awk -F'[ ,]+' '/^== kindcontract:/{ split($4, m, "/"); split($6, s, "/");
+             if (m[1] == m[2] && m[2] >= 12 && s[1] == s[2] && s[2] >= 12) print "ok" }' "$OUT/G-kindcontract.txt")
+if [ "$kc" = 0 ] && [ "$KCOK" = ok ]; then
+  res G.kindcontract PASS "$KCSUM"
+else
+  res G.kindcontract FAIL "${KCSUM:-no summary line} (exit $kc, see G-kindcontract.txt)"
+fi
+# ticket 4: the muse-glimmer metadata record. Every case states the exit status and the exact diagnostic it must
+# produce, so a crash, a timeout, a wrong reason or a missing binary fails the suite instead of passing it. The
+# configured directory is a parent only: the suite owns one unique child under it and cleans up nothing else, so this
+# row never removes a directory it did not create.
+# the parent is named ON the command: a standalone assignment is a shell variable and never reaches python3, and the
+# suite now refuses to run without it (it exits 2). Inside the checkout, so scripts/run.sh sees the fixtures.
+G9_MUSE_WORK="$(dirname "$T")/build" timeout 1800 python3 -I "$T/museneg.py" > "$OUT/G-museneg.txt" 2>&1; mn=$?
+MNSUM=$(grep '^== museneg:' "$OUT/G-museneg.txt" | tail -1)
+MNSAFE=$(grep -c '^== museneg scratch: scoped ok' "$OUT/G-museneg.txt")
+MNOK=$(awk -F'[ ,]+' '/^== museneg:/{ split($3, a, "/"); split($8, b, "/");
+             if (a[1] == a[2] && a[2] >= 43 && b[1] == b[2] && b[2] >= 43) print "ok" }' "$OUT/G-museneg.txt")
+if [ "$mn" = 0 ] && [ "$MNOK" = ok ] && [ "$MNSAFE" = 1 ]; then
+  res G.museneg PASS "$MNSUM"
+else
+  res G.museneg FAIL "${MNSUM:-no summary line} (exit $mn, scratch scope line $MNSAFE, see G-museneg.txt)"
+fi
 gate() { awk -v n="$1" -v c="$2" '$1 == n { print $c }' "$GATE"; }
 # G9_GATE_PAPER=FILE: the previous release's recorded figures ("name test value": tools = tool-call failures of 287;
 # pp, d0, d1, d3 = tok/s). A check with a figure there does not run the previous image; one without runs it as before.
@@ -160,15 +194,9 @@ while read -r name dir file env; do
   fi
   if [ "$kb" != - ] && [ -n "$kb" ] && ! skips $name kld; then
     case "$kb" in /*) ;; *) kb=$KLDD/$kb ;; esac
-    if [ ! -f "$kb" ] || [ ! -x build/bin/g9-kld ]; then res G.$name.kld FAIL "no KLD base $kb or no build/bin/g9-kld"
+    if [ ! -x build/bin/g9-kld ]; then res G.$name.kld FAIL "no build/bin/g9-kld"
     else
-      timeout 3600 bash scripts/run.sh build/bin/g9-kld "$M" "$kb" --chunks 8 > "$OUT/G-$name-kld.txt" 2>&1 < /dev/null
-      k=$(grep -oE 'Mean KLD[^0-9]*[0-9.]+' "$OUT/G-$name-kld.txt" | grep -oE '[0-9.]+$' | head -1)
-      if [ -z "$k" ]; then res G.$name.kld FAIL "no Mean KLD (G-$name-kld.txt)"
-      elif [ $BLESS = 1 ]; then res G.$name.kld PASS "mean KLD $k (bless: put $(python3 -c "print(round($k*1.05+0.0002,6))") in gate.conf)"
-      elif [ "$kmax" = - ] || [ -z "$kmax" ]; then res G.$name.kld FAIL "mean KLD $k, but gate.conf has no bound for $name (run with --bless)"
-      elif python3 -c "import sys; sys.exit(0 if $k <= $kmax else 1)"; then res G.$name.kld PASS "mean KLD $k (bound $kmax)"
-      else res G.$name.kld FAIL "mean KLD $k over the bound $kmax"; fi
+      kld_gate_row "$name" "$kb" "$M" "$kmax"
     fi
   fi
   fi
