@@ -92,6 +92,17 @@ static int try_open(const std::string & p) {   // 0 opened (and every tensor ins
 }
 
 int main(int argc, char ** argv) {
+    // g9-loader-test --load FILE: does this engine accept the file at load time? The answer is printed, and the exit
+    // status is 0 for LOADED and 1 for REFUSED. tests/gguf_scan.py compares it with g9-ggufscan's verdict on the
+    // same bytes, so the standalone scan and the load path cannot drift apart.
+    if (argc >= 3 && !strcmp(argv[1], "--load")) {
+        try {
+            GGUFFile f;
+            f.open(argv[2]);
+            printf("LOADED %s: %zu tensors, %d file(s)\n", argv[2], f.tensors().size(), f.n_files());
+            return 0;
+        } catch (const std::exception & e) { printf("REFUSED %s: %s\n", argv[2], e.what()); return 1; }
+    }
     char tpl[] = "/tmp/g9-loader-test-XXXXXX";
     if (!mkdtemp(tpl)) { printf("FAIL mkdtemp\n"); return 1; }
     g_dir = tpl;
