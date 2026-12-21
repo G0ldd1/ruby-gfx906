@@ -652,7 +652,18 @@ bool Qwen35::q4_moe(int il, int nt) {
         // decode_batch B > 1: k_q4_router_b reads the router weights once for all columns (G9_ROUTER_B=0: k_q4_router)
         static const bool rb = !getenv("G9_ROUTER_B") || atoi(getenv("G9_ROUTER_B")) != 0;
         const int nrb = (NE + (ws ? 1 : 0) + 3) / 4;
-        if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8)
+        static const bool r5 = getenv("G9_R5_ROUTER") && atoi(getenv("G9_R5_ROUTER")) == 1;
+        if (r5 && NE == 256 && ws && !o_.reader && !split_ && !comm_ && !g_q4_slots &&
+                (nt == 1 || (nt > 1 && nt <= 8 && rb && q4_cols()))) {
+            static const bool check = getenv("G9_R5_CHECK") && atoi(getenv("G9_R5_CHECK")) == 1;
+            static const int logged = fprintf(stderr, "qwen4: G9_R5_ROUTER=1 active (first layer %d, nt=%d, bit check=%d)\n",
+                                              il, nt, (int) check);
+            (void) logged;
+            const float * W = Vv(L(il, "ffn_gate_inp.weight"));
+            k_q4_router_r5<<<64 + nt, 256, 0, st_>>>(W, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, nt);
+            if (check) q4_r5_check(W, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, msh_.as<int>(), il, nt, st_);
+        }
+        else if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8)
             k_q4_router_b<<<nrb + nt, 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K, c.expert_weights_scale, ws,
                                                      ids, wts, sg, nrb, nt);
         else
