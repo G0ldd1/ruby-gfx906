@@ -337,10 +337,11 @@ void Qwen35::ple_commit(const int32_t * toks, int a, int col) {
 
 // indexer cache of attention layer il (phase 2 groundwork, G9_QSA_IDX=1): raw keys of the nt tokens at rows pbase ..,
 // then the pooled key of every block whose last row is among them (j from pbase / P to (pbase + nt) / P - 1)
-void Qwen35::qsa_index(int il, int nt, int pbase) {
+void Qwen35::qsa_index(int il, int nt, int pbase, bool defer) {
     const QwenConfig & c = c_;
     const int DI = c.idx_dim, P = c.idx_pool;
     mv(L(il, "indexer.k_proj.weight"), xn_.as<float>(), c.n_embd, kidx_.as<float>(), nt);   // BF16: mv_f32, q8_ untouched
+    if (defer) return;   // k_q4_r8_prep consumes kidx_ after the independent Q/K/V projections
     k_idx_raw<<<nt, DI, 0, st_>>>(kidx_.as<float>(), ik_[il].as<__half>(), pbase, DI, qsa_W_);
     const int j0 = pbase / P, j1 = (pbase + nt) / P;
     if (j1 > j0) {
@@ -378,7 +379,6 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
         if (c.is_recr[il]) {
             if (mode == 0) layer_gdn(il); else if (mode == 1) layer_gdn_n(il, nt); else layer_gdn_pf(il, nt);
         } else {
-            if (idx_on_) qsa_index(il, nt, pbase);
             layer_attn(il, pos4, nt, pbase);
         }
         part(c.is_recr[il] ? PGDN : PATT);
@@ -574,7 +574,6 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     HcCols hcv(hcc_, q4_hc_cv());
     hc_pre(L(il, "hc_attn_"), hres_.as<float>(), n, true);
     q4_record_pool_positions(pos0, n);
-    if (idx_on_) qsa_index(il, n, pos0);
     layer_attn(il, pos4, n, pos0);
     ts_sum(t_.as<float>(), (size_t) n * E);
     hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), n, true, t_.as<float>());

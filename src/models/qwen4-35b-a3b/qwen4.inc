@@ -385,4 +385,5 @@ __global__ void __launch_bounds__(256) k_moe_route2(const float * __restrict__ l
 #include "qwen4_r3.inc"      // small-width expert reuse (G9_R3_MOE)
 #include "qwen4_r5.inc"      // dedicated route blocks and parallel top-8 (G9_R5_ROUTER)
 #include "qwen4_r6.inc"      // one-card HC producers and consumers (G9_R6_HC)
+#include "qwen4_r8.inc"      // attention tiny-kernel fusion (G9_R8_FUSE)
 #include "qwen4_mixn.inc"    // the mixer for 2 .. 8 columns in one launch

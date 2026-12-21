@@ -335,7 +335,7 @@ bool Qwen35::q4_attn_dense_b(int il, const int * slots, int B, const int *offset
 
 // forward_n's dense attention after its prep: every column on the keys up to its own, decode()'s chunks, one launch each for the split
 // and the combine. G9_ATTN_COLS=0: two launches a column
-bool Qwen35::q4_attn_cols(int il, int nt, int pbase) {
+bool Qwen35::q4_attn_cols(int il, int nt, int pbase, bool r8) {
     const QwenConfig & c = c_;
     const int hd = c.head_dim, nh = c.n_head, nkv = c.n_head_kv;
     static const bool on = !getenv("G9_ATTN_COLS") || atoi(getenv("G9_ATTN_COLS")) != 0;
@@ -352,7 +352,12 @@ bool Qwen35::q4_attn_cols(int il, int nt, int pbase) {
     int ncm = 1;
     for (int b = 0; b < nt; ++b) ncm = std::max(ncm, tab.c[b].nch);
     k_attn_split_b<8><<<dim3(nkv, ncm, nt), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh);
-    k_attn_combine_b<<<dim3(nh, 4, nt), 1024, 0, st_>>>(tab, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), qs, ps, nh);
+    if (r8) {
+        Q4R8Chunks chunks{};
+        for (int b = 0; b < nt; ++b) chunks.n[b] = tab.c[b].nch;
+        q4_r8_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), q8_.p, nh, chunks, nt, ps);
+        q8_src_ = ao_.as<float>();
+    } else k_attn_combine_b<<<dim3(nh, 4, nt), 1024, 0, st_>>>(tab, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), qs, ps, nh);
     return true;
 }
 

@@ -222,7 +222,7 @@ private:
     void dfl_top(const int * slots, const int32_t * last, int Z, int nv);   // dfl_draft up to the blocks' top-K tables in dtk_
     void rs_lm(const float * x, float * out, int nt, int64_t ids = 0);   // ids: only the first ids of them
     void rs_row(bool mtp, int64_t off, float * out) const;     // this card's half of a row -> its places in out
-    bool q4_attn_cols(int il, int nt, int pbase);              // forward_n's dense attention, all columns in one launch
+    bool q4_attn_cols(int il, int nt, int pbase, bool r8);     // forward_n's dense attention, all columns in one launch
     bool ts_fan() const;                   // a public call to run on both ranks
     template <class F> auto ts_run(F f);   // f(rank 1) on the worker thread, f(*this) here
     void ts_sum(float * x, size_t n);      // the two ranks' partial block outputs, added (no-op without tensor split)
@@ -441,7 +441,7 @@ private:
     void q4_record_pool_positions(int pbase, int nt);
     DevBuf q4_pool_pos_alt_;   // layer split: the other card's copy (swap_side swaps them)
     DevBuf q4_pool_pos_;   // position of each QSA pool’s first KV row; allocated on first image
-    void qsa_index(int il, int nt, int pbase);                   // indexer cache: raw + pooled keys (phase 2 groundwork)
+    void qsa_index(int il, int nt, int pbase, bool defer);       // indexer cache: raw + pooled keys (phase 2 groundwork)
     std::unique_ptr<GGUFFile> pf_;                               // the file holding per_layer_token_embd (null: the model file)
     const TensorInfo * pemb_t_ = nullptr;
     DevBuf hres_, hxn_, hli_, hlo2_, hgate_, hinj_;              // hc residual [NB][hc E]; mixer: norms, down_inject out, silu(lo), gate, inject
@@ -455,10 +455,10 @@ private:
     bool idx_on_ = false;                                        // G9_QSA_IDX=1: fill the indexer cache (unused until phase 2)
     bool qsa_dense_ = false;                                     // G9_QSA_DENSE=1: dense past the exact range (not upstream's math)
     // QSA selection past the dense-exact range and the host-RAM KV cache (qwen4_qsa.inc)
-    bool q4_attn(int il, const int pos4[4], int nt, int pbase);  // layer_attn's QSA path; false: every token in the dense range
+    bool q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8);  // false for a fully dense pass
     void qsa_init(const QwenOptions & o, size_t NB);
     void qsa_free();
-    void qsa_attn_q(int il, int qt0, int a, int n);
+    void qsa_attn_q(int il, int qt0, int a, int n, bool r8 = false);
     void qsa_bench_depth(int n);
     bool kvh_get(int il, int a, int n);
     void kvh_reset();
