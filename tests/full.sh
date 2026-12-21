@@ -54,7 +54,12 @@ fi
 G9_SCAN_SCOPE="${G9_SCAN_SCOPE:-fixtures}"                  # fixtures (default) | corpus-metadata (explicit opt-in)
 scantools=1
 for tb in g9-ggufscan g9-loader-test; do                    # the suite's point is that both paths agree, so both must exist
-  [ -x "build/bin/$tb" ] || bash scripts/build.sh "$tb" > "$OUT/G-build-$tb.log" 2>&1 || true
+  if [ ! -x "build/bin/$tb" ]; then
+    bash scripts/build.sh "$tb" > "$OUT/G-build-$tb.log" 2>&1; bt=$?
+    # a build that exits nonzero fails the row even if it leaves a binary behind: that binary cannot be tied to these
+    # sources, so running the suite over it would report on something other than what this checkout builds
+    [ "$bt" = 0 ] || { res G.ggufscan FAIL "build of $tb exited $bt (G-build-$tb.log): a binary left behind is not accepted"; scantools=0; continue; }
+  fi
   [ -x "build/bin/$tb" ] || { res G.ggufscan FAIL "build/bin/$tb is not available in this build: the suite compares the standalone scan with the engine load path, so it cannot run without both"; scantools=0; }
 done
 # Whole-line equality: a status line counts only when it is identical to the required text, so a line that merely
@@ -90,9 +95,13 @@ if [ "$scantools" = 1 ]; then
   SCANDIR="$(dirname "$T")/build/ggufscan-${TLAB:-gate}"   # derived from the checkout, as the kindcontract row does
   case "$G9_SCAN_SCOPE" in
     fixtures)
-      # G9_MOUNT is not set here: scripts/run.sh resolves the configured checkout mount from scripts/local.env.
+      # G9_MOUNT is deliberately not set here. Note the residual coupling: the suite itself sets G9_MOUNT=/mnt when the
+      # environment carries none (tests/gguf_scan.py:292), so on a host with no scripts/local.env the checkout-parent
+      # fallback in scripts/run.sh never applies to these rows. That belongs to ticket 2 (BL-43), not to this row.
+      # G9_ENV is cleared because scripts/run.sh splices it into the container and the suite passes it through, so a
+      # caller's "-e G9_LOAD_CHECK=0" would reappear inside the container after this row had cleared it.
       env -u G9_SCAN_CORPUS -u G9_SCAN_MANIFEST -u G9_SCAN_EXPECTATIONS -u G9_MANIFEST_CLASS -u G9_LOAD_CHECK \
-          G9_SCAN_WORK="$SCANDIR" timeout 1800 python3 -I "$T/gguf_scan.py" > "$OUT/G-ggufscan.txt" 2>&1; gs=$?
+          -u G9_ENV G9_SCAN_WORK="$SCANDIR" timeout 1800 python3 -I "$T/gguf_scan.py" > "$OUT/G-ggufscan.txt" 2>&1; gs=$?
       if [ "$gs" = 0 ] && scan_status_pair "$OUT/G-ggufscan.txt" "$REG_FIXTURES" "$PRO_FIXTURES"; then
         res G.ggufscan.fixtures PASS "$(grep -m1 '^== ggufscan REGRESSION:' "$OUT/G-ggufscan.txt")"
       else
@@ -107,7 +116,7 @@ if [ "$scantools" = 1 ]; then
       elif [ ! -f "$G9_SCAN_INVENTORY" ]; then
         res G.ggufscan.corpus-metadata FAIL "G9_SCAN_INVENTORY names a file that is not on disk: $G9_SCAN_INVENTORY"
       else
-        env -u G9_SCAN_MANIFEST -u G9_SCAN_EXPECTATIONS -u G9_MANIFEST_CLASS -u G9_LOAD_CHECK \
+        env -u G9_SCAN_MANIFEST -u G9_SCAN_EXPECTATIONS -u G9_MANIFEST_CLASS -u G9_LOAD_CHECK -u G9_ENV \
             G9_SCAN_CORPUS="$G9_SCAN_INVENTORY" G9_SCAN_WORK="$SCANDIR" \
             timeout 1800 python3 -I "$T/gguf_scan.py" > "$OUT/G-ggufscan-corpus.txt" 2>&1; gc=$?
         if [ "$gc" = 0 ] && scan_status_pair "$OUT/G-ggufscan-corpus.txt" "$REG_CORPUS" "$PRO_CORPUS"; then
