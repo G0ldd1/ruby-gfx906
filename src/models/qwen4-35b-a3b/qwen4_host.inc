@@ -715,7 +715,11 @@ bool Qwen35::q4_moe(int il, int nt) {
                                           r3, il, nt, (int) pair_gu, (int) tile_dn);
         (void) logged;
     }
-    if (g6) {   // k_q4_gu_g takes Q4_K / Q5_K only: the Q6_K stack runs k_q4_gu at every width
+    static const bool r9 = getenv("G9_R9_VER") && atoi(getenv("G9_R9_VER")) == 1;
+    if (r9 && nt >= 2 && nt <= 5 && il < c.n_layer && s8 && !e8 && !split_ && !comm_ && !rs_ &&
+            !o_.reader && !g_q4_slots && q4_cols() && !pair_gu && !(gug > 0 && nt >= std::max(2, gmin)))
+        q4_r9_gu(nt, Wg, Wu, ids, y8, Sg, Su, hq, shq, st_);
+    else if (g6) {   // k_q4_gu_g takes Q4_K / Q5_K only
         static bool said = false;
         if (!said) { said = true; fprintf(stderr, "qwen4: Q6_K gate / up experts on the fused path (G9_Q6_FUSE=1)\n"); }
         Q4_GU(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0);
