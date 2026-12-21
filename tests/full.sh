@@ -47,6 +47,85 @@ if [ "$mn" = 0 ] && [ "$MNOK" = ok ] && [ "$MNSAFE" = 1 ]; then
 else
   res G.museneg FAIL "${MNSUM:-no summary line} (exit $mn, scratch scope line $MNSAFE, see G-museneg.txt)"
 fi
+# ticket 11: the GGUF input-validation policy shared by the standalone scanner and the engine loader, checked by the
+# suite that pins it. Exactly ONE scope per invocation; the default is the portable fixture scope, which reads no pinned
+# file, so it runs on any checkout. The manifest-bound and canonical-admission scopes are deliberately not selectable
+# here: they need a frozen acquisition record (models/provenance.v1.tsv is not installed) and a fresh authorization.
+G9_SCAN_SCOPE="${G9_SCAN_SCOPE:-fixtures}"                  # fixtures (default) | corpus-metadata (explicit opt-in)
+scantools=1
+for tb in g9-ggufscan g9-loader-test; do                    # the suite's point is that both paths agree, so both must exist
+  [ -x "build/bin/$tb" ] || bash scripts/build.sh "$tb" > "$OUT/G-build-$tb.log" 2>&1 || true
+  [ -x "build/bin/$tb" ] || { res G.ggufscan FAIL "build/bin/$tb is not available in this build: the suite compares the standalone scan with the engine load path, so it cannot run without both"; scantools=0; }
+done
+# Whole-line equality: a status line counts only when it is identical to the required text, so a line that merely
+# contains it - or contradicts it afterwards - cannot pass.
+scan_count_eq() { # $1 file | $2 exact line
+  local f=$1 want=$2 n=0 line
+  [ -f "$f" ] || { printf '0'; return; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ "$line" = "$want" ] && n=$((n + 1))
+  done < "$f"
+  printf '%s' "$n"
+}
+# One exact regression line, one exact no-admission line, one of each kind, and NO diagnostics line: an unbound scope
+# read no whole-file digest, so it has no verdict-based counts to report.
+scan_status_pair() { # $1 log | $2 required regression line | $3 required production line
+  local f=$1 reg=$2 pro=$3
+  [ -f "$f" ] || return 1
+  [ "$(scan_count_eq "$f" "$reg")" = 1 ] || return 1
+  [ "$(scan_count_eq "$f" "$pro")" = 1 ] || return 1
+  [ "$(grep -c '^== ggufscan REGRESSION:' "$f")" = 1 ] || return 1
+  [ "$(grep -c '^== ggufscan PRODUCTION:' "$f")" = 1 ] || return 1
+  [ "$(grep -c '^== ggufscan DIAGNOSTICS:' "$f")" = 0 ] || return 1
+  return 0
+}
+# The required pairs, byte for byte, as measured on this revision: fixtures 148/148 (pinned corpus 0 + regression 148),
+# 39/39 standalone-vs-load agreements, 8 manifest states, real 0 unavailable 1; corpus 226/226 (78 + 148), real 11
+# unavailable 0. Neither states admission, and the suite says so in the line itself.
+REG_FIXTURES='== ggufscan REGRESSION: scope fixtures 148/148 cases (pinned corpus 0, regression 148), 39/39 standalone-vs-load agreements, 8 manifest states, real 0 unavailable 1'
+PRO_FIXTURES='== ggufscan PRODUCTION: no pinned file was read in this run, so nothing here says anything about a model file'\''s standing'
+REG_CORPUS='== ggufscan REGRESSION: scope corpus 226/226 cases (pinned corpus 78, regression 148), 39/39 standalone-vs-load agreements, 8 manifest states, real 11 unavailable 0'
+PRO_CORPUS='== ggufscan PRODUCTION: scope corpus files 11 scanner_exit 1 admitted NOT-EVALUATED not_admitted NOT-EVALUATED classes clean 7 review 4 flagged 0 incomplete 0 unreadable 0 - no whole-file digest was read in this scope, so this line reports scan classes only and admits nothing; admission is stated only in the manifest-bound scope'
+if [ "$scantools" = 1 ]; then
+  SCANDIR="$(dirname "$T")/build/ggufscan-${TLAB:-gate}"   # derived from the checkout, as the kindcontract row does
+  case "$G9_SCAN_SCOPE" in
+    fixtures)
+      # G9_MOUNT is not set here: scripts/run.sh resolves the configured checkout mount from scripts/local.env.
+      env -u G9_SCAN_CORPUS -u G9_SCAN_MANIFEST -u G9_SCAN_EXPECTATIONS -u G9_MANIFEST_CLASS -u G9_LOAD_CHECK \
+          G9_SCAN_WORK="$SCANDIR" timeout 1800 python3 -I "$T/gguf_scan.py" > "$OUT/G-ggufscan.txt" 2>&1; gs=$?
+      if [ "$gs" = 0 ] && scan_status_pair "$OUT/G-ggufscan.txt" "$REG_FIXTURES" "$PRO_FIXTURES"; then
+        res G.ggufscan.fixtures PASS "$(grep -m1 '^== ggufscan REGRESSION:' "$OUT/G-ggufscan.txt")"
+      else
+        res G.ggufscan.fixtures FAIL "exit $gs, or the run is not the exact two-line status pair for scope fixtures ($OUT/G-ggufscan.txt)"
+      fi
+      ;;
+    corpus-metadata)
+      # Only this scope names an inventory, and it is never defaulted to a staging host path: an unnamed inventory
+      # fails by name instead of quietly checking nothing.
+      if [ -z "${G9_SCAN_INVENTORY:-}" ]; then
+        res G.ggufscan.corpus-metadata FAIL "G9_SCAN_INVENTORY is not set: the metadata scope must name the acquisition inventory (the path to approved.tsv), and no default is assumed"
+      elif [ ! -f "$G9_SCAN_INVENTORY" ]; then
+        res G.ggufscan.corpus-metadata FAIL "G9_SCAN_INVENTORY names a file that is not on disk: $G9_SCAN_INVENTORY"
+      else
+        env -u G9_SCAN_MANIFEST -u G9_SCAN_EXPECTATIONS -u G9_MANIFEST_CLASS -u G9_LOAD_CHECK \
+            G9_SCAN_CORPUS="$G9_SCAN_INVENTORY" G9_SCAN_WORK="$SCANDIR" \
+            timeout 1800 python3 -I "$T/gguf_scan.py" > "$OUT/G-ggufscan-corpus.txt" 2>&1; gc=$?
+        if [ "$gc" = 0 ] && scan_status_pair "$OUT/G-ggufscan-corpus.txt" "$REG_CORPUS" "$PRO_CORPUS"; then
+          res G.ggufscan.corpus-metadata PASS "$(grep -m1 '^== ggufscan REGRESSION:' "$OUT/G-ggufscan-corpus.txt")"
+        else
+          res G.ggufscan.corpus-metadata FAIL "exit $gc, or the run is not the exact two-line status pair for scope corpus ($OUT/G-ggufscan-corpus.txt)"
+        fi
+      fi
+      ;;
+    candidate-nightly|nightly|canonical|corpus+manifest|corpus+manifest+expectations)
+      res G.ggufscan FAIL "G9_SCAN_SCOPE='$G9_SCAN_SCOPE' is refused in the release gate by design: a manifest-bound or canonical-admission scope needs a frozen acquisition record and its own authorization, and this checkout has neither"
+      ;;
+    *)
+      res G.ggufscan FAIL "unknown G9_SCAN_SCOPE '$G9_SCAN_SCOPE': the release gate selects fixtures (default) or corpus-metadata only"
+      ;;
+  esac
+fi
+
 gate() { awk -v n="$1" -v c="$2" '$1 == n { print $c }' "$GATE"; }
 # G9_GATE_PAPER=FILE: the previous release's recorded figures ("name test value": tools = tool-call failures of 287;
 # pp, d0, d1, d3 = tok/s). A check with a figure there does not run the previous image; one without runs it as before.
