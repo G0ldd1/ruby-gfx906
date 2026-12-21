@@ -24,6 +24,10 @@ an inherited environment variable can never rescue a wrong or stale in-tree bind
 expectation, so the hermetic run needs no outside file at all.
 The inventory must also be unambiguous: two rows naming two different files that share one file name are refused, because
 a pinned file is bound by name.
+G9_MANIFEST_CLASS=<candidate|canonical> says what authority the bound manifest has. The default is candidate, which is
+the honest default for a record written by a run and not yet installed under policy: a candidate earns diagnostic counts
+but never numeric admission. Only canonical can produce admitted N, and only when every digest was read and matched and
+the run is clean.
 Run this suite host-side, not inside scripts/run.sh: it calls scripts/run.sh itself to reach the container, so wrapping
 it in a container asks the container to start a container.
 
@@ -31,23 +35,30 @@ Three scopes, and the check total is fixed per scope (EXPECTED_CASES): a total t
 updated is a failure, so a gate row can never silently change what it counts.
     fixtures           no corpus, no manifest                -> 148 checks, the fast per-change row
     corpus             G9_SCAN_CORPUS only                  -> 226 checks, reads only GGUF metadata: seconds
-    corpus + manifest  G9_SCAN_CORPUS and G9_SCAN_MANIFEST  -> 238 checks, the deep nightly row: binding a manifest
+    corpus + manifest  G9_SCAN_CORPUS and G9_SCAN_MANIFEST  -> 259 checks, the deep nightly row: binding a manifest
                                                           makes the scanner hash every file whole, about 190 GB at
                                                           roughly 310 MB/s, so about nine minutes
-    either corpus scope with G9_SCAN_EXPECTATIONS set adds one check -> 227 and 239
+    either corpus scope with G9_SCAN_EXPECTATIONS set adds one check -> 227 and 260
 Every pinned file in CORPUS_EXPECT is bound to its scan class, its exact finding set, its tensor count, the digest of its
 tensor map, and, when a manifest is bound, the whole-file digest it was recorded under. An unexpected verdict, a stale
 finding, a new finding, a shifted table or a different file all turn the row red.
-Two status lines, exactly one of each per run, and they are different claims:
+Status lines, printed in this order, exactly one of each kind per run:
     "== ggufscan REGRESSION: scope <scope> <passed>/<total> cases (pinned corpus P, regression R), ..."
     "== ggufscan PRODUCTION: scope <scope> files N scanner_exit E admitted A not_admitted X classes ..."
+    "== ggufscan DIAGNOSTICS: scope <scope> files N matched_clean M held_findings H ..."
+REGRESSION and PRODUCTION appear in every run; DIAGNOSTICS appears only in a manifest-bound run, where the record makes
+the two counts meaningful. They are different claims and are kept on separate lines on purpose: PRODUCTION is never
+given diagnostic fields, and DIAGNOSTICS never states admission.
 The first is about this suite: how many checks ran, how many passed, and how many of them re-verify the pinned corpus
-rather than the scanner's own logic. The second is about the model files. It states admission only in the manifest-bound
-scope, where every file was digested whole and compared with its pinned record row; in a metadata-only scope the same
-line reads "admitted NOT-EVALUATED not_admitted NOT-EVALUATED", because no whole-file digest was read, and in a run that
-read no pinned file it says so outright. A green regression count never admits a file, and a suite that exits 0 never
-means a file was admitted, so the two lines are printed apart and neither is inferred from the other. admitted plus
-not_admitted always equals files in a scope that states admission.
+rather than the scanner's own logic. The second is about the model files, and it states admission in only one of two
+forms. Numeric admission appears only when the bound manifest is the canonical installed record (G9_MANIFEST_CLASS=
+canonical), every whole-file digest was read and matched this run, and the run is clean; then admitted counts a file only
+if its scan is clean AND its provenance row pinned it. In every other case the same line reads
+"admitted NOT-EVALUATED not_admitted NOT-EVALUATED" and ends with why: no manifest bound, a candidate record, digests
+not read, files not pinned, or failures in the run. The counts that describe what the record did match live on the
+DIAGNOSTICS line instead, so a reader cannot confuse a clean-looking scan with an admitted file. admitted plus
+not_admitted always equals files wherever admission is stated; matched_clean plus held_findings need not equal files,
+and when they do not, a clean file is sitting outside the record - which is what a stale or missing row looks like.
 The scope tokens are exact and distinct: fixtures, corpus, corpus+manifest, corpus+expectations,
 corpus+manifest+expectations. Match a token with a terminator after it; "scope corpus" is a prefix of "scope corpus+manifest".
 Exit 0 only when every case, every agreement and the scope count passed.
@@ -65,8 +76,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCAN = os.path.join(ROOT, "build", "bin", "g9-ggufscan")
 LOAD = os.path.join(ROOT, "build", "bin", "g9-loader-test")
 
-EXPECTED_CASES = {"fixtures": 148, "corpus": 226, "corpus+manifest": 238,
-                  "corpus+expectations": 227, "corpus+manifest+expectations": 239}
+EXPECTED_CASES = {"fixtures": 148, "corpus": 226, "corpus+manifest": 259,
+                  "corpus+expectations": 227, "corpus+manifest+expectations": 260}
 
 SCAN_VERSION = "ruby-ggufscan/1"
 FIND_BL33 = ("syntax: template tokenizer.chat_template: the vendored parser could not read it: "
@@ -722,7 +733,15 @@ def main():
             classes = {}
             for d in docs:
                 classes[d["scan"]] = classes.get(d["scan"], 0) + 1
-            prod = (len(docs), rc, classes, bool(extra))
+            prov = {}
+            for d in docs:
+                key = "pinned" if d["provenance"] == "pinned" else "other"
+                prov[key] = prov.get(key, 0) + 1
+            digest_read = sum(1 for d in docs if d.get("file_sha256") not in ("", "-"))
+            matched_clean = sum(1 for d in docs if d["scan"] == "clean" and d["provenance"] == "pinned")
+            held = sum(1 for d in docs if d["findings"])
+            prod = (len(docs), rc, classes, prov, digest_read, matched_clean, held, bool(extra),
+                    os.environ.get("G9_MANIFEST_CLASS", "candidate"))
             s.ck(rc == CORPUS_EXPECT_EXIT, "corpus: the aggregate exit is what the pinned expectations say",
                  "want %d got %d %s" % (CORPUS_EXPECT_EXIT, rc, err[:200]))
             s.ck(len(docs) == len(paths), "corpus: one answer per file", "%d of %d" % (len(docs), len(paths)))
@@ -750,6 +769,12 @@ def main():
                 s.ck(d["tensor_map_sha256"] == w[2], "corpus tensor map: %s" % nm, "want %s got %s" % (w[2], d["tensor_map_sha256"]))
                 if extra:
                     s.ck(d["file_sha256"] == w[3], "corpus file digest: %s" % nm, "want %s got %s" % (w[3], d["file_sha256"]))
+                    s.ck(d["provenance"] == "pinned", "corpus provenance: %s" % nm,
+                         "provenance=%s; the whole-file digest read this run is %s and the bound record does not pin the "
+                         "file under that digest" % (d["provenance"], d["file_sha256"]))
+                    s.ck((d["verdict"] == "clean") == (d["scan"] == "clean" and d["provenance"] == "pinned"),
+                         "corpus verdict is fused from scan and provenance: %s" % nm,
+                         "scan=%s provenance=%s verdict=%s" % (d["scan"], d["provenance"], d["verdict"]))
             iq1 = [d for d in docs if "IQ1_S" in d["path"]]
             s.ck(iq1 and all(x["complete"] and x["trailing"] == 0 for x in iq1),
                  "corpus: the IQ1_S file is resolved, not indeterminate",
@@ -767,9 +792,6 @@ def main():
                  "%s share %d bytes at %s" % (same, MUSE_ANCHOR[1], MUSE_ANCHOR[0][:16]))
             for k, v in muse.items():
                 s.ck(v[1] > 0 and len(v[0]) == 64, "corpus muse: a digest is bound for %s" % k, str(v))
-            if extra:
-                notpinned = [d["path"] for d in docs if d["provenance"] != "pinned"]
-                s.ck(not notpinned, "corpus: every pinned file matches its manifest row", str(notpinned[:3]))
             if ext:
                 scanned = set(d["path"] for d in docs)
                 unused = sorted(n for p_, n in ext.items() if p_ not in scanned)
@@ -785,21 +807,42 @@ def main():
           % (scope, s.cases - len(s.fails), s.cases, s.by.get("corpus", 0), s.by.get("fixtures", 0),
              s.agree, s.agree + s.agree_fail, s.manifest_states, s.real, s.real_na))
     if prod is not None:
-        nfiles, prc, cls, identity = prod
+        nfiles, prc, cls, prov, digest_read, matched_clean, held, bound, mclass = prod
         def k(name):
             return cls.get(name, 0)
-        if identity:
-            print("== ggufscan PRODUCTION: scope %s files %d scanner_exit %d admitted %d not_admitted %d "
-                  "classes clean %d review %d flagged %d incomplete %d unreadable %d - admission in this line means the "
-                  "whole file was digested this run and matched its pinned record row"
-                  % (scope, nfiles, prc, k("clean"), nfiles - k("clean"), k("clean"), k("review"), k("flagged"),
-                     k("incomplete"), k("unreadable")))
+        if not bound:
+            basis = "no manifest was bound, so no whole-file digest was compared with a record"
+        elif mclass != "canonical":
+            basis = "the bound manifest is a candidate record, not the canonical one installed under policy"
+        elif digest_read != nfiles:
+            basis = "%d of %d whole-file digests were not read" % (nfiles - digest_read, nfiles)
+        elif prov.get("pinned", 0) != nfiles:
+            basis = "%d of %d files are not pinned by the bound record" % (nfiles - prov.get("pinned", 0), nfiles)
+        elif s.fails or s.agree_fail:
+            basis = "this run reported failures, so no file is claimed admitted"
         else:
-            print("== ggufscan PRODUCTION: scope %s files %d scanner_exit %d admitted NOT-EVALUATED "
-                  "not_admitted NOT-EVALUATED classes clean %d review %d flagged %d incomplete %d unreadable %d - no "
-                  "whole-file digest was read in this scope, so this line reports scan classes only and admits nothing; "
-                  "admission is stated only in the manifest-bound scope"
-                  % (scope, nfiles, prc, k("clean"), k("review"), k("flagged"), k("incomplete"), k("unreadable")))
+            basis = ""
+        head = "== ggufscan PRODUCTION: scope %s files %d scanner_exit %d" % (scope, nfiles, prc)
+        cls_txt = (" classes clean %d review %d flagged %d incomplete %d unreadable %d"
+                   % (k("clean"), k("review"), k("flagged"), k("incomplete"), k("unreadable")))
+        admit = "admitted %d not_admitted %d" % (matched_clean, nfiles - matched_clean)
+        na = "admitted NOT-EVALUATED not_admitted NOT-EVALUATED"
+        reason = ("admission in this line counts a file only when its whole-file digest was read and matched its pinned "
+                  "record row this run, so a stale or missing row removes it from admitted")
+        if not bound:
+            print("%s %s%s - no whole-file digest was read in this scope, so this line reports scan classes only and "
+                  "admits nothing; admission is stated only in the manifest-bound scope" % (head, na, cls_txt))
+        elif not basis:
+            print("%s %s%s - %s" % (head, admit, cls_txt, reason))
+        else:
+            print("%s %s%s - %s; not evaluated in this run: %s" % (head, na, cls_txt, reason, basis))
+        if bound:
+            print("== ggufscan DIAGNOSTICS: scope %s files %d matched_clean %d held_findings %d - matched_clean counts a "
+                  "file whose scan is clean and whose whole-file digest the bound record pins; held_findings counts the "
+                  "files the scanner reported at least one finding about. The two do not always sum to files: a clean "
+                  "file the record does not pin is in neither count, which is what a stale or missing record row looks "
+                  "like"
+                  % (scope, nfiles, matched_clean, held))
     else:
         print("== ggufscan PRODUCTION: no pinned file was read in this run, so nothing here says anything about a "
               "model file's standing")
