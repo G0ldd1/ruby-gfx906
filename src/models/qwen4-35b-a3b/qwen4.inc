@@ -382,4 +382,5 @@ __global__ void __launch_bounds__(256) k_moe_route2(const float * __restrict__ l
 
 #include "qwen4_dec.inc"
 #include "qwen4_slots.inc"   // q4-slotsmax: decode_batch B > 1 kernels
+#include "qwen4_r3.inc"      // small-width expert reuse (G9_R3_MOE)
 #include "qwen4_mixn.inc"    // the mixer for 2 .. 8 columns in one launch
