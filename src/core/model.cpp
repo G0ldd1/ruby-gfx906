@@ -19,7 +19,8 @@ V4Layout weight_layout(const TensorInfo & t) {
 
 void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo &)> & is_mat,
                    const std::function<bool(const TensorInfo &)> & skip, bool verbose,
-                   const std::function<TensorSlice(const TensorInfo &)> & slice, int part) {
+                   const std::function<TensorSlice(const TensorInfo &)> & slice, int part,
+                   const std::function<V4Layout(const TensorInfo &)> & layout_fn) {
     auto t0 = std::chrono::steady_clock::now();
     struct Item { const TensorInfo * t; bool mat; V4Layout L; size_t off, bytes; bool deq = false; TensorSlice cut; TensorInfo sh; };
     std::vector<Item> items;
@@ -39,8 +40,8 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         {
         const TensorInfo & t = it.sh;
         if (it.mat) {
-            it.L = weight_layout(t);
-            if (it.cut.dim == 1 && it.cut.full && t.ne[1] > 64) {   // the layout goes by the row count: the whole matrix's
+            it.L = layout_fn ? layout_fn(t) : weight_layout(t);
+            if (!layout_fn && it.cut.dim == 1 && it.cut.full && t.ne[1] > 64) {   // the layout goes by the row count: the whole matrix's
                 const V4Layout F = weight_layout(*it.t);
                 const int64_t nm = t.ne[2] * t.ne[3];
                 it.L = F.r4 ? row4_layout(t.type, t.ne[0], t.ne[1], nm) : F.row ? row_layout(t.type, t.ne[0], t.ne[1], nm) : v4_layout(t.type, t.ne[0], t.ne[1], nm);

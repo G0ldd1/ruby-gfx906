@@ -33,6 +33,13 @@ MemPlan plan_memory(const ModelConfig & mc, size_t weight_bytes, size_t free_byt
         p.state_per_slot = c.gdn_state_bytes();
         p.scratch = (size_t) c.n_vocab * 4 * 2 + (size_t) c.n_ff * 4 * 16 + (size_t) c.n_head * 4 * 65536;
         ctx_train = c.n_ctx_train;
+    } else if (mc.arch == Arch::GLIMMER) {
+        const auto & c = mc.glim;
+        // global layers keep every position; sliding-window layers a window of n_swa + a pass (glimmer.hip)
+        p.kv_per_token = (size_t) (c.n_global() * 2.0 * c.n_head_kv * c.head_dim * eb);
+        p.state_per_slot = (size_t) (c.n_swa_layers() * 2.0 * c.n_head_kv * c.head_dim * eb * (c.n_swa + 1024));
+        p.scratch = (size_t) c.n_vocab * 4 * 24 + (size_t) c.n_ff * 4 * 16 + (size_t) c.n_head * 4 * 65536;
+        ctx_train = c.n_ctx_train;
     } else {
         const auto & c = mc.ink;
         size_t kvt = 0, st = 0;

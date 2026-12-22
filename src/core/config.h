@@ -7,7 +7,7 @@
 
 namespace g9 {
 
-enum class Arch { QWEN35, INKLING, FLINT };
+enum class Arch { QWEN35, INKLING, FLINT, GLIMMER };
 
 // Qwen3.8 dense hybrid (arch "qwen35"): gated-delta-net layers + full attention every N, optional MTP (nextn) blocks.
 // Its MoE variant (arch "qwen35moe", Qwen3.6-35B-A3B): the same blocks, every FFN a routed MoE plus a shared expert.
@@ -101,11 +101,37 @@ struct FlintConfig {
     int n_full() const { int n = 0; for (bool b : is_swa) n += !b; return n; }
 };
 
+// Muse Glimmer 1.5 (arch "muse-glimmer"; llama.cpp src/models/muse-glimmer.cpp): a dense GQA transformer.
+//   x = rms(embd)                                   (no weight, eps)
+//   per layer: a = attn(rms(x) * attn_norm)         (q / k: per-head rms * attn_q_norm / attn_k_norm; RoPE NORM only on
+//                                                    SWA layers, the global ones are NoPE; out = softmax(q k / sqrt(hd)) v
+//                                                    * sigmoid(attn_gate . xn), then attn_output)
+//              x = x + rms(a, 1e-8) * post_attention_norm
+//              f = down(silu(gate . xn2) * (up . xn2)), xn2 = rms(x) * ffn_norm
+//              x = x + rms(f, 1e-8) * post_ffw_norm
+//   logits = softcap * tanh(logit_scale * (output . rms(x) * output_norm) / softcap)
+// is_swa (sliding_window_pattern): a layer sees keys p - n_swa + 1 .. p (llama.cpp LLAMA_SWA_TYPE_STANDARD) and is rotated;
+// the others see 0 .. p, unrotated.
+struct GlimmerConfig {
+    int n_layer = 0, n_embd = 0, n_ff = 0, n_vocab = 0, n_ctx_train = 0;
+    int n_head = 0, n_head_kv = 0, head_dim = 0;
+    int n_swa = 0;                 // sliding window (keys a SWA layer sees, its own position included)
+    std::vector<bool> is_swa;      // per layer
+    float eps = 0;                 // attention.layer_norm_rms_epsilon (embd, attn, q / k, ffn, output norms)
+    float post_eps = 1e-8f;        // post_attention_norm / post_ffw_norm (muse-glimmer.cpp: post_norm_eps)
+    float rope_base = 0, rope_base_swa = 0;
+    float logit_scale = 1.0f, softcap = 0.0f;   // softcap 0: none
+    float attn_scale = 0;          // 1 / sqrt(head_dim)
+    int n_global() const { int n = 0; for (bool s : is_swa) n += s ? 0 : 1; return n; }
+    int n_swa_layers() const { return n_layer - n_global(); }
+};
+
 struct ModelConfig {
     Arch arch;
     QwenConfig qwen;
     InklingConfig ink;
     FlintConfig flint;
+    GlimmerConfig glim;
     std::string summary() const;
 };
 
