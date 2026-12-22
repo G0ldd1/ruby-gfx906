@@ -48,10 +48,13 @@ def check(port):
             url = "data:image/png;base64," + base64.b64encode(png).decode()
             call(route, prompt([{"type": "text", "text": "Describe this image."},
                                 {"type": "image_url", "image_url": {"url": url}}], False), timeout=120)
+    check_kept_prefix = "--forward-n" in sys.argv
+    prefix = "Reply with only OK.\n\n"
     para = "long text used to occupy context and test GPU release after client abort"
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
     try:
-        body = prompt("Reply with only OK.\n\n" + para * 9000 + " a" * 45000, True)
+        long_text = para * 800 if check_kept_prefix else para * 9000 + " a" * 45000
+        body = prompt(prefix + long_text, True)
         conn.request("POST", route, json.dumps(body), {"Content-Type": "application/json"})
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
@@ -71,6 +74,14 @@ def check(port):
             raise RuntimeError("Slot still busy after 20 seconds")
         time.sleep(0.1)
     print("Idle after", round(time.monotonic() - start, 2), "seconds", flush=True)
+    if check_kept_prefix:
+        # Run with G9_PREFILL_N=1 and the default G9_READ_KEEP=1. A shorter
+        # retry shares the cancelled prefix without reading the original tail.
+        result = call(route, prompt(prefix + para * 32, False), timeout=50)
+        reused = result["timings"]["cache_n"]
+        if reused <= 100 or result["usage"]["completion_tokens"] <= 0:
+            raise RuntimeError(f"Cancelled prefix was not resumed: {reused} cached tokens")
+        print("PASS retry reused", reused, "tokens", flush=True)
     result = call(route, prompt("Say OK.", False), timeout=50)
     if not result.get("choices") or result["usage"]["completion_tokens"] <= 0:
         raise RuntimeError("No follow-up generation")
