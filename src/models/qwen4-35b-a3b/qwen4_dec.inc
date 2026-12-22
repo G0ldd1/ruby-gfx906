@@ -97,6 +97,7 @@ static __device__ __forceinline__ void q8_1_store_f(float v, block_q8_1 * __rest
     if (k % 32 == 0) b->ds = make_half2(d, d * sum);
 }
 
+#ifndef Q4_HC_Q8_ONLY   // qwen4_r27.hip shares the Q8 readers and the final quantizer above
 // q8_1 of 8 consecutive values y = elements 8 g .. 8 g + 7 of row (g: the thread's group; the 4 lanes 4 b .. 4 b + 3 of a
 // wave hold block b). q8_1_store's formula (d = amax / 127, q = round(y / d), ds = (d, d sum q)) with 2 + 2 lane
 // shuffles a thread instead of 10 a value (q8_1_store's 5-step butterflies were 2 / 3 of k_q4_hcdown's time).
@@ -857,3 +858,4 @@ __global__ void __launch_bounds__(256) k_q4_router(const float * __restrict__ W,
         if (e < K) { ids[e] = myid; wts[e] = myw / fmaxf(s, 6.103515625e-5f) * scale; }
     }
 }
+#endif // Q4_HC_Q8_ONLY

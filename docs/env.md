@@ -65,6 +65,7 @@ These settings from [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53) and [#5
 | `G9_R9_VER=1` | Changes the gate/up layout for 2–5 verification columns. |
 | `G9_R11_PACK=1` | Repacks supported K-quant experts at load. Packed experts take precedence over R3 and R9. |
 | `G9_R12_DOWN=1` | With `G9_R11_PACK=1`, stages the packed expert down projection for 2–5 columns. Other widths keep the existing path. |
+| `G9_R27_HC=1` | With `G9_R6_HC=1`: the mixer for 1 to 3 columns, partly in assembly. |
 
 Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The older Q6_K fusion changed greedy output and remains disabled even with `G9_Q6_FUSE=1`. The [fixed-layout HIP launch](#q6_k-gate-and-up-projections) is a separate experiment.
 
