@@ -217,3 +217,8 @@ if (G9_GLIMMER_TESTS)
     target_include_directories(test_glimmer_api PRIVATE src/text tools ${LCPP}/vendor)
     set_target_properties(test_glimmer_api PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
+# CPU only, no model: the sampler with penalties on the top logits against the full row
+add_executable(g9-sampler-test EXCLUDE_FROM_ALL tools/g9-sampler-test.cpp src/text/text.cpp)
+target_link_libraries(g9-sampler-test PRIVATE llama-common)
+target_include_directories(g9-sampler-test PRIVATE src/text)
+set_target_properties(g9-sampler-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
