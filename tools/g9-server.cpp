@@ -728,9 +728,9 @@ private:
         const int n = allowed_row(S, row, ki, kv);
         return n ? S.smp->sample_topk(ki.data(), kv.data(), n) : t;
     }
-    // G9_PEN_MTP (default 1): requests with penalties take MTP drafts, checked by the sampler's own draws (mode 2), and
+    // G9_PEN_MTP (default 0): requests with penalties take MTP drafts, checked by the sampler's own draws (mode 2), and
     // read the top logits of a row when they are enough (Sampler::sample_top). 0: plain decode on full rows, as before
-    static bool pen_mtp() { static const bool on = !getenv("G9_PEN_MTP") || atoi(getenv("G9_PEN_MTP")) != 0; return on; }
+    static bool pen_mtp() { static const bool on = getenv("G9_PEN_MTP") && !strcmp(getenv("G9_PEN_MTP"), "1"); return on; }
     // what the sampler reads of rows L[0 .. rows) before it draws: each row's top K (0: the whole row), and the logits its
     // penalties can raise (xi: the window's tokens and the drafts d before the last row)
     struct Top { int K = 0; std::vector<int32_t> ki, xi; std::vector<float> kv; const float * xv = nullptr; };
@@ -999,11 +999,11 @@ private:
         c = c2;
         return l2;
     }
-    // G9_PEN_DRAFT (default 1): with penalties, a draft is the better of the head's two best tokens once penalised by the reply
+    // G9_PEN_DRAFT (default 0): with penalties, a draft is the better of the head's two best tokens once penalised by the reply
     // and the cycle's drafts before it. It only picks drafts: the reply is the same. 0: the head's best token
     static bool pen_drafts(const Slot & S) {
-        if (S.mode != 2 || !S.job->r.sp.penalties() || !S.job->r.sp.pen_last_n) return false;
-        static const bool on = !getenv("G9_PEN_DRAFT") || atoi(getenv("G9_PEN_DRAFT")) != 0;
+        if (!pen_mtp() || S.mode != 2 || !S.job->r.sp.penalties() || !S.job->r.sp.pen_last_n) return false;
+        static const bool on = getenv("G9_PEN_DRAFT") && !strcmp(getenv("G9_PEN_DRAFT"), "1");
         return on;
     }
     // the candidates: the head's two best, and the tokens a penalty can raise
