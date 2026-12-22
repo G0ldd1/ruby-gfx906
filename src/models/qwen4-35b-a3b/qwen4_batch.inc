@@ -39,6 +39,15 @@ __global__ void __launch_bounds__(1024) k_attn_combine_b(AttnBTab tab, const flo
     attn_combine_body<1, 16>(part + b * ps, gate + b * qs, out + b * qs, tab.c[b].nch, n_head, blockIdx.x, blockIdx.y);
 }
 
+// Read all 6..8 chunk counts from the existing table. Keep R8's five-entry
+// kernel argument and the slot-batch combine unchanged.
+__global__ void __launch_bounds__(1024) k_q4_r17_combine_b(AttnBTab tab, const float * part, const float * gate,
+        float * out, block_q8_1 * q, int64_t qs, int64_t ps, int nh) {
+    const int b = blockIdx.z, h = blockIdx.x, by = blockIdx.y;
+    const float v = attn_combine_body<1, 16>(part + b * ps, gate + b * qs, out + b * qs, tab.c[b].nch, nh, h, by);
+    if (threadIdx.x < 64) q8_1_store(v, q, b * qs + h * 256 + by * 64 + threadIdx.x);
+}
+
 const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, int B) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, HW = c.hcw();
@@ -352,7 +361,17 @@ bool Qwen35::q4_attn_cols(int il, int nt, int pbase, bool r8) {
     int ncm = 1;
     for (int b = 0; b < nt; ++b) ncm = std::max(ncm, tab.c[b].nch);
     k_attn_split_b<8><<<dim3(nkv, ncm, nt), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh);
-    if (r8) {
+    // Fuse only the dense combine. Keep the stock prep and QSA routing.
+    const bool r17 = q4_r17_attn && nt >= 6 && nt <= mv_cols_ && !o_.reader && !split_ && !comm_ &&
+        !rs_ && !g_q4_slots && c.n_embd == Q4_E && nh == 16 && nkv == 2 &&
+        M(L(il, "attn_output.weight")).quant();
+    if (r17) {
+        k_q4_r17_combine_b<<<dim3(nh, 4, nt), 1024, 0, st_>>>(tab, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(),
+            (block_q8_1 *) q8_.p, qs, ps, nh);
+        q8_src_ = ao_.as<float>();
+        static const int logged = fprintf(stderr, "qwen4: G9_R17_ATTN=1 dispatched\n");
+        (void) logged;
+    } else if (r8 && nt <= 5) {
         Q4R8Chunks chunks{};
         for (int b = 0; b < nt; ++b) chunks.n[b] = tab.c[b].nch;
         q4_r8_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), q8_.p, nh, chunks, nt, ps);

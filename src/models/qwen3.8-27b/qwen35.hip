@@ -36,6 +36,14 @@
 namespace g9 {
 static void kvh_report();   // qwen4_qsa.inc
 
+static bool q4_opt(const char * name) {
+    const char * v = getenv(name);
+    return v && !strcmp(v, "1");
+}
+static const bool q4_r17_commit = q4_opt("G9_R17_COMMIT");
+static const bool q4_r17_attn = q4_opt("G9_R17_ATTN");
+static const bool q4_r17_kv = q4_opt("G9_R17_KV");
+
 struct block_q8_1 { __half2 ds; int8_t qs[32]; };   // ggml q8_1 (36 bytes)
 static_assert(sizeof(block_q8_1) == 36, "q8_1");
 
@@ -1226,6 +1234,71 @@ __global__ void __launch_bounds__(512) k_gdn_commit(const GdnCommitL * __restric
             for (int i = 0; i < KC - 1; ++i) Lr.conv[pout * half + ch * (KC - 1) + i] = st[i];
         }
     }
+}
+
+// Four independent 32-column blocks per head. The other blocks commit the conv and
+// PLE histories from disjoint buffers on this same stream. No cross-block handoff.
+__global__ void __launch_bounds__(512) k_q4_r17_commit(const GdnCommitL * __restrict__ Ls, int a, int Hk, int H,
+        int C, int64_t qst, int pin, const float * hist, const float * pn, float * ho, int HW, int HN) {
+    constexpr int SV = 128, LPC = 16, RPL = SV / LPC, CPP = 512 / LPC;
+    const int b = blockIdx.x, t = threadIdx.x;
+    if (b == gridDim.x - 1) {   // one block per layer, striping k_ple_hist's channels across layers
+        for (int c = blockIdx.y * 512 + t; c < HW; c += gridDim.y * 512)
+            for (int j = 0; j < HN; ++j) {
+                const int src = a + j;
+                ho[(int64_t) j * HW + c] = src < HN ? hist[(int64_t) src * HW + c] : pn[(int64_t) (src - HN) * HW + c];
+            }
+        return;
+    }
+    const GdnCommitL Lr = Ls[blockIdx.y];
+    if (b >= 4 * H) {   // KC = 4: keep the last three rows of [old window, accepted qkv]
+        const int ch = (b - 4 * H) * 512 + t;
+        if (ch >= C) return;
+        const float * old = Lr.conv + ((int64_t) pin * C + ch) * 3;
+        float * dst = Lr.conv + ((int64_t) (pin ^ (a & 1)) * C + ch) * 3;
+        float tail[3];   // one thread owns ch, including even a when old == dst
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int src = a + j;
+            tail[j] = src < 3 ? old[src] : Lr.qkv[(int64_t) (src - 3) * qst + ch];
+        }
+#pragma unroll
+        for (int j = 0; j < 3; ++j) dst[j] = tail[j];
+        return;
+    }
+    // One chunk of up to 8 rows. Only the state blocks reach this barrier.
+    const int h = b / 4, hk = h % Hk, lc = t % LPC, cb = (b % 4) * CPP, col = cb + t / LPC;
+    __shared__ float lk[8][SV], lv[8][CPP], lg[8][2];
+    float * row = Lr.S + ((int64_t) h * SV + col) * SV;
+    float m[RPL];
+#pragma unroll
+    for (int r = 0; r < RPL; ++r) m[r] = row[r * LPC + lc];
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int i = t + 512 * u;
+        if (i < a * SV) lk[i / SV][i % SV] = Lr.ks[((int64_t) (i / SV) * Hk + hk) * SV + i % SV];
+    }
+    if (t < a * CPP) lv[t / CPP][t % CPP] = Lr.vs[((int64_t) (t / CPP) * H + h) * SV + cb + t % CPP];
+    if (t < 2 * a) lg[t / 2][t % 2] = Lr.gs[((int64_t) (t / 2) * H + h) * 2 + t % 2];
+    __syncthreads();
+    // Pin the contractions of all four passes of k_gdn_commit on gfx906.
+    // In particular delta * k rounds first, then eg * m is fused into it.
+    for (int tk = 0; tk < a; ++tk) {
+        const float eg = expf(lg[tk][0]), be = lg[tk][1];
+        float kr[RPL];
+#pragma unroll
+        for (int r = 0; r < RPL; ++r) kr[r] = lk[tk][r * LPC + lc];
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPL; ++r) kv = fmaf(m[r], kr[r], kv);
+#pragma unroll
+        for (int o = LPC / 2; o > 0; o >>= 1) kv += __shfl_xor(kv, o, 64);
+        const float delta = be * fmaf(-eg, kv, lv[tk][t / LPC]);
+#pragma unroll
+        for (int r = 0; r < RPL; ++r) m[r] = fmaf(eg, m[r], delta * kr[r]);
+    }
+#pragma unroll
+    for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[r];
 }
 
 struct RopeP { float theta_scale; int n_dims; int sec[4]; };
@@ -3140,8 +3213,11 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     }
     // Both trunk and draft used to call qsa_index immediately before layer_attn.
     if (c.qwen4 && idx_on_) qsa_index(il, nt, pbase, r8);
-    if (r8 && nt == 1 && q8_src_ == xn_.as<float>() &&
-        q4_r8_kv(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), st_))
+    if ((r8 && nt == 1 && q8_src_ == xn_.as<float>() &&
+         q4_r8_kv(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), st_)) ||
+        (q4_r17_kv && c.qwen4 && nt >= 2 && nt <= 8 && nt <= mv_cols_ && !o_.reader && !split_ && !comm_ && !rs_ &&
+         !g_q4_slots && !kvh_ && !attn_old_ && E == Q4_E && hd == 256 && c.n_head_kv == 2 && q8_src_ == xn_.as<float>() &&
+         q4_r17_kv_cols(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), nt, st_)))
         mv(L(il, "attn_q.weight"), xn_.as<float>(), E, qg_.as<float>(), nt);
     else
         mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
@@ -4084,15 +4160,33 @@ void Qwen35::commit(int a) {
     const QwenConfig & c = c_;
     if (a < 1 || a > last_n_) throw std::runtime_error("qwen35: commit count");
     const int64_t half = (int64_t) c.conv_dim() * (c.ssm_conv - 1);
+    bool ple_done = false;
     auto run = [&](const DevBuf & cl, int nr) {
         if (nr > 0 && rs_gdn_commit(cl, nr, a)) return;   // rs_gdn.inc (G9_RS_GDN=1)
+        if (q4_r17_commit && nr > 0 && cl.p && !split_ && !comm_ && !rs_ &&
+                !o_.reader && !kvh_ && !g_q4_slots && c.qwen4 && c.ple_layer >= 0 && c.ple_conv > 1 &&
+                c.ple_ngram > 0 && pconv_.p && pn_.p && c.ssm_k_heads > 0 && c.ssm_v_heads > 0 &&
+                c.ssm_state == 128 && c.ssm_conv == 4 && c.key_dim() == (int64_t) c.ssm_k_heads * 128 &&
+                c.conv_dim() == (2ll * c.ssm_k_heads + c.ssm_v_heads) * 128 && a <= 8 && qst_ >= c.conv_dim()) {
+            const int C = c.conv_dim(), HW = c.hcw(), HN = (c.ple_conv - 1) * c.ple_ngram;
+            float * h = pconv_.as<float>();
+            const int nb = 4 * c.ssm_v_heads + (C + 511) / 512 + 1;
+            k_q4_r17_commit<<<dim3(nb, nr), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.ssm_k_heads, c.ssm_v_heads,
+                C, qst_, n_past_ & 1, h + (size_t) pcp_ * HN * HW, pn_.as<float>(), h + (size_t) (pcp_ ^ 1) * HN * HW, HW, HN);
+            G9_CK(hipGetLastError());
+            static const int logged = fprintf(stderr, "qwen4: G9_R17_COMMIT=1 dispatched\n");
+            (void) logged;
+            ple_done = true;
+            return;
+        }
         if (nr > 0)
             k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
                 half, n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_ > 0 ? qst_ : (int64_t) c.conv_dim());
     };
     if (split_) { go_far(); run(alt_cl_, nr_far_); go_home(); }
     run(cl_, nr_home_);
-    if (c.qwen4 && c.ple_layer >= 0) ple_commit(fwd_toks_.data(), a);
+    if (ple_done) ple_advance(fwd_toks_.data(), a);
+    else if (c.qwen4 && c.ple_layer >= 0) ple_commit(fwd_toks_.data(), a);
     dfl_feed(0, a, n_past_);
     n_past_ += a;
     last_n_ = 0;

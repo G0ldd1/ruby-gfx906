@@ -850,6 +850,15 @@ int main(int argc, char ** argv) {
         // G9_MTP_PROF=1: GPU time a cycle by phase (events; every phase ends in its top-k's stream sync):
         // draft body, draft lm_head, draft top-k, verify body, verify lm_head, verify top-k, commit + host
         const bool prof = getenv("G9_MTP_PROF") != nullptr;
+        // Correctness only: fingerprint real MTP verification rows. Mode 2
+        // also verifies a different proposal and discards it before retrying.
+        const char * verify_check = getenv("G9_MTP_VERIFY_CHECK");
+        const bool cancel_verify = verify_check && !strcmp(verify_check, "2");
+        const bool hash_verify = cancel_verify || (verify_check && !strcmp(verify_check, "1"));
+        std::vector<float> verify_row(hash_verify ? V : 0);
+        std::vector<int32_t> trial(cancel_verify ? NM : 0);
+        uint64_t verify_hash = 1469598103934665603ull;
+        int verified_rows = 0, max_width = 0, cancelled = 0, partial = 0, full = 0;
         m.mtp_vocab = ms.vocab;   // reduced draft vocab (first N ids); --draft-vocab, G9_MTP_VOCAB or the head file
         // gap g (--mtp-gap, G9_MTP_GAP or the head file): adaptive depth - draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
         const float gap = ms.gap;
@@ -896,6 +905,24 @@ int main(int argc, char ** argv) {
             dsum += dd;
             in[0] = y;
             for (int k = 0; k < dd; ++k) in[k + 1] = d[k];
+            if (cancel_verify && cancelled < 4) {
+                const int before = m.n_past();
+                std::copy_n(in.begin(), dd + 1, trial.begin());
+                trial[0] = (trial[0] + 1) % V;
+                m.forward_n(trial.data(), dd + 1);
+                int32_t ignored_id; float ignored_value;
+                m.topk_rows(m.logits_n(dd), V, 1, 1, &ignored_id, &ignored_value);
+                m.drop_n();
+                if (m.n_past() != before) throw std::runtime_error("MTP cancellation moved the committed cursor");
+                bool rejected = false;
+                try { m.commit(1); }
+                catch (const std::runtime_error & ex) {
+                    if (strcmp(ex.what(), "qwen35: commit count")) throw;
+                    rejected = true;
+                }
+                if (!rejected) throw std::runtime_error("MTP cancellation left a committable proposal");
+                ++cancelled;
+            }
             pbeg();
             m.forward_n(in.data(), dd + 1);
             pmid();
@@ -903,6 +930,20 @@ int main(int argc, char ** argv) {
             pend(3);
             int a = 0;
             while (a < dd && d[a] == ys[a]) ++a;
+            if (hash_verify) {
+                max_width = std::max(max_width, dd + 1);
+                for (int col = 0; col <= dd; ++col) {
+                    m.row_to_host(m.logits_n(col), verify_row.data());
+                    for (float f : verify_row) {
+                        if (!std::isfinite(f)) throw std::runtime_error("nonfinite MTP verification logit");
+                        uint32_t bits;
+                        memcpy(&bits, &f, sizeof bits);
+                        verify_hash = (verify_hash ^ bits) * 1099511628211ull;
+                    }
+                    ++verified_rows;
+                }
+                if (a < dd) ++partial; else ++full;
+            }
             m.commit(a + 1);
             ctl.seen(md0, md0 >= 0 && md0 == ys[0], ng, a);
             ++cycles; acc_tot += a; ++hist[std::min(a, NM - 1)];
@@ -927,6 +968,9 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "spec: depth 2 in %ld of %ld cycles (adapt %d), draft vocab %d in %ld; lookup (k >= %d) %ld cycles, %ld drafts, %ld accepted (%.1f %%)\n",
                     ctl.n_d2, ctl.n_cyc, (int) ctl.adapt, ctl.vfix > 0 ? ctl.vfix : ctl.vcut, ctl.n_vcut, ctl.ngk, ctl.n_ng, ctl.n_ng_dr, ctl.n_ng_acc, 100.0 * ctl.n_ng_acc / std::max(1L, ctl.n_ng_dr));
         if (gap > 0) fprintf(stderr, "adaptive depth (gap %.2f): %.2f drafts a cycle\n", gap, (double) dsum / std::max(1, cycles));
+        if (hash_verify)
+            fprintf(stderr, "mtp verification: cycles=%d rows=%d width=%d cancelled=%d partial=%d full=%d hash=%016llx\n",
+                    cycles, verified_rows, max_width, cancelled, partial, full, (unsigned long long) verify_hash);
         if (prof) {
             const char * nm[7] = {"draft body", "draft lm_head", "draft top-k", "verify body", "verify lm_head", "verify top-k", "commit + host"};
             double tot = 0;

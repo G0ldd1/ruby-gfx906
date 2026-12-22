@@ -328,10 +328,14 @@ void Qwen35::ple_commit(const int32_t * toks, int a, int col) {
     go_far();
     k_ple_hist<<<(HW + 255) / 256, 256, 0, st_>>>(h + (size_t) pcp_ * HN * HW, pn_.as<float>() + (size_t) col * HW, a, HW, HN, h + (size_t) (pcp_ ^ 1) * HN * HW);
     if (home) go_home();
+    ple_advance(toks, a);
+}
+
+void Qwen35::ple_advance(const int32_t * toks, int a) {
     pcp_ ^= 1;
     for (int i = 0; i < a; ++i) {
         ptok_.erase(ptok_.begin());
-        ptok_.push_back(toks && toks[i] >= 0 ? toks[i] : c.ple_img);
+        ptok_.push_back(toks && toks[i] >= 0 ? toks[i] : c_.ple_img);
     }
 }
 

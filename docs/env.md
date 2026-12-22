@@ -250,6 +250,20 @@ See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
 | `G9_CCACHE` | 1 | build.sh: compile through ccache when the image has it (ruby-dev does); 0: off. Objects are keyed on paths relative to `G9_MOUNT`, so worktrees and fresh checkouts share them (a warm rebuild of a fresh checkout: 14 s instead of ~14 min). Binaries differ from a no-ccache build only in embedded source-path strings (relative); the GPU code is byte-identical. |
 | `G9_CCACHE_DIR` | `~/.cache/ruby-ccache` | The cache directory (`G9_CCACHE_SIZE`, default 20G, caps it). |
 
+## Qwen4 R17 decode paths (experimental)
+
+Each switch uses 1 to opt in. Unsupported shapes and layouts use the existing path.
+Enable only one switch when checking numerical parity.
+
+| Variable | Scope |
+|---|---|
+| G9_R17_COMMIT | One-card recurrent, convolution and PLE commit for 1–8 accepted positions with the supported Qwen4 layout. |
+| G9_R17_KV | One-card paired Q8 K/V projection for 2–8 columns with the supported matrix layout. |
+| G9_R17_ATTN | One-card dense attention combine and output quantization for 6–8 columns with f16 KV. QSA selection and R8 are independent. |
+
+The R17 HC path is disabled because its workgroups can wait without a bound
+for other workgroups on the same grid.
+
 ## Kept only for A/B tests
 
 These select an older or alternative path that measured slower or equal. They stay so a regression can be bisected without a rebuild:

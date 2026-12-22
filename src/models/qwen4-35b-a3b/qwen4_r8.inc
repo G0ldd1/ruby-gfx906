@@ -12,6 +12,31 @@ static bool q4_r8_kv(const DevMat & k, const DevMat & v, const void * xq, float 
            mv_q8_pair(k, xq, ko, v, xq, vo, st);
 }
 
+// Four equal jobs, one per half of K and V. Only bound the grid by the
+// view: keep N=512 as the output stride and the tune key. At the default
+// wave target both 8 and 4 row groups give S=8 before the same override.
+// Q8 fastn and quad both use Fast<Q8_0>::block, including at NT=2..4.
+static bool q4_r17_kv_cols(const DevMat & k, const DevMat & v, const void * xq, float * ko, float * vo, int nt, hipStream_t st) {
+    static const bool custom_waves = getenv("G9_WAVES") != nullptr;
+    auto ok = [](const V4Layout & a) {
+        return a.type == GGML_TYPE_Q8_0 && !a.row && a.K == Q4_E && a.N == 512 && a.n_rg == 8 &&
+               a.cut == 1 && a.n_mat == 1 && a.nsb_full == Q4_E / 64 && a.rem == 0;
+    };
+    if (custom_waves || !ok(k.L) || !ok(v.L)) return false;
+    DevMat kl = k, vl = v;
+    kl.L.n_rg = vl.L.n_rg = 4;
+    DevMat kh = kl, vh = vl;
+    kh.d += 4 * kl.L.rg_bytes;
+    vh.d += 4 * vl.L.rg_bytes;
+    const DevMat * jobs[] = {&kl, &kh, &vl, &vh};
+    const void * inputs[] = {xq, xq, xq, xq};
+    float * outputs[] = {ko, ko + 256, vo, vo + 256};
+    if (!mv_q8_quad(jobs, inputs, outputs, st, nullptr, nt)) return false;
+    static const int logged = fprintf(stderr, "qwen4: G9_R17_KV=1 dispatched\n");
+    (void) logged;
+    return true;
+}
+
 struct Q4R8Index {
     const float * kr;
     __half * ik;
