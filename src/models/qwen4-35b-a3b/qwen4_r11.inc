@@ -207,7 +207,7 @@ __global__ void __launch_bounds__(512) k_q4_r11_gu(const uint8_t * __restrict__ 
 
 // One column stages the nine rows linearly as in k_q4_down. R3 uses
 // (nt, 32) and lets each wave stage its own 16 q8_1 blocks.
-template <ggml_type T, bool Cached>
+template <ggml_type T, bool Cached, bool Stage = false>
 __global__ void __launch_bounds__(576) k_q4_r11_down(const uint8_t * __restrict__ Wd, size_t mat_bytes, size_t rg_bytes,
         const int * __restrict__ ids, const float * __restrict__ wts, const float * __restrict__ sg,
         const block_q8_1 * __restrict__ hq, const uint8_t * __restrict__ Sd, size_t srg_bytes,
@@ -222,7 +222,19 @@ __global__ void __launch_bounds__(576) k_q4_r11_down(const uint8_t * __restrict_
     const int e = k < 8 ? __builtin_amdgcn_readfirstlane(ids[8 * t + k]) : 0;
     if constexpr (Cached) {
         const int * src = (const int *) (k < 8 ? hq + (8 * t + k) * NB : shq + t * NB);
-        for (int i = lane; i < NB * 9; i += 64) yb[i] = src[i];
+        if constexpr (Stage) {
+            // Three independent loads under one lane mask. Each wave owns one row.
+            constexpr int span = 48;
+            static_assert(NB * 9 == 3 * span, "R12 activation row");
+            if (lane < span) {
+                const int a = src[lane], b = src[lane + span], c = src[lane + 2 * span];
+                yb[lane] = a;
+                yb[lane + span] = b;
+                yb[lane + 2 * span] = c;
+            }
+        } else {
+            for (int i = lane; i < NB * 9; i += 64) yb[i] = src[i];
+        }
     } else {
         const int * s0 = (const int *) hq, * s1 = (const int *) shq;
         for (int i = tid; i < 9 * NB * 9; i += 576)
@@ -277,6 +289,13 @@ static void q4_r11_moe(int nt, const DevMat & Wg, const DevMat & Wu, const DevMa
     auto * dn = Wd.L.type == GGML_TYPE_Q5_K ? k_q4_r11_down<GGML_TYPE_Q5_K, Cached> : k_q4_r11_down<GGML_TYPE_Q6_K, Cached>;
     const dim3 gg = Cached ? dim3(nt, 9, 512 / 64) : dim3(512 / 64, 9);
     const dim3 gd = Cached ? dim3(nt, Q4_E / 64) : dim3(Q4_E / 64, 1);
+    if constexpr (Cached) {
+        static const bool stage = getenv("G9_R12_DOWN") && !strcmp(getenv("G9_R12_DOWN"), "1");
+        if (stage && nt >= 2 && nt <= 5)
+            dn = Wd.L.type == GGML_TYPE_Q5_K ? k_q4_r11_down<GGML_TYPE_Q5_K, true, true> :
+                                               k_q4_r11_down<GGML_TYPE_Q6_K, true, true>;
+    }
+    // G9_R12_Q6_GU is dormant: Q6_K gate/up stays on the 2.2.1 stock expert path.
     gu<<<gg, 512, 0, st>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, y,
                             Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, hq, shq);
     dn<<<gd, 576, 0, st>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg, hq,
