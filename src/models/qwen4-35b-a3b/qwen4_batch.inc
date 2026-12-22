@@ -22,7 +22,7 @@ __global__ void k_attn_prep_b(AttnBTab tab, const float * __restrict__ qg, const
     attn_prep_body(qg, kin, vin, qn, kn, qout, gate, tab.c[b].kc - back, tab.c[b].vc - back, n_head, n_head_kv, hd, eps, rp, p, p, p, p, q8, nullptr);
 }
 
-template <int G, bool Q8 = false>
+template <int G, bool Q8 = false, bool UnrollQ = false>
 __global__ void __launch_bounds__(256) k_attn_split_b(AttnBTab tab, const float * __restrict__ q, float * __restrict__ part,
         int64_t qs, int64_t ps, int n_head_kv, float scale, int n_head) {
     const int b = blockIdx.z, ch = blockIdx.y;
@@ -30,7 +30,7 @@ __global__ void __launch_bounds__(256) k_attn_split_b(AttnBTab tab, const float 
     if (ch >= c.nch) return;
     if constexpr (Q8) attn_split_q8_body<G>(q + b * qs, (const uint8_t *)c.K, (const uint8_t *)c.V, part + b * ps,
                                                 c.n_kv, n_head_kv, c.CH, scale, n_head, c.nch);
-    else attn_split_body<G>(q + b * qs, c.K, c.V, part + b * ps, c.n_kv, n_head_kv, c.CH, scale, n_head, blockIdx.x, ch, c.nch);
+    else attn_split_body<G, UnrollQ>(q + b * qs, c.K, c.V, part + b * ps, c.n_kv, n_head_kv, c.CH, scale, n_head, blockIdx.x, ch, c.nch);
 }
 
 __global__ void __launch_bounds__(1024) k_attn_combine_b(AttnBTab tab, const float * __restrict__ part, const float * __restrict__ gate,
@@ -327,7 +327,7 @@ bool Qwen35::q4_attn_dense_b(int il, const int * slots, int B, const int *offset
     const int64_t qs = (int64_t) nh * hd, ps = (int64_t) attn_nch() * nh * (hd + 2);
     k_attn_prep_b<<<dim3(nh + nkv, B), hd, (hd + 8) * 4, st_>>>(tab, qg_.as<float>(), kk_.as<float>(), vv_.as<float>(), Vv(L(il, "attn_q_norm.weight")),
         Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), nh, nkv, hd, c.eps, rp, kvq8_ ? 1 : 0);
-    auto split = kvq8_ ? k_attn_split_b<8, true> : k_attn_split_b<8>;
+    auto split = kvq8_ ? k_attn_split_b<8, true> : q4_r13_attn ? k_attn_split_b<8, false, true> : k_attn_split_b<8>;
     split<<<dim3(nkv, ncm, B), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh);
     k_attn_combine_b<<<dim3(nh, 4, B), 1024, 0, st_>>>(tab, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), qs, ps, nh);
     return true;
@@ -351,7 +351,8 @@ bool Qwen35::q4_attn_cols(int il, int nt, int pbase, bool r8) {
     const int64_t qs = (int64_t) nh * hd, ps = (int64_t) attn_nch() * nh * (hd + 2);
     int ncm = 1;
     for (int b = 0; b < nt; ++b) ncm = std::max(ncm, tab.c[b].nch);
-    k_attn_split_b<8><<<dim3(nkv, ncm, nt), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh);
+    auto split = q4_r13_attn ? k_attn_split_b<8, false, true> : k_attn_split_b<8>;
+    split<<<dim3(nkv, ncm, nt), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh);
     if (r8) {
         Q4R8Chunks chunks{};
         for (int b = 0; b < nt; ++b) chunks.n[b] = tab.c[b].nch;
