@@ -4,6 +4,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <deque>
+#include <unordered_map>
 #include <vector>
 #include <cstdint>
 
@@ -100,12 +102,15 @@ public:
     int topk_needed() const { return k_need_; }
     int32_t sample_topk(const int32_t * ids, const float * vals, int k);
     // The same with penalties. topk_try(rows): how many of each row's largest logits to fetch (rows x K <= 512, the GPU
-    // top-k's limit; without penalties topk_needed(); 0: the full row). topk_exact: whether those k (largest first) hold
-    // every token the chain can keep, so sample_topk gives sample's token. Penalties that only lower logits leave an
-    // unlisted token at most at vals[k - 1]; when the penalised list has enough tokens above that, none is missing.
-    // false: sample() on the full row. It draws nothing.
+    // top-k's limit; without penalties topk_needed(); 0: the full row). sample_top: the token, when those k (largest first)
+    // are enough to give sample's; false: sample() on the full row, nothing was drawn. A token that is not listed must
+    // keep a logit of at most vals[k - 1]: when the penalised list has enough tokens above that, none is missing.
+    // Penalties that raise logits (negative ones) only do it to the window's tokens: pen_ids gives them, with next's (the
+    // drafts before the row), and their logits come along as xi / xv. Empty when no logit can go up; false: more than max.
     int topk_try(int rows) const;
-    bool topk_exact(const int32_t * ids, const float * vals, int k);
+    bool pen_ids(const int32_t * next, int n, int max, std::vector<int32_t> & ids) const;
+    bool sample_top(const int32_t * ids, const float * vals, int k, const int32_t * xi, const float * xv, int nx, int32_t & tok);
+    int pen_count(int32_t tok) const { const auto it = win_n_.find(tok); return it == win_n_.end() ? 0 : it->second; }   // in the window
     static bool pen_once();   // G9_PEN_ONCE
     void accept(int32_t tok);
     // Sampled tokens (temp > 0) come from a counter draw: u from (seed, the reply's token index, the attempt at that
@@ -136,8 +141,13 @@ private:
     std::vector<uint8_t> cand_;              // llama_token_data[n_vocab]
     int n_vocab_;
     int k_need_ = 0;
-    int pen_need_ = 0;   // penalties that only lower logits: how many tokens the rest of the chain needs (0: all of them)
-    std::vector<float> pen_v_;
+    int pen_need_ = 0;     // with penalties: how many tokens the rest of the chain needs (0: all of them)
+    bool raise_ = false;   // a penalty can raise a logit
+    size_t win_max_ = 0;   // the penalties' window, as the chain's own: its tokens in order, and how often each
+    std::deque<int32_t> win_;
+    std::unordered_map<int32_t, int> win_n_;
+    std::vector<int32_t> top_i_;
+    std::vector<float> top_v_, pen_v_;
     bool pen_ = false;   // penalties in the chain: accept() feeds it the reply's tokens
     bool ctr_ = false;   // temp > 0: the counter draw ends the chain (no llama dist sampler)
     uint64_t seed_ = 0;

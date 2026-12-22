@@ -701,9 +701,25 @@ private:
         return n ? S.smp->sample_topk(ki.data(), kv.data(), n) : t;
     }
     // G9_PEN_MTP (default 1): requests with penalties take MTP drafts, checked by the sampler's own draws (mode 2), and
-    // read the top logits of a row when they are enough (Sampler::topk_exact). 0: plain decode on full rows, as before
+    // read the top logits of a row when they are enough (Sampler::sample_top). 0: plain decode on full rows, as before
     static bool pen_mtp() { static const bool on = !getenv("G9_PEN_MTP") || atoi(getenv("G9_PEN_MTP")) != 0; return on; }
-    int32_t sample_row(Slot & S, const float * row) {   // the sampler on the whole row
+    // what the sampler reads of rows L[0 .. rows) before it draws: each row's top K (0: the whole row), and the logits its
+    // penalties can raise (xi: the window's tokens and the drafts d before the last row)
+    struct Top { int K = 0; std::vector<int32_t> ki, xi; std::vector<float> kv; const float * xv = nullptr; };
+    Top top_rows(Slot & S, const float * L, int rows, const int32_t * d) {
+        Top t;
+        const int V = m_->n_vocab(), K = pen_mtp() ? S.smp->topk_try(rows) : S.smp->topk_needed();
+        if (!K || !S.smp->pen_ids(d, rows - 1, Qwen35::GATHER, t.xi)) return t;
+        t.ki.resize((size_t) rows * K); t.kv.resize((size_t) rows * K);   // before the gather, which reads its ids later
+        if (!t.xi.empty() && !(t.xv = m_->gather_rows(L, V, rows, t.xi.data(), (int) t.xi.size()))) return t;
+        m_->topk_rows(L, V, rows, K, t.ki.data(), t.kv.data());
+        t.K = K;
+        return t;
+    }
+    int32_t draw(Slot & S, const Top & t, int r, const float * row) {   // the sampler's token for row r
+        const size_t K = t.K, n = t.xi.size();
+        int32_t tok;
+        if (K && S.smp->sample_top(&t.ki[r * K], &t.kv[r * K], t.K, t.xi.data(), t.xv + r * n, (int) n, tok)) return tok;
         std::vector<float> lg(m_->n_vocab());
         m_->row_to_host(row, lg.data());
         return S.smp->sample(lg.data());
@@ -712,16 +728,7 @@ private:
     int32_t pick(Slot & S, const float * row) {
         Qwen35 & m = *m_;
         if (S.mode == 1) { int32_t y; float v; m.topk_rows(row, 0, 1, 1, &y, &v); y = constrain(S, y, row); S.smp->accept(y); return y; }   // greedy, as the MTP verify
-        const int K = pen_mtp() ? S.smp->topk_try(1) : S.smp->topk_needed();
-        int32_t t;
-        bool full = K == 0;
-        if (K) {
-            std::vector<int32_t> ki(K); std::vector<float> kv(K);
-            m.topk_rows(row, 0, 1, K, ki.data(), kv.data());
-            full = !S.smp->topk_exact(ki.data(), kv.data(), K);
-            if (!full) t = S.smp->sample_topk(ki.data(), kv.data(), K);
-        }
-        if (full) t = sample_row(S, row);
+        int32_t t = draw(S, top_rows(S, row, 1, nullptr), 0, row);
         t = constrain(S, t, row);
         S.smp->accept(t);
         return t;
@@ -967,39 +974,31 @@ private:
         static const bool on = !getenv("G9_PEN_DRAFT") || atoi(getenv("G9_PEN_DRAFT")) != 0;
         return on;
     }
-    // Top two keep the head's mapped result path. Only the proposal changes, never the sampler.
+    // the candidates: the head's two best, and the tokens a penalty can raise
     bool pen_draft(const Slot & S, const float * lg, std::vector<int32_t> & d, int k, float gap) {
         const auto & p = S.job->r.sp;
         const int nv = m_->mtp_nlog();
-        int32_t id[2]; float v[2];
-        m_->topk_rows(lg, 0, 1, nv == 1 ? 1 : 2, id, v, nv);
-        d[k] = id[0];
-        if (nv == 1 || !std::isfinite(v[0]) || !std::isfinite(v[1])) return gap <= 0;
-        // Newest first: earlier drafts, pending y, then the reply suffix of cur. n_gen includes a forced think close.
-        const int copies = Sampler::pen_once() ? 1 : 2, window = p.pen_window();
-        int count[2]{}, used = 0;
-        for (int i = 0; i < k + S.job->out.n_gen && used < window; ++i) {
-            const int32_t t = i < k ? d[k - 1 - i] : i == k ? S.y : S.cur[S.cur.size() - (i - k)];
-            const int n = std::min(copies, window - used);
-            if (t == id[0]) count[0] += n;
-            if (t == id[1]) count[1] += n;
-            used += n;
+        std::vector<int32_t> id;
+        bool bound = S.smp->pen_ids(d.data(), k, Qwen35::GATHER, id);   // every token that can go up is here
+        id.erase(std::remove_if(id.begin(), id.end(), [&](int32_t t) { return t >= nv; }), id.end());
+        const float * xv = id.empty() ? nullptr : m_->gather_rows(lg, 0, 1, id.data(), (int) id.size());
+        int32_t t2[2]; float v2[2];
+        m_->topk_rows(lg, 0, 1, nv == 1 ? 1 : 2, t2, v2, nv);
+        d[k] = t2[0];
+        if (nv == 1 || !std::isfinite(v2[0]) || !std::isfinite(v2[1])) return gap <= 0;
+        if (!id.empty() && !xv) bound = false;
+        std::vector<float> v;
+        if (xv) v.assign(xv, xv + id.size()); else id.clear();
+        for (int i = 0; i < 2; ++i) if (std::find(id.begin(), id.end(), t2[i]) == id.end()) { id.push_back(t2[i]); v.push_back(v2[i]); }
+        float best = -INFINITY, runner = v2[1];   // no token left out is above the head's second
+        for (size_t i = 0; i < id.size(); ++i) {
+            const int n = S.smp->pen_count(id[i]) + (int) std::count(d.begin(), d.begin() + k, id[i]);
+            float x = v[i];
+            if (n) x = (x <= 0 ? x * p.rep_pen : x / p.rep_pen) - (float(n) * p.freq_pen + p.pres_pen);
+            if (x > best || (x == best && id[i] < d[k])) { runner = std::max(runner, best); best = x; d[k] = id[i]; }
+            else runner = std::max(runner, x);
         }
-        auto score = [&](float x, int n) {
-            if (!n) return x;
-            return (x <= 0 ? x * p.rep_pen : x / p.rep_pen) - (float(n) * p.freq_pen + p.pres_pen);
-        };
-        const float a = score(v[0], count[0]), b = score(v[1], count[1]);
-        if (b > a || (b == a && id[1] < id[0])) d[k] = id[1];
-        if (gap <= 0) return true;
-        // Bound omitted competitors by raw #2, also allowing the strongest possible bonus on the remaining counts.
-        float runner = std::min(a, b);
-        if (nv > 2) {
-            runner = std::max(runner, v[1]);
-            const int left = used - count[0] - count[1];
-            if (left && !p.pen_lowers()) runner = std::max(runner, score(v[1], p.freq_pen < 0 ? left : 1));
-        }
-        return std::max(a, b) - runner >= gap;
+        return gap <= 0 || (bound && best - runner >= gap);
     }
     // one MTP cycle for slot s (greedy: mode 1, sampled: mode 2), the only active slot
     void mtp_cycle(int s) {
@@ -1168,17 +1167,11 @@ private:
             nxt = a < D ? ys[a] : constrain(S, ys[D], L + (size_t) D * V);
             S.smp->accept(nxt);
         } else {   // sampled MTP: draft k kept only when it is the sampler's own draw at that index (as plain decode)
-            const int K = S.smp->topk_try(D + 1);
-            std::vector<int32_t> ki((size_t) (D + 1) * K);
-            std::vector<float> kv((size_t) (D + 1) * K);
             const float * L = L0;
-            if (K) m.topk_rows(L, V, D + 1, K, ki.data(), kv.data());
+            const Top top = top_rows(S, L, D + 1, d.data());
             auto target = [&](int r) {
                 const float * row = L + (size_t) r * V;
-                const int32_t * ri = ki.data() + (size_t) r * K;
-                const float * rv = kv.data() + (size_t) r * K;
-                const bool top = K && S.smp->topk_exact(ri, rv, K);   // after the accepted drafts before it
-                return constrain(S, top ? S.smp->sample_topk(ri, rv, K) : sample_row(S, row), row);
+                return constrain(S, draw(S, top, r, row), row);
             };
             // emitted before the next column is drawn: wrap_think keeps this sampler, which must hold the reply's tokens only
             for (; a <= D; ++a) {

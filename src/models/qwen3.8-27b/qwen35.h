@@ -141,6 +141,10 @@ public:
     float * hcat() { return hcat_.as<float>(); }    // NMAX device rows for the caller to assemble pairs in
     // the K largest of each of nrows device rows (stride floats apart), nrows * K <= 512; ids / vals [row][K]
     void topk_rows(const float * src, int64_t stride, int nrows, int K, int32_t * ids, float * vals, int nv = 0);   // nv: logits a row (0: n_vocab)
+    // the logits ids[0 .. n) of the same rows, [row][n], queued: read them after the next topk_rows, which synchronises, and
+    // before the next gather_rows. null: not here (row split, more than GATHER ids)
+    static constexpr int GATHER = 2048;
+    const float * gather_rows(const float * src, int64_t stride, int nrows, const int32_t * ids, int n);
 
     // ---- batched prefill (ruby): n tokens at n_past .. n_past + n - 1, committed, in chunks of pchunk() tokens
     // (GEMM matmuls). mtp_pairs: also run the MTP head over the (h_{j-1}, x_j) pairs (its KV cache) and leave the
@@ -317,6 +321,7 @@ private:
     DevBuf tkv_, tki_;                     // top-K: per-block candidates (topk_to_host)
     float * tk_mapped_ = nullptr;          // device alias of tk_host_ for small synchronous results
     float * tk_host_ = nullptr;            // pinned: K values then K ids
+    float * ga_mapped_ = nullptr, * ga_host_ = nullptr;   // gather_rows: GATHER ids, then NMAX rows of values
     DevBuf attn_part_;                     // split-K attention partials (k_attn_split)
     bool attn_old_ = false;                // G9_ATTN_OLD=1: the one-block-a-head kernel
     bool kvq8_ = false;                    // q8_0 KV rows (QwenOptions::kv_q8)
