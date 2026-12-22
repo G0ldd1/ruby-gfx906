@@ -15,6 +15,11 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
+CHAT_TIMEOUT = 120
+# A cold CPU image encode can spend about 100 seconds before prefill.
+IMAGE_TIMEOUT = 300
+
+
 def require(condition, detail):
     if not condition:
         raise AssertionError(detail)
@@ -25,7 +30,7 @@ def user(content):
 
 
 def run(port, model, expect_dflash):
-    def request(path, body=None, timeout=120):
+    def request(path, body=None, timeout=CHAT_TIMEOUT):
         req = Request(f"http://127.0.0.1:{port}{path}")
         if body is not None:
             req = Request(req.full_url, json.dumps(body).encode(),
@@ -41,11 +46,11 @@ def run(port, model, expect_dflash):
         require(len(slots) == 1, f"expected one slot, got {slots!r}")
         return slots[0]
 
-    def chat(messages, max_tokens=64, thinking=False, **options):
+    def chat(messages, max_tokens=64, thinking=False, *, timeout=CHAT_TIMEOUT, **options):
         reply = json.loads(request("/v1/chat/completions", {
             "model": model, "messages": messages, "temperature": 0,
             "max_tokens": max_tokens, "enable_thinking": thinking, **options,
-        }))
+        }, timeout=timeout))
         require(reply["object"] == "chat.completion" and reply["model"] == model
                 and reply["id"].startswith("chatcmpl-"), f"bad completion envelope: {reply!r}")
         choice, = reply["choices"]
@@ -152,7 +157,7 @@ def run(port, model, expect_dflash):
     choice, reply = chat([user([
         {"type": "image_url", "image_url": {"url": url}},
         {"type": "text", "text": "What color is the circle in the upper left? Reply with only the color."},
-    ])])
+    ])], timeout=IMAGE_TIMEOUT)
     text = text_reply(choice)
     require(text.strip().rstrip(".").casefold() == "red", f"unexpected image answer: {text!r}")
     require(reply["timings"].get("image_rows", 0) > 0, f"no image rows: {reply['timings']!r}")
