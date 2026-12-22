@@ -436,6 +436,7 @@ private:
     std::vector<int64_t> ple_all_;                               // ngram - 1 history tokens + the ple_n_ pending ones
     int ple_n_ = 0;
     void ple_apply(int nt, const int * slots = nullptr);         // pemb_ -> hres_ (gate, dilated causal conv); slots: decode_batch columns
+    void ple_advance(const int32_t * toks, int a);   // host half selector and token history after queuing the device copy
     void ple_commit(const int32_t * toks, int a, int col = 0);   // conv history + token history after a committed tokens (pn_ from column col)
     const float * q4_prefill_image(const float * embd, int nx, int ny, bool mtp_pairs);
     void q4_record_pool_positions(int pbase, int nt);

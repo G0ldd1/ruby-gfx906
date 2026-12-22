@@ -247,6 +247,14 @@ See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
 | `G9_CCACHE` | 1 | build.sh: compile through ccache when the image has it (ruby-dev does); 0: off. Objects are keyed on paths relative to `G9_MOUNT`, so worktrees and fresh checkouts share them (a warm rebuild of a fresh checkout: 14 s instead of ~14 min). Binaries differ from a no-ccache build only in embedded source-path strings (relative); the GPU code is byte-identical. |
 | `G9_CCACHE_DIR` | `~/.cache/ruby-ccache` | The cache directory (`G9_CCACHE_SIZE`, default 20G, caps it). |
 
+## Qwen4 decode paths (opt-in)
+
+All off by default and read once. `1` turns a path on; every other value leaves it off. The output is bit-identical with and without them. One card; they build on `G9_R11_PACK`, `G9_R8_FUSE` and `G9_R6_HC`, and fall back to the default path where they do not apply.
+
+| Variable | What it does | Needs |
+|---|---|---|
+| `G9_R17_HC`, `_COMMIT`, `_KV`, `_ATTN` | Fewer launches per MTP cycle: HC norm with the down projection, commit in one launch, K and V together, attention index with the output quantization. | `G9_R6_HC` for `HC`, `G9_R8_FUSE` for `ATTN` |
+
 ## Kept only for A/B tests
 
 These select an older or alternative path that measured slower or equal. They stay so a regression can be bisected without a rebuild:
