@@ -134,7 +134,8 @@ def main():
     base_digest = sha256(a.base)
     gm = gguf_head(a.model_abs)
     if gm["vocab_size"] != g["n_vocab"]:
-        sys.exit(f"kldrecord: base vocab {g['n_vocab']} does not belong to model {a.model_abs} (vocab {gm['vocab_size']})")
+        sys.exit(f"kldrecord: base vocab {g['n_vocab']} does not belong to model {a.model_abs} "
+                 f"(logical vocab {gm['vocab_size']}, storage {gm.get('vocab_storage')})")
     model_digest = "" if a.no_model_hash else sha256(a.model_abs)
 
     prov = parse_prov(a.prov) if a.prov and os.path.isfile(a.prov) else {}
@@ -181,6 +182,7 @@ def main():
              policy="managed", base_file=os.path.basename(a.base), base_bytes=real, base_sha256=base_digest, **g,
              model_id=a.model_id, model_file=os.path.basename(a.model_abs),
              model_arch=gm["arch"], model_vocab=gm["vocab_size"], model_vocab_source=gm["vocab_source"],
+             model_vocab_storage=gm.get("vocab_storage"),
              model_block_count=gm["n_block"], model_sha256=model_digest,
              reference=ref_label, reference_commit=rec["reference_commits"][ref_label],
              reference_binary_rel=os.path.relpath(rb, a.ref_root) if rb else "",

@@ -93,7 +93,11 @@ def read_gguf_head(path, errs):
                 errs.append("model is not a GGUF file")
                 return None
             ver = struct.unpack("<I", rd(f, 4, "GGUF version", errs) or b"\0\0\0\0")[0]
-            rd(f, 8, "tensor counts", errs)
+            raw_nt = rd(f, 8, "tensor counts", errs)
+            n_tensors = struct.unpack("<Q", raw_nt)[0] if raw_nt else 0
+            if n_tensors > (1 << 20):
+                errs.append(f"GGUF tensor count {n_tensors} is implausible")
+                return None
             raw = rd(f, 8, "metadata count", errs)
             if raw is None:
                 return None
@@ -111,6 +115,38 @@ def read_gguf_head(path, errs):
                     return None
                 b = rd(f, ln, "string body", errs)
                 return None if b is None else b.decode("utf-8", "replace")
+
+            def vocab_tensor_heights(pos):
+                """Rows of output.weight and token_embd.weight, read from the tensor-info
+                section reached at byte offset pos. Used only when a model declares a padded
+                vocabulary, where the declared key is a storage height and must agree with the
+                tensors actually reserved."""
+                heights = {}
+                f.seek(pos)
+                for _ in range(n_tensors):
+                    nm = rstr()
+                    if nm is None:
+                        return None
+                    db = rd(f, 4, f"n_dims for tensor {nm}", errs)
+                    if db is None:
+                        return None
+                    nd = struct.unpack("<I", db)[0]
+                    if nd > 16:
+                        errs.append(f"implausible n_dims {nd} for tensor {nm}")
+                        return None
+                    dims = []
+                    for _d in range(nd):
+                        rb = rd(f, 8, f"a dimension of tensor {nm}", errs)
+                        if rb is None:
+                            return None
+                        dims.append(struct.unpack("<Q", rb)[0])
+                    if rd(f, 4, f"type for tensor {nm}", errs) is None:
+                        return None
+                    if rd(f, 8, f"offset for tensor {nm}", errs) is None:
+                        return None
+                    if nm in ("output.weight", "token_embd.weight") and dims:
+                        heights[nm] = dims[-1]
+                return heights
 
             out = {}
             for _ in range(n_kv):
@@ -152,11 +188,48 @@ def read_gguf_head(path, errs):
                 else:
                     errs.append(f"unknown metadata type {t} in {k}")
                     return None
+            tensor_info_pos = f.tell()
             arch = out.get("general.architecture")
             if not isinstance(arch, str) or not arch.strip():
                 errs.append("general.architecture missing or empty")
                 return None
             vocab, src = out.get(f"{arch}.vocab_size"), f"{arch}.vocab_size"
+            storage = vocab if isinstance(vocab, int) else None
+            # A declared model may pad its embedding and output tensors past the logical
+            # vocabulary. The declared key is then the storage height, not the number of
+            # classes a comparison is defined over: only the unpadded key is logical.
+            if isinstance(vocab, int):
+                unpadded = out.get(f"{arch}.vocab_size_unpadded")
+                if isinstance(unpadded, int):
+                    if unpadded < 1:
+                        errs.append(f"{arch}.vocab_size_unpadded {unpadded} is not positive")
+                        return None
+                    if unpadded > vocab:
+                        errs.append(f"{arch}.vocab_size_unpadded {unpadded} exceeds declared "
+                                    f"{arch}.vocab_size {vocab}")
+                        return None
+                    if unpadded != vocab:
+                        toks = out.get("tokenizer.ggml.tokens")
+                        if not (isinstance(toks, tuple) and toks[2]):
+                            errs.append(f"{arch}: padded vocabulary but no string token table to corroborate it")
+                            return None
+                        heights = vocab_tensor_heights(tensor_info_pos)
+                        if heights is None:
+                            return None
+                        if not heights:
+                            errs.append(f"{arch}: padded vocabulary but neither output.weight nor "
+                                        f"token_embd.weight is present to check the storage height")
+                            return None
+                        for tname, h in sorted(heights.items()):
+                            if h != vocab:
+                                errs.append(f"{arch}: declared vocab {vocab} disagrees with the recorded "
+                                            f"height {h} of {tname}")
+                                return None
+                        src = (f"{arch}.vocab_size {vocab} (storage) + "
+                               f"{arch}.vocab_size_unpadded {unpadded} (logical); "
+                               f"token table {toks[2]}; tensor heights "
+                               + ", ".join(f"{t}={h}" for t, h in sorted(heights.items())))
+                    vocab = unpadded
             if not isinstance(vocab, int):
                 vocab = src = None
                 for key in ("tokenizer.ggml.tokens", "tokenizer.ggml.token_type"):
@@ -173,7 +246,8 @@ def read_gguf_head(path, errs):
                 return None
             if errs:
                 return None
-            return dict(arch=arch, vocab_size=vocab, vocab_source=src, n_block=nb, version=ver)
+            return dict(arch=arch, vocab_size=vocab, vocab_storage=storage, vocab_source=src,
+                        n_block=nb, version=ver)
     except (OSError, struct.error) as e:
         errs.append(f"model header unreadable: {e}")
         return None
