@@ -54,6 +54,7 @@ foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dg
     endif()
 endforeach()
 list(APPEND G9_SOURCES src/kernels/mv_r19.hip)
+list(APPEND G9_SOURCES src/models/qwen4-35b-a3b/qwen4_r25.hip)
 find_package(OpenMP REQUIRED)
 add_library(g9core STATIC ${G9_SOURCES})
 target_include_directories(g9core PUBLIC src/core src/kernels src/models/qwen3.8-27b src/models/qwen4-35b-a3b src/models/inkling-2-mini src/models/flint src/models/qwen3-embed src/text ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
