@@ -300,6 +300,7 @@ for other workgroups on the same grid.
 | `G9_R23_QGRID` | Q, K, V and the index key in one launch. | `G9_R8_FUSE` |
 | `G9_R23_TAIL4` | Prompt reading: experts padded to four rows instead of eight. | |
 | `G9_R20_ATTN`, `G9_R20_GDN` | Qwen4's fixed sizes folded into the attention and recurrent verify kernels. | `G9_R8_FUSE` for `ATTN`, `G9_R13_GDN` for part of `GDN` |
+| `G9_R25_ASM` | Q6_K expert down projection in assembly, 1 to 6 columns. | `G9_R11_PACK` |
 
 ### Q6_K gate and up projections
 
