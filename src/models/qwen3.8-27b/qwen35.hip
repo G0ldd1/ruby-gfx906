@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include "device.h"
 #include "r19.h"
+#include "r23_qgrid.h"
+#include "r23_tail4.h"
 #include "upload.h"
 #include <hip/hip_fp16.h>
 #include <cmath>
@@ -2138,11 +2140,11 @@ __global__ void k_swiglu_q8(const float * __restrict__ g, const float * __restri
 }
 
 // prefill MoE rows and items on the device (Inkling's k_moe_group, three matrices): the nz (token, slot) pairs (ids, K a
-// token) grouped by expert into rows, each expert's rows padded to 8 (pad rows: token 0, outputs unused); for matrix j MMQ
+// token) grouped by expert, padded to 8 or 4 per expert (pad rows: token 0, outputs unused); for matrix j MMQ
 // items of up to m[j] rows (e | rows << 16, r0) in expert order, then (0, 0) items (0 rows: the kernel returns) up to
 // imax[j]. cnt = rows, items of each matrix. An expert's rows are in atomic order: a row's values do not depend on its place
 // (the MMQ kernels compute each row on its own), so the results are the host build's.
-struct MoeItems { int * it[3]; int m[3], imax[3]; };
+struct MoeItems { int * it[3]; int m[3], imax[3], pad_mask; };
 __global__ void __launch_bounds__(1024) k_moe_group(const int * __restrict__ ids, int nz, int K, int ne, MoeItems mi,
         int * __restrict__ rtok, int * __restrict__ srow, int * __restrict__ cnt) {
     __shared__ int c[512], off[513], oi[3][513];
@@ -2155,7 +2157,7 @@ __global__ void __launch_bounds__(1024) k_moe_group(const int * __restrict__ ids
         int r = 0, g[3] = {0, 0, 0};
         for (int e = 0; e < ne; ++e) {
             off[e] = r;
-            const int p = (c[e] + 7) & ~7;
+            const int p = (c[e] + mi.pad_mask) & ~mi.pad_mask;
             r += p;
             for (int j = 0; j < 3; ++j) { oi[j][e] = g[j]; if (mi.m[j]) g[j] += (p + mi.m[j] - 1) / mi.m[j]; }
         }
@@ -3149,14 +3151,21 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         static const int logged = fprintf(stderr, "qwen4: G9_R8_FUSE=1 active (attention, 1..5 columns)\n");
         (void) logged;
     }
-    // Both trunk and draft used to call qsa_index immediately before layer_attn.
-    if (c.qwen4 && idx_on_) qsa_index(il, nt, pbase, r8);
-    if (r8 && nt == 1 && q8_src_ == xn_.as<float>() &&
-        q4_r8_kv(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), st_))
-        mv(L(il, "attn_q.weight"), xn_.as<float>(), E, qg_.as<float>(), nt);
-    else
-        mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
-            xn_.as<float>(), E, nt);
+    // Only the deferred R8 index path has no intermediate cache consumer.
+    // A false return enqueued nothing, so all original launches still run.
+    static const bool qgrid = q4_opt("G9_R23_QGRID");
+    if (!(qgrid && r8 && idx_on_ && nt <= 6 && q8_src_ == xn_.as<float>() &&
+          r23_qgrid(M(L(il, "attn_q.weight")), M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")),
+                    M(L(il, "indexer.k_proj.weight")), xn_.as<float>(), q8_.p, qg_.as<float>(),
+                    kk_.as<float>(), vv_.as<float>(), kidx_.as<float>(), nt, st_))) {
+        if (c.qwen4 && idx_on_) qsa_index(il, nt, pbase, r8);
+        if (r8 && nt == 1 && q8_src_ == xn_.as<float>() &&
+             q4_r8_kv(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), st_))
+            mv(L(il, "attn_q.weight"), xn_.as<float>(), E, qg_.as<float>(), nt);
+        else
+            mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
+                xn_.as<float>(), E, nt);
+    }
     if (pbase + nt > o_.n_ctx) throw std::runtime_error("qwen35: context full");
     if (c.qwen4 && !r8 && q4_attn(il, pos4, nt, pbase, false)) return;   // QSA past the dense-exact range (qwen4_qsa.inc)
     uint8_t * kc = (uint8_t *) kv_k_[il].p + (size_t) pbase * c.n_head_kv * kv_rb_;
@@ -3403,7 +3412,7 @@ void Qwen35::layer_moe(int il, int nt) {
             chk(Wd, "down", mhq_.p, F / QK8, mdn_.as<float>(), E);
         }
     } else {
-        // 2b. prefill chunk: rows grouped by expert, each expert's rows padded to 8 (pad rows: token 0, outputs unused), one
+        // 2b. prefill chunk: rows grouped by expert and padded per reader (pad rows: token 0, outputs unused), one
         // launch a matrix over (expert, row tile) items; MMQ items (NVFP4 / Q8_0 experts) as Inkling; per-expert mv_q8
         // launches when a type has no item kernel (or G9_MOE_LOOP=1)
         const DevMat * Wm[3] = {&Wg, &Wu, &Wd};
@@ -3430,19 +3439,29 @@ void Qwen35::layer_moe(int il, int nt) {
             const int ne = std::min(NE, nz), nrmax = std::min(mrows_max_, nz + 7 * ne);
             int * d = mrow_.as<int>();
             int * rtok = d, * srw = d + mrows_max_, * it0 = srw + nz, * cn = d + 7 * (size_t) mrows_max_ + (size_t) mnb_ * K;
+            // A compact item must never reach an eight-row reader. Resolve the whole layer first.
+            R23Tail4Reader readers[3];
+            const bool tail4 = packed && !mrg && r23_tail4_plan(Wm, step, E, F, NE, readers);
             MoeItems mi{};
+            mi.pad_mask = tail4 ? 3 : 7;
+            const int row_limit = tail4 ? std::min(nrmax, nz + 3 * ne) : nrmax;
+            // Keep the old imax bound. Padding to 4 or 8 gives the same ceil(count / 16).
             for (int j = 0; j < 3; ++j) {
                 mi.it[j] = it0 + (size_t) j * 2 * mrows_max_;
                 mi.m[j] = (j == 1 && mrg) ? 0 : step[j];
                 mi.imax[j] = mi.m[j] ? std::min(nrmax / 8, (nrmax + step[j] - 1) / step[j] + ne) : 0;
             }
             k_moe_group<<<1, 1024, 0, st_>>>(ids, nz, K, NE, mi, rtok, srw, cn);
-            k_moe_rows<<<nrmax, 256, 0, st_>>>((const uint32_t *) q8_.p, rtok, K, nwe, (uint32_t *) myq_.p, cn);
-            mv_mmq_items(Wg, mi.it[0], mi.imax[0], myq_.p, E / QK8, gp, GS, st_);
-            if (!mrg) mv_mmq_items(Wu, mi.it[1], mi.imax[1], myq_.p, E / QK8, up, GS, st_);
-            k_swiglu_q8<<<dim3((Fr + 255) / 256, nrmax), 256, 0, st_>>>(gp, up, Fr, GS, hql, cn);
-            hjoin(nrmax);
-            mv_mmq_items(Wd, mi.it[2], mi.imax[2], mhq_.p, F / QK8, mdn_.as<float>(), Er, st_);
+            k_moe_rows<<<row_limit, 256, 0, st_>>>((const uint32_t *) q8_.p, rtok, K, nwe, (uint32_t *) myq_.p, cn);
+            auto run = [&](int j, const void * y, int64_t ys, float * out, int64_t os) {
+                if (tail4) readers[j](Wm[j]->d, mi.it[j], mi.imax[j], y, out, st_);
+                else mv_mmq_items(*Wm[j], mi.it[j], mi.imax[j], y, ys, out, os, st_);
+            };
+            run(0, myq_.p, E / QK8, gp, GS);
+            if (!mrg) run(1, myq_.p, E / QK8, up, GS);
+            k_swiglu_q8<<<dim3((Fr + 255) / 256, row_limit), 256, 0, st_>>>(gp, up, Fr, GS, hql, cn);
+            hjoin(row_limit);
+            run(2, mhq_.p, F / QK8, mdn_.as<float>(), Er);
             srow = srw;
         } else {
         mids_h_.resize(nz);
