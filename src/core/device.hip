@@ -2,7 +2,12 @@
 
 namespace g9 {
 
+int launch_vram_on();   // launch_vram.cpp
+
 size_t device_free_bytes() {
+    static const int on = launch_vram_on();   // every model asks for free memory first; this call also keeps launch_vram.cpp in the link
+    static const int logged = on ? fprintf(stderr, "launches: %s%s%s\n", on & 1 ? "arguments in VRAM (G9_R23_KARG=1)" : "", on == 3 ? ", " : "", on & 2 ? "code prefetch (G9_R23_CODE=1)" : "") : 0;
+    (void) logged;
     size_t f = 0, t = 0;
     G9_CK(hipMemGetInfo(&f, &t));
     return f;
