@@ -170,6 +170,15 @@ Clef scores supplied choices with one inference at a time. The reference check i
 
 </details>
 
+<details>
+<summary><b>Muse Glimmer 1.5 30B</b> · Q4_K_M · one slot · text and still images</summary>
+
+Use `Muse-Glimmer-1.5-30B-Q4_K_M.gguf` with one card that has enough free VRAM or two cards via `G9_TSPLIT=0,1`. The optional BF16 projector runs on the CPU. The optional DFlash-2 drafter uses VRAM on the first card. [Docker example and limits](docs/muse-glimmer.md)
+
+Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the engine, DFlash-2, ATEM chat and vision contributions (#60–63).
+
+</details>
+
 [Historical benchmark logs](bench/README.md) · [2.2.0 results](bench/2.2.0.md) · [Releases](https://github.com/G0ldd1/ruby-gfx906/releases) · [Changelog](CHANGELOG.md)
 
 ## New in 2.2.1

@@ -1,0 +1,43 @@
+# Muse Glimmer 1.5 30B
+
+| File | Role |
+| --- | --- |
+| `Muse-Glimmer-1.5-30B-Q4_K_M.gguf` | Required text model |
+| `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` | Optional CPU projector for still images |
+| `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` | Optional DFlash-2 drafter |
+
+The model and projector are from [ggml-org](https://huggingface.co/ggml-org/Muse-Glimmer-1.5-30B-GGUF). The drafter is from [Unsloth](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF).
+
+## Docker example
+
+Use a local Ruby image built from a revision with Glimmer support, tagged `ruby`. This example mounts the directory containing the three GGUFs and exposes the API on loopback. It starts at a 4,096-token context on a card with enough free VRAM.
+
+```bash
+docker run --pull=never --device=/dev/kfd --device=/dev/dri --group-add video \
+  --group-add "$(getent group render | cut -d: -f3)" --security-opt seccomp=unconfined \
+  -p 127.0.0.1:8080:8080 -v /mnt/models/glimmer:/models:ro \
+  -e MODEL=Muse-Glimmer-1.5-30B-Q4_K_M.gguf -e CTX=4096 \
+  -e MMPROJ=mmproj-Muse-Glimmer-1.5-30B-BF16.gguf \
+  -e 'ARGS=--dflash-file /models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf' \
+  ruby
+```
+
+In a second terminal, send a text request. The default API model ID is the GGUF basename.
+
+```bash
+curl -fsS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Muse-Glimmer-1.5-30B-Q4_K_M.gguf","messages":[{"role":"user","content":"What causes the seasons?"}],"max_tokens":256,"enable_thinking":false}'
+```
+
+For image requests, use a base64 `data:` URL in an `image_url` content part. Glimmer accepts still images only. Omit `MMPROJ` for text-only serving, and omit `ARGS` to leave out the drafter.
+
+## Runtime limits
+
+- Ruby runs one inference sequence at a time and queues concurrent requests. The KV cache uses f16.
+- On two cards, add `-e G9_TSPLIT=0,1` before the image name. These are visible HIP device indices. This splits the model tensors across both cards. The drafter stays on the first card and the projector uses system RAM.
+- The selected layout must fit the model, KV cache and working buffers, plus the drafter if enabled. With `CTX` omitted, the server starts from 32,768 tokens and lowers the context to fit available VRAM. An explicit context that exceeds available VRAM produces a fit error.
+- The entrypoint passes `MODEL` as the positional GGUF, `CTX` as `--ctx`, and `MMPROJ` as `--mmproj`. `--dflash-file` takes an explicit container path. DFlash-2 drafts up to 15 tokens per cycle by default. Set `MTP=0` to disable DFlash-2.
+- ATEM renders chat and tool calls. Tool calls and JSON schemas are prompt-driven, with no grammar enforcement for `tool_choice: required` or `response_format`.
+
+Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the Glimmer engine and tensor split (#60), DFlash-2 (#61), ATEM chat (#62), and CPU vision support (#63).
