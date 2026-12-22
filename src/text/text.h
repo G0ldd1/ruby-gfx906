@@ -33,7 +33,9 @@ struct SamplerParams {
     float freq_pen = 0.0f;   // frequency_penalty: minus this times how often the reply holds the token
     float pres_pen = 0.0f;   // presence_penalty: minus this once the reply holds the token
     int pen_last_n = 64;     // repeat_last_n: how many of the reply's last tokens count (-1: all)
+    int pen_window() const { return pen_last_n < 0 ? 1 << 16 : pen_last_n; }
     bool penalties() const { return rep_pen != 1.0f || freq_pen != 0.0f || pres_pen != 0.0f; }
+    bool pen_lowers() const { return rep_pen >= 1.0f && freq_pen >= 0.0f && pres_pen >= 0.0f; }   // no token goes up
 };
 
 // a reasoning_effort for a template that reads one (Text::effort_for)
@@ -97,6 +99,14 @@ public:
     // gives the same token as sample on all of them. 0: it needs them all.
     int topk_needed() const { return k_need_; }
     int32_t sample_topk(const int32_t * ids, const float * vals, int k);
+    // The same with penalties. topk_try(rows): how many of each row's largest logits to fetch (rows x K <= 512, the GPU
+    // top-k's limit; without penalties topk_needed(); 0: the full row). topk_exact: whether those k (largest first) hold
+    // every token the chain can keep, so sample_topk gives sample's token. Penalties that only lower logits leave an
+    // unlisted token at most at vals[k - 1]; when the penalised list has enough tokens above that, none is missing.
+    // false: sample() on the full row. It draws nothing.
+    int topk_try(int rows) const;
+    bool topk_exact(const int32_t * ids, const float * vals, int k);
+    static bool pen_once();   // G9_PEN_ONCE
     void accept(int32_t tok);
     // Sampled tokens (temp > 0) come from a counter draw: u from (seed, the reply's token index, the attempt at that
     // index) and the token by inverse CDF over the kept tokens, largest logit first. The same seed and logits give the
@@ -126,6 +136,8 @@ private:
     std::vector<uint8_t> cand_;              // llama_token_data[n_vocab]
     int n_vocab_;
     int k_need_ = 0;
+    int pen_need_ = 0;   // penalties that only lower logits: how many tokens the rest of the chain needs (0: all of them)
+    std::vector<float> pen_v_;
     bool pen_ = false;   // penalties in the chain: accept() feeds it the reply's tokens
     bool ctr_ = false;   // temp > 0: the counter draw ends the chain (no llama dist sampler)
     uint64_t seed_ = 0;
