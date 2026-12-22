@@ -98,6 +98,7 @@ struct GenReq {
     int think_max = 0;           // the client's own thinking budget (0: none)
     std::string think_msg;       // the sentence that closes the thinking (reasoning_budget_message, else G9_THINK_WRAP)
     int32_t think_start = -1, think_end = -1;
+    int tool_prefix = 0;         // before a generation suffix the next turn can omit
     int sys_end = 0;             // --sys-checkpoint: prompt tokens of the system prompt and tools (0: none found)
     std::shared_ptr<std::atomic<bool>> gone;   // streaming: set once the client has left (KeepAlive)
 };
@@ -861,7 +862,7 @@ private:
             }
             if (a < e) feed_text(a, e);
         };
-        const int sys_cut = sys_checkpoint && j.r.imgs.empty() ? j.r.sys_end : 0;
+        const int sys_cut = j.r.imgs.empty() ? (j.r.sys_end ? j.r.sys_end : j.r.tool_prefix) : 0;
         if (edit_checkpoint || sys_cut > (int) L)
             S.ck->prefill(T, (int) L, st, feed, [&] { m.prepare_checkpoint(); }, {}, sys_cut, edit_checkpoint);
         else if ((int) L < N - 1) {
@@ -3156,7 +3157,7 @@ int main(int argc, char ** argv) {
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
     // embedding / reranker models first: the chat model's fit check then sees the VRAM they hold
     try { rag.load(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
-    bool small_schema_room = false;
+    bool small_schema_room = false, tool_checkpoint = false;
     Arch arch = Arch::QWEN35;
     std::vector<int> cards;
     int ink_dev = 0;   // Inkling's card (ink_card)
@@ -3166,6 +3167,8 @@ int main(int argc, char ** argv) {
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
+        tool_checkpoint = arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
+                          (!getenv("G9_TOOL_CHECKPOINT") || atoi(getenv("G9_TOOL_CHECKPOINT")) != 0);
         small_schema_room = arch == Arch::QWEN35 && !mc.qwen.moe && mc.qwen.n_embd == 2560 && mc.qwen.n_layer == 32;
         if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::FLINT && arch != Arch::GLIMMER) throw std::runtime_error("unsupported architecture");
         if (arch == Arch::GLIMMER) {
@@ -3734,6 +3737,14 @@ int main(int argc, char ** argv) {
         if (images.empty()) {
             p.toks = tx.prompt_tokens(cp);
             if (sys_checkpoint && !ink_chat) g.sys_end = sys_boundary(in, p.toks);
+            // Dense Qwen templates omit the empty thinking block from older tool turns.
+            // Keep the usual end checkpoint too. Only cut on an exact token suffix.
+            if (tool_checkpoint && !g.sys_end && !think && !in.tools.empty() && p.toks.size() >= 256) {
+                const auto suffix = tx.tokenize("<think>\n\n</think>\n\n", false, true);
+                if (suffix.size() > 1 && suffix.size() < p.toks.size() &&
+                    std::equal(suffix.rbegin(), suffix.rend(), p.toks.rbegin()))
+                    g.tool_prefix = (int) (p.toks.size() - suffix.size());
+            }
         }
         else {   // text tokens + image rows (encoded here, outside the engine thread)
             std::vector<VisionSeg> segs;
