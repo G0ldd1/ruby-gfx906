@@ -12,11 +12,25 @@ bytes are hashed, so a same-name file in another directory cannot pass and a cha
 unchanged path. Managed rows require both digests. Rows listed in legacy_rows are verified structurally and reported
 as unpinned; a row with neither a record nor a legacy entry fails rather than falling back to unpinned behaviour.
 --metadata-only skips byte digests and is labelled as a diagnostic, never an acceptance.
+
+Vocabulary binding: only the architectures named in PADDED_VOCAB_ARCHS are read through a padded-vocabulary contract -
+declared storage height plus an unpadded logical width, both declared integers with 0 < logical <= storage, corroborated
+by a string token table of exactly the logical length and by both named rank-two vocabulary tensors carrying the storage
+height. Every other architecture resolves its vocabulary exactly as before, and the recorder may still populate
+model_vocab_storage there with the declared width without changing how that row is verified. In both cases the base header
+n_vocab must equal the resolved logical width. On a MANAGED row whose parsed architecture is one of PADDED_VOCAB_ARCHS,
+model_vocab_storage is additionally required to be an exact positive integer - missing, null, Boolean and floating values
+are all refused - and must equal the height measured from the two named tensors.
 """
 import argparse, hashlib, json, os, struct, sys
 
 MAGICS = ("_logits_", "_logtail")
 TOK_CHUNK = 1 << 18            # token ids validated in bounded chunks, always, whatever the total
+# Only these architectures declare a padded vocabulary, where the declared key is a storage
+# height and only the unpadded key is the logical class count. Any other architecture keeps
+# its original precedence, and the unpadded key is not consulted there at all.
+PADDED_VOCAB_ARCHS = ("inkling2", "inkling2_loop")
+VOCAB_TENSORS = ("output.weight", "token_embd.weight")
 _digest_cache = {}
 
 
@@ -117,11 +131,12 @@ def read_gguf_head(path, errs):
                 return None if b is None else b.decode("utf-8", "replace")
 
             def vocab_tensor_heights(pos):
-                """Rows of output.weight and token_embd.weight, read from the tensor-info
-                section reached at byte offset pos. Used only when a model declares a padded
-                vocabulary, where the declared key is a storage height and must agree with the
-                tensors actually reserved."""
-                heights = {}
+                """Storage heights of the two vocabulary tensors, read from the tensor-info
+                section reached at byte offset pos. The padded-vocabulary contract needs BOTH
+                named tables, each declared exactly once as a rank-two tensor. GGUF stores
+                dimensions column-major, so for a rank-two table the last dimension is the row
+                count; a rank-one or rank-three entry is not evidence of a storage height."""
+                heights, seen = {}, {}
                 f.seek(pos)
                 for _ in range(n_tensors):
                     nm = rstr()
@@ -144,8 +159,21 @@ def read_gguf_head(path, errs):
                         return None
                     if rd(f, 8, f"offset for tensor {nm}", errs) is None:
                         return None
-                    if nm in ("output.weight", "token_embd.weight") and dims:
+                    if nm in VOCAB_TENSORS:
+                        seen[nm] = seen.get(nm, 0) + 1
+                        if seen[nm] > 1:
+                            errs.append(f"{nm} appears {seen[nm]} times in the tensor list: the vocabulary "
+                                        f"contract needs each named table exactly once")
+                            return None
+                        if nd != 2:
+                            errs.append(f"{nm} is rank {nd}, not the rank-two table the vocabulary contract needs")
+                            return None
                         heights[nm] = dims[-1]
+                for want in VOCAB_TENSORS:
+                    if want not in heights:
+                        errs.append(f"{want} is absent: the vocabulary contract needs both {VOCAB_TENSORS[0]} and "
+                                    f"{VOCAB_TENSORS[1]} present to carry the storage height")
+                        return None
                 return heights
 
             out = {}
@@ -194,43 +222,52 @@ def read_gguf_head(path, errs):
                 errs.append("general.architecture missing or empty")
                 return None
             vocab, src = out.get(f"{arch}.vocab_size"), f"{arch}.vocab_size"
-            storage = vocab if isinstance(vocab, int) else None
+            storage = vocab if isinstance(vocab, int) and not isinstance(vocab, bool) else None
+            storage_measured = None
             # A declared model may pad its embedding and output tensors past the logical
             # vocabulary. The declared key is then the storage height, not the number of
-            # classes a comparison is defined over: only the unpadded key is logical.
-            if isinstance(vocab, int):
+            # classes a comparison is defined over: only the unpadded key is logical. That
+            # reading applies only to PADDED_VOCAB_ARCHS; every other architecture keeps its
+            # original precedence, where the declared key is the vocabulary and the unpadded
+            # key is not consulted.
+            if arch in PADDED_VOCAB_ARCHS:
+                declared = out.get(f"{arch}.vocab_size")
                 unpadded = out.get(f"{arch}.vocab_size_unpadded")
-                if isinstance(unpadded, int):
-                    if unpadded < 1:
-                        errs.append(f"{arch}.vocab_size_unpadded {unpadded} is not positive")
+                for key, val in ((f"{arch}.vocab_size", declared), (f"{arch}.vocab_size_unpadded", unpadded)):
+                    if not isinstance(val, int) or isinstance(val, bool):
+                        errs.append(f"{arch}: {key} must be present and declared as an integer")
                         return None
-                    if unpadded > vocab:
-                        errs.append(f"{arch}.vocab_size_unpadded {unpadded} exceeds declared "
-                                    f"{arch}.vocab_size {vocab}")
+                if not (0 < unpadded <= declared):
+                    errs.append(f"{arch}: logical vocabulary {unpadded} is not inside storage {declared} "
+                                f"(need 0 < logical <= storage)")
+                    return None
+                toks = out.get("tokenizer.ggml.tokens")
+                if not (isinstance(toks, tuple) and toks[1] == 8):
+                    errs.append(f"{arch}: tokenizer.ggml.tokens is absent or is not an array of strings")
+                    return None
+                if toks[2] != unpadded:
+                    errs.append(f"{arch}: token table holds {toks[2]} entries, not the {unpadded} logical classes")
+                    return None
+                ttype = out.get("tokenizer.ggml.token_type")
+                if ttype is not None and not (isinstance(ttype, tuple) and ttype[2] == unpadded):
+                    errs.append(f"{arch}: tokenizer.ggml.token_type is present but is not an array of exactly "
+                                f"{unpadded} entries")
+                    return None
+                heights = vocab_tensor_heights(tensor_info_pos)
+                if heights is None:
+                    return None
+                storage_measured = heights["token_embd.weight"]
+                for tname, h in sorted(heights.items()):
+                    if h != declared:
+                        errs.append(f"{arch}: declared storage height {declared} disagrees with the recorded "
+                                    f"height {h} of {tname}")
                         return None
-                    if unpadded != vocab:
-                        toks = out.get("tokenizer.ggml.tokens")
-                        if not (isinstance(toks, tuple) and toks[2]):
-                            errs.append(f"{arch}: padded vocabulary but no string token table to corroborate it")
-                            return None
-                        heights = vocab_tensor_heights(tensor_info_pos)
-                        if heights is None:
-                            return None
-                        if not heights:
-                            errs.append(f"{arch}: padded vocabulary but neither output.weight nor "
-                                        f"token_embd.weight is present to check the storage height")
-                            return None
-                        for tname, h in sorted(heights.items()):
-                            if h != vocab:
-                                errs.append(f"{arch}: declared vocab {vocab} disagrees with the recorded "
-                                            f"height {h} of {tname}")
-                                return None
-                        src = (f"{arch}.vocab_size {vocab} (storage) + "
-                               f"{arch}.vocab_size_unpadded {unpadded} (logical); "
-                               f"token table {toks[2]}; tensor heights "
-                               + ", ".join(f"{t}={h}" for t, h in sorted(heights.items())))
-                    vocab = unpadded
-            if not isinstance(vocab, int):
+                src = (f"{arch}.vocab_size {declared} (storage) + "
+                       f"{arch}.vocab_size_unpadded {unpadded} (logical); "
+                       f"token table {toks[2]}; tensor heights "
+                       + ", ".join(f"{t}={h}" for t, h in sorted(heights.items())))
+                vocab, storage = unpadded, declared
+            if not isinstance(vocab, int) or isinstance(vocab, bool):
                 vocab = src = None
                 for key in ("tokenizer.ggml.tokens", "tokenizer.ggml.token_type"):
                     v = out.get(key)
@@ -246,7 +283,8 @@ def read_gguf_head(path, errs):
                 return None
             if errs:
                 return None
-            return dict(arch=arch, vocab_size=vocab, vocab_storage=storage, vocab_source=src,
+            return dict(arch=arch, vocab_size=vocab, vocab_storage=storage,
+                        vocab_storage_measured=storage_measured, vocab_source=src,
                         n_block=nb, version=ver)
     except (OSError, struct.error) as e:
         errs.append(f"model header unreadable: {e}")
@@ -286,7 +324,8 @@ def main():
             print(f"  managed  {r['row']:<26} {r['base_file']}")
         for k in sorted(legacy):
             print(f"  legacy   {k:<26} {legacy[k]['base_file']}")
-        print(f"PASS inventory: {len(rows)} managed + {len(legacy)} legacy rows in {os.path.basename(a.records)}")
+        print(f"INVENTORY ONLY, not a verification: {len(rows)} managed + {len(legacy)} legacy rows in "
+              f"{os.path.basename(a.records)}; a row counts as verified only through --row with --base and --model-abs")
         return 0
     if not a.row or not a.base or not a.model_abs:
         print("FAIL --row, --base and --model-abs are all required (or use --list)")
@@ -347,6 +386,22 @@ def main():
             errs.append(f"model {lbl} {val} != recorded {r.get(key)}")
     if not pinned and r.get("model_vocab") and gm["vocab_size"] != r.get("model_vocab"):
         errs.append(f"model vocab {gm['vocab_size']} != recorded {r.get('model_vocab')}")
+    if h["n_vocab"] != gm["vocab_size"]:
+        errs.append(f"base header n_vocab {h['n_vocab']} is not the resolved model logical vocabulary "
+                    f"{gm['vocab_size']} (from {gm['vocab_source']})")
+    if pinned and gm["arch"] in PADDED_VOCAB_ARCHS:
+        want = r.get("model_vocab_storage")
+        if isinstance(want, bool) or not isinstance(want, int):
+            errs.append(f"managed {gm['arch']} record must carry an exact positive integer model_vocab_storage, "
+                        f"found {type(want).__name__} {want!r}")
+        elif want < 1:
+            errs.append(f"managed {gm['arch']} model_vocab_storage {want} is not a positive storage height")
+        elif gm.get("vocab_storage_measured") is None:
+            errs.append(f"managed {gm['arch']} record names storage {want} but the model yields no measured "
+                        f"tensor height")
+        elif gm["vocab_storage_measured"] != want:
+            errs.append(f"measured model storage height {gm['vocab_storage_measured']} != recorded "
+                        f"model_vocab_storage {want}")
     if pinned and not a.metadata_only:
         md = sha256(a.model_abs)
         if md != r.get("model_sha256"):
