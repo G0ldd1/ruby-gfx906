@@ -20,6 +20,8 @@ bool dq8_v3(const V4Layout & L);   // superblock types: the V3 per-16 GEMM (int8
 // ldo (trans only): fp16 values between k rows (0: N), for matrices concatenated along N
 void dq_f16(const DevMat & W, int64_t mat, void * out, bool trans, hipStream_t s, int64_t ldo = 0);   // out: fp16
 void f32_to_f16(const float * x, void * y, int64_t n, hipStream_t s);
+// tiled fp16 matrix transpose: src [rows][cols] -> dst [cols][rows]
+void h_trans(const void * src, void * dst, int rows, int cols, hipStream_t s);
 
 // a stream on the first n CUs (n <= 0: all). HIP gives a stream with a CU mask a hardware queue of its own; plain streams
 // share 4, and a stream behind another one's kernels in the same queue waits for them.
@@ -34,6 +36,10 @@ public:
     // nw (<= 4) matrices of the same K on the same x: one GEMM over the concatenated weights; out[j] gets W[j]'s
     // [nt][N_j] (ld N_j). All types must be dq_supported.
     void run_multi(const DevMat * const * W, int nw, const float * x, int64_t ldx, float * const * out, int nt);
+    // W (the fp16 path's) on fp16 rows: out[nt][N] = x[nt][K] . W^T, both packed
+    void run_h(const DevMat & W, const void * x, void * out, int nt);
+    // nw (<= 4) matrices of the same K on packed fp16 rows x[nt][K]: concatenated packed fp16 out[nt][sum N_j]
+    void run_multi_h(const DevMat * const * W, int nw, const void * x, void * out, int nt);
     // a new chunk: the matmuls will (probably) come in the order of the last chunk; weights of matmul i + 1 are
     // dequantised on a second stream while matmul i runs (G9_GEMM_SYNC=1: off). A different order falls back.
     void begin();
