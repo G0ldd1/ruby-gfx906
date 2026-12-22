@@ -10,7 +10,10 @@ set(CMAKE_HIP_STANDARD 17)
 if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
-set(CMAKE_HIP_ARCHITECTURES gfx906)
+# gfx906 runs on every card. With an MI50 alone, its exact target is a little faster:
+# -DRUBY_HIP_ARCH="gfx906:sramecc+:xnack-"
+set(RUBY_HIP_ARCH gfx906 CACHE STRING "HIP target of the kernels")
+set(CMAKE_HIP_ARCHITECTURES ${RUBY_HIP_ARCH})
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # ---- vendored llama.cpp (optional HIP vision encoder) ----
