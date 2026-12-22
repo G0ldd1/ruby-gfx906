@@ -7,6 +7,7 @@
 #include "inkling.h"
 #include "flint.h"
 #include "flint_spec.h"
+#include "glimmer.h"
 #include "text.h"
 #include "fit.h"
 #include "mtp_head.h"
@@ -59,6 +60,154 @@ static int check_pf(const std::vector<std::vector<float>> & la, const std::vecto
     return ok ? 0 : 1;
 }
 
+// the tokens after the latest earlier occurrence of the last k (4 .. 2) tokens of h, at most nmax (prompt lookup)
+static int glimmer_lookup(const std::vector<int32_t> & h, int32_t * out, int nmax) {
+    const int n = (int) h.size();
+    for (int k = std::min(4, n - 1); k >= 2; --k)
+        for (int i = n - k - 1; i >= 0; --i) {
+            int q = 0;
+            while (q < k && h[i + q] == h[n - k + q]) ++q;
+            if (q < k) continue;
+            int c = 0;
+            while (c < nmax && i + k + c < n) { out[c] = h[i + k + c]; ++c; }
+            if (c > 0) return c;
+        }
+    return 0;
+}
+
+// Muse Glimmer: plain decode (sampler), --lookup (greedy: prompt-lookup drafts verified by forward_n),
+// --check-n (forward_n columns vs decode, bit for bit), --check-pf (decode vs batched prefill, KLD), --pp N (prefill bench).
+static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const std::vector<int32_t> & toks, const std::string & prompt,
+                       const char * path, bool chat, bool pfile, int n_gen, int n_ctx, SamplerParams sp, bool check_n, bool check_pf_, int pp,
+                       bool lookup, bool unsupported) {
+    if (unsupported) { fprintf(stderr, "g9-gen: Muse Glimmer runs plain decode, --lookup, --check-n, --check-pf and --pp (no --batch, --depth, --image)\n"); return 1; }
+    auto is_end = [&](int32_t t) { return tx.is_eog(t); };
+    try {
+        GlimmerOptions go;
+        go.n_ctx = std::max(n_ctx, (int) toks.size() + n_gen + Glimmer::NMAX);
+        if (pp > 0) go.n_ctx = std::max(go.n_ctx, pp + 64);
+        go.n_ctx = fit_glimmer_ctx(f, gc, go.prefill_chunk, 0, go.n_ctx, true, path);
+        Glimmer m(f, gc, go);
+        G9_CK(hipSetDevice(m.home_device()));
+        print_vram_use("g9-gen");
+        const int V = m.n_vocab();
+        if (pp > 0) {   // prefill bench: random tokens, a warm-up then 2 timed runs
+            std::vector<int32_t> r(pp);
+            uint32_t s = 12345;
+            for (auto & t : r) { s = s * 1664525u + 1013904223u; t = (int32_t) (s % 100000u) + 1000; }
+            for (int it = 0; it < 3; ++it) {
+                m.reset();
+                auto t0 = clk::now();
+                m.prefill(r.data(), pp);
+                G9_CK(hipStreamSynchronize(m.stream()));
+                const double dt = std::chrono::duration<double>(clk::now() - t0).count();
+                if (it) fprintf(stderr, "pp %d: %.2f s (%.1f tok/s)\n", pp, dt, pp / dt);
+            }
+            return 0;
+        }
+        if (check_pf_) {
+            std::vector<std::vector<float>> la;
+            std::vector<float> row(V), all(toks.size() * (size_t) V);
+            for (int32_t t : toks) { m.decode(t); m.logits_to_host(row.data()); la.push_back(row); }
+            m.reset();
+            m.prefill(toks.data(), (int) toks.size(), all.data());
+            return check_pf(la, all, V);
+        }
+        if (check_n) {   // after the prompt: n greedy tokens by decode(), then the same tokens as one forward_n, logits compared
+            const int n = std::min(Glimmer::NMAX, std::max(2, n_gen));
+            if (toks.size() < 2) { fprintf(stderr, "g9-gen: --check-n needs a prompt of 2+ tokens\n"); return 1; }
+            m.prefill(toks.data(), (int) toks.size() - 1);
+            const int base = m.n_past();
+            std::vector<int32_t> seq{toks.back()};
+            std::vector<std::vector<float>> dl;
+            std::vector<float> row(V);
+            for (int i = 0; i < n; ++i) {
+                m.decode(seq.back());
+                m.logits_to_host(row.data());
+                dl.push_back(row);
+                seq.push_back((int32_t) (std::max_element(row.begin(), row.end()) - row.begin()));
+            }
+            m.set_n_past(base);
+            m.forward_n(seq.data(), n);
+            int bad = 0;
+            for (int i = 0; i < n; ++i) {
+                m.row_to_host(m.logits_n(i), row.data());
+                const bool same = !memcmp(row.data(), dl[i].data(), (size_t) V * 4);
+                double md = 0;
+                for (int v = 0; v < V; ++v) md = std::max(md, (double) fabsf(row[v] - dl[i][v]));
+                if (!same) ++bad;
+                fprintf(stderr, "column %2d: %s (max |diff| %.3g)\n", i, same ? "bit-identical" : "DIFFERS", md);
+            }
+            fprintf(stderr, "check-n: %d of %d columns differ\n", bad, n);
+            return bad ? 2 : 0;
+        }
+        Sampler smp(sp, V);
+        const int tkK = smp.topk_needed();
+        std::vector<float> lg(tkK > 0 ? 0 : V);
+        std::vector<int32_t> ki(tkK > 0 ? tkK : 0);
+        std::vector<float> kv(tkK > 0 ? tkK : 0);
+        auto t0 = clk::now();
+        m.prefill(toks.data(), (int) toks.size());
+        for (int32_t t : toks) smp.accept(t);
+        smp.begin_reply();
+        int32_t first_tok = -1;
+        if (tkK == 1) m.argmax_rows(1, &first_tok);
+        else if (tkK > 1) { m.topk_rows(m.logits_n(0), 1, tkK, ki.data(), kv.data()); first_tok = smp.sample_topk(ki.data(), kv.data(), tkK); }
+        else { m.logits_to_host(lg.data()); first_tok = smp.sample(lg.data()); }
+        auto t1 = clk::now();
+        if (!chat && !pfile) printf("%s", prompt.c_str());
+        fflush(stdout);
+        int n = 0;
+        long cycles = 0, drafted = 0, accepted = 0;
+        if (lookup) {   // greedy: pending token + prompt-lookup drafts through forward_n; keep the agreed ones
+            std::vector<int32_t> hist(toks.begin(), toks.end());
+            int32_t pend = first_tok;
+            std::vector<int32_t> in(Glimmer::NMAX), ids(Glimmer::NMAX);
+            while (n < n_gen && !is_end(pend)) {
+                printf("%s", tx.piece(pend).c_str()); fflush(stdout); ++n;
+                hist.push_back(pend);
+                const int room = std::min({Glimmer::NMAX - 1, n_gen - n, m.n_ctx() - m.n_past() - 2});
+                in[0] = pend;
+                const int nd = room > 0 ? glimmer_lookup(hist, in.data() + 1, room) : 0;
+                m.forward_n(in.data(), 1 + nd);
+                m.argmax_rows(1 + nd, ids.data());
+                int a = 0;
+                while (a < nd && ids[a] == in[1 + a]) ++a;   // drafts 0 .. a - 1 verified
+                m.commit(1 + a);
+                ++cycles; drafted += nd; accepted += a;
+                bool eog = false;
+                for (int j = 0; j < a; ++j) {
+                    if (is_end(in[1 + j])) { eog = true; break; }
+                    printf("%s", tx.piece(in[1 + j]).c_str()); fflush(stdout); ++n;
+                    hist.push_back(in[1 + j]);
+                }
+                if (eog) break;
+                pend = ids[a];
+            }
+        } else {
+            int32_t t = first_tok;
+            for (; n < n_gen; ++n) {
+                smp.accept(t);
+                if (is_end(t)) break;
+                printf("%s", tx.piece(t).c_str());
+                fflush(stdout);
+                if (n + 1 >= n_gen) { ++n; break; }
+                m.decode(t);
+                if (tkK == 1) m.argmax_rows(1, &t);
+                else if (tkK > 1) { m.topk_rows(m.logits_n(0), 1, tkK, ki.data(), kv.data()); t = smp.sample_topk(ki.data(), kv.data(), tkK); }
+                else { m.logits_to_host(lg.data()); t = smp.sample(lg.data()); }
+            }
+        }
+        auto t2 = clk::now();
+        const double tp = std::chrono::duration<double>(t1 - t0).count(), tg = std::chrono::duration<double>(t2 - t1).count();
+        fprintf(stderr, "\n\nprefill %zu tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", toks.size(), tp,
+                toks.size() / tp, n, tg, n / tg);
+        if (lookup) fprintf(stderr, "spec: %ld passes, %ld drafts, %ld accepted (%.2f tokens a pass)\n",
+                            cycles, drafted, accepted, cycles ? (double) n / cycles : 0.0);
+    } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) { fprintf(stderr, "usage: g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] ...\n"); return 1; }
     std::string prompt = "The capital of France is";
@@ -70,7 +219,7 @@ int main(int argc, char ** argv) {
     std::string mtp_file, image, mmproj, dflash;
     int depth = 0, pp = 0, batch = 0;
     bool pipe = false;
-    bool kv_q8 = false, kv_host = false, pfile = false;
+    bool kv_q8 = false, kv_host = false, pfile = false, lookup = false;
     SamplerParams sp;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -106,6 +255,7 @@ int main(int argc, char ** argv) {
         else if (a == "--top-p") sp.top_p = std::stof(next());
         else if (a == "--min-p") sp.min_p = std::stof(next());
         else if (a == "--seed") sp.seed = (uint32_t) std::stoul(next());
+        else if (a == "--lookup") lookup = true;   // Glimmer, greedy: prompt-lookup drafts verified by forward_n (up to 24 columns)
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
     Text tx(argv[1]);
@@ -348,6 +498,9 @@ int main(int argc, char ** argv) {
         } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
         return 0;
     }
+    if (mc.arch == Arch::GLIMMER)
+        return run_glimmer(f, mc.glim, tx, toks, prompt, argv[1], chat, pfile, n_gen, n_ctx, sp, check_n, check_pf_, pp, lookup,
+                           batch || depth || !image.empty());
     if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-gen: unsupported architecture\n"); return 1; }
     if (kv_host) setenv("G9_KV_HOST", "1", 1);   // fit_qwen and the constructor read it
     MtpSettings ms{};

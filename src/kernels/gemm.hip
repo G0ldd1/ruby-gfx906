@@ -334,6 +334,44 @@ __global__ void __launch_bounds__(256) k_dq_f(const uint8_t * __restrict__ mat, 
     put32(out, p, n, s, y, trans);
 }
 
+// k_dq<Q4_K> of a v4 matrix, transposed, in the layout's own shape: a wave takes one 64-row group and one 256-weight
+// superblock, reads its 9 coalesced quads a lane (no LDS) and stores each k's 64 fp16 values as one 128-byte run.
+__global__ void __launch_bounds__(64) k_dq_q4kv4(const uint8_t * __restrict__ mat, size_t rg_bytes, int N, int64_t ldo, __half * __restrict__ out) {
+    const unsigned lane = threadIdx.x & 63u;
+    const int r0 = blockIdx.x * 64;
+    if (r0 + (int) lane >= N) return;
+    const int sb = blockIdx.y;
+    const uint8_t * b = mat + (size_t) blockIdx.x * rg_bytes + (size_t) sb * 36 * 256;
+    uint32_t w[36];
+#pragma unroll
+    for (int q = 0; q < 9; ++q) {
+        const uint4 v = ((const uint4 *) (b + q * 1024))[lane];
+        w[4 * q] = v.x; w[4 * q + 1] = v.y; w[4 * q + 2] = v.z; w[4 * q + 3] = v.w;
+    }
+    __half_raw hd, hm;
+    hd.x = (uint16_t) (w[0] & 0xFFFFu);
+    hm.x = (uint16_t) (w[0] >> 16);
+    const float d = __half2float(__half(hd)), mn = __half2float(__half(hm));
+    const auto S = [&](int k) { return (int) ((w[1 + (k >> 2)] >> (8 * (k & 3))) & 255u); };
+    __half * o = out + (int64_t) (sb * 256) * ldo + r0;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int sc = s < 4 ? (S(s) & 63) : ((S(s + 4) & 0xF) | ((S(s - 4) >> 6) << 4));
+        const int m  = s < 4 ? (S(s + 4) & 63) : ((S(s + 4) >> 4) | ((S(s) >> 6) << 4));
+        const float d1 = d * (float) sc, m1 = mn * (float) m;
+        const int sh = 4 * (s & 1);
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const uint32_t v = w[4 + 8 * (s >> 1) + c] >> sh;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float y = d1 * (float) ((v >> (8 * e)) & 0xFu) - m1;
+                o[(int64_t) (s * 32 + 4 * c + e) * ldo + lane] = __float2half(y);
+            }
+        }
+    }
+}
+
 bool dq_supported(ggml_type t) {
     switch (t) {
         case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16: case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1:
@@ -353,6 +391,10 @@ void dq_f16(const DevMat & W, int64_t m, void * outv, bool trans, hipStream_t st
     const dim3 gr((unsigned) ((n + 255) / 256));
     const uint8_t * mat = W.mat(m);
     const int tr = trans ? 1 : 0;
+    if (trans && L.type == GGML_TYPE_Q4_K && !L.row && L.g == 1 && L.W == 36 && L.rem == 0 && L.n_rg <= 65535 && L.nsb_full <= 65535) {
+        k_dq_q4kv4<<<dim3((unsigned) L.n_rg, (unsigned) L.nsb_full), 64, 0, st>>>(mat, L.rg_bytes, (int) L.N, p.ldo, out);
+        return;
+    }
     static const bool tiled = getenv("G9_DQ_UNTILED") == nullptr;
     // Q3_K: the tiled kernel's results differ from ggml (cause not found yet; the untiled kernel is exact) -> untiled
     if (tiled && trans && L.row && L.K % 256 == 0 && L.type != GGML_TYPE_F32 && L.type != GGML_TYPE_F16 && L.type != GGML_TYPE_BF16 &&
@@ -390,6 +432,29 @@ __global__ void k_f2h(const float * __restrict__ x, int64_t ldx, __half * __rest
 __global__ void k_h2f(const __half * __restrict__ x, int64_t N, float * __restrict__ y, int64_t ldo, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
     if (i < n) y[(i / N) * ldo + i % N] = __half2float(x[i]);
+}
+// bank-conflict-free 32x32 tiled fp16 transpose: src [rows][cols] -> dst [cols][rows]
+__global__ void __launch_bounds__(256) k_h_trans(const __half * __restrict__ src, __half * __restrict__ dst, int rows, int cols) {
+    __shared__ __half tile[32][33];
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int c_in = blockIdx.x * 32 + tx, r0_in = blockIdx.y * 32 + ty;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int r = r0_in + u * 8;
+        if (r < rows && c_in < cols) tile[ty + u * 8][tx] = src[(int64_t) r * cols + c_in];
+    }
+    __syncthreads();
+    const int r_out = blockIdx.y * 32 + tx, c0_out = blockIdx.x * 32 + ty;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int c = c0_out + u * 8;
+        if (c < cols && r_out < rows) dst[(int64_t) c * rows + r_out] = tile[tx][ty + u * 8];
+    }
+}
+void h_trans(const void * src, void * dst, int rows, int cols, hipStream_t s) {
+    if (rows <= 0 || cols <= 0) return;
+    k_h_trans<<<dim3((unsigned) ((cols + 31) / 32), (unsigned) ((rows + 31) / 32)), dim3(32, 8), 0, s>>>(
+        (const __half *) src, (__half *) dst, rows, cols);
 }
 struct SplitOut { float * y[4]; int64_t c0[5]; int n; };   // output j: columns c0[j] .. c0[j + 1] - 1 (ld = its width)
 __global__ void k_h2f_split(const __half * __restrict__ x, int64_t N, SplitOut so, int64_t n) {
@@ -1334,6 +1399,55 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
         dq_ms += t1; mm_ms += t2;
         (void) hipEventDestroy(e0); (void) hipEventDestroy(e1); (void) hipEventDestroy(e2);
     }
+}
+
+void Gemm::run_h(const DevMat & W, const void * x, void * out, int nt) {
+    const DevMat * w1 = &W;
+    run_multi_h(&w1, 1, x, out, nt);
+}
+
+void Gemm::run_multi_h(const DevMat * const * W, int nw, const void * x, void * out, int nt) {
+    if (nw < 1 || nw > 4) throw std::runtime_error("gemm: 1 .. 4 matrices");
+    Grp g; g.n = nw;
+    for (int j = 0; j < nw; ++j) {
+        g.w[j] = W[j];
+        if (W[j]->L.K != W[0]->L.K) throw std::runtime_error("gemm: K differs in a group");
+    }
+    const int64_t N = g.N(), K = W[0]->L.K;
+    const int i = pos_++;
+    cur_.push_back(g);
+    const void * wp = nullptr;
+    int slot = -1;
+    if (pipe_ && !off_ && slot_pos_[i & 1] == i && slot_mat_[i & 1] == g) {
+        slot = i & 1;
+        G9_CK(hipStreamWaitEvent(st_, ev_dq_[slot], 0));
+        wp = slot_[slot].p;
+        prefetch(i + 1);
+    } else {
+        if (!off_) { off_ = true; G9_CK(hipStreamSynchronize(sdq_)); slot_pos_[0] = slot_pos_[1] = -1; }
+        grow(slot_[0], (size_t) N * K * 2, st_);
+        dq_group(g, slot_[0].p, true, st_);
+        wp = slot_[0].p;
+    }
+    const uint16_t ah = 0x3C00, bh = 0;
+    // G9_GEMM_BTRANS: transpose B (x [nt][K] -> [K][nt]) and run rocBLAS NT instead of NN (helps gfx900 medium-N tiles).
+    static const int btrans_env = getenv("G9_GEMM_BTRANS") ? atoi(getenv("G9_GEMM_BTRANS")) : 0;
+    const bool use_nt = btrans_env == 2 || (btrans_env == 1 && nt >= 32 && N <= 12288 && !(K <= 2048 && nt >= 1024));
+    rocblas_handle h = (rocblas_handle) h_;
+    if (use_nt) {
+        grow(xh_, (size_t) nt * K * 2, st_);
+        h_trans(x, xh_.p, nt, (int) K, st_);
+        G9_RB(rocblas_gemm_ex(h, rocblas_operation_none, rocblas_operation_transpose, (rocblas_int) N, nt, (rocblas_int) K,
+            &ah, wp, rocblas_datatype_f16_r, (rocblas_int) N, xh_.p, rocblas_datatype_f16_r, nt,
+            &bh, out, rocblas_datatype_f16_r, (rocblas_int) N, out, rocblas_datatype_f16_r, (rocblas_int) N,
+            rocblas_datatype_f16_r, rocblas_gemm_algo_standard, 0, 0));
+    } else {
+        G9_RB(rocblas_gemm_ex(h, rocblas_operation_none, rocblas_operation_none, (rocblas_int) N, nt, (rocblas_int) K,
+            &ah, wp, rocblas_datatype_f16_r, (rocblas_int) N, x, rocblas_datatype_f16_r, (rocblas_int) K,
+            &bh, out, rocblas_datatype_f16_r, (rocblas_int) N, out, rocblas_datatype_f16_r, (rocblas_int) N,
+            rocblas_datatype_f16_r, rocblas_gemm_algo_standard, 0, 0));
+    }
+    G9_CK(hipEventRecord(ev_mm_[slot >= 0 ? slot : 0], st_));
 }
 
 

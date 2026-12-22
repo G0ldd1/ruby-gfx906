@@ -23,7 +23,8 @@ public:
     void load(const GGUFFile & f, const std::function<bool(const TensorInfo &)> & is_mat,
               const std::function<bool(const TensorInfo &)> & skip, bool verbose = true,
               const std::function<TensorSlice(const TensorInfo &)> & slice = nullptr, int part = 0,
-              const std::set<std::string> & r11 = {});
+              const std::set<std::string> & r11 = {},
+              const std::function<V4Layout(const TensorInfo &)> & layout_fn = nullptr);
 
     // rows [r0, r0 + n) of a loaded matrix under a new name (qwen4exp's merged attn_qkv_gate / ssm_beta_alpha). v4: r0
     // a multiple of 64 (whole row groups, rg-major: v4_word_offset); ROW: any r0. One matrix (no experts).

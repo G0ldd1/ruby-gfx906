@@ -1,5 +1,6 @@
 #include "fit.h"
 #include "flint.h"
+#include "glimmer_ts.h"
 #include "device.h"
 #include "mv.h"
 #include <algorithm>
@@ -259,6 +260,70 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
     p.total = device_total_bytes();
     p.ink = true;
     return p;
+}
+
+FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank) {
+    const GlimmerConfig c = rank >= 0 ? glimmer_ts_config(c0) : c0;
+    const bool tied = f.find("output.weight") == nullptr;
+    FitPlan p;
+    p.ink = true;
+    size_t lm = 0, big = 0;
+    for (const auto & t0 : f.tensors()) {
+        if (glimmer_skip(t0, rank, tied)) continue;
+        TensorInfo t = t0;
+        if (rank >= 0) {
+            const TensorSlice s = glimmer_ts_slice(c0, t0);
+            if (s.dim >= 0) t.ne[s.dim] /= 2;
+        }
+        const size_t b = mat_bytes(t);
+        p.weights += b;
+        if (t.name == "output.weight" || t.name == "token_embd.weight") lm = b;
+    }
+    const size_t E = c.n_embd, F = c.n_ff, HQ = (size_t) c.n_head * c.head_dim, HK = (size_t) c.n_head_kv * c.head_dim;
+    big = std::max({2 * F * E, (2 * HQ + 2 * HK) * E, F * E});
+    (void) lm;
+    const size_t T = (size_t) std::max(chunk, 24), NMAX = 24;
+    const size_t row = HK * 2 * 2;   // K + V of a position, f16
+    p.per_token = (size_t) c.n_global() * row;
+    // SWA layers: a window of n_swa - 1 rows plus a pass (chunk) and the shift scratch (glimmer.hip swa_slide)
+    p.per_slot = (size_t) c.n_swa_layers() * (c.n_swa + T) * row + (size_t) c.n_swa * row;
+    // pass buffers (T rows): residual x2, xn, t, q8, q / gate / ao, k / v, ffn gate / up; logits (NMAX rows, rank 0); taps;
+    // attention partials; the prefill attention budget (G9_GL_ATTN_MB, 256); the GEMM's two weight slots (int8 + scales)
+    const size_t q8 = (size_t) (std::max(E, F) / 32) * 36;
+    p.fixed = T * (4 * E * 4 + q8 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + (rank == 1 ? 0 : NMAX * (size_t) c.n_vocab * 4) +
+              T * (size_t) n_taps * E * 4 + (size_t) 1024 * 16 * 130 * 4 + ((size_t) 256 << 20) + 2 * (big * 3 / 2) + SPARE + MISC;
+    if (rank != 1) p.weights += fit_extra;   // beside it on the home card: g9-server's DFlash2 drafter (weights, ring, scratch)
+    return p;
+}
+
+int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path) {
+    const char * tse = getenv("G9_TSPLIT");
+    if (!(tse && *tse)) {
+        FitPlan p = fit_glimmer_est(f, c, chunk, n_taps, -1);
+        p.free = device_free_bytes();
+        p.total = device_total_bytes();
+        return fit_ctx(p, std::min(n_ctx, c.n_ctx_train), ctx_given, 1, model_path);
+    }
+    int a = -1, b = -1;
+    if (sscanf(tse, "%d,%d", &a, &b) != 2) throw std::runtime_error("G9_TSPLIT=a,b");
+    FitPlan pr[2];
+    int prev = 0;
+    G9_CK(hipGetDevice(&prev));
+    for (int r = 0; r < 2; ++r) {
+        pr[r] = fit_glimmer_est(f, c, chunk, n_taps, r);
+        G9_CK(hipSetDevice(r ? b : a));
+        pr[r].free = device_free_bytes();
+        pr[r].total = device_total_bytes();
+    }
+    G9_CK(hipSetDevice(prev));
+    if (a == b) {   // both halves on one card (testing): one plan of the two
+        FitPlan s = pr[0];
+        s.weights += pr[1].weights; s.fixed += pr[1].fixed; s.per_slot += pr[1].per_slot; s.per_token += pr[1].per_token;
+        return fit_ctx(s, std::min(n_ctx, c.n_ctx_train), ctx_given, 1, model_path);
+    }
+    const int r = pr[0].max_ctx(1) <= pr[1].max_ctx(1) ? 0 : 1;
+    fprintf(stderr, "fit: tensor split: card %d most that fits --ctx %d, card %d --ctx %d\n", a, pr[0].max_ctx(1), b, pr[1].max_ctx(1));
+    return fit_ctx(pr[r], std::min(n_ctx, c.n_ctx_train), ctx_given, 1, model_path);
 }
 
 int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {
