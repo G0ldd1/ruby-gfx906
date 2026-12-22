@@ -48,7 +48,7 @@ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 set(G9_SOURCES src/core/gguf_file.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp)
 foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/mv.hip src/kernels/gemm.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
-          src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/gl_w4.hip)
+          src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
         list(APPEND G9_SOURCES ${f})
     endif()
@@ -150,3 +150,12 @@ add_executable(g9-flint-tools-test EXCLUDE_FROM_ALL tools/g9-flint-tools-test.cp
 target_link_libraries(g9-flint-tools-test PRIVATE llama-common)
 target_include_directories(g9-flint-tools-test PRIVATE src/text)
 set_target_properties(g9-flint-tools-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+# Muse Glimmer 1.5 unit tests (optional: G9_GLIMMER_TESTS, default ON)
+option(G9_GLIMMER_TESTS "build the Muse Glimmer unit tests" ON)
+if (G9_GLIMMER_TESTS)
+    add_executable(test_dflash2 tests/test_dflash2.cpp)
+    # includes ../src/models/muse-glimmer/dflash2.h by path: bare "dflash2.h" would find Qwen4's (g9core's include order)
+    target_link_libraries(test_dflash2 PRIVATE g9core)
+    set_target_properties(test_dflash2 PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+endif()

@@ -1,0 +1,361 @@
+// DFlash-2 block drafter for Muse Glimmer 1.5 (dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf: arch dflash with a selector).
+//
+// One pass of 5 small non-causal layers over [last token, MASK x 15] at positions pos .. pos + 15 drafts up to 15
+// tokens. Its context is not tokens but the target's own hidden states: the inputs of target layers 2, 14, 26, 38, 50
+// (5 x 6656 floats a position), fused by fc (Q4_K, 33280 -> 6656) + enc.output_norm, then turned into each layer's K / V
+// rows of a ring (positions, not tokens: all 5 layers are 2048-wide sliding windows). The block attends to the ring and
+// to itself (no causal mask). Each layer wraps attention and FFN in DFlash-2's dynamic grouped 2-tap convolutions; the
+// head is the target's lm_head (top 16 a row) re-scored by the low-rank selector (rank 256: predecessor x gate x
+// successor), and a greedy walk over that lattice gives the draft. Drafts only: the target verifies every token.
+//
+// The drafter has no embedding and no lm_head of its own: it borrows the target's through DFlash2Target. Everything
+// else (1.75 GiB: 36 Q4_K, 13 BF16 = the conv projections and the selector, 32 F32) lives on one card, so the target can run G9_TSPLIT across both while the
+// drafter runs on the home card (its stream). The graph follows llama.cpp's llama_model_dflash (graph_dflash2,
+// build_dflash2_conv, build_dflash2_selector) and common_speculative_impl_draft_dflash2::draft (MIT).
+//
+// Round, for one sequence (ctx):
+//   1. ingest(ctx, taps, n, pos0)  the target's tap rows of positions pos0 .. pos0 + n - 1 (prefill chunks; after a
+//                                  verification, the rows of the accepted tokens). pos0 < ctx.hi trims first.
+//   2. draft(ctx, id_last, pos)    id_last = the token at pos (sampled, not yet run by the target); pos = ctx.hi.
+//   3. the target verifies [id_last, d1 .. dk] at pos .. pos + k and accepts a drafts -> ingest the a + 1 rows at pos
+//      (or ingest all k + 1 verify rows, then trim(ctx, pos + a + 1)). The block's own K / V never enter the ring,
+//      so a rejected draft leaves nothing to undo.
+#pragma once
+#include <hip/hip_runtime.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+#include "device.h"
+#include "gguf_file.h"
+#include "gl_w4.h"
+#include "mv.h"
+#include "tq1.h"
+
+#if defined(__HIPCC__) || defined(__HIP__)
+#define G9_DFL2_HD __host__ __device__ __forceinline__
+#else
+#define G9_DFL2_HD inline
+#endif
+
+namespace g9 {
+
+class Weights;
+class Gemm;
+
+namespace dfl2 {
+
+// shapes of the Muse Glimmer 1.5 drafter (checked against the GGUF at load)
+constexpr int T = 16;                    // block: the anchor and 15 MASK rows
+constexpr int P = T - 1;                 // drafts a block at most
+constexpr int E = 6656;                  // hidden
+constexpr int F = 19968;                 // FFN
+constexpr int NL = 5;                    // layers
+constexpr int NH = 32, NKV = 8, HD = 128, GQA = NH / NKV;
+constexpr int WIN = 2048;                // sliding window: query q sees key k iff q - k < WIN (llama.cpp's STANDARD swa)
+constexpr int KC = 2;                    // conv taps
+constexpr int GS = 16;                   // conv group size (channels sharing a dynamic coefficient)
+constexpr int NG = E / GS;               // 416 groups
+constexpr int NPROJ = 2 * KC * NG;       // 1664: conv_proj rows = [side 0, 1][tap 0, 1][group]
+constexpr int RK = 256;                  // selector rank
+constexpr int TOP = 16;                  // selector top-k
+constexpr int NTAP = 5;                  // target layers tapped
+constexpr int TW = NTAP * E;             // 33280 floats a tap row (fc input)
+constexpr int CAP = WIN + 256;           // ring rows a sequence: the window + 256 positions of rollback room
+constexpr int NSPL = 16;                 // attention key splits
+constexpr int ING = 64;                  // ingest rows a chunk (matvec path)
+constexpr int NSEG = 16;                 // top-k segments a row (first pass); NSEG * TOP = 256 = second pass's block
+constexpr int LAT = TOP + TOP * TOP;     // lattice floats a position: TOP candidate ids, then scores [pred][cand]
+
+// ---- math shared by the kernels and their CPU tests ----
+
+// DFlash-2's dynamic grouped convolution, one output element (build_dflash2_conv, one block of T rows):
+//   y[row][i] = sum_{tap < KC} (dyn[row][side][tap][i / GS] + base[side][tap][i]) * x[row - tap][i]   (x[< 0] = 0)
+// x [T][E] (row-major), dyn [T][NPROJ] (conv_proj of the conv's input row), base [2][KC][E] (the file's [E, KC, 2])
+G9_DFL2_HD float conv_elem(const float * x, const float * dyn, const float * base, int row, int side, int i) {
+    const float * d = dyn + (size_t) row * NPROJ + side * KC * NG, * b = base + (size_t) side * KC * E;
+    float y = (d[i / GS] + b[i]) * x[(size_t) row * E + i];
+    if (row % T) y += (d[NG + i / GS] + b[E + i]) * x[(size_t) (row - 1) * E + i];
+    return y;
+}
+
+// bf16 bits -> fp32 (exact, as ggml's bf16 to_float)
+G9_DFL2_HD float bf16_f32(uint16_t b) {
+    const uint32_t u = (uint32_t) b << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+// 32 bf16 weights . x[0..31], summed in j order (the small matvec kernel's per-lane sum)
+G9_DFL2_HD float bf16_dot32(const uint16_t * w, const float * x) {
+    float s = 0.0f;
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+#endif
+    for (int j = 0; j < 32; ++j) s += bf16_f32(w[j]) * x[j];
+    return s;
+}
+// element e of row tok of a selector table [n_vocab][RK]: BF16 (the file's) or TQ1_0 rows
+G9_DFL2_HD float sel_value(const uint8_t * tab, bool tq1, int tok, int e) {
+    return tq1 ? tq1_value(tab + (size_t) tok * TQ1_BYTES, e) : bf16_f32(((const uint16_t *) tab)[(size_t) tok * RK + e]);
+}
+
+// the logit transforms llama.cpp applies before the selector (build_logits): scale, then (pre) softcap
+G9_DFL2_HD float logit_xform(float v, float scale, float softcap_pre) {
+    if (scale != 0.0f) v *= scale;
+    if (softcap_pre > 0.0f) v = tanhf(v / softcap_pre) * softcap_pre;
+    return v;
+}
+
+// top-k order: larger value first, then smaller id (NaN never wins)
+G9_DFL2_HD bool better(float va, int ia, float vb, int ib) { return va > vb || (va == vb && ia < ib); }
+
+// keep the TOP best of a stream in v / id (sorted, best first; start with -INFINITY / INT32_MAX). Constant indices only,
+// so the arrays stay in registers on the device.
+G9_DFL2_HD void topk_push(float * v, int * id, float x, int i) {
+    if (!better(x, i, v[TOP - 1], id[TOP - 1])) return;
+    v[TOP - 1] = x; id[TOP - 1] = i;
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+#endif
+    for (int j = TOP - 1; j > 0; --j) {
+        const bool sw = better(v[j], id[j], v[j - 1], id[j - 1]);
+        const float tv = v[j]; const int ti = id[j];
+        v[j] = sw ? v[j - 1] : tv;  id[j] = sw ? id[j - 1] : ti;
+        v[j - 1] = sw ? tv : v[j - 1]; id[j - 1] = sw ? ti : id[j - 1];
+    }
+}
+G9_DFL2_HD void topk_pop(float * v, int * id) {
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+#endif
+    for (int j = 0; j < TOP - 1; ++j) { v[j] = v[j + 1]; id[j] = id[j + 1]; }
+    v[TOP - 1] = -INFINITY; id[TOP - 1] = 0x7fffffff;
+}
+
+// one lattice score: successor(cand) . (predecessor(prev) * gate) + unary(cand), then the optional post softcap
+// (build_dflash2_selector). cond = predecessor * gate, already multiplied; rows RK floats; sum in k order
+G9_DFL2_HD float lattice_score(const float * cond, const float * succ, float unary, float softcap_post) {
+    float s = 0.0f;
+    for (int k = 0; k < RK; ++k) s += succ[k] * cond[k];
+    s += unary;
+    if (softcap_post > 0.0f) s = tanhf(s / softcap_post) * softcap_post;
+    return s;
+}
+
+// the greedy walk (common_speculative_impl_draft_dflash2::draft, greedy): lat [P][LAT] as the kernel leaves it (ids as
+// ints in the first TOP slots, see Lattice), n positions (<= P). out / conf get up to n tokens; stops early when the
+// selector's probability of its pick drops below p_min. Returns the drafts written.
+struct LatticeRow { int32_t id[TOP]; float s[TOP][TOP]; };   // one position: candidates, scores [predecessor][candidate]
+static_assert(sizeof(LatticeRow) == LAT * 4, "lattice row");
+inline int walk(const LatticeRow * lat, int n, float p_min, int32_t * out, float * conf) {
+    int pred = 0, k = 0;
+    for (int i = 0; i < n; ++i) {
+        const float * s = lat[i].s[pred];
+        int b = 0;
+        for (int c = 1; c < TOP; ++c) if (s[c] > s[b]) b = c;   // std::max_element: the first of equal maxima
+        float sum = 0.0f;
+        for (int c = 0; c < TOP; ++c) sum += std::exp(s[c] - s[b]);
+        const float p = 1.0f / sum;
+        if (p_min > 0.0f && p < p_min) break;
+        pred = b;
+        out[k] = lat[i].id[b];
+        if (conf) conf[k] = p;
+        ++k;
+    }
+    return k;
+}
+
+// mmqk_pk items for a product of nt rows (1 .. ING): ceil(nt / 16) int pairs (rows << 16 | matrix 0, first row), 16 rows
+// an item, the last rounded up to 8 (the kernel's step: up to 7 pad rows read and written). Returns the items.
+inline int pk_items(int nt, int * it) {
+    int n = 0;
+    for (int r0 = 0; r0 < nt; r0 += 16, ++n) {
+        it[2 * n] = ((std::min(16, nt - r0) + 7) / 8 * 8) << 16;
+        it[2 * n + 1] = r0;
+    }
+    return n;
+}
+// k_smv's split of nb 256-weight blocks (a matrix of N rows, 32 rows a workgroup): slices of nbk blocks, about 256
+// workgroups in all (want > 0: at most want slices; 1: none). Returns the slices; nbk the blocks of each but the last.
+inline int smv_split(int64_t N, int nb, int want, int & nbk) {
+    const int rb = (int) std::max<int64_t>(1, N / 32);
+    if (want <= 0) want = std::max(1, (256 + rb - 1) / rb);
+    want = std::max(1, std::min(want, nb));
+    nbk = (nb + want - 1) / want;
+    return (nb + nbk - 1) / nbk;
+}
+
+} // namespace dfl2
+
+// ---- the model's metadata, its tensor manifest and the host-side repack (no GPU needed) ----
+
+struct DFlash2Spec {
+    int n_layer = 0, n_embd = 0, n_ff = 0, n_head = 0, n_head_kv = 0, head_dim = 0, block_size = 0;
+    int conv_kernel = 0, conv_group = 0, sel_rank = 0, sel_top_k = 0, swa = 0, mask_token = -1;
+    bool causal = true, softcap_post = false;
+    float eps = 0, rope_base = 0, logit_scale = 0, softcap = 0;   // logit_scale / softcap: the drafter file's (0: none)
+    int taps[dfl2::NTAP] = {};
+    int64_t n_vocab = 0;                                          // selector rows (the target's vocabulary)
+    // reads and checks every key against the compiled shapes; throws std::runtime_error naming the first mismatch
+    static DFlash2Spec read(const GGUFFile & f);
+};
+
+// every tensor the file must hold (81): name, shape, type(s), and how the drafter stores it. The small matrices (conv
+// projections, selector_hidden) and the selector tables are BF16 in the published file; TQ1_0 is taken too (TQ1R repack).
+enum class Dfl2Role { MatQ4K, Small, SelRows, Vec, ConvBase };
+struct Dfl2Expect { std::string name; int64_t ne[3]; ggml_type type; ggml_type alt; Dfl2Role role; };   // alt: GGML_TYPE_COUNT = none
+const std::vector<Dfl2Expect> & dflash2_expected();
+
+struct Dfl2Manifest {
+    std::vector<std::string> matched, missing, unexpected, bad;   // bad: present with another shape / type ("name: why")
+    std::map<std::string, int> type_counts;                       // file tensors by type name
+    size_t bytes = 0;                                             // tensor data in the file
+    bool ok() const { return missing.empty() && unexpected.empty() && bad.empty() && matched.size() == dflash2_expected().size(); }
+};
+Dfl2Manifest dflash2_manifest(const GGUFFile & f);
+
+// the drafter's host image: the small matrices (BF16 rows as they are, or TQ1_0 repacked to TQ1R), the selector tables
+// (raw rows), conv bases; the Q4_K matrices and norm vectors go through Weights::load at upload
+struct Dfl2Small {
+    ggml_type type = GGML_TYPE_COUNT;         // BF16 or TQ1_0
+    int64_t K = 0, N = 0;
+    std::vector<uint16_t> bf;                 // BF16: [N][K]
+    std::vector<uint32_t> codes;              // TQ1_0: TQ1R codes [N][K / 256][16]
+    std::vector<float> d;                     //        and scales [N][K / 256]
+    size_t bytes() const { return bf.size() * 2 + codes.size() * 4 + d.size() * 4; }
+};
+// raw TQ1_0 / BF16 rows of [K][N] (the file's bytes) -> a Dfl2Small
+Dfl2Small dflash2_small(ggml_type t, const uint8_t * src, int64_t K, int64_t N);
+struct DFlash2Host {
+    std::map<std::string, Dfl2Small> small;   // blk.L.{attn,ffn}_conv_proj.weight, selector_hidden.weight
+    ggml_type sel_type = GGML_TYPE_COUNT;     // the selector tables' rows: BF16 (RK * 2 bytes) or TQ1_0 (one 54-byte block)
+    std::vector<uint8_t> sel_pred, sel_succ;  // raw rows [n_vocab]
+    std::vector<float> conv_base;             // [NL][attn, ffn][side][tap][E]
+    static DFlash2Host build(const GGUFFile & f, const DFlash2Spec & s);
+};
+
+// ---- the target's half of the deal ----
+
+struct DFlash2Target {
+    // the target's token_embd row of token id (E floats, unscaled), on the host
+    std::function<void(int32_t id, float * row)> embed;
+    // logits[r][v] = output.weight . h[r] for r < rows (<= P), v < n_vocab, raw (before logit scale / softcap); h: the
+    // drafter's output_norm rows (fp32, E floats apart), hq8: the same rows as q8_1 (E / 32 blocks apart). Queue it on
+    // st (the drafter's stream) or order it after / before it. logits ld floats apart, on the drafter's card.
+    std::function<void(const float * h, const void * hq8, int rows, float * logits, int64_t ld, hipStream_t st)> lm_head;
+
+    // the usual ones: embed rows from the target's mmapped GGUF (embed_row); lm_head = one DevMat on the drafter's card
+    static std::function<void(int32_t, float *)> embed_from(const GGUFFile & f, const TensorInfo & token_embd);
+    static std::function<void(const float *, const void *, int, float *, int64_t, hipStream_t)> lm_head_from(const DevMat & output);
+};
+
+// a sequence's context: K / V of positions [lo, hi) in a ring, position p at row p % CAP
+struct DFlash2Ctx {
+    DevBuf ring;                           // f16 [NL][NKV][K, V][CAP][HD]
+    int lo = 0, hi = 0;
+    void reset() { lo = hi = 0; }
+    int n_past() const { return hi; }
+    static size_t bytes() { return (size_t) dfl2::NL * dfl2::NKV * 2 * dfl2::CAP * dfl2::HD * 2; }
+};
+
+class DFlash2Drafter {
+public:
+    struct Opts {
+        float logit_scale = NAN;   // NAN: the file's (none for Glimmer's drafter, as llama.cpp)
+        float softcap = NAN;       // NAN: the file's
+        int   n_max = dfl2::P;     // drafts a round at most (1..15)
+        float p_min = 0.0f;        // stop the walk below this selector probability (0: never)
+    };
+    // path: the drafter GGUF; n_vocab: the target's vocabulary (the selector tables' rows must match); st: a stream on
+    // the card that gets the weights (the current device). Throws on any shape / tensor mismatch (see DFlash2Spec).
+    DFlash2Drafter(const std::string & path, int64_t n_vocab, DFlash2Target target, hipStream_t st, Opts o);
+    DFlash2Drafter(const std::string & path, int64_t n_vocab, DFlash2Target target, hipStream_t st) : DFlash2Drafter(path, n_vocab, target, st, Opts{}) {}
+    ~DFlash2Drafter();
+    DFlash2Drafter(const DFlash2Drafter &) = delete;
+    DFlash2Drafter & operator=(const DFlash2Drafter &) = delete;
+
+    const DFlash2Spec & spec() const { return spec_; }
+    const int * taps() const { return spec_.taps; }   // target layers whose INPUT rows to tap, in fc order
+    int mask_token() const { return spec_.mask_token; }
+    size_t weight_bytes() const;
+    // VRAM besides the weights: pass buffers + logits; each context adds DFlash2Ctx::bytes()
+    static size_t scratch_bytes(int64_t n_vocab);
+    void set_stream(hipStream_t s) { st_ = s; }
+    // optional: ingest chunks of >= 16 rows through the GEMM instead of matvecs, when the packed 16-column kernels are
+    // off (not gfx900, G9_DFL_PK=0 or G9_MMQK_PK=0); with them, every Q4_K product of up to ING rows is one weight pass
+    void set_gemm(Gemm * g) { gemm_ = g; }
+    bool packed() const { return pk_ || w4_; }   // the Q4_K products read each matrix once for up to 16 rows
+    bool w4() const { return w4_; }               // ... on k_gl_w4 (gl_w4.h, G9_DFL_W4=1, the default), else mmqk_pk_items
+
+    // n tap rows [n][TW] fp32 on this card (layer taps[k]'s input at floats k * E of a row) at positions pos0 .. pos0 + n - 1.
+    // pos0 < ctx.hi: positions from pos0 on are dropped first. pos0 > ctx.hi: a gap, the older context is dropped.
+    // Only the last CAP rows of a long chunk are projected (the rest would leave the ring anyway). Queued on the stream.
+    void ingest(DFlash2Ctx & ctx, const float * taps, int n, int pos0);
+    // keep positions < n_keep (the target rolled back / rejected tokens whose rows were ingested)
+    static void trim(DFlash2Ctx & ctx, int n_keep);
+    // ingest's bookkeeping (no GPU work): trims / drops for pos0, sets [lo, hi) to the state after the rows; n / pos0 become
+    // the rows that are projected. Returns the rows skipped at the front (only the last CAP rows reach the ring).
+    static int ingest_plan(DFlash2Ctx & ctx, int & n, int & pos0);
+
+    // queue the draft of the block at pos (pos >= ctx.hi; == in the normal round): the anchor id_last there, MASK after
+    void draft_queue(DFlash2Ctx & ctx, int32_t id_last, int pos);
+    // wait for the stream, walk the lattice: up to n_max tokens into out (conf: the selector's probability of each)
+    int draft_finish(int32_t * out, float * conf = nullptr, int n_max = -1, float p_min = -1.0f);
+    int draft(DFlash2Ctx & ctx, int32_t id_last, int pos, int32_t * out, float * conf = nullptr) {
+        draft_queue(ctx, id_last, pos);
+        return draft_finish(out, conf);
+    }
+    // after draft_finish: the lattice of the last draft (host), for debugging / probabilistic walks
+    const dfl2::LatticeRow * lattice() const { return lat_h_; }
+    const float * hidden() const { return xn_.as<float>(); }   // [T][E] output_norm rows of the last draft (device)
+
+private:
+    void mvq(const std::string & name, const void * q8, int K, float * out, int nt);
+    // nw (<= GLW4_JOBS) matrices of one K on the same q8_1 rows: one k_gl_w4 launch (a launch each when it is off)
+    void mvq_n(const std::string * names, int nw, const void * q8, int K, float * const * out, int nt);
+    void smv(const std::string & name, const float * x, float * out, int nt);   // a BF16 / TQ1R small matrix on fp32 rows
+    const DevMat & M(const std::string & n) const;
+    const float * V(const std::string & n) const;
+    void ingest_rows(DFlash2Ctx & ctx, const float * taps, int n, int pos0);
+    void load_q4k(const GGUFFile & f);   // the Q4_K matrices in v4 layout (qm_), whatever pick_layout would choose
+
+    // G9_DFL_PROF=N (N >= 1; default off): GPU time of every stage of every draft and ingest (hip events between the
+    // kernels, nothing recorded when off), averages printed every N drafts
+    struct Prof;
+    std::unique_ptr<Prof> prof_;
+    void pmark(int cat);   // the time since the previous mark goes to cat (-1: a new sequence starts here)
+
+    DFlash2Spec spec_;
+    DFlash2Target tgt_;
+    Opts opt_;
+    hipStream_t st_;
+    Gemm * gemm_ = nullptr;
+    std::unique_ptr<Weights> w_;            // the F32 vectors (norms)
+    std::map<std::string, DevMat> qm_;      // the Q4_K matrices, v4 layout (load_q4k)
+    DevBuf q4_;                             // their arena
+    bool pk_ = false;                       // mvq on mmqk_pk_items
+    bool w4_ = false;                       // mvq on k_gl_w4 (G9_DFL_W4, default 1; ahead of pk_)
+    DevBuf w4y_;                            // k_gl_w4's packed activations (this stream's)
+    DevBuf items_;                          // mmqk_pk items for nt = 1 .. ING rows: [nt - 1][ING / 16][2] ints
+    DevBuf smvp_;                           // k_smv split-K partials
+    float lscale_ = 0, cap_pre_ = 0, cap_post_ = 0;
+    struct SmallDev { ggml_type type = GGML_TYPE_COUNT; int64_t K = 0, N = 0; const uint16_t * bf = nullptr; const uint32_t * codes = nullptr; const float * d = nullptr; };
+    std::map<std::string, SmallDev> sm_;
+    bool sel_tq1_ = false;
+    DevBuf sm_arena_, sel_, cbase_;
+    DevBuf x_, xn_, qa_, qb_, dyn_, q_, k_, v_, part_, g_, u_, mrow_;
+    DevBuf fq_, fo_, fx_, fk_, fv_;          // ingest
+    DevBuf logits_, cand_, cval_, lat_;      // head
+    DevBuf gate_;
+    float * erow_h_ = nullptr;               // pinned: the anchor's embedding row
+    dfl2::LatticeRow * lat_h_ = nullptr;     // pinned: the lattice of the last draft
+    int last_anchor_ = -1, pending_ = 0;
+};
+
+} // namespace g9
