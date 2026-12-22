@@ -2943,7 +2943,7 @@ private:
     std::thread th_;
 };
 
-#include "g9-server-glimmer.inc"   // Muse Glimmer 1.5: GlimmerEngine (DFlash-2 + lookup drafts)
+#include "g9-server-glimmer.inc"   // Muse Glimmer 1.5: GlimmerEngine (DFlash-2 + lookup drafts), GlimmerImages (--mmproj)
 
 // GET /metrics (Prometheus text). llama.cpp's metric names where one exists, so dashboards made for llama-server
 // work; ruby_* otherwise. Token and time counters grow when a request finishes.
@@ -3272,7 +3272,15 @@ int main(int argc, char ** argv) {
     std::unique_ptr<Vision> vis;   // --mmproj: image input; encoding is serialised (one mtmd context)
     std::mutex vis_mu;
     const bool glim = arch == Arch::GLIMMER;
-    if (!mmproj.empty() && !glim) vis = std::make_unique<Vision>(mmproj, tx);
+    std::unique_ptr<GlimmerImages> gvis;   // Muse Glimmer --mmproj: its own CPU encoder (GlimmerVisionEncoder), not mtmd
+    if (!mmproj.empty() && glim) {
+        if (!GlimmerImages::is_glimmer(mmproj)) {
+            fprintf(stderr, "g9-server: --mmproj %s: projector type \"%s\", not muse-glimmer-1.5\n", mmproj.c_str(),
+                    g9::GlimmerVisionEncoder::probe_projector_type(mmproj).c_str());
+            return 1;
+        }
+        try { gvis = std::make_unique<GlimmerImages>(mmproj); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
+    } else if (!mmproj.empty()) vis = std::make_unique<Vision>(mmproj, tx);
     // Muse Glimmer's system prompt has "Current date: D.": fixed at start (G9_GL_DATE: another date, "" none), so a cached
     // prompt is not lost at midnight
     std::string glim_date;
@@ -3410,6 +3418,7 @@ int main(int argc, char ** argv) {
                   {"type", "model"}, {"display_name", alias}, {"created_at", g9api::rfc3339_now()}, {"n_ctx", n_ctx}};
         json j = {{"object", "list"}, {"data", json::array({m})}, {"has_more", false}, {"first_id", alias}, {"last_id", alias}};
         if (vis) j["data"][0]["meta"] = video_meta(*vis, video_def);   // --mmproj only: what media it reads
+        if (gvis) j["data"][0]["meta"] = json{{"vision", true}, {"video", false}};
         rag.model_entries(j["data"]);
         res.set_content(j.dump(), "application/json");
     });
@@ -3513,8 +3522,41 @@ int main(int argc, char ** argv) {
             p.toks = tx.tokenize(rd.prompt, false, true);   // the prompt carries <|begin_of_text|> itself
             size_t npatch = 0;
             for (int32_t t : p.toks) npatch += t == gl::tok::kPatch;
-            for (int32_t t : p.toks) if (t == gl::tok::kVideo) throw std::invalid_argument("video input is not supported for Muse Glimmer yet");
-            if (npatch) throw std::invalid_argument("image input is not supported for Muse Glimmer yet");
+            for (int32_t t : p.toks) if (t == gl::tok::kVideo) throw std::invalid_argument("video input is not supported for Muse Glimmer yet (images only)");
+            if (npatch != rd.media.size()) throw std::runtime_error("internal: " + std::to_string(npatch) + " image placeholders for " + std::to_string(rd.media.size()) + " images");
+            if (npatch) {
+                if (!gvis) throw std::invalid_argument("image input needs the server started with --mmproj (the Muse Glimmer projector)");
+                std::vector<int32_t> out;
+                size_t mi = 0;
+                int hits = 0;
+                double enc_ms = 0;
+                const auto te = clk::now();
+                for (int32_t t : p.toks) {
+                    if (t != gl::tok::kPatch) { out.push_back(t); continue; }
+                    std::string id;
+                    bool hit = false;
+                    double ms = 0;
+                    const GlimmerImages::Ent e = gvis->rows(GlimmerImages::part_bytes(rd.media[mi++]), id, hit, ms);
+                    hits += hit; enc_ms += ms;
+                    uint64_t h = 1469598103934665603ull;   // FNV-1a of the image id and its row count, then one id a row
+                    for (unsigned char c : id) { h ^= c; h *= 1099511628211ull; }
+                    for (int k = 0; k < 4; ++k) { h ^= (unsigned char) (e.n >> (8 * k)); h *= 1099511628211ull; }
+                    const std::vector<int32_t> sp = gl::image_tokens(e.n, -1);
+                    ImgSpan im;
+                    im.seq = true; im.nx = e.n; im.ny = 1; im.id = id; im.embd = e.rows;
+                    for (size_t k = 0; k < sp.size(); ++k) {
+                        if (sp[k] >= 0) { out.push_back(sp[k]); continue; }
+                        if (im.at == 0) im.at = (int) out.size();
+                        const int r0 = (int) out.size() - im.at;
+                        out.push_back(-1 - (int32_t) (((h + (uint64_t) r0 * 0x9E3779B97F4A7C15ull) >> 33) & 0x3FFFFFFF));
+                    }
+                    g.imgs.push_back(im);
+                }
+                p.toks.swap(out);
+                g.enc_hits = hits;
+                fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (Muse Glimmer CPU encoder, %.0f ms encoding), %zu prompt tokens\n",
+                        npatch, npatch == 1 ? "" : "s", hits, std::chrono::duration<double, std::milli>(clk::now() - te).count(), enc_ms, p.toks.size());
+            }
             if (body.value("logprobs", false)) {
                 const int n = body.value("top_logprobs", 0);
                 if (n < 0 || n > 20) throw std::invalid_argument("top_logprobs must be 0 .. 20");
@@ -4045,7 +4087,7 @@ int main(int argc, char ** argv) {
         json body;
         if (auto e = parse_body(rq, body); !e.empty()) { ollama_err(res, 400, e); return; }
         json caps = json::array({"completion", "tools", "thinking"});
-        if (vis) caps.push_back("vision");
+        if (vis || gvis) caps.push_back("vision");
         json j = {{"modelfile", ""}, {"parameters", ""}, {"template", ""}, {"details", ollama_details()},
                   {"model_info", {{"general.architecture", arch_name}, {arch_name + ".context_length", n_ctx}}},
                   {"capabilities", caps}, {"modified_at", g9api::rfc3339_now()}};
