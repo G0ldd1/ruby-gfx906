@@ -361,11 +361,17 @@ bool Qwen35::q4_attn_cols(int il, int nt, int pbase, bool r8) {
     int ncm = 1;
     for (int b = 0; b < nt; ++b) ncm = std::max(ncm, tab.c[b].nch);
     k_attn_split_b<8><<<dim3(nkv, ncm, nt), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh);
-    if (r8 && nt > 5) {
+    // Fuse only the dense combine. Keep the stock prep and QSA routing.
+    const bool r17 = q4_r17_attn && nt >= 6 && nt <= mv_cols_ && !o_.reader && !split_ && !comm_ &&
+        !rs_ && !g_q4_slots && c.n_embd == Q4_E && nh == 16 && nkv == 2 &&
+        M(L(il, "attn_output.weight")).quant();
+    if (r17) {
         k_q4_r17_combine_b<<<dim3(nh, 4, nt), 1024, 0, st_>>>(tab, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(),
             (block_q8_1 *) q8_.p, qs, ps, nh);
         q8_src_ = ao_.as<float>();
-    } else if (r8) {
+        static const int logged = fprintf(stderr, "qwen4: G9_R17_ATTN=1 dispatched\n");
+        (void) logged;
+    } else if (r8 && nt <= 5) {
         Q4R8Chunks chunks{};
         for (int b = 0; b < nt; ++b) chunks.n[b] = tab.c[b].nch;
         q4_r8_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), q8_.p, nh, chunks, nt, ps);

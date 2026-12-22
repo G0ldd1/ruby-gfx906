@@ -76,18 +76,11 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                 q8_src_ = xn_.as<float>();
                 return;
             }
-            if (q4_r17_hc && nt >= 4 && nt <= 6 && inject && Wd.L.n_rg == 5 &&
-                !card_shared && split_ == 0 && !comm_ && !rs_ && !o_.reader) {
-                auto * down = nt == 4 ? k_q4_r17_hc<4> : nt == 5 ? k_q4_r17_hc<5> : k_q4_r17_hc<6>;
-                down<<<dim3(Q4_HC, nt + 15), 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, R, bo, io, nw, yqd, sc, c.eps, hl,
-                    q4_r17_state(hgate_));
-            } else {
-                k_hc_norm_b<<<dim3(Q4_HC, nt), 256, 0, st_>>>(R, bo, io, nw, yqd, sc, c.eps);
-                const dim3 gdb((unsigned) Wd.L.n_rg, 12);
-                if (nt <= 2) k_hc_down_b<3, 2><<<gdb, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, yqd, hl, ps, NL, nt);
-                else if (nt <= 4) k_hc_down_b<3, 4><<<gdb, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, yqd, hl, ps, NL, nt);
-                else k_hc_down_b<3, 8><<<gdb, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, yqd, hl, ps, NL, nt);
-            }
+            k_hc_norm_b<<<dim3(Q4_HC, nt), 256, 0, st_>>>(R, bo, io, nw, yqd, sc, c.eps);
+            const dim3 gdb((unsigned) Wd.L.n_rg, 12);
+            if (nt <= 2) k_hc_down_b<3, 2><<<gdb, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, yqd, hl, ps, NL, nt);
+            else if (nt <= 4) k_hc_down_b<3, 4><<<gdb, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, yqd, hl, ps, NL, nt);
+            else k_hc_down_b<3, 8><<<gdb, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, yqd, hl, ps, NL, nt);
             // the up half stays k_q4_hcup (its C columns a block: grid (E / 64, nz) keeps the CUs busy; one block for all
             // columns was 40 us a mixer at B = 8 against 27)
             // G9_HC_UH = columns a block of k_hc_up_h (2 blocks a CU; default 2), 0: k_q4_hcup

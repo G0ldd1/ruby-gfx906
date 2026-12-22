@@ -247,13 +247,19 @@ See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
 | `G9_CCACHE` | 1 | build.sh: compile through ccache when the image has it (ruby-dev does); 0: off. Objects are keyed on paths relative to `G9_MOUNT`, so worktrees and fresh checkouts share them (a warm rebuild of a fresh checkout: 14 s instead of ~14 min). Binaries differ from a no-ccache build only in embedded source-path strings (relative); the GPU code is byte-identical. |
 | `G9_CCACHE_DIR` | `~/.cache/ruby-ccache` | The cache directory (`G9_CCACHE_SIZE`, default 20G, caps it). |
 
-## Qwen4 decode paths (opt-in)
+## Qwen4 R17 decode paths (experimental)
 
-All off by default and read once. `1` turns a path on; every other value leaves it off. The output is bit-identical with and without them. One card; they build on `G9_R11_PACK`, `G9_R8_FUSE` and `G9_R6_HC`, and fall back to the default path where they do not apply.
+Each switch uses 1 to opt in. Unsupported shapes and layouts use the existing path.
+Enable only one switch when checking numerical parity.
 
-| Variable | What it does | Needs |
-|---|---|---|
-| `G9_R17_HC`, `_COMMIT`, `_KV`, `_ATTN` | Fewer launches per MTP cycle: HC norm with the down projection, commit in one launch, K and V together, attention index with the output quantization. | `G9_R6_HC` for `HC`, `G9_R8_FUSE` for `ATTN` |
+| Variable | Scope |
+|---|---|
+| G9_R17_COMMIT | One-card recurrent, convolution and PLE commit for 1–8 accepted positions with the supported Qwen4 layout. |
+| G9_R17_KV | One-card paired Q8 K/V projection for 2–8 columns with the supported matrix layout. |
+| G9_R17_ATTN | One-card dense attention combine and output quantization for 6–8 columns with f16 KV. QSA selection and R8 are independent. |
+
+The R17 HC path is disabled because its workgroups can wait without a bound
+for other workgroups on the same grid.
 
 ## Kept only for A/B tests
 

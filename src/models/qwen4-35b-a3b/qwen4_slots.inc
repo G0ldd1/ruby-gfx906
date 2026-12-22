@@ -105,9 +105,10 @@ __global__ void __launch_bounds__(256) k_q4_router_b(const float * __restrict__ 
 //  k_hc_up_b, grid (E / 64): k_q4_hcup's prologue (partials -> silu -> q8_1) for every column, one barrier, the gate dots,
 //    the epilogue (combine, norm scale, gated mix) for every column, one barrier, the stream sum + q8_1.
 // Every value comes from the original kernels' operations in their order, so the step is bit-identical.
-static __device__ __forceinline__ void q4_hc_norm_row(const float * __restrict__ R, const float * __restrict__ bo, const float * __restrict__ inj,
-        const float * __restrict__ w, block_q8_1 * __restrict__ yq, float * __restrict__ scb, float eps, float * sh, int t) {
-    const int s = blockIdx.x, tid = threadIdx.x;
+__global__ void __launch_bounds__(256) k_hc_norm_b(const float * __restrict__ R, const float * __restrict__ bo, const float * __restrict__ inj,
+        const float * __restrict__ w, block_q8_1 * __restrict__ yq, float * __restrict__ scb, float eps) {
+    __shared__ float sh[4];
+    const int s = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
     const float * xr = R + ((int64_t) t * Q4_HC + s) * Q4_E, * wr = w + (int64_t) s * Q4_E;
     const float wi = bo ? 2.0f * (1.0f / (1.0f + expf(-inj[t * Q4_HC + s]))) : 0.0f;
     const float4 * x4 = (const float4 *) xr + 2 * tid, * w4 = (const float4 *) wr + 2 * tid;
@@ -131,12 +132,6 @@ static __device__ __forceinline__ void q4_hc_norm_row(const float * __restrict__
 #pragma unroll
     for (int k = 0; k < 8; ++k) y[k] = sc * v[k] * wv8[k];
     q8_1_store8(y, yq + ((int64_t) t * Q4_HC + s) * (Q4_E / 32), tid);
-}
-
-__global__ void __launch_bounds__(256) k_hc_norm_b(const float * __restrict__ R, const float * __restrict__ bo, const float * __restrict__ inj,
-        const float * __restrict__ w, block_q8_1 * __restrict__ yq, float * __restrict__ scb, float eps) {
-    __shared__ float sh[4];
-    q4_hc_norm_row(R, bo, inj, w, yq, scb, eps, sh, blockIdx.y);
 }
 
 template <int m, int NC>

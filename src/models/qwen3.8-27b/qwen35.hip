@@ -40,7 +40,6 @@ static bool q4_opt(const char * name) {
     const char * v = getenv(name);
     return v && !strcmp(v, "1");
 }
-static const bool q4_r17_hc = q4_opt("G9_R17_HC");
 static const bool q4_r17_commit = q4_opt("G9_R17_COMMIT");
 static const bool q4_r17_attn = q4_opt("G9_R17_ATTN");
 static const bool q4_r17_kv = q4_opt("G9_R17_KV");
@@ -2736,9 +2735,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     if (c.qwen4) {
         const size_t HC = c.hc, NL = (size_t) (c.hc_rank + c.hc + 63) / 64 * 64;   // down_inject rows (v4: padded to 64)
         hres_.alloc(NB * HW * 4); hxn_.alloc(NB * HW * 4); hli_.alloc(std::max<size_t>(NB, 16 * std::max<size_t>(NM, BMAX)) * NL * 4); hlo2_.alloc(NB * c.hc_rank * 4);   // hli_: <= 16 split-K partials of NMAX tokens
-        const size_t hc_extra = q4_r17_hc && !split_ && !comm_ && !rs_ && !o_.reader ? sizeof(Q4R17HCState) : 0;
-        hgate_.alloc(NB * HW * 4 + hc_extra); hinj_.alloc(2 * NB * HC * 4);   // 2 halves (q4_inj)
-        if (hc_extra) G9_CK(hipMemsetAsync(q4_r17_state(hgate_), 0, hc_extra, st_));
+        hgate_.alloc(NB * HW * 4); hinj_.alloc(2 * NB * HC * 4);   // 2 halves (q4_inj)
         if (c.ple_layer >= 0) {
             DevScope ds(owner(c.ple_layer));   // PLE buffers and its conv history: the PLE layer's card (not swapped)
             const size_t HN = (size_t) (c.ple_conv - 1) * c.ple_ngram;
@@ -3206,12 +3203,11 @@ static bool attn2_on() {
 void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, hd = c.head_dim;
-    const bool wide_r8 = q4_r17_attn && nt >= 6 && nt <= 8;
-    const bool r8 = c.qwen4 && ((q4_r8_on() && nt >= 1 && nt <= 5) || wide_r8) && nt <= mv_cols_ && !attn_old_ &&
+    const bool r8 = c.qwen4 && q4_r8_on() && nt >= 1 && nt <= 5 && nt <= mv_cols_ && !attn_old_ &&
         !o_.reader && !split_ && !comm_ && !rs_ && !g_q4_slots && !kvh_ && E == Q4_E && hd == 256 &&
         c.n_head == 16 && c.n_head_kv == 2 && (!idx_on_ || (c.idx_dim == 128 && c.idx_pool == 4)) &&
         M(L(il, "attn_output.weight")).quant();
-    if (r8 && !wide_r8) {
+    if (r8) {
         static const int logged = fprintf(stderr, "qwen4: G9_R8_FUSE=1 active (attention, 1..5 columns)\n");
         (void) logged;
     }
@@ -3220,7 +3216,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     if ((r8 && nt == 1 && q8_src_ == xn_.as<float>() &&
          q4_r8_kv(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), st_)) ||
         (q4_r17_kv && c.qwen4 && nt >= 2 && nt <= 8 && nt <= mv_cols_ && !o_.reader && !split_ && !comm_ && !rs_ &&
-         !g_q4_slots && E == Q4_E && hd == 256 && c.n_head_kv == 2 && q8_src_ == xn_.as<float>() &&
+         !g_q4_slots && !kvh_ && !attn_old_ && E == Q4_E && hd == 256 && c.n_head_kv == 2 && q8_src_ == xn_.as<float>() &&
          q4_r17_kv_cols(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), nt, st_)))
         mv(L(il, "attn_q.weight"), xn_.as<float>(), E, qg_.as<float>(), nt);
     else
@@ -4167,13 +4163,19 @@ void Qwen35::commit(int a) {
     bool ple_done = false;
     auto run = [&](const DevBuf & cl, int nr) {
         if (nr > 0 && rs_gdn_commit(cl, nr, a)) return;   // rs_gdn.inc (G9_RS_GDN=1)
-        if (q4_r17_commit && nr > 0 && !split_ && !comm_ && c.qwen4 && c.ple_layer >= 0 && c.ple_conv > 1 &&
-                c.ssm_state == 128 && c.ssm_conv == 4 && a <= 8 && qst_ >= c.conv_dim()) {
+        if (q4_r17_commit && nr > 0 && cl.p && !split_ && !comm_ && !rs_ &&
+                !o_.reader && !kvh_ && !g_q4_slots && c.qwen4 && c.ple_layer >= 0 && c.ple_conv > 1 &&
+                c.ple_ngram > 0 && pconv_.p && pn_.p && c.ssm_k_heads > 0 && c.ssm_v_heads > 0 &&
+                c.ssm_state == 128 && c.ssm_conv == 4 && c.key_dim() == (int64_t) c.ssm_k_heads * 128 &&
+                c.conv_dim() == (2ll * c.ssm_k_heads + c.ssm_v_heads) * 128 && a <= 8 && qst_ >= c.conv_dim()) {
             const int C = c.conv_dim(), HW = c.hcw(), HN = (c.ple_conv - 1) * c.ple_ngram;
             float * h = pconv_.as<float>();
             const int nb = 4 * c.ssm_v_heads + (C + 511) / 512 + 1;
             k_q4_r17_commit<<<dim3(nb, nr), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.ssm_k_heads, c.ssm_v_heads,
                 C, qst_, n_past_ & 1, h + (size_t) pcp_ * HN * HW, pn_.as<float>(), h + (size_t) (pcp_ ^ 1) * HN * HW, HW, HN);
+            G9_CK(hipGetLastError());
+            static const int logged = fprintf(stderr, "qwen4: G9_R17_COMMIT=1 dispatched\n");
+            (void) logged;
             ple_done = true;
             return;
         }

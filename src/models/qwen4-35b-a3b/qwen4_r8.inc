@@ -1,4 +1,4 @@
-// Qwen4, one card, 1..5 consecutive positions (R17 extends to 8). No new scratch or grid-wide waits.
+// Qwen4, one card, 1..5 consecutive positions. No new scratch or grid-wide waits.
 static bool q4_r8_on() {
     static const char * const v = getenv("G9_R8_FUSE");
     static const bool on = v && !strcmp(v, "1");
@@ -31,7 +31,10 @@ static bool q4_r17_kv_cols(const DevMat & k, const DevMat & v, const void * xq, 
     const DevMat * jobs[] = {&kl, &kh, &vl, &vh};
     const void * inputs[] = {xq, xq, xq, xq};
     float * outputs[] = {ko, ko + 256, vo, vo + 256};
-    return mv_q8_quad(jobs, inputs, outputs, st, nullptr, nt);
+    if (!mv_q8_quad(jobs, inputs, outputs, st, nullptr, nt)) return false;
+    static const int logged = fprintf(stderr, "qwen4: G9_R17_KV=1 dispatched\n");
+    (void) logged;
+    return true;
 }
 
 struct Q4R8Index {
