@@ -8,6 +8,7 @@
 #include "flint.h"
 #include "flint_spec.h"
 #include "glimmer.h"
+#include "glimmer_chat.h"
 #include "../src/models/muse-glimmer/dflash2.h"
 #include <sys/stat.h>
 #include "text.h"
@@ -84,7 +85,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                        const char * path, bool chat, bool pfile, int n_gen, int n_ctx, SamplerParams sp, bool check_n, bool check_pf_, int pp,
                        bool lookup, const std::string & dflash, int dfl_n_max, bool unsupported) {
     if (unsupported) { fprintf(stderr, "g9-gen: Muse Glimmer runs plain decode, --lookup, --dflash-file, --check-n, --check-pf and --pp (no --batch, --depth, --image)\n"); return 1; }
-    auto is_end = [&](int32_t t) { return tx.is_eog(t); };
+    auto is_end = [](int32_t t) { return t == glimmer::tok::kEot || t == glimmer::tok::kEos; };
     try {
         GlimmerOptions go;
         go.n_ctx = std::max(n_ctx, (int) toks.size() + n_gen + Glimmer::NMAX);
