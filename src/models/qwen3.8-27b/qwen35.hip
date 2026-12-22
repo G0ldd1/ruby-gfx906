@@ -2344,6 +2344,7 @@ static bool q4_r11_mmq_ok(const V4Layout & v) {
 static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig & c) {
     std::set<std::string> names;
     const char * flag = getenv("G9_R11_PACK");
+    static const bool q6x = getenv("G9_Q6_EXACT") && atoi(getenv("G9_Q6_EXACT")) == 1;
     const int E = c.n_embd, F = c.expert_ff, ne = c.n_expert;
     if (!flag || strcmp(flag, "1") || !c.qwen4 || !c.moe || c.gate_up_merged || c.n_expert_used != 8 ||
         E != Q4_E || F != 512 || c.shexp_ff != F || ne < 8 || getenv("G9_MOE_LOOP") ||
@@ -2357,11 +2358,16 @@ static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig &
     };
     for (int i = 0; i < c.n_layer; ++i) {
         const auto & g = f.at(L(i, "ffn_gate_exps.weight")), & u = f.at(L(i, "ffn_up_exps.weight")), & d = f.at(L(i, "ffn_down_exps.weight"));
-        if (g.type != u.type || !(g.type == GGML_TYPE_Q4_K || g.type == GGML_TYPE_Q5_K) ||
+        const bool exact = q6x && g.type == GGML_TYPE_Q6_K && d.type == GGML_TYPE_Q6_K;
+        if (g.type != u.type || !(g.type == GGML_TYPE_Q4_K || g.type == GGML_TYPE_Q5_K || exact) ||
             !(d.type == GGML_TYPE_Q5_K || d.type == GGML_TYPE_Q6_K)) continue;
         if (!fits(g, E, F, ne) || !fits(u, E, F, ne) || !fits(d, F, E, ne) ||
             !fits(f.at(L(i, "ffn_gate_shexp.weight")), E, F, 1) || !fits(f.at(L(i, "ffn_up_shexp.weight")), E, F, 1) ||
             !fits(f.at(L(i, "ffn_down_shexp.weight")), F, E, 1)) continue;
+        // Q6x replays these stock reductions. Leave other wave tunings on layer_moe.
+        if (exact && (mv_q8_waves(weight_layout(g), true) != 3 ||
+                      mv_q8_waves(weight_layout(f.at(L(i, "ffn_gate_shexp.weight"))), false) != 8 ||
+                      mv_q8_waves(weight_layout(f.at(L(i, "ffn_down_shexp.weight"))), false) != 8)) continue;
         names.insert({g.name, u.name, d.name});
     }
     return names;

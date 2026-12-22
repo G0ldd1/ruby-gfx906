@@ -953,6 +953,8 @@ static int ids_waves(const V4Layout & L) {
     return want > 0 ? (int) std::min<int64_t>(std::min(want, 8), std::max<int64_t>(1, L.nsb())) : waves_for(L);
 }
 
+int mv_q8_waves(const V4Layout & L, bool grouped) { return grouped ? ids_waves(L) : waves_for(L); }
+
 template <ggml_type T>
 __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_gate8(const uint8_t * __restrict__ W0, size_t mat_bytes,
         const int * __restrict__ ids, const block_q8_1 * __restrict__ y, int64_t yz, float * __restrict__ out, int64_t oz, int N, int nsb_full, int rem,

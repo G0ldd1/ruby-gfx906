@@ -65,6 +65,12 @@ find_package(hip REQUIRED)
 find_package(rocblas REQUIRED)   # prefill GEMM (gemm.hip)
 target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host roc::rocblas OpenMP::OpenMP_CXX)
 
+# Standalone identity check. The test includes qwen35.hip to exercise the real model kernels.
+add_executable(q6x_test EXCLUDE_FROM_ALL tools/q6x_test.hip)
+target_compile_definitions(q6x_test PRIVATE GGML_USE_HIP)
+target_compile_options(q6x_test PRIVATE -O3 -Wno-unused-result -Wno-unused-function -Wno-pass-failed)
+target_link_libraries(q6x_test PRIVATE g9core)
+
 # text side (tokenizer, templates, sampler) needs llama-common
 add_library(g9text STATIC src/text/text.cpp src/text/vision.cpp src/text/video.cpp)
 target_link_libraries(g9text PUBLIC g9core llama-common mtmd)

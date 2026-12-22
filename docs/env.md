@@ -56,8 +56,9 @@ These settings from [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53) default
 | `G9_R8_FUSE=1` | Combines small attention operations. |
 | `G9_R9_VER=1` | Changes the gate/up layout for 2–5 verification columns. |
 | `G9_R11_PACK=1` | Repacks supported K-quant experts at load. Packed experts take precedence over R3 and R9. |
+| `G9_Q6_EXACT=1` | With `G9_R11_PACK=1` on one card: fuses the experts of the all-Q6_K layers (32 to 39 of UD-Q5_K_XL) with the stock sum order and rounding, so the output does not change. |
 
-Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. Q6_K gate/up stays on the existing path even if you set `G9_Q6_FUSE=1`, because the fused version changed greedy output.
+Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. Q6_K gate/up stays on the existing path even if you set `G9_Q6_FUSE=1`, because the fused version changed greedy output. `G9_Q6_EXACT=1` replaces it.
 
 ## Attention and KV cache
 
