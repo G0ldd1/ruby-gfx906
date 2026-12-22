@@ -53,6 +53,7 @@ foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dg
         list(APPEND G9_SOURCES ${f})
     endif()
 endforeach()
+list(APPEND G9_SOURCES src/kernels/mv_r19.hip)
 find_package(OpenMP REQUIRED)
 add_library(g9core STATIC ${G9_SOURCES})
 target_include_directories(g9core PUBLIC src/core src/kernels src/models/qwen3.8-27b src/models/qwen4-35b-a3b src/models/inkling-2-mini src/models/flint src/models/qwen3-embed src/text ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
@@ -61,6 +62,7 @@ target_compile_definitions(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:GGML_USE_HIP
 target_compile_options(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-result -Wno-unused-function -Wno-pass-failed>)
 # no fma contraction in the matvecs: fast and generic kernels must give bit-identical results
 set_source_files_properties(src/kernels/mv.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+set_source_files_properties(src/kernels/mv_r19.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 find_package(hip REQUIRED)
 find_package(rocblas REQUIRED)   # prefill GEMM (gemm.hip)
 target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host roc::rocblas OpenMP::OpenMP_CXX)

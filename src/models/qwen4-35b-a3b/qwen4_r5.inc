@@ -1,6 +1,7 @@
 // G9_R5_ROUTER: 256 experts, K = 8, E = 2048. Like k_q4_router_b even for one column:
 // 64 non-waiting blocks publish four logits each per column. Block 64 + t routes column t.
 // Only the primary instance uses q4_rb_cnt, in stream order with the old batched kernel.
+template <bool Compact>
 __global__ void __launch_bounds__(256) k_q4_router_r5(const float * __restrict__ W, const float * __restrict__ x,
         float * lg, float scale, const float * __restrict__ ws, int * __restrict__ ids, float * __restrict__ wts,
         float * __restrict__ sg, int nt) {
@@ -65,10 +66,16 @@ __global__ void __launch_bounds__(256) k_q4_router_r5(const float * __restrict__
     // worse. This also keeps ranks unique if a NaN sum makes every p unordered.
     const int base = e & ~31;
     int r = 0;
+    // Roll only the LDS comparisons. Weight and token vectors stay register-indexed.
+    constexpr int A = Compact ? 4 : 32;
+#pragma nounroll
+    for (int j0 = 0; j0 < 32; j0 += A) {
 #pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        const float v = pv[base + j];
-        r += (base + j < e) ? !(v < p) : v > p;
+        for (int k = 0; k < A; ++k) {
+            const int j = base + j0 + k;
+            const float v = pv[j];
+            r += (j < e) ? !(v < p) : v > p;
+        }
     }
     if (r < 8) {
         const int i = (e >> 5) * 8 + r;
@@ -83,11 +90,15 @@ __global__ void __launch_bounds__(256) k_q4_router_r5(const float * __restrict__
     const int i = e >> 2, q = e & 3;
     const float v = cand[i];
     int rank = 0;
+    constexpr int B = Compact ? 4 : 16;
+#pragma nounroll
+    for (int k0 = 0; k0 < 16; k0 += B) {
 #pragma unroll
-    for (int k = 0; k < 16; ++k) {
-        const int j = k * 4 + q;
-        const float other = cand[j];
-        rank += (j < i) ? !(other < v) : other > v;
+        for (int k = 0; k < B; ++k) {
+            const int j = (k0 + k) * 4 + q;
+            const float other = cand[j];
+            rank += (j < i) ? !(other < v) : other > v;
+        }
     }
     rank += q4_dppi<0xB1>(rank);
     rank += q4_dppi<0x4E>(rank);

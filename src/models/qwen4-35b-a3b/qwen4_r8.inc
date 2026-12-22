@@ -77,6 +77,62 @@ __global__ void __launch_bounds__(256) k_q4_r8_prep(const float * qg, const floa
     ix.ip[(int64_t) j * DI + t] = __float2half(r);
 }
 
+// Text with FP16 KV: Q, K and the closing pool share one normalization
+// and RoPE body. Layer-attn dispatch checks all dimensions and positions.
+// Keep the original kernel for image positions and quantized KV.
+__global__ void __launch_bounds__(256) k_q4_r19_prep(const float * qg, const float * kin, const float * vin,
+        const float * qn, const float * kn, float * qout, float * gate, uint8_t * kc, uint8_t * vc,
+        int, int, int, float eps, RopeP rp, int p0, int, int, int, int, const int *, Q4R8Index ix) {
+    const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
+    const bool index = h == 18, query = h < 16;
+    const int row = ix.pbase + b, d = index ? 128 : 256;
+    const int q = (b * 16 + h) * 256, k = (b * 2 + h - 16) * 256;
+    float x = 0.0f;
+    if (index) {
+        if (t < 128) ix.ik[(int64_t) row * 128 + t] = __float2half(ix.kr[b * 128 + t]);
+        if (row % 4 != 3) return;
+        if (t < 128) {
+#pragma unroll
+            for (int a = row - 3; a <= row; ++a) {
+                const __half v = a < ix.pbase ? ix.ik[(int64_t) a * 128 + t] : __float2half(ix.kr[(a - ix.pbase) * 128 + t]);
+                x += __half2float(v);
+            }
+            x *= 0.25f;
+        }
+    } else x = query ? qg[2 * q + t] : kin[k + t];
+
+    extern __shared__ float sh[];
+    float ss = x * x;
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) ss += __shfl_xor(ss, o, 64);
+    if ((t & 63) == 0) sh[256 + t / 64] = ss;
+    __syncthreads();
+    if (t < d) {
+        ss = 0.0f;
+        for (int i = 0; i < d / 64; ++i) ss += sh[256 + i];
+        x = rsqrtf(ss / d + eps) * x * (index ? ix.kn[t] : query ? qn[t] : kn[t]);
+        sh[t] = x;
+    }
+    __syncthreads();
+    if (t >= d) return;
+    if (t < rp.n_dims) {
+        const int half = rp.n_dims / 2, i = t < half ? t : t - half;
+        const int p = index ? row - 3 + ix.pos_off : p0 + b;
+        const float theta = p * powf(rp.theta_scale, (float) i);
+        const float cs = cosf(theta), sn = sinf(theta);
+        const float x0 = sh[i], x1 = sh[i + half];
+        x = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
+    }
+    if (index) ix.ip[(int64_t) (row / 4) * 128 + t] = __float2half(x);
+    else if (query) {
+        qout[q + t] = x;
+        gate[q + t] = qg[2 * q + 256 + t];
+    } else {
+        ((__half *) kc)[k + t] = __float2half(x);
+        ((__half *) vc)[k + t] = __float2half(vin[k + t]);
+    }
+}
+
 // Dense verify uses one partial buffer and chunk count per column. A single
 // query or one QSA group uses z=0 with all of its rows packed together.
 struct Q4R8Chunks { int n[5]; };
