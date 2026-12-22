@@ -292,7 +292,9 @@ Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
     }
     cand_.resize(sizeof(llama_token_data) * n_vocab);
     k_need_ = p.temp <= 0.f ? 1 : p.top_k > 0 && p.top_k <= 64 ? p.top_k : 0;
-    if (pen_ && p.pen_lowers() && k_need_ <= 48 && !getenv("G9_NO_TOPK")) pen_need_ = k_need_;   // topk_try / topk_exact
+    if (pen_ && k_need_ <= 48 && !getenv("G9_NO_TOPK")) pen_need_ = k_need_;   // topk_try / sample_top
+    if (pen_) win_max_ = (size_t) p.pen_window();
+    raise_ = win_max_ > 0 && !p.pen_lowers();
     if (getenv("G9_NO_TOPK") || pen_) k_need_ = 0;   // a penalty can drop a top-k token, so the chain needs them all
 }
 
@@ -376,21 +378,38 @@ int Sampler::topk_try(int rows) const {
     return k > pen_need_ ? k : 0;
 }
 
-bool Sampler::topk_exact(const int32_t * ids, const float * vals, int k) {
-    if (!pen_) return true;
+bool Sampler::pen_ids(const int32_t * next, int n, int max, std::vector<int32_t> & ids) const {
+    ids.clear();
+    if (!raise_) return true;
+    if ((int) win_n_.size() + n > max) return false;
+    for (const auto & w : win_n_) ids.push_back(w.first);
+    for (int i = 0; i < n; ++i) if (std::find(ids.begin(), ids.end(), next[i]) == ids.end()) ids.push_back(next[i]);
+    return true;
+}
+
+bool Sampler::sample_top(const int32_t * ids, const float * vals, int k, const int32_t * xi, const float * xv, int nx, int32_t & tok) {
+    if (!pen_) { tok = sample_topk(ids, vals, k); return true; }
     if (!pen_need_ || k <= pen_need_) return false;
+    const float low = vals[k - 1];   // no unlisted token is above
+    top_i_.assign(ids, ids + k); top_v_.assign(vals, vals + k);
+    for (int i = 0; i < nx; ++i) {
+        if (!std::isfinite(xv[i])) return false;
+        if (xv[i] < low || (xv[i] == low && std::find(ids, ids + k, xi[i]) == ids + k)) { top_i_.push_back(xi[i]); top_v_.push_back(xv[i]); }
+    }
+    const int n = (int) top_i_.size();
     auto * c = (llama_token_data *) cand_.data();
-    for (int i = 0; i < k; ++i) c[i] = {ids[i], vals[i], 0.f};
-    llama_token_data_array a{c, (size_t) k, -1, true};
+    for (int i = 0; i < n; ++i) c[i] = {top_i_[i], top_v_[i], 0.f};
+    llama_token_data_array a{c, (size_t) n, -1, false};
     llama_sampler_apply(llama_sampler_chain_get(chain_, 0), &a);   // the penalties alone; it keeps no trace of the call
-    pen_v_.resize(k);
-    for (int i = 0; i < k; ++i) {
-        if (!std::isfinite(vals[i]) || !std::isfinite(c[i].logit)) return false;
+    pen_v_.resize(n);
+    for (int i = 0; i < n; ++i) {
+        if (!std::isfinite(top_v_[i]) || !std::isfinite(c[i].logit)) return false;
         pen_v_[i] = c[i].logit;
     }
     std::partial_sort(pen_v_.begin(), pen_v_.begin() + pen_need_ + 1, pen_v_.end(), std::greater<float>());
-    if (!(pen_v_[pen_need_ - 1] > vals[k - 1])) return false;   // the lowest logit kept: above every unlisted token
+    if (!(pen_v_[pen_need_ - 1] > low)) return false;   // the lowest logit kept: above every unlisted token
     for (int i = 0; i < pen_need_; ++i) if (!(pen_v_[i] > pen_v_[i + 1])) return false;   // a tie: top_p's cut depends on the order
+    tok = sample_topk(top_i_.data(), top_v_.data(), n);
     return true;
 }
 
@@ -457,6 +476,13 @@ void Sampler::accept(int32_t tok) {
         }
     }
     llama_sampler_accept(chain_, tok);
+    if (win_max_) for (int i = pen_once() ? 1 : 2; i > 0; --i) {
+        win_.push_back(tok); ++win_n_[tok];
+        if (win_.size() <= win_max_) continue;
+        const auto it = win_n_.find(win_.front());
+        if (!--it->second) win_n_.erase(it);
+        win_.pop_front();
+    }
     ++pos_;
     att_ = 0;
 }
