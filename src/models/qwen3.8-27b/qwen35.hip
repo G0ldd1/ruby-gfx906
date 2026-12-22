@@ -4116,7 +4116,62 @@ static bool attn2_on() {
     return on;
 }
 
+// G9_WARM=N (layer split): each card waits while the other one works, and its first layers after the wait run slow. A small
+// random-read kernel (one block, 16 threads, N iterations) on a stream of its own keeps both cards reading memory. About 12 ms
+// of it stays queued. It touches only its own buffers, so the output does not change.
+__global__ void k_warm(const unsigned * __restrict__ buf, unsigned mask, unsigned * __restrict__ out, int iters) {
+    unsigned x = threadIdx.x + 1u;
+    for (int i = 0; i < iters; ++i) { x = x * 1664525u + 1013904223u; x += buf[(x >> 4) & mask]; }
+    out[threadIdx.x] = x;   // keeps the reads from being optimized away
+}
+
+static void warm_tick(int far, int home) {
+    static const int iters = getenv("G9_WARM") ? atoi(getenv("G9_WARM")) : 0;
+    if (iters <= 0) return;
+    constexpr int THREADS = 16;
+    constexpr unsigned WORDS = 4u << 20;   // 16 MB: past the L2
+    constexpr int64_t HORIZON_US = 12000, TICK_US = 1000;
+    constexpr int QMAX = 64;
+    struct Card { hipStream_t st = nullptr; unsigned * buf = nullptr, * out = nullptr; hipEvent_t ev[QMAX] = {}; int depth = 0, head = 0, n = 0; };
+    static Card cards[2];
+    static int64_t last = 0;
+    auto now_us = [] {
+        return (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const int64_t now = now_us();
+    if (now - last < TICK_US) return;
+    last = now;
+    for (int i = 0; i < 2; ++i) {
+        const int dev = i ? home : far;
+        DevScope ds(dev);
+        Card & w = cards[i];
+        auto launch = [&] { k_warm<<<1, THREADS, 0, w.st>>>(w.buf, WORDS - 1, w.out, iters); };
+        if (!w.st) {
+            G9_CK(hipStreamCreateWithFlags(&w.st, hipStreamNonBlocking));
+            G9_CK(hipMalloc(&w.buf, (size_t) WORDS * sizeof(unsigned)));
+            G9_CK(hipMalloc(&w.out, THREADS * sizeof(unsigned)));
+            G9_CK(hipMemsetAsync(w.buf, 0, (size_t) WORDS * sizeof(unsigned), w.st));
+            launch();   // the first launch also loads the kernel: time the second
+            G9_CK(hipStreamSynchronize(w.st));
+            const int64_t t0 = now_us();
+            launch();
+            G9_CK(hipStreamSynchronize(w.st));
+            const int64_t dur = std::max<int64_t>(1, now_us() - t0);
+            w.depth = (int) std::max<int64_t>(2, std::min<int64_t>(QMAX, (HORIZON_US + dur - 1) / dur));
+            for (int k = 0; k < w.depth; ++k) G9_CK(hipEventCreateWithFlags(&w.ev[k], hipEventDisableTiming));
+            fprintf(stderr, "g9: keep-warm on card %d: %d iterations, %lld us a kernel, %d queued\n", dev, iters, (long long) dur, w.depth);
+        }
+        // count what is really pending: beside the model a kernel takes longer than timed, and a queue filled by the clock would grow
+        while (w.n && hipEventQuery(w.ev[w.head]) == hipSuccess) { w.head = (w.head + 1) % w.depth; --w.n; }
+        for (; w.n < w.depth; ++w.n) {
+            launch();
+            G9_CK(hipEventRecord(w.ev[(w.head + w.n) % w.depth], w.st));
+        }
+    }
+}
+
 void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
+    if (split_) warm_tick(dev_far_, dev_home_);
     const QwenConfig & c = c_;
     const int E = c.n_embd, hd = c.head_dim;
     const bool r8 = c.qwen4 && q4_r8_on() && nt >= 1 && nt <= 5 && nt <= mv_cols_ && !attn_old_ &&
