@@ -10,6 +10,7 @@
 struct mtmd_context;
 struct mtmd_input_chunks;
 struct llama_model;
+struct llama_vocab;
 struct common_chat_params;
 
 namespace g9 {
@@ -59,6 +60,7 @@ private:
     bool sequential() const;       // the decoder takes image rows at ordinary sequential positions (no M-RoPE)
     std::string proj_type;         // the mmproj's projector type (clip.vision.projector_type)
     int proj_width = -1;           // inkling2v: the encoder's output width (its last projection tensor); -1 unknown or inconsistent
+    const llama_vocab * vocab_ = nullptr;
     mtmd_context * ctx_ = nullptr;
     const char * encoder_backend_ = "CPU";
     bool video_ = false;

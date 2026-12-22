@@ -2,7 +2,7 @@
 #include "text.h"
 #include "llama.h"
 #include "common.h"
-#include "chat.h"
+#include "prompt_runs.h"
 #include <stdexcept>
 #include <algorithm>
 #include <cmath>
@@ -258,33 +258,18 @@ common_chat_msg Text::inkling_parse(const std::string & text, bool tools, bool p
 // tokenizer gives '=b' 'ash' (checked against the Hugging Face tokenizer, Qwen3.8-Flash-Next). G9_PROMPT_WHOLE=0: every
 // part on its own, as before.
 std::vector<int32_t> Text::prompt_tokens(const common_chat_params & p) const {
-    static const bool whole = !getenv("G9_PROMPT_WHOLE") || atoi(getenv("G9_PROMPT_WHOLE")) != 0;
     std::vector<int32_t> out;
     bool first = true;
-    std::string run;   // the parts since the last isolated one, tokenized together with special tokens parsed
-    auto flush = [&]() {
-        if (run.empty()) return;
-        auto t = common_tokenize(vocab_, run, first, true);   // BOS only once, at the start (when the vocab says so)
-        out.insert(out.end(), t.begin(), t.end());
-        first = false;
-        run.clear();
-    };
-    for (auto & part : p.prompt.parts) {
-        if (whole && !part.is_input) { run += part.text; continue; }
-        if (whole) {
-            const auto plain = common_tokenize(vocab_, part.text, false, false);
-            if (plain == common_tokenize(vocab_, part.text, false, true)) { run += part.text; continue; }
-            flush();
+    prompt_runs(vocab_, p, nullptr, [&](const std::string & s, bool parse, const std::vector<int32_t> * plain) {
+        if (plain) {
             if (first && llama_vocab_get_add_bos(vocab_)) out.push_back(llama_vocab_bos(vocab_));
-            out.insert(out.end(), plain.begin(), plain.end());
-            first = false;
-            continue;
+            out.insert(out.end(), plain->begin(), plain->end());
+        } else {
+            auto t = common_tokenize(vocab_, s, first, parse);
+            out.insert(out.end(), t.begin(), t.end());
         }
-        auto t = common_tokenize(vocab_, part.text, first, !part.is_input);
-        out.insert(out.end(), t.begin(), t.end());
         first = false;
-    }
-    flush();
+    }, []() {});
     return out;
 }
 
