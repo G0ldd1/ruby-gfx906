@@ -23,7 +23,11 @@
 
 #include "glimmer.h"
 #include "glimmer_chat.h"
+#include "glimmer_vision.h"
 #include "../src/models/muse-glimmer/dflash2.h"
+#include "hash/hash.h"
+#include "stb/stb_image.h"
+#include <list>
 #include <unordered_map>
 
 static bool glimmer_end(int32_t t) { return t == g9::glimmer::tok::kEot || t == g9::glimmer::tok::kEos; }
@@ -437,4 +441,85 @@ private:
     bool defer_tap_ = false;
     LiveSlot live_;
     std::mutex mu_;
+};
+
+// --mmproj with a Muse Glimmer projector (clip.vision.projector_type muse-glimmer-1.5): GlimmerVisionEncoder on the CPU, an
+// encoder cache keyed by the image file's SHA-256 (G9_GL_VCACHE_MB, default 1024: Claude Code sends every image of a chat
+// with every turn). Encoding is serialised (each call already uses every OpenMP thread).
+struct GlimmerImages {
+    std::unique_ptr<g9::GlimmerVisionEncoder> enc;
+    std::mutex mu;
+    struct Ent { std::shared_ptr<const std::vector<float>> rows; int n = 0; };
+    std::list<std::string> lru;
+    std::unordered_map<std::string, std::pair<Ent, std::list<std::string>::iterator>> cache;
+    size_t held = 0, cap = (size_t) (getenv("G9_GL_VCACHE_MB") ? std::max(0, atoi(getenv("G9_GL_VCACHE_MB"))) : 1024) << 20;
+
+    explicit GlimmerImages(const std::string & path) {
+        g9::GlimmerVisionEncoder::Options o;
+        if (const char * e = getenv("G9_GL_VTHREADS")) o.n_threads = atoi(e);
+        if (const char * e = getenv("G9_GL_IMAGE_MAX_TOKENS")) o.max_tokens = std::max(16, std::min(4096, atoi(e)));
+        enc = std::make_unique<g9::GlimmerVisionEncoder>(path, o);
+        fprintf(stderr, "g9-server: Muse Glimmer vision: %s (%zu tensors, %.2f GB, CPU, at most %d rows an image)\n", path.c_str(),
+                enc->n_tensors_bound(), enc->weight_bytes() / 1e9, o.max_tokens);
+    }
+    static bool is_glimmer(const std::string & mmproj) {
+        const std::string t = g9::GlimmerVisionEncoder::probe_projector_type(mmproj);
+        return t == "muse-glimmer-1.5" || t == "muse-glimmer";
+    }
+    // a content part (image_url / input_image / image, OpenAI or converted Anthropic) -> the file's bytes
+    static std::string part_bytes(const json & part) {
+        const std::string type = part.value("type", "");
+        if (type == "video" || type == "video_url" || type == "input_video")
+            throw std::invalid_argument("video input is not supported for Muse Glimmer yet (images only)");
+        std::string url;
+        auto from = [&](const json & v) {
+            if (v.is_string()) url = v.get<std::string>();
+            else if (v.is_object() && v.contains("url") && v["url"].is_string()) url = v["url"].get<std::string>();
+        };
+        if (part.contains("image_url")) from(part["image_url"]);
+        else if (part.contains("image")) from(part["image"]);
+        else if (part.contains("url")) from(part["url"]);
+        if (url.empty() && part.contains("source") && part["source"].is_object() && part["source"].contains("data"))
+            return b64_decode(part["source"]["data"].get<std::string>());
+        const size_t comma = url.find(',');
+        if (url.rfind("data:", 0) != 0 || comma == std::string::npos || url.substr(0, comma).find(";base64") == std::string::npos)
+            throw std::invalid_argument("image_url: only base64 data: URLs are supported");
+        return b64_decode(url.substr(comma + 1));
+    }
+    // the rows of an image file (cached), its SHA-256; hit: from the cache
+    Ent rows(const std::string & file, std::string & id, bool & hit, double & ms) {
+        id = hash_sha256_hex(file.data(), file.size());
+        std::lock_guard<std::mutex> lk(mu);
+        if (auto it = cache.find(id); it != cache.end()) {
+            lru.splice(lru.begin(), lru, it->second.second);
+            hit = true;
+            return it->second.first;
+        }
+        hit = false;
+        int w = 0, h = 0, ch = 0;
+        unsigned char * px = stbi_load_from_memory((const unsigned char *) file.data(), (int) file.size(), &w, &h, &ch, 3);
+        if (!px) throw std::invalid_argument(std::string("cannot decode an image: ") + (stbi_failure_reason() ? stbi_failure_reason() : "unknown format"));
+        const auto t0 = clk::now();
+        g9::GlimmerVisionOutput o;
+        try { o = enc->encode_rgb(px, w, h); } catch (...) { stbi_image_free(px); throw; }
+        stbi_image_free(px);
+        ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+        Ent e;
+        e.n = o.n_tokens;
+        e.rows = std::make_shared<const std::vector<float>>(std::move(o.embd));
+        fprintf(stderr, "g9-server: Muse Glimmer image %dx%d -> %dx%d px, %d rows (%dx%d), encoded in %.0f ms\n", w, h, o.in_w, o.in_h, o.n_tokens, o.nx, o.ny, ms);
+        const size_t b = e.rows->size() * 4;
+        if (cap > 0 && b <= cap) {
+            lru.push_front(id);
+            cache[id] = {e, lru.begin()};
+            held += b;
+            while (held > cap && !lru.empty()) {
+                auto it = cache.find(lru.back());
+                held -= it->second.first.rows->size() * 4;
+                cache.erase(it);
+                lru.pop_back();
+            }
+        }
+        return e;
+    }
 };
