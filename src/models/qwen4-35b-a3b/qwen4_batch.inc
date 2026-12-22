@@ -339,6 +339,21 @@ bool Qwen35::q4_attn_cols(int il, int nt, int pbase, bool r8) {
     const QwenConfig & c = c_;
     const int hd = c.head_dim, nh = c.n_head, nkv = c.n_head_kv;
     static const bool on = !getenv("G9_ATTN_COLS") || atoi(getenv("G9_ATTN_COLS")) != 0;
+    // R8 has already checked one-card 16:2 x 256, nt in 1..8, with
+    // contiguous dense columns. The longest column bounds every chunk count.
+    if (r20_attn && r8 && !kvq8_ && (nt == 1 || on) && pbase >= 0 && pbase + nt <= 2048 &&
+        (pbase + nt + 31) / 32 <= attn_nch()) {
+        const int chunks = (pbase + nt + 31) / 32, ps = attn_nch() * 16 * 258;
+        const int cap = nt != 1 ? 0 : chunks == 8 ? 8 : chunks == 3 ? 4 : 0;
+        // Reserve against the old upper bound (cr[8] can disappear).
+        k_q4_r20_split<<<dim3(2, chunks, nt), 256, r19_lds(cap, 256, 9312), st_>>>(q_.as<float>(),
+            kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), ps, pbase + 1, c.attn_scale);
+        auto * combine = chunks <= 16 ? k_q4_r20_combine<4> : k_q4_r20_combine<16>;
+        combine<<<dim3(16, 4, nt), chunks <= 16 ? 256 : 1024, 0, st_>>>(attn_part_.as<float>(), gate_.as<float>(),
+            ao_.as<float>(), (block_q8_1 *) q8_.p, ps, pbase + 1);
+        q8_src_ = ao_.as<float>();
+        return true;
+    }
     if (!on || nt < 2 || nt > 8 || hd != 256 || nh != 8 * nkv || kvq8_ || kvh_ || attn_old_) return false;
     AttnBTab tab{};
     for (int b = 0; b < nt; ++b) {
