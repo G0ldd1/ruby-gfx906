@@ -1,4 +1,14 @@
 cmake_minimum_required(VERSION 3.21)
+# Choose the architecture before project() enables HIP. Keep release builds
+# generic across gfx906 cards. An explicit Ruby target overrides the standard
+# CMake setting, for example -DRUBY_HIP_ARCH=gfx906:sramecc+:xnack-.
+set(RUBY_HIP_ARCH "" CACHE STRING "Override HIP architecture list (default: gfx906)")
+if (NOT RUBY_HIP_ARCH STREQUAL "")
+    set(CMAKE_HIP_ARCHITECTURES "${RUBY_HIP_ARCH}")
+elseif (NOT DEFINED CMAKE_HIP_ARCHITECTURES)
+    set(CMAKE_HIP_ARCHITECTURES gfx906)
+endif()
+
 project(g9 LANGUAGES C CXX HIP)
 
 # g9: a gfx906 (MI50) inference engine. Our own GPU code; vendored llama.cpp provides the GGUF reader,
@@ -10,7 +20,6 @@ set(CMAKE_HIP_STANDARD 17)
 if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
-set(CMAKE_HIP_ARCHITECTURES gfx906)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # ---- vendored llama.cpp (optional HIP vision encoder) ----
