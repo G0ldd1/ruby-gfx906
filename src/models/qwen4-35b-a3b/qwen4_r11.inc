@@ -287,21 +287,15 @@ static void q4_r11_moe(int nt, const DevMat & Wg, const DevMat & Wu, const DevMa
     auto * gu = Wg.L.type == GGML_TYPE_Q4_K ? k_q4_r11_gu<GGML_TYPE_Q4_K, Cached> :
                 Wg.L.type == GGML_TYPE_Q5_K ? k_q4_r11_gu<GGML_TYPE_Q5_K, Cached> : k_q4_r11_gu<GGML_TYPE_Q6_K, Cached>;
     auto * dn = Wd.L.type == GGML_TYPE_Q5_K ? k_q4_r11_down<GGML_TYPE_Q5_K, Cached> : k_q4_r11_down<GGML_TYPE_Q6_K, Cached>;
-    dim3 gg = Cached ? dim3(nt, 9, 512 / 64) : dim3(512 / 64, 9);
+    const dim3 gg = Cached ? dim3(nt, 9, 512 / 64) : dim3(512 / 64, 9);
     const dim3 gd = Cached ? dim3(nt, Q4_E / 64) : dim3(Q4_E / 64, 1);
     if constexpr (Cached) {
         static const bool stage = getenv("G9_R12_DOWN") && !strcmp(getenv("G9_R12_DOWN"), "1");
         if (stage && nt >= 2 && nt <= 5)
             dn = Wd.L.type == GGML_TYPE_Q5_K ? k_q4_r11_down<GGML_TYPE_Q5_K, true, true> :
                                                k_q4_r11_down<GGML_TYPE_Q6_K, true, true>;
-    } else {
-        static const bool split = getenv("G9_R12_Q6_GU") && !strcmp(getenv("G9_R12_Q6_GU"), "1");
-        if (split && nt == 1 && Wg.L.type == GGML_TYPE_Q6_K) {
-            // Reuse the split-wave entry point with its matching (token, rank, tile) grid.
-            gu = k_q4_r11_gu<GGML_TYPE_Q6_K, true>;
-            gg = dim3(1, 9, 512 / 64);
-        }
     }
+    // G9_R12_Q6_GU is dormant: Q6_K gate/up stays on the 2.2.1 stock expert path.
     gu<<<gg, 512, 0, st>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, y,
                             Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, hq, shq);
     dn<<<gd, 576, 0, st>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg, hq,
