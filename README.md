@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.1"><img alt="v2.2.1" src="https://img.shields.io/badge/release-v2.2.1-d4143f"></a>
+  <a href="https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.2"><img alt="v2.2.2" src="https://img.shields.io/badge/release-v2.2.2-d4143f"></a>
   <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
   <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
   <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-1%20or%202%20MI50%2032%20GB-success">
@@ -25,7 +25,7 @@
 
 ---
 
-**Ruby 2.2.1** runs Qwen and Inkling GGUF files and includes experimental Flint and Clef support on AMD gfx906 cards. It ships as a Docker image with an
+**Ruby 2.2.2** runs Qwen, [Muse Glimmer](docs/muse-glimmer.md) and Inkling GGUF files and includes experimental Flint and Clef support on AMD gfx906 cards. It ships as a Docker image with an
 OpenAI-compatible server, an Anthropic endpoint and [Ruby-Harness](harness/README.md) for terminal use.
 
 In the 2.2.0 tests on one MI50 32 GB at 150 W, Qwen4-35B-A3B read a 512-token prompt at **1,727 tok/s** and wrote at
@@ -180,6 +180,14 @@ Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the engine,
 </details>
 
 [Historical benchmark logs](bench/README.md) · [2.2.0 results](bench/2.2.0.md) · [Releases](https://github.com/G0ldd1/ruby-gfx906/releases) · [Changelog](CHANGELOG.md)
+
+## New in 2.2.2
+
+**[Muse Glimmer 1.5 30B](docs/muse-glimmer.md)** runs on one MI50 with enough VRAM or across two with tensor split. The Q4_K_M model supports text chat and tool calls. Add the BF16 projector for still images on the CPU or the DFlash-2 drafter for text generation. The server queues requests one at a time.
+
+**Qwen4 row split** now stops reading a prompt when the client disconnects during `forward_n` prefill. In a forced-path test the slot was still busy after 20 seconds on 2.2.0. With the fix it was idle after 0.81 seconds and the retry reused 432 tokens.
+
+See the [changelog](CHANGELOG.md#222) for the optional Qwen4 kernels and contributor credits.
 
 ## New in 2.2.1
 

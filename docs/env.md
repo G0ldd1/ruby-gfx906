@@ -46,7 +46,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 
 ## Optional Qwen4 kernels
 
-These settings from [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53) default to 0. Leave them unset for normal use. If you test a setting, restart the server and check the reply hashes from [bench6.py](../bench/bench6.py) alongside the decode rate. The benchmark uses the second pass over six prompts and excludes prompt processing.
+These settings from [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53) and [#58](https://github.com/G0ldd1/ruby-gfx906/pull/58) default to 0. Leave them unset for normal use. If you test a setting, restart the server and check the reply hashes from [bench6.py](../bench/bench6.py) alongside the decode rate. The benchmark uses the second pass over six prompts and excludes prompt processing.
 
 | Setting | What it changes |
 |---|---|
@@ -56,6 +56,7 @@ These settings from [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53) default
 | `G9_R8_FUSE=1` | Combines small attention operations. |
 | `G9_R9_VER=1` | Changes the gate/up layout for 2–5 verification columns. |
 | `G9_R11_PACK=1` | Repacks supported K-quant experts at load. Packed experts take precedence over R3 and R9. |
+| `G9_R12_DOWN=1` | With `G9_R11_PACK=1`, stages the packed expert down projection for 2–5 columns. Other widths keep the existing path. |
 
 Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. Q6_K gate/up stays on the existing path even if you set `G9_Q6_FUSE=1`, because the fused version changed greedy output.
 

@@ -10,16 +10,17 @@ The model and projector are from [ggml-org](https://huggingface.co/ggml-org/Muse
 
 ## Docker example
 
-Use a local Ruby image built from a revision with Glimmer support, tagged `ruby`. This example mounts the directory containing the three GGUFs and exposes the API on loopback. It starts at a 4,096-token context on a card with enough free VRAM.
+Pull the 2.2.2 image before starting the server. This example mounts the directory containing the three GGUFs and exposes the API on loopback. It starts at a 4,096-token context on a card with enough free VRAM.
 
 ```bash
+docker pull ghcr.io/g0ldd1/ruby-gfx906:2.2.2
 docker run --pull=never --device=/dev/kfd --device=/dev/dri --group-add video \
   --group-add "$(getent group render | cut -d: -f3)" --security-opt seccomp=unconfined \
   -p 127.0.0.1:8080:8080 -v /mnt/models/glimmer:/models:ro \
   -e MODEL=Muse-Glimmer-1.5-30B-Q4_K_M.gguf -e CTX=4096 \
   -e MMPROJ=mmproj-Muse-Glimmer-1.5-30B-BF16.gguf \
   -e 'ARGS=--dflash-file /models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf' \
-  ruby
+  ghcr.io/g0ldd1/ruby-gfx906:2.2.2
 ```
 
 In a second terminal, send a text request. The default API model ID is the GGUF basename.
