@@ -408,6 +408,8 @@ static void launch_q8(const DevMat & Wd, int64_t m, const void * y, int64_t ys, 
             const size_t sm = r19_mv_lds(L, NT, S, ks, NT == 1 || (!nt_old && (NT > 4 || fv == 2)));
             if constexpr (T == GGML_TYPE_Q8_0)
                 if (S == 1 && ks == 1 && m == 0 && (NT == 1 || ys == 64) && r19_head(Wd, y, out, os, NT, sm, s)) return;
+            if constexpr (T == GGML_TYPE_Q8_0)
+                if (S == 8 && ks == 1 && m == 0 && r22_proj(Wd, y, ys, out, os, NT, s)) return;
             if (NT == 1 || nt_old)
                 k_mv_fast<T, NT><<<dim3((unsigned) L.n_rg, ks), 64 * S, sm, s>>>(Wd.mat(m), (const block_q8_1 *) y, ys, out, os,
                     (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ps);

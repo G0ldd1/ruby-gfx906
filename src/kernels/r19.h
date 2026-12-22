@@ -24,4 +24,6 @@ inline size_t r19_lds(int waves, int threads, size_t fixed, size_t dynamic = 0) 
 bool r19_draft_allowed(const V4Layout & L);
 bool r19_draft(const DevMat & W, const void * y, float * out, DevBuf & cache, const uint8_t * & source, hipStream_t s);
 bool r19_head(const DevMat & W, const void * y, float * out, int64_t os, int nt, size_t sm, hipStream_t s);
+// G9_R22_SEG=1: the Q8_0 projections production runs with S = 8 waves a row group (mv_r22.hip, same sums)
+bool r22_proj(const DevMat & W, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s);
 } // namespace g9
