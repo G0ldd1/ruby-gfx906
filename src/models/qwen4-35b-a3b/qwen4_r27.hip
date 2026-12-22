@@ -1,4 +1,4 @@
-// G9_R27_HC: R6's 52 producers and 32 consumers, one unshared gfx906.
+// G9_R27_HC: two stream-ordered stages for the Qwen4 inject mixer.
 // Only inject launches come here. No cross-TU device references or RDC.
 #include "device.h"
 #include "mv.h"
@@ -13,8 +13,6 @@ static_assert(sizeof(block_q8_1) == 36 && Q8_BYTES == 36 && QK8 == 32);
 #undef Q4_HC_Q8_ONLY
 #include "qwen4_r27_asm.inc"
 
-struct Q4R27Epoch { unsigned long long tickets, done; };
-__device__ Q4R27Epoch q4_r27_epoch;  // ordered launches including graph replays
 
 // Scheduling boundary only. The compiler tracks the C++ loads and drains
 // them at actual workgroup barriers, as required on gfx906.
@@ -79,16 +77,15 @@ static __device__ __forceinline__ void r27_dot(const uint32_t (&words)[17], cons
     }
 }
 
-template <int NT>
+template <int NT, bool Produce>
 __global__ void __launch_bounds__(256, 3) k_q4_r27_hc(const uint8_t * __restrict__ Wd, size_t rg_bytes,
         const uint8_t * __restrict__ Wu, size_t rgu_bytes, float * __restrict__ R, const float * __restrict__ bo,
         const float * __restrict__ inj, float * __restrict__ inj_new, const float * __restrict__ w,
         float * __restrict__ part, float * __restrict__ scb, float eps, float * __restrict__ xo, block_q8_1 * __restrict__ qo) {
     static_assert(NT >= 1 && NT <= 3 && Q4_E == 2048 && Q4_HC == 4 && Q4_RK == 256);
-    constexpr unsigned D = 52, NL = 260, PS = NT * NL;
+    constexpr unsigned NL = 260, PS = NT * NL;
     const unsigned tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid / 64), lane = tid % 64, b = blockIdx.x;
-    Q4R27Epoch & epoch = q4_r27_epoch;
-    if (b < D) {
+    if constexpr (Produce) {
         const bool tail = b >= 48, live = !tail || lane < 12;
         const unsigned s = tail ? b - 48 : b / 12, rg = tail ? 4 : b % 4;
         const unsigned split = b / 4 % 3, p = tail ? lane / 4 : split, r = tail ? lane % 4 : lane;
@@ -166,28 +163,17 @@ __global__ void __launch_bounds__(256, 3) k_q4_r27_hc(const uint8_t * __restrict
             for (int t = 0; t < NT; ++t) red[t][wave][lane] = acc[t];
         }
         __syncthreads();
-        // All old R reads are finished. Wave 0 is the sole writer of both
-        // scb and part. Reconverge the whole wave (also for the tail),
-        // fence its stores, then release exactly once as in R6.
-        if (wave == 0) {
-            if (live) {
-                const unsigned row = rg * 64 + r;
+        if (wave == 0 && live) {
+            const unsigned row = rg * 64 + r;
 #pragma unroll
-                for (int t = 0; t < NT; ++t)
-                    part[(3*s+p)*PS + t*NL + row] =
-                        ((red[t][0][lane] + red[t][1][lane]) + red[t][2][lane]) + red[t][3][lane];
-            }
-            __threadfence();
-            __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "wavefront");
-            __builtin_amdgcn_wave_barrier();
-            if (tid == 0) __hip_atomic_fetch_add(&epoch.done, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            for (int t = 0; t < NT; ++t)
+                part[(3*s+p)*PS + t*NL + row] =
+                    ((red[t][0][lane] + red[t][1][lane]) + red[t][2][lane]) + red[t][3][lane];
         }
         return;
     }
 
-    const unsigned tile = b - D, c = tile * 64 + lane, off = wave * Q4_E + c;
-    unsigned long long target = 0;
-    if (tid == 0) target = (atomicAdd(&epoch.tickets, 1ull) / 32ull + 1ull) * D;
+    const unsigned tile = b, c = tile * 64 + lane, off = wave * Q4_E + c;
     const uint8_t * base = Wu + (size_t) (wave * 32 + tile) * rgu_bytes;
     uint32_t wu[4][17];
     q8v4_load(base, lane, wu[0]);
@@ -207,20 +193,13 @@ __global__ void __launch_bounds__(256, 3) k_q4_r27_hc(const uint8_t * __restrict
         for (int t = 0; t < NT; ++t) x[t] = fmaf(2.0f * (1.0f / (1.0f + expf(-z[t]))), bias[t], x[t]);
     }
     r27_issue();
-    if (tid == 0) {
-        while (__hip_atomic_load(&epoch.done, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target)
-            __builtin_amdgcn_s_sleep(1);
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    }
-    __syncthreads();
-    __builtin_amdgcn_buffer_wbinvl1();
     __shared__ block_q8_1 yl[NT][Q4_RK / 32];
     __shared__ float gs[NT][Q4_HC][64];
     float xn[NT], lo[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
         if (bo) R[t * 4 * Q4_E + off] = x[t];
-        xn[t] = __hip_atomic_load(scb + t * 4 + wave, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) * x[t] * wc;
+        xn[t] = scb[t * 4 + wave] * x[t] * wc;
     }
     r27_partials(part, tid, lo);
     q8v4_load(base + 2*4352, lane, wu[2]);
@@ -250,7 +229,7 @@ __global__ void __launch_bounds__(256, 3) k_q4_r27_hc(const uint8_t * __restrict
         float pv[12], a = 0.0f;
 #pragma unroll
         for (int q = 0; q < 12; ++q)
-            pv[q] = __hip_atomic_load(part + q*PS + tile*NL + Q4_RK + lane, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            pv[q] = part[q*PS + tile*NL + Q4_RK + lane];
 #pragma unroll
         for (int q = 0; q < 12; ++q) a += pv[q];
         inj_new[tile * Q4_HC + lane] = a * 0.25f;
@@ -262,7 +241,13 @@ void q4_r27_hc(int nt, const uint8_t * Wd, size_t rg_bytes, const uint8_t * Wu, 
         float * scb, float eps, float * xo, block_q8_1 * qo, hipStream_t st) {
     static const int logged = fprintf(stderr, "qwen4: G9_R27_HC=1 R6 inject mixer, first nt=%d\n", nt);
     (void) logged;
-    auto * hc = nt == 1 ? k_q4_r27_hc<1> : nt == 2 ? k_q4_r27_hc<2> : k_q4_r27_hc<3>;
-    hc<<<52 + 32, 256, 0, st>>>(Wd, rg_bytes, Wu, rgu_bytes, R, bo, inj, inj_new, w, part, scb, eps, xo, qo);
+    // A kernel boundary orders all old R reads and scratch writes before
+    // the consumer updates R. HIP preserves that ordering during graph replay.
+    auto * produce = nt == 1 ? k_q4_r27_hc<1, true> : nt == 2 ? k_q4_r27_hc<2, true> : k_q4_r27_hc<3, true>;
+    auto * consume = nt == 1 ? k_q4_r27_hc<1, false> : nt == 2 ? k_q4_r27_hc<2, false> : k_q4_r27_hc<3, false>;
+    produce<<<52, 256, 0, st>>>(Wd, rg_bytes, Wu, rgu_bytes, R, bo, inj, inj_new, w, part, scb, eps, xo, qo);
+    G9_CK(hipGetLastError());
+    consume<<<32, 256, 0, st>>>(Wd, rg_bytes, Wu, rgu_bytes, R, bo, inj, inj_new, w, part, scb, eps, xo, qo);
+    G9_CK(hipGetLastError());
 }
 } // namespace g9
