@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """tests/testbed/suite.py: live protocol checks of g9-server on the CPU (one g9-testbed process, scripted engine).
-  suite.py [-k TEXT] [--jobs N] [--no-modules] [--env K=V ...] [--bin PATH] [--model GGUF] [--keep-log FILE]
+  suite.py [-k TEXT] [--jobs N] [--features] [--no-modules] [--env K=V ...] [--bin PATH] [--model GGUF] [--keep-log FILE]
 Prints PASS / FAIL / KNOWN a check and a last line; exit 1 when a check fails. KNOWN: a fault this suite found that the
 server still has (listed in KNOWN below, with what is wrong); once it is fixed the check says so and fails until it is
-taken off the list. The tests/api81_*_smoke.py modules present are run at the end through tests/api81_smoke.py's runner.
-What it cannot show is in docs/testbed.md."""
+taken off the list. The checks run with the server's defaults; the tests/api81_*_smoke.py modules present then run through
+tests/api81_smoke.py's client on a second server with every opt-in feature on (harness.SWITCHES). --features turns those on
+for the checks as well: what they promise must hold with the features too.
+It proves the HTTP side only: no model, no KV cache, no GPU and no speed."""
 import argparse, base64, concurrent.futures, itertools, os, re, runpy, sys, threading, time, traceback
 import json
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
-from harness import MARKUP, ROOT, Server, call
+from harness import MARKUP, ROOT, SWITCHES, Server, call
 
 CHECKS, ALONE, KNOWN = [], [], {}
 _n = itertools.count(1)
@@ -885,7 +887,7 @@ MODULE_SCRIPTS = []
 
 
 def modules(srv, only):
-    """each tests/api81_*_smoke.py through the shared runner's client, on this server"""
+    """each tests/api81_*_smoke.py through the shared runner's client"""
     runner = runpy.run_path(str(ROOT / "tests/api81_smoke.py"))
     os.environ["RUBY_API_KEY"] = srv.key
     ws = Path(srv.binary).with_name("g9-responses-ws-test")
@@ -916,6 +918,7 @@ def main():
     ap.add_argument("-k", default="", help="only checks whose name holds this")
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--no-modules", action="store_true")
+    ap.add_argument("--features", action="store_true", help="the checks, too, with every opt-in feature on")
     ap.add_argument("--env", action="append", default=[], metavar="K=V", help="a setting for the server")
     ap.add_argument("--bin"); ap.add_argument("--model"); ap.add_argument("--keep-log")
     ap.add_argument("--list", action="store_true")
@@ -947,17 +950,16 @@ def main():
             err = traceback.format_exc(limit=-3)
         report(name, err, time.time() - t)
 
-    with Server(binary=a.bin, model=a.model, env=dict(e.split("=", 1) for e in a.env), log=a.keep_log) as S:
+    env = dict(e.split("=", 1) for e in a.env)
+    if a.features:
+        env = dict(SWITCHES, **env)
+    with Server(binary=a.bin, model=a.model, env=env, log=a.keep_log) as S:
         E = S.engine
         with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
             list(ex.map(run, [c for c in CHECKS if a.k in c[0]]))
         for c in ALONE:
             if a.k in c[0]:
                 run(c)
-        if not a.no_modules:
-            for m in modules(S, a.k):
-                report(*m)
-
         def quiet():   # nothing left running, nothing crashed
             eq([r["state"] for r in E.log() if r["state"] not in ("done", "cancelled", "error")], [], "requests left")
             eq([s for s in S.get("/slots") if s["is_processing"]], [], "busy slots")
@@ -965,8 +967,15 @@ def main():
             assert re.search(r"^llamacpp:requests_processing 0$", m, re.M), "requests_processing is not 0"
             eq(S.p.poll(), None, "server exit code")
         run(("server.quiet-at-the-end", quiet))
+        start = S.start_s
+    if not a.no_modules:
+        with Server(binary=a.bin, model=a.model, env=dict(SWITCHES, **env), log=a.keep_log and a.keep_log + ".features") as S:
+            E = S.engine
+            for m in modules(S, a.k):
+                report(*m)
+            run(("features.quiet-at-the-end", quiet))
     total = sum(res.values())
-    print(f"{'FAILED' if res['FAIL'] else 'OK'}: {res['PASS']} passed, {res['FAIL']} failed, {res['KNOWN']} known of {total} in {time.time() - t0:.1f} s (server start {S.start_s:.2f} s)")
+    print(f"{'FAILED' if res['FAIL'] else 'OK'}: {res['PASS']} passed, {res['FAIL']} failed, {res['KNOWN']} known of {total} in {time.time() - t0:.1f} s (server start {start:.2f} s)")
     return 1 if res["FAIL"] or not total else 0
 
 

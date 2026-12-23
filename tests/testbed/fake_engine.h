@@ -12,6 +12,7 @@
 //     delay_ms     wait before every token;  prefill_ms: wait before the first
 //     hold_prefill true: stop before the first token until released;  hold_after N: stop after N tokens until released
 //     fail         error text: the engine throws it, before the first token or after fail_after tokens
+//     tools        true: only for a request with a grammar (tools or a schema), so that a client's title request does not take it
 //     finish       "stop" (default), "length" or "cancelled": how the reply ends when its text is used up
 //   POST /release  {id}: let a held script go on
 //   GET  /log      every request: slot, prompt, sampling, reply so far, how it ended, what the grammar thought of it
@@ -30,7 +31,7 @@ namespace testbed {
 
 struct Script {
     int id = 0, times = 1, delay_ms = 0, prefill_ms = 0, hold_after = -1, fail_after = 0;
-    bool hold_prefill = false, released = false;
+    bool hold_prefill = false, released = false, tools = false;
     std::string match, text, think, fail, finish = "stop";
 };
 struct Record {
@@ -119,7 +120,7 @@ public:
             rec->slot = s; rec->n_reused = out.n_reused; rec->state = "prefill";
             Script * best = nullptr;
             for (Script & x : g_scripts)
-                if (x.times != 0 && prompt.find(x.match) != std::string::npos && (!best || x.match.size() > best->match.size())) best = &x;
+                if (x.times != 0 && (!x.tools || rec->grammar) && prompt.find(x.match) != std::string::npos && (!best || x.match.size() > best->match.size())) best = &x;
             if (best) { sc = *best; if (best->times > 0) --best->times; rec->script = sc.id; }
             else { sc.text = "This is the test engine's plain reply, always the same."; }
         }
@@ -259,13 +260,13 @@ static void control(int port) {
     });
     c.Post("/script", [js](const httplib::Request & rq, httplib::Response & res) {
         const json b = json::parse(rq.body);
-        static const std::set<std::string> known = {"match", "text", "think", "times", "delay_ms", "prefill_ms", "hold_prefill", "hold_after", "fail", "fail_after", "finish"};
+        static const std::set<std::string> known = {"match", "text", "think", "times", "delay_ms", "prefill_ms", "hold_prefill", "hold_after", "fail", "fail_after", "finish", "tools"};
         for (auto & kv : b.items()) if (!known.count(kv.key())) throw std::runtime_error("unknown field " + kv.key());
         Script s;
         s.match = b.at("match").get<std::string>(); s.text = b.value("text", ""); s.think = b.value("think", "");
         s.times = b.value("times", 1); if (s.times == 0) s.times = -1;
         s.delay_ms = b.value("delay_ms", 0); s.prefill_ms = b.value("prefill_ms", 0);
-        s.hold_prefill = b.value("hold_prefill", false); s.hold_after = b.value("hold_after", -1);
+        s.hold_prefill = b.value("hold_prefill", false); s.tools = b.value("tools", false); s.hold_after = b.value("hold_after", -1);
         s.fail = b.value("fail", ""); s.fail_after = b.value("fail_after", 0); s.finish = b.value("finish", "stop");
         std::lock_guard<std::mutex> lk(g_mu);
         s.id = g_next++;

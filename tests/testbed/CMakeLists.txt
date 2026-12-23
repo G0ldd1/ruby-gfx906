@@ -31,3 +31,9 @@ target_link_libraries(g9-testbed PRIVATE llama-common llama ggml ggml-base mtmd 
 # would stop the program at address 0.
 target_compile_options(g9-testbed PRIVATE -fno-pie -w)
 target_link_options(g9-testbed PRIVATE -no-pie -Wl,--unresolved-symbols=ignore-all)
+# the WebSocket smoke module's client, where that feature is in the tree
+if (EXISTS ${R}/tests/api81_ws_cpu.cpp)
+    add_executable(g9-responses-ws-test ${R}/tests/api81_ws_cpu.cpp)
+    target_link_libraries(g9-responses-ws-test PRIVATE cpp-httplib)
+    target_include_directories(g9-responses-ws-test PRIVATE ${R}/tools ${LCPP}/vendor ${LCPP}/vendor/cpp-httplib)
+endif()

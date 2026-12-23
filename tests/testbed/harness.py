@@ -8,6 +8,10 @@ MODELS = [os.environ.get("TESTBED_MODEL", ""),   # only the header is read: voca
           str(Path.home() / "LLMs/dust9b/Qwen3.5-4B-IQ4_XS.gguf")]
 
 
+# the opt-in features of the API branches; a server without one of them ignores its switch
+SWITCHES = {"G9_RESPONSES_STATE": "1", "G9_RESPONSES_COMPACT": "1", "G9_RESPONSES_WS": "1", "G9_STRICT_TOOLS": "1", "G9_TOOL_BATCH": "1"}
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -35,8 +39,7 @@ class Server:
             argv += ["--api-key-file", str(kf)]
         # nothing from the caller's G9_ settings; pings every second so that a keep-alive can be seen
         e = {k: v for k, v in os.environ.items() if not k.startswith(("G9_", "RUBY_"))}
-        e.update({"G9_SSE_PING": "1", "G9_RESPONSES_STATE": "1", "G9_RESPONSES_COMPACT": "1", "G9_RESPONSES_WS": "1"} if key else {"G9_SSE_PING": "1"})
-        e.update(env or {})
+        e.update({"G9_SSE_PING": "1"}, **(env or {}))
         self.slots, self.ctx = slots, ctx
         self.logf = open(self.log_path, "wb")
         t0 = time.time()
