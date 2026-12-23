@@ -13,7 +13,6 @@ RES, ONLY = {"PASS": 0, "FAIL": 0, "KNOWN": 0, "SKIP": 0}, ""
 EXTRA = Path("/clients")   # clients.sh's $CLIENT_EXTRA
 KNOWN = {   # end of a check's name: (text its failure must hold, what is wrong). Fixed: the check fails until it is taken off
     "answer-schema": ("cannot be combined with tools", "a JSON schema for the answer beside tools is a 400: codex exec --output-schema cannot be used"),
-    "genai-as-it-comes": ("invalid or missing API key", "google-genai 3.12 asks under /v1/models/NAME:generateContent unless told api_version='v1beta'; Ruby has the Gemini routes only there, and answers 401"),
 }
 TRICKY = 'line 1\n  "two" \\ {x} caf\u00e9 \U0001F600 <b>&amp;</b>\n\tend'
 

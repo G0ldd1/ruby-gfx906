@@ -8,7 +8,9 @@ client = genai.Client(api_key="RUBY_KEY", http_options={"base_url": "http://127.
 print(client.models.generate_content(model="ruby", contents="What is 2+2?").text)
 ```
 
-It works through `ruby serve` too: the model name in the path picks the model.
+It works through `ruby serve` too: the model name in the path picks the model. The three calls (`:generateContent`,
+`:streamGenerateContent`, `:countTokens`) also answer under `/v1/models/NAME`, where the Python SDK goes with the settings above.
+The model list is only under `/v1beta`, because `/v1/models` is OpenAI's: for `client.models.list()` add `"api_version": "v1beta"`.
 
 Use a single URL-safe server alias such as `ruby`. Discovery returns one loaded
 model. Input and output share the advertised context window. Ruby uses its

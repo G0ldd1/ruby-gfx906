@@ -11,7 +11,7 @@
         if (rq.matches[1].str() != alias) { gemini_error(res, 404, "unknown model"); return; }
         res.set_content(g9gemini::dump(g9gemini::model(alias,n_ctx)), "application/json");
     });
-    svr.Post(R"(/v1beta/models/([^/]{1,256}):(generateContent|streamGenerateContent|countTokens))",
+    svr.Post(R"(/v1(?:beta)?/models/([^/]{1,256}):(generateContent|streamGenerateContent|countTokens))",
              [&](const httplib::Request & rq, httplib::Response & res) {
         if (rq.matches[1].str() != alias) { gemini_error(res, 404, "unknown model"); return; }
         const auto method = rq.matches[2].str();

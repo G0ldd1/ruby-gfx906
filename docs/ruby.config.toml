@@ -12,3 +12,7 @@ wire_api = "responses"
 requires_openai_auth = false
 supports_websockets = false
 env_key = "RUBY_API_KEY"
+
+# Codex's usage reports go to its own cloud, not to Ruby. Without a network they hold up the end of every run.
+[analytics]
+enabled = false

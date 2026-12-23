@@ -887,7 +887,7 @@ def every_route__needs_the_key():
     src = "".join((ROOT / "tools" / f).read_text(errors="replace") for f in ("g9-server.cpp", "g9-responses-ws.inc", "g9-native-runtime.h") if (ROOT / "tools" / f).exists())
     routes = {(m, p) for m, p in re.findall(r'svr\.(Get|Post|Delete)\("(/[^"]*)"', src) if p != "/health"}
     routes |= {("Get", "/v1/responses/resp_x"), ("Delete", "/v1/responses/resp_x"), ("Post", "/v1/responses"), ("Get", "/ruby/v1/models"), ("Get", "/ruby/v1/models/x"),
-               ("Post", "/ruby/v1/models/x/load"), ("Get", "/v1beta/models/x"), ("Post", "/v1beta/models/x:generateContent"), ("Get", "/no/such/route")}
+               ("Post", "/ruby/v1/models/x/load"), ("Get", "/v1beta/models/x"), ("Post", "/v1beta/models/x:generateContent"), ("Post", "/v1/models/x:generateContent"), ("Get", "/no/such/route")}
     assert len(routes) > 25, f"found only {len(routes)} routes in the source"
     up = {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
     bad = []

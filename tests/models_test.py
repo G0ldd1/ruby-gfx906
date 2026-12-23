@@ -390,6 +390,8 @@ def check_router(tmp):
         st, body = http("POST", R.url + "/v1beta/models/A:generateContent?alt=json", {"contents": []}, goog)
         c = jget(content(body) or "")
         res(st == 200 and c.get("alias") == "a" and c.get("path") == "/v1beta/models/a:generateContent?alt=json", "router.gemini-model", str(c.get("path")))
+        st, body = http("POST", R.url + "/v1/models/a:generateContent", {"contents": []}, goog)
+        res(st == 200 and jget(content(body) or "").get("path") == "/v1beta/models/a:generateContent", "router.gemini-v1", "google-genai's path without an api_version: HTTP %d" % st)
         sts = [http("POST", R.url + "/v1beta/models/nope:generateContent", {}, goog)[0], http("GET", R.url + "/v1beta/models")[0],
                http("GET", R.url + "/v1/models", headers=goog)[0]]
         res(sts == [404, 401, 401], "router.gemini-refused", "unknown model, no key, the Google header elsewhere: HTTP %s" % sts)

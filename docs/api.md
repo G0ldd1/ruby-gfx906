@@ -95,7 +95,7 @@ use. `json_object` allows any JSON object. Ollama's `format` (`"json"` or a sche
   `items`, `minItems` / `maxItems`, string `pattern` and `format` (subset), `anyOf` / `oneOf`, `$ref` within the schema.
   A schema it cannot turn into a grammar gets 400.
 - A reply cut off by `max_tokens` is incomplete JSON (`finish_reason: "length"`).
-- Not with `tools` in the same request (400).
+- Not with `tools` in the same request (400). `codex exec --output-schema` always sends both, so it cannot be used.
 - Inkling: its answer is a `<|content_text|>` block after its thinking blocks, so the grammar starts at that block
   and ends with it; the thinking blocks are free.
 

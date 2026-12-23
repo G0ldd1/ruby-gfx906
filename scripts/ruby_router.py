@@ -46,7 +46,15 @@ RERANK_PATHS = {"/v1/rerank", "/rerank", "/v1/reranking", "/reranking"}
 CHAT_PATHS = {"/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions", "/v1/messages",
               "/api/chat", "/api/generate"}
 WANT = {"embed": "an embedding", "rerank": "a reranker", "chat": "a chat"}
-GEMINI = re.compile(r"/v1beta/models/([^/:]{1,256})(:[A-Za-z]+)?$")     # the Gemini API names its model in the path
+# The Gemini API names its model in the path. google-genai for Python uses /v1 for the calls when it is given only a base_url
+GEMINI = re.compile(r"/v1(?:beta)?/models/([^/:]{1,256})(:[A-Za-z]+)?$")
+GEMINI_V1 = re.compile(r"/v1/models/[^/:]{1,256}:(generateContent|streamGenerateContent|countTokens)$")
+
+
+def is_gemini(path):
+    return path.startswith("/v1beta/") or bool(GEMINI_V1.match(path))
+
+
 KEYED = ("G9_RESPONSES_STATE", "G9_RESPONSES_COMPACT", "G9_RESPONSES_WS")
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
        "transfer-encoding", "upgrade", "content-length", "host", "authorization", "x-api-key", "x-ruby-model-admin-key"}
@@ -509,7 +517,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return True
         a = self.headers.get("Authorization", "")
         k = a[7:] if a.startswith("Bearer ") else self.headers.get("x-api-key", "")
-        if urllib.parse.urlsplit(self.path).path.startswith("/v1beta/"):    # the header Google's SDKs send, there only
+        if is_gemini(urllib.parse.urlsplit(self.path).path):    # the header Google's SDKs send, there only
             k = self.headers.get("x-goog-api-key", k)
         import hmac
         return hmac.compare_digest(k.encode(), self.api_key.encode())
@@ -562,7 +570,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if ruby_models_api.model_route(u.path):
             return ruby_models_api.serve(self, u)
         R = self.router
-        if u.path.startswith("/v1beta/"):
+        if is_gemini(u.path):
             return self.gemini(u, b"")
         if u.path in ("/", "/health"):
             return self.send_json(200, {"status": "ok", "models": {n: b.state for n, b in R.backends.items()}})
@@ -612,7 +620,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = self.read_body()
         except (ValueError, OSError):
             return self.error(400, "could not read the request body")
-        if u.path.startswith("/v1beta/"):
+        if is_gemini(u.path):
             return self.gemini(u, body)
         if not self.authorized():
             return self.error(401, "invalid API key", "authentication_error")

@@ -16,6 +16,7 @@ inline void test(Check check) {
     check(plain["messages"].size()==1 && plain["messages"][0]["role"]=="user" &&
           plain["messages"][0]["content"]=="hi" && !plain.contains("temperature"),"gemini.default template and sampling");
     check(path("/v1beta/models") && path("/v1beta/models/ruby:countTokens") && !path("/v1/models") &&
+          path("/v1/models/ruby:generateContent") && !path("/v1/models/ruby") && !path("/v1/models/ruby:other") &&
           !path("/v1beta/modelsx") && !path("/v1/responses"), "gemini.auth scope");
     check(model("ruby",4096)["name"]=="models/ruby" && model("ruby",4096)["inputTokenLimit"]==4096, "gemini.discovery");
     check(error(401,"denied")["error"]["status"]=="UNAUTHENTICATED" &&

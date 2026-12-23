@@ -104,6 +104,14 @@ The model name identifies the local alias. The client selects its tool set. Keep
 and disable unneeded integrations. Codex's bundled models use freeform patches. When a client offers
 `apply_patch` as a custom grammar tool, Ruby returns the original patch string for the client to validate
 and approve. Ruby never applies a patch. Keep chat history in the client and send complete items each turn.
+
+With only a provider set, Codex says "Model metadata not found" and offers no `apply_patch` tool; the model can still edit files
+through the shell. To get the tool, copy an entry from `codex debug models --bundled` into a file `{"models": [...]}`, set its
+`slug` to `ruby` and its `apply_patch_tool_type` to `"freeform"`, and name the file in `model_catalog_json`.
+
+`codex exec --output-schema` does not work yet: it sends a schema for the answer beside its tools, which Ruby refuses
+([Structured output](api.md#structured-output)).
+
 This profile uses SSE and does not require stored responses or a remote search provider.
 
 ## OpenAI SDK and scripts

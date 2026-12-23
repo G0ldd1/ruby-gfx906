@@ -18,8 +18,14 @@ using std::string;
 inline void require(bool ok, const string & why) {
     if (!ok) throw std::invalid_argument(why);
 }
+// /v1beta/models... and, for the three calls only, /v1/models/NAME:method, where google-genai for Python goes when it has a base_url
+// and no api_version. Every other path under /v1 is OpenAI's.
 inline bool path(const string & s) {
-    return s == "/v1beta/models" || s.rfind("/v1beta/models/", 0) == 0;
+    if (s == "/v1beta/models" || s.rfind("/v1beta/models/", 0) == 0) return true;
+    if (s.rfind("/v1/models/", 0) != 0) return false;
+    const auto colon = s.rfind(':');
+    const string method = colon == string::npos ? "" : s.substr(colon + 1);
+    return method == "generateContent" || method == "streamGenerateContent" || method == "countTokens";
 }
 inline json error(int code, const string & message) {
     const char * status = code == 400 ? "INVALID_ARGUMENT" : code == 401 ? "UNAUTHENTICATED" :
