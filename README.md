@@ -275,8 +275,8 @@ Ruby packs inputs for dense verification, writes small top-k results directly an
   <img alt="Two GPUs, one model: Qwen4-35B-A3B prefill 2320 tok/s on two cards vs 1574 on one; one Qwen4 chat 144 vs 152; one Qwen3.8-27B chat 75 vs 56 with the tensor split." src="assets/v2-gpus-light.svg" width="100%">
 </picture>
 
-Everything here is optional: without these settings Ruby uses one card. It can split one model across two cards. These two ways work on Qwen3.8-27B or on two
-16 GB cards; the row split and a copy on each card are at the end of this section:
+Everything here is optional: without these settings Ruby uses one card. It can split one model across two cards. This table is about
+the layer and tensor splits; the row split and a copy on each card are at the end of this section:
 
 | <img width="1000" height="0"> | Layer split (`-e G9_SPLIT=1,0`) <img width="1000" height="0"> | Tensor split (`-e G9_TSPLIT=0,1`), opt-in <img width="1000" height="0"> |
 |---|---|---|
@@ -335,15 +335,19 @@ any OpenAI-compatible server or Anthropic's API too. See [harness/](harness/READ
 
 ```bash
 docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
+mkdir -p ~/models   # then download Qwen3.8-27B (12 GB) into it:
+docker run --rm --user $(id -u):$(id -g) -v ~/models:/models ghcr.io/g0ldd1/ruby-gfx906:latest pull qwen3.8-27b
 docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \
   --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined \
   -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf --name ruby ghcr.io/g0ldd1/ruby-gfx906:latest
 ```
 
+`pull` prints a command with the best settings for your card. On a 16 GB card, add `-e KV=q8_0` to the one above.
+
 Then, in a second terminal, chat with it, tools included: `docker exec -it ruby ruby-harness` (or `chat`). Ruby-Harness
 also runs on its own against any OpenAI-compatible server or Anthropic's API ([harness/](harness/README.md)).
 
-For Qwen4-35B-A3B, put both parts of the file in `~/models` and set `MODEL` to the first
+For Qwen4-35B-A3B, run `pull qwen4` instead, or put both parts of the file in `~/models` yourself, and set `MODEL` to the first
 (`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`); it needs about 12 GB of free system RAM besides the GPU. For
 faster MTP, also put the new MTP head file in the same folder: Ruby picks it up by itself (see
 [docs/mtp-head.md](docs/mtp-head.md); download: [Goldd1/Qwen4-35B-A3B-MTP-GGUF](https://huggingface.co/Goldd1/Qwen4-35B-A3B-MTP-GGUF) on Hugging Face).
