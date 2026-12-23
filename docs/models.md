@@ -18,6 +18,8 @@ files are yours, and `ruby list` works while a server holds port 8080. `ruby ser
 
 From a clone of this repo, `python3 scripts/ruby.py` does the same with `~/models` (or `--models-dir`).
 
+To see what fits before you start, set up a coding agent, check an installation or measure speed, see [the tools](utilities.md).
+
 ## Experimental models from local files
 
 - **[Flint 40B](../models/flint/README.md)** runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.

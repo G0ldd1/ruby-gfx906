@@ -23,6 +23,8 @@ non-zero if anything failed. No tag without a green SUMMARY in the release notes
 | M | model management (`models_test.py`): `ruby pull --dry-run` picks on 1x16, 1x32, 2x16, 2x32; downloads from a fake hub (resume, sha256, token not redirected, registry); `ruby serve` with fake backends (two models together, least-recently-used unloading, streaming, busy model kept, errors); full gate: the router with real g9-servers, two models on one card and switching |
 | S | layer split (`G9_SPLIT=1,0`) with both cards capped at 16 GB (`G9_VRAM_LIMIT_GB=16`): C's golden replies for Qwen3.8 and Qwen4 (Qwen4 Q4_K_XL needs both cards at 16 GB); Qwen4 split with 4 slots (the pipelined decode): concurrent replies equal to solo ones. The row split (`G9_RSPLIT=0,1`) and `G9_CARDS=0,1`: the golden replies and the same 4-slot check |
 
+`kit_test.py` tests the tools in `scripts/ruby_kit` ([docs/utilities.md](../docs/utilities.md)): offline, about 5 s. `kit_parity.py` compares their VRAM fit with `g9-info --fit` on real files (CPU only); run both after a change to `src/core/fit.cpp`, `repack.cpp` or `pick_layout`.
+
 `--quick` runs A, B, C, F and M without its GPU part (about 25 min). The full gate needs `--prev` and runs everything (a few hours). D and I
 need node and the OpenAI and Anthropic JS SDKs (`G9_TEST_NODE`, `G9_TEST_OPENAI`, `G9_TEST_ANTHROPIC`).
 
