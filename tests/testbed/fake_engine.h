@@ -160,7 +160,9 @@ public:
         state("writing");
         const size_t tail = prompt.find_last_not_of(" \n");   // did the template leave the thinking open?
         const bool open = tail != std::string::npos && tail >= 6 && prompt.compare(tail - 6, 7, "<think>") == 0;
-        const std::string say = open ? sc.think + "\n</think>\n\n" + sc.text : sc.text;
+        // a grammar that holds from the answer's first token (a schema, a required call) leaves no room for blank lines
+        const bool strict = r.grammar && !r.grammar->grammar_lazy;
+        const std::string say = open ? sc.think + (strict ? "\n</think>" : "\n</think>\n\n") + sc.text : sc.text;
         std::unique_ptr<Sampler> g;   // the request's grammar judges the scripted tokens; it does not change them
         if (r.grammar) {
             SamplerParams sp = r.sp; sp.temp = 0;
