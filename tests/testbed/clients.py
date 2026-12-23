@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""tests/testbed/clients.py cli|python: real clients against the CPU test server. Run it through clients.sh, which gives it
+"""tests/testbed/clients.py cli|python|codex: real clients against the CPU test server. Run it through clients.sh, which gives it
 a container without a network. A client's own tools really run (in /tmp of the container); only the model is scripted."""
-import json, os, re, shutil, signal, subprocess, sys, time, traceback
+import concurrent.futures, json, os, re, shutil, signal, subprocess, sys, time, traceback
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness import ROOT, Server, call
@@ -9,7 +9,12 @@ from harness import ROOT, Server, call
 HOME = Path(os.environ.get("HOME", "/tmp/home"))
 KEEP = {k: os.environ[k] for k in ("PATH", "HOME") if k in os.environ}
 PI = Path("/opt/node/lib/node_modules/@earendil-works/pi-coding-agent")
-RES, ONLY = {"PASS": 0, "FAIL": 0, "SKIP": 0}, ""
+RES, ONLY = {"PASS": 0, "FAIL": 0, "KNOWN": 0, "SKIP": 0}, ""
+EXTRA = Path("/clients")   # clients.sh's $CLIENT_EXTRA
+KNOWN = {   # end of a check's name: (text its failure must hold, what is wrong). Fixed: the check fails until it is taken off
+    "answer-schema": ("cannot be combined with tools", "a JSON schema for the answer beside tools is a 400: codex exec --output-schema cannot be used"),
+    "genai-as-it-comes": ("invalid or missing API key", "google-genai 3.12 asks under /v1/models/NAME:generateContent unless told api_version='v1beta'; Ruby has the Gemini routes only there, and answers 401"),
+}
 TRICKY = 'line 1\n  "two" \\ {x} caf\u00e9 \U0001F600 <b>&amp;</b>\n\tend'
 
 
@@ -22,6 +27,9 @@ def run(name, f, *a):
         kind, note = ("SKIP", d[5:]) if d.startswith("SKIP ") else ("PASS", d)
     except Exception:
         kind, note = "FAIL", traceback.format_exc(limit=-3)
+    for end, (sign, what) in KNOWN.items():
+        if name.endswith(end) and kind != "SKIP":
+            kind, note = ("FAIL", "fixed: take it off the KNOWN list") if kind == "PASS" else ("KNOWN", what) if sign in note else (kind, note)
     RES[kind] += 1
     print(f"{kind:5} {name} ({time.time() - t:.2f} s)" + (f": {note.strip()}" if note else ""), flush=True)
 
@@ -75,6 +83,51 @@ class Pi:
         return ["pi", "-p", "--model", "ruby/ruby-testbed", "--thinking", "low" if self.thinking else "off", "-na"] + (["-c"] if more else []) + [prompt]
 
 
+class OpenCode:
+    """opencode over one of the APIs its providers speak"""
+    tools = {"write": ("write", "filePath", "content"), "run": "bash"}
+
+    def __init__(self, what, npm, path):
+        self.npm, self.path, self.name = npm, path, "opencode-" + what
+
+    def here(self):
+        return (EXTRA / "npm/opencode/bin/opencode").is_file()
+
+    def version(self):
+        return "opencode " + json.loads((EXTRA / "npm/opencode/package.json").read_text())["version"]
+
+    def env(self, s):
+        h = HOME / self.name; h.mkdir(parents=True, exist_ok=True); f = h / "config.json"
+        f.write_text(json.dumps({"autoupdate": False, "share": "disabled", "model": "ruby/ruby-testbed", "small_model": "ruby/ruby-testbed", "permission": "allow",
+            "provider": {"ruby": {"npm": self.npm, "name": "Ruby", "options": {"baseURL": f"http://127.0.0.1:{s.port}{self.path}", "apiKey": s.key},
+                                  "models": {"ruby-testbed": {"name": "Ruby", "limit": {"context": s.ctx, "output": 4000}}}}}}))
+        return {"PATH": KEEP["PATH"], "HOME": str(h), "OPENCODE_CONFIG": str(f), "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_LSP_DOWNLOAD": "1"}
+
+    def argv(self, prompt, more=False):
+        return [str(EXTRA / "npm/opencode/bin/opencode"), "run"] + (["--continue"] if more else []) + [prompt]
+
+
+class Gemini:
+    """Gemini CLI over /v1beta"""
+    name, tools = "gemini-cli", {"write": ("write_file", "file_path", "content"), "run": "run_shell_command"}
+    js = EXTRA / "npm/gemini-cli/bundle/gemini.js"
+
+    def here(self):
+        return self.js.is_file()
+
+    def version(self):
+        return "Gemini CLI " + json.loads((EXTRA / "npm/gemini-cli/package.json").read_text())["version"]
+
+    def env(self, s):
+        d = HOME / "gemini/.gemini"; d.mkdir(parents=True, exist_ok=True)
+        (d / "settings.json").write_text(json.dumps({"security": {"auth": {"selectedType": "gemini-api-key"}}, "privacy": {"usageStatisticsEnabled": False},
+                                                     "general": {"enableAutoUpdate": False, "enableAutoUpdateNotification": False}, "telemetry": {"enabled": False}}))
+        return {"PATH": KEEP["PATH"], "HOME": str(HOME / "gemini"), "GEMINI_API_KEY": s.key, "GOOGLE_GEMINI_BASE_URL": f"http://127.0.0.1:{s.port}", "GEMINI_CLI_TRUST_WORKSPACE": "true"}
+
+    def argv(self, prompt, more=False):
+        return ["node", str(self.js), "-m", "ruby-testbed", "--approval-mode", "yolo"] + (["--resume", "latest"] if more else []) + ["-p", prompt]
+
+
 def go(cl, s, cwd, prompt, more=False, timeout=60):
     return subprocess.run(cl.argv(prompt, more), cwd=cwd, env=cl.env(s), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
 
@@ -96,11 +149,11 @@ def agent_loop(cl, s):
     w, arg_path, arg_text = cl.tools["write"]
     p = str(d / "notes" / "a b.txt")
     s.engine.say(k, "I will write it.\n" + call(w, **{arg_path: p, arg_text: TRICKY}), think="First the file.", tools=True)
-    s.engine.say(k, call(cl.tools["run"], command="wc -c < 'notes/a b.txt'; echo MARK-$((40+2))", **({"description": "Count"} if cl.name == "claude" else {})), think="Then count.", tools=True)
+    s.engine.say(k, call(cl.tools["run"], command="wc -c < 'notes/a b.txt'; echo MARK-$((40+2))", **({} if cl.name.startswith(("pi-", "opencode-")) else {"description": "Count"})), think="Then count.", tools=True)
     s.engine.say(k, "All done: caf\u00e9 \U0001F600.", think="Finish.", tools=True)
     r = go(cl, s, d, f"Please write the file and count it. {k}")
     eq(r.returncode, 0, "exit code, " + (r.stderr or r.stdout)[-600:])
-    eq(r.stdout.strip(), "All done: caf\u00e9 \U0001F600.", "the answer printed")
+    eq(r.stdout.strip().splitlines()[-1:], ["All done: caf\u00e9 \U0001F600."], "the answer printed")
     eq(Path(p).read_text(), TRICKY, "the file written")
     rs = mine(s, k)
     eq(len(rs), 3, "requests")
@@ -202,6 +255,113 @@ def js_gemini(s):
     s.engine.say(PARIS, call("get_weather", city="Paris"))
     s.engine.say(PARIS, "It is 18 degrees and cloudy.")
     return js(ROOT / "tests/testbed/sdk-gemini.mjs", s)
+
+
+# ======================================================================================= Python SDKs in the clients folder
+def extra_python():
+    p = next(iter((EXTRA / "py/lib").glob("python3*/site-packages")), None) if (EXTRA / "py/lib").is_dir() else None
+    if p and str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+    return p
+
+
+def py_genai(s):
+    if not extra_python():
+        return "SKIP not in the clients folder"
+    from google import genai
+    from google.genai import errors, types
+    s.engine.reset()
+    c = genai.Client(api_key=s.key, http_options=types.HttpOptions(base_url=f"http://127.0.0.1:{s.port}", api_version="v1beta"))
+    m = "ruby-testbed"
+    s.engine.say(FRANCE, "Paris \u4f60", think="Easy.", times=3)
+    conf = types.GenerateContentConfig(temperature=0.5, top_k=40, top_p=0.9, max_output_tokens=500, safety_settings=[types.SafetySetting(category="HARM_CATEGORY_HARASSMENT", threshold="BLOCK_NONE")])
+    a = c.models.generate_content(model=m, contents=FRANCE, config=conf)
+    eq((a.text, a.candidates[0].finish_reason.name), ("Paris \u4f60", "STOP")); eq(s.engine.log(FRANCE)[0]["top_k"], 40)
+    parts = list(c.models.generate_content_stream(model=m, contents=FRANCE, config=conf))
+    eq("".join(x.text or "" for x in parts), "Paris \u4f60"); eq(parts[-1].usage_metadata.candidates_token_count, a.usage_metadata.candidates_token_count)
+    t = c.models.generate_content(model=m, contents=FRANCE, config=types.GenerateContentConfig(thinking_config=types.ThinkingConfig(include_thoughts=True)))
+    eq([(bool(p.thought), p.text) for p in t.candidates[0].content.parts], [(False, "Paris \u4f60")], "docs/gemini.md: no thoughts, and none in the answer")
+    ran = []
+
+    def get_weather(city: str, unit: str = "C") -> dict:
+        """Current weather for a city"""
+        ran.append(city)
+        return {"temp": {"Paris": 18, "Rome": 25}[city]}
+    s.engine.say(PARIS, call("get_weather", city="Paris") + "\n" + call("get_weather", city="Rome")); s.engine.say(PARIS, "18 and 25.")
+    r = c.models.generate_content(model=m, contents=PARIS, config=types.GenerateContentConfig(tools=[get_weather]))   # the SDK runs the functions itself
+    eq((r.text, sorted(ran)), ("18 and 25.", ["Paris", "Rome"]))
+    p = s.engine.log(PARIS)[1]["prompt"]; assert p.rindex("18") < p.rindex("25"), "results in the order of the calls"
+    decl = types.Tool(function_declarations=[types.FunctionDeclaration(name="get_weather", parameters_json_schema=WEATHER)])
+    s.engine.say("STREAMED", call("get_weather", city="Oslo"))
+    fc = [f for x in c.models.generate_content_stream(model=m, contents="STREAMED", config=types.GenerateContentConfig(tools=[decl])) for f in x.function_calls or []]
+    eq([(f.name, f.args) for f in fc], [("get_weather", {"city": "Oslo"})])
+    s.engine.say("JSON-PLEASE", '{"city": "Rome"}')
+    j = c.models.generate_content(model=m, contents="JSON-PLEASE", config=types.GenerateContentConfig(response_mime_type="application/json", response_json_schema=WEATHER))
+    eq(j.text, '{"city": "Rome"}'); assert s.engine.log("JSON-PLEASE")[0]["grammar_ok"]
+    chat = c.chats.create(model=m); s.engine.say("CHAT-ONE", "First."); s.engine.say("CHAT-ONE", "Second.")
+    eq((chat.send_message("CHAT-ONE").text, chat.send_message("And?").text), ("First.", "Second."))
+    assert c.models.count_tokens(model=m, contents=FRANCE).total_tokens > 0
+    s.engine.say("BREAK", "one two three", fail="scripted failure", fail_after=2, times=20)
+    for f in (lambda: c.models.generate_content(model=m, contents="BREAK"), lambda: list(c.models.generate_content_stream(model=m, contents="BREAK"))):
+        try:
+            f(); raise AssertionError("no error")
+        except errors.APIError as e:
+            eq(e.code, 500)
+    try:
+        bad = genai.Client(api_key="wrong", http_options=types.HttpOptions(base_url=f"http://127.0.0.1:{s.port}", api_version="v1beta")); bad.models.generate_content(model=m, contents="x"); raise AssertionError("a wrong key was taken")
+    except errors.ClientError as e:
+        eq(e.code, 401)
+    return "google-genai " + genai.__version__
+
+
+def py_genai_as_it_comes(s):
+    if not extra_python():
+        return "SKIP not in the clients folder"
+    from google import genai
+    s.engine.say("AS-IT-COMES", "Yes.")
+    c = genai.Client(api_key=s.key, http_options={"base_url": f"http://127.0.0.1:{s.port}"})   # kept: the SDK closes a client nobody holds
+    eq(c.models.generate_content(model="ruby-testbed", contents="AS-IT-COMES").text, "Yes.")
+
+
+def py_ollama(s):
+    if not extra_python():
+        return "SKIP not in the clients folder"
+    import ollama
+    from importlib.metadata import version
+    s.engine.reset()
+    c = ollama.Client(host=f"http://127.0.0.1:{s.port}", headers={"Authorization": "Bearer " + s.key}); m = "ruby-testbed"
+    s.engine.say(FRANCE, "Paris \u4f60", think="Easy.", times=3); q = [{"role": "user", "content": FRANCE}]
+    a = c.chat(model=m, messages=q, think=True); parts = list(c.chat(model=m, messages=q, think=True, stream=True))
+    eq((a.message.content, a.message.thinking, a.done_reason), ("Paris \u4f60", "Easy.", "stop"))
+    eq(("".join(x.message.content or "" for x in parts), "".join(x.message.thinking or "" for x in parts), parts[-1].eval_count), ("Paris \u4f60", "Easy.", a.eval_count))
+    eq(c.generate(model=m, prompt=FRANCE).response, "Paris \u4f60")
+
+    def get_weather(city: str) -> str:
+        """Current weather for a city
+
+        Args:
+            city: the city
+        """
+    for stream in (False, True):
+        k = f"{PARIS} {stream}"
+        s.engine.say(k, call("get_weather", city="Paris") + "\n" + call("get_weather", city="Rome")); s.engine.say(k, "18 and 25.")
+        q = [{"role": "user", "content": k}]
+        r = c.chat(model=m, messages=q, tools=[get_weather], stream=stream)
+        calls = [t for x in (r if stream else [r]) for t in x.message.tool_calls or []]
+        eq([(t.function.name, t.function.arguments) for t in calls], [("get_weather", {"city": "Paris"}), ("get_weather", {"city": "Rome"})])
+        q += [{"role": "assistant", "content": "", "tool_calls": calls}, {"role": "tool", "tool_name": "get_weather", "content": "18"}, {"role": "tool", "tool_name": "get_weather", "content": "25"}]
+        eq(c.chat(model=m, messages=q, tools=[get_weather]).message.content, "18 and 25.")
+    s.engine.say("JSON-PLEASE", '{"city": "Rome"}')
+    eq(c.chat(model=m, messages=[{"role": "user", "content": "JSON-PLEASE"}], format=WEATHER).message.content, '{"city": "Rome"}'); assert s.engine.log("JSON-PLEASE")[0]["grammar_ok"]
+    eq([x.model for x in c.list().models], [m]); assert c.show(m).capabilities; c.ps()
+    s.engine.say("BREAK", "one two three", fail="scripted failure", fail_after=2, times=2)
+    for stream in (False, True):
+        try:
+            r = c.chat(model=m, messages=[{"role": "user", "content": "BREAK"}], stream=stream); list(r) if stream else None
+            raise AssertionError("no error")
+        except ollama.ResponseError as e:
+            assert "scripted failure" in str(e), e
+    return "ollama " + version("ollama")
 
 
 # ======================================================================================= Python SDKs
@@ -319,23 +479,34 @@ def main():
     if "-k" in sys.argv:
         ONLY = sys.argv[sys.argv.index("-k") + 1]
     HOME.mkdir(parents=True, exist_ok=True)
+    if part == "codex":
+        import codex_checks
+        t0 = time.time(); codex_checks.main(run)
+        print(f"{'FAILED' if RES['FAIL'] else 'OK'}: codex: {RES['PASS']} passed, {RES['FAIL']} failed, {RES['KNOWN']} known in {time.time() - t0:.1f} s")
+        return 1 if RES["FAIL"] or not RES["PASS"] else 0
     binary, t0 = None, time.time()
     if h := os.environ.get("TESTBED_HOST_LIBS"):
         binary = Path("/tmp/g9-testbed")
         binary.write_text(f'#!/bin/sh\nexec {h}/lib64/ld-linux-x86-64.so.2 --library-path {h}/lib/x86_64-linux-gnu {ROOT}/build-testbed/g9-testbed "$@"\n')
         binary.chmod(0o755)
-    with Server(binary=binary, ctx=65536) as s:   # Claude Code's own prompt is about 20 000 tokens
-        if part == "cli":
-            for cl in (Claude(), Pi("openai-completions", "/v1"), Pi("openai-responses", "/v1"), Pi("anthropic-messages", ""), Pi("google-generative-ai", "/v1beta", thinking=False)):   # the Gemini routes refuse includeThoughts
-                if not cl.here():
-                    run(cl.name, lambda: "SKIP not on this machine"); continue
-                if cl.name == "pi-google-generative-ai" and s.raw("GET", "/v1beta/models")[0] == 404:
-                    run(cl.name, lambda: "SKIP this server has no Gemini routes"); continue
-                for f in (agent_loop, agent_two_calls, agent_killed, agent_broken_call):
-                    run(f"{cl.name}.{f.__name__[6:].replace('_', '-')}", f, cl, s)
-        else:
-            for f in (py_chat, py_responses, py_anthropic):
-                run("python-sdk." + f.__name__[3:], f, s)
+    def one(cl):   # its own server, so that clients can run beside each other
+        if not cl.here():
+            return run(cl.name, lambda: "SKIP not on this machine")
+        with Server(ctx=65536) as s:   # Claude Code's own prompt is about 12 000 tokens
+            if ("google" in cl.name or cl.name == "gemini-cli") and s.raw("GET", "/v1beta/models")[0] == 404:
+                return run(cl.name, lambda: "SKIP this server has no Gemini routes")
+            for f in (agent_loop, agent_two_calls, agent_killed, agent_broken_call):
+                run(f"{cl.name}.{f.__name__[6:].replace('_', '-')}", f, cl, s)
+            run(cl.name + ".server-alive", lambda: eq(s.p.poll(), None, "server exit code"))
+
+    if part == "cli":
+        with concurrent.futures.ThreadPoolExecutor(4) as ex:
+            list(ex.map(one, (Claude(), Pi("openai-completions", "/v1"), Pi("openai-responses", "/v1"), Pi("anthropic-messages", ""), Pi("google-generative-ai", "/v1beta"),
+                              OpenCode("chat", "@ai-sdk/openai-compatible", "/v1"), OpenCode("responses", "@ai-sdk/openai", "/v1"), OpenCode("anthropic", "@ai-sdk/anthropic", "/v1"),
+                              OpenCode("google", "@ai-sdk/google", "/v1beta"), Gemini())))
+    with Server(binary=binary) as s:
+        for f in (py_genai, py_genai_as_it_comes, py_ollama) if part == "cli" else (py_chat, py_responses, py_anthropic):
+            run("python-sdk." + f.__name__[3:].replace("_", "-"), f, s)
         eq(s.p.poll(), None, "server exit code")
     if part == "cli" and PI.is_dir():
         with Server(key=False) as s:   # tests/sdk*.mjs send no key
@@ -343,7 +514,7 @@ def main():
             for n in ("sdk-responses", "sdk-anthropic"):
                 run("js-sdk." + n[4:], js_other, s, n)
             run("js-sdk.gemini", js_gemini, s)
-    print(f"{'FAILED' if RES['FAIL'] else 'OK'}: {part}: {RES['PASS']} passed, {RES['FAIL']} failed, {RES['SKIP']} skipped in {time.time() - t0:.1f} s")
+    print(f"{'FAILED' if RES['FAIL'] else 'OK'}: {part}: {RES['PASS']} passed, {RES['FAIL']} failed, {RES['KNOWN']} known, {RES['SKIP']} skipped in {time.time() - t0:.1f} s")
     return 1 if RES["FAIL"] or not RES["PASS"] else 0
 
 
