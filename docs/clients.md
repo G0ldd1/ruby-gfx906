@@ -1,6 +1,6 @@
 # Using Ruby with your apps
 
-Ruby's server speaks the OpenAI chat API, and also the Ollama and Anthropic Messages APIs ([docs/api.md](api.md)), so most apps work by pointing them at it. The base URL is
+Ruby's server speaks the OpenAI chat and Responses APIs, and also the Ollama and Anthropic Messages APIs ([docs/api.md](api.md)), so most apps work by pointing them at it. The base URL is
 `http://127.0.0.1:8080/v1` (or your machine's address and port). The API key can be anything unless you started
 the server with one.
 
@@ -79,6 +79,24 @@ the server answers 400 (`prompt is too long`). `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
 way below the context the server prints at startup (140000 above is for a context of 163840). Its minimum is 100000, so with
 a smaller context, run `/compact` yourself before it fills up. This is Claude Code's own setting; we have not yet
 tested it over a long session.
+
+## Codex
+
+Codex uses the OpenAI Responses API ([`/v1/responses`](api.md#openai-responses-v1responses)). Start the server with
+`--alias ruby` (Docker: `-e ALIAS=ruby`), then in `~/.codex/config.toml`:
+
+```toml
+model = "ruby"
+model_provider = "ruby"
+
+[model_providers.ruby]
+name = "Ruby"
+base_url = "http://127.0.0.1:8080/v1"
+wire_api = "responses"
+```
+
+Codex sends every tool of every MCP server and app it has with each request, which can be tens of thousands of
+tokens: for a local model, turn off the ones you do not need. Its web search runs on OpenAI's servers and is left out.
 
 ## OpenAI SDK and scripts
 

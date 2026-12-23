@@ -68,6 +68,7 @@ while read -r name dir file env; do
     skips $name chat q || timeout 2700 python3 -I "$T/chatdemo.py" $PORT "$OUT" "D-$name-chat-$w" > "$OUT/D-$name-chat-$w.txt" 2>&1
     skips $name sdk q || [ ! -x "$NODE" ] || timeout 1800 "$NODE" "$T/sdk.mjs" $PORT > "$OUT/D-$name-sdk-$w.txt" 2>&1
     skips $name sdk q || [ ! -x "$NODE" ] || timeout 1800 "$NODE" "$T/sdk-anthropic.mjs" $PORT >> "$OUT/D-$name-sdk-$w.txt" 2>&1
+    skips $name sdk q || [ ! -x "$NODE" ] || timeout 1800 "$NODE" "$T/sdk-responses.mjs" $PORT >> "$OUT/D-$name-sdk-$w.txt" 2>&1
     srv_stop "$name-D-$w"; gpu_clean "after $name D $w" || break 2
   done
   IMG=$SRV_IMG_SAVE

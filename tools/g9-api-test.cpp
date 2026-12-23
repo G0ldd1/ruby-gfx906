@@ -1,4 +1,4 @@
-// g9-api-test: the Ollama / Anthropic request conversions and the Anthropic stream events of tools/g9-api.h, and the
+// g9-api-test: the Ollama / Anthropic / Responses request conversions and the Anthropic and Responses stream events of tools/g9-api.h, and the
 // /metrics prompt-read gauges of tools/g9-server-gauge.h, on the CPU (no model). Every check prints PASS / FAIL; exit 1 on any FAIL.
 #include "g9-api.h"
 #include "json-schema-to-grammar.h"
@@ -251,6 +251,199 @@ int main() {
         bool in_order = true;
         for (auto & e : ev) if (e.first == "content_block_start") { in_order = in_order && e.second["index"] == last_idx + 1; last_idx = e.second["index"]; }
         CHECK(in_order && last_idx == 3, "anth.stream block indexes 0..3 in order");
+    }
+    // ---- OpenAI /v1/responses
+    {
+        json b = json::parse(R"({"model":"x","instructions":"sys","store":true,"include":["reasoning.encrypted_content"],"input":[
+            {"type":"message","role":"developer","content":[{"type":"input_text","text":"dev"}]},
+            {"role":"user","content":[{"type":"input_text","text":"look"},{"type":"input_image","image_url":"data:image/png;base64,QUJD"}]},
+            {"type":"reasoning","id":"rs_1","summary":[],"content":[{"type":"reasoning_text","text":"think"}],"encrypted_content":null},
+            {"type":"message","role":"assistant","id":"msg_1","status":"completed","content":[{"type":"output_text","text":"ok","annotations":[]}]},
+            {"type":"function_call","id":"fc_1","call_id":"call_1","name":"get","arguments":"{\"k\":\"v\"}"},
+            {"type":"function_call","call_id":"call_2","namespace":"mcp__a","name":"list","arguments":""},
+            {"type":"custom_tool_call","call_id":"call_3","name":"apply_patch","input":"*** Begin Patch"},
+            {"type":"function_call_output","call_id":"call_1","output":"res"},
+            {"type":"function_call_output","call_id":"call_2","output":[{"type":"input_text","text":"a"},{"type":"input_image","image_url":"data:image/png;base64,QQ=="},{"type":"input_text","text":"b"}]},
+            {"type":"custom_tool_call_output","call_id":"call_3","output":"Done"},
+            {"type":"message","role":"developer","content":"later"},
+            {"role":"user","content":"and?"}],
+            "tools":[{"type":"function","name":"get","description":"d","strict":false,"parameters":{"type":"object","properties":{"k":{"type":"string"}}}},
+                     {"type":"web_search","external_web_access":false},
+                     {"type":"custom","name":"apply_patch","description":"Patch files","format":{"type":"grammar","syntax":"lark","definition":"start: x"}},
+                     {"type":"namespace","name":"mcp__a","description":"A","tools":[{"type":"function","name":"list","description":"l","parameters":{"type":"object"}}]}],
+            "tool_choice":"auto","parallel_tool_calls":false,"max_output_tokens":100,"temperature":0.2,"top_p":0.9,"stream":true,
+            "reasoning":{"effort":"low","summary":"auto"},"text":{"verbosity":"low","format":{"type":"json_schema","name":"n","strict":true,"schema":{"type":"object"}}}})");
+        json names;
+        json o = g9api::responses_to_oai(b, &names);
+        const json & m = o["messages"];
+        CHECK(m.size() == 8, "resp.input eight OpenAI messages (system, user, assistant, three tool, user, user)");
+        CHECK(m[0]["role"] == "system" && m[0]["content"] == "sys\n\ndev", "resp.instructions and a leading developer message -> one system message");
+        CHECK(m[1]["content"][0]["text"] == "look" && m[1]["content"][1]["image_url"]["url"] == "data:image/png;base64,QUJD", "resp.input_text / input_image -> text and image_url parts");
+        CHECK(m[2]["role"] == "assistant" && m[2]["reasoning_content"] == "think" && m[2]["content"] == "ok" && m[2]["tool_calls"].size() == 3,
+              "resp.adjacent reasoning, message and calls -> one assistant turn");
+        CHECK(m[2]["tool_calls"][0]["id"] == "call_1" && m[2]["tool_calls"][0]["function"]["name"] == "get" && m[2]["tool_calls"][0]["function"]["arguments"] == "{\"k\":\"v\"}",
+              "resp.function_call -> tool call with its call_id");
+        CHECK(m[2]["tool_calls"][1]["function"]["name"] == "mcp__a__list" && m[2]["tool_calls"][1]["function"]["arguments"] == "{}", "resp.namespace call -> namespace__name, empty arguments -> {}");
+        CHECK(m[2]["tool_calls"][2]["function"]["name"] == "apply_patch" && m[2]["tool_calls"][2]["function"]["arguments"] == "{\"input\":\"*** Begin Patch\"}", "resp.custom_tool_call -> arguments {input}");
+        CHECK(m[3]["role"] == "tool" && m[3]["tool_call_id"] == "call_1" && m[3]["content"] == "res", "resp.function_call_output string -> tool message");
+        CHECK(m[4]["content"] == "a\n[image omitted: images are not supported in tool results]\nb" && m[5]["tool_call_id"] == "call_3" && m[5]["content"] == "Done", "resp.function_call_output list, custom_tool_call_output");
+        CHECK(m[6]["role"] == "user" && m[6]["content"] == "later" && m[7]["content"] == "and?", "resp.a later developer message -> a user turn in place");
+        const json & t = o["tools"];
+        CHECK(t.size() == 3 && t[0]["type"] == "function" && t[0]["function"]["name"] == "get" && t[0]["function"]["parameters"]["properties"]["k"]["type"] == "string" && t[0]["function"]["description"] == "d",
+              "resp.flat function tool -> chat tool, hosted tool skipped");
+        CHECK(t[1]["function"]["name"] == "apply_patch" && t[1]["function"]["parameters"]["required"][0] == "input" && t[1]["function"]["description"] == "Patch files\n\nThe input must follow this lark grammar:\nstart: x",
+              "resp.custom tool -> function with one string argument, its grammar in the description");
+        CHECK(t[2]["function"]["name"] == "mcp__a__list" && names["mcp__a__list"]["namespace"] == "mcp__a" && names["mcp__a__list"]["name"] == "list" && names["apply_patch"]["custom"] == true && !names.contains("get"),
+              "resp.namespace tool flattened, names say what is custom or namespaced");
+        CHECK(g9api::resp_tool_name("", "f") == "f" && g9api::resp_tool_name("mcp__a__", "list") == "mcp__a__list" && g9api::resp_tool_name("mcp__apps", "_run") == "mcp__apps_run",
+              "resp.namespace + name: no second separator where one is there");
+        CHECK(o["tool_choice"] == "auto" && o["parallel_tool_calls"] == false && o["max_tokens"] == 100 && o["temperature"] == 0.2 && o["top_p"] == 0.9 && o["stream"] == true,
+              "resp.tool_choice, parallel_tool_calls, max_output_tokens, temperature, top_p, stream");
+        CHECK(o["reasoning_effort"] == "low" && o["response_format"]["type"] == "json_schema" && o["response_format"]["json_schema"]["schema"]["type"] == "object" && g9api::response_schema(o["response_format"])["type"] == "object",
+              "resp.reasoning.effort, text.format json_schema -> response_format");
+        CHECK(!o.contains("store") && !o.contains("include") && !o.contains("instructions") && !o.contains("input"), "resp.only chat fields go on");
+        json r = g9api::resp_object(b, "resp_1", "alias");
+        CHECK(r["id"] == "resp_1" && r["object"] == "response" && r["status"] == "in_progress" && r["store"] == false && r["model"] == "alias" && r["output"].empty() && r["usage"].is_null() &&
+              r["instructions"] == "sys" && r["max_output_tokens"] == 100 && r["tools"].size() == 4 && r["text"]["format"]["name"] == "n" && r["reasoning"]["effort"] == "low" && r["parallel_tool_calls"] == false,
+              "resp.object echoes the request, store false");
+    }
+    {
+        json o = g9api::responses_to_oai(json::parse(R"({"input":"hi","stream":null,"previous_response_id":null,"text":{"format":{"type":"text"}},"reasoning":{"effort":null},"background":false})"));
+        CHECK(o["messages"].size() == 1 && o["messages"][0]["role"] == "user" && o["messages"][0]["content"] == "hi" && !o.contains("stream") && !o.contains("response_format") && !o.contains("reasoning_effort") &&
+              !o.contains("tools") && o["max_tokens"] == (1 << 30) && !o.contains("parallel_tool_calls"), "resp.string input, nulls and defaults add nothing, no max_output_tokens: the context is the limit");
+        o = g9api::responses_to_oai(json::parse(R"({"input":[{"role":"system","content":"s"},{"role":"user","content":[{"type":"input_text","text":"a"},{"type":"input_text","text":"b"}]},
+            {"type":"reasoning","summary":[{"type":"summary_text","text":"sum"}],"encrypted_content":"gAAA"},{"type":"reasoning","summary":[],"encrypted_content":"gAAA"},
+            {"type":"message","role":"assistant","content":"x"},{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"no"}]}],
+            "text":{"format":{"type":"json_object"}},"tool_choice":{"type":"custom","name":"p"},"reasoning":{"effort":0.5}})"));
+        CHECK(o["messages"].size() == 3 && o["messages"][0]["content"] == "s" && o["messages"][1]["content"] == "a\nb", "resp.items without a type, text parts joined");
+        CHECK(o["messages"][2]["reasoning_content"] == "sum" && o["messages"][2]["content"] == "xno", "resp.reasoning summary read when there is no content, assistant items joined");
+        CHECK(o["response_format"]["type"] == "json_object" && o["tool_choice"]["function"]["name"] == "p" && o["reasoning_effort"] == 0.5, "resp.json_object, tool_choice naming a custom tool, numeric effort");
+        o = g9api::responses_to_oai(json::parse(R"({"input":"x","tool_choice":{"type":"function","name":"f"},"tools":[{"type":"function","name":"f"},{"type":"tool_search","execution":"client"}]})"));
+        CHECK(o["tool_choice"]["type"] == "function" && o["tool_choice"]["function"]["name"] == "f" && o["tools"].size() == 1 && o["tools"][0]["function"]["parameters"]["type"] == "object",
+              "resp.tool_choice naming a function (the chat form), a tool without parameters");
+        o = g9api::responses_to_oai(json::parse(R"({"input":"x","tools":[{"type":"web_search"},{"type":"file_search","vector_store_ids":[]}]})"));
+        CHECK(!o.contains("tools"), "resp.hosted tools skipped");
+        for (const char * big : {"2147483648", "1099511627776", "18446744073709551615"})
+            CHECK(g9api::responses_to_oai(json::parse(std::string(R"({"input":"x","max_output_tokens":)") + big + "}"))["max_tokens"] == (1 << 30), (std::string("resp.max_output_tokens clamped: ") + big).c_str());
+        CHECK(g9api::responses_to_oai(json::parse(R"({"input":"x","max_output_tokens":1073741824})"))["max_tokens"] == (1 << 30) && g9api::responses_to_oai(json::parse(R"({"input":"x","max_output_tokens":7})"))["max_tokens"] == 7,
+              "resp.max_output_tokens up to the clamp passes as sent");
+        o = g9api::responses_to_oai(json::parse(R"({"instructions":"sys","input":[]})"));
+        CHECK(o["messages"].size() == 1 && o["messages"][0]["role"] == "system" && g9api::responses_to_oai(json::parse(R"({"input":[{"role":"developer","content":"d"}]})"))["messages"].size() == 1,
+              "resp.instructions or a developer message alone are a conversation");
+    }
+    for (const char * bad : {R"({"model":"x"})", R"({"input":5})", R"({"input":"x","previous_response_id":"resp_1"})", R"({"input":"x","conversation":"conv_1"})",
+                             R"({"input":"x","prompt":{"id":"pmpt_1"}})", R"({"input":"x","background":true})", R"({"input":[{"role":"robot","content":"x"}]})",
+                             R"({"input":[{"type":"item_reference","id":"msg_1"}]})", R"({"input":[{"type":"web_search_call","id":"ws_1"}]})", R"({"input":["x"]})",
+                             R"({"input":[{"role":"user","content":[{"type":"input_file","file_id":"f"}]}]})", R"({"input":[{"role":"user","content":[{"type":"input_image","file_id":"f"}]}]})",
+                             R"({"input":[{"type":"function_call","name":"f","arguments":"{}"}]})", R"({"input":[{"type":"function_call_output","call_id":"c"}]})",
+                             R"({"input":"x","tool_choice":{"type":"web_search"}})", R"({"input":"x","tool_choice":"any"})", R"({"input":"x","tool_choice":{"type":"allowed_tools","mode":"auto","tools":[]}})",
+                             R"({"input":"x","tools":{}})", R"({"input":"x","tools":[{"type":"function"}]})", R"({"input":"x","text":{"format":{"type":"xml"}}})",
+                             R"({"input":"x","text":{"format":{"type":"json_schema","name":"n"}}})", R"({"input":"x","max_output_tokens":0})", R"({"input":"x","max_output_tokens":-5})", R"({"input":[]})", R"({"input":[],"instructions":""})",
+                             R"({"input":[{"type":"reasoning","summary":[]}]})", R"({"input":"x","temperature":"hot"})",
+                             R"({"input":"x","reasoning":"high"})", R"([])"})
+        CHECK(throws([&] { g9api::responses_to_oai(json::parse(bad)); }), (std::string("resp.refused: ") + bad).c_str());
+    {   // streamed events: reasoning, text, a function call, a custom and a namespaced call -> items 0..4
+        std::vector<std::pair<std::string, json>> ev;
+        int ids = 0;
+        g9api::RespItems it;
+        it.send = [&](const char * e, const json & d) { ev.push_back({e, d}); return true; };
+        it.new_id = [&](const char * pre) { return pre + std::to_string(++ids); };
+        it.names = json::parse(R"({"apply_patch":{"custom":true},"mcp__a__list":{"namespace":"mcp__a","name":"list"}})");
+        it.emit("response.created", json{{"response", json{{"id", "resp_1"}}}});
+        common_chat_msg_diff d;
+        d.reasoning_content_delta = "th"; it.feed(d); it.feed(d);
+        d = {}; d.content_delta = "hel"; it.feed(d); d.content_delta = "lo"; it.feed(d);
+        d = {}; d.tool_call_index = 0; d.tool_call_delta.name = "f"; d.tool_call_delta.id = "call_a"; d.tool_call_delta.arguments = "{\"a\""; it.feed(d);
+        d = {}; d.tool_call_index = 0; d.tool_call_delta.arguments = ":1}"; it.feed(d);
+        d = {}; d.tool_call_index = 1; d.tool_call_delta.name = "apply_patch"; d.tool_call_delta.arguments = "{\"input\":"; it.feed(d);
+        d = {}; d.tool_call_index = 1; d.tool_call_delta.arguments = "\"*** Begin\\nPatch\"}"; it.feed(d);
+        d = {}; d.tool_call_index = 2; d.tool_call_delta.name = "mcp__a__list"; it.feed(d);
+        it.close();
+        bool seq_ok = true, type_ok = true;
+        std::string order;
+        for (size_t i = 0; i < ev.size(); ++i) {
+            seq_ok = seq_ok && ev[i].second["sequence_number"] == i;
+            type_ok = type_ok && ev[i].second["type"] == ev[i].first;
+            order += ev[i].first.substr(9) + " ";
+        }
+        CHECK(seq_ok && type_ok && it.seq == (int) ev.size(), "resp.stream sequence_number counts every event, type = the event name");
+        CHECK(order == "created output_item.added content_part.added reasoning_text.delta reasoning_text.delta reasoning_text.done content_part.done output_item.done "
+                       "output_item.added content_part.added output_text.delta output_text.delta output_text.done content_part.done output_item.done "
+                       "output_item.added function_call_arguments.delta function_call_arguments.delta function_call_arguments.done output_item.done "
+                       "output_item.added custom_tool_call_input.delta custom_tool_call_input.done output_item.done "
+                       "output_item.added function_call_arguments.done output_item.done ", ("resp.stream event order: " + order).c_str());
+        const json & out = it.output;
+        CHECK(out.size() == 5 && out[0]["type"] == "reasoning" && out[0]["content"][0]["type"] == "reasoning_text" && out[0]["content"][0]["text"] == "thth" && out[0]["summary"].empty() && out[0]["status"] == "completed",
+              "resp.stream reasoning item carries its text");
+        CHECK(out[1]["type"] == "message" && out[1]["role"] == "assistant" && out[1]["content"][0]["type"] == "output_text" && out[1]["content"][0]["text"] == "hello" && out[1]["content"][0]["annotations"].empty(),
+              "resp.stream message item");
+        CHECK(out[2]["type"] == "function_call" && out[2]["call_id"] == "call_a" && out[2]["name"] == "f" && out[2]["arguments"] == "{\"a\":1}" && out[2]["status"] == "completed", "resp.stream function_call item");
+        CHECK(out[3]["type"] == "custom_tool_call" && out[3]["name"] == "apply_patch" && out[3]["input"] == "*** Begin\nPatch" && !out[3].contains("arguments") && out[3]["call_id"].get<std::string>().rfind("call_", 0) == 0,
+              "resp.stream custom tool: the input argument is the call's input, an id made for a call without one");
+        CHECK(out[4]["type"] == "function_call" && out[4]["namespace"] == "mcp__a" && out[4]["name"] == "list" && out[4]["arguments"] == "{}", "resp.stream namespaced call split again, no arguments -> {}");
+        bool ids_ok = true, idx_ok = true;
+        int added = 0;
+        std::string args, text;
+        for (auto & e : ev) {
+            const json & x = e.second;
+            if (e.first == "response.output_item.added") { idx_ok = idx_ok && x["output_index"] == added++ && x["item"]["status"] == "in_progress"; continue; }
+            if (e.first == "response.output_item.done") { ids_ok = ids_ok && x["item"] == out[x["output_index"].get<size_t>()]; continue; }
+            if (!x.contains("item_id")) continue;
+            ids_ok = ids_ok && x["item_id"] == out[x["output_index"].get<size_t>()]["id"];
+            idx_ok = idx_ok && x.contains("content_index") == (x["output_index"] < 2);
+            if (e.first == "response.function_call_arguments.delta" && x["output_index"] == 2) args += x["delta"].get<std::string>();
+            if (e.first == "response.output_text.delta") text += x["delta"].get<std::string>();
+        }
+        CHECK(ids_ok && idx_ok && added == 5, "resp.stream item ids and output indexes match, done items equal the output");
+        CHECK(args == "{\"a\":1}" && text == "hello" && ev[12].second["text"] == "hello" && ev[13].second["part"]["text"] == "hello" && ev[18].second["arguments"] == "{\"a\":1}" && ev[18].second["name"] == "f" &&
+              ev[21].second["delta"] == "*** Begin\nPatch" && ev[22].second["input"] == "*** Begin\nPatch", "resp.stream deltas spell the done events' text");
+        // the same reply, whole: the same items (but for their ids), and sent back as input it is the assistant turn it was
+        const json mj = json::parse(R"({"role":"assistant","reasoning_content":"thth","content":"hello","tool_calls":[{"id":"call_a","type":"function","function":{"name":"f","arguments":"{\"a\":1}"}},
+            {"id":"call_b","type":"function","function":{"name":"apply_patch","arguments":"{\"input\":\"*** Begin\\nPatch\"}"}},{"id":"call_c","type":"function","function":{"name":"mcp__a__list","arguments":"{}"}}]})");
+        g9api::RespItems w;
+        w.new_id = it.new_id;
+        w.names = it.names;
+        w.whole(mj);
+        w.close();
+        bool same = w.output.size() == out.size();
+        for (size_t i = 0; same && i < out.size(); ++i) {
+            json a = out[i], b = w.output[i];
+            a.erase("id"); b.erase("id"); a.erase("call_id"); b.erase("call_id");
+            same = a == b;
+        }
+        CHECK(same && w.seq > 0, "resp.whole reply -> the items a stream builds");
+        json in = json::array({json{{"role", "user"}, {"content", "q"}}});
+        for (auto & x : w.output) in.push_back(x);
+        const json back = g9api::responses_to_oai(json{{"input", in}})["messages"];
+        CHECK(back.size() == 2 && back[1].size() == mj.size() && back[1]["role"] == "assistant" && back[1]["reasoning_content"] == mj["reasoning_content"] && back[1]["content"] == mj["content"] &&
+              back[1]["tool_calls"] == mj["tool_calls"], "resp.round trip: the output items sent back are the assistant turn the model wrote");
+    }
+    {   // a reply cut by the token limit, a call that cannot be read: no done events for a call that is not whole
+        std::vector<std::string> ev;
+        g9api::RespItems it;
+        it.send = [&](const char * e, const json &) { ev.push_back(e); return true; };
+        it.new_id = [](const char * pre) { return std::string(pre) + "x"; };
+        common_chat_msg_diff d;
+        d.content_delta = "par"; it.feed(d);
+        it.close(false);
+        CHECK(it.output[0]["status"] == "incomplete" && it.output[0]["content"][0]["text"] == "par" && ev.back() == "response.output_item.done", "resp.cut message: done as incomplete");
+        d = {}; d.tool_call_index = 0; d.tool_call_delta.name = "f"; d.tool_call_delta.arguments = "{\"a\":"; it.feed(d);
+        d = {}; d.tool_call_index = 1; d.tool_call_delta.name = "g"; d.tool_call_delta.arguments = "{}"; it.feed(d);
+        CHECK(it.output[1]["status"] == "incomplete" && it.output[1]["arguments"] == "{\"a\":" && ev[ev.size() - 3] == "response.function_call_arguments.delta" && ev[ev.size() - 2] == "response.output_item.added",
+              "resp.call with unreadable arguments: incomplete, never done");
+        const size_t n_ev = ev.size();
+        it.close(false);
+        CHECK(it.output[2]["status"] == "incomplete" && ev.size() == n_ev && it.any_tool && it.cur.empty(), "resp.cut call: incomplete, never done");
+        it.send = [](const char *, const json &) { return false; };
+        d = {}; d.content_delta = "x";
+        CHECK(!it.feed(d), "resp.stream stops when the client is gone");
+        json r = g9api::resp_object(json::object(), "resp_2", "m");
+        CHECK(r["tool_choice"] == "auto" && r["tools"].empty() && r["text"]["format"]["type"] == "text" && r["metadata"].empty() && r["temperature"].is_null() && r["store"] == false, "resp.object defaults");
+        const json u = {{"input_tokens", 3}};
+        json c = g9api::resp_done(r, it.output, "completed", u), i = g9api::resp_done(r, it.output, "incomplete", u), f = g9api::resp_done(r, it.output, "failed", nullptr, "boom");
+        CHECK(c["status"] == "completed" && c["completed_at"].is_number() && c["usage"] == u && c["output"] == it.output && c["error"].is_null() && c["incomplete_details"].is_null(), "resp.done completed");
+        CHECK(i["status"] == "incomplete" && i["incomplete_details"]["reason"] == "max_output_tokens" && !i.contains("completed_at"), "resp.done incomplete: max_output_tokens");
+        CHECK(f["status"] == "failed" && f["error"]["code"] == "server_error" && f["error"]["message"] == "boom" && f["usage"].is_null() && f["id"] == "resp_2", "resp.done failed carries the error");
     }
     // ---- response_format
     {
