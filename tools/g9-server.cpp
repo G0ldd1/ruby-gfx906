@@ -45,6 +45,8 @@
 #include "g9-rag.h"   // --embed / --rerank (embeddings and reranking, off by default)
 #include "g9-api.h"
 #include "g9-api-routes.h"
+#include "response_state_http.h"
+#include "response_turn.h"
 #include "json-schema-to-grammar.h"
 #include "fit.h"
 #include "mtp_head.h"
@@ -3372,6 +3374,14 @@ int main(int argc, char ** argv) {
         return 'o';
     };
 
+    // API #6: per-server lifetime, shared only by authenticated Responses transports.
+    const char *state_opt = getenv("G9_RESPONSES_STATE");
+    const bool state_enabled = state_opt && std::string(state_opt) == "1";
+    if (state_enabled && api_key.empty()) {
+        fprintf(stderr, "g9-server: G9_RESPONSES_STATE=1 requires an API key\n");
+        return 1;
+    }
+    g9api::ResponseState response_state(state_enabled);
     httplib::Server svr;
     if (!api_key.empty())   // every route but /health needs "Authorization: Bearer KEY" or "x-api-key: KEY" (compared in constant time)
         svr.set_pre_routing_handler([&](const httplib::Request & rq, httplib::Response & res) {
@@ -4019,26 +4029,36 @@ int main(int argc, char ** argv) {
     });
 
     // ======================================================== OpenAI: POST /v1/responses, /v1/responses/input_tokens
-    // Stateless: nothing is stored, the conversation comes whole in `input` (previous_response_id is a 400).
+    // Stateless unless G9_RESPONSES_STATE=1: the conversation comes whole in `input` and previous_response_id is a 400.
+    g9api::response_routes(svr, response_state);
     g9api::ApiRoutes<httplib::Server> routes{svr};
     routes.input_tokens([&](const httplib::Request & rq, httplib::Response & res) {
         json body;
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         try {
+            response_state.begin(body, g9api::response_session(rq)); // read only
             json o = g9api::responses_to_oai(body);
             o.erase("stream");
             res.set_content(json{{"object", "response.input_tokens"}, {"input_tokens", (int) prepare(o).toks.size()}}.dump(), "application/json");
-        } catch (const std::exception & e) { oai_err(res, 400, e.what()); }
+        } catch (const g9api::StateError &e) { oai_err(res, e.status, e.what()); }
+        catch (const std::exception & e) { oai_err(res, 400, e.what()); }
     });
     routes.responses([&](const httplib::Request & rq, httplib::Response & res) {
         json body;
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         Prep p;
         g9api::RespItems items;   // the reply's output items; the stream's copy sends their events
-        try { p = prepare(g9api::responses_to_oai(body, &items.names)); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        g9api::ResponseState::Turn turn;
+        try {
+            turn = response_state.begin(body, g9api::response_session(rq));
+            p = prepare(g9api::responses_to_oai(body, &items.names));
+        } catch (const g9api::StateError &e) { oai_err(res, e.status, e.what()); return; }
+        catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p, "input"); return; }
         items.new_id = [](const char * pre) { return rand_id(pre); };
-        const json base = g9api::resp_object(body, rand_id("resp_"), alias);
+        json base = g9api::resp_object(body, rand_id("resp_"), alias);
+        response_state.decorate(turn, base);
+        if (!turn.session.empty()) res.set_header("Cache-Control", "private, no-store");
         auto usage = [](const GenOut & o, const json & output) {
             return g9api::responses_usage(o.n_prompt, o.n_reused, o.n_gen, output);
         };
@@ -4052,12 +4072,15 @@ int main(int argc, char ** argv) {
             items.whole(oai_message(r.msg));
             items.close(!cut);
             if (items.invalid_call) { oai_err(res, 500, "invalid tool arguments", "server_error"); return; }
-            res.set_content(g9api::resp_done(base, items.output, cut ? "incomplete" : "completed", usage(r.o, items.output)).dump(-1, ' ', false, json::error_handler_t::replace),
-                            "application/json");
+            try {
+                g9api::finish_turn(response_state, turn, g9api::resp_done(base, items.output, cut ? "incomplete" : "completed", usage(r.o, items.output)),
+                    [&] { return !p.g.gone->load() && !rq.is_connection_closed(); },
+                    [&](const json & final) { res.set_content(final.dump(-1, ' ', false, json::error_handler_t::replace), "application/json"); return true; });
+            } catch (const g9api::StateError & e) { oai_err(res, e.status, e.what()); }
             return;
         }
-        res.set_header("Cache-Control", "no-cache");
-        res.set_chunked_content_provider("text/event-stream", [&eng, p, base, items, usage](size_t, httplib::DataSink & sink) {
+        if (turn.session.empty()) res.set_header("Cache-Control", "no-cache");
+        res.set_chunked_content_provider("text/event-stream", [&eng, &response_state, turn, p, base, items, usage](size_t, httplib::DataSink & sink) {
             const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
             // the keep-alive is an event, not a comment line: Codex gives up on a stream with no event for five minutes
             KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping),
@@ -4087,8 +4110,11 @@ int main(int argc, char ** argv) {
             const bool cut = o.finish == "length" && (!it.any_tool || cut_in_call(guard, o.finish));
             if (!it.close(!cut)) return false;
             if (it.invalid_call) { fail("invalid tool arguments"); return true; }
-            if (!it.emit(cut ? "response.incomplete" : "response.completed",
-                    json{{"response", g9api::resp_done(base, it.output, cut ? "incomplete" : "completed", usage(o, it.output))}})) return false;
+            try {
+                if (!g9api::finish_turn(response_state, turn, g9api::resp_done(base, it.output, cut ? "incomplete" : "completed", usage(o, it.output)),
+                        [&] { return !p.g.gone->load() && sink.is_writable(); },
+                        [&](const json & final) { return it.emit(cut ? "response.incomplete" : "response.completed", json{{"response", final}}); })) return false;
+            } catch (const g9api::StateError & e) { fail(e.what()); return true; }
             ka.stop();
             sink.done();
             return true;
