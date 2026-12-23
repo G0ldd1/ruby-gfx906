@@ -25,7 +25,7 @@ FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
 
 // fit_qwen_part's figures without the card (free / total 0): no GPU needed (g9-info --fit)
 FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
-                     int lo, int hi, bool head);
+                     int lo, int hi, bool head, const GGUFFile * opened_head = nullptr);
 
 // one card of a layer split: trunk layers [lo, hi), head: the embeddings, output and MTP block; dev: the card (-1: current)
 FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,

@@ -2,6 +2,7 @@
 // the trunk, dimensions and GGML types. Shard boundaries and filenames vary.
 #pragma once
 #include "ggml.h"
+#include "hash/hash.h"
 #include <initializer_list>
 #include <string>
 
@@ -79,7 +80,7 @@ bool fast_matches(const Table & f, bool q5) {
 // The separate MTP head that `ruby pull` puts next to the model (docs/mtp-head.md), known by what is in the file, not by its name on disk.
 // Any other head file: no automatic FAST.
 template<class File>
-bool fast_head(const File & h) {
+bool fast_head_metadata(const File & h) {
     if (h.arch() != "qwen4exp" || h.tensors().size() != 30 ||
         h.get_str("general.name") != "Qwen4-35B-A3B MTP head (2026-12-07 update)" ||
         h.get_str("ruby.mtp.source") != "Qwen/Qwen4-35B-A3B@e45bb9529f2e6c3f4c2c91984926a3e1619f296d mtp.* (Apache-2.0)") return false;
@@ -88,5 +89,18 @@ bool fast_head(const File & h) {
         if (!t || t->type != GGML_TYPE_Q8_0) return false;
     }
     return true;
+}
+// Match models/manifest.json on the same read-only mapping used for the upload.
+// Never reuse a decision by name, inode or timestamp across loads.
+template<class File>
+bool fast_head_matches(const File & h, size_t bytes, const char * sha256) {
+    if (h.file_size() != bytes || !fast_head_metadata(h)) return false;
+    const auto * data = h.single_file_data();
+    return data && hash_sha256_hex(data, bytes) == sha256;
+}
+
+template<class File>
+bool fast_head(const File & h) {
+    return fast_head_matches(h, 915170816, "da9dd83a653cb3cc92aa60e8dee2feacc6ac3ea6204912f5480c2b093f8ae265");
 }
 } // namespace g9

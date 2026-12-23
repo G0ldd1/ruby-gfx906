@@ -49,7 +49,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 
 **On by default** for the matching Qwen4-35B-A3B UD-Q4_K_XL and UD-Q5_K_XL tensor layouts on one gfx906 card with room under the load estimate, including any Q5 MTP draft cache. Identification uses GGUF metadata and the tensor table across shards. Split and replicated models, external drafters, explicit tune files and manually selected expert paths skip the preset.
 
-Unset or `G9_FAST=1` requests automatic selection. `G9_FAST=0` and any other value disable the preset. Explicit kernel settings are preserved even when the preset is disabled. For example, `G9_R22_SEG=0` disables that path. A separate MTP head keeps it on only if it is the one `ruby pull` fetches. The startup log lists switches added by the preset, or why it stayed off. Check actual dispatch separately.
+Unset or `G9_FAST=1` requests automatic selection. `G9_FAST=0` and any other value disable the preset. Explicit kernel settings are preserved even when the preset is disabled. For example, `G9_R22_SEG=0` disables that path. For a separate MTP head, FAST checks the complete file against the 1207 Q8_0 SHA-256 in the model manifest once per eligible load. Other compatible heads still load with normal kernel selection. The startup log lists switches added by the preset, or why it stayed off. Check actual dispatch separately.
 
 It sets `G9_R3_MOE=3`, `G9_R8_FUSE`, `G9_R9_VER`, `G9_R11_PACK` and `G9_R12_DOWN`, the three [R17 paths](#qwen4-r17-decode-paths-experimental) and all the [decode paths](#qwen4-decode-paths-opt-in) (R13, R19, R20, R22, R23). It leaves out `G9_R5_ROUTER`, `G9_R6_HC`, `G9_Q6_FUSE` and `G9_Q6_STATIC_PAIR`.
 

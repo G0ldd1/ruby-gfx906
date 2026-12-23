@@ -2510,42 +2510,43 @@ static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig &
 }
 
 // G9_FAST (fast.h, on by default): before the weights, because G9_R11_PACK decides how they are stored
-static const QwenConfig & q4_fast(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) {
+static void q4_fast(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o, std::unique_ptr<GGUFFile> & mapped) {
     if (!c.qwen4 || !c.moe || c.gate_up_merged || !fast_on() || !fast_single(o.replicas) ||
         o.share || o.reader || !o.dflash_path.empty() || !o.ple_path.empty() ||
         getenv("G9_PLE") || c.n_layer != 40 || c.n_nextn != 1 || c.n_embd != 2048 ||
         c.expert_ff != 512 || c.shexp_ff != 512 || c.n_expert_used != 8 ||
-        c.n_head != 16 || c.n_head_kv != 2 || c.head_dim != 256) return c;
+        c.n_head != 16 || c.n_head_kv != 2 || c.head_dim != 256) return;
     try {
-        if (!fast_identity(f.arch(), f.get_str("general.name"), c.n_expert)) return c;
+        if (!fast_identity(f.arch(), f.get_str("general.name"), c.n_expert)) return;
         const auto ft = f.get_int("general.file_type", -1);
-        if (ft != 15 && ft != 17) return c; // GGUF Q4_K_M / Q5_K_M families, refined by the complete tensor table
+        if (ft != 15 && ft != 17) return; // GGUF Q4_K_M / Q5_K_M families, refined by the complete tensor table
         const bool q5 = ft == 17;
-        if (!fast_matches(f, q5)) return c;
+        if (!fast_matches(f, q5)) return;
         const bool head = o.load_mtp && !o.mtp_path.empty();
         const auto off = [](const char * why) { fprintf(stderr, "g9: faster Qwen4 kernels off: %s\n", why); };
         if (head) {
-            GGUFFile h;
-            h.open(o.mtp_path);
-            if (!fast_head(h)) { off("not tested with this MTP head file"); return c; }
+            auto file = std::make_unique<GGUFFile>();
+            file->open(o.mtp_path);
+            mapped = std::move(file);
         }
         int dev = -1;
         hipDeviceProp_t prop{};
         size_t available = 0, total = 0;
         if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess ||
-            hipMemGetInfo(&available, &total) != hipSuccess) { (void) hipGetLastError(); return c; }
-        const auto fit = fit_qwen_est(f, c, o.load_mtp, o.kv_q8, o.fit_checkpoints, head ? o.mtp_path : std::string(), 0, c.n_layer, true);
-        if (!fast_device(prop.gcnArchName, available, fit.need(o.n_ctx, o.n_slots), q5 && o.load_mtp && !head)) { off("not a gfx906 card, or not enough free memory"); return c; }
+            hipMemGetInfo(&available, &total) != hipSuccess) { (void) hipGetLastError(); return; }
+        const auto fit = fit_qwen_est(f, c, o.load_mtp, o.kv_q8, o.fit_checkpoints, head ? o.mtp_path : std::string(), 0, c.n_layer, true, mapped.get());
+        if (!fast_device(prop.gcnArchName, available, fit.need(o.n_ctx, o.n_slots), fast_cache(q5, o.load_mtp, o.fit_draft_vocab))) { off("not a gfx906 card, or not enough free memory"); return; }
+        if (head && !fast_head(*mapped)) { off("MTP head does not match the 1207 Q8_0 manifest"); return; }
     } catch (const std::runtime_error &) {
-        return c; // optional metadata or estimate unavailable: leave normal loader validation in charge
+        return; // optional metadata or estimate unavailable: leave normal loader validation in charge
     }
     fast_apply();
-    return c;
 }
 
-Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : Qwen35(f, q4_fast(f, c, o), o, nullptr) {}
+Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : Qwen35(f, c, o, nullptr) {}
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o, const TsRankArg * peer_of) : f_(f), c_(qwen_slice(f, c0)), o_(o) {
+    if (!peer_of) q4_fast(f, c0, o, mf_);
     const char * tse = getenv("G9_TSPLIT"), * rse = getenv("G9_RSPLIT");
     if (rse && *rse) {
         if (tse && *tse) throw std::runtime_error("G9_RSPLIT and G9_TSPLIT exclude each other");
@@ -2733,8 +2734,10 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     const size_t kvr = o.reader ? 1 : qsa_kv_rows(c, o);   // a reader works on lent slots
     kv_k_.resize(nl); kv_v_.resize(nl); ssm_.resize(nl); conv_.resize(nl);
     if (drafter) {   // only blk.<n_layer> (the nextn block); embedding and LM head come from the trunk
-        mf_ = std::make_unique<GGUFFile>();
-        mf_->open(o.mtp_path);
+        if (!mf_) { // FAST may already have mapped and verified this exact file
+            mf_ = std::make_unique<GGUFFile>();
+            mf_->open(o.mtp_path);
+        }
         const std::string pre = L(c.n_layer, "");
         if (!mf_->find(pre + "nextn.eh_proj.weight")) throw std::runtime_error("qwen35: " + o.mtp_path + " has no " + pre + "nextn block");
         kernel_check(*mf_, [&](const TensorInfo & t) { return t.name.rfind(pre, 0) == 0; });

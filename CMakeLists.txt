@@ -84,6 +84,7 @@ set_source_files_properties(src/kernels/mv_qgrid.hip PROPERTIES COMPILE_OPTIONS 
 set_source_files_properties(src/kernels/mv_tail4.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 find_package(hip REQUIRED)
 find_package(rocblas REQUIRED)   # prefill GEMM (gemm.hip)
+target_link_libraries(g9core PRIVATE vendor::hash)
 target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host roc::rocblas OpenMP::OpenMP_CXX)
 
 # text side (tokenizer, templates, sampler) needs llama-common
@@ -136,6 +137,7 @@ if (TARGET g9-server)
     target_link_libraries(g9-server PRIVATE vendor::hash)   # Muse Glimmer images: SHA-256 ids (stb_image comes with mtmd)
 endif()
 add_executable(g9-fast-test EXCLUDE_FROM_ALL tests/fast-test.cpp)
+target_link_libraries(g9-fast-test PRIVATE vendor::hash)
 target_include_directories(g9-fast-test PRIVATE ${LCPP}/ggml/include)
 set_target_properties(g9-fast-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 # Image identity regression on the device and host checkpoint stores.
