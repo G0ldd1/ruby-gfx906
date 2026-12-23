@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Chat resume after an image.** A Qwen4 slot that had read an image no longer kept or restored text conversations until the server restarted, so chats sharing its slot were read in full again. The slot's pool positions are now rewritten for the restored rows. Image prompts themselves are still not kept. Test: [`tests/resume_image.py`](tests/resume_image.py).
+
 ## 2.2.2
 
 - **[Muse Glimmer 1.5 30B](docs/muse-glimmer.md).** Thanks to Bryan Smith (brabsmit) for the [engine and tensor split](https://github.com/G0ldd1/ruby-gfx906/pull/60), [DFlash-2](https://github.com/G0ldd1/ruby-gfx906/pull/61), [ATEM chat and server support](https://github.com/G0ldd1/ruby-gfx906/pull/62) and [CPU vision encoder](https://github.com/G0ldd1/ruby-gfx906/pull/63). Added server checks for chat, tool calls, queued requests and images.

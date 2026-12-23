@@ -4230,7 +4230,7 @@ std::vector<StateRegion> Qwen35::state_regions() {
 // layer split: each layer's rows on its own card, copied on that card's stream (as state_regions)
 std::vector<StateRegion> Qwen35::seq_regions(int n) {
     std::vector<StateRegion> r;
-    if (kvh_ || ts_ || q4_pool_pos_.p || n < 0 || n > o_.n_ctx) return r;
+    if (kvh_ || ts_ || n < 0 || n > o_.n_ctx) return r;
     auto sv = [&](size_t il) -> hipStream_t { return split_ && (int) il < split_ ? far_st() : nullptr; };
     const size_t kb = (size_t) n * c_.n_head_kv * kv_rb_;
     for (size_t il = 0; il < kv_k_.size(); ++il)
@@ -4241,6 +4241,13 @@ std::vector<StateRegion> Qwen35::seq_regions(int n) {
         for (size_t il = 0; il < ip_.size(); ++il) if (ip_[il].p) r.push_back({ip_[il].p, (size_t) n / P * DI * 2, sv(il)});
     }
     return r;
+}
+
+// Only the pool that n cuts is read again (when its last row arrives; the complete ones came back pooled, and a later
+// pool's position is recorded with its first row), but the whole prefix is cheap and leaves no stale position behind.
+void Qwen35::seq_restored(int n) {
+    pos_off_ = 0;
+    q4_record_pool_positions(0, n);   // no table (a slot that has read no image, Qwen3.8): nothing to do
 }
 
 void Qwen35::commit_col(int s, int col, int a) {
