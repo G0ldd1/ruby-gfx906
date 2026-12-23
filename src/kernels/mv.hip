@@ -5,6 +5,7 @@
 #include "common.cuh"
 #include "vecdotq.cuh"
 #include "mv.h"
+#include "ids2_static.h"
 #include "device.h"
 #include "r19.h"
 #include <cstring>
@@ -927,6 +928,32 @@ bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, in
 }
 
 static int ids_waves(const V4Layout & L);
+
+// Fold the V4 descriptor into the launch. HIP still owns the entire argument lifetime.
+__global__ void __launch_bounds__(512) k_q6_static_pair(const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb,
+        const int * __restrict__ ids, int nz, const block_q8_1 * __restrict__ y, float * __restrict__ oa, float * __restrict__ ob) {
+    const bool b = (int) blockIdx.z >= nz;
+    const int z = b ? blockIdx.z - nz : blockIdx.z;
+    mv_q8_body<GGML_TYPE_Q6_K, 1>((b ? wb : wa) + (size_t) ids[z] * ids2_static::matrix_bytes,
+        y + z * ids2_static::input_step(nz), 0, (b ? ob : oa) + z * ids2_static::rows, 0,
+        ids2_static::rows, ids2_static::blocks, 0, 0, ids2_static::group_bytes, 0);
+}
+
+bool mv_q6_static_pair(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y,
+                       int64_t yz, float * oa, float * ob, int64_t oz, hipStream_t s) {
+    if (g_generic || Fast<GGML_TYPE_Q6_K>::ok || !A.quant() || !B.quant() ||
+        !ids2_static::eligible(A.L, B.L, nz, yz, oz)) return false;
+    if (getenv("G9_IDS2") || getenv("G9_IDS_S") || getenv("G9_IDS_SS") || getenv("G9_IDS_RULE") ||
+        tune_get(TUNE_IDS_S, A.L.type, A.L.N, A.L.K) != -1 || g_tune_rec) return false;
+    hipStreamCaptureStatus status;
+    if (!s || hipStreamIsCapturing(s, &status) != hipSuccess || status != hipStreamCaptureStatusNone) return false;
+    const int waves = ids_waves(A.L);
+    const dim3 grid(8, 1, (unsigned) (2 * nz));
+    k_q6_static_pair<<<grid, 64 * waves, waves * 64 * sizeof(float), s>>>(
+        A.d, B.d, ids, nz, (const block_q8_1 *) y, oa, ob);
+    return true;
+}
+
 
 bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y, int64_t yz, float * oa, float * ob, int64_t oz,
                 hipStream_t s) {
