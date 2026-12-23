@@ -12,6 +12,11 @@ struct Table {
         return it == data.end() ? nullptr : &it->second;
     }
 };
+struct Head : Table {
+    std::string a = "qwen4exp", name = "Qwen4-35B-A3B MTP head (2026-12-07 update)", src = "Qwen/Qwen4-35B-A3B@e45bb9529f2e6c3f4c2c91984926a3e1619f296d mtp.* (Apache-2.0)";
+    std::string arch() const { return a; }
+    std::string get_str(const char * k) const { return strcmp(k, "general.name") ? src : name; }
+};
 static int bad = 0, n = 0;
 static void ok(bool v, const char * what) { ++n; if (!v) { ++bad; printf("FAIL %s\n", what); } }
 static const char * const ALL[] = {"G9_R3_MOE", "G9_R5_ROUTER", "G9_R6_HC", "G9_R8_FUSE", "G9_R9_VER", "G9_R11_PACK",
@@ -20,6 +25,15 @@ static const char * const ALL[] = {"G9_R3_MOE", "G9_R5_ROUTER", "G9_R6_HC", "G9_
 static void clear() { for (auto v : ALL) unsetenv(v); }
 static std::string env(const char * v) { const char * x = getenv(v); return x ? x : "-"; }
 int main() {
+    {   // the separate MTP head
+        Head h;
+        for (auto k : {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_shexp", "nextn.eh_proj"}) h.data[std::string("blk.40.") + k + ".weight"] = {GGML_TYPE_Q8_0, 0, {}};
+        while (h.data.size() < 30) h.data["other." + std::to_string(h.data.size())] = {GGML_TYPE_F32, 0, {}};
+        ok(fast_head(h), "the head ruby pull fetches");
+        auto x = h; x.name = "Qwen4-35B-A3B"; ok(!fast_head(x), "another head's name"); x = h; x.src = "other"; ok(!fast_head(x), "a head from other weights"); x = h; x.a = "dflash"; ok(!fast_head(x), "a DFlash drafter");
+        x = h; x.data["blk.40.ffn_down_exps.weight"].type = GGML_TYPE_Q4_K; ok(!fast_head(x), "a head with other expert types");
+        x = h; x.data["extra"] = {GGML_TYPE_F32, 0, {}}; ok(!fast_head(x), "a head with more tensors");
+    }
     unsetenv("G9_FAST");
     ok(fast_on(), "on by default");
     for (auto v : {"0", "", "false", "-1", "01", "1 ", "2"}) {

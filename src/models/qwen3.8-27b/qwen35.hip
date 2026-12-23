@@ -2512,7 +2512,7 @@ static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig &
 // G9_FAST (fast.h, on by default): before the weights, because G9_R11_PACK decides how they are stored
 static const QwenConfig & q4_fast(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) {
     if (!c.qwen4 || !c.moe || c.gate_up_merged || !fast_on() || !fast_single(o.replicas) ||
-        o.share || o.reader || !o.mtp_path.empty() || !o.dflash_path.empty() || !o.ple_path.empty() ||
+        o.share || o.reader || !o.dflash_path.empty() || !o.ple_path.empty() ||
         getenv("G9_PLE") || c.n_layer != 40 || c.n_nextn != 1 || c.n_embd != 2048 ||
         c.expert_ff != 512 || c.shexp_ff != 512 || c.n_expert_used != 8 ||
         c.n_head != 16 || c.n_head_kv != 2 || c.head_dim != 256) return c;
@@ -2522,13 +2522,20 @@ static const QwenConfig & q4_fast(const GGUFFile & f, const QwenConfig & c, cons
         if (ft != 15 && ft != 17) return c; // GGUF Q4_K_M / Q5_K_M families, refined by the complete tensor table
         const bool q5 = ft == 17;
         if (!fast_matches(f, q5)) return c;
+        const bool head = o.load_mtp && !o.mtp_path.empty();
+        const auto off = [](const char * why) { fprintf(stderr, "g9: faster Qwen4 kernels off: %s\n", why); };
+        if (head) {
+            GGUFFile h;
+            h.open(o.mtp_path);
+            if (!fast_head(h)) { off("not tested with this MTP head file"); return c; }
+        }
         int dev = -1;
         hipDeviceProp_t prop{};
         size_t available = 0, total = 0;
         if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess ||
             hipMemGetInfo(&available, &total) != hipSuccess) { (void) hipGetLastError(); return c; }
-        const auto fit = fit_qwen_est(f, c, o.load_mtp, o.kv_q8, o.fit_checkpoints, "", 0, c.n_layer, true);
-        if (!fast_device(prop.gcnArchName, available, fit.need(o.n_ctx, o.n_slots), q5 && o.load_mtp)) return c;
+        const auto fit = fit_qwen_est(f, c, o.load_mtp, o.kv_q8, o.fit_checkpoints, head ? o.mtp_path : std::string(), 0, c.n_layer, true);
+        if (!fast_device(prop.gcnArchName, available, fit.need(o.n_ctx, o.n_slots), q5 && o.load_mtp && !head)) { off("not a gfx906 card, or not enough free memory"); return c; }
     } catch (const std::runtime_error &) {
         return c; // optional metadata or estimate unavailable: leave normal loader validation in charge
     }
