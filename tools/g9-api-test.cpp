@@ -4,6 +4,7 @@
 #include "response_state_test.h"
 #include "g9-tool-guard.h"
 #include "responses-compact-test.h"
+#include "g9-fim-test.h"
 #include "json-schema-to-grammar.h"
 #include "g9-server-gauge.h"
 #include <cctype>
@@ -107,6 +108,7 @@ int main() {
     test_strict_functions();
     cache_checks();
     responses_stream_checks();
+    g9fim::test([](bool ok, const char * label) { CHECK(ok, label); });
     // Flint's copied drafts: latest match wins ties, longest takes precedence.
     {
         g9::FlintSpec f;
@@ -163,7 +165,7 @@ int main() {
     {
         json o = g9api::ollama_generate_to_oai(json::parse(R"({"model":"x","prompt":"why","system":"sys","images":["QQ=="],"stream":false})"));
         CHECK(o["messages"].size() == 2 && o["messages"][0]["role"] == "system" && o["messages"][1]["content"][0]["text"] == "why", "ollama.generate system + user with image");
-        CHECK(throws([] { g9api::ollama_generate_to_oai(json::parse(R"({"prompt":"a","suffix":"b"})")); }), "ollama.generate suffix refused");
+        CHECK(throws([] { g9api::ollama_generate_to_oai(json::parse(R"({"prompt":"a","suffix":"b"})")); }), "ollama chat converter keeps FIM off the chat path");
     }
     {
         json tc = json::parse(R"([{"id":"call_1","type":"function","function":{"name":"f","arguments":"{\"x\":[1,2]}"}}])");

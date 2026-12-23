@@ -52,6 +52,7 @@
 #include "g9-responses-ws.h"
 #include "g9-tool-guard.h"   // strict schemas and checked tool batches
 #include "g9-prompt-cache.h"
+#include "g9-fim-vocab.h"
 #include "json-schema-to-grammar.h"
 #include "fit.h"
 #include "mtp_head.h"
@@ -98,6 +99,8 @@ struct GenReq {
     int max_tokens = 4096;
     int logprobs = -1;           // >= 0: record each generated token's log-probability and this many alternatives
     std::vector<std::string> stop;
+    g9fim::Controls fim;        // stop on FIM delimiters before detokenization
+    bool plain_completion = false;
     std::vector<ImgSpan> imgs;   // in order
     int enc_hits = 0;            // images taken from Vision's encoder cache (encoder reuse; decoder-prefix reuse is GenOut)
     std::vector<int32_t> keep;   // sorted: control tokens printed into the reply (the template's preserved tokens)
@@ -625,7 +628,7 @@ private:
         GenOut & out = j.out;
         if (S.done) return false;
         if (j.cancel || j.gone()) { j.cancel = true; out.finish = "cancelled"; S.done = true; return false; }
-        if (tx->is_eog(t)) { out.finish = "stop"; S.done = true; return false; }
+        if (tx->is_eog(t) || j.r.fim.stops(t)) { out.finish = "stop"; S.done = true; return false; }
         if (row && j.r.logprobs >= 0) {   // only when the request asks: the row to the host, then its log-softmax
             std::vector<float> lg(m_->n_vocab());
             m_->row_to_host(row, lg.data());
@@ -2291,10 +2294,10 @@ public:
                     if (n) y = smp.sample_topk(ki, kv, n);
                 }
                 smp.accept(y);
-                if (tx->is_eog(y)) { out.finish = "stop"; break; }
+                if (tx->is_eog(y) || r.fim.stops(y)) { out.finish = "stop"; break; }
                 if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
                 const size_t before_piece = out.text.size();
-                out.text += tx->piece(y, true);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
+                out.text += tx->piece(y, !r.plain_completion);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
                 ++out.n_gen;
                 bool stopped = false;
                 // a request's stop string ends the reply in a text block only (not in thinking or a tool call);
@@ -2302,7 +2305,7 @@ public:
                 static const std::string TXB = "<|content_text|>";
                 const size_t tb = out.text.rfind("<|content_");
                 const bool in_text = tb != std::string::npos && out.text.compare(tb, TXB.size(), TXB) == 0;
-                stopped = trim_new_stop(out.text, before_piece, r.stop, out.stop_word, in_text ? tb + TXB.size() : std::string::npos);
+                stopped = trim_new_stop(out.text, before_piece, r.stop, out.stop_word, r.plain_completion ? 0 : in_text ? tb + TXB.size() : std::string::npos);
                 if (stopped) { out.finish = "stop"; break; }
                 if (out.n_gen >= max_new) break;
                 const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
@@ -2489,7 +2492,7 @@ public:
             auto emit = [&](int32_t y) {
                 smp.accept(y);
                 fs_.tok(y);
-                if (tx->is_eog(y)) { out.finish = "stop"; return false; }
+                if (tx->is_eog(y) || r.fim.stops(y)) { out.finish = "stop"; return false; }
                 if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
                 out.text += tx->piece(y, std::binary_search(r.keep.begin(), r.keep.end(), y));
                 ++out.n_gen;
@@ -2750,16 +2753,16 @@ private:
         const GenReq & r = j.r;
         if (S.done) return false;
         if (j.cancel || j.gone()) { j.cancel = true; out.finish = "cancelled"; S.done = true; return false; }
-        if (tx->is_eog(y)) { out.finish = "stop"; S.done = true; return false; }
+        if (tx->is_eog(y) || r.fim.stops(y)) { out.finish = "stop"; S.done = true; return false; }
         if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
         const size_t before_piece = out.text.size();
-        out.text += tx->piece(y, true);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
+        out.text += tx->piece(y, !r.plain_completion);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
         ++out.n_gen;
         // a request's stop string ends the reply in a text block only; the template's own stops ("<|...") anywhere
         static const std::string TXB = "<|content_text|>";
         const size_t tb = out.text.rfind("<|content_");
         const bool in_text = tb != std::string::npos && out.text.compare(tb, TXB.size(), TXB) == 0;
-        if (trim_new_stop(out.text, before_piece, r.stop, out.stop_word, in_text ? tb + TXB.size() : std::string::npos)) { out.finish = "stop"; S.done = true; return false; }
+        if (trim_new_stop(out.text, before_piece, r.stop, out.stop_word, r.plain_completion ? 0 : in_text ? tb + TXB.size() : std::string::npos)) { out.finish = "stop"; S.done = true; return false; }
         if (out.n_gen >= S.max_new) { out.finish = "length"; S.done = true; return false; }
         const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), S.maxstop ? S.maxstop - 1 : 0)));
         publish(j, out.text.substr(0, safe), false);
@@ -3936,7 +3939,8 @@ int main(int argc, char ** argv) {
         if (ink_chat) p.consumed = [ink_tools](const std::string & text) { size_t e; Text::inkling_parse(text, ink_tools, false, &e); return e; };
         return p;
     };
-    // a raw prompt (Ollama generate with raw): no template, the reply is plain text
+    auto parse_plain = [](const std::string & text, bool) { common_chat_msg m; m.role = "assistant"; m.content = text; return m; };
+    // a raw prompt: no template, the reply is plain text
     auto prepare_raw = [&](const std::string & prompt, const json & body) {
         Prep p;
         if (prompt.empty()) throw std::invalid_argument("prompt is empty");
@@ -3945,7 +3949,7 @@ int main(int argc, char ** argv) {
         sampler_from(body, p.g);
         if (!g9api::response_schema(body.contains("response_format") ? body["response_format"] : json()).is_null())
             throw std::invalid_argument("format is not supported with raw");
-        p.parse = [](const std::string & text, bool) { common_chat_msg m; m.role = "assistant"; m.content = text; return m; };
+        p.parse = parse_plain;
         return p;
     };
     auto parse_body = [](const httplib::Request & rq, json & body) -> std::string {   // "" or what is wrong
@@ -3989,6 +3993,8 @@ int main(int argc, char ** argv) {
         if (!req.session.empty() && !p.g.imgs.empty()) throw std::invalid_argument("session prompt caching supports text only");
         if (!too_long(p)) p.g.scope = prompt_cache.bind(req);
     };
+
+#include "g9-fim-routes.inc"
 
     // ======================================================== OpenAI: POST /v1/chat/completions
     svr.Post("/v1/chat/completions", [&](const httplib::Request & rq, httplib::Response & res) {
@@ -4267,17 +4273,22 @@ int main(int argc, char ** argv) {
             if (gen) {
                 g9api::drop_nulls(body);
                 const bool has_img = body.is_object() && body.contains("images") && body["images"].is_array() && !body["images"].empty();
-                if (body.is_object() && !has_img && (!body.contains("prompt") || (body["prompt"].is_string() && body["prompt"].get<std::string>().empty()))) {
+                const auto fim_suffix = g9fim::ollama_suffix(body);
+                if (!fim_suffix && body.is_object() && !has_img && (!body.contains("prompt") || (body["prompt"].is_string() && body["prompt"].get<std::string>().empty()))) {
                     // no prompt: Ollama loads the model (it is loaded) and answers done
                     res.set_content(json{{"model", model}, {"created_at", g9api::rfc3339_now()}, {"response", ""}, {"done", true}, {"done_reason", "load"}}.dump(),
                                     "application/json");
                     return;
                 }
-                const json o = g9api::ollama_generate_to_oai(body);
-                if (body.value("raw", false)) {
-                    if (has_img) throw std::invalid_argument("images are not supported with raw");
-                    p = prepare_raw(body.value("prompt", std::string()), o);
-                } else p = prepare(o);
+                if (fim_suffix) {
+                    p = prepare_fim(body.value("prompt", std::string()), *fim_suffix, g9fim::ollama_options(body));
+                } else {
+                    const json o = g9api::ollama_generate_to_oai(body);
+                    if (body.value("raw", false)) {
+                        if (has_img) throw std::invalid_argument("images are not supported with raw");
+                        p = prepare_raw(body.value("prompt", std::string()), o);
+                    } else p = prepare(o);
+                }
             } else p = prepare(g9api::ollama_chat_to_oai(body));
         } catch (const std::exception & e) { ollama_err(res, 400, e.what()); return; }
         if (too_long(p)) { ollama_err(res, 400, too_long_msg(p)); return; }
@@ -4306,7 +4317,15 @@ int main(int argc, char ** argv) {
         }
         // NDJSON: one object a line. No keep-alive lines (NDJSON has no comment line; Ollama sends none either).
         res.set_chunked_content_provider("application/x-ndjson", [&eng, p, model, gen, ollama_stats](size_t, httplib::DataSink & sink) {
-            auto line = [&](const json & j) { const std::string s = j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n"; return sink.write(s.data(), s.size()); };
+            auto write = [&sink](const char * data, size_t size) { return sink.write(data, size); };
+            std::unique_ptr<KeepAlive> watch;
+            if (p.g.fim.prefix >= 0)
+                watch = std::make_unique<KeepAlive>(write, std::chrono::milliseconds(0), "", p.g.gone,
+                                                    [&sink]() { return sink.is_writable(); });
+            auto line = [&](const json & j) {
+                const std::string s = j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
+                return watch ? watch->write(s) : write(s.data(), s.size());
+            };
             auto part = [&](const std::string & content, const std::string & thinking) {
                 json j = {{"model", model}, {"created_at", g9api::rfc3339_now()}};
                 if (gen) { j["response"] = content; if (!thinking.empty()) j["thinking"] = thinking; }
@@ -4322,7 +4341,17 @@ int main(int argc, char ** argv) {
                     if (!d.content_delta.empty() && !line(part(d.content_delta, ""))) return false;
                     return true;   // tool calls go out whole at the end (Ollama sends a call in one piece)
                 });
-            } catch (const std::exception & e) { line(json{{"error", e.what()}}); sink.done(); return false; }
+            } catch (const std::exception & e) {
+                line(json{{"error", e.what()}});
+                watch.reset();
+                sink.done();
+                return false;
+            }
+            if (watch && (o.finish == "cancelled" || p.g.gone->load())) {
+                watch.reset();
+                sink.done();
+                return false;
+            }
             if (o.finish == "stop" && guard.unfinished_call()) {
                 line(json{{"error", "server error: the model wrote a tool call that cannot be read to its end; do not run it, retry the request"}});
                 sink.done();
@@ -4338,6 +4367,7 @@ int main(int argc, char ** argv) {
             last["done_reason"] = g9api::ollama_done_reason(o.finish);
             ollama_stats(last, o);
             line(last);
+            watch.reset();
             sink.done();
             return true;
         });
