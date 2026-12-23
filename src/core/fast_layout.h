@@ -75,4 +75,18 @@ bool fast_matches(const Table & f, bool q5) {
         return true;
     }) && seen == f.tensors().size();
 }
+
+// The separate MTP head that `ruby pull` puts next to the model (docs/mtp-head.md), known by what is in the file, not by its name on disk.
+// Any other head file: no automatic FAST.
+template<class File>
+bool fast_head(const File & h) {
+    if (h.arch() != "qwen4exp" || h.tensors().size() != 30 ||
+        h.get_str("general.name") != "Qwen4-35B-A3B MTP head (2026-12-07 update)" ||
+        h.get_str("ruby.mtp.source") != "Qwen/Qwen4-35B-A3B@e45bb9529f2e6c3f4c2c91984926a3e1619f296d mtp.* (Apache-2.0)") return false;
+    for (auto n : {"blk.40.ffn_gate_exps.weight", "blk.40.ffn_up_exps.weight", "blk.40.ffn_down_exps.weight", "blk.40.ffn_gate_shexp.weight", "blk.40.nextn.eh_proj.weight"}) {
+        const auto * t = h.find(n);
+        if (!t || t->type != GGML_TYPE_Q8_0) return false;
+    }
+    return true;
+}
 } // namespace g9
