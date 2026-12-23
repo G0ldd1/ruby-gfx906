@@ -22,7 +22,7 @@ POST a JSON record to `/v1/systemone`. The `--stdin` option accepts one JSON rec
 {"model":"clef-2","state":"There are two apples.","questions":{"fruit":{"type":"noul","instructions":"Does the state mention fruit?"},"count":{"type":"choice","instructions":"How many apples?","criteria":{"one":"1","two":"2"}}}}
 ```
 
-The score type takes a list of levels. Field order is preserved. Choice options are sorted by key. Input over the selected limit is truncated in the state, keeping all schema fields. The implementation accepts at most 64 fields and 128 options total. Confidence follows the Cloudflare reference (maximum option probability). Some llama.cpp versions normalize confidence differently.
+The score type takes a list of levels. Field order is preserved. Choice options are sorted by key. Input over the selected limit is truncated in the state, keeping all schema fields. The implementation accepts at most 128 fields and 256 options total. Confidence follows the Cloudflare reference (maximum option probability). Some llama.cpp versions normalize confidence differently.
 
 For inline base64 images and videos, supply `--mmproj` with the matching Clef projector and set `G9_VISION_GPU=1` to require GPU encoding. The optional images and videos arrays accept base64 strings or matching data URLs. No filesystem or network media retrieval is supported. Video needs ffmpeg and ffprobe. The HTTP body limit is 4 MiB.
 
