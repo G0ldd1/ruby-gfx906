@@ -47,9 +47,11 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 
 ## Optional Qwen4 kernels
 
-`G9_FAST=1` turns on the settings below that were measured to pay for your model, and prints which. Today: `G9_R3_MOE=3`, `G9_R8_FUSE`, `G9_R9_VER` and `G9_R11_PACK` for Qwen4-35B-A3B in Q4_K_XL and Q5_K_XL on one card. A setting you give yourself always wins. Other models, quants and two-card runs are left alone.
+**On by default** for Qwen4-35B-A3B UD-Q4_K_XL and UD-Q5_K_XL on one card. The server log names what it turned on. `G9_FAST=0` turns all of it off. Any single setting you give yourself wins, for example `G9_R22_SEG=0`. Other models, quants and splits over two cards are left alone.
 
-These settings from [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53) and [#58](https://github.com/G0ldd1/ruby-gfx906/pull/58) default to 0. Leave them unset for normal use. If you test a setting, restart the server and check the reply hashes from [bench6.py](../bench/bench6.py) alongside the decode rate. The benchmark uses the second pass over six prompts and excludes prompt processing.
+It sets `G9_R3_MOE=3`, `G9_R8_FUSE`, `G9_R9_VER`, `G9_R11_PACK` and `G9_R12_DOWN`, the three [R17 paths](#qwen4-r17-decode-paths-experimental) and all the [decode paths](#qwen4-decode-paths-opt-in) (R13, R19, R20, R22, R23). It leaves out `G9_R5_ROUTER`, `G9_R6_HC`, `G9_Q6_FUSE` and `G9_Q6_STATIC_PAIR`.
+
+These settings from [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53) and [#58](https://github.com/G0ldd1/ruby-gfx906/pull/58) are off for every other model and layout. If you test a setting, restart the server and check the reply hashes from [bench6.py](../bench/bench6.py) alongside the decode rate. The benchmark uses the second pass over six prompts and excludes prompt processing.
 
 | Setting | What it changes |
 |---|---|
@@ -262,7 +264,7 @@ See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
 
 ## Qwen4 R17 decode paths (experimental)
 
-Each switch uses 1 to opt in. Unsupported shapes and layouts use the existing path.
+`G9_FAST` turns these on for the files it covers. Elsewhere each switch uses 1 to opt in. Unsupported shapes and layouts use the existing path.
 Enable only one switch when checking numerical parity.
 
 | Variable | Scope |
@@ -276,7 +278,7 @@ for other workgroups on the same grid.
 
 ## Qwen4 decode paths (opt-in)
 
-These experimental paths are off by default. Set a switch to `1` to request it. Dispatch depends on the model, layout and other settings. Check replies for your workload before relying on a combination. Bitwise agreement across all configurations is not guaranteed.
+`G9_FAST` turns these on for the files it covers (see [above](#optional-qwen4-kernels)). Elsewhere they are off, and `1` requests one. Dispatch depends on the model, layout and other settings. Check replies for your workload before relying on a combination. Bitwise agreement across all configurations is not guaranteed.
 
 | Variable | What it does | Needs |
 |---|---|---|

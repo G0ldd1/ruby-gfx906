@@ -45,14 +45,15 @@ static bool q4_opt(const char * name) {
     const char * v = getenv(name);
     return v && !strcmp(v, "1");
 }
-static const bool q4_r17_commit = q4_opt("G9_R17_COMMIT");
-static const bool q4_r17_attn = q4_opt("G9_R17_ATTN");
-static const bool q4_r17_kv = q4_opt("G9_R17_KV");
-static const bool q4_r13_attn = q4_opt("G9_R13_ATTN");
-static const bool r13_gdn = q4_opt("G9_R13_GDN");
+// Read at first use, not at program start: G9_FAST (fast.h) fills these in when the model is known.
+static bool q4_r17_commit() { static const bool on = q4_opt("G9_R17_COMMIT"); return on; }
+static bool q4_r17_attn() { static const bool on = q4_opt("G9_R17_ATTN"); return on; }
+static bool q4_r17_kv() { static const bool on = q4_opt("G9_R17_KV"); return on; }
+static bool q4_r13_attn() { static const bool on = q4_opt("G9_R13_ATTN"); return on; }
+static bool r13_gdn() { static const bool on = q4_opt("G9_R13_GDN"); return on; }
 static bool r19_ic() { static const bool on = q4_opt("G9_R19_IC"); return on; }
-static const bool r20_gdn = q4_opt("G9_R20_GDN");
-static const bool r20_attn = q4_opt("G9_R20_ATTN");
+static bool r20_gdn() { static const bool on = q4_opt("G9_R20_GDN"); return on; }
+static bool r20_attn() { static const bool on = q4_opt("G9_R20_ATTN"); return on; }
 
 struct block_q8_1 { __half2 ds; int8_t qs[32]; };   // ggml q8_1 (36 bytes)
 static_assert(sizeof(block_q8_1) == 36, "q8_1");
@@ -2506,13 +2507,18 @@ static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig &
     return names;
 }
 
-// G9_FAST=1 (fast.h): before the weights, because G9_R11_PACK decides how they are stored
+// G9_FAST (fast.h, on by default): before the weights, because G9_R11_PACK decides how they are stored
 static const QwenConfig & q4_fast(const GGUFFile & f, const QwenConfig & c) {
     if (!fast_on() || !c.n_layer) return c;
     FastModel m; m.qwen4_moe = c.qwen4 && c.moe && !c.gate_up_merged; m.n_embd = c.n_embd; m.expert_ff = c.expert_ff; m.experts_used = c.n_expert_used;
     for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT"}) if (env_set(v)) m.one_card = false;
     for (const char * v : {"G9_MOE_LOOP", "G9_MOE_FUSE", "G9_MOE_MMQ"}) if (env_set(v)) m.tuned = true;
-    if (m.qwen4_moe) { m.gate = f.at(L(0, "ffn_gate_exps.weight")).type; m.down = f.at(L(0, "ffn_down_exps.weight")).type; m.shared = f.at(L(0, "ffn_gate_shexp.weight")).type; }
+    if (m.qwen4_moe) for (m.n_layer = 0; m.n_layer < c.n_layer; ++m.n_layer) {
+        const auto type = [&](const char * n) { return f.at(L(m.n_layer, n)).type; };
+        const auto g = type("ffn_gate_exps.weight"), d = type("ffn_down_exps.weight");
+        if (g == type("ffn_up_exps.weight")) { m.gate_q4 += g == GGML_TYPE_Q4_K; m.gate_q5 += g == GGML_TYPE_Q5_K; m.gate_q6 += g == GGML_TYPE_Q6_K; }
+        m.down_q5 += d == GGML_TYPE_Q5_K; m.down_q6 += d == GGML_TYPE_Q6_K; m.shared_q8 += type("ffn_gate_shexp.weight") == GGML_TYPE_Q8_0;
+    }
     fast_apply(m); return c;
 }
 
@@ -3297,7 +3303,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         if (c.qwen4 && idx_on_) qsa_index(il, nt, pbase, r8);
         if ((r8 && nt == 1 && q8_src_ == xn_.as<float>() &&
              q4_r8_kv(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), st_)) ||
-            (q4_r17_kv && c.qwen4 && nt >= 2 && nt <= 8 && nt <= mv_cols_ && !o_.reader && !split_ && !comm_ && !rs_ &&
+            (q4_r17_kv() && c.qwen4 && nt >= 2 && nt <= 8 && nt <= mv_cols_ && !o_.reader && !split_ && !comm_ && !rs_ &&
              !g_q4_slots && !kvh_ && !attn_old_ && E == Q4_E && hd == 256 && c.n_head_kv == 2 && q8_src_ == xn_.as<float>() &&
              q4_r17_kv_cols(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), nt, st_)))
             mv(L(il, "attn_q.weight"), xn_.as<float>(), E, qg_.as<float>(), nt);
@@ -3723,7 +3729,7 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C, const float *
         throw std::runtime_error("qwen35: forward_n needs the fused GDN head (ROW alpha, beta)");
     const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
     const int NM = std::max((int) NMAX, (int) VMAX);
-    const bool fixed = r20_gdn && !slots && !rs_ && c.qwen4 && fq8 && nt >= 1 && nt <= 8 && E == 2048 &&
+    const bool fixed = r20_gdn() && !slots && !rs_ && c.qwen4 && fq8 && nt >= 1 && nt <= 8 && E == 2048 &&
         Hk == 16 && H == 32 && c.ssm_conv == 4 && Wa.L.row_bytes == 2176 && Wb.L.row_bytes == 2176 &&
         qst == 12288 && zst == 12288;
     if (nb && !slots) {
@@ -3747,7 +3753,7 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C, const float *
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), qs, ks, vs, gs, Hk, H, c.eps, nullptr, qst);
         if (rs_gdn_ver(il, nt, qs, ks, vs, gs, zp, zst)) return;   // rs_gdn.inc (G9_RS_GDN=1)
         // S has H*128*128 elements. Even the padded staging indices fit in 8*H*128.
-        const bool one = r13_gdn && nt >= 1 && nt <= 8 && Hk > 0 && Hk <= H && H <= INT_MAX / (128 * 128);
+        const bool one = r13_gdn() && nt >= 1 && nt <= 8 && Hk > 0 && Hk <= H && H <= INT_MAX / (128 * 128);
         auto * scan = one ? k_gdn_pf_scan_c<128, 256, 8, true, true> : k_gdn_pf_scan_c<128, 256, 8, true>;
         if (one && fixed) {
 #define R20_SCAN(N) case N: scan = k_gdn_pf_scan_c<128, 256, ((N + 1) & ~1), true, true, N>; break
@@ -4295,7 +4301,7 @@ void Qwen35::commit(int a) {
     bool ple_done = false;
     auto run = [&](const DevBuf & cl, int nr) {
         if (nr > 0 && rs_gdn_commit(cl, nr, a)) return;   // rs_gdn.inc (G9_RS_GDN=1)
-        if (q4_r17_commit && nr > 0 && cl.p && !split_ && !comm_ && !rs_ &&
+        if (q4_r17_commit() && nr > 0 && cl.p && !split_ && !comm_ && !rs_ &&
                 !o_.reader && !kvh_ && !g_q4_slots && c.qwen4 && c.ple_layer >= 0 && c.ple_conv > 1 &&
                 c.ple_ngram > 0 && pconv_.p && pn_.p && c.ssm_k_heads > 0 && c.ssm_v_heads > 0 &&
                 c.ssm_state == 128 && c.ssm_conv == 4 && c.key_dim() == (int64_t) c.ssm_k_heads * 128 &&
