@@ -1,6 +1,7 @@
 // g9-api-test: the Ollama / Anthropic / Responses request conversions and the Anthropic and Responses stream events of tools/g9-api.h, and the
 // /metrics prompt-read gauges of tools/g9-server-gauge.h, on the CPU (no model). Every check prints PASS / FAIL; exit 1 on any FAIL.
 #include "g9-api.h"
+#include "responses-compact-test.h"  // API #7
 #include "json-schema-to-grammar.h"
 #include "g9-server-gauge.h"
 #include <cctype>
@@ -540,6 +541,7 @@ int main() {
         CHECK(!prom_problem("# TYPE a gauge\na 1\n# TYPE b gauge\nb 1\na{s=\"1\"} 2\n").empty(), "prom check: a family split refused");
         CHECK(prom_problem("# HELP a x\n# TYPE a gauge\na 1\na{s=\"1\"} 2\n").empty(), "prom check: one family, plain and labelled samples accepted");
     }
+    CHECK(g9compact_tests::run() == 0, "Responses compaction contract");
     printf("%s: %d checks, %d failed\n", fails ? "FAIL" : "PASS", n, fails);
     return fails ? 1 : 0;
 }

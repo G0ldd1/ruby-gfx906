@@ -29,6 +29,7 @@
 #include <nlohmann/json.hpp>
 #include "chat.h"
 #include "g9-server-gauge.h"
+#include "responses-compact-codec.h"  // API #7
 #include "common.h"
 #include "gguf_file.h"
 #include "config.h"
@@ -3973,22 +3974,27 @@ int main(int argc, char ** argv) {
     });
 
     // ======================================================== OpenAI: POST /v1/responses, /v1/responses/input_tokens
+    #include "responses-compact-http.inc"  // API #7
     // Stateless: nothing is stored, the conversation comes whole in `input` (previous_response_id is a 400).
     svr.Post("/v1/responses/input_tokens", [&](const httplib::Request & rq, httplib::Response & res) {
         json body;
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         try {
-            json o = g9api::responses_to_oai(body);
-            o.erase("stream");
-            res.set_content(json{{"object", "response.input_tokens"}, {"input_tokens", (int) prepare(o).toks.size()}}.dump(), "application/json");
-        } catch (const std::exception & e) { oai_err(res, 400, e.what()); }
+            CompactTurn compact_turn;
+            const auto p = prepare_responses(rq, body, nullptr, compact_turn);
+            res.set_content(json{{"object", "response.input_tokens"}, {"input_tokens", (int) p.toks.size()}}.dump(), "application/json");
+        } catch (const compact::Error & e) { compact_error(res, e); }
+          catch (const std::exception & e) { oai_err(res, 400, e.what()); }
     });
     svr.Post("/v1/responses", [&](const httplib::Request & rq, httplib::Response & res) {
         json body;
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         Prep p;
         g9api::RespItems items;   // the reply's output items; the stream's copy sends their events
-        try { p = prepare(g9api::responses_to_oai(body, &items.names)); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        CompactTurn compact_turn;
+        try { p = prepare_responses(rq, body, &items.names, compact_turn); }
+        catch (const compact::Error & e) { compact_error(res, e); return; }
+        catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p, "input"); return; }
         items.new_id = [](const char * pre) { return rand_id(pre); };
         const json base = g9api::resp_object(body, rand_id("resp_"), alias);
@@ -3998,6 +4004,14 @@ int main(int argc, char ** argv) {
         };
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
+            if (!compact_turn.item.is_null()) {
+                res.set_header("Cache-Control", "private, no-store");
+                items.output.push_back(compact_turn.item);
+            }
+            if (compact_turn.trigger) {
+                res.set_content(g9api::resp_done(base, items.output, "completed", compact_usage(compact_turn.before)).dump(), "application/json");
+                return;
+            }
             Reply r;
             try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
             const bool cut = r.o.finish == "length" && r.msg.tool_calls.empty();   // a call cut by the limit is text here (run_whole)
@@ -4008,8 +4022,9 @@ int main(int argc, char ** argv) {
                             "application/json");
             return;
         }
-        res.set_header("Cache-Control", "no-cache");
-        res.set_chunked_content_provider("text/event-stream", [&eng, p, base, items, usage](size_t, httplib::DataSink & sink) {
+        res.set_header("Cache-Control", compact_turn.item.is_null() ? "no-cache" : "private, no-store");
+        res.set_chunked_content_provider("text/event-stream", [&eng, p, base, items, usage, compact_item = std::move(compact_turn.item),
+                                                               compact_only = compact_turn.trigger, compact_before = compact_turn.before, compact_usage](size_t, httplib::DataSink & sink) {
             const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
             // the keep-alive is an event, not a comment line: Codex gives up on a stream with no event for five minutes
             KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping),
@@ -4018,6 +4033,21 @@ int main(int argc, char ** argv) {
             it.send = [&](const char * ev, const json & j) { return ka.write(std::string("event: ") + ev + "\ndata: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
             it.emit("response.created", json{{"response", base}});
             it.emit("response.in_progress", json{{"response", base}});
+            if (!compact_item.is_null()) {
+                it.output.push_back(compact_item);
+                const json event = {{"output_index", 0}, {"item", compact_item}};
+                if (!it.emit("response.output_item.added", event) || !it.emit("response.output_item.done", event)) {
+                    ka.stop();
+                    sink.done();
+                    return false;
+                }
+                if (compact_only) {
+                    it.emit("response.completed", json{{"response", g9api::resp_done(base, it.output, "completed", compact_usage(compact_before))}});
+                    ka.stop();
+                    sink.done();
+                    return true;
+                }
+            }
             StreamGuard guard;
             GenOut o;
             auto fail = [&](const std::string & msg) {   // the open item ends as incomplete (a call: never done), then response.failed
