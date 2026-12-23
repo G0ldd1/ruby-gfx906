@@ -11,7 +11,7 @@ checkout: a container's home folder is gone afterwards.
 | `ruby inspect FILE` | what a GGUF is, whether Ruby runs it, the most context that fits | nothing |
 | `ruby configure MODEL` | picks layout, context, KV cache and MTP for your cards; prints the server command | `--save NAME`: records it for `ruby serve`; `--write FILE.sh` |
 | `ruby doctor` | checks the machine, the models folder and a running server, and says what to change | `--fix`: `ruby-models.json`, after asking |
-| `ruby client NAME` | sets up `pi`, `opencode`, `claude-code` or `hermes` for a server | that client's config file, after showing the change |
+| `ruby client NAME` | sets up `pi`, `opencode`, `codex`, `claude-code` or `hermes` for a server | that client's config file, after showing the change |
 | `ruby bench` | a short speed test through a running server, ready to paste into a discussion | takes a slot: a conversation kept there is read again |
 | `ruby top` | slots, speeds, VRAM and temperature in the terminal (`--once`: one reading) | nothing |
 | `ruby transcript` | keeps a conversation's messages in a file; `restore` has a server read them again | its own folder, `~/.local/state/ruby` |
@@ -52,11 +52,11 @@ ruby client claude-code --url http://127.0.0.1:8080
 ```
 
 The model's name and context come from the server. Logins and keys are never read or written: if the server wants a key, put
-it in an environment variable and name it (`--key-env RUBY_KEY`); the config then refers to the variable. Claude Code
-gets a file of its own, used with `claude --settings FILE`, so your normal setup stays as it is. A
+it in an environment variable and name it (`--key-env RUBY_KEY`); the config then refers to the variable. Claude Code and Codex
+get a file of their own, used with `claude --settings FILE` and `codex --profile ruby`, so your normal setup stays as it is. A
 JSON file with comments and an existing Hermes YAML file are not rewritten; you get the lines to add.
 
-pi and Claude Code were run against the files this writes. The OpenCode and Hermes files follow their documentation.
+pi and Claude Code were run against the files this writes. The OpenCode, Codex and Hermes files follow their documentation.
 
 ## Bench
 
