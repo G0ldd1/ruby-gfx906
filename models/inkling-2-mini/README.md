@@ -1,8 +1,8 @@
 # Inkling 2 Mini on gfx906
 
 [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), file `Inkling-2-Mini-UD-Q4_K_XL.gguf`.
-Text, one sequence at a time. Image input isn't in Ruby yet; for Inkling with images, use
-[mi50-playground](https://github.com/G0ldd1/mi50-playground) for now.
+Text and still images, up to 8 requests at once (`SLOTS=8`). For images, download `mmproj-BF16.gguf` from the same page
+and set `MMPROJ` (`--mmproj`). There is no MTP for this model.
 
 The code is in [src/models/inkling-2-mini](../../src/models/inkling-2-mini): `inkling.hip` holds the depth attention
 residuals, the short convs with state, the relative-bias attention with a sink logit, the sigmoid-routed MoE and
@@ -57,7 +57,7 @@ Method and notes: [docs/fine-tunes.md](../../docs/fine-tunes.md).
 
 The fine-tunes run on the same kernels and backend as the base model. Their smaller speed-ups mean the weight
 types they use haven't had the model-specific tuning the main files have had, not that they take a different code
-path. That tuning is on hold for now: a Qwen4 27B model is expected soon, and the tuning time goes there first.
+path.
 
 ## Reproduce
 

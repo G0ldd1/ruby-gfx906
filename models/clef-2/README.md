@@ -6,17 +6,27 @@
 
 Clef scores supplied choices with one inference at a time. The reference check includes a repeated record. The context, image and video checks ran separately.
 
-The experimental single-card server accepts the ggml-org Clef-2 Q4_K_M GGUF and optional Clef-2 BF16 projector. It scores allowed options jointly. It cannot generate chat completions. The decoder uses the Qwen4 trunk. The native scoring head uses FP32 GPU projections, attention, normalization and span pooling, plus host lexical lookup and short option reductions.
+The experimental single-card server accepts `Clef-2-Q4_K_M.gguf` and the optional `mmproj-Clef-2-BF16.gguf` from [ggml-org/Clef-2-GGUF](https://huggingface.co/ggml-org/Clef-2-GGUF). It scores allowed options jointly. It cannot generate chat completions. The decoder uses the Qwen4 trunk. The native scoring head uses FP32 GPU projections, attention, normalization and span pooling, plus host lexical lookup and short option reductions.
 
-Start g9-server with --clef MODEL.gguf --ctx 32768 --port 8080. The HTTP interface binds to loopback only. It has no authentication and accepts one inference at a time. POST a JSON record to /v1/systemone. The --stdin option accepts one JSON record per line instead.
+Start the server with `--clef` as its first argument:
 
-    {"model":"clef-2","state":"There are two apples.","questions":{"fruit":{"type":"noul","instructions":"Does the state mention fruit?"},"count":{"type":"choice","instructions":"How many apples?","criteria":{"one":"1","two":"2"}}}}
+```bash
+g9-server --clef Clef-2-Q4_K_M.gguf --ctx 32768 --port 8080
+```
+
+It listens on 127.0.0.1 only, has no authentication and accepts one inference at a time. In Docker that address is inside the container, so `-p` cannot reach it: run the container with `--network host`.
+
+POST a JSON record to `/v1/systemone`. The `--stdin` option accepts one JSON record per line instead.
+
+```json
+{"model":"clef-2","state":"There are two apples.","questions":{"fruit":{"type":"noul","instructions":"Does the state mention fruit?"},"count":{"type":"choice","instructions":"How many apples?","criteria":{"one":"1","two":"2"}}}}
+```
 
 The score type takes a list of levels. Field order is preserved. Choice options are sorted by key. Input over the selected limit is truncated in the state, keeping all schema fields. The implementation accepts at most 64 fields and 128 options total. Confidence follows the Cloudflare reference (maximum option probability). Some llama.cpp versions normalize confidence differently.
 
-For inline base64 images and videos, supply --mmproj with the matching Clef projector and set G9_VISION_GPU=1 to require GPU encoding. The optional images and videos arrays accept base64 strings or matching data URLs. No filesystem or network media retrieval is supported. Video needs ffmpeg and ffprobe. The HTTP body limit is 4 MiB.
+For inline base64 images and videos, supply `--mmproj` with the matching Clef projector and set `G9_VISION_GPU=1` to require GPU encoding. The optional images and videos arrays accept base64 strings or matching data URLs. No filesystem or network media retrieval is supported. Video needs ffmpeg and ffprobe. The HTTP body limit is 4 MiB.
 
-The diagnostic scripts tests/clef_records.py and tests/clef_long.py take the server executable and GGUF paths. tests/clef_media.py additionally needs the projector path. The latter uses simple color fixtures. These are smoke checks, not broad visual or probability validation. Multi-card execution and ordinary chat flags are unsupported.
+The diagnostic scripts `tests/clef_records.py` and `tests/clef_long.py` take the server executable and GGUF paths. `tests/clef_media.py` additionally needs the projector path. The latter uses simple color fixtures. These are smoke checks, not broad visual or probability validation. Multi-card execution and ordinary chat flags are unsupported.
 
 The separate development build matched 39 of 39 reference labels including a repeated record. It also passed HTTP, invalid input, concurrent caller, image, video and reset checks. Concurrent callers share one inference at a time.
 

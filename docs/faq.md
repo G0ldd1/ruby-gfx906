@@ -9,6 +9,7 @@ Something broken? See [troubleshooting](troubleshooting.md) first.
 - [Which apps work with it?](#which-apps-work-with-it)
 - [Will my fine-tune work?](#will-my-fine-tune-work)
 - [Docker or native?](#docker-or-native)
+- [Why does going back to an earlier chat read the whole prompt again?](#why-does-going-back-to-an-earlier-chat-read-the-whole-prompt-again)
 - [How were the numbers measured?](#how-were-the-numbers-measured)
 - [How does it compare with llama.cpp?](#how-does-it-compare-with-llamacpp)
 - [How does it compare with other engines?](#how-does-it-compare-with-other-engines)
@@ -27,8 +28,8 @@ For several agents on a 16 GB card, see [Qwen3.5 9B and 4B](../models/qwen3.5/RE
 - UD-IQ3_XXS is the file most numbers in this repo use, and it includes the MTP head that makes decoding faster.
 - On a 16 GB card, UD-IQ2_S (8.4 GB) leaves room for more context, at some cost in quality.
   [Troubleshooting](troubleshooting.md#16-gb-and-32-gb-cards) has the context that fits each one.
-- For images with Qwen3.8-27B, also download the vision projector (`mmproj-Qwen3.8-27B-BF16.gguf`) and pass it
-  with `--mmproj` (Docker: `MMPROJ`).
+- For images, also download the vision projector (`mmproj-BF16.gguf` on the same page) and pass it with `--mmproj` (Docker:
+  `MMPROJ`). `ruby pull` fetches it for the Qwen models. Keep the projectors of different models apart: they share that name.
 - To check a file before you load it, run `g9-info MODEL.gguf`. It shows the architecture, whether the MTP head is
   there, and any matrix in a quant type Ruby can't run.
 
@@ -37,8 +38,9 @@ For several agents on a 16 GB card, see [Qwen3.5 9B and 4B](../models/qwen3.5/RE
 Only on gfx906: Instinct MI50 and MI60, Radeon VII, Radeon Pro VII. Ruby's GPU code is written for this one chip,
 so other AMD GPUs (RDNA, CDNA 2/3, gfx908 and newer) and NVIDIA GPUs won't run it. For those, use llama.cpp.
 
-Ruby is developed and tested on an Instinct MI50 32 GB. The MI60, Radeon VII and Radeon Pro VII have the same chip,
-but haven't been tested. Results from those cards are welcome in
+Ruby is developed and tested on Instinct MI50 32 GB cards. A user runs it on two Radeon Pro VII 16 GB
+([#22](https://github.com/G0ldd1/ruby-gfx906/issues/22)). The MI60 and Radeon VII have the same chip, but I haven't
+tested them. Results from those cards are welcome in
 [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions).
 
 ## Can I use two or more GPUs?
@@ -46,13 +48,17 @@ but haven't been tested. Results from those cards are welcome in
 Two, yes. The layer split (`-e G9_SPLIT=1,0`) puts the first layers on one card and the rest on the other; replies are
 the same as on one card, long prompts and several chats at once get faster, and it is the mode for two 16 GB cards.
 The tensor split (`-e G9_TSPLIT=0,1`) is an opt-in for Qwen3.8-27B that makes a single chat faster; it is not available
-for Qwen4 in 2.0. See [multi-gpu.md](multi-gpu.md). More than two cards: not yet.
+for Qwen4. On two 32 GB cards, the row split (`-e G9_RSPLIT=0,1`) makes a single Qwen4 chat faster, and `-e G9_CARDS=0,1` puts
+a whole copy on each card for several chats at once. See [multi-gpu.md](multi-gpu.md). More than two cards: not yet.
 
 ## Can it offload to system RAM?
 
-No. The weights, the KV cache and the work buffers all stay on the GPU. Decoding reads every weight once a token,
-and PCIe is far slower than the card's memory, so offloading would cost most of the speed. Ruby checks the model
-fits before it loads and tells you what to change if it doesn't. If you need offload, llama.cpp has it.
+Not the layers: those have to fit on the GPU. Decoding reads them for every token, and PCIe is far slower than the card's
+memory, so offloading would cost most of the speed. Ruby checks the model fits before it loads and tells you what to
+change if it doesn't. If you need offload, llama.cpp has it.
+
+Two parts of Qwen4-35B-A3B do use system RAM: its n-gram table always (11.5 GB for UD-Q4_K_XL), and the KV cache if you
+set `G9_KV_HOST=1` ([context and memory](../models/qwen4-35b-a3b/README.md#context-and-memory)).
 
 ## Which apps work with it?
 
@@ -66,11 +72,9 @@ Any GGUF of a Qwen3.8-27B or Inkling 2 Mini fine-tune should work, as long as it
 quant types Ruby supports. `g9-info MODEL.gguf` checks both. Fine-tunes measured so far are in
 [bench/README.md](../bench/README.md), for example Caveling 2 Mini and a Huihui Qwen3.8-27B Q4_K_M.
 
-Qwen4-35B-A3B needs a 32 GB card; 7 of its UD quants are tested (see its page). Other architectures, including other Qwen
-sizes, are not supported in v1.1.
-
-A compatibility checker that tells you whether a file works, and how its output compares with llama.cpp, is coming
-soon.
+Qwen4-35B-A3B needs a 32 GB card or two 16 GB cards; 7 of its UD quants are tested (see its page). [Qwen3.5 9B and
+4B](../models/qwen3.5/README.md) work too. [Flint 40B](../models/flint/README.md) and
+[Clef-2](../models/clef-2/README.md) are experimental. Other architectures are not supported.
 
 ## Docker or native?
 
@@ -92,7 +96,8 @@ another conversation, the one it leaves is kept in up to MB of host RAM, and goi
 reading it again (a 12K-token Qwen4 chat: 13.4 s -> 0.9 s to the first word). Each kept chat costs host RAM (the
 server logs how much, e.g. about 1.4 GB for a 16K-token Qwen3.8-27B chat); the oldest goes first when the budget is
 full. `--sys-checkpoint` (`G9_SYS_CHECKPOINT=1`) helps new chats that share a long system prompt and tools.
-Chat resume is off with `--kv-host`, a two-card split, and image prompts.
+Chat resume is off with `G9_KV_HOST=1`, a two-card split and image prompts. On a layer split `G9_SPLIT_RESUME=1` turns it
+on ([env.md](env.md)).
 
 More slots also keep chats warm: `-e SLOTS=4` (or `--slots 4`), and a request goes to the slot whose conversation
 matches it the longest. Each slot needs its own KV cache, so less context fits. A reply goes on while another slot
@@ -101,8 +106,8 @@ one reply is being written; several at once use it or batched steps, whichever i
 
 ## How were the numbers measured?
 
-Every result is a row in [bench/results.csv](../bench/results.csv): the date, the commit, the file, the power cap,
-the KLD against llama.cpp, and a llama.cpp baseline measured the same day on the same file.
+The headline results are rows in [bench/results.csv](../bench/results.csv): the date, the commit, the file, the power cap,
+the KLD against llama.cpp, and a llama.cpp baseline on the same file. The 2.2.0 release checks are in [bench/2.2.0.md](../bench/2.2.0.md).
 [bench/README.md](../bench/README.md) has the tables and the method: an idle GPU, a cool-down, one warm-up run,
 then two measured runs. [CONTRIBUTING.md](../CONTRIBUTING.md) has the full protocol.
 
@@ -111,23 +116,23 @@ The published speeds come from a cool card. A card that runs hot for a long time
 
 ## How does it compare with llama.cpp?
 
-On Qwen4-35B-A3B (UD-Q4_K_XL, one MI50 32 GB, same session as llama.cpp) Ruby decodes at 161 tok/s with MTP, 2.7x
+On Qwen4-35B-A3B (UD-Q4_K_XL, one MI50 32 GB) Ruby decodes at 161 tok/s with MTP, 2.7x
 llama.cpp, and 127 tok/s without, 2.1x; prefill is 1807 tok/s, 1.6x. Ruby loads the same GGUF files. Every kernel has to pass a KLD check against a llama.cpp reference on the same file
 before it ships, so the output should match llama.cpp's closely. The speed-ups are in
 [bench/README.md](../bench/README.md).
 
-Use llama.cpp for other models, other GPUs, several GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Qwen3.8-27B or
-Inkling 2 Mini on one gfx906 card.
+Use llama.cpp for other models, other GPUs, more than two GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Qwen3.8-27B,
+Qwen3.5 9B and 4B or Inkling 2 Mini on gfx906 cards.
 
 ## How does it compare with other engines?
 
-On every model Ruby runs, it is faster than llama.cpp on the same card and GGUF file. That is what we have
-measured; we don't claim more. The figures:
+On these three models Ruby is faster than llama.cpp on the same card and GGUF file. I haven't compared the speed of Qwen3.5,
+Flint or Clef-2. The figures:
 
 | Model | Against | Ruby | Other engine |
 |---|---|--:|--:|
 | Qwen4-35B-A3B UD-Q4_K_XL | upstream llama.cpp, decode, same session | 127.2 tok/s (161 with MTP) | 59.9 tok/s |
-| Qwen4-35B-A3B UD-Q4_K_XL | upstream llama.cpp, prefill 512, same session | 1807 tok/s | 1150 tok/s |
+| Qwen4-35B-A3B UD-Q4_K_XL | upstream llama.cpp, prefill 512 | 1807 tok/s | 1150 tok/s |
 | Qwen3.8-27B UD-IQ3_XXS | llama.cpp-gfx906 (mi50-playground kernels), decode | 38.9 tok/s (57.6 with MTP) | 30.3 tok/s |
 | Inkling 2 Mini UD-Q4_K_XL | upstream llama.cpp, decode | 84.1 tok/s | 28.1 tok/s |
 
@@ -138,5 +143,5 @@ on one MI50 with a GSQ-RCO IQ3_XXS file, Ruby 128.5 against 71.0, but there llam
 
 Not measured yet on the same card and file: Strata, the vLLM forks for gfx906, other llama.cpp builds for gfx906
 (such as iacopPBK's fork and sixvolts' furnace) and reinstinct. Some of them publish Qwen4-35B-A3B figures from their
-own setups; until we run them side by side we make no claim either way. If you have numbers from one of them on your card, please post them in
+own setups; until I run them side by side I make no claim either way. If you have numbers from one of them on your card, please post them in
 [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions/2).

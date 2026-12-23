@@ -9,6 +9,7 @@ with the full log and the output of `g9-info` on your model file.
 - [The GPU is not found](#the-gpu-is-not-found)
 - [Out of memory, or "does not fit"](#out-of-memory-or-does-not-fit)
 - [16 GB and 32 GB cards](#16-gb-and-32-gb-cards)
+- [Two GPUs](#two-gpus)
 - [Unsupported model, architecture or quant type](#unsupported-model-architecture-or-quant-type)
 - [Model file not found: NAS, symlinks, spaces](#model-file-not-found-nas-symlinks-spaces)
 - [The server can't be reached](#the-server-cant-be-reached)
@@ -82,15 +83,19 @@ fit: weights 11.9 GB + buffers 3.8 GB + KV 36 KiB a token x 32768 tokens: 16.9 o
 - During a request, this means the conversation outgrew `--ctx`. Start the server with a larger context,
   or start a new chat.
 
-Ruby has no CPU or system RAM offload: the weights, the KV cache and the work buffers all live on the GPU.
+Ruby cannot offload layers to the CPU or system RAM. Only Qwen4-35B-A3B keeps anything there: its n-gram table, and the KV
+cache with `G9_KV_HOST=1`.
 
 ## 16 GB and 32 GB cards
 
 | Card | Qwen3.8-27B | Inkling 2 Mini |
 |---|---|---|
-| 16 GB | UD-IQ3_XXS (11 GB) with `--kv q8_0`: about 38K of context (20K with the default f16 cache). UD-IQ2_S (8.4 GB): about 100K. Q4_K_M (16.6 GB) does not fit. | UD-Q4_K_XL (17.6 GB) does not fit. |
+| 16 GB | UD-IQ3_XXS (11 GB) with `--kv q8_0`: about 38K of context (20K with the default f16 cache). UD-IQ2_S (8.4 GB): about 100K. Q4_K_M (16.6 GB) does not fit. | GSQ-RCO IQ3_S (11.4 GB). UD-Q4_K_XL (17.6 GB) does not fit. |
 | 32 GB | Any of the above, up to the full 262K | UD-Q4_K_XL |
 
+- Qwen4-35B-A3B needs a 32 GB card or two 16 GB ones. [Qwen3.5 9B and 4B](../models/qwen3.5/README.md) fit on 16 GB.
+- `ruby pull MODEL --dry-run` shows the file and settings it picks for your cards.
+- `ruby pull` estimates less (about 25K for UD-IQ3_XXS). The `fit:` line the server prints at start has the real figure.
 - The 16 GB figures were measured on a 32 GB MI50 limited to 16 GB with `G9_VRAM_LIMIT_GB=16`, not on a real
   16 GB card. To see what fits on a 32 GB card as if it were a 16 GB one, set the same variable.
 - The desktop uses VRAM too. On a card that also drives a display, expect less context than the table says.
@@ -98,12 +103,13 @@ Ruby has no CPU or system RAM offload: the weights, the KV cache and the work bu
 
 ## Two GPUs
 
-- **"tensor split (G9_TSPLIT) is not supported on Qwen4"**: use the layer split, `-e G9_SPLIT=1,0`. It is the
-  mode for Qwen4 and for two 16 GB cards ([multi-gpu.md](multi-gpu.md)).
+- **"tensor split (G9_TSPLIT) is not supported on Qwen4"**: use the layer split, `-e G9_SPLIT=1,0`, which is
+  also the mode for two 16 GB cards, or the row split, `-e G9_RSPLIT=0,1`, on two 32 GB cards ([multi-gpu.md](multi-gpu.md)).
 - **"G9_TSPLIT and G9_SPLIT exclude each other"**: set one of them.
 - **Only one card is used**: the container sees every card by default; check that `HIP_VISIBLE_DEVICES` or
   `ROCR_VISIBLE_DEVICES` is not set to one card, and that `rocm-smi` on the host lists both.
-- **A card with a small (16 GB) BAR**: fine; Ruby copies between the cards through host memory, not peer to peer.
+- **A card with a small (16 GB) BAR**: fine. The layer split copies through host memory. The row and tensor splits use direct
+  copies only where one card can reach the other.
 - **Planning for 16 GB cards on 32 GB ones**: `-e G9_VRAM_LIMIT_GB=16` caps every card at 16 GB.
 - **A single chat is not faster with the layer split**: expected. Each token still passes every layer in turn; the
   split speeds up long prompts and several chats at once.
@@ -112,8 +118,9 @@ Ruby has no CPU or system RAM offload: the weights, the KV cache and the work bu
 
 **`config: unsupported architecture X`** or **`g9-server: unsupported architecture`**
 
-- Cause: the file is not Qwen3.8-27B (`qwen35`) or Inkling 2 Mini (`inkling2`). Ruby v1.0 runs only these two
-  architectures and their fine-tunes.
+- Cause: the file is not one of the architectures Ruby runs: Qwen3.8-27B and Qwen3.5 (`qwen35`), Qwen4-35B-A3B, Inkling 2
+  Mini (`inkling2`) and Flint, with their fine-tunes. Clef-2 starts with `--clef`, and embedding or reranker models with
+  `--embed` / `--rerank`.
 - Fix: check with `g9-info MODEL.gguf`; its second line names the architecture. For other models, use llama.cpp.
   You can ask for a model in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions/new?category=ideas).
 
@@ -215,7 +222,7 @@ MI50 32 GB; [bench/results.csv](../bench/results.csv) records the power cap of e
 **MTP is off**
 
 - Native `g9-server` starts with MTP off unless an MTP head file is next to the model; add `--mtp auto` (or `--mtp 1`).
-  Docker turns it on by default (`MTP=auto`: the head file's depth, else 1; Qwen4-35B-A3B: 2).
+  Docker turns it on by default (`MTP=auto`: the depth a head file sets, else 2 on Qwen4-35B-A3B, 3 on Qwen3.8-27B and 1 on other models).
 - Files without an MTP head run without it. The log says `g9-server: no MTP head: --mtp off`. See
   [MTP head files](#mtp-head-files).
 
@@ -273,7 +280,7 @@ extra block in the GGUF (`blk.64.nextn.*` for Qwen3.8-27B).
 - A file without the head runs with MTP off. If you have the head as a separate GGUF, load it with
   `--mtp-file F` (Docker: `ARGS="--mtp-file /models/F.gguf"`). It must hold the `blk.64.nextn` block, or Ruby stops
   with `qwen35: F has no blk.64.nextn block`.
-- Inkling 2 Mini has no MTP in v1.0.
+- Inkling 2 Mini and Flint have no MTP.
 - If the MTP head makes the model just miss a 16 GB card, `--mtp 0` leaves it unloaded.
 
 ## Request errors
@@ -282,7 +289,6 @@ extra block in the GGUF (`blk.64.nextn.*` for Qwen3.8-27B).
 |---|---|
 | `prompt longer than the context (N)` | The prompt doesn't fit `--ctx`. Start with a larger context, or send less. |
 | `image input needs the server started with --mmproj` | Start with `--mmproj F` (Docker: `MMPROJ`). |
-| `this model takes no images` | Images are supported with Qwen3.8-27B only. |
 | `image_url: only base64 data: URLs are supported` | Send the image inline as `data:image/png;base64,...`, not as a web link. |
-| `could not decode an image (supported: jpg, png, bmp, gif)` | Convert the image to one of these. |
-| `audio input is not supported` | Ruby takes text and images only. |
+| `audio input is not supported` | Ruby takes text, images and, on the Qwen models, video. |
+| `could not decode a still image; send videos using video_url` | The `image_url` part holds a video, a broken file or a format Ruby cannot read: convert it to PNG or JPEG. Send videos as `video_url` ([video.md](video.md)). |

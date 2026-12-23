@@ -281,7 +281,7 @@ Ruby packs inputs for dense verification, writes small top-k results directly an
 - **Server:** OpenAI, Ollama and Anthropic APIs, streaming, tool calls, thinking, structured output, embeddings,
   reranking, `/metrics`
 - **Context:** up to 262K, with an f16 or q8_0 KV cache; Qwen4-35B-A3B up to 1M with the KV cache in host RAM
-- **Fit check:** Ruby checks that the model fits before it loads, picks the largest context that does, and says
+- **Fit check:** Ruby checks that the model fits before it loads, lowers the default 32K context if it has to, and says
   what to change when something doesn't
 - **Docker:** a prebuilt image with a ROCm that still supports gfx906, so the host needs only the `amdgpu` driver
 
@@ -292,18 +292,19 @@ Ruby packs inputs for dense verification, writes small top-k results directly an
   <img alt="Two GPUs, one model: Qwen4-35B-A3B prefill 2320 tok/s on two cards vs 1574 on one; one Qwen4 chat 144 vs 152; one Qwen3.8-27B chat 75 vs 56 with the tensor split." src="assets/v2-gpus-light.svg" width="100%">
 </picture>
 
-Everything here is optional: without these settings Ruby uses one card. It can split one model across two cards in two ways:
+Everything here is optional: without these settings Ruby uses one card. It can split one model across two cards. This table is about
+the layer and tensor splits; the row split and a copy on each card are at the end of this section:
 
 | <img width="1000" height="0"> | Layer split (`-e G9_SPLIT=1,0`) <img width="1000" height="0"> | Tensor split (`-e G9_TSPLIT=0,1`), opt-in <img width="1000" height="0"> |
 |---|---|---|
-| Models | Qwen4-35B-A3B, Qwen3.8-27B | Qwen3.8-27B (not Qwen4 in 2.0) |
+| Models | Qwen4-35B-A3B, Qwen3.8-27B | Qwen3.8-27B |
 | Replies | Identical to one card | Within the KLD bound, not byte-identical |
 | Faster | Long prompts, several chats at once, models that don't fit one card | A single chat on Qwen3.8-27B |
 | Slots | As on one card | At most 4 |
 | Two 16 GB cards | Yes, the recommended mode | Not recommended |
 
 A single chat does not get faster with the layer split: each token still passes every layer in turn. The tensor
-split is refused on Qwen4 in 2.0 (with several slots its replies differed from solo ones, and with one it was slower
+split is refused on Qwen4 (with several slots its replies differed from solo ones, and with one it was slower
 than one card); see [known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24). Numbers and settings: [docs/multi-gpu.md](docs/multi-gpu.md).
 
 For 2.2.0 on two 32 GB MI50s, Qwen4 row split reached 181.6 tok/s on chat and 220.0 on code at MTP 4.
@@ -351,15 +352,19 @@ any OpenAI-compatible server or Anthropic's API too. See [harness/](harness/READ
 
 ```bash
 docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
+mkdir -p ~/models   # then download Qwen3.8-27B (12 GB) into it:
+docker run --rm --user $(id -u):$(id -g) -v ~/models:/models ghcr.io/g0ldd1/ruby-gfx906:latest pull qwen3.8-27b
 docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \
   --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined \
   -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf --name ruby ghcr.io/g0ldd1/ruby-gfx906:latest
 ```
 
+`pull` prints a command with the best settings for your card. On a 16 GB card, add `-e KV=q8_0` to the one above.
+
 Then, in a second terminal, chat with it, tools included: `docker exec -it ruby ruby-harness` (or `chat`). Ruby-Harness
 also runs on its own against any OpenAI-compatible server or Anthropic's API ([harness/](harness/README.md)).
 
-For Qwen4-35B-A3B, put both parts of the file in `~/models` and set `MODEL` to the first
+For Qwen4-35B-A3B, run `pull qwen4` instead, or put both parts of the file in `~/models` yourself, and set `MODEL` to the first
 (`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`); it needs about 12 GB of free system RAM besides the GPU. For
 faster MTP, also put the new MTP head file in the same folder: Ruby picks it up by itself (see
 [docs/mtp-head.md](docs/mtp-head.md); download: [Goldd1/Qwen4-35B-A3B-MTP-GGUF](https://huggingface.co/Goldd1/Qwen4-35B-A3B-MTP-GGUF) on Hugging Face).
@@ -367,8 +372,8 @@ faster MTP, also put the new MTP head file in the same folder: Ruby picks it up 
 Then point any OpenAI client at `http://127.0.0.1:8080/v1`. The prebuilt image runs on any x86-64 CPU with AVX. To
 tune the CPU side (tokenizer, sampler, image encoder) for your own CPU, build it instead: `docker build -t ruby .` in
 a clone of this repo, then use `ruby` as the image name. [docs/quickstart.md](docs/quickstart.md) goes from a
-fresh machine to a running server, and [docs/clients.md](docs/clients.md) covers Open WebUI, SillyTavern, pi and the
-OpenAI SDK.
+fresh machine to a running server, and [docs/clients.md](docs/clients.md) covers Open WebUI, SillyTavern, pi, Claude Code
+and the OpenAI SDK.
 
 Native build, with a ROCm whose rocBLAS includes gfx906 (CMake 3.21 or newer):
 

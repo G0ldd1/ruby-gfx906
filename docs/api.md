@@ -26,6 +26,9 @@ The server runs one model. The `model` field of a request is not checked: any na
 | `GET /metrics` | Prometheus | llama.cpp metric names where one exists |
 | `GET /v1/models` | OpenAI, Anthropic | the one model, with the fields both SDKs read |
 | `POST /v1/chat/completions` | OpenAI | streamed (SSE) or not |
+| `POST /v1/embeddings` | OpenAI | with `--embed MODEL`. `input` is a string, a list of strings or token ids; `encoding_format` (`float`, `base64`), `dimensions` |
+| `POST /v1/rerank` (also `/rerank`) | Jina, Cohere, TEI | with `--rerank MODEL`. `query`, `documents`, `top_n`, `return_documents` |
+| `GET /v1/diag` | - | version, GPUs, settings and recent throttling, for bug reports. Read it before you share it |
 | `POST /tokenize` | llama-server | `{"content": "...", "add_special": false, "with_pieces": false}` -> `{"tokens": [...]}` (`with_pieces`: `[{"id", "piece"}]`) |
 | `POST /detokenize` | llama-server | `{"tokens": [...]}` -> `{"content": "..."}` |
 | `POST /api/chat` | Ollama | streamed (NDJSON, the default) or `"stream": false` |
@@ -50,6 +53,7 @@ The server runs one model. The `model` field of a request is not checked: any na
 | Thinking: `chat_template_kwargs.enable_thinking`, `enable_thinking`, `reasoning_effort` | Yes. Reasoning comes back in `reasoning_content`. `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) maps to the nearest level the model's template takes (Qwen4: `low` / `high` / `xhigh`, Qwen3.8: `low` / `medium` / `xhigh`); `none` turns thinking off, any other level turns it on, and `enable_thinking` saying the opposite is a 400. Inkling takes its own levels as before. |
 | `reasoning_budget_tokens`, `reasoning_budget_message` | With [the Qwen thinking reserve](clients.md#thinking-budgets) active, lower the reasoning budget or change the sentence that ends it. |
 | Images (`image_url` parts with base64 `data:` URLs) | With `--mmproj` |
+| Video (`video_url` parts) | On the Qwen models with `--mmproj`. See [video.md](video.md) |
 | `logprobs`, `top_logprobs` (0 .. 20) | Yes. See [Logprobs](#logprobs). |
 | `n` > 1, `logit_bias`, `user`, `metadata` | Ignored |
 
@@ -66,7 +70,8 @@ use. `json_object` allows any JSON object. Ollama's `format` (`"json"` or a sche
 - The JSON grammar starts after `</think>`. On Qwen3.5 4B, Ruby automatically reserves room for the JSON answer when thinking is on. Set `G9_THINK_ROOM=0` to disable the reserve.
 - The schema features are llama.cpp's: types, `properties`, `required`, `additionalProperties`, `enum`, `const`,
   `items`, `minItems` / `maxItems`, string `pattern` and `format` (subset), `anyOf` / `oneOf`, `$ref` within the schema.
-  A schema it cannot turn into a grammar gets 400.
+  A schema that cannot be converted gets 400. In 2.2.1 a few schemas convert but give a grammar that does not load, for example
+  `minLength` 3000: the reply is then not constrained, and the server log says `the response_format grammar did not parse`.
 - A reply cut off by `max_tokens` is incomplete JSON (`finish_reason: "length"`).
 - Not with `tools` in the same request (400).
 - Inkling: its answer is a `<|content_text|>` block after its thinking blocks, so the grammar starts at that block
@@ -119,7 +124,7 @@ Not supported (501 with `{"error": ...}`): `/api/pull`, `/api/push`, `/api/creat
 | Field | Supported |
 |---|---|
 | `system` (string or text blocks), `messages` with string or block content; `system` / `developer` messages inside `messages` | Yes |
-| Blocks: `text`, `image` (base64 source), `tool_use`, `tool_result` (text content, `is_error`), `thinking` | Yes. A `tool_reference` in a `tool_result` becomes the text `Loaded tool: NAME`. `redacted_thinking` and server-tool blocks (`server_tool_use`, `web_search_tool_result`, `tool_search_tool_result`) are dropped; `document` blocks, image URLs and images inside a `tool_result` get 400. |
+| Blocks: `text`, `image` (base64 source), `tool_use`, `tool_result` (text content, `is_error`), `thinking` | Yes. A `tool_reference` in a `tool_result` becomes the text `Loaded tool: NAME`. `redacted_thinking` and server-tool blocks (`server_tool_use`, `web_search_tool_result`, `tool_search_tool_result`) are dropped; `document` blocks and image URLs get 400. An image inside a `tool_result` is replaced by a short note saying it was left out. |
 | `tools` (client tools with `input_schema`) | Yes. Anthropic's server tools (web search, tool search and so on) are skipped and named in the server log (since 2.1.2). |
 | `tool_choice`: `auto`, `any`, `none`, `{"type": "tool", "name"}`, `disable_parallel_tool_use` | Yes |
 | `max_tokens` (required), `stop_sequences`, `temperature`, `top_p`, `top_k` | Yes |
@@ -137,7 +142,7 @@ Not supported (501 with `{"error": ...}`): `/api/pull`, `/api/push`, `/api/creat
 
 ## Limits shared by all three
 
-- One model per server. A multi-model setup runs one server per model behind a router.
+- One model per server. For several models behind one port, use [`ruby serve`](models.md#serve-several-models).
 - A tool call the model writes so that it cannot be read to its end is never handed out as a call. Not streamed, it
   comes back as text. Streamed, the reply ends with an error (OpenAI: an `error` chunk; Ollama: an `{"error"}` line;
   Anthropic: an `error` event).
