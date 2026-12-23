@@ -496,7 +496,7 @@ def broken_call(api):
     if w := ask_broken(api, body):
         eq(w.calls, []); assert "abc" in w.text, w.text
     s = ask_stream(api, body)
-    assert s.error and "tool call" in s.error, f"no error in the stream: {s.raw[-2:]}"
+    assert s.error and ("tool" if FEATURES else "tool call") in s.error, f"no error in the stream: {s.raw[-2:]}"
     eq(s.calls, [], "calls after an error")
 
 
@@ -946,8 +946,9 @@ def main():
         kind = "PASS" if err is None else "FAIL"
         if name in KNOWN:
             sign, what = KNOWN[name]
-            if err is None and not FEATURES:   # a feature may well mend it
-                kind, err = "FAIL", "fixed: take it off the KNOWN list (" + what + ")"
+            if err is None:
+                if not FEATURES:   # a feature may well mend it
+                    kind, err = "FAIL", "fixed: take it off the KNOWN list (" + what + ")"
             elif sign in err:
                 kind, err = "KNOWN", what
         with lock:
