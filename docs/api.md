@@ -1,6 +1,6 @@
 # Server API
 
-`g9-server` speaks three APIs on one port: OpenAI chat completions, Ollama, and Anthropic Messages. All three go
+`g9-server` speaks four APIs on one port: OpenAI chat completions, OpenAI Responses, Ollama, and Anthropic Messages. All four go
 down the same path inside the server: the model's chat template, tool calls constrained by the tool-call grammar,
 thinking, images, and prefix reuse. A request gives the same reply whichever API it comes in through (the gate checks
 this at temperature 0).
@@ -26,6 +26,8 @@ The server runs one model. The `model` field of a request is not checked: any na
 | `GET /metrics` | Prometheus | llama.cpp metric names where one exists |
 | `GET /v1/models` | OpenAI, Anthropic | the one model, with the fields both SDKs read |
 | `POST /v1/chat/completions` | OpenAI | streamed (SSE) or not |
+| `POST /v1/responses` | OpenAI | the Responses API (Codex, the SDKs' `responses.create` / `responses.stream`), stateless; streamed (SSE events) or not |
+| `POST /v1/responses/input_tokens` | OpenAI | the prompt's token count for a Responses request |
 | `POST /tokenize` | llama-server | `{"content": "...", "add_special": false, "with_pieces": false}` -> `{"tokens": [...]}` (`with_pieces`: `[{"id", "piece"}]`) |
 | `POST /detokenize` | llama-server | `{"tokens": [...]}` -> `{"content": "..."}` |
 | `POST /api/chat` | Ollama | streamed (NDJSON, the default) or `"stream": false` |
@@ -91,6 +93,35 @@ use. `json_object` allows any JSON object. Ollama's `format` (`"json"` or a sche
 - It costs one copy of the logits row to the host for each token, only on requests that ask for it.
 - Ollama's and Anthropic's endpoints do not return log-probabilities.
 
+## OpenAI Responses: `/v1/responses`
+
+The server keeps no responses: every request carries the whole conversation in `input`, as Codex and the Agents SDK
+send it. `store` is accepted (the SDKs send it) and always reported as `false`.
+
+| Field | Supported |
+|---|---|
+| `input`: a string, or a list of items | Messages (`user`, `assistant`, `system`, `developer`; `input_text`, `output_text` and `input_image` parts; `type` may be left out), `function_call`, `function_call_output` (a string or a list of parts), `reasoning`, `custom_tool_call`, `custom_tool_call_output`. Adjacent reasoning, assistant message and call items are one assistant turn, so a reply sent back renders the prompt it was written after and the prefix is reused. `input_file`, `item_reference` and other item types get 400. |
+| `instructions`, `system` / `developer` messages | The system prompt: `instructions`, then the `system` / `developer` messages that come before the first other item. A later one is read as a user turn where it stands. |
+| `tools`: `function` (the flat Responses shape), `custom`, `namespace` | A `custom` (freeform) tool is offered as a function with one string argument `input` and comes back as a `custom_tool_call`; its grammar is shown to the model, not enforced. A namespace's tools are offered as `namespace__name` and come back with `namespace` and `name`. OpenAI's own tools (`web_search`, `file_search`, `tool_search` and so on) are skipped and named in the server log. `strict` and `defer_loading` are ignored. |
+| `tool_choice` (`auto`, `none`, `required`, or `{"type": "function", "name": ...}`), `parallel_tool_calls` | As on `/v1/chat/completions`. A `tool_choice` naming a skipped tool, or `allowed_tools`, gets 400. |
+| `max_output_tokens`, `temperature`, `top_p` | Yes. Without `max_output_tokens` a reply can use the rest of the context (Codex has no setting for it), not the 8192 tokens of `/v1/chat/completions`. |
+| `reasoning.effort` | The `reasoning_effort` of `/v1/chat/completions` (`none`: thinking off). `reasoning.summary` is ignored: there are no summaries. |
+| `text.format`: `text`, `json_object`, `json_schema` | The `response_format` of `/v1/chat/completions`, see [Structured output](#structured-output). Not with `tools` in the same request (400). |
+| `stream` | SSE: `response.created`, `response.in_progress`, then for each output item `response.output_item.added`, `response.content_part.added`, the deltas (`response.output_text.delta`, `response.reasoning_text.delta`, `response.function_call_arguments.delta`), their `done` events and `response.output_item.done`, and last `response.completed`, `response.incomplete` or `response.failed`. Every event has a `sequence_number`. While the stream waits (a long prompt being read) a `keepalive` event is sent, because Codex gives up on a stream that is silent for five minutes. |
+| `previous_response_id`, `conversation`, `prompt`, `background: true` | 400: nothing is stored between requests. `GET` / `DELETE /v1/responses/ID` are 404. |
+| `include`, `metadata`, `truncation`, `prompt_cache_key`, `service_tier`, `user`, `text.verbosity` | Ignored |
+
+- `output` holds `reasoning`, `message`, `function_call` and `custom_tool_call` items. A reasoning item carries the
+  model's reasoning in `content` (`reasoning_text`), with an empty `summary` and no `encrypted_content`. Clients send it
+  back, and the server reads it as earlier reasoning.
+- `status` is `completed`, `incomplete` (cut by the token limit: `incomplete_details.reason` is `max_output_tokens`, and
+  the cut item has `status: "incomplete"`) or `failed` (streams only, with `error`).
+- A call cut by the token limit or one that cannot be read to its end never gets its `done` events in a stream, so a
+  client that runs calls as they finish does not run it.
+- `usage.input_tokens` is the whole prompt; `input_tokens_details.cached_tokens` counts the prefix reused from the last
+  request. Reasoning tokens are not counted apart, so there is no `output_tokens_details`.
+- Errors: as `/v1/chat/completions`, a too long prompt included (`code: "context_length_exceeded"`).
+
 ## Ollama: `/api/chat`, `/api/generate`
 
 | Field | Maps to |
@@ -135,10 +166,10 @@ Not supported (501 with `{"error": ...}`): `/api/pull`, `/api/push`, `/api/creat
 - Errors: `{"type": "error", "error": {"type": "invalid_request_error", "message"}}` (also `authentication_error`,
   `not_found_error`, `api_error`). A streamed reply that fails ends with an `error` event.
 
-## Limits shared by all three
+## Limits shared by all four
 
 - One model per server. A multi-model setup runs one server per model behind a router.
 - A tool call the model writes so that it cannot be read to its end is never handed out as a call. Not streamed, it
-  comes back as text. Streamed, the reply ends with an error (OpenAI: an `error` chunk; Ollama: an `{"error"}` line;
-  Anthropic: an `error` event).
+  comes back as text. Streamed, the reply ends with an error (OpenAI: an `error` chunk, on `/v1/responses` a
+  `response.failed` event; Ollama: an `{"error"}` line; Anthropic: an `error` event).
 - Images need `--mmproj` and arrive as base64. Remote URLs are not fetched.

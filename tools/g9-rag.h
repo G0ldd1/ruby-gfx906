@@ -313,7 +313,7 @@ inline int rag_main(int argc, char ** argv) {
                  rag.n_tok.load(), rag.n_req.load());
         res.set_content(b, "text/plain; version=0.0.4");
     });
-    for (const char * p : {"/v1/chat/completions", "/v1/completions", "/completion", "/v1/messages"})
+    for (const char * p : {"/v1/chat/completions", "/v1/completions", "/completion", "/v1/messages", "/v1/responses"})
         svr.Post(p, [](const httplib::Request &, httplib::Response & res) {
             reply_err(res, 501, "no chat model on this server: it runs embeddings / reranking only (start g9-server with MODEL.gguf for chat)",
                       "not_supported_error");

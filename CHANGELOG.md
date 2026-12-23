@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **OpenAI Responses API.** `POST /v1/responses` for Codex and the OpenAI SDKs' `responses.create` / `responses.stream`: stateless, streamed or not, with function, custom and namespace tools, reasoning items that round-trip and `text.format`. [Fields and limits](docs/api.md#openai-responses-v1responses)
+
 ## 2.2.1
 
 - **Media security.** Ruby restricts FFmpeg and FFprobe input for uploads and files under `--video-dir`. Thanks to [Ranga-Prasath-22](https://github.com/ggml-org/llama.cpp/pull/35296) for the upstream buffer policy. Read the [security notice](docs/security-2.2.1.md). Video sent as a still image now returns HTTP 400 without leaving pipes or child processes behind.

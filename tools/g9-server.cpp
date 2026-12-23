@@ -2,7 +2,7 @@
 //                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]
 //                 [--video-fps F] [--video-max-frames N] [--video-dir DIR]
 // Listens on 127.0.0.1 unless --host says otherwise; with an API key every route but /health needs "Authorization: Bearer KEY".
-// OpenAI-compatible HTTP server on ruby: GET /health, GET /metrics, GET /v1/models, POST /v1/chat/completions (streaming SSE and
+// OpenAI-compatible HTTP server on ruby: GET /health, GET /metrics, GET /v1/models, POST /v1/chat/completions, POST /v1/responses (streaming SSE and
 // not). Chat template, tool calls and the reasoning split come from llama.cpp common/chat (Jinja + its output parser
 // + its streaming diffs), so they behave as in llama-server. --slots N (default 1): up to N requests decode at once,
 // each in its own slot with its own KV cache of --ctx tokens (so N x the KV memory), batched in steps of at most
@@ -3679,9 +3679,9 @@ int main(int argc, char ** argv) {
                " of them. However, your messages resulted in " +
                std::to_string(p.toks.size()) + " tokens. Please reduce the length of the messages.";
     };
-    auto oai_too_long = [&](httplib::Response & res, const Prep & p) {
+    auto oai_too_long = [&](httplib::Response & res, const Prep & p, const char * param = "messages") {
         res.status = 400;
-        res.set_content(json{{"error", {{"message", too_long_msg(p)}, {"type", "invalid_request_error"}, {"param", "messages"},
+        res.set_content(json{{"error", {{"message", too_long_msg(p)}, {"type", "invalid_request_error"}, {"param", param},
                                         {"code", "context_length_exceeded"}, {"n_prompt_tokens", (int) p.toks.size()}, {"n_ctx", n_ctx}}}}.dump(),
                         "application/json");
     };
@@ -3792,6 +3792,77 @@ int main(int argc, char ** argv) {
             last["usage"] = usage(o); last["timings"] = timings(o);
             send(last);
             ka.write("data: [DONE]\n\n");
+            ka.stop();
+            sink.done();
+            return true;
+        });
+    });
+
+    // ======================================================== OpenAI: POST /v1/responses, /v1/responses/input_tokens
+    // Stateless: nothing is stored, the conversation comes whole in `input` (previous_response_id is a 400).
+    svr.Post("/v1/responses/input_tokens", [&](const httplib::Request & rq, httplib::Response & res) {
+        json body;
+        if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
+        try {
+            json o = g9api::responses_to_oai(body);
+            o.erase("stream");
+            res.set_content(json{{"object", "response.input_tokens"}, {"input_tokens", (int) prepare(o).toks.size()}}.dump(), "application/json");
+        } catch (const std::exception & e) { oai_err(res, 400, e.what()); }
+    });
+    svr.Post("/v1/responses", [&](const httplib::Request & rq, httplib::Response & res) {
+        json body;
+        if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
+        Prep p;
+        g9api::RespItems items;   // the reply's output items; the stream's copy sends their events
+        try { p = prepare(g9api::responses_to_oai(body, &items.names)); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        if (too_long(p)) { oai_too_long(res, p, "input"); return; }
+        items.new_id = [](const char * pre) { return rand_id(pre); };
+        const json base = g9api::resp_object(body, rand_id("resp_"), alias);
+        auto usage = [](const GenOut & o) {   // input_tokens is the whole prompt, cached_tokens the prefix reused from the last request
+            return json{{"input_tokens", o.n_prompt}, {"input_tokens_details", {{"cached_tokens", o.n_reused}}}, {"output_tokens", o.n_gen},
+                        {"total_tokens", o.n_prompt + o.n_gen}};
+        };
+        p.g.gone = std::make_shared<std::atomic<bool>>(false);
+        if (!p.stream) {
+            Reply r;
+            try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
+            const bool cut = r.o.finish == "length" && r.msg.tool_calls.empty();   // a call cut by the limit is text here (run_whole)
+            items.whole(oai_message(r.msg));
+            items.close(!cut);
+            res.set_content(g9api::resp_done(base, items.output, cut ? "incomplete" : "completed", usage(r.o)).dump(-1, ' ', false, json::error_handler_t::replace),
+                            "application/json");
+            return;
+        }
+        res.set_header("Cache-Control", "no-cache");
+        res.set_chunked_content_provider("text/event-stream", [&eng, p, base, items, usage](size_t, httplib::DataSink & sink) {
+            const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
+            // the keep-alive is an event, not a comment line: Codex gives up on a stream with no event for five minutes
+            KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping),
+                         "event: keepalive\ndata: {\"type\": \"keepalive\"}\n\n", p.g.gone, [&sink] { return sink.is_writable(); });
+            g9api::RespItems it = items;
+            it.send = [&](const char * ev, const json & j) { return ka.write(std::string("event: ") + ev + "\ndata: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
+            it.emit("response.created", json{{"response", base}});
+            it.emit("response.in_progress", json{{"response", base}});
+            StreamGuard guard;
+            GenOut o;
+            auto fail = [&](const std::string & msg) {   // the open item ends as incomplete (a call: never done), then response.failed
+                it.close(false);
+                it.emit("response.failed", json{{"response", g9api::resp_done(base, it.output, "failed", nullptr, msg)}});
+                ka.stop();
+                sink.done();
+            };
+            try { o = run_streamed(eng, p, guard, [&](const common_chat_msg_diff & d) { return it.feed(d); }); }
+            catch (const std::exception & e) { fail(e.what()); return false; }
+            if (o.finish == "stop" && guard.unfinished_call()) {
+                fprintf(stderr, "g9-server: the model's tool call cannot be read to its end: stream ended with an error\n");
+                fail("server error: the model wrote a tool call that cannot be read to its end; do not run it, retry the request");
+                return true;
+            }
+            // cut by the token limit: response.incomplete, unless whole calls were written (as finish_reason "tool_calls")
+            const bool cut = o.finish == "length" && (!it.any_tool || cut_in_call(guard, o.finish));
+            it.close(!cut);
+            it.emit(cut ? "response.incomplete" : "response.completed",
+                    json{{"response", g9api::resp_done(base, it.output, cut ? "incomplete" : "completed", usage(o))}});
             ka.stop();
             sink.done();
             return true;
