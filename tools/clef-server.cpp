@@ -110,6 +110,7 @@ static int run(int argc,char ** argv) {
         try { res.set_content(handle(req.body),"application/json"); return; }
         catch (const Json::exception &) { res.status=400; }
         catch (const std::invalid_argument & e) {
+            std::cerr<<"Clef reject: "<<e.what()<<std::endl;
             res.status=400;
             res.set_content(Json{{"error",e.what()}}.dump(),"application/json");
             return;
