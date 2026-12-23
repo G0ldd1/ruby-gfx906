@@ -252,6 +252,24 @@ int main() {
         for (auto & e : ev) if (e.first == "content_block_start") { in_order = in_order && e.second["index"] == last_idx + 1; last_idx = e.second["index"]; }
         CHECK(in_order && last_idx == 3, "anth.stream block indexes 0..3 in order");
     }
+    for (const char * bad : {
+        R"({"input":"x","tools":[{"type":"custom","name":"a__b"},{"type":"namespace","name":"a","tools":[{"type":"function","name":"b"}]}]})",
+        R"({"input":"x","tools":[{"type":"function","name":"x"}],"tool_choice":{"type":"custom","name":"x"}})",
+        R"({"input":"x","tools":[{"type":"function","name":"a__b"}],"tool_choice":{"type":"function","namespace":"a","name":"b"}})"})
+        CHECK(throws([&] { g9api::responses_to_oai(json::parse(bad)); }), "resp.reject ambiguous tool identity");
+    for (const char * bad : {"{}", "[]", R"({"input":7})", R"({"input":"x","extra":1})"}) {
+        g9api::RespItems x;
+        x.new_id = [](const char * pre) { return std::string(pre) + "1"; };
+        x.names["note"]["custom"] = true;
+        bool done = false;
+        x.send = [&](const char * type, const json &) { done |= std::string(type).find(".done") != std::string::npos; return true; };
+        common_chat_msg_diff d;
+        d.tool_call_index = 0;
+        d.tool_call_delta.name = "note";
+        d.tool_call_delta.arguments = bad;
+        x.feed(d); x.close();
+        CHECK(!done && x.output.at(0).at("status") == "incomplete", "resp.malformed custom input never completed");
+    }
     // ---- OpenAI /v1/responses
     {
         json b = json::parse(R"({"model":"x","instructions":"sys","store":true,"include":["reasoning.encrypted_content"],"input":[

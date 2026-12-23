@@ -4003,6 +4003,7 @@ int main(int argc, char ** argv) {
             const bool cut = r.o.finish == "length" && r.msg.tool_calls.empty();   // a call cut by the limit is text here (run_whole)
             items.whole(oai_message(r.msg));
             items.close(!cut);
+            if (items.invalid_call) { oai_err(res, 500, "invalid tool arguments", "server_error"); return; }
             res.set_content(g9api::resp_done(base, items.output, cut ? "incomplete" : "completed", usage(r.o)).dump(-1, ' ', false, json::error_handler_t::replace),
                             "application/json");
             return;
@@ -4035,6 +4036,7 @@ int main(int argc, char ** argv) {
             // cut by the token limit: response.incomplete, unless whole calls were written (as finish_reason "tool_calls")
             const bool cut = o.finish == "length" && (!it.any_tool || cut_in_call(guard, o.finish));
             it.close(!cut);
+            if (it.invalid_call) { fail("invalid tool arguments"); return true; }
             it.emit(cut ? "response.incomplete" : "response.completed",
                     json{{"response", g9api::resp_done(base, it.output, cut ? "incomplete" : "completed", usage(o))}});
             ka.stop();

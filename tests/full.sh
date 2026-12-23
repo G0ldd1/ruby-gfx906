@@ -68,7 +68,15 @@ while read -r name dir file env; do
     skips $name chat q || timeout 2700 python3 -I "$T/chatdemo.py" $PORT "$OUT" "D-$name-chat-$w" > "$OUT/D-$name-chat-$w.txt" 2>&1
     skips $name sdk q || [ ! -x "$NODE" ] || timeout 1800 "$NODE" "$T/sdk.mjs" $PORT > "$OUT/D-$name-sdk-$w.txt" 2>&1
     skips $name sdk q || [ ! -x "$NODE" ] || timeout 1800 "$NODE" "$T/sdk-anthropic.mjs" $PORT >> "$OUT/D-$name-sdk-$w.txt" 2>&1
-    skips $name sdk q || [ ! -x "$NODE" ] || timeout 1800 "$NODE" "$T/sdk-responses.mjs" $PORT >> "$OUT/D-$name-sdk-$w.txt" 2>&1
+    if [ "$w" = cur ] && ! skips "$name" sdk q && [ -x "$NODE" ]; then
+      responses_log="$OUT/D-$name-responses-cur.txt"
+      if ! timeout 1800 "$NODE" "$T/sdk-responses.mjs" "$PORT" > "$responses_log" 2>&1 ||
+         [ "$(grep -c '^PASS D.sdk-responses[.]' "$responses_log")" != 6 ] || grep -q '^FAIL ' "$responses_log"; then
+        res "D.$name.responses" FAIL "missing or failed Responses SDK checks in $responses_log"
+      else
+        res "D.$name.responses" PASS "6 Responses SDK checks"
+      fi
+    fi
     srv_stop "$name-D-$w"; gpu_clean "after $name D $w" || break 2
   done
   IMG=$SRV_IMG_SAVE

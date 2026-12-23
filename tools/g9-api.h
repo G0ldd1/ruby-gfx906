@@ -488,6 +488,7 @@ inline json responses_to_oai(json b, json * names = nullptr) {
     for (const char * k : {"previous_response_id", "conversation", "prompt"})
         if (b.contains(k)) throw bad_request(std::string(k) + " is not supported: this server stores nothing between requests, send the whole conversation in input");
     if (b.contains("background") && b.at("background") == true) throw bad_request("background is not supported");
+    json declared = json::object();
     json o = json::object(), msgs = json::array(), kinds = json::object();
     std::string sys = b.contains("instructions") ? str_of(b.at("instructions"), "instructions") : "";
     auto turn = [&]() -> json & {   // the open assistant turn
@@ -549,6 +550,8 @@ inline json responses_to_oai(json b, json * names = nullptr) {
             }
             if (ty != "function" && ty != "custom") { skipped_tool(ty); return; }   // OpenAI's own tools (web_search, tool_search, ...) run on their servers
             const std::string own = str_of(need(t, "name", "tool"), "tool name"), name = resp_tool_name(ns, own);
+            if (own.empty() || declared.contains(name)) throw bad_request("empty or ambiguous tool name: " + name);
+            declared[name] = json::array({ty, ns, own});
             json fn = {{"name", name}};
             std::string d = resp_str(t, "description");
             if (ty == "custom") {   // freeform input: one string argument; its grammar is not enforced, the model is told it
@@ -568,8 +571,13 @@ inline json responses_to_oai(json b, json * names = nullptr) {
         const json & tc = b.at("tool_choice");
         const std::string ty = tc.is_string() ? tc.get<std::string>() : resp_str(tc, "type");
         if (tc.is_string() && (ty == "auto" || ty == "none" || ty == "required")) o["tool_choice"] = ty;
-        else if (tc.is_object() && (ty == "function" || ty == "custom"))   // one named tool: /v1/chat/completions offers only that one, and requires a call
-            o["tool_choice"] = json{{"type", "function"}, {"function", {{"name", resp_tool_name(resp_str(tc, "namespace"), str_of(need(tc, "name", "tool_choice"), "tool_choice.name"))}}}};
+        else if (tc.is_object() && (ty == "function" || ty == "custom")) {
+            const std::string ns = resp_str(tc, "namespace"), own = str_of(need(tc, "name", "tool_choice"), "tool_choice.name");
+            const std::string key = resp_tool_name(ns, own);
+            if (declared.contains(key) && declared.at(key) != json::array({ty, ns, own}))
+                throw bad_request("tool_choice does not match the declared namespace or tool type");
+            o["tool_choice"] = json{{"type", "function"}, {"function", {{"name", key}}}};
+        }
         else throw bad_request("tool_choice '" + ty + "' is not supported: it must be auto, none, required, or name a function or custom tool (tools of other types are skipped)");
     }
     if (b.contains("parallel_tool_calls")) o["parallel_tool_calls"] = b.at("parallel_tool_calls").get<bool>();
@@ -639,6 +647,7 @@ struct RespItems {
     std::string text;                      // the open item's text, or its call's arguments, so far
     size_t tool = std::string::npos;       // the open call's index
     bool any_tool = false;
+    bool invalid_call = false;
 
     bool emit(const char * type, const json & d) {
         json e = {{"type", type}, {"sequence_number", seq++}};
@@ -694,9 +703,15 @@ struct RespItems {
             const bool custom = cur == "custom_tool_call";
             if (text.empty()) text = "{}";
             const json args = json::parse(text, nullptr, false);
-            if (!ok || args.is_discarded()) { item["status"] = "incomplete"; item[custom ? "input" : "arguments"] = text; cur.clear(); text.clear(); return true; }
+            if (!ok || invalid_call || !args.is_object() || (custom && (args.size() != 1 || !args.contains("input") || !args.at("input").is_string()))) {
+                invalid_call = invalid_call || ok;
+                item["status"] = "incomplete";
+                item[custom ? "input" : "arguments"] = text;
+                cur.clear(); text.clear();
+                return true;
+            }
             if (custom) {   // the function's one argument is the tool's input; it goes out whole
-                item["input"] = args.is_object() && args.contains("input") && args.at("input").is_string() ? args.at("input").get<std::string>() : text;
+                item["input"] = args.at("input").get<std::string>();
                 d["delta"] = item["input"];
                 if (!emit("response.custom_tool_call_input.delta", d)) return false;
                 d.erase("delta");
