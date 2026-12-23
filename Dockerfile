@@ -58,8 +58,9 @@ COPY harness /tmp/ruby_harness
 RUN python3 /tmp/ruby_harness/build_pyz.py /usr/local/share/ruby/ruby-harness.pyz && rm -rf /tmp/ruby_harness \
     && chmod +x /usr/local/bin/ruby-entrypoint \
     && ln -s ruby-entrypoint /usr/local/bin/ruby-harness && ln -s ruby-entrypoint /usr/local/bin/chat
-# model management (docs/models.md): ruby pull / list / add / remove / serve
+# model management (docs/models.md): ruby pull / list / add / remove / serve; the tools (docs/utilities.md): ruby inspect ...
 COPY scripts/ruby.py scripts/ruby_router.py models/manifest.json /usr/local/lib/ruby/
+COPY scripts/ruby_kit /usr/local/lib/ruby/ruby_kit
 RUN chmod +x /usr/local/lib/ruby/ruby.py && ln -s /usr/local/lib/ruby/ruby.py /usr/local/bin/ruby
 
 # reported by GET /v1/diag (bug reports): docker build --build-arg RUBY_VERSION=2.0.0 --build-arg RUBY_COMMIT=$(git rev-parse --short HEAD)

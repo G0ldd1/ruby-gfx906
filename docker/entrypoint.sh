@@ -19,6 +19,7 @@
 # `ruby-harness`, or `chat` (also `docker exec -it <container> ruby-harness`): Ruby-Harness, a terminal chat with
 # tools, against the server in this container.
 # pull, list, add, remove and serve are model management: `docker run ... ruby pull qwen4` (docs/models.md).
+# inspect, configure, doctor, client, bench, catalog, top, transcript and profile are tools (docs/utilities.md).
 set -e
 
 case "$(basename "$0")" in ruby-harness|chat) set -- ruby-harness "$@" ;; esac
@@ -29,7 +30,7 @@ fi
 
 # ---- model management (docs/models.md): docker run ... IMAGE pull MODEL | list | add | remove | serve
 case "${1:-}" in
-    pull|list|add|remove|serve) exec python3 /usr/local/lib/ruby/ruby.py "$@" ;;
+    pull|list|add|remove|serve|inspect|configure|doctor|client|bench|catalog|top|transcript|profile) exec python3 /usr/local/lib/ruby/ruby.py "$@" ;;
 esac
 # ---- end model management
 
