@@ -1,6 +1,6 @@
 # Using Ruby with your apps
 
-Ruby's server speaks the OpenAI chat API, and also the Ollama and Anthropic Messages APIs ([docs/api.md](api.md)), so most apps work by pointing them at it. The base URL is
+Ruby's server speaks the OpenAI chat and Responses APIs, and also the Ollama and Anthropic Messages APIs ([docs/api.md](api.md)), so most apps work by pointing them at it. The base URL is
 `http://127.0.0.1:8080/v1` (or your machine's address and port). The API key can be anything unless you started
 the server with one.
 
@@ -79,6 +79,40 @@ the server answers 400 (`prompt is too long`). `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
 way below the context the server prints at startup (140000 above is for a context of 163840). Its minimum is 100000, so with
 a smaller context, run `/compact` yourself before it fills up. This is Claude Code's own setting; I have not yet
 tested it over a long session.
+
+## Codex
+
+Use the [Ruby model profile](ruby.config.toml) with the HTTP [Responses API](api.md#openai-responses-v1responses).
+The installed Codex CLI 0.180.0-alpha.5 loads named profiles from `$CODEX_HOME/<name>.config.toml`.
+Save the example as `ruby.config.toml` there, usually under `~/.codex`. It assumes a loopback server
+on port 8080 with `--alias ruby --ctx 32768` and an API key. Set `RUBY_API_KEY` in the client environment
+to the same secret. Adjust both context limits for a smaller server. Do not put a key in the file.
+For a trusted loopback server without a key, omit the `env_key` line.
+
+```sh
+codex --profile ruby
+```
+
+For an optional live smoke check in a trusted test repository, start from an environment without MCP servers,
+apps or hooks. Keep the sandbox read-only. Check the exit status and final text.
+
+```sh
+codex exec --profile ruby --ephemeral --sandbox read-only "Do not use tools. Reply with exactly RUBY_OK."
+```
+
+The model name identifies the local alias. The client selects its tool set. Keep tool descriptions short
+and disable unneeded integrations. Codex's bundled models use freeform patches. When a client offers
+`apply_patch` as a custom grammar tool, Ruby returns the original patch string for the client to validate
+and approve. Ruby never applies a patch. Keep chat history in the client and send complete items each turn.
+
+With only a provider set, Codex says "Model metadata not found" and offers no `apply_patch` tool; the model can still edit files
+through the shell. To get the tool, copy an entry from `codex debug models --bundled` into a file `{"models": [...]}`, set its
+`slug` to `ruby` and its `apply_patch_tool_type` to `"freeform"`, and name the file in `model_catalog_json`.
+
+`codex exec --output-schema` does not work yet: it sends a schema for the answer beside its tools, which Ruby refuses
+([Structured output](api.md#structured-output)).
+
+This profile uses SSE and does not require stored responses or a remote search provider.
 
 ## OpenAI SDK and scripts
 

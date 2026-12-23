@@ -19,7 +19,7 @@
 
 FROM mixa3607/rocm-gfx906:7.14-complete@sha256:2dfc7673bc16a68ad1b3b72d4e9ec9304f335f8a41c037143e58f1541538b3ae AS toolchain
 
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake ninja-build \
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # scripts/build.sh image (ruby-dev): the toolchain plus ccache, for builds from a checkout
@@ -59,7 +59,7 @@ RUN python3 /tmp/ruby_harness/build_pyz.py /usr/local/share/ruby/ruby-harness.py
     && chmod +x /usr/local/bin/ruby-entrypoint \
     && ln -s ruby-entrypoint /usr/local/bin/ruby-harness && ln -s ruby-entrypoint /usr/local/bin/chat
 # model management (docs/models.md): ruby pull / list / add / remove / serve
-COPY scripts/ruby.py scripts/ruby_router.py models/manifest.json /usr/local/lib/ruby/
+COPY scripts/ruby.py scripts/ruby_router.py scripts/ruby_models_api.py models/manifest.json /usr/local/lib/ruby/
 RUN chmod +x /usr/local/lib/ruby/ruby.py && ln -s /usr/local/lib/ruby/ruby.py /usr/local/bin/ruby
 
 # reported by GET /v1/diag (bug reports): docker build --build-arg RUBY_VERSION=2.0.0 --build-arg RUBY_COMMIT=$(git rev-parse --short HEAD)

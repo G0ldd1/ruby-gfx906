@@ -1,8 +1,9 @@
-# ttest.py PORT OUT.json [--quick] : tool calling through g9-server, checked against the schemas.
+# tools.py PORT OUT.json [--quick] [--part I/N] : tool calling through g9-server, checked against the schemas.
 # Single requests (greedy + sampled, thinking off/on, plain and streamed) and multi-turn agent loops.
 # A request FAILS if: HTTP error; tool-call markup left in the content; a call to an unknown tool; arguments not JSON,
 # missing a required one, an unknown one, or a wrong type / enum; no call where one was clearly asked for; a call where
 # none was; the expected argument values not carried over (greedy and sampled alike, listed apart as "values").
+# --part I/N: every Nth case / loop, starting at the Ith (two cards, half the requests each); tests/tools_merge.py adds the parts up.
 import json, sys, time, urllib.request, collections
 port, out = sys.argv[1], sys.argv[2]
 S, I, N, B = {"type": "string"}, {"type": "integer"}, {"type": "number"}, {"type": "boolean"}
@@ -113,8 +114,15 @@ def single(cid, prompt, exp, vals, subs, temp, seed, think, stream, parallel=Fal
     rec(kind, cid, temp, seed, think, stream, probs, values, calls, content, fin)
     return calls, content
 quick = "--quick" in sys.argv
+PI, PN = map(int, sys.argv[sys.argv.index("--part") + 1].split("/")) if "--part" in sys.argv else (1, 1)
+units = 0
+def mine():   # is the next case / loop in this part?
+    global units
+    units += 1
+    return (units - 1) % PN == PI - 1
 grid = [(0, 1)] + ([] if quick else [(0.7, 11), (0.7, 12), (1.2, 21), (1.2, 22)])
 for cid, prompt, exp, vals, subs in CASES:
+    if not mine(): continue
     for temp, seed in grid:
         for think in (False, True):
             single(cid, prompt, exp, vals, subs, temp, seed, think, False)
@@ -127,9 +135,11 @@ for cid, prompt, exp, vals, subs in CASES:
     single(cid, prompt, exp, vals, subs, 0.7, 31, False, True)
 # parallel tool calls, and tool_choice required / none
 for temp, seed in grid:
+    if not mine(): continue
     single("cities", CASES[9][1], "weather-lookup", {"days": 3}, {}, temp, seed, False, False, parallel=True, kind="par")
     single("cities", CASES[9][1], "weather-lookup", {"days": 3}, {}, temp, seed, True, True, parallel=True, kind="par")
 for cid, prompt, exp, vals, subs in CASES[:6]:
+    if not mine(): continue
     single(cid, prompt, exp, vals, subs, 0.7, 41, False, False, choice="required", kind="req")
     single(cid, prompt, None, {}, {}, 0, 1, False, False, choice="none", kind="none")
 # agent loops: a task over several turns, tool results fed back
@@ -152,6 +162,7 @@ TASKS = ["The server in /work/app should listen on port 9100 instead of 8000. Fi
 for ti, task in enumerate(TASKS):
     for temp, seed in grid:
         for think in (False, True):
+            if not mine(): continue
             FILES.clear(); FILES.update(START)
             msgs = [{"role": "system", "content": "You are a coding agent. Use the tools. Work step by step."}, {"role": "user", "content": task}]
             probs, turns, ncall, content, fin = [], 0, 0, "", None

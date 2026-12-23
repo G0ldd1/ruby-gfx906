@@ -169,6 +169,7 @@ public:
         if (spec_mode >= 1 && lk_on) alt = lookup_strip(*tx, T);
 
         std::lock_guard<std::mutex> lk(mu_);
+        g9native::RunningSlot native_slot(native_active_);
         G9_CK(hipSetDevice(dev_));   // an HTTP thread
         Glimmer & m = *m_;
         GenOut out;
@@ -186,6 +187,7 @@ public:
         while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
         L = std::min(L, img_agree(cur_imgs_, req, L));
         L = std::min(L, (size_t) N - 1);
+        if (scope_ != r.scope) { L = 0; scope_ = r.scope; }   // another session's state
         if (!r.imgs.empty()) L = uncut(L);
         if (m.n_past() != (int) cur_.size()) L = 0;   // the state is not what cur_ says (an error before): start over
         if (L != cur_.size()) {
@@ -295,8 +297,8 @@ public:
             out.finish = "length";
             // one token's text: false when the reply ends here (a stop string, max_tokens, the client gone)
             auto emit = [&](int32_t y) {
-                if (glimmer_end(y)) { out.finish = "stop"; return false; }
-                out.text += tx->piece(y, true);   // <|start|>, <|message|>, <|eom|> are the parser's delimiters
+                if (glimmer_end(y) || r.fim.stops(y)) { out.finish = "stop"; return false; }
+                out.text += tx->piece(y, !r.plain_completion);   // <|start|>, <|message|>, <|eom|> are the parser's delimiters
                 ++out.n_gen;
                 live_.n_decoded.store(out.n_gen, std::memory_order_relaxed);
                 for (auto & s : r.stop) {
@@ -435,6 +437,7 @@ private:
     std::unique_ptr<DFlash2Drafter> dft_;
     DFlash2Ctx dctx_;
     std::vector<int32_t> cur_;      // the tokens the state holds
+    g9cache::Scope scope_;          // the session the state belongs to (X-Ruby-Session), or none
     std::vector<ImgKey> cur_imgs_;  // its image spans by identity
     GlLookGate gate_;               // lookup vs DFlash-2
     int n_ctx_, dev_ = 0;

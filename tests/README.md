@@ -11,10 +11,10 @@ non-zero if anything failed. No tag without a green SUMMARY in the release notes
 |---|---|
 | A | the CPU test programs (`g9-*-test`, `g9-q4fuzz`), built from this tree; `harness_unit.py` (Ruby-Harness, built as a `.pyz`, against stub servers: every `/v1/models` shape, Ollama-like and Anthropic servers, modules and hooks, config and trust, redaction of `/issue` reports) |
 | B | what is in the image: binaries, every `tune/*.tune` of the tree, entrypoint, `ruby-harness` and `chat`, labels |
-| C | per model (`tests/models.conf`): golden replies at temperature 0, streamed = non-streamed, no special tokens or tool markup, finish reason, usage, thinking on, `/`, `/health`, `/v1/models`, `/metrics`, error format, keep-alive, a client hanging up mid-stream; `api.py`: the Ollama and Anthropic APIs (reply equal to the OpenAI one, streamed = non-streamed, a tool round trip, their error formats), `response_format` JSON schema (the reply must validate), `stop`, `tool_choice` by name, `/tokenize` + `/detokenize`; `sampler.py`: penalties change a repeating greedy reply and neutral ones do not, bad values are a 400, `reasoning_effort` maps every OpenAI level on the Qwen templates (conflicts and unknown values a 400) |
+| C | per model (`tests/models.conf`): golden replies at temperature 0, streamed = non-streamed, no special tokens or tool markup, finish reason, usage, thinking on, `/`, `/health`, `/v1/models`, `/metrics`, error format, keep-alive, a client hanging up mid-stream; `api.py`: the Ollama, Anthropic and OpenAI Responses APIs (reply equal to the OpenAI chat one, streamed = non-streamed, a tool round trip, their error formats), `response_format` JSON schema (the reply must validate), `stop`, `tool_choice` by name, `/tokenize` + `/detokenize`; `sampler.py`: penalties change a repeating greedy reply and neutral ones do not, bad values are a 400, `reasoning_effort` maps every OpenAI level on the Qwen templates (conflicts and unknown values a 400) |
 | R | embeddings and reranking: an `EMBED` + `RERANK` server (Qwen3-Embedding / Qwen3-Reranker 0.6B Q8_0 under `rag/models`) against llama-server on the same GGUFs (`tests/golden/rag-*.json`, `rag_check.py bless`): cosine >= min(0.999, llama.cpp CPU-vs-GPU noise), rerank order and scores, request formats; and in C, each chat server answers `/v1/embeddings` and `/v1/rerank` with 501 "not enabled" |
 | F | the server log: the tune table loaded when the tree has one, no errors or warnings |
-| D | per model, image and `--prev` one after the other: `tools.py` (286 tool-call requests: schemas, values, agent loops; no more failures than the last release), `agent.py` (answer, streamed call, answer after the tool result), `sdk.mjs` (the OpenAI JS SDK pi uses), `sdk-anthropic.mjs` (the Anthropic JS SDK with the server as its base URL), `chatdemo.py` (Ruby-Harness end to end: a read-only tool then the answer, write / run refused, the speed line, `n_ctx` on `/v1/models`, `/v1/diag`, `edit_file`, `AGENTS.md`, a tool from a module, a prompt file, `--continue`, `/model`, `--root`, `/issue`; its image check runs in E) |
+| D | per model, image and `--prev` one after the other: `tools.py` (286 tool-call requests: schemas, values, agent loops; no more failures than the last release), `agent.py` (answer, streamed call, answer after the tool result), `sdk.mjs` (the OpenAI JS SDK pi uses), `sdk-anthropic.mjs` (the Anthropic JS SDK with the server as its base URL), `sdk-responses.mjs` (the OpenAI JS SDK on `/v1/responses`), `chatdemo.py` (Ruby-Harness end to end: a read-only tool then the answer, write / run refused, the speed line, `n_ctx` on `/v1/models`, `/v1/diag`, `edit_file`, `AGENTS.md`, a tool from a module, a prompt file, `--continue`, `/model`, `--root`, `/issue`; its image check runs in E) |
 | E | per model with a projector (`tests/gate.conf`): one image, two images, image after and before a long text; replies equal to the last release; Qwen: `video.py` (video input, exact checks of its own: no previous release has video) |
 | G | greedy text equal to the last release, `--check-n` (passes of every width from 2 to 8 tokens equal one token at a time), short KLD under the bound in `gate.conf`; Qwen: prompts under 26 tokens equal to the last release; Qwen4: a prompt read between two parts of another (`nested_read.py`); Qwen: `--mtp 3` greedy text equal to `--mtp 0` |
 | H | pp512 and decode at MTP 0 and 1 on a cool GPU, best of two each; 5 % or more below the last release fails; Qwen3.8 also at MTP 3 (adaptive depth) |
@@ -59,6 +59,18 @@ folder and container label, then the split layer on both cards.
 The release passes when all three SUMMARY.txt files end in GATE PASS (the third job starts only if the first passed:
 check the second's SUMMARY too).
 
+## Parts of the gate, as many small jobs
+
+`G9_GATE_PART=A,B,T` runs only these parts (unset: the whole gate, as before): A B C M R are the layers; D the agent loop,
+SDKs and chat; T tools.py; E, G, H; IE edited prompts with slots, IS a model's slots soak; IL the long prompt, I4 and I8 the
+soaks, IA agents, ID the desk setup, IK the checkpoint spill; S the split layer. `T:1/2` runs every second case and loop
+of tools.py, starting at the first: two jobs on two cards share it, and `tests/tools_merge.py CHECK A.json,B.json PREV`
+judges the halves as one run (every request answered once, no more failures than PREV, a count or the previous JSON).
+A run of only A and B needs no card.
+
+`~/LLMs/gfx906-tooling/do/ruby-do gate BRANCH` does all of this by itself: it picks the parts the diff touches, writes the
+scope file, splits the parts into jobs for two cards and merges the results into one SUMMARY.txt.
+
 ## Against recorded figures
 
 A patch release can leave out what its diff does not touch: `G9_GATE_SCOPE=tests/scope-2.1.1.conf` (each skipped check gets a
@@ -67,3 +79,18 @@ SKIP line with its reason in SUMMARY.txt), with `G9_GATE_RECORDED=DIR`, the prev
 `G9_GATE_PAPER=tests/paper-1.1.8.conf` compares tool-call failures and speed with the previous release's recorded
 figures instead of running its image again (a check with no figure in the file still runs the previous image). Greedy text and vision replies still run the previous image (a few
 minutes). The speed figures come from bench/results.csv, measured on a cool GPU at the same cap.
+
+### Codex and shared API smoke checks
+
+`bash tests/api81_codex.sh --dry-run` previews the CPU-only buildq fixture. Run without the flag to
+exercise the actual conversion and event writer, then replay the emitted SSE through the installed
+OpenAI JS SDK with fetch intercepted. Set G9_TEST_NODE and G9_TEST_OPENAI to local paths if necessary.
+`python3 -IB tests/api81_smoke_test.py` runs the offline client tests. Neither test needs a model.
+
+For the combined gate set G9_API81_FEATURES=codex on the existing layer C run. The hook in api.py
+uses the already loaded Qwen4 server once. Override G9_API81_MODEL for another compatible model.
+Append reviewed modules by slug, separated by commas. Each tests/api81_SLUG_smoke.py exposes run(client).
+A missing module or failed check fails the suite. Do not include opt-in routes in default-only runs.
+Use the same client manually against an already authorized loopback fixture with
+`python3 -IB tests/api81_smoke.py 8080 --features codex`. Add --dry-run to validate selection without requests.
+For a keyed fixture supply RUBY_API_KEY in the environment. Never log request bodies or session headers.

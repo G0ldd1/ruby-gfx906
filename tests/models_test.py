@@ -502,6 +502,36 @@ def check_router_body(tmp):
     check("bad_length", "Content-Length: -1", "0", 400, unread=True)
     check("bad_chunk", chunked, "z\r\n", 400)
     check("ambiguous", fixed + "\r\n" + chunked, "0\r\n\r\n", 400, unread=True)
+    # Gemini and model-management requests go through the same checks, each with its own reply shape.
+    Local.router = SimpleNamespace(order=["m"], resolve=lambda n: n if n == "m" else None, typ=lambda n: "chat",
+                                   of_type=lambda kind: "m")
+
+    def raw(path, headers, data=""):
+        head = f"POST {path} HTTP/1.1\r\n{headers}\r\n\r\n"
+        h = Local.__new__(Local)
+        h.rfile, h.wfile, h.close_connection = io.BytesIO((head + data).encode()), io.BytesIO(), True
+        h.handle_one_request()
+        top, _, body = h.wfile.getvalue().partition(b"\r\n\r\n")
+        return top.decode(), body.decode(), h.close_connection, h.rfile.tell() == len(head)
+
+    gem, goog = "/v1beta/models/m:generateContent", "x-goog-api-key: test\r\n"
+    for name, headers, data, code, word, unread in (
+            ("gemini", goog + fixed, "12345678", 200, "12345678", False),
+            ("gemini_no_key", fixed, "12345678", 401, "UNAUTHENTICATED", True),
+            ("gemini_over", goog + "Content-Length: 9", "123456789", 413, "INVALID_ARGUMENT", True),
+            ("gemini_bad_chunk", goog + chunked, "z\r\n", 400, "INVALID_ARGUMENT", False)):
+        top, body, closed, at_head = raw(gem, headers, data)
+        res(f" {code} " in top and word in body and closed == (code >= 400) and (at_head or not unread),
+            "router_body." + name, top.splitlines()[0])
+    top, body, closed, _ = raw("/v1/chat/completions", goog + fixed, "12345678")
+    res(" 401 " in top and closed, "router_body.goog_key_only_for_gemini", top.splitlines()[0])
+    auth = "Authorization: Bearer test\r\n"
+    for name, headers, code in (("admin_body", auth + fixed, 400), ("admin_expect", auth + "Expect: 100-continue\r\n" + fixed, 400),
+                                ("admin_no_key", "Expect: 100-continue\r\n" + fixed, 401)):
+        top, body, closed, at_head = raw("/ruby/v1/models/m/load", headers, "12345678")
+        res(top.startswith(f"HTTP/1.1 {code} ") and closed and at_head and "Cache-Control: no-store" in top and
+            top.count("Connection: close") == 1, "router_body." + name, top.splitlines()[0])
+    Local.router = SimpleNamespace(of_type=lambda kind: "test", typ=lambda name: "chat")
     Local.api_key = None
     check("no_key", fixed, "12345678", 200, key=False)
     check("no_key_limit", "Content-Length: 9", "123456789", 413, key=False, unread=True)
@@ -533,6 +563,18 @@ def check_router(tmp):
         c = jget(content(body) or "")
         res(st == 200 and c.get("alias") == "a" and c.get("hip") == "0" and c.get("auth") is None and not c.get("vram_limit"),
             "router.load-a", "a on card 0, no key or VRAM limit passed to the backend" if st == 200 else "HTTP %d %s" % (st, body[:200]))
+        goog = {"x-goog-api-key": "k1"}               # the Gemini API: its own key header, the model in the path
+        st, body = http("GET", R.url + "/v1beta/models", headers=goog)
+        names = [x["name"] for x in jget(body).get("models", [])]
+        res(st == 200 and "models/a" in names and R.models()["b"]["state"] == "unloaded", "router.gemini-list", "%s, nothing loaded for it" % names)
+        st, body = http("POST", R.url + "/v1beta/models/A:generateContent?alt=json", {"contents": []}, goog)
+        c = jget(content(body) or "")
+        res(st == 200 and c.get("alias") == "a" and c.get("path") == "/v1beta/models/a:generateContent?alt=json", "router.gemini-model", str(c.get("path")))
+        st, body = http("POST", R.url + "/v1/models/a:generateContent", {"contents": []}, goog)
+        res(st == 200 and jget(content(body) or "").get("path") == "/v1beta/models/a:generateContent", "router.gemini-v1", "google-genai's path without an api_version: HTTP %d" % st)
+        sts = [http("POST", R.url + "/v1beta/models/nope:generateContent", {}, goog)[0], http("GET", R.url + "/v1beta/models")[0],
+               http("GET", R.url + "/v1/models", headers=goog)[0]]
+        res(sts == [404, 401, 401], "router.gemini-refused", "unknown model, no key, the Google header elsewhere: HTTP %s" % sts)
         st, body = R.chat("b", key="k1")
         m = R.models()
         res(st == 200 and m.get("a", {}).get("state") == "ready" and m.get("b", {}).get("state") == "ready",
@@ -597,12 +639,13 @@ def check_router(tmp):
     log = R.text()
     res("unloading a (least recently used" in log, "router.log", "says what it unloaded and why")
 
-    R = RouterRun(tmp, rpath, mdir, "32,32", dict(env, API_KEY=""), server_bin=fake, tag="fake2")
+    R = RouterRun(tmp, rpath, mdir, "32,32", dict(env, API_KEY="", G9_RESPONSES_STATE="1", G9_RESPONSES_WS="1"), server_bin=fake, tag="fake2")
     try:
         hips = {}
         for n in ("a", "c", "b"):
             st, body = R.chat(n)
             hips[n] = jget(content(body) or "").get("hip")
+        res(jget(content(body) or "").get("keyed") == [], "router.keyed-switches", "Responses switches that need a key are not passed to a backend, which has none")
         res(hips == {"a": "0", "c": "1", "b": "1"}, "router.two-cards", "a on 0, c on 1, b on the fullest card it fits (1): %s" % hips)
         st, body = R.chat("s")
         c = jget(content(body) or "")

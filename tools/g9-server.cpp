@@ -2,7 +2,7 @@
 //                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]
 //                 [--video-fps F] [--video-max-frames N] [--video-dir DIR]
 // Listens on 127.0.0.1 unless --host says otherwise; with an API key every route but /health needs "Authorization: Bearer KEY".
-// OpenAI-compatible HTTP server on ruby: GET /health, GET /metrics, GET /v1/models, POST /v1/chat/completions (streaming SSE and
+// OpenAI-compatible HTTP server on ruby: GET /health, GET /metrics, GET /v1/models, POST /v1/chat/completions, POST /v1/responses (streaming SSE and
 // not). Chat template, tool calls and the reasoning split come from llama.cpp common/chat (Jinja + its output parser
 // + its streaming diffs), so they behave as in llama-server. --slots N (default 1): up to N requests decode at once,
 // each in its own slot with its own KV cache of --ctx tokens (so N x the KV memory), batched in steps of at most
@@ -29,6 +29,8 @@
 #include <nlohmann/json.hpp>
 #include "chat.h"
 #include "g9-server-gauge.h"
+#include "g9-native-runtime.h"
+#include "responses-compact-codec.h"
 #include "common.h"
 #include "gguf_file.h"
 #include "config.h"
@@ -43,6 +45,16 @@
 #include "g9-stream.h"
 #include "g9-rag.h"   // --embed / --rerank (embeddings and reranking, off by default)
 #include "g9-api.h"
+#include "g9-api-routes.h"
+#include "response_state_http.h"
+#include "response_turn.h"
+#include "g9-responses-stream.h"
+#include "g9-responses-ws.h"
+#include "g9-tool-guard.h"   // strict schemas and checked tool batches
+#include "g9-prompt-cache.h"
+#include "g9-fim-vocab.h"
+#include "g9-gemini.h"
+#include "ruby-models-api.h"
 #include "json-schema-to-grammar.h"
 #include "fit.h"
 #include "mtp_head.h"
@@ -84,10 +96,13 @@ struct ImgSpan {
     std::shared_ptr<const std::vector<float>> embd;
 };
 struct GenReq {
+    g9cache::Scope scope;
     SamplerParams sp;
     int max_tokens = 4096;
     int logprobs = -1;           // >= 0: record each generated token's log-probability and this many alternatives
     std::vector<std::string> stop;
+    g9fim::Controls fim;        // stop on FIM delimiters before detokenization
+    bool plain_completion = false;
     std::vector<ImgSpan> imgs;   // in order
     int enc_hits = 0;            // images taken from Vision's encoder cache (encoder reuse; decoder-prefix reuse is GenOut)
     std::vector<int32_t> keep;   // sorted: control tokens printed into the reply (the template's preserved tokens)
@@ -289,6 +304,14 @@ struct GenEngine {
     virtual int n_embd() const = 0;
     virtual bool kv_host() const { return false; }
     virtual json slots_json(int id_offset = 0) const { (void) id_offset; return json::array(); }
+    // Native runtime snapshot. Multi-slot engines append their atomic gauges.
+    virtual void native_slots(g9native::Slots & slots) const {
+        slots.add(native_active_.load(std::memory_order_relaxed));
+    }
+protected:
+    std::atomic<bool> native_active_{false};
+
+public:
     // run one request: on_text(text so far, final) as text arrives (in the calling thread); it returns false to cancel
     virtual GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) = 0;
 };
@@ -564,10 +587,12 @@ public:
 private:
     bool budget_ = false;
     struct Slot {
+        g9cache::Scope scope;
         std::vector<int32_t> cur;                 // the tokens the slot's state holds (its n_past)
         std::unique_ptr<CheckpointStore> ck;
         std::shared_ptr<Job> job;                 // the request it runs, or none
         uint64_t used = 0;                        // last use (least recently used goes first)
+        bool aside = false;                       // it holds a completion (/v1/completions), not a chat
         // the request's decoding state
         int mode = 0;                             // 0 plain sampling, 1 greedy MTP, 2 sampled MTP
         bool ready = false, reading = false;      // prompt read: decoding; its prefill is running
@@ -606,7 +631,7 @@ private:
         GenOut & out = j.out;
         if (S.done) return false;
         if (j.cancel || j.gone()) { j.cancel = true; out.finish = "cancelled"; S.done = true; return false; }
-        if (tx->is_eog(t)) { out.finish = "stop"; S.done = true; return false; }
+        if (tx->is_eog(t) || j.r.fim.stops(t)) { out.finish = "stop"; S.done = true; return false; }
         if (row && j.r.logprobs >= 0) {   // only when the request asks: the row to the host, then its log-softmax
             std::vector<float> lg(m_->n_vocab());
             m_->row_to_host(row, lg.data());
@@ -679,7 +704,7 @@ private:
         pf_steps_ = pf_cols_ = 0; pf_dec_ = pf_pick_ = pf_emit_ = 0;
         publish(j, "", true);
         if (s >= 0 && s < (int) S_.size()) {
-            live_[s].n_prompt_cache.store((int) S.cur.size(), std::memory_order_relaxed);
+            live_[s].n_prompt_cache.store(S.scope ? 0 : (int) S.cur.size(), std::memory_order_relaxed);
             live_[s].processing.store(false, std::memory_order_release);
         }
         S.job.reset();
@@ -753,8 +778,8 @@ private:
         if (own_m) stash();
         // ---- prefix reuse
         size_t L = 0;
-        while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
-        if (sched_ && S.bl_ok && !S.pt.empty() && m.n_past() == (int) S.cur.size() && ((L == S.cur.size() && L < (size_t) N) || arch_)) {
+        if (S.scope == j.r.scope) while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;   // else another session's state
+        if (sched_ && S.bl_ok && !S.pt.empty() && m.n_past() == (int) S.cur.size() && ((L == S.cur.size() && L < (size_t) N) || (arch_ && !S.scope))) {
             feed_pairs(s, 1, &m);   // the MTP head catches up with the reply; the h of the last token fed waits in hpend
             G9_CK(hipMemcpyAsync(m.hpend(), S.ph, (size_t) m.h_width() * 4, hipMemcpyDeviceToDevice, st));
             S.mtp_n = S.cur.size();
@@ -762,8 +787,9 @@ private:
         S.bl_ok = false; S.in_model = false; S.pt.clear();
         // chat resume: the request leaves the slot's conversation, whose rows past L are about to be rewritten
         std::unique_lock<std::mutex> al(arch_mu_, std::defer_lock);   // the reader and the decoding side share the archive
-        if (arch_) al.lock();
-        if (arch_ && L < S.cur.size()) archive(s, S, L, m);
+        if (arch_ && (!S.scope || !j.r.scope)) al.lock();
+        if (arch_ && !S.scope && L < S.cur.size()) archive(s, S, L, m);
+        g9cache::assign(S, j.r.scope);   // another session's: all of it goes. A request that left before this changed nothing
         // restore a checkpoint when the state went past the shared prefix, covers all of T, is stale after an error, or
         // (MTP) the slot decoded plainly past mtp_n: its MTP KV has no rows for those tokens, so prefill them again
         const bool mtp_stale = mtp_d_ > 0 && L > S.mtp_n;
@@ -774,7 +800,7 @@ private:
         if (rewind) pre.assign(T.begin(), T.begin() + std::min<size_t>(mtp_stale ? std::min(L, S.mtp_n) : L, N - 1));
         // chat resume: a kept conversation that covers more of T than this slot can give
         bool resumed = false;
-        if (arch_ && j.r.imgs.empty()) {
+        if (arch_ && !S.scope && j.r.imgs.empty()) {
             ConvArchive::Ref ref;
             const size_t ak = arch_->find(T, (size_t) N - 1, ref);
             std::vector<StateRegion> rows;
@@ -808,7 +834,7 @@ private:
             L = rr;
         }
         out.n_reused = j.gen0 ? j.n_reused0 : (int) L;
-        if (ckpt_drop_past()) S.ck->drop_after(L);   // after archive() took what chat resume keeps of them
+        if (S.scope || ckpt_drop_past()) S.ck->drop_after(L);   // after archive() took what chat resume keeps of them
         S.dirty = true;   // until the prompt is read
         auto & ls = live_[s];
         ls.id_task.store(g_live_seq_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -1624,23 +1650,19 @@ private:
                 q_.pop_front();
                 continue;
             }
-            int best = -1; size_t bl = 0;
             const auto & T = q_.front()->T;
-            for (int s = 0; s < (int) S_.size(); ++s) {
-                if (S_[s].job) continue;
-                size_t L = 0;   // the tokens s would really reuse: its live state, else its longest checkpoint. A new chat that
-                const auto & c = S_[s].cur;   // shares only a system prompt reuses nothing anywhere: the least recently used slot
-                while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
-                if (L < c.size() || L >= T.size()) L = S_[s].ck->longest({T.begin(), T.begin() + std::min(L, T.size() - 1)});
-                if (best < 0 || L > bl || (L == bl && S_[s].used < S_[best].used)) { best = s; bl = L; }
-            }
+            const auto & scope = q_.front()->r.scope;
+            size_t bl = 0;
+            const int best = g9cache::pick(S_, scope, T, [](const Slot & x) { return bool(x.job); }, bl);
             if (best < 0) break;
-            Slot & S = S_[best];
+            Slot & S = S_[best];   // its state changes hands in read()
+            S.aside = q_.front()->r.plain_completion;
             S.need = T.size() - bl;
             if (S.need >= 4096) {   // a long read: where the prompt stops being one of the chats the slots hold
                 size_t at = 0; int w = -1;
                 for (int s = 0; s < (int) S_.size(); ++s) {
                     if (s == rd_slot_ && rd_skip_) continue;   // the reader thread may be assigning its cur
+                    if (S_[s].scope != scope) continue;
                     const auto & c = S_[s].cur; size_t L = 0;
                     while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
                     if (c.size() >= 4096 && L < c.size() && (w < 0 || L > at)) { w = s; at = L; }
@@ -1985,6 +2007,11 @@ private:
     std::unique_ptr<LiveSlot[]> live_;
     int dev_ = 0;
 public:
+    void native_slots(g9native::Slots & slots) const override {
+        for (int s = 0; s < n_slots() && !slots.full(); ++s)
+            slots.add(live_[s].processing.load(std::memory_order_relaxed));
+    }
+
     json slots_json(int id_offset = 0) const override {
         json arr = json::array();
         const int ns = (int) S_.size();
@@ -2038,6 +2065,12 @@ public:
     int n_slots() const override { return per_ * (int) C_.size(); }
     int n_embd() const override { return C_[0].e->n_embd(); }
     bool kv_host() const override { return C_[0].e->kv_host(); }
+    void native_slots(g9native::Slots & slots) const override {
+        for (const auto & card : C_) {
+            if (slots.full()) break;
+            card.e->native_slots(slots);
+        }
+    }
     json slots_json(int id_offset = 0) const override {
         json arr = json::array();
         int off = id_offset;
@@ -2051,12 +2084,14 @@ public:
         int c;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            c = route(T);
+            c = r.scope ? int(r.scope->card % C_.size()) : route(T);
             ++C_[c].run;
-            auto & h = C_[c].hist;   // an earlier turn of this conversation is replaced
-            for (size_t i = 0; i < h.size();) if (extends(T, h[i])) h.erase(h.begin() + i); else ++i;
-            h.push_back(T);
-            while ((int) h.size() > std::max(1, per_)) h.pop_front();
+            if (!r.scope) {
+                auto & h = C_[c].hist;   // an earlier turn of this conversation is replaced
+                for (size_t i = 0; i < h.size();) if (extends(T, h[i])) h.erase(h.begin() + i); else ++i;
+                h.push_back(T);
+                while ((int) h.size() > std::max(1, per_)) h.pop_front();
+            }
         }
         struct Done { Cards & o; int c; ~Done() { std::lock_guard<std::mutex> lk(o.mu_); --o.C_[c].run; } } done{*this, c};
         return C_[c].e->generate(T, r, on_text);
@@ -2135,6 +2170,7 @@ public:
             if (im.id.empty()) throw std::runtime_error("internal: an image span without its identity");
         }
         std::lock_guard<std::mutex> lk(mu_);
+        g9native::RunningSlot native_slot(native_active_);
         if (dev_) G9_CK(hipSetDevice(dev_));   // an HTTP thread: its current card is 0 (lazy buffers are made on it)
         Inkling & m = *m_;
         GenOut out;
@@ -2156,6 +2192,7 @@ public:
         size_t L = 0;
         while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
         L = std::min(L, img_agree(cur_imgs_, req, L));
+        if (g9cache::moved(scope_, r.scope, *ck_)) L = 0;
         if (!r.imgs.empty()) L = uncut(L);
         if (L < cur_.size() || L >= (size_t) N || m.n_past() != (int) cur_.size()) {
             const std::vector<int32_t> pre(T.begin(), T.begin() + std::min<size_t>(L, N - 1));
@@ -2258,10 +2295,10 @@ public:
                     if (n) y = smp.sample_topk(ki, kv, n);
                 }
                 smp.accept(y);
-                if (tx->is_eog(y)) { out.finish = "stop"; break; }
+                if (tx->is_eog(y) || r.fim.stops(y)) { out.finish = "stop"; break; }
                 if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
                 const size_t before_piece = out.text.size();
-                out.text += tx->piece(y, true);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
+                out.text += tx->piece(y, !r.plain_completion);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
                 ++out.n_gen;
                 bool stopped = false;
                 // a request's stop string ends the reply in a text block only (not in thinking or a tool call);
@@ -2269,7 +2306,7 @@ public:
                 static const std::string TXB = "<|content_text|>";
                 const size_t tb = out.text.rfind("<|content_");
                 const bool in_text = tb != std::string::npos && out.text.compare(tb, TXB.size(), TXB) == 0;
-                stopped = trim_new_stop(out.text, before_piece, r.stop, out.stop_word, in_text ? tb + TXB.size() : std::string::npos);
+                stopped = trim_new_stop(out.text, before_piece, r.stop, out.stop_word, r.plain_completion ? 0 : in_text ? tb + TXB.size() : std::string::npos);
                 if (stopped) { out.finish = "stop"; break; }
                 if (out.n_gen >= max_new) break;
                 const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
@@ -2310,6 +2347,7 @@ private:
     std::unique_ptr<Inkling> m_;
     std::unique_ptr<CheckpointStore> ck_;
     std::vector<int32_t> cur_;   // the tokens the state holds
+    g9cache::Scope scope_;       // the session the state belongs to (X-Ruby-Session), or none
     // the image spans the state holds, by full identity (src/core/img_ident.h)
     std::vector<ImgKey> cur_imgs_;
     void ck_save(const std::vector<int32_t> & p, const std::vector<ImgKey> & req) { ck_->save(p, m_->stream(), img_ident(req, p.size())); }
@@ -2374,6 +2412,7 @@ public:
         if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
         if (!r.imgs.empty()) throw std::runtime_error("Flint takes text only");
         std::lock_guard<std::mutex> lk(mu_);
+        g9native::RunningSlot native_slot(native_active_);
         if (dev_) G9_CK(hipSetDevice(dev_));
         Flint & m = *m_;
         GenOut out;
@@ -2383,6 +2422,7 @@ public:
         size_t L = 0;
         while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
         L = std::min<size_t>(L, N - 1);   // at least the last prompt token is read (its logits)
+        if (g9cache::moved(scope_, r.scope, *ck_)) L = 0;
         if (L > 0 && L < cur_.size() && m.n_past() == (int) cur_.size() && (int) L >= m.rewind_min()) {
             m.set_n_past((int) L);   // the rings still hold the window before L: back without a checkpoint
             cur_.resize(L);
@@ -2455,7 +2495,7 @@ public:
             auto emit = [&](int32_t y) {
                 smp.accept(y);
                 fs_.tok(y);
-                if (tx->is_eog(y)) { out.finish = "stop"; return false; }
+                if (tx->is_eog(y) || r.fim.stops(y)) { out.finish = "stop"; return false; }
                 if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
                 out.text += tx->piece(y, std::binary_search(r.keep.begin(), r.keep.end(), y));
                 ++out.n_gen;
@@ -2579,6 +2619,7 @@ private:
     static constexpr int FLINT_SPEC_DEFAULT = 7;
     std::unique_ptr<CheckpointStore> ck_;
     std::vector<int32_t> cur_;   // the tokens the state holds
+    g9cache::Scope scope_;       // the session the state belongs to (X-Ruby-Session), or none
     int n_ctx_;
     int dev_ = 0;
     std::mutex mu_;
@@ -2601,6 +2642,9 @@ public:
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
         S_.resize(m_->n_slots());
+        native_live_ = std::make_unique<std::atomic<bool>[]>(S_.size());
+        for (std::size_t s = 0; s < S_.size(); ++s)
+            native_live_[s].store(false, std::memory_order_relaxed);
         const int nv = std::max(1, 4 / (int) S_.size());
         for (int s = 0; s < (int) S_.size(); ++s) {   // a store a slot (each slot's state keeps its addresses)
             m_->use_slot(s);
@@ -2638,6 +2682,10 @@ public:
         fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
     }
     int n_slots() const override { return (int) S_.size(); }
+    void native_slots(g9native::Slots & slots) const override {
+        for (int s = 0; s < n_slots() && !slots.full(); ++s)
+            slots.add(native_live_[s].load(std::memory_order_relaxed));
+    }
     int n_embd() const override { return mc_.ink.n_embd; }
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
         if (T.empty()) throw std::runtime_error("empty prompt");
@@ -2667,6 +2715,7 @@ public:
 private:
     struct Slot {
         std::vector<int32_t> cur;          // the tokens the slot's state holds
+        g9cache::Scope scope;              // the session the state belongs to, or none
         std::vector<ImgKey> cur_imgs;      // the image spans it holds (InkEngine's cur_imgs_)
         std::unique_ptr<CheckpointStore> ck;
         std::shared_ptr<Job> job;
@@ -2709,16 +2758,16 @@ private:
         const GenReq & r = j.r;
         if (S.done) return false;
         if (j.cancel || j.gone()) { j.cancel = true; out.finish = "cancelled"; S.done = true; return false; }
-        if (tx->is_eog(y)) { out.finish = "stop"; S.done = true; return false; }
+        if (tx->is_eog(y) || r.fim.stops(y)) { out.finish = "stop"; S.done = true; return false; }
         if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
         const size_t before_piece = out.text.size();
-        out.text += tx->piece(y, true);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
+        out.text += tx->piece(y, !r.plain_completion);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
         ++out.n_gen;
         // a request's stop string ends the reply in a text block only; the template's own stops ("<|...") anywhere
         static const std::string TXB = "<|content_text|>";
         const size_t tb = out.text.rfind("<|content_");
         const bool in_text = tb != std::string::npos && out.text.compare(tb, TXB.size(), TXB) == 0;
-        if (trim_new_stop(out.text, before_piece, r.stop, out.stop_word, in_text ? tb + TXB.size() : std::string::npos)) { out.finish = "stop"; S.done = true; return false; }
+        if (trim_new_stop(out.text, before_piece, r.stop, out.stop_word, r.plain_completion ? 0 : in_text ? tb + TXB.size() : std::string::npos)) { out.finish = "stop"; S.done = true; return false; }
         if (out.n_gen >= S.max_new) { out.finish = "length"; S.done = true; return false; }
         const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), S.maxstop ? S.maxstop - 1 : 0)));
         publish(j, out.text.substr(0, safe), false);
@@ -2731,6 +2780,7 @@ private:
         j.out.t_gen = std::chrono::duration<double>(clk::now() - S.t1).count();
         publish(j, "", true);
         S.job.reset();
+        native_live_[s].store(false, std::memory_order_relaxed);
         S.smp.reset();
         S.used = ++tick_;
     }
@@ -2767,6 +2817,7 @@ private:
         size_t L = 0;
         while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
         L = std::min(L, img_agree(S.cur_imgs, req, L));
+        if (g9cache::moved(S.scope, r.scope, *S.ck)) L = 0;
         if (!r.imgs.empty()) L = uncut(L);
         if (L < S.cur.size() || L >= (size_t) N || m.n_past() != (int) S.cur.size()) {
             const std::vector<int32_t> pre(T.begin(), T.begin() + std::min<size_t>(L, N - 1));
@@ -2890,11 +2941,12 @@ private:
                         if (S_[s].job) continue;
                         size_t L = 0;
                         const auto & c = S_[s].cur; const auto & T = q_.front()->T;
-                        while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
+                        if (S_[s].scope == q_.front()->r.scope) while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
                         if (best < 0 || L > bl || (L == bl && S_[s].used < S_[best].used)) { best = s; bl = L; }
                     }
                     if (best < 0) break;
                     S_[best].job = q_.front(); q_.pop_front();
+                    native_live_[best].store(true, std::memory_order_relaxed);
                     started.push_back(best); reuse.push_back(bl);
                 }
             }
@@ -2937,6 +2989,7 @@ private:
     ModelConfig mc_;
     std::unique_ptr<Inkling> m_;
     std::vector<Slot> S_;
+    std::unique_ptr<std::atomic<bool>[]> native_live_;
     int n_ctx_;
     int dev_ = 0;   // the card (G9_INK_CARDS, ink_card)
     uint64_t tick_ = 0;
@@ -2958,6 +3011,18 @@ struct Metrics {
     std::atomic<int> inflight{0};
 };
 static Metrics g_met;
+static g9cache::Registry prompt_cache;   // one immutable model/configuration per server process
+static uint64_t keyed_requests = 0, keyed_hits = 0, keyed_reused = 0;   // guarded by g_met.mu
+
+static json cache_snapshot() {   // GET /ruby/v1/cache: the session counters. No keys, sessions or per-request numbers
+    json j = prompt_cache.snapshot();
+    std::lock_guard<std::mutex> lock(g_met.mu);
+    j["keyed_requests"] = keyed_requests;
+    j["keyed_hits"] = keyed_hits;
+    j["keyed_tokens_reused"] = keyed_reused;
+    return j;
+}
+
 static GenOut gen_counted(GenEngine & eng, const std::vector<int32_t> & T, const GenReq & r,
                           const std::function<bool(const std::string &, bool)> & on_text) {
     struct In { In() { ++g_met.inflight; } ~In() { --g_met.inflight; } } in;
@@ -2965,6 +3030,11 @@ static GenOut gen_counted(GenEngine & eng, const std::vector<int32_t> & T, const
         GenOut o = eng.generate(T, r, on_text);
         std::lock_guard<std::mutex> lk(g_met.mu);
         ++g_met.req_ok; g_met.n_prompt += o.n_prompt - o.n_reused; g_met.n_reused += o.n_reused; g_met.n_gen += o.n_gen;
+        if (r.scope && r.scope->keyed) {
+            ++keyed_requests;
+            keyed_hits += o.n_reused > 0;
+            keyed_reused += o.n_reused;
+        }
         g_met.t_prompt += o.t_prompt; g_met.t_gen += o.t_gen;
         return o;
     } catch (...) { std::lock_guard<std::mutex> lk(g_met.mu); ++g_met.req_err; throw; }
@@ -2980,6 +3050,7 @@ static std::string rand_id(const char * pre) {
 // A request ready for the engine, whatever API it came in by: prompt tokens, sampler, grammar, and the parser that
 // splits the reply text into reasoning, content and tool calls.
 struct Prep {
+    g9api::ToolGuard tools;   // strict schemas and checked batches (off: calls stream as they are written)
     std::shared_ptr<common_chat_params> cp = std::make_shared<common_chat_params>();
     std::vector<int32_t> toks;
     GenReq g;
@@ -3008,6 +3079,11 @@ static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request *
     watch.reset();
     StreamGuard guard;
     guard.consumed_end = p.consumed;
+    if (p.tools.active) {
+        p.tools.final(guard, r.o.text, r.o.finish, p.parse, [] { return rand_id("call_"); });
+        r.msg = guard.prev;
+        return r;
+    }
     guard.step(r.o.text, true, p.parse);
     r.msg = guard.prev;
     r.msg.role = "assistant";
@@ -3017,6 +3093,15 @@ static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request *
 // streamed: each delta to on_diff (false: the client is gone, the request is cancelled); guard holds what was sent
 static GenOut run_streamed(GenEngine & eng, const Prep & p, StreamGuard & guard, const std::function<bool(const common_chat_msg_diff &)> & on_diff) {
     guard.consumed_end = p.consumed;
+    if (p.tools.active) {   // calls are held, then checked and sent as one batch
+        GenOut out = gen_counted(eng, p.toks, p.g, [&](const std::string & text, bool final) {
+            return final || g9api::ToolGuard::live(guard, text, p.parse, on_diff);
+        });
+        if (out.finish == "cancelled" || (p.g.gone && p.g.gone->load())) { out.finish = "cancelled"; return out; }
+        for (auto & d : p.tools.final(guard, out.text, out.finish, p.parse, [] { return rand_id("call_"); }))
+            if (!on_diff(d)) { out.finish = "cancelled"; break; }
+        return out;
+    }
     return gen_counted(eng, p.toks, p.g, [&](const std::string & text, bool final) {
         for (auto & d : guard.step(text, final, p.parse)) if (!on_diff(d)) return false;
         return true;
@@ -3268,6 +3353,9 @@ int main(int argc, char ** argv) {
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     std::unique_ptr<GenEngine> engp;
     try {
+#ifdef G9_TEST_ENGINE   // tests/testbed (CPU, scripted replies): never defined in the shipped server
+        if ((engp = g9_test_engine(argv[1], n_ctx, n_slots))) {} else
+#endif
         if (arch == Arch::QWEN35 && cards.size() > 1) engp = std::make_unique<Cards>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards);
         else
         if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max);
@@ -3333,12 +3421,31 @@ int main(int argc, char ** argv) {
         res.status = st;
         res.set_content(g9api::anth_error(type, msg).dump(), "application/json");
     };
+    auto gemini_error = [](httplib::Response & res, int code, const std::string & msg) {
+        res.status = code;
+        res.set_content(g9gemini::dump(g9gemini::error(code, msg)), "application/json");
+    };
     auto api_of = [](const std::string & path) {   // 'o'penai, o'l'lama, 'a'nthropic
+        if (g9gemini::path(path)) return 'g';
         if (path.rfind("/api/", 0) == 0) return 'l';
         if (path.rfind("/v1/messages", 0) == 0) return 'a';
         return 'o';
     };
 
+    // API #6: per-server lifetime, shared only by authenticated Responses transports.
+    const char *state_opt = getenv("G9_RESPONSES_STATE");
+    const bool state_enabled = state_opt && std::string(state_opt) == "1";
+    if (state_enabled && api_key.empty()) {
+        fprintf(stderr, "g9-server: G9_RESPONSES_STATE=1 requires an API key\n");
+        return 1;
+    }
+    const char * ws_opt = getenv("G9_RESPONSES_WS");
+    const bool ws_enabled = ws_opt && std::string(ws_opt) == "1";
+    if (ws_enabled && api_key.empty()) {
+        fprintf(stderr, "g9-server: G9_RESPONSES_WS=1 requires an API key\n");
+        return 1;
+    }
+    g9api::ResponseState response_state(state_enabled);
     httplib::Server svr;
     if (!api_key.empty())   // every route but /health needs "Authorization: Bearer KEY" or "x-api-key: KEY" (compared in constant time)
         svr.set_pre_routing_handler([&](const httplib::Request & rq, httplib::Response & res) {
@@ -3348,10 +3455,13 @@ int main(int argc, char ** argv) {
                 for (size_t i = 0; i < want.size(); ++i) diff |= (unsigned) (unsigned char) want[i] ^ (unsigned) (i < h.size() ? (unsigned char) h[i] : 0);
                 return diff == 0;
             };
-            if (same(rq.get_header_value("Authorization"), "Bearer " + api_key) || same(rq.get_header_value("x-api-key"), api_key))
+            if (same(rq.get_header_value("Authorization"), "Bearer " + api_key) || same(rq.get_header_value("x-api-key"), api_key) ||
+                (g9gemini::path(rq.path) && rq.get_header_value_count("x-goog-api-key") == 1 &&
+                 same(rq.get_header_value("x-goog-api-key"), api_key)))
                 return httplib::Server::HandlerResponse::Unhandled;
             const char a = api_of(rq.path);
-            if (a == 'l') ollama_err(res, 401, "invalid or missing API key");
+            if (a == 'g') gemini_error(res, 401, "invalid or missing API key");
+            else if (a == 'l') ollama_err(res, 401, "invalid or missing API key");
             else if (a == 'a') anth_err(res, 401, "invalid or missing API key", "authentication_error");
             else {
                 res.status = 401;
@@ -3362,13 +3472,27 @@ int main(int argc, char ** argv) {
         });
     else if (host != "127.0.0.1" && host != "localhost" && host != "::1")
         fprintf(stderr, "g9-server: warning: listening on %s with no --api-key; anyone who can reach this port can use it\n", host.c_str());
+    // Native runtime API: register on the chat listener after its common authentication guard.
+    const g9native::Capabilities native_caps{arch_name, n_ctx, eng.n_slots(),
+                                            (vis && arch != Arch::FLINT) || bool(gvis),
+                                            vis && arch != Arch::FLINT && vis->video(), eng.kv_host()};
+    g9native::routes(svr, !api_key.empty(), native_caps, [&eng] {
+        g9native::Slots slots;
+        eng.native_slots(slots);
+        return slots;
+    }, [] {
+        std::lock_guard<std::mutex> lk(g_met.mu);
+        return g9native::Counters{g_met.n_prompt, g_met.n_reused, g_met.req_ok, g_met.req_err, g_met.n_gen,
+                                  g_met.inflight.load(std::memory_order_relaxed)};
+    }, [] { return g_met.inflight.load(std::memory_order_relaxed); }, cache_snapshot);
     rag.routes(svr);   // /v1/embeddings, /v1/rerank: 501 "not enabled" without --embed / --rerank
     // unknown paths: 404 in the path's API format
     svr.set_error_handler([&](const httplib::Request & rq, httplib::Response & res) {
         if (res.status != 404 || !res.body.empty()) return;
         const char a = api_of(rq.path);
         const std::string m = "no such endpoint: " + rq.method + " " + rq.path;
-        if (a == 'l') ollama_err(res, 404, m);
+        if (a == 'g') gemini_error(res, 404, "no such Gemini endpoint");
+        else if (a == 'l') ollama_err(res, 404, m);
         else if (a == 'a') anth_err(res, 404, m, "not_found_error");
         else oai_err(res, 404, m, "not_found_error");
     });
@@ -3378,7 +3502,8 @@ int main(int argc, char ** argv) {
         try { if (ep) std::rethrow_exception(ep); } catch (const std::exception & e) { m += std::string(": ") + e.what(); } catch (...) {}
         fprintf(stderr, "g9-server: %s %s: %s\n", rq.method.c_str(), rq.path.c_str(), m.c_str());
         const char a = api_of(rq.path);
-        if (a == 'l') ollama_err(res, 500, m);
+        if (a == 'g') gemini_error(res, 500, "internal error");
+        else if (a == 'l') ollama_err(res, 500, m);
         else if (a == 'a') anth_err(res, 500, m, "api_error");
         else oai_err(res, 500, m, "server_error");
     });
@@ -3434,6 +3559,15 @@ int main(int argc, char ** argv) {
         res.set_content(j.dump(), "application/json");
     });
 
+    // API81 management: register once after common auth, independently of /v1/models.
+    {
+        json inventory = json::array({g9models::ready_model(alias, "chat", n_ctx)});
+        json rag_models = json::array();
+        rag.model_entries(rag_models);
+        g9models::append_rag(inventory, rag_models);
+        g9models::routes(svr, !api_key.empty(), inventory);
+    }
+
     // ---- an OpenAI chat body -> Prep (throws on a bad request: the caller answers 400)
     auto sampler_from = [&sp_def](const json & body, GenReq & g) {
         g.sp.temp = body.value("temperature", sp_def.temp);
@@ -3477,11 +3611,17 @@ int main(int argc, char ** argv) {
                     std::chrono::duration<double, std::milli>(clk::now() - t0).count());
         return b >= 256 && b < (int) toks.size() - 1 ? b : 0;
     };
-    auto prepare = [&](json body) {
+    // An OpenAI request's tools (Chat or Responses); names: the Responses tools that are not plain functions.
+    struct OpenAITools { const json * names = nullptr; };
+    auto prepare = [&](json body, const OpenAITools * openai = nullptr) {
         Prep p;
         GenReq & g = p.g;
         g9api::drop_nulls(body);
         if (!body.is_object()) throw std::invalid_argument("the request body must be a JSON object");
+        // before a named choice narrows the tools
+        if (openai) p.tools.read(body, openai->names);
+        bool strict = p.tools.strict.active() && !p.tools.strict.none;
+        if (strict && glim) { p.tools.no_strict("this model has no tool grammar"); strict = false; }
         // tool_choice naming one function: offer only that tool, and require a call
         if (body.contains("tool_choice") && body["tool_choice"].is_object()) {
             const json & tc = body["tool_choice"];
@@ -3579,6 +3719,7 @@ int main(int argc, char ** argv) {
             gl::ParseOptions po;
             po.tools = tools.empty() ? json() : tools;
             po.parallel_tool_calls = body.value("parallel_tool_calls", true);
+            p.tools.calls.parallel = po.parallel_tool_calls;
             po.prefilled_recipient = rd.prefilled_recipient;
             auto to_msg = [](const gl::Msg & m) {
                 common_chat_msg c;
@@ -3626,6 +3767,7 @@ int main(int argc, char ** argv) {
         const bool par_def = par_tmpl && common_chat_templates_get_caps(tx.templates()).value("supports_parallel_tool_calls", false);
         in.parallel_tool_calls = body.contains("parallel_tool_calls") && !body["parallel_tool_calls"].is_null()
                                      ? body["parallel_tool_calls"].get<bool>() : par_def;
+        p.tools.calls.parallel = in.parallel_tool_calls;
         in.add_generation_prompt = true;
         in.use_jinja = true;
         in.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
@@ -3734,6 +3876,12 @@ int main(int argc, char ** argv) {
             g.ink_call = one("<|content_invoke_tool_json|>"); g.ink_text = one("<|content_text|>"); g.ink_think = one("<|content_thinking|>");
             if (g.ink_call < 0 || g.ink_text < 0 || g.ink_think < 0) throw std::runtime_error("internal: Inkling's block tokens not found");
         }
+        if (strict) {
+            // The sampler tolerates a grammar that did not compile: look here whether there is one to hold the model to.
+            Sampler probe(g.sp, tx.n_vocab());
+            if (!g.grammar || g.grammar->grammar.empty()) p.tools.no_strict("no tool grammar for this template and tool_choice");
+            else if (!probe.set_tool_grammar(tx, *g.grammar)) p.tools.no_strict("the tool grammar did not compile");
+        }
         if (body.value("logprobs", false)) {   // OpenAI: logprobs true, top_logprobs 0 .. 20
             const int n = body.value("top_logprobs", 0);
             if (n < 0 || n > 20) throw std::invalid_argument("top_logprobs must be 0 .. 20");
@@ -3817,7 +3965,8 @@ int main(int argc, char ** argv) {
         if (ink_chat) p.consumed = [ink_tools](const std::string & text) { size_t e; Text::inkling_parse(text, ink_tools, false, &e); return e; };
         return p;
     };
-    // a raw prompt (Ollama generate with raw): no template, the reply is plain text
+    auto parse_plain = [](const std::string & text, bool) { common_chat_msg m; m.role = "assistant"; m.content = text; return m; };
+    // a raw prompt: no template, the reply is plain text
     auto prepare_raw = [&](const std::string & prompt, const json & body) {
         Prep p;
         if (prompt.empty()) throw std::invalid_argument("prompt is empty");
@@ -3826,10 +3975,11 @@ int main(int argc, char ** argv) {
         sampler_from(body, p.g);
         if (!g9api::response_schema(body.contains("response_format") ? body["response_format"] : json()).is_null())
             throw std::invalid_argument("format is not supported with raw");
-        p.parse = [](const std::string & text, bool) { common_chat_msg m; m.role = "assistant"; m.content = text; return m; };
+        p.parse = parse_plain;
         return p;
     };
     auto parse_body = [](const httplib::Request & rq, json & body) -> std::string {   // "" or what is wrong
+        if (g9api::too_deep(rq.body)) return "bad json: nested too deeply";
         try { body = json::parse(rq.body); } catch (const std::exception & e) { return std::string("bad json: ") + e.what(); }
         return "";
     };
@@ -3853,24 +4003,44 @@ int main(int argc, char ** argv) {
                " of them. However, your messages resulted in " +
                std::to_string(p.toks.size()) + " tokens. Please reduce the length of the messages.";
     };
-    auto oai_too_long = [&](httplib::Response & res, const Prep & p) {
+    auto oai_too_long = [&](httplib::Response & res, const Prep & p, const char * param = "messages") {
         res.status = 400;
-        res.set_content(json{{"error", {{"message", too_long_msg(p)}, {"type", "invalid_request_error"}, {"param", "messages"},
+        res.set_content(json{{"error", {{"message", too_long_msg(p)}, {"type", "invalid_request_error"}, {"param", param},
                                         {"code", "context_length_exceeded"}, {"n_prompt_tokens", (int) p.toks.size()}, {"n_ctx", n_ctx}}}}.dump(),
                         "application/json");
     };
+
+    // A turn that will generate is bound to its session's prompt cache last: once, with its final prompt, when that fits.
+    // Token counts, warm-ups and compaction alone never bind or reset.
+    auto cache_request = [&](const httplib::Request & rq, const json & body) {
+        return g9cache::validate(body, rq.get_header_value_count("X-Ruby-Session"),
+            rq.get_header_value("X-Ruby-Session"), !api_key.empty());
+    };
+    auto cache_bind = [&](const g9cache::Request & req, Prep & p) {
+        if (!too_long(p)) p.g.scope = prompt_cache.bind(req);
+    };
+
+#include "g9-fim-routes.inc"
+#include "g9-gemini-routes.inc"
 
     // ======================================================== OpenAI: POST /v1/chat/completions
     svr.Post("/v1/chat/completions", [&](const httplib::Request & rq, httplib::Response & res) {
         json body;
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         Prep p;
-        try { p = prepare(body); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        static const OpenAITools chat;
+        try {
+            const auto cache = cache_request(rq, body);
+            p = prepare(body, &chat);
+            cache_bind(cache, p);
+        } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p); return; }
         const std::string id = rand_id("chatcmpl-");
         const int64_t created = time(nullptr);
-        auto usage = [](const GenOut & o) {
-            return json{{"prompt_tokens", o.n_prompt}, {"completion_tokens", o.n_gen}, {"total_tokens", o.n_prompt + o.n_gen}};
+        auto usage = [scoped = bool(p.g.scope)](const GenOut & o) {
+            json u{{"prompt_tokens", o.n_prompt}, {"completion_tokens", o.n_gen}, {"total_tokens", o.n_prompt + o.n_gen}};
+            if (scoped) u["prompt_tokens_details"] = {{"cached_tokens", o.n_reused}};
+            return u;
         };
         auto timings = [](const GenOut & o) {
             json t = {{"prompt_n", o.n_prompt - o.n_reused}, {"cache_n", o.n_reused}, {"prompt_ms", o.t_prompt * 1e3},
@@ -3948,6 +4118,7 @@ int main(int argc, char ** argv) {
             } catch (const std::exception & e) {
                 send(json{{"error", {{"message", e.what()}, {"type", "server_error"}, {"code", 500}}}}); ka.stop(); sink.done(); return false;
             }
+            if (o.finish == "cancelled") { ka.stop(); sink.done(); return false; }
             if (o.finish == "stop" && guard.unfinished_call()) {
                 fprintf(stderr, "g9-server: the model's tool call cannot be read to its end: stream ended with an error\n");
                 send(json{{"error", {{"message", "server error: the model wrote a tool call that cannot be read to its end; do not run it, retry the request"},
@@ -3971,6 +4142,122 @@ int main(int argc, char ** argv) {
             return true;
         });
     });
+
+    // ======================================================== OpenAI: POST /v1/responses, /v1/responses/input_tokens
+    // Stateless unless G9_RESPONSES_STATE=1: the conversation comes whole in `input` and previous_response_id is a 400.
+    g9api::response_routes(svr, response_state);
+    g9api::ApiRoutes<httplib::Server> routes{svr};
+    // One Responses turn, for HTTP, SSE and WebSockets: its saved history is put into `body` first (state), then it is prepared
+    // here, generated, and ended by g9api::end_response / finish_turn.
+    struct ResponsesTurn {
+        json body, base;                      // the request with its history; the response object without its output
+        g9api::ResponseState::Turn state;
+        g9api::RespItems items;               // the reply's output items
+        Prep p;
+        json compaction;                      // the compaction item that opens the reply, null: none
+        bool compact_only = false;            // it is the whole reply (compaction_trigger)
+        size_t compact_before = 0;            // the prompt's tokens before it
+    };
+    // Codex adds developer messages during a chat. Whether the template takes one there (Qwen4) or raises an error (Qwen3.8):
+    const bool late_system = [&] {
+        try {
+            const json turn = json::parse(R"({"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"system","content":"zqx"},{"role":"user","content":"c"}]})");
+            std::string seen;
+            for (int32_t x : prepare(turn).toks) seen += tx.piece(x, true);
+            return seen.find("zqx") != std::string::npos;
+        } catch (const std::exception &) { return false; }
+    }();
+    auto render_responses = [&](ResponsesTurn & t, const json * input = nullptr) {   // input: in place of the body's
+        json b = t.body;
+        if (input) b["input"] = *input;
+        json oai = g9api::responses_to_oai(std::move(b), &t.items.names, late_system);
+        const OpenAITools tools{&t.items.names};
+        return prepare(std::move(oai), &tools);
+    };
+#include "responses-compact-http.inc"
+    auto open_response = [&](ResponsesTurn & t) {   // the response object the reply's events carry
+        t.items.new_id = [](const char * pre) { return rand_id(pre); };
+        t.base = g9api::resp_object(t.body, rand_id("resp_"), alias);
+        response_state.decorate(t.state, t.base);
+    };
+    auto prepare_responses = [&](const httplib::Request & rq, ResponsesTurn & t, bool generate) {   // generate false: checked or counted only
+        const auto cache = generate ? cache_request(rq, t.body) : g9cache::Request{};
+        if (compact_codec.ready()) compact_turn(rq, t, generate);
+        else t.p = render_responses(t);
+        if (generate && !t.compact_only) cache_bind(cache, t.p);
+        open_response(t);
+    };
+    auto respond = [&eng, compact_usage](ResponsesTurn & t, const std::function<bool(const char *, const json &)> & end) {
+        const json only = t.compact_only ? compact_usage(t.compact_before) : json();
+        return g9api::stream_responses([&](StreamGuard & guard, const std::function<bool(const common_chat_msg_diff &)> & feed) {
+            return run_streamed(eng, t.p, guard, feed);
+        }, *t.p.g.gone, t.base, t.items, end, t.compaction, only);
+    };
+    routes.input_tokens([&](const httplib::Request & rq, httplib::Response & res) {
+        ResponsesTurn t;
+        if (auto e = parse_body(rq, t.body); !e.empty()) { oai_err(res, 400, e); return; }
+        try {
+            t.state = response_state.begin(t.body, g9api::response_session(rq));   // read only
+            if (t.body.is_object()) t.body.erase("stream");
+            prepare_responses(rq, t, false);
+            res.set_content(json{{"object", "response.input_tokens"}, {"input_tokens", (int) t.p.toks.size()}}.dump(), "application/json");
+        } catch (const g9api::StateError &e) { oai_err(res, e.status, e.what()); }
+        catch (const compact::Error & e) { compact_error(res, e); }
+        catch (const std::exception & e) { oai_err(res, 400, e.what()); }
+    });
+    routes.responses([&](const httplib::Request & rq, httplib::Response & res) {
+        auto t = std::make_shared<ResponsesTurn>();
+        if (auto e = parse_body(rq, t->body); !e.empty()) { oai_err(res, 400, e); return; }
+        try {
+            t->state = response_state.begin(t->body, g9api::response_session(rq));
+            prepare_responses(rq, *t, true);
+        } catch (const g9api::StateError &e) { oai_err(res, e.status, e.what()); return; }
+        catch (const compact::Error & e) { compact_error(res, e); return; }
+        catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        Prep & p = t->p;
+        if (!t->compact_only && too_long(p)) { oai_too_long(res, p, "input"); return; }
+        const bool saved = !t->state.session.empty() || !t->compaction.is_null();
+        if (saved) res.set_header("Cache-Control", "private, no-store");
+        p.g.gone = std::make_shared<std::atomic<bool>>(false);
+        if (!p.stream) {
+            Reply r;
+            auto & items = t->items;
+            auto finish = [&](const json & reply) {
+                g9api::finish_turn(response_state, t->state, reply,
+                    [&] { return !p.g.gone->load() && !rq.is_connection_closed(); },
+                    [&](const json & final) { res.set_content(final.dump(-1, ' ', false, json::error_handler_t::replace), "application/json"); return true; });
+            };
+            if (!t->compaction.is_null()) items.output.push_back(t->compaction);
+            if (t->compact_only) { finish(g9api::resp_done(t->base, items.output, "completed", compact_usage(t->compact_before))); return; }
+            try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
+            const bool cut = r.o.finish == "length" && r.msg.tool_calls.empty();   // a call cut by the limit is text here (run_whole)
+            if (p.g.gone->load()) return;
+            if (r.o.finish == "cancelled") { oai_err(res, 503, "generation cancelled", "server_error"); return; }
+            items.whole(oai_message(r.msg));
+            items.close(!cut);
+            if (items.invalid_call) { oai_err(res, 500, "invalid tool arguments", "server_error"); return; }
+            finish(g9api::resp_done(t->base, items.output, cut ? "incomplete" : "completed",
+                                    g9api::responses_usage(r.o.n_prompt, r.o.n_reused, r.o.n_gen, items.output)));
+            return;
+        }
+        if (!saved) res.set_header("Cache-Control", "no-cache");
+        res.set_chunked_content_provider("text/event-stream", [&response_state, &respond, t](size_t, httplib::DataSink & sink) {
+            const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
+            const auto gone = t->p.g.gone;
+            // the keep-alive is an event, not a comment line: Codex gives up on a stream with no event for five minutes
+            KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping),
+                         "event: keepalive\ndata: {\"type\": \"keepalive\"}\n\n", gone, [&sink] { return sink.is_writable(); });
+            t->items.send = [&](const char * ev, const json & j) { return ka.write(std::string("event: ") + ev + "\ndata: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
+            if (!respond(*t, [&](const char * type, const json & final) {
+                    return !gone->load() && g9api::end_response(response_state, t->state, t->items, type, final,
+                                                                [&] { return !gone->load() && sink.is_writable(); });
+                })) return false;
+            ka.stop();
+            sink.done();
+            return true;
+        });
+    });
+#include "g9-responses-ws.inc"
 
     // ======================================================== /tokenize, /detokenize (llama-server's shapes)
     svr.Post("/tokenize", [&](const httplib::Request & rq, httplib::Response & res) {
@@ -4023,17 +4310,22 @@ int main(int argc, char ** argv) {
             if (gen) {
                 g9api::drop_nulls(body);
                 const bool has_img = body.is_object() && body.contains("images") && body["images"].is_array() && !body["images"].empty();
-                if (body.is_object() && !has_img && (!body.contains("prompt") || (body["prompt"].is_string() && body["prompt"].get<std::string>().empty()))) {
+                const auto fim_suffix = g9fim::ollama_suffix(body);
+                if (!fim_suffix && body.is_object() && !has_img && (!body.contains("prompt") || (body["prompt"].is_string() && body["prompt"].get<std::string>().empty()))) {
                     // no prompt: Ollama loads the model (it is loaded) and answers done
                     res.set_content(json{{"model", model}, {"created_at", g9api::rfc3339_now()}, {"response", ""}, {"done", true}, {"done_reason", "load"}}.dump(),
                                     "application/json");
                     return;
                 }
-                const json o = g9api::ollama_generate_to_oai(body);
-                if (body.value("raw", false)) {
-                    if (has_img) throw std::invalid_argument("images are not supported with raw");
-                    p = prepare_raw(body.value("prompt", std::string()), o);
-                } else p = prepare(o);
+                if (fim_suffix) {
+                    p = prepare_fim(body.value("prompt", std::string()), *fim_suffix, g9fim::ollama_options(body));
+                } else {
+                    const json o = g9api::ollama_generate_to_oai(body);
+                    if (body.value("raw", false)) {
+                        if (has_img) throw std::invalid_argument("images are not supported with raw");
+                        p = prepare_raw(body.value("prompt", std::string()), o);
+                    } else p = prepare(o);
+                }
             } else p = prepare(g9api::ollama_chat_to_oai(body));
         } catch (const std::exception & e) { ollama_err(res, 400, e.what()); return; }
         if (too_long(p)) { ollama_err(res, 400, too_long_msg(p)); return; }
@@ -4062,7 +4354,15 @@ int main(int argc, char ** argv) {
         }
         // NDJSON: one object a line. No keep-alive lines (NDJSON has no comment line; Ollama sends none either).
         res.set_chunked_content_provider("application/x-ndjson", [&eng, p, model, gen, ollama_stats](size_t, httplib::DataSink & sink) {
-            auto line = [&](const json & j) { const std::string s = j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n"; return sink.write(s.data(), s.size()); };
+            auto write = [&sink](const char * data, size_t size) { return sink.write(data, size); };
+            std::unique_ptr<KeepAlive> watch;
+            if (p.g.fim.prefix >= 0)
+                watch = std::make_unique<KeepAlive>(write, std::chrono::milliseconds(0), "", p.g.gone,
+                                                    [&sink]() { return sink.is_writable(); });
+            auto line = [&](const json & j) {
+                const std::string s = j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
+                return watch ? watch->write(s) : write(s.data(), s.size());
+            };
             auto part = [&](const std::string & content, const std::string & thinking) {
                 json j = {{"model", model}, {"created_at", g9api::rfc3339_now()}};
                 if (gen) { j["response"] = content; if (!thinking.empty()) j["thinking"] = thinking; }
@@ -4078,7 +4378,17 @@ int main(int argc, char ** argv) {
                     if (!d.content_delta.empty() && !line(part(d.content_delta, ""))) return false;
                     return true;   // tool calls go out whole at the end (Ollama sends a call in one piece)
                 });
-            } catch (const std::exception & e) { line(json{{"error", e.what()}}); sink.done(); return false; }
+            } catch (const std::exception & e) {
+                line(json{{"error", e.what()}});
+                watch.reset();
+                sink.done();
+                return false;
+            }
+            if (watch && (o.finish == "cancelled" || p.g.gone->load())) {
+                watch.reset();
+                sink.done();
+                return false;
+            }
             if (o.finish == "stop" && guard.unfinished_call()) {
                 line(json{{"error", "server error: the model wrote a tool call that cannot be read to its end; do not run it, retry the request"}});
                 sink.done();
@@ -4094,6 +4404,7 @@ int main(int argc, char ** argv) {
             last["done_reason"] = g9api::ollama_done_reason(o.finish);
             ollama_stats(last, o);
             line(last);
+            watch.reset();
             sink.done();
             return true;
         });
@@ -4124,7 +4435,13 @@ int main(int argc, char ** argv) {
         if (auto e = parse_body(rq, body); !e.empty()) { ollama_err(res, 400, e); return; }
         json caps = json::array({"completion", "tools", "thinking"});
         if (vis || gvis) caps.push_back("vision");
-        json j = {{"modelfile", ""}, {"parameters", ""}, {"template", ""}, {"details", ollama_details()},
+        std::string tmpl;   // clients (Continue) send a suffix only to a model whose template has one
+        if (fim.prefix >= 0) {
+            caps.push_back("insert");
+            tmpl = "{{ if .Suffix }}" + tx.piece(fim.prefix, true) + "{{ .Prompt }}" + tx.piece(fim.suffix, true) + "{{ .Suffix }}" + tx.piece(fim.middle, true) +
+                   "{{ else }}{{ .Prompt }}{{ end }}";
+        }
+        json j = {{"modelfile", ""}, {"parameters", ""}, {"template", tmpl}, {"details", ollama_details()},
                   {"model_info", {{"general.architecture", arch_name}, {arch_name + ".context_length", n_ctx}}},
                   {"capabilities", caps}, {"modified_at", g9api::rfc3339_now()}};
         res.set_content(j.dump(), "application/json");

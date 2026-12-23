@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **OpenAI Responses API.** `POST /v1/responses` for Codex and the OpenAI SDKs' `responses.create` / `responses.stream`: stateless, streamed or not, with function, custom and namespace tools, reasoning items that round-trip and `text.format`. [Fields and limits](docs/api.md#openai-responses-v1responses)
+
 ## 2.2.2
 
 - **Qwen4 chat resume.** With chat resume enabled, a slot that has processed an image can again save and restore text conversations. Ruby rebuilds the pool positions for restored text rows. Image prompts stay out of the archive. Thanks to randomdreft for [#82](https://github.com/G0ldd1/ruby-gfx906/pull/82). See [the regression test](tests/resume_image.py).
