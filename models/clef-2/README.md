@@ -14,7 +14,7 @@ Start the server with `--clef` as its first argument:
 g9-server --clef Clef-2-Q4_K_M.gguf --ctx 32768 --port 8080
 ```
 
-It listens on 127.0.0.1 only, has no authentication and accepts one inference at a time. In Docker that address is inside the container, so `-p` cannot reach it: run the container with `--network host`.
+It listens on 127.0.0.1 by default (`--host H` sets another address), has no authentication and accepts one inference at a time. In Docker, pass `--host 0.0.0.0` if the port is published with `-p`; the default loopback address is inside the container.
 
 POST a JSON record to `/v1/systemone`. The `--stdin` option accepts one JSON record per line instead.
 
