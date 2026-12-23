@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """launch_args_safety.py --quant q4|q5 --tree DIR --lib libruby-launch-args.so [--rounds 40] [--dry-run]: is launch_args safe on a card?
 
-launch_args keeps launch arguments in card memory (src/exec/args on the launch-args branch); a mistake shows up as wrong text, a hang
+launch_args keeps launch arguments in card memory (src/exec/args); a mistake shows up as wrong text, a hang
 or growing memory, so that is what this looks for. Everything is compared with the same build without the library.
   same      check-n with all logits hashed and 256 tokens, plain and with MTP 4, decode graphs on and off (graph replay)
   wrap      a server with two chats at once for --rounds rounds: the texts stay the same, the packet queue goes round at least 8 times
