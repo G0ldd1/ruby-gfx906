@@ -9,6 +9,7 @@ Something broken? See [troubleshooting](troubleshooting.md) first.
 - [Which apps work with it?](#which-apps-work-with-it)
 - [Will my fine-tune work?](#will-my-fine-tune-work)
 - [Docker or native?](#docker-or-native)
+- [Why does going back to an earlier chat read the whole prompt again?](#why-does-going-back-to-an-earlier-chat-read-the-whole-prompt-again)
 - [How were the numbers measured?](#how-were-the-numbers-measured)
 - [How does it compare with llama.cpp?](#how-does-it-compare-with-llamacpp)
 - [How does it compare with other engines?](#how-does-it-compare-with-other-engines)
@@ -37,8 +38,9 @@ For several agents on a 16 GB card, see [Qwen3.5 9B and 4B](../models/qwen3.5/RE
 Only on gfx906: Instinct MI50 and MI60, Radeon VII, Radeon Pro VII. Ruby's GPU code is written for this one chip,
 so other AMD GPUs (RDNA, CDNA 2/3, gfx908 and newer) and NVIDIA GPUs won't run it. For those, use llama.cpp.
 
-Ruby is developed and tested on an Instinct MI50 32 GB. The MI60, Radeon VII and Radeon Pro VII have the same chip,
-but haven't been tested. Results from those cards are welcome in
+Ruby is developed and tested on Instinct MI50 32 GB cards. A user runs it on two Radeon Pro VII 16 GB
+([#22](https://github.com/G0ldd1/ruby-gfx906/issues/22)). The MI60 and Radeon VII have the same chip, but I haven't
+tested them. Results from those cards are welcome in
 [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions).
 
 ## Can I use two or more GPUs?
@@ -50,9 +52,12 @@ for Qwen4 in 2.0. See [multi-gpu.md](multi-gpu.md). More than two cards: not yet
 
 ## Can it offload to system RAM?
 
-No. The weights, the KV cache and the work buffers all stay on the GPU. Decoding reads every weight once a token,
-and PCIe is far slower than the card's memory, so offloading would cost most of the speed. Ruby checks the model
-fits before it loads and tells you what to change if it doesn't. If you need offload, llama.cpp has it.
+Not the layers: those have to fit on the GPU. Decoding reads them for every token, and PCIe is far slower than the card's
+memory, so offloading would cost most of the speed. Ruby checks the model fits before it loads and tells you what to
+change if it doesn't. If you need offload, llama.cpp has it.
+
+Two parts of Qwen4-35B-A3B do use system RAM: its n-gram table always (11.5 GB for UD-Q4_K_XL), and the KV cache if you
+set `G9_KV_HOST=1` ([context and memory](../models/qwen4-35b-a3b/README.md#context-and-memory)).
 
 ## Which apps work with it?
 
@@ -66,11 +71,9 @@ Any GGUF of a Qwen3.8-27B or Inkling 2 Mini fine-tune should work, as long as it
 quant types Ruby supports. `g9-info MODEL.gguf` checks both. Fine-tunes measured so far are in
 [bench/README.md](../bench/README.md), for example Caveling 2 Mini and a Huihui Qwen3.8-27B Q4_K_M.
 
-Qwen4-35B-A3B needs a 32 GB card; 7 of its UD quants are tested (see its page). Other architectures, including other Qwen
-sizes, are not supported in v1.1.
-
-A compatibility checker that tells you whether a file works, and how its output compares with llama.cpp, is coming
-soon.
+Qwen4-35B-A3B needs a 32 GB card or two 16 GB cards; 7 of its UD quants are tested (see its page). [Qwen3.5 9B and
+4B](../models/qwen3.5/README.md) work too. [Flint 40B](../models/flint/README.md) and
+[Clef-2](../models/clef-2/README.md) are experimental. Other architectures are not supported.
 
 ## Docker or native?
 

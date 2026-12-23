@@ -7,8 +7,8 @@ Text, MTP speculative decoding (the MTP head is in the file; for Qwen's newer 20
 UD-Q5_K_XL: see [Quants](#quants). Context goes past 2051 tokens with QSA block selection, as in llama.cpp, and up
 to 1M tokens with the KV cache in host RAM: see [Context and memory](#context-and-memory).
 
-Several requests at once: up to 8 (`SLOTS=8`), each slot with its own KV cache in host RAM. With more than one
-slot, MTP is off (one request at a time keeps it). One card or two: see [docs/multi-gpu.md](../../docs/multi-gpu.md).
+Several requests at once: up to 8 (`SLOTS=8`), each slot with its own KV cache. Replies written at the same time use MTP or
+batched steps, whichever is faster. One card or two: see [docs/multi-gpu.md](../../docs/multi-gpu.md).
 
 The server warms itself up at load (a second or two), so the first request is as fast as the rest.
 `G9_WARMUP=0` skips it.
@@ -48,7 +48,7 @@ not counted in VRAM. Raw logs for each quant: [quants/](quants).
 | UD-Q3_K_XL | 30.9 GB | 99.9 (1.8×) | 138.1 (2.4×) | 56.9 | 1767 (1.7×) | 1044 | 660,480 / 1,241,088 |
 | UD-IQ4_XS | 32.0 GB | 87.7 (1.5×) | 122.6 (2.1×) | 58.9 | 1649 (1.5×) | 1123 | 612,352 / 1,150,976 |
 | UD-Q4_K_M | 35.2 GB | 121.3 (2.0×) | 152.5 (2.6×) | 59.8 | 1748 (1.6×) | 1100 | 459,776 / 863,232 |
-| **UD-Q4_K_XL** (v1.1 headline) | 36.2 GB | 127.2 (2.1×) | 160.9 (2.7×) | 59.9 | 1807 (1.6×) | 1150 | 405,504 / – |
+| **UD-Q4_K_XL** (headline) | 36.2 GB | 127.2 (2.1×) | 160.9 (2.7×) | 59.9 | 1807 (1.6×) | 1150 | 405,504 / – |
 | UD-Q5_K_XL | 43.2 GB | 109.9 (1.8×) | 132.7 (2.2×) | 59.8 | 1606 (1.4×) | 1126 | 265,216 / 497,664 |
 
 - All tokens per second. MTP is depth 1.
