@@ -275,18 +275,19 @@ Ruby packs inputs for dense verification, writes small top-k results directly an
   <img alt="Two GPUs, one model: Qwen4-35B-A3B prefill 2320 tok/s on two cards vs 1574 on one; one Qwen4 chat 144 vs 152; one Qwen3.8-27B chat 75 vs 56 with the tensor split." src="assets/v2-gpus-light.svg" width="100%">
 </picture>
 
-Everything here is optional: without these settings Ruby uses one card. It can split one model across two cards in two ways:
+Everything here is optional: without these settings Ruby uses one card. It can split one model across two cards. These two ways work on Qwen3.8-27B or on two
+16 GB cards; the row split and a copy on each card are at the end of this section:
 
 | <img width="1000" height="0"> | Layer split (`-e G9_SPLIT=1,0`) <img width="1000" height="0"> | Tensor split (`-e G9_TSPLIT=0,1`), opt-in <img width="1000" height="0"> |
 |---|---|---|
-| Models | Qwen4-35B-A3B, Qwen3.8-27B | Qwen3.8-27B (not Qwen4 in 2.0) |
+| Models | Qwen4-35B-A3B, Qwen3.8-27B | Qwen3.8-27B |
 | Replies | Identical to one card | Within the KLD bound, not byte-identical |
 | Faster | Long prompts, several chats at once, models that don't fit one card | A single chat on Qwen3.8-27B |
 | Slots | As on one card | At most 4 |
 | Two 16 GB cards | Yes, the recommended mode | Not recommended |
 
 A single chat does not get faster with the layer split: each token still passes every layer in turn. The tensor
-split is refused on Qwen4 in 2.0 (with several slots its replies differed from solo ones, and with one it was slower
+split is refused on Qwen4 (with several slots its replies differed from solo ones, and with one it was slower
 than one card); see [known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24). Numbers and settings: [docs/multi-gpu.md](docs/multi-gpu.md).
 
 For 2.2.0 on two 32 GB MI50s, Qwen4 row split reached 181.6 tok/s on chat and 220.0 on code at MTP 4.

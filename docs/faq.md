@@ -48,7 +48,8 @@ tested them. Results from those cards are welcome in
 Two, yes. The layer split (`-e G9_SPLIT=1,0`) puts the first layers on one card and the rest on the other; replies are
 the same as on one card, long prompts and several chats at once get faster, and it is the mode for two 16 GB cards.
 The tensor split (`-e G9_TSPLIT=0,1`) is an opt-in for Qwen3.8-27B that makes a single chat faster; it is not available
-for Qwen4 in 2.0. See [multi-gpu.md](multi-gpu.md). More than two cards: not yet.
+for Qwen4. On two 32 GB cards, the row split (`-e G9_RSPLIT=0,1`) makes a single Qwen4 chat faster, and `-e G9_CARDS=0,1` puts
+a whole copy on each card for several chats at once. See [multi-gpu.md](multi-gpu.md). More than two cards: not yet.
 
 ## Can it offload to system RAM?
 
@@ -120,8 +121,8 @@ llama.cpp, and 127 tok/s without, 2.1x; prefill is 1807 tok/s, 1.6x. Ruby loads 
 before it ships, so the output should match llama.cpp's closely. The speed-ups are in
 [bench/README.md](../bench/README.md).
 
-Use llama.cpp for other models, other GPUs, several GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Qwen3.8-27B or
-Inkling 2 Mini on one gfx906 card.
+Use llama.cpp for other models, other GPUs, more than two GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Qwen3.8-27B,
+Qwen3.5 9B and 4B or Inkling 2 Mini on gfx906 cards.
 
 ## How does it compare with other engines?
 

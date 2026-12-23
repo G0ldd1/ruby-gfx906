@@ -103,12 +103,13 @@ cache with `G9_KV_HOST=1`.
 
 ## Two GPUs
 
-- **"tensor split (G9_TSPLIT) is not supported on Qwen4"**: use the layer split, `-e G9_SPLIT=1,0`. It is the
-  mode for Qwen4 and for two 16 GB cards ([multi-gpu.md](multi-gpu.md)).
+- **"tensor split (G9_TSPLIT) is not supported on Qwen4"**: use the layer split, `-e G9_SPLIT=1,0`, which is
+  also the mode for two 16 GB cards, or the row split, `-e G9_RSPLIT=0,1`, on two 32 GB cards ([multi-gpu.md](multi-gpu.md)).
 - **"G9_TSPLIT and G9_SPLIT exclude each other"**: set one of them.
 - **Only one card is used**: the container sees every card by default; check that `HIP_VISIBLE_DEVICES` or
   `ROCR_VISIBLE_DEVICES` is not set to one card, and that `rocm-smi` on the host lists both.
-- **A card with a small (16 GB) BAR**: fine; Ruby copies between the cards through host memory, not peer to peer.
+- **A card with a small (16 GB) BAR**: fine. The layer split copies through host memory. The row and tensor splits use direct
+  copies only where one card can reach the other.
 - **Planning for 16 GB cards on 32 GB ones**: `-e G9_VRAM_LIMIT_GB=16` caps every card at 16 GB.
 - **A single chat is not faster with the layer split**: expected. Each token still passes every layer in turn; the
   split speeds up long prompts and several chats at once.
