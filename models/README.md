@@ -1,5 +1,7 @@
 # Models
 
+[Muse Glimmer 1.5 30B](../docs/muse-glimmer.md) supports text, tools and still images. Its setup guide covers the projector, optional drafter and two-card tensor split.
+
 ## Experimental ports
 
 - **[Flint 40B](flint/README.md)** runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.

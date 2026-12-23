@@ -105,14 +105,14 @@ Point any OpenAI-compatible app at `http://127.0.0.1:8080/v1` (any API key works
 
 ## Settings
 
-Set these with `-e NAME=value` on `docker run`:
+For [Muse Glimmer](muse-glimmer.md), use one slot, F16 KV and an optional DFlash-2 file for drafting. The Qwen settings below use `-e NAME=value` on `docker run`.
 
 | Variable | Default | What it does |
 |---|---|---|
 | `MODEL` | (required) | GGUF file name in the mounted `/models` folder |
 | `CTX` | 32768, lowered to fit | Context length |
 | `MTP` | auto | Draft depth. `0` disables it. With `auto`, a matching head file can set the depth. With a built-in head, Qwen4-35B-A3B defaults to 2 and Qwen3.8-27B to 3 (gap 2). Without a head, MTP stays off. [Head files and defaults](mtp-head.md) |
-| `KV` | f16 | `q8_0` halves the KV cache: about twice the context and faster decoding in long chats. Recommended on 16 GB cards and for long chats |
+| `KV` | f16 | `q8_0` halves the KV cache: about twice the context and faster decoding in long chats. For Qwen4 plain-text JSON with thinking off, prefer F16 or use [structured output](api.md#structured-output). Q8 can leak reasoning into the reply ([#24](https://github.com/G0ldd1/ruby-gfx906/issues/24)) |
 | `MMPROJ` | none | Vision projector GGUF in `/models`, to accept images (and video on the Qwen models). It is `mmproj-BF16.gguf` on the model's Hugging Face page; `ruby pull` saves it with the model's name, such as `mmproj-Qwen3.8-27B-BF16.gguf` |
 | `SLOTS` | 1 | Concurrent requests (`--slots`). Qwen4-35B-A3B, Qwen3.5 4B and 9B, Qwen3.8-27B and Inkling 2 Mini were tested with 8 slots. The server can schedule more slots than it decodes in one batch. A reply goes on, with MTP, while another slot reads its prompt; replies written at the same time share the GPU with MTP or in batched steps, whichever is faster. Agent frameworks: give each concurrent agent its own slot, or the agents evict each other's prompt cache and re-prefill it every step. Measure your own mix: [agent benchmark](agent-benchmark.md) |
 | `PORT` | 8080 | Port inside the container |
@@ -137,7 +137,16 @@ docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
 
 If your command uses the local name `ruby`, repeat `docker tag ghcr.io/g0ldd1/ruby-gfx906:latest ruby` first.
 Recreate the container with the same settings. Each release is also tagged by number
-(`ghcr.io/g0ldd1/ruby-gfx906:2.2.1`). Pin `ghcr.io/g0ldd1/ruby-gfx906:2.2.0` to go back. Versions before 2.2.1 have a
+(`ghcr.io/g0ldd1/ruby-gfx906:2.2.2`). Glimmer requires 2.2.2 or later.
+
+To roll back a model supported by 2.2.1, pull the earlier image. Run the second command only if you use the local name `ruby`.
+
+```bash
+docker pull ghcr.io/g0ldd1/ruby-gfx906:2.2.1
+docker tag ghcr.io/g0ldd1/ruby-gfx906:2.2.1 ruby
+```
+
+Recreate the container using `ghcr.io/g0ldd1/ruby-gfx906:2.2.1` or the updated local name `ruby`. Versions before 2.2.1 have a
 [media security problem](security-2.2.1.md), so leave `MMPROJ` unset on them. From a clone: `git pull`, then
 `docker build -t ruby .` again. Models and settings stay as they are. Since 2.1.2, `G9_KV_HOST=1` and `G9_PLE_LOCK=1` need
 `--ulimit memlock=-1` on `docker run`.

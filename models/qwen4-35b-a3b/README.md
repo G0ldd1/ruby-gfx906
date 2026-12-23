@@ -93,7 +93,7 @@ Past 2051 tokens Qwen4 attends to a selected set of past blocks (QSA, the model'
 selection as llama.cpp. The KV cache lives in one place, chosen when the model loads:
 
 - **In VRAM** (default): up to about 405K tokens on a 32 GB card (UD-Q4_K_XL, f16 KV).
-- **In system RAM** (`G9_KV_HOST=1`; `g9-gen` also takes `--kv-host`): the whole KV cache moves to pinned host RAM and VRAM stays at about 26 GB, up to
+- **In system RAM** (`G9_KV_HOST=1`): the whole KV cache moves to pinned host RAM and VRAM stays at about 26 GB, up to
   1,048,576 tokens. Past about 405K this is the only way. Output is identical either way.
 
 Ruby doesn't move part of the cache once VRAM fills up; set `G9_KV_HOST=1` for contexts bigger than VRAM holds.
@@ -117,7 +117,7 @@ itself uses: the per-layer embeddings (11.5 GB, in system RAM in both modes) plu
 - Leave room for the OS and anything else running: for 1M, a machine with 48 GB or more.
 - Prefill gets slower with length: a 1M-token prompt takes 29.6 minutes (590 tok/s); 256K takes under 5.
 - Server (Docker): `--ulimit memlock=-1 -e CTX=524288 -e G9_KV_HOST=1`; tested to 796K tokens, and a chat's follow-up turn reuses
-  the conversation (1 s to start at 482K tokens). `g9-gen`: `--ctx 1048576 --kv-host`. Details:
+  the conversation (1 s to start at 482K tokens). For native `g9-gen`, set `G9_KV_HOST=1` and pass `--ctx 1048576`. Details:
   [docs/qwen4-long-context.md](../../docs/qwen4-long-context.md#use).
 
 ## Reproduce

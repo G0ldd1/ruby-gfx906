@@ -187,11 +187,15 @@ Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the engine,
 
 **Qwen4 row split** now stops reading a prompt when the client disconnects during `forward_n` prefill. In a forced-path test the slot was still busy after 20 seconds on 2.2.0. With the fix it was idle after 0.81 seconds and the retry reused 432 tokens.
 
+**Qwen4 memory checks** now account for each card’s share of the KV cache and recurrent state. This avoids rejecting some multi-slot row splits that fit on both cards.
+
+**[Inkling 2 Mini](models/inkling-2-mini/README.md)** can reuse expert weights across two to eight active writers. This is off by default.
+
 See the [changelog](CHANGELOG.md#222) for the optional Qwen4 kernels and contributor credits.
 
 ## New in 2.2.1
 
-**If you serve images or video, update to 2.2.1.** Ruby restricts what the decoder can open for uploads and files under `--video-dir`. See the [security notice](docs/security-2.2.1.md) for affected versions and workarounds.
+**If you serve images or video, use 2.2.1 or later.** Ruby restricts what the decoder can open for uploads and files under `--video-dir`. See the [security notice](docs/security-2.2.1.md) for affected versions and workarounds.
 
 Adding or removing a picture now keeps the shared text in the cache. In a 5,269-token chat, Ruby reused 5,268 tokens on both follow-ups.
 
@@ -292,8 +296,8 @@ Ruby packs inputs for dense verification, writes small top-k results directly an
   <img alt="Two GPUs, one model: Qwen4-35B-A3B prefill 2320 tok/s on two cards vs 1574 on one; one Qwen4 chat 144 vs 152; one Qwen3.8-27B chat 75 vs 56 with the tensor split." src="assets/v2-gpus-light.svg" width="100%">
 </picture>
 
-Everything here is optional: without these settings Ruby uses one card. It can split one model across two cards. This table is about
-the layer and tensor splits; the row split and a copy on each card are at the end of this section:
+Everything here is optional: without these settings Ruby uses one card. [Muse Glimmer](docs/muse-glimmer.md) supports tensor split with one slot. This Qwen table covers
+layer and tensor splits. Row split and a copy on each card follow below.
 
 | <img width="1000" height="0"> | Layer split (`-e G9_SPLIT=1,0`) <img width="1000" height="0"> | Tensor split (`-e G9_TSPLIT=0,1`), opt-in <img width="1000" height="0"> |
 |---|---|---|

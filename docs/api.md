@@ -5,6 +5,8 @@ down the same path inside the server: the model's chat template, tool calls cons
 thinking, images, and prefix reuse. A request gives the same reply whichever API it comes in through (the gate checks
 this at temperature 0).
 
+[Muse Glimmer](muse-glimmer.md) queues requests and processes one sequence at a time. It accepts still images with a CPU projector. Its tool selection and JSON output rely on the prompt. Validate the reply before using it.
+
 Base URLs (default port 8080):
 
 | Client speaks | Base URL |
@@ -45,11 +47,11 @@ The server runs one model. The `model` field of a request is not checked: any na
 | Field | Supported |
 |---|---|
 | `messages` (system, user, assistant, tool), `stream`, `stream_options` | Yes |
-| `tools`, `tool_choice` (`auto`, `none`, `required`, or `{"type": "function", "function": {"name": ...}}`), `parallel_tool_calls` | If you omit `parallel_tool_calls`, Ruby follows the chat template. Pass `false` for at most one call. A named function: only that tool is offered and a call is required. `required` is enforced: after any thinking the reply is a tool call at once (Qwen: the template's tool-call grammar from the first answer token; Inkling: a text block, or a second thinking block, becomes a tool block, and that block follows the tools' schemas, one call a reply). |
+| `tools`, `tool_choice` (`auto`, `none`, `required`, or `{"type": "function", "function": {"name": ...}}`), `parallel_tool_calls` | If you omit `parallel_tool_calls`, Ruby follows the chat template. Pass `false` for at most one call. A named function: only that tool is offered and a call is required. On Qwen and Inkling, `required` is enforced: after any thinking the reply is a tool call at once (Qwen: the template's tool-call grammar from the first answer token; Inkling: a text block, or a second thinking block, becomes a tool block, and that block follows the tools' schemas, one call a reply). |
 | `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Yes (defaults 0.6 / 0.95 / 20 / 0; the server's `--temp`, `--top-p`, `--top-k`, `--min-p` change them) |
 | `presence_penalty`, `frequency_penalty` (-2 .. 2), `repeat_penalty` / `repetition_penalty` (> 0), `repeat_last_n` | Yes, on the reply's own tokens (llama.cpp's penalties; `repeat_last_n` default 64, `-1` the whole reply). Off by default; `--presence-penalty`, `--frequency-penalty`, `--repeat-penalty`, `--repeat-last-n` set server defaults. A request with a penalty decodes without MTP. |
 | `max_tokens`, `max_completion_tokens`, `stop` (string or list) | Yes. Without one, a reply stops at 8192 tokens (thinking included): agents that write whole files should send a larger `max_tokens`. A reply cut inside a tool call ends with `finish_reason: "length"` and no call (`G9_CUT_CALL`). On Inkling a stop string ends the reply only in its answer, not in thinking or a tool call; on Qwen models it is matched in the reasoning too, as llama-server does. |
-| `response_format`: `text`, `json_object`, `json_schema` | Yes, enforced by the grammar. See [Structured output](#structured-output). |
+| `response_format`: `text`, `json_object`, `json_schema` | Grammar support depends on the model and schema. See [Structured output](#structured-output). |
 | Thinking: `chat_template_kwargs.enable_thinking`, `enable_thinking`, `reasoning_effort` | Yes. Reasoning comes back in `reasoning_content`. `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) maps to the nearest level the model's template takes (Qwen4: `low` / `high` / `xhigh`, Qwen3.8: `low` / `medium` / `xhigh`); `none` turns thinking off, any other level turns it on, and `enable_thinking` saying the opposite is a 400. Inkling takes its own levels as before. |
 | `reasoning_budget_tokens`, `reasoning_budget_message` | With [the Qwen thinking reserve](clients.md#thinking-budgets) active, lower the reasoning budget or change the sentence that ends it. |
 | Images (`image_url` parts with base64 `data:` URLs) | With `--mmproj` |
@@ -63,10 +65,11 @@ With `G9_CTX_ROOM=N` the same 400 comes as soon as the prompt leaves fewer than 
 
 ### Structured output
 
-With `response_format` `{"type": "json_schema", "json_schema": {"schema": {...}}}`, the answer is sampled under a
+On Qwen and Inkling, with `response_format` `{"type": "json_schema", "json_schema": {"schema": {...}}}`, the answer is sampled under a
 grammar made from the schema by llama.cpp's `json_schema_to_grammar`. This is the same grammar engine the tool calls
 use. `json_object` allows any JSON object. Ollama's `format` (`"json"` or a schema) maps to the same thing.
 
+- Glimmer uses the prompt for `response_format` and `tool_choice: required` and does not enforce either with a grammar.
 - The JSON grammar starts after `</think>`. On Qwen3.5 4B, Ruby automatically reserves room for the JSON answer when thinking is on. Set `G9_THINK_ROOM=0` to disable the reserve.
 - The schema features are llama.cpp's: types, `properties`, `required`, `additionalProperties`, `enum`, `const`,
   `items`, `minItems` / `maxItems`, string `pattern` and `format` (subset), `anyOf` / `oneOf`, `$ref` within the schema.

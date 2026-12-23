@@ -119,7 +119,7 @@ cache with `G9_KV_HOST=1`.
 **`config: unsupported architecture X`** or **`g9-server: unsupported architecture`**
 
 - Cause: the file is not one of the architectures Ruby runs: Qwen3.8-27B and Qwen3.5 (`qwen35`), Qwen4-35B-A3B, Inkling 2
-  Mini (`inkling2`) and Flint, with their fine-tunes. Clef-2 starts with `--clef`, and embedding or reranker models with
+  Mini (`inkling2`), [Muse Glimmer](muse-glimmer.md) and Flint, with their fine-tunes. Clef-2 starts with `--clef`, and embedding or reranker models with
   `--embed` / `--rerank`.
 - Fix: check with `g9-info MODEL.gguf`; its second line names the architecture. For other models, use llama.cpp.
   You can ask for a model in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions/new?category=ideas).
@@ -280,7 +280,7 @@ extra block in the GGUF (`blk.64.nextn.*` for Qwen3.8-27B).
 - A file without the head runs with MTP off. If you have the head as a separate GGUF, load it with
   `--mtp-file F` (Docker: `ARGS="--mtp-file /models/F.gguf"`). It must hold the `blk.64.nextn` block, or Ruby stops
   with `qwen35: F has no blk.64.nextn block`.
-- Inkling 2 Mini and Flint have no MTP.
+- Inkling 2 Mini and Flint have no MTP. Muse Glimmer uses an optional DFlash-2 drafter instead of an MTP head.
 - If the MTP head makes the model just miss a 16 GB card, `--mtp 0` leaves it unloaded.
 
 ## Request errors

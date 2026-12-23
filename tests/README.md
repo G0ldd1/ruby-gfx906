@@ -2,7 +2,7 @@
 
 `tests/release.sh IMAGE [--prev IMAGE] [--quick]` decides whether an image can ship. Run it through gpuq (on both GPUs: the split layer needs two):
 
-    gpuq add -n gate --gpus 0,1 -- tests/release.sh ghcr.io/g0ldd1/ruby-gfx906:1.1.9-rc --prev ghcr.io/g0ldd1/ruby-gfx906:1.1.8
+    gpuq add -n gate --gpus 0,1 -- tests/release.sh ruby:2.2.2-rc --prev ghcr.io/g0ldd1/ruby-gfx906:2.2.1
 
 It writes `tests/out/<image>-<time>/SUMMARY.txt` (one PASS / FAIL / WAIVED line a check) and `results.jsonl`, and exits
 non-zero if anything failed. No tag without a green SUMMARY in the release notes.

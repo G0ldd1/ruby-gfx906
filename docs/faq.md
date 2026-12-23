@@ -73,7 +73,7 @@ quant types Ruby supports. `g9-info MODEL.gguf` checks both. Fine-tunes measured
 [bench/README.md](../bench/README.md), for example Caveling 2 Mini and a Huihui Qwen3.8-27B Q4_K_M.
 
 Qwen4-35B-A3B needs a 32 GB card or two 16 GB cards; 7 of its UD quants are tested (see its page). [Qwen3.5 9B and
-4B](../models/qwen3.5/README.md) work too. [Flint 40B](../models/flint/README.md) and
+4B](../models/qwen3.5/README.md) work too. [Muse Glimmer 1.5 30B](muse-glimmer.md) supports text and still images on one or two cards. [Flint 40B](../models/flint/README.md) and
 [Clef-2](../models/clef-2/README.md) are experimental. Other architectures are not supported.
 
 ## Docker or native?
@@ -92,11 +92,11 @@ reply, starts where the shared part ends. A slot holds one conversation at a tim
 keeps its recurrent layers, so once another chat has used the slot the earlier chat is read again from the start.
 
 Since 2.1, `--chat-resume MB` (Docker: `-e G9_CHAT_RESUME_MB=4096`) fixes that for Qwen models: when a slot moves to
-another conversation, the one it leaves is kept in up to MB of host RAM, and going back to it restores it instead of
+another conversation, the one it leaves is kept within the host RAM budget (in MiB), and going back to it restores it instead of
 reading it again (a 12K-token Qwen4 chat: 13.4 s -> 0.9 s to the first word). Each kept chat costs host RAM (the
 server logs how much, e.g. about 1.4 GB for a 16K-token Qwen3.8-27B chat); the oldest goes first when the budget is
 full. `--sys-checkpoint` (`G9_SYS_CHECKPOINT=1`) helps new chats that share a long system prompt and tools.
-Chat resume is off with `G9_KV_HOST=1`, a two-card split and image prompts. On a layer split `G9_SPLIT_RESUME=1` turns it
+On Qwen4, reading an image can prevent that slot from saving later text chats until restart. Chat resume is off with `G9_KV_HOST=1`, a two-card split and image prompts. On a layer split `G9_SPLIT_RESUME=1` turns it
 on ([env.md](env.md)).
 
 More slots also keep chats warm: `-e SLOTS=4` (or `--slots 4`), and a request goes to the slot whose conversation
@@ -122,7 +122,7 @@ before it ships, so the output should match llama.cpp's closely. The speed-ups a
 [bench/README.md](../bench/README.md).
 
 Use llama.cpp for other models, other GPUs, more than two GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Qwen3.8-27B,
-Qwen3.5 9B and 4B or Inkling 2 Mini on gfx906 cards.
+Qwen3.5 9B and 4B, Muse Glimmer or Inkling 2 Mini on gfx906 cards.
 
 ## How does it compare with other engines?
 

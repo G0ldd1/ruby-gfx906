@@ -59,7 +59,7 @@ These settings from [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53) and [#5
 | `G9_R11_PACK=1` | Repacks supported K-quant experts at load. Packed experts take precedence over R3 and R9. |
 | `G9_R12_DOWN=1` | With `G9_R11_PACK=1`, stages the packed expert down projection for 2–5 columns. Other widths keep the existing path. |
 
-Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. Q6_K gate/up stays on the existing path even if you set `G9_Q6_FUSE=1`, because the fused version changed greedy output.
+Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The older Q6_K fusion changed greedy output and remains disabled even with `G9_Q6_FUSE=1`. The [fixed-layout HIP launch](#q6_k-gate-and-up-projections) is a separate experiment.
 
 ## Attention and KV cache
 
@@ -74,7 +74,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. Q6_K 
 | `G9_ATTN_PERTOK` | unset | MTP verify: attention one token at a time instead of the multi-query kernel. | A/B. | debug |
 | `G9_ATTN_PF_OLD` | unset | Prefill: the old attention path instead of the f16 GEMM attention. | A/B. | debug |
 | `G9_ATTN_PF_MB` | `512` | MiB budget for the prefill attention scores + probabilities (sets query tiles a pass). | Lower it if a long prefill runs out of memory. | opt-in |
-| `G9_KV_HOST` | unset | On Qwen4, set `G9_KV_HOST=1` to keep the full K/V (and the raw indexer keys) in pinned host RAM. VRAM holds a ring of the newest rows and a cache of `G9_KV_SLOTS` selected blocks a layer; attention reads only the selected blocks. Same output as the in-VRAM path. Requires active QSA. Host KV stays off in the dense range or with `G9_QSA=0`. Context up to 1,048,576 on one MI50 (24 GB host RAM at 1M). See [qwen4-long-context.md](qwen4-long-context.md). | Qwen4 contexts that do not fit in VRAM. | opt-in |
+| `G9_KV_HOST` | unset | For Qwen4 on g9-server, set `G9_KV_HOST=1` (Docker `-e G9_KV_HOST=1 --ulimit memlock=-1`) to keep the full K/V (and the raw indexer keys) in pinned host RAM. VRAM holds a ring of the newest rows and a cache of `G9_KV_SLOTS` selected blocks a layer; attention reads only the selected blocks. Same output as the in-VRAM path. Requires active QSA. Host KV stays off in the dense range or with `G9_QSA=0`. Context up to 1,048,576 on one MI50 (24 GB host RAM at 1M). See [qwen4-long-context.md](qwen4-long-context.md). | Qwen4 contexts that do not fit in VRAM. | opt-in |
 | `G9_KV_HOST_MOVABLE` | 0 | Qwen4 host KV: `1` keeps it out of the driver's pool of pinned memory (half of the RAM, all cards and programs). By default only what does not fit the pool is outside it, and the log says how much. The server pins that part itself (`G9_KV_HOST_PIN`). | Two engines with large host KV on one machine. | debug |
 | `G9_KV_SLOTS` | 8192, or 4096 for a multi-slot Qwen4 server using host KV | Qwen4 host KV: cached blocks a layer in VRAM (minimum 4096; one block is 4 tokens). | Tuning the host-KV cache. | debug |
 | `G9_DFLASH` | unset | Qwen4-35B-A3B: a DFlash2 drafter GGUF, up to 7 drafts a pass for a reply that writes alone, beside the MTP head (same as `--dflash`; needs `--mtp` on). Replies are the same as without it. One card, `--cards` or the row split; not with the layer split. | Code, edits and tool calls with one chat. | opt-in |
@@ -158,6 +158,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. Q6_K 
 
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
+| `G9_LOGIT_HASH` | off | For Qwen, set to `1` with `g9-gen --check-n` to print one hash over all decode logit rows. | Compare runs with the same model, prompt and settings. | debug |
 | `G9_PREFILL_N` | unset | Prefill with forward_n chunks (5 tokens) instead of the GEMM path. | A/B, bit-identity checks against decode. | debug |
 | `G9_PREFILL_1` | unset | g9-gen: prefill one token at a time with decode(). | Reference runs. | debug |
 | `G9_MTP_PROF` | unset | g9-gen `--mtp`: GPU time a cycle by phase (draft body, draft lm_head, top-k, verify body, verify lm_head, commit + host). Syncs every phase. | Profiling MTP. | debug |
@@ -187,7 +188,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. Q6_K 
 | `G9_PAIR_TRY` | `1` | g9-server, Qwen4, two replies writing: times 24 shared draft passes before it compares them with plain steps, and keeps trying them while they are close. `0`: 4 passes, then rarely. Output unchanged. | A/B. | debug |
 | `G9_PAIR_GAP` | `1` | g9-server, Qwen4: in a pass shared by two slots, a slot gets a second draft when its first one's best logit leads the next by this much. `-1`: one draft a slot. Output unchanged. | A/B. | debug |
 | `G9_CKPT_HOST_MB` | 4096 | g9-server: pinned host RAM, in MiB, for the checkpoints that let a slot go back to an earlier point of its chat. The engine divides this budget among its slots. With `--cards`, each engine has its own budget. When it is full the oldest checkpoint goes, and the log says so. On top of host KV and chat resume. | Raise it when long chats are read again and the log says `host budget full`. | user |
-| `G9_CHAT_RESUME_MB` | 0 (off) | g9-server, Qwen models (same as `--chat-resume MB`): pinned host RAM, in MB, for conversations a slot lets go. When a request leaves a slot's conversation, the slot's checkpoints past the shared part (normally the end of that conversation's last prompt) are copied to host RAM with the KV rows they need. A later request that continues the conversation restores them on any slot instead of reading the whole conversation again. The least recently used conversation goes first when the budget is spent; pinned memory is taken in 32 MB chunks as needed and kept (at most the budget). Each kept conversation costs its KV rows plus one recurrent state a checkpoint (the server logs both sizes). For example about 1.4 GB for a 16K-token Qwen3.8-27B conversation and about 0.8 GB for a 26K-token Qwen4 one; size the budget for the number of chats you switch between, since the oldest is dropped first. Off with `G9_KV_HOST=1`, a split over two cards (layer split: see `G9_SPLIT_RESUME`) or image prompts. Replies are unchanged: a resumed request reads the same tokens from the same point as it would have on its own slot. | Several chats (or agents) taking turns on fewer slots. | opt-in |
+| `G9_CHAT_RESUME_MB` | 0 (off) | g9-server, Qwen models (same as `--chat-resume MB`): pinned host RAM, in MiB, for conversations a slot lets go. When a request leaves a slot's conversation, the slot's checkpoints past the shared part (normally the end of that conversation's last prompt) are copied to host RAM with the KV rows they need. A later request that continues the conversation restores them on any slot instead of reading the whole conversation again. The least recently used conversation goes first when the budget is spent; pinned memory is taken in 32 MiB chunks as needed and kept (at most the budget). Each kept conversation costs its KV rows plus one recurrent state a checkpoint (the server logs both sizes). For example about 1.4 GB for a 16K-token Qwen3.8-27B conversation and about 0.8 GB for a 26K-token Qwen4 one; size the budget for the number of chats you switch between, since the oldest is dropped first. Off with `G9_KV_HOST=1`, a split over two cards (layer split: see `G9_SPLIT_RESUME`) or image prompts. On one card, restoring a text checkpoint preserves the saved prefix. Layer-split resume can change replies slightly. On Qwen4, a slot that has processed an image can stop saving later text chats until restart ([#82](https://github.com/G0ldd1/ruby-gfx906/pull/82)). | Several chats (or agents) taking turns on fewer slots. | opt-in |
 | `G9_CHAT_RESUME_MIN` | 512 | g9-server with `G9_CHAT_RESUME_MB`: keep a conversation only when its checkpoint holds at least this many tokens past what the new request shares with it (short ones are cheap to read again). | Tuning. | experimental |
 | `G9_SYS_CHECKPOINT_LOG` | unset | g9-server with `G9_SYS_CHECKPOINT`: log where each prompt's system part ends and how long finding it took. | Checking the boundary. | debug |
 | `G9_WARMUP` | 1 | g9-server (Qwen models): a dummy prefill at load, so the first request pays no one-time kernel loading. `0` skips it. | Faster load. | user |
@@ -221,10 +222,12 @@ See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
 | `G9_RSPLIT` | unset | Row split, Qwen4 only: `a,b`, half of the attention and GDN heads, of every expert's rows and of the output head on each card, the halves exchanged whole. Replies are identical to one card. Works with `--mtp-file`, multiple slots and the DFlash2 drafter (`--dflash` with MTP enabled). Incompatible with `G9_SPLIT`, `G9_TSPLIT` and `--cards`. | One chat on two cards (docs/multi-gpu.md has the measured figures). | opt-in |
 | `G9_RS_BAL` | 0 | Row split, `1`: the two cards' host threads wait for each other spinning on the CPU instead of yielding it, so the second card's work does not wait for a free core. Same numbers. | A/B only. | experimental |
 | `G9_RS_DMA` | 128 | Row split: exchanges from this many KiB go through the copy engine, smaller ones through a kernel. `0`: always a kernel. Same numbers. | A/B only. | default |
+| `G9_RS_OUT` | 0 | Split eligible attention and GDN output projections by row instead of computing every row on both cards. | Qwen4 row split only. | experimental |
+| `G9_RS_FFN3` | 0 | Request the alternate expert kernel before the default FFN5 selection on supported layouts. | Qwen4 row split only. | experimental |
 | `G9_RS_FFN5` | 1 | Row split, Qwen4 MoE layer (`k_ffn`): `k_ffn5`, the same arithmetic in the same order with fewer VGPR spills (wave index and expert ids wave-uniform, so row bases are SGPRs; the shared expert's down loop unrolled by 2, not 4). Same numbers. `0`: `k_ffn`. | A/B only. | default |
 | `G9_RS_I8` | 1 | Row split, prompt reading: the halves of the head outputs are exchanged as int8 (the form the next GEMM takes), not floats. Same numbers. `0`: floats. | A/B only. | default |
 | `G9_RS_P2P` | 1 (Qwen), 2 (Glimmer) | Qwen row and tensor splits use one peer direction when available. One card writes its half of the exchange and its flags directly into the other card’s VRAM. The reverse exchange uses host memory. Glimmer tensor split tries both directions at `2` and one at `1`. Without peer access, both use host memory. Set `0` to force the host path. | A/B only. | default |
-| `G9_RS_PF` | 0 | Row split, prompt reading. `1`: an exchange of `G9_RS_DMA` KiB or more (up to 8 MiB a card) is cut in pieces (`G9_RS_PF_K`, by default one per MiB rounded up, clamped to 2–8); one stream sends this card's pieces out while a second brings the other card's in, instead of out and in one after the other. Same numbers. `0`: the 2.1 exchange. | A/B only. | experimental |
+| `G9_RS_PF` | 0 | Row split, prompt reading. `G9_RS_DMA=0` disables this path even with `G9_RS_PF=1`. With `G9_RS_PF=1` and a positive threshold, an exchange of `G9_RS_DMA` KiB or more (up to 8 MiB a card) is cut in pieces (`G9_RS_PF_K`, by default one per MiB rounded up, clamped to 2–8); one stream sends this card's pieces out while a second brings the other card's in, instead of out and in one after the other. Same numbers. `0`: the 2.1 exchange. | A/B only. | experimental |
 | `G9_PARTS` | unset | `1`: prints at exit where a Qwen4 pass spends its time (mixers, GDN, attention, FFN, exchange), by card and columns. Slows decode a little. | Measuring only. | debug |
 | `G9_SPLIT_PIPE` | `1` | Layer split with 2 or more active requests: two groups in flight, so both cards work at once. `0`: off. | A/B only. | default |
 | `G9_SPLIT_FIFO` | 1 | Layer split, `--slots` > 1: the oldest waiting prompt is read first instead of the shortest, except while chats wait for a slot (then shortest first, so a chat keeps the slot that holds its context). Replies are the same either way. Measured on two 16 GB cards (Qwen4-35B-A3B, against `0`): 4 agents 52.3 s instead of 59.0 s, a long reply beside 3 agents 95.5 instead of 77.4 tok/s; 6 agents on 4 slots and 4 sessions on 2 slots as fast as with `0`. No extra VRAM. | `0`: 2.1.2's order (shortest first), A/B. | default |
@@ -235,7 +238,7 @@ See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
 | `G9_CARDS` | unset | `a,b`: the whole model on each of these cards, each with its share of the slots; a request runs on one card. Same as `--cards`. Excludes `G9_SPLIT` and `G9_TSPLIT`. | Two cards, several chats or agents at once, a model that fits one card. | opt-in |
 | `G9_CARDS_SHARE` | `3000` | `--cards`: how many prompt tokens a request already running on a card counts for when the next one is placed. Higher: chats move to the free card sooner. | Tuning. | debug |
 | `G9_PIPE_STEPS` | `16` | Decode steps one pipelined call runs before it returns. | Tuning. | debug |
-| `G9_MOE_DEV` | on with the layer split, off on one card | Qwen4 MoE prefill: build the expert rows on the device, no readback a layer. `0` / `1` forces it. | A/B only. | default |
+| `G9_MOE_DEV` | on with layer split, off otherwise | Qwen4 MoE prefill can group expert rows on the device to avoid a readback per layer. Set `0` to disable or `1` to request it for supported layouts. Row split always uses the shared row order, even with `G9_MOE_DEV=1`. | A/B only. | default |
 
 ## Loading
 
@@ -271,7 +274,7 @@ for other workgroups on the same grid.
 
 ## Qwen4 decode paths (opt-in)
 
-All off by default and read once. `1` turns a path on; every other value leaves it off. The output is bit-identical with and without them. One card; they build on `G9_R11_PACK`, `G9_R8_FUSE` and `G9_R6_HC`, and fall back to the default path where they do not apply.
+These experimental paths are off by default. Set a switch to `1` to request it. Dispatch depends on the model, layout and other settings. Check replies for your workload before relying on a combination. Bitwise agreement across all configurations is not guaranteed.
 
 | Variable | What it does | Needs |
 |---|---|---|
@@ -283,6 +286,12 @@ All off by default and read once. `1` turns a path on; every other value leaves 
 | `G9_R23_QGRID` | Q, K, V and the index key in one launch. | `G9_R8_FUSE` |
 | `G9_R23_TAIL4` | Prompt reading: experts padded to four rows instead of eight. | |
 | `G9_R20_ATTN`, `G9_R20_GDN` | Qwen4's fixed sizes folded into the attention and recurrent verify kernels. | `G9_R8_FUSE` for `ATTN`, `G9_R13_GDN` for part of `GDN` |
+
+### Q6_K gate and up projections
+
+`G9_Q6_STATIC_PAIR=1` requests a fixed-layout HIP launch (off by default). It requires an explicitly empty `G9_TUNE` (Docker `-e G9_TUNE=`). Leaving it unset does not enable the launch.
+
+Only single-slot Qwen4 on one card qualifies, without a split, shared decode, a parallel reader or DFlash. Layers 32–39 must have separate, unpacked gate and up matrices in the standard Q6_K V4 layout (2,048 inputs, 512 outputs, 256 experts, eight selected per token). The launch handles 1–8 tokens. Other layouts, incompatible strides, tuning overrides and stream capture use the regular path.
 
 ## Kept only for A/B tests
 

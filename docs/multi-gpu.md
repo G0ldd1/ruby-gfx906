@@ -1,7 +1,9 @@
 # Two GPUs
 
 Ruby can split one model across two cards in three ways, or put a whole copy on each ([`--cards`](#the-whole-model-on-each-card---cards-opt-in)).
-The table compares two of the splits. The third, the [row split](#row-split-g9_rsplit-opt-in-qwen4), makes a single Qwen4 chat faster.
+[Muse Glimmer](muse-glimmer.md) supports `G9_TSPLIT=0,1` with one sequence at a time. Concurrent requests queue. Its optional drafter stays on the first card.
+
+The table compares two Qwen splits. The third, the [row split](#row-split-g9_rsplit-opt-in-qwen4), makes a single Qwen4 chat faster.
 All are switched on with an environment variable; with Docker, pass it with `-e` (the container sees every card by default).
 
 | | Layer split (`G9_SPLIT`) | Tensor split (`G9_TSPLIT`), opt-in |
@@ -82,8 +84,9 @@ two 32 GB cards.
 - Qwen4-35B-A3B only; works with the separate MTP head file and with several slots.
 - Works with the DFlash2 drafter (`--dflash`) too.
 - Not together with `G9_SPLIT`, `G9_TSPLIT` or `--cards`.
-- A user reported a hang after a client disconnects while its prompt is being read, with the built-in MTP head
-  ([#57](https://github.com/G0ldd1/ruby-gfx906/issues/57)).
+- Ruby 2.2.2 checks for a disconnect during `forward_n` prompt processing. A retry can reuse the processed prefix ([#57](https://github.com/G0ldd1/ruby-gfx906/issues/57)).
+- The fit check counts each card’s KV rows and recurrent state separately. Both cards must have enough free memory ([#79](https://github.com/G0ldd1/ruby-gfx906/issues/79)).
+- `G9_RS_PF`, `G9_RS_OUT` and `G9_RS_FFN3` default to off. See [two-GPU settings](env.md#two-gpus).
 
 ## Tensor split (opt-in)
 

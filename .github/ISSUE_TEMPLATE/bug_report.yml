@@ -28,7 +28,7 @@ body:
     id: commit
     attributes:
       label: Ruby version or commit
-      description: "Docker: the image tag, such as 2.2.1. Source build: `git rev-parse --short HEAD` in your checkout"
+      description: "Docker: the image tag, such as 2.2.2. Source build: `git rev-parse --short HEAD` in your checkout"
     validations: { required: true }
 
   - type: textarea
