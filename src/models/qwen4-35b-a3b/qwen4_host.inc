@@ -22,6 +22,11 @@ static bool q4_hc_b() { static const bool on = !getenv("G9_HC_B") || atoi(getenv
 static bool q4_cols() { static const bool v = !getenv("G9_VERIFY_B") || atoi(getenv("G9_VERIFY_B")) != 0; return v || g_q4_slots; }
 static int q4_hc_dm() { static const int m = getenv("G9_HC_DM") ? std::max(1, std::min(4, atoi(getenv("G9_HC_DM")))) : 3; return m; }
 
+// Only where R6 already owns an inject launch.
+void q4_r27_hc(int nt, const uint8_t * Wd, size_t rg_bytes, const uint8_t * Wu, size_t rgu_bytes,
+        float * R, const float * bo, const float * inj, float * inj_new, const float * w, float * part,
+        float * scb, float eps, float * xo, block_q8_1 * qo, hipStream_t st);
+
 void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, HW = c.hcw(), RK = c.hc_rank;
@@ -52,10 +57,11 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         static const bool hf = !getenv("G9_HC_F") || atoi(getenv("G9_HC_F")) != 0;   // one column: k_q4_hcf (one launch); G9_HC_F=0 off
         // Opt in on layer splits, keeping shared streams on the existing path.
         static const bool layer_hc = getenv("G9_LAYER_HC") && atoi(getenv("G9_LAYER_HC")) != 0;
+        static const bool r27 = getenv("G9_R27_HC") && atoi(getenv("G9_R27_HC")) == 1;
         static const bool r6 = getenv("G9_R6_HC") && atoi(getenv("G9_R6_HC")) == 1;   // one card only (G9_R6_HC)
         if (hf && !card_shared && nt == 1 && m == 3 && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
             if (r6 && split_ == 0 && !comm_ && !rs_ && !o_.reader && Wd.L.n_rg == (inject ? 5 : 4))
-                q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
+                (r27 && inject ? q4_r27_hc : q4_r6_hc)(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
             else if (!rs_hc_f(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg, R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo, st_))
                 k_q4_hcf<3><<<dim3((unsigned) Wd.L.n_rg * 12), 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg,
                     R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo);
@@ -66,8 +72,8 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
             if (nt <= fn && inject && !card_shared && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg == 5) {
 #define Q4_FN(N_) case N_: k_hcfn<N_><<<60, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, \
                     c.eps, (block_q8_1 *) q8b_.p, xo, qo); break;
-                if (r6 && !comm_ && !rs_ && !o_.reader && nt <= 3)
-                    q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
+                if (r6 && split_ == 0 && !comm_ && !rs_ && !o_.reader && nt <= 3)
+                    (r27 ? q4_r27_hc : q4_r6_hc)(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
                 else if (!rs_hc_fn(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, c.eps,
                                    (block_q8_1 *) q8b_.p, xo, qo, st_))
                     switch (nt) { Q4_FN(2) Q4_FN(3) Q4_FN(4) Q4_FN(5) Q4_FN(6) Q4_FN(7) default: Q4_FN(8) }

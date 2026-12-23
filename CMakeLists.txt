@@ -56,6 +56,7 @@ endforeach()
 find_package(OpenMP REQUIRED)
 add_library(g9core STATIC ${G9_SOURCES})
 target_include_directories(g9core PUBLIC src/core src/kernels src/models/qwen3.8-27b src/models/qwen4-35b-a3b src/models/inkling-2-mini src/models/flint src/models/qwen3-embed src/text ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
+target_sources(g9core PRIVATE src/models/qwen4-35b-a3b/qwen4_r27.hip)   # G9_R27_HC
 target_include_directories(g9core PRIVATE ${LCPP}/ggml/src ${LCPP}/ggml/src/ggml-cuda)
 target_compile_definitions(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:GGML_USE_HIP>)
 target_compile_options(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-result -Wno-unused-function -Wno-pass-failed>)
