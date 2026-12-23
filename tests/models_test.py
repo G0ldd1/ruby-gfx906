@@ -383,6 +383,16 @@ def check_router(tmp):
         c = jget(content(body) or "")
         res(st == 200 and c.get("alias") == "a" and c.get("hip") == "0" and c.get("auth") is None and not c.get("vram_limit"),
             "router.load-a", "a on card 0, no key or VRAM limit passed to the backend" if st == 200 else "HTTP %d %s" % (st, body[:200]))
+        goog = {"x-goog-api-key": "k1"}               # the Gemini API: its own key header, the model in the path
+        st, body = http("GET", R.url + "/v1beta/models", headers=goog)
+        names = [x["name"] for x in jget(body).get("models", [])]
+        res(st == 200 and "models/a" in names and R.models()["b"]["state"] == "unloaded", "router.gemini-list", "%s, nothing loaded for it" % names)
+        st, body = http("POST", R.url + "/v1beta/models/A:generateContent?alt=json", {"contents": []}, goog)
+        c = jget(content(body) or "")
+        res(st == 200 and c.get("alias") == "a" and c.get("path") == "/v1beta/models/a:generateContent?alt=json", "router.gemini-model", str(c.get("path")))
+        sts = [http("POST", R.url + "/v1beta/models/nope:generateContent", {}, goog)[0], http("GET", R.url + "/v1beta/models")[0],
+               http("GET", R.url + "/v1/models", headers=goog)[0]]
+        res(sts == [404, 401, 401], "router.gemini-refused", "unknown model, no key, the Google header elsewhere: HTTP %s" % sts)
         st, body = R.chat("b", key="k1")
         m = R.models()
         res(st == 200 and m.get("a", {}).get("state") == "ready" and m.get("b", {}).get("state") == "ready",
@@ -447,12 +457,13 @@ def check_router(tmp):
     log = R.text()
     res("unloading a (least recently used" in log, "router.log", "says what it unloaded and why")
 
-    R = RouterRun(tmp, rpath, mdir, "32,32", dict(env, API_KEY=""), server_bin=fake, tag="fake2")
+    R = RouterRun(tmp, rpath, mdir, "32,32", dict(env, API_KEY="", G9_RESPONSES_STATE="1", G9_RESPONSES_WS="1"), server_bin=fake, tag="fake2")
     try:
         hips = {}
         for n in ("a", "c", "b"):
             st, body = R.chat(n)
             hips[n] = jget(content(body) or "").get("hip")
+        res(jget(content(body) or "").get("keyed") == [], "router.keyed-switches", "Responses switches that need a key are not passed to a backend, which has none")
         res(hips == {"a": "0", "c": "1", "b": "1"}, "router.two-cards", "a on 0, c on 1, b on the fullest card it fits (1): %s" % hips)
         st, body = R.chat("s")
         c = jget(content(body) or "")

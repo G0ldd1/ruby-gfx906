@@ -1,5 +1,9 @@
 # Responses over WebSocket
 
+The same Responses API over one open socket. On a local network HTTP does the same job
+and no speed gain has been measured, so this is only for clients that want a socket. It
+does not work through `ruby serve`; run `g9-server` directly.
+
 Enable the WebSocket transport with `G9_RESPONSES_WS=1` and an API key. It is
 off by default, and the server does not start with the switch and no key.
 Upgrades use the same Bearer or `x-api-key` check as HTTP and refuse browser
@@ -16,6 +20,9 @@ Authorization header. Send one JSON object in a text message.
 The socket returns JSON objects with the same Responses events and sequence
 numbers as HTTP SSE. Read through `response.completed`, `response.incomplete`,
 `response.failed`, or the request-scoped `error` before sending a new turn.
+While a turn is quiet (a long prompt being read) a `{"type":"keepalive"}` event
+comes every 15 seconds (`G9_SSE_PING`), because Codex gives up after five silent
+minutes. It has no sequence number; ignore it.
 
 Continue on the same socket by supplying the most recent successful response
 ID and only the new input items. Provide current instructions and tools on
@@ -37,14 +44,15 @@ event to interrupt a turn. Ruby acknowledges it and emits
 {"type":"response.interrupt","response_id":"resp_example","mode":"discard_partial_items"}
 ```
 
-Ruby accepts four sockets, one active turn per socket, and 4 MiB per JSON
-message. The underlying parser caps assembled input at 16 MiB. Sockets have
+With the switch off, or with four sockets open, an upgrade gets `426` and Codex goes on
+over HTTP at once. Each socket runs one turn at a time. A JSON message may be 4 MiB:
+a chat with several inline images can be larger and needs HTTP. The underlying parser caps assembled input at 16 MiB. Sockets have
 a five-minute idle limit and one-hour lifetime. Ruby supports the implicit
 default stream. Named lanes and steering are outside this interface.
 
 For stored responses, enable the Responses state feature and send the same
-private `X-Ruby-Session` header on the upgrade as on HTTP requests. An
-ephemeral response cannot become stored history through a child request.
+private `X-Ruby-Session` header on the upgrade as on HTTP requests. `store:true`
+without the feature or the header is answered with `store:false`.
 
 ## Codex provider example
 

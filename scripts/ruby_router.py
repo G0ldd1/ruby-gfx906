@@ -28,6 +28,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 import shlex
 import signal
 import socket
@@ -45,6 +46,7 @@ RERANK_PATHS = {"/v1/rerank", "/rerank", "/v1/reranking", "/reranking"}
 CHAT_PATHS = {"/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions", "/v1/messages",
               "/api/chat", "/api/generate"}
 WANT = {"embed": "an embedding", "rerank": "a reranker", "chat": "a chat"}
+GEMINI = re.compile(r"/v1beta/models/([^/:]{1,256})(:[A-Za-z]+)?$")     # the Gemini API names its model in the path
 KEYED = ("G9_RESPONSES_STATE", "G9_RESPONSES_COMPACT", "G9_RESPONSES_WS")
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
        "transfer-encoding", "upgrade", "content-length", "host", "authorization", "x-api-key", "x-ruby-model-admin-key"}
@@ -507,6 +509,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return True
         a = self.headers.get("Authorization", "")
         k = a[7:] if a.startswith("Bearer ") else self.headers.get("x-api-key", "")
+        if urllib.parse.urlsplit(self.path).path.startswith("/v1beta/"):    # the header Google's SDKs send, there only
+            k = self.headers.get("x-goog-api-key", k)
         import hmac
         return hmac.compare_digest(k.encode(), self.api_key.encode())
 
@@ -523,6 +527,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.rfile.readline()
         return self.rfile.read(int(n)) if n else b""
 
+    def gemini_error(self, status, msg):
+        self.send_json(status, {"error": {"code": status, "status": {401: "UNAUTHENTICATED", 404: "NOT_FOUND"}.get(status, "INVALID_ARGUMENT"), "message": msg}})
+
+    def gemini_model(self, n):
+        ctx = self.router.backends[n].entry.get("ctx") or ruby.AUTO_CTX
+        return {"name": "models/" + n, "displayName": n, "baseModelId": n, "inputTokenLimit": ctx, "outputTokenLimit": ctx,
+                "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]}
+
+    def gemini(self, u, body):
+        """/v1beta/...: the list and a model's entry are answered here (nothing is loaded for them), the rest by its server"""
+        if not self.authorized():
+            return self.gemini_error(401, "invalid or missing API key")
+        chat = [n for n in self.router.order if self.router.typ(n) == "chat"]
+        if u.path == "/v1beta/models" and self.command in ("GET", "HEAD"):
+            return self.send_json(200, {"models": [self.gemini_model(n) for n in chat]})
+        m = GEMINI.match(u.path)
+        n = self.router.resolve(urllib.parse.unquote(m.group(1))) if m else None
+        if n not in chat:
+            return self.gemini_error(404, "no such model or Gemini endpoint; models: " + ", ".join(chat))
+        if not m.group(2) and self.command in ("GET", "HEAD"):
+            return self.send_json(200, self.gemini_model(n))
+        self.path = "/v1beta/models/%s%s%s" % (urllib.parse.quote(n, safe=""), m.group(2) or "", "?" + u.query if u.query else "")
+        self.proxy(n, body)
+
     # ---------------------------------------------------------------------------------------------------- routes
 
     def do_HEAD(self):
@@ -534,6 +562,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if ruby_models_api.model_route(u.path):
             return ruby_models_api.serve(self, u)
         R = self.router
+        if u.path.startswith("/v1beta/"):
+            return self.gemini(u, b"")
         if u.path in ("/", "/health"):
             return self.send_json(200, {"status": "ok", "models": {n: b.state for n, b in R.backends.items()}})
         if not self.authorized():
@@ -582,6 +612,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = self.read_body()
         except (ValueError, OSError):
             return self.error(400, "could not read the request body")
+        if u.path.startswith("/v1beta/"):
+            return self.gemini(u, body)
         if not self.authorized():
             return self.error(401, "invalid API key", "authentication_error")
         model = None

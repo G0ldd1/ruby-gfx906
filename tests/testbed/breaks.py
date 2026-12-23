@@ -17,11 +17,12 @@ SWITCHES = [   # name, setting, a check that must notice
     ("one call a reply unless asked for more", "G9_PARALLEL_DEFAULT=0", "responses.two-calls"),
 ]
 SOURCE = [     # name, file, text there, what it becomes, a check that must notice
-    ("a whole reply holds what another one left behind", "g9-server.cpp", "    StreamGuard guard;\n    guard.consumed_end = p.consumed;\n    guard.step(r.o.text",
-     "    static StreamGuard guard;\n    guard.consumed_end = p.consumed;\n    guard.step(r.o.text", "sessions.crowd"),
-    ("the fifth piece of a stream is lost", "g9-server.cpp", """    guard.consumed_end = p.consumed;
+    ("a whole reply holds what another one left behind", "g9-server.cpp", "    StreamGuard guard;\n    guard.consumed_end = p.consumed;\n    if (p.tools.active) {\n        p.tools.final(",
+     "    static StreamGuard guard;\n    guard.consumed_end = p.consumed;\n    if (p.tools.active) {\n        p.tools.final(", "sessions.crowd"),
+    ("the fifth piece of a stream is lost", "g9-server.cpp", """    }
     return gen_counted(eng, p.toks, p.g, [&](const std::string & text, bool final) {
-        for (auto & d : guard.step(text, final, p.parse)) if""", """    guard.consumed_end = p.consumed; int n = 0;
+        for (auto & d : guard.step(text, final, p.parse)) if""", """    }
+    int n = 0;
     return gen_counted(eng, p.toks, p.g, [&](const std::string & text, bool final) {
         for (auto & d : guard.step(text, final, p.parse)) if (++n != 5) if""", "chat.plain"),
     ("any x-api-key opens the server", "g9-server.cpp", 'same(rq.get_header_value("x-api-key"), api_key)', '!rq.get_header_value("x-api-key").empty()', "chat.no-key"),

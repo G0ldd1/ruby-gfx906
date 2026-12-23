@@ -1,6 +1,6 @@
 # Server API
 
-`g9-server` speaks four APIs on one port: OpenAI chat completions, OpenAI Responses, Ollama, and Anthropic Messages. All four go
+`g9-server` speaks five APIs on one port: OpenAI chat completions, OpenAI Responses, Ollama, Anthropic Messages, and Gemini. All go
 down the same path inside the server: the model's chat template, tool calls constrained by the tool-call grammar,
 thinking, images, and prefix reuse. A request gives the same reply whichever API it comes in through (the gate checks
 this at temperature 0).
@@ -12,11 +12,33 @@ Base URLs (default port 8080):
 | OpenAI | `http://HOST:8080/v1` |
 | Ollama | `http://HOST:8080` (in place of `http://localhost:11434`) |
 | Anthropic | `http://HOST:8080` (the SDK adds `/v1/messages`) |
+| Gemini | `http://HOST:8080` (the SDK adds `/v1beta/models/...`) |
 
 With `--api-key KEY`, every route except `/health` needs `Authorization: Bearer KEY` or `x-api-key: KEY`. A missing
-or wrong key gets 401 in the API's own error format.
+or wrong key gets 401 in the API's own error format. Gemini routes also take `x-goog-api-key: KEY`.
 
-The server runs one model. The `model` field of a request is not checked: any name reaches the loaded model.
+The server runs one model. The `model` field of a request is not checked: any name reaches the loaded model (Gemini puts the
+name in the path, where it must be the server's alias).
+
+## Optional features
+
+Off, or without effect, until you use them. Each page has an example.
+
+| Page | What it gives you | Turn it on | Through `ruby serve` |
+|---|---|---|---|
+| [Autocomplete in an editor](fim.md) | `/v1/completions` and Ollama `suffix`: code between two pieces of code | always there | yes |
+| [Gemini API](gemini.md) | Google's SDKs and clients | always there | yes |
+| [Several tool calls](tool-batches.md) | a reply's calls sent all together or not at all | `G9_TOOL_BATCH=1` | yes |
+| [Strict tool arguments](strict-tools.md) | calls that match their schema or are not sent | `G9_STRICT_TOOLS=1` | yes |
+| [Prompt cache by session](prompt-cache.md) | people who share a server never share a prompt cache | the `X-Ruby-Session` header | no |
+| [Responses history](responses-state.md) | `previous_response_id`: the server remembers the chat for 15 minutes | `G9_RESPONSES_STATE=1` | no |
+| [Responses over WebSocket](responses-websocket.md) | one open socket in place of many requests | `G9_RESPONSES_WS=1` | no |
+| [Responses compaction](responses-compaction.md) | old tool output cut down to excerpts | `G9_RESPONSES_COMPACT=1` | no |
+| [Runtime snapshots](native-runtime.md) | slots, cache and counters as JSON | an API key | no |
+| [Model list and loading](model-management-api.md) | which models there are and which are loaded | an API key; loading: `RUBY_MODEL_ADMIN=1` | yes |
+
+"No" means: start `g9-server` itself. `ruby serve` starts its model servers without a key, so it drops the three `G9_RESPONSES_*` switches
+for them and says so in its log.
 
 ## Endpoints
 
@@ -36,6 +58,9 @@ The server runs one model. The `model` field of a request is not checked: any na
 | `POST /api/show` | Ollama | details, context length, capabilities |
 | `GET /api/version` | Ollama | reports `0.13.0`, so clients that check the version accept the server |
 | `POST /v1/messages` | Anthropic | streamed (SSE events) or not |
+| `POST /v1/completions` | OpenAI | plain text completion, with `suffix` for [autocomplete](fim.md); streamed or not |
+| `GET /v1beta/models`, `POST /v1beta/models/NAME:generateContent`, `:streamGenerateContent`, `:countTokens` | Gemini | [the Gemini API](gemini.md) |
+| `GET /ruby/v1/...` | Ruby | [runtime snapshots](native-runtime.md) and [the model list](model-management-api.md), with an API key |
 | `GET /slots` | llama-server | what each slot is doing, for dashboards: prompt tokens read so far, tokens written |
 | `POST /v1/messages/count_tokens` | Anthropic | the prompt's token count, images included |
 
@@ -101,8 +126,8 @@ See [optional session history](responses-state.md) for authenticated storage, co
 | Field | Supported |
 |---|---|
 | `input`: a string, or a list of items | Messages (`user`, `assistant`, `system`, `developer`; `input_text`, `output_text` and `input_image` parts; `type` may be left out), `function_call`, `function_call_output` (a string or a list of parts), `reasoning`, `custom_tool_call`, `custom_tool_call_output`. Adjacent reasoning, assistant message and call items are one assistant turn, so a reply sent back renders the prompt it was written after and the prefix is reused. `input_file`, `item_reference` and other item types get 400. |
-| `instructions`, `system` / `developer` messages | The system prompt: `instructions`, then the `system` / `developer` messages that come before the first other item. Later directives retain their position and use the system role, as in the Qwen4 template. Templates restricted to a single leading system message may reject them. |
-| `tools`: `function` (the flat Responses shape), `custom`, `namespace` | A `custom` (freeform) tool is offered as a function with one string argument `input` and comes back as a `custom_tool_call`; its grammar is shown to the model, not enforced. A namespace's tools are offered as `namespace__name` and come back with `namespace` and `name`. OpenAI's own tools (`web_search`, `file_search`, `tool_search` and so on) are skipped and named in the server log. `strict` and `defer_loading` are ignored. |
+| `instructions`, `system` / `developer` messages | The system prompt: `instructions`, then the `system` / `developer` messages that come before the first other item. A later one keeps its place: as a system message where the model's template takes one there (Qwen4), else as a user message (Qwen3.5, Qwen3.8). |
+| `tools`: `function` (the flat Responses shape), `custom`, `namespace` | A `custom` (freeform) tool is offered as a function with one string argument `input` and comes back as a `custom_tool_call`; its grammar is shown to the model, not enforced. A namespace's tools are offered as `namespace__name` and come back with `namespace` and `name`. OpenAI's own tools (`web_search`, `file_search`, `tool_search` and so on) are skipped and named in the server log. `defer_loading` is ignored, and `strict` too unless [`G9_STRICT_TOOLS=1`](strict-tools.md). |
 | `tool_choice` (`auto`, `none`, `required`, or `{"type": "function", "name": ...}`), `parallel_tool_calls` | As on `/v1/chat/completions`. A `tool_choice` naming a skipped tool, or `allowed_tools`, gets 400. |
 | `max_output_tokens`, `temperature`, `top_p` | Yes. Without `max_output_tokens` a reply can use the rest of the context (Codex has no setting for it), not the 8192 tokens of `/v1/chat/completions`. |
 | `reasoning.effort` | The `reasoning_effort` of `/v1/chat/completions` (`none`: thinking off). `reasoning.summary` is ignored: there are no summaries. |
@@ -117,11 +142,10 @@ See [optional session history](responses-state.md) for authenticated storage, co
   back, and the server reads it as earlier reasoning.
 - `status` is `completed`, `incomplete` (cut by the token limit: `incomplete_details.reason` is `max_output_tokens`, and
   the cut item has `status: "incomplete"`) or `failed` (streams only, with `error`).
-- A custom `apply_patch` whose grammar includes the Codex begin and end markers must include both markers and a file operation.
-  The envelope check runs before emitting patch input. It does not validate hunks, paths or arbitrary grammar rules.
-  A client disconnect stops further output, including tool completion events.
+- The text of a custom tool (a Codex patch) is passed on as the model wrote it. Codex checks it and tells the model what is wrong.
 - A call cut by the token limit or one that cannot be read to its end never gets its `done` events in a stream, so a
-  client that runs calls as they finish does not run it.
+  client that runs calls as they finish does not run it. If whole calls came before it, the reply ends as `completed` with those;
+  if not, as `incomplete` or `failed`.
 - `usage.input_tokens` is the whole prompt; `input_tokens_details.cached_tokens` counts the prefix reused from the last
   request. With no reasoning item, `output_tokens_details.reasoning_tokens` is zero. With reasoning, the separate count is unavailable and the detail object is omitted.
 - Errors: as `/v1/chat/completions`, a too long prompt included (`code: "context_length_exceeded"`).
@@ -140,7 +164,7 @@ See [optional session history](responses-state.md) for authenticated storage, co
 | `stream` (default `true`) | NDJSON lines; the last has `done: true`, `done_reason`, and the counts and durations |
 | `system`, `prompt`, `images`, `raw` (generate) | a system turn and a user turn; `raw` tokenizes the prompt as is |
 | `options.num_ctx`, `keep_alive`, `context`, `template` | ignored (the context is the server's `--ctx`) |
-| `suffix` | 400 (no fill-in-the-middle) |
+| `suffix` (generate) | [code between `prompt` and `suffix`](fim.md), where the model's vocabulary has the tokens for it; else 400 |
 
 Replies: `message.content`, `message.thinking` (the reasoning), `message.tool_calls` with `arguments` as an object.
 A streamed tool call arrives whole, in one line before the final one, as Ollama sends it. `/api/generate` with no
@@ -170,10 +194,11 @@ Not supported (501 with `{"error": ...}`): `/api/pull`, `/api/push`, `/api/creat
 - Errors: `{"type": "error", "error": {"type": "invalid_request_error", "message"}}` (also `authentication_error`,
   `not_found_error`, `api_error`). A streamed reply that fails ends with an `error` event.
 
-## Limits shared by all four
+## Limits shared by all
 
 - One model per server. A multi-model setup runs one server per model behind a router.
 - A tool call the model writes so that it cannot be read to its end is never handed out as a call. Not streamed, it
   comes back as text. Streamed, the reply ends with an error (OpenAI: an `error` chunk, on `/v1/responses` a
-  `response.failed` event; Ollama: an `{"error"}` line; Anthropic: an `error` event).
+  `response.failed` event unless whole calls came before it; Ollama: an `{"error"}` line; Anthropic: an `error` event).
+- A request body nested deeper than 512 levels is a 400.
 - Images need `--mmproj` and arrive as base64. Remote URLs are not fetched.

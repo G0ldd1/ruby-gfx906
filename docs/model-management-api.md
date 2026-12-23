@@ -18,6 +18,8 @@ The inventory returns `schema_version: 1`, a `data` array, and the server's `lif
 
 ## Admit an existing local model
 
+Off by default. The admin key does not protect the older `POST /ruby/load` and `POST /ruby/unload`, nor loading by a chat request: those need only the normal key. If several people hold that key, any of them can load and unload models.
+
 On the router only, set `RUBY_MODEL_ADMIN=1` and a nonempty `RUBY_MODEL_ADMIN_KEY` distinct from the normal API key at startup. Both credentials are required for a lifecycle request. Supply the admin credential only in `X-Ruby-Model-Admin-Key`. No body or query parameters are accepted.
 
 ```sh

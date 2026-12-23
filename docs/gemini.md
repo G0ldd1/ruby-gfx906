@@ -1,4 +1,14 @@
-# Gemini REST subset on Ruby
+# Gemini API
+
+For clients that only speak Google's Gemini API. Nothing to switch on. Google's SDKs need the base URL and any model your server has:
+
+```python
+from google import genai
+client = genai.Client(api_key="RUBY_KEY", http_options={"base_url": "http://127.0.0.1:8080"})
+print(client.models.generate_content(model="ruby", contents="What is 2+2?").text)
+```
+
+It works through `ruby serve` too: the model name in the path picks the model.
 
 Use a single URL-safe server alias such as `ruby`. Discovery returns one loaded
 model. Input and output share the advertised context window. Ruby uses its
@@ -54,14 +64,17 @@ Echo the call's `id` inside `functionResponse` when supplied. Without IDs,
 reply in call order for repeated names. Supply every result. AUTO, NONE and
 ANY are supported with compatible templates. ANY can restrict
 `allowedFunctionNames` and needs an enforced tool grammar. No partial or
-budget-interrupted calls are emitted as executable objects.
+budget-interrupted calls are emitted as executable objects. VALIDATED counts as AUTO.
 
 ## Boundaries
 
 - One text candidate. Sampling supports temperature, topP, topK, seed,
   maxOutputTokens, stopSequences, presencePenalty and frequencyPenalty.
-  Optional thinkingBudget 0 disables thinking where supported. JSON output
-  uses Ruby's existing JSON grammar with a subset of object and array schemas.
+  thinkingBudget 0 turns thinking off, a positive one limits it as on the
+  [other APIs](clients.md#thinking-budgets), and thinkingLevel is the `reasoning_effort`. JSON output
+  uses Ruby's JSON grammar. `parametersJsonSchema` and `responseJsonSchema` pass as they are.
+- Fields that cannot change the answer are ignored: safetySettings, labels,
+  includeThoughts, thought parts and signatures, propertyOrdering, mediaResolution.
 - SSE uses JSON `data:` events separated by blank lines. Ignore keepalive
   comments. Append text deltas. The final event carries complete function
   calls, STOP or MAX_TOKENS and usageMetadata. EOF ends the stream.
@@ -69,7 +82,7 @@ budget-interrupted calls are emitted as executable objects.
   reasoning. No thought text or signatures are supplied.
 - HTTP errors use `error.code`, `error.status` and `error.message`. Check for
   an error object in the stream after HTTP headers have been sent. Unsupported
-  features include hosted tools, safetySettings, cachedContent, audio, video,
+  features (a 400) include hosted tools such as Google Search, cachedContent, audio, video,
   image output, persistent sessions and multiple candidates.
 - Model-free cases run with g9-api-test. For an already running text server
   with the combined test runner, opt in with
