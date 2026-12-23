@@ -85,8 +85,8 @@ static __device__ __forceinline__ float q4_r11_q45(const uint32_t * w, const int
     return d * sd - dmin * sm;
 }
 
-template <int b>
-static __device__ __forceinline__ float q4_r11_q6(const uint32_t * w, const int * y, const int * sum16) {
+template <int b, bool Accumulate = false>
+static __device__ __forceinline__ float q4_r11_q6(const uint32_t * w, const int * y, const int * sum16, float acc = 0.0f) {
     const uint32_t * p = w + 53 * b;
     const float d = q8_h2f((w[52] >> (16 * b)) & 0xffffu);
     float sf = 0.0f;
@@ -105,7 +105,8 @@ static __device__ __forceinline__ float q4_r11_q6(const uint32_t * w, const int 
             sf += d8 * (float) ((dot - 32 * sum16[2 * ib + h]) * sc);
         }
     }
-    return d * sf;
+    if constexpr (Accumulate) return fmaf(sf, d, acc); // R17 ISA: v_fma_mix_f32 on both halves
+    else return d * sf;
 }
 
 // Stream a single column. Use R3/R9's ordinary loads across adjacent tokens.
@@ -125,9 +126,11 @@ static __device__ __forceinline__ void q4_r11_sb(const uint8_t * sb, int lane, c
     } else a += q4_r11_q45<T>(w, y, sums);
 }
 
+#include "qwen4_r19_ffn.inc"
+
 // One column keeps k_q4_gu's (8, 9) grid and q4_yload. R9 has the
 // shared row first and columns adjacent in its (nt, 9, 8) grid.
-template <ggml_type T, bool Cached>
+template <ggml_type T, bool Cached, bool Compact>
 __global__ void __launch_bounds__(512) k_q4_r11_gu(const uint8_t * __restrict__ Wg, const uint8_t * __restrict__ Wu,
         size_t mat_bytes, size_t rg_bytes, const int * __restrict__ ids, const block_q8_1 * __restrict__ y,
         const uint8_t * __restrict__ Sg, const uint8_t * __restrict__ Su, size_t srg_bytes,
@@ -166,7 +169,29 @@ __global__ void __launch_bounds__(512) k_q4_r11_gu(const uint8_t * __restrict__ 
 
     float ag = 0.0f, au = 0.0f;
     int up_wave = wave;
-    if (shared) {
+    if constexpr (Compact) {
+        // Loop gate then up, except where R9 assigns them to different waves.
+        const bool split = Cached && G == 2 && !shared;
+        if (split) up_wave = wave ^ 4;
+        if (shared || split || wave < 8 / G) {
+#pragma unroll 1
+            for (int pass = 0; pass < (split ? 1 : 2); ++pass) {
+                const bool up = split ? wave >= 4 : pass != 0;
+                float a = 0.0f;
+                if (shared) {
+                    const uint8_t * base = (up ? Su : Sg) + (size_t) r * srg_bytes;
+                    a = q4_r19_shared<Cached, Q4_E / 64, 8>(base, lane, yi, wave);
+                } else {
+                    const int sb = wave % (8 / G);
+                    const size_t off = (size_t) e * mat_bytes + (size_t) r * rg_bytes + (size_t) sb * W * 256;
+                    const int * sy = G == 2 ? ys16 + sb * 32 : ysum + sb * 8;
+                    q4_r19_sb<T, Cached>((up ? Wu : Wg) + off, lane, yi + sb * 8 * G * 9, sy, a);
+                }
+                if (up) au = a;
+                else ag = a;
+            }
+        }
+    } else if (shared) {
 #pragma unroll 2
         for (int sb = wave; sb < Q4_E / 64; sb += 8) {
             const size_t off = (size_t) r * srg_bytes + (size_t) sb * 17 * 256;
@@ -207,7 +232,7 @@ __global__ void __launch_bounds__(512) k_q4_r11_gu(const uint8_t * __restrict__ 
 
 // One column stages the nine rows linearly as in k_q4_down. R3 uses
 // (nt, 32) and lets each wave stage its own 16 q8_1 blocks.
-template <ggml_type T, bool Cached, bool Stage = false>
+template <ggml_type T, bool Cached, bool Compact, bool Stage = false>
 __global__ void __launch_bounds__(576) k_q4_r11_down(const uint8_t * __restrict__ Wd, size_t mat_bytes, size_t rg_bytes,
         const int * __restrict__ ids, const float * __restrict__ wts, const float * __restrict__ sg,
         const block_q8_1 * __restrict__ hq, const uint8_t * __restrict__ Sd, size_t srg_bytes,
@@ -255,7 +280,18 @@ __global__ void __launch_bounds__(576) k_q4_r11_down(const uint8_t * __restrict_
     }
     __syncthreads();
     float a = 0.0f;
-    if (k < 8) {
+    if constexpr (Compact) {
+        if (k < 8) {
+            const uint8_t * base = Wd + (size_t) e * mat_bytes + (size_t) r * rg_bytes;
+#pragma unroll 1
+            for (int sb = 0; sb < 2 / G; ++sb) {
+                const int i = sb * 8 * G;
+                q4_r19_sb<T, Cached>(base + (size_t) sb * W * 256, lane, yb + i * 9, sums[k] + i * G, a);
+            }
+        } else {
+            a = q4_r19_shared<Cached, 512 / 64, 1>(Sd + (size_t) r * srg_bytes, lane, yb, 0);
+        }
+    } else if (k < 8) {
         const uint8_t * base = Wd + (size_t) e * mat_bytes + (size_t) r * rg_bytes;
 #pragma unroll
         for (int sb = 0; sb < 2 / G; ++sb) {
@@ -280,23 +316,32 @@ __global__ void __launch_bounds__(576) k_q4_r11_down(const uint8_t * __restrict_
     }
 }
 
-template <bool Cached>
+template <bool Cached, bool Compact>
 static void q4_r11_moe(int nt, const DevMat & Wg, const DevMat & Wu, const DevMat & Wd, const DevMat & Sg,
         const DevMat & Su, const DevMat & Sd, const int * ids, const float * wts, const float * sg, const block_q8_1 * y,
         block_q8_1 * hq, block_q8_1 * shq, float * out, hipStream_t st) {
-    auto * gu = Wg.L.type == GGML_TYPE_Q4_K ? k_q4_r11_gu<GGML_TYPE_Q4_K, Cached> :
-                Wg.L.type == GGML_TYPE_Q5_K ? k_q4_r11_gu<GGML_TYPE_Q5_K, Cached> : k_q4_r11_gu<GGML_TYPE_Q6_K, Cached>;
-    auto * dn = Wd.L.type == GGML_TYPE_Q5_K ? k_q4_r11_down<GGML_TYPE_Q5_K, Cached> : k_q4_r11_down<GGML_TYPE_Q6_K, Cached>;
+    auto * gu = Wg.L.type == GGML_TYPE_Q4_K ? k_q4_r11_gu<GGML_TYPE_Q4_K, Cached, Compact> :
+                Wg.L.type == GGML_TYPE_Q5_K ? k_q4_r11_gu<GGML_TYPE_Q5_K, Cached, Compact> : k_q4_r11_gu<GGML_TYPE_Q6_K, Cached, Compact>;
+    auto * dn = Wd.L.type == GGML_TYPE_Q5_K ? k_q4_r11_down<GGML_TYPE_Q5_K, Cached, false> : k_q4_r11_down<GGML_TYPE_Q6_K, Cached, false>;   // rolled loops lose here
     const dim3 gg = Cached ? dim3(nt, 9, 512 / 64) : dim3(512 / 64, 9);
     const dim3 gd = Cached ? dim3(nt, Q4_E / 64) : dim3(Q4_E / 64, 1);
     if constexpr (Cached) {
         static const bool stage = getenv("G9_R12_DOWN") && !strcmp(getenv("G9_R12_DOWN"), "1");
         if (stage && nt >= 2 && nt <= 5)
-            dn = Wd.L.type == GGML_TYPE_Q5_K ? k_q4_r11_down<GGML_TYPE_Q5_K, true, true> :
-                                               k_q4_r11_down<GGML_TYPE_Q6_K, true, true>;
+            dn = Wd.L.type == GGML_TYPE_Q5_K ? k_q4_r11_down<GGML_TYPE_Q5_K, true, false, true> :
+                                               k_q4_r11_down<GGML_TYPE_Q6_K, true, false, true>;
     }
     // G9_R12_Q6_GU is dormant: Q6_K gate/up stays on the 2.2.1 stock expert path.
-    gu<<<gg, 512, 0, st>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, y,
+    // Only the measured cached grids. One 512-thread group is the
+    // minimum even at CAP=4. Only one of ysum / ys16 is live here.
+    size_t lds = 0;
+    if constexpr (Cached) {
+        if (Wg.L.type == GGML_TYPE_Q5_K && (nt == 2 || nt == 3))
+            lds = r19_lds(4, 512, 6656);
+        if (Wg.L.type == GGML_TYPE_Q6_K && ((nt >= 2 && nt <= 4) || nt == 6))
+            lds = r19_lds(24, 512, 6912);
+    }
+    gu<<<gg, 512, lds, st>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, y,
                             Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, hq, shq);
     dn<<<gd, 576, 0, st>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg, hq,
                             Sd.mat(0), Sd.L.rg_bytes, shq, out);

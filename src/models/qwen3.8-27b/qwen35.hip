@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "device.h"
+#include "r19.h"
 #include "upload.h"
 #include <hip/hip_fp16.h>
 #include <cmath>
@@ -43,6 +44,7 @@ static bool q4_opt(const char * name) {
 static const bool q4_r17_commit = q4_opt("G9_R17_COMMIT");
 static const bool q4_r17_attn = q4_opt("G9_R17_ATTN");
 static const bool q4_r17_kv = q4_opt("G9_R17_KV");
+static bool r19_ic() { static const bool on = q4_opt("G9_R19_IC"); return on; }
 
 struct block_q8_1 { __half2 ds; int8_t qs[32]; };   // ggml q8_1 (36 bytes)
 static_assert(sizeof(block_q8_1) == 36, "q8_1");
@@ -756,12 +758,16 @@ __global__ void __launch_bounds__(512) k_gdn_head_nb(int nt, const block_q8_1 * 
 //   qs / ks [nt][Hk][SV] (normalised q, k), vs [nt][H][SV], gs [nt][H][2] (g, beta), so [nt][H][SV] (scaled output)
 // pre: block (h, tk) runs steps 1-3 of k_gdn_head_n for token tk (the conv window comes from qkv rows tk - KC + 1 ..
 // tk, or the stored window before row 0); block (h, nt - 1) also writes the new window to sout.
-template <int SV, int BF>
+template <int SV, int BF, bool Verify4 = false>
 __global__ void __launch_bounds__(512) k_gdn_pf_pre(int nt, const block_q8_1 * __restrict__ xq, const float * __restrict__ xf,
         const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt,
         const float * __restrict__ sa, const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin,
         const float * __restrict__ cw, int KC, int key_dim, float * __restrict__ qs, float * __restrict__ ks, float * __restrict__ vs,
         float * __restrict__ gs, int Hk, int H, float eps, float * __restrict__ sout, int64_t qst = 0) {   // qst: floats between qkv rows (0: conv_dim); sout null: the window is not saved
+    if constexpr (Verify4) {
+        // Qwen4 Q8 verify only. No window commit or dynamic win[8].
+        KC = 4; Hk = 16; H = 32; key_dim = 2048; nbE = 64; sout = nullptr;
+    }
     if (qst == 0) qst = conv_dim;
     __shared__ float sq[SV], sk[SV], red[16];
     const int t = threadIdx.x, h = blockIdx.x, tk = blockIdx.y, hk = h % Hk, wv = t / 64;
@@ -3230,7 +3236,10 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     if (r8 && idx_on_) {
         const Q4R8Index ix{kidx_.as<float>(), ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")),
                            ip_[il].as<__half>(), q4_pool_pos_.as<int>(), pbase, pos_off_};
-        k_q4_r8_prep<<<dim3(c.n_head + c.n_head_kv + 1, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
+        const bool text = !img_pos_ && !ix.pool_pos && pos4[0] == pos4[1] && pos4[0] == pos4[2] && pos4[0] == pos4[3];
+        auto * prep = r19_ic() && text && !kvq8_ && rp.n_dims <= 128 ? k_q4_r19_prep : k_q4_r8_prep;
+        const size_t sm = r19_lds(nt == 2 ? 24 : nt == 5 ? 16 : 0, hd, 0, (hd + 8) * 4);
+        prep<<<dim3(c.n_head + c.n_head_kv + 1, nt), hd, sm, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
             Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), kc, vc,
             c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kvq8_ ? 1 : 0, img_pos_, ix);
         if (q4_attn(il, pos4, nt, pbase, true)) return;   // selected attention sees the new pools and KV rows
@@ -3294,8 +3303,10 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     } else {   // chunks of a multiple of 32 keys, at most 256 of them
         const int CH = 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch()), nch = (n_kv + CH - 1) / CH;
         const dim3 gr(c.n_head_kv, nch);
+        // k_attn_split<8>: qs[8][256], sc[8][32], cr[8], ml[8][2].
+        const int cap = c.n_head_kv == 2 && c.n_head == 16 ? (nch == 8 ? 8 : nch == 3 ? 4 : 0) : 0;
 #define G9_AS(G) if (kvq8_) k_attn_split_q8<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head); \
-                 else k_attn_split<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head)
+                 else k_attn_split<G><<<gr, 256, r19_lds(cap, 256, 9312), st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head)
         if (a2) {
             if (kvq8_) k_attn_split2<6, true, 1, 1><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head);
             else k_attn_split2<6, false, 1, 1><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head);
@@ -3630,6 +3641,8 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C, const float *
         float * ks = g, * vs = g + NM * Hk * SV, * gs = g + NM * (Hk * SV + H * SV), * qs = gpf_.as<float>(), * so = qs + (size_t) nt * c.key_dim();
         if (rs_gdn_ver2(il, nt, qkvs, qst, ks, vs, gs, zp, zst)) return;   // rs_gdn.inc (G9_RS_GDN=1)
         auto * pre = (ff32 ? k_gdn_pf_pre<128, 2> : fbf ? k_gdn_pf_pre<128, 1> : k_gdn_pf_pre<128, 0>);
+        if (r19_ic() && c.qwen4 && fq8 && E == 2048 && Hk == 16 && H == 32 && c.ssm_conv == 4)
+            pre = k_gdn_pf_pre<128, 0, true>;
         pre<<<dim3(H, nt), 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
             Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (n_past_ & 1) * half,
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), qs, ks, vs, gs, Hk, H, c.eps, nullptr, qst);
@@ -4327,6 +4340,8 @@ void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, f
     if (m > 4096 * 4) throw std::runtime_error("qwen35: top-k pass 2 too large");
     float * cv = tkv_.as<float>(); int * ci = (int *) tki_.p;
     // all rows in one launch a pass; pass 2 writes after the rows' candidates (rows x K <= 512: the buffers hold 512 a block + 512)
+    // Only the final 1-block pass benefits. rv[16], ri[16], win are fixed LDS.
+    const size_t top_sm = r19_lds(nrows == 1 && n == 248320 ? 12 : 0, 1024, 132);
     k_topk<4><<<dim3(nb, nrows), 1024, 0, st_>>>(src, stride, nullptr, n, K, cv, ci, m);
     float * fv = cv + (size_t) nrows * m; int * fi = ci + (size_t) nrows * m;
     // Each final winner is stored once. For greedy/verify and draft
@@ -4335,7 +4350,7 @@ void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, f
     // Graph and batched queues use different buffers and keep their copies.
     const bool direct = tk_mapped_ && host == tk_host_ && K <= 2;
     if (direct) { fv = tk_mapped_; fi = (int *) (tk_mapped_ + 512); }
-    if (m <= 4096) k_topk<4><<<dim3(1, nrows), 1024, 0, st_>>>(cv, m, ci, m, K, fv, fi, K);
+    if (m <= 4096) k_topk<4><<<dim3(1, nrows), 1024, top_sm, st_>>>(cv, m, ci, m, K, fv, fi, K);
     else k_topk<16><<<dim3(1, nrows), 1024, 0, st_>>>(cv, m, ci, m, K, fv, fi, K);
     if (direct) return;
     G9_CK(hipMemcpyAsync(host, fv, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));
