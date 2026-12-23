@@ -3605,6 +3605,7 @@ int main(int argc, char ** argv) {
             gl::ParseOptions po;
             po.tools = tools.empty() ? json() : tools;
             po.parallel_tool_calls = body.value("parallel_tool_calls", true);
+            p.calls.parallel = po.parallel_tool_calls;
             po.prefilled_recipient = rd.prefilled_recipient;
             auto to_msg = [](const gl::Msg & m) {
                 common_chat_msg c;
@@ -3652,6 +3653,7 @@ int main(int argc, char ** argv) {
         const bool par_def = par_tmpl && common_chat_templates_get_caps(tx.templates()).value("supports_parallel_tool_calls", false);
         in.parallel_tool_calls = body.contains("parallel_tool_calls") && !body["parallel_tool_calls"].is_null()
                                      ? body["parallel_tool_calls"].get<bool>() : par_def;
+        p.calls.parallel = in.parallel_tool_calls;
         in.add_generation_prompt = true;
         in.use_jinja = true;
         in.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
@@ -3891,6 +3893,7 @@ int main(int argc, char ** argv) {
         g9api::ParallelCalls calls;
         calls.prepare(oai, original, names);
         Prep p = prepare(std::move(oai));
+        calls.parallel = p.calls.parallel;   // same effective default as the selected parser/grammar
         p.calls = std::move(calls);
         return p;
     };

@@ -21,6 +21,9 @@
           "parallel: out-of-order results follow original calls, including custom namespace");
     auto invalid = [](json b) { return throws([&] { ParallelCalls{}.prepare(b); }); };
     auto bad = reversed;
+    bad["parallel_tool_calls"] = "false";
+    CHECK(invalid(bad), "parallel: flags are booleans");
+    bad = reversed;
     bad["messages"][3]["tool_call_id"] = "old2";
     CHECK(invalid(bad), "parallel: repeated output");
     bad = reversed;
@@ -46,6 +49,9 @@
     reply.tool_calls = {{"files__read", "{}", ""}, {"files__note", R"({"input":"ok"})", "fixed"}};
     int gen = 0;
     auto id = [&]() -> std::string { return ++gen == 1 ? "old" : gen == 2 ? "fixed" : "fresh"; };
+    auto unnamed = reply;
+    unnamed.tool_calls.back().name = "other__note";
+    CHECK(throws([&] { policy.finish(unnamed, "stop", id); }), "parallel: namespace cannot change");
     auto serial = reversed;
     serial["parallel_tool_calls"] = false;
     ParallelCalls one;
