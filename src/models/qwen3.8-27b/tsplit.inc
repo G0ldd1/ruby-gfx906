@@ -258,16 +258,6 @@ struct TsGroup {
     TsGroup(int a, int b) : comm(a, b) {}
 };
 
-// the row split's config of a rank: half the attention and GDN heads (each with its own KV rows and state), the rest whole
-static QwenConfig rs_config(const QwenConfig & c0) {
-    QwenConfig c = c0;
-    for (int * v : {&c.n_head, &c.n_head_kv, &c.ssm_k_heads, &c.ssm_v_heads, &c.ssm_inner}) {
-        if (*v % 2) throw std::runtime_error("row split: an odd head count");
-        *v /= 2;
-    }
-    return c;
-}
-
 // the half-width config of a rank; throws when a dimension does not halve
 static QwenConfig ts_config(const QwenConfig & c0) {
     QwenConfig c = c0;

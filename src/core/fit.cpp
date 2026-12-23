@@ -121,14 +121,46 @@ size_t fit_extra = 0;
 int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
                  int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {
     const char * sp = getenv("G9_SPLIT");
-    if (!sp || !*sp || (getenv("G9_TSPLIT") && *getenv("G9_TSPLIT")))
-    {
+    const char * ts = getenv("G9_TSPLIT");
+    if (const char * rs = getenv("G9_RSPLIT"); rs && *rs) {
+        if ((sp && *sp) || (ts && *ts)) throw std::runtime_error("G9_RSPLIT excludes G9_SPLIT and G9_TSPLIT");
+        int a = -1, b = -1, nd = 0;
+        G9_CK(hipGetDeviceCount(&nd));
+        if (sscanf(rs, "%d,%d", &a, &b) != 2 || a == b || a < 0 || b < 0 || a >= nd || b >= nd)
+            throw std::runtime_error("G9_RSPLIT requires two distinct visible cards");
+
+        // Both ranks hold every slot. Use the loader's head counts for KV, GDN and scratch.
+        // The QSA indexer keys and scores depend on idx_dim/pool, not the KV head count.
+        auto p = fit_qwen_est(f, rs_config(c), load_mtp, kv_q8, ckpt_per_slot, mtp_path, 0, c.n_layer, true);
+        p.weights += fit_extra;
+        // Retain conservative whole weights except for known cuts. Never deduct an unloaded head.
+        for (const auto & t : f.tensors()) {
+            const int il = t.name.rfind("blk.", 0) == 0 ? std::stoi(t.name.substr(4)) : -1;
+            if (il >= c.n_layer && (!load_mtp || !mtp_path.empty())) continue;
+            if (t.name == "output.weight" || (!c.moe && il >= 0 && t.n_dims == 2 && t.name.find(".ffn_") != std::string::npos) ||
+                (il >= 0 && il < c.n_layer && t.name.find("_exps.weight") != std::string::npos))
+                p.weights -= mat_bytes(t) / 2;
+        }
+        int prev = -1;
+        G9_CK(hipGetDevice(&prev));
+        try {
+            for (int dev : {a, b}) {
+                G9_CK(hipSetDevice(dev));
+                const size_t avail = device_free_bytes(), total = device_total_bytes();
+                fprintf(stderr, "fit: row split card %d: need %zu bytes at ctx %d, %zu free of %zu\n",
+                        dev, p.need(n_ctx, n_slots), n_ctx, avail, total);
+                if (dev == a || avail < p.free) { p.free = avail; p.total = total; }
+            }
+        } catch (...) {
+            G9_CK(hipSetDevice(prev));
+            throw;
+        }
+        G9_CK(hipSetDevice(prev));
+        return fit_ctx(p, n_ctx, ctx_given, n_slots, model_path);
+    }
+    if (!sp || !*sp || (ts && *ts)) {
         auto p = fit_qwen(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path);
         p.weights += fit_extra;
-        if (const char * rs = getenv("G9_RSPLIT"); rs && *rs)   // row split: each card holds half the rows of the trunk's routed experts and of the head
-            for (auto & t : f.tensors())
-                if (t.name == "output.weight" || (!c.moe && t.n_dims == 2 && t.name.rfind("blk.", 0) == 0 && t.name.find(".ffn_") != std::string::npos) || (t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) < c.n_layer && t.name.find("_exps.weight") != std::string::npos))
-                    p.weights -= mat_bytes(t) / 2;
         return fit_ctx(p, n_ctx, ctx_given, n_slots, model_path);
     }
     // layer split: layers [0, K) on card far, the rest and the head on card home. Checkpoints are kept in host RAM

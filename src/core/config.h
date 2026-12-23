@@ -65,6 +65,9 @@ struct QwenConfig {
     size_t moe_token_bytes() const;   // MoE scratch a token: router logits, ids / weights / shared gate, shared expert out
 };
 
+// Shared by the row-split loader and pre-load memory planner. Indexer dimensions stay whole.
+QwenConfig rs_config(const QwenConfig & c);
+
 // Inkling 2 Mini, arch "inkling2" (num_loops/loop.core_*) or "inkling2_loop" (loop.count/start/end/varying).
 // Blocks are stored once; blocks [loop_start, loop_end) run loop_count times. Per-block arrays are normalised to n_block.
 struct InklingConfig {

@@ -17,6 +17,16 @@ static void need2(bool c, const std::string & what) {
     if (load_checks()) need(c, what);
 }
 
+// the row split's config of a rank: half the attention and GDN heads (each with its own KV rows and state), the rest whole
+QwenConfig rs_config(const QwenConfig & c0) {
+    QwenConfig c = c0;
+    for (int * v : {&c.n_head, &c.n_head_kv, &c.ssm_k_heads, &c.ssm_v_heads, &c.ssm_inner}) {
+        if (*v % 2) throw std::runtime_error("row split: an odd head count");
+        *v /= 2;
+    }
+    return c;
+}
+
 int QwenConfig::n_attn_layers() const {
     int n = 0;
     for (int i = 0; i < n_layer; ++i) n += !is_recr[i];
