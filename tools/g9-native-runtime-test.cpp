@@ -26,7 +26,8 @@ int main() {
             {"truncated", false}}), "slot rows expose only ordinal and occupancy");
     require(scheduler_json(2, slots, 3) == Json({{"slot_capacity", 2}, {"busy_slots", 1}, {"requests_inflight", 3}}),
             "scheduler reports observed busy slots independently of in-flight calls");
-    require(cache_json(counters) == Json({{"prompt_tokens_processed", 30}, {"prompt_tokens_reused", 17}}),
+    require(cache_json(counters, {{"keyed_hits", 2u}, {"namespaces", 1u}, {"session", "private-marker"}, {"evictions", "private-marker"}}) ==
+            Json({{"prompt_tokens_processed", 30}, {"prompt_tokens_reused", 17}, {"keyed_hits", 2}, {"namespaces", 1}}),
             "cache counts processed and reused tokens independently");
     const auto telemetry = telemetry_json(counters);
     require(telemetry.size() == 4 && telemetry.at("requests_inflight") == 3 &&
@@ -54,7 +55,7 @@ int main() {
     int reads = 0;
     const auto read = [&] {
         ++reads;
-        return cache_json(counters);
+        return cache_json(counters, Json::object());
     };
     httplib::Request request;
     httplib::Response denied;

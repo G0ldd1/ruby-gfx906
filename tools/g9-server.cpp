@@ -48,6 +48,7 @@
 #include "response_state_http.h"
 #include "response_turn.h"
 #include "g9-tool-guard.h"   // strict schemas and checked tool batches
+#include "g9-prompt-cache.h"
 #include "json-schema-to-grammar.h"
 #include "fit.h"
 #include "mtp_head.h"
@@ -89,6 +90,7 @@ struct ImgSpan {
     std::shared_ptr<const std::vector<float>> embd;
 };
 struct GenReq {
+    g9cache::Scope scope;
     SamplerParams sp;
     int max_tokens = 4096;
     int logprobs = -1;           // >= 0: record each generated token's log-probability and this many alternatives
@@ -577,6 +579,7 @@ public:
 private:
     bool budget_ = false;
     struct Slot {
+        g9cache::Scope scope;
         std::vector<int32_t> cur;                 // the tokens the slot's state holds (its n_past)
         std::unique_ptr<CheckpointStore> ck;
         std::shared_ptr<Job> job;                 // the request it runs, or none
@@ -692,7 +695,7 @@ private:
         pf_steps_ = pf_cols_ = 0; pf_dec_ = pf_pick_ = pf_emit_ = 0;
         publish(j, "", true);
         if (s >= 0 && s < (int) S_.size()) {
-            live_[s].n_prompt_cache.store((int) S.cur.size(), std::memory_order_relaxed);
+            live_[s].n_prompt_cache.store(S.scope ? 0 : (int) S.cur.size(), std::memory_order_relaxed);
             live_[s].processing.store(false, std::memory_order_release);
         }
         S.job.reset();
@@ -767,7 +770,7 @@ private:
         // ---- prefix reuse
         size_t L = 0;
         while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
-        if (sched_ && S.bl_ok && !S.pt.empty() && m.n_past() == (int) S.cur.size() && ((L == S.cur.size() && L < (size_t) N) || arch_)) {
+        if (sched_ && S.bl_ok && !S.pt.empty() && m.n_past() == (int) S.cur.size() && ((L == S.cur.size() && L < (size_t) N) || (arch_ && !S.scope))) {
             feed_pairs(s, 1, &m);   // the MTP head catches up with the reply; the h of the last token fed waits in hpend
             G9_CK(hipMemcpyAsync(m.hpend(), S.ph, (size_t) m.h_width() * 4, hipMemcpyDeviceToDevice, st));
             S.mtp_n = S.cur.size();
@@ -775,8 +778,8 @@ private:
         S.bl_ok = false; S.in_model = false; S.pt.clear();
         // chat resume: the request leaves the slot's conversation, whose rows past L are about to be rewritten
         std::unique_lock<std::mutex> al(arch_mu_, std::defer_lock);   // the reader and the decoding side share the archive
-        if (arch_) al.lock();
-        if (arch_ && L < S.cur.size()) archive(s, S, L, m);
+        if (arch_ && !S.scope) al.lock();
+        if (arch_ && !S.scope && L < S.cur.size()) archive(s, S, L, m);
         // restore a checkpoint when the state went past the shared prefix, covers all of T, is stale after an error, or
         // (MTP) the slot decoded plainly past mtp_n: its MTP KV has no rows for those tokens, so prefill them again
         const bool mtp_stale = mtp_d_ > 0 && L > S.mtp_n;
@@ -787,7 +790,7 @@ private:
         if (rewind) pre.assign(T.begin(), T.begin() + std::min<size_t>(mtp_stale ? std::min(L, S.mtp_n) : L, N - 1));
         // chat resume: a kept conversation that covers more of T than this slot can give
         bool resumed = false;
-        if (arch_ && j.r.imgs.empty()) {
+        if (arch_ && !S.scope && j.r.imgs.empty()) {
             ConvArchive::Ref ref;
             const size_t ak = arch_->find(T, (size_t) N - 1, ref);
             std::vector<StateRegion> rows;
@@ -821,7 +824,7 @@ private:
             L = rr;
         }
         out.n_reused = j.gen0 ? j.n_reused0 : (int) L;
-        if (ckpt_drop_past()) S.ck->drop_after(L);   // after archive() took what chat resume keeps of them
+        if (S.scope || ckpt_drop_past()) S.ck->drop_after(L);   // after archive() took what chat resume keeps of them
         S.dirty = true;   // until the prompt is read
         auto & ls = live_[s];
         ls.id_task.store(g_live_seq_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -1639,20 +1642,20 @@ private:
             }
             int best = -1; size_t bl = 0;
             const auto & T = q_.front()->T;
+            const auto & scope = q_.front()->r.scope;
             for (int s = 0; s < (int) S_.size(); ++s) {
                 if (S_[s].job) continue;
-                size_t L = 0;   // the tokens s would really reuse: its live state, else its longest checkpoint. A new chat that
-                const auto & c = S_[s].cur;   // shares only a system prompt reuses nothing anywhere: the least recently used slot
-                while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
-                if (L < c.size() || L >= T.size()) L = S_[s].ck->longest({T.begin(), T.begin() + std::min(L, T.size() - 1)});
+                const size_t L = g9cache::reusable(S_[s], scope, T);
                 if (best < 0 || L > bl || (L == bl && S_[s].used < S_[best].used)) { best = s; bl = L; }
             }
             if (best < 0) break;
             Slot & S = S_[best];
+            g9cache::assign(S, scope);
             S.need = T.size() - bl;
             if (S.need >= 4096) {   // a long read: where the prompt stops being one of the chats the slots hold
                 size_t at = 0; int w = -1;
                 for (int s = 0; s < (int) S_.size(); ++s) {
+                    if (S_[s].scope != scope) continue;
                     if (s == rd_slot_ && rd_skip_) continue;   // the reader thread may be assigning its cur
                     const auto & c = S_[s].cur; size_t L = 0;
                     while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
@@ -2075,12 +2078,14 @@ public:
         int c;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            c = route(T);
+            c = r.scope ? int(r.scope->card % C_.size()) : route(T);
             ++C_[c].run;
-            auto & h = C_[c].hist;   // an earlier turn of this conversation is replaced
-            for (size_t i = 0; i < h.size();) if (extends(T, h[i])) h.erase(h.begin() + i); else ++i;
-            h.push_back(T);
-            while ((int) h.size() > std::max(1, per_)) h.pop_front();
+            if (!r.scope) {
+                auto & h = C_[c].hist;   // an earlier turn of this conversation is replaced
+                for (size_t i = 0; i < h.size();) if (extends(T, h[i])) h.erase(h.begin() + i); else ++i;
+                h.push_back(T);
+                while ((int) h.size() > std::max(1, per_)) h.pop_front();
+            }
         }
         struct Done { Cards & o; int c; ~Done() { std::lock_guard<std::mutex> lk(o.mu_); --o.C_[c].run; } } done{*this, c};
         return C_[c].e->generate(T, r, on_text);
@@ -2994,6 +2999,18 @@ struct Metrics {
     std::atomic<int> inflight{0};
 };
 static Metrics g_met;
+static g9cache::Registry prompt_cache;   // one immutable model/configuration per server process
+static uint64_t keyed_requests = 0, keyed_hits = 0, keyed_reused = 0;   // guarded by g_met.mu
+
+static json cache_snapshot() {   // GET /ruby/v1/cache: the session counters. No keys, sessions or per-request numbers
+    json j = prompt_cache.snapshot();
+    std::lock_guard<std::mutex> lock(g_met.mu);
+    j["keyed_requests"] = keyed_requests;
+    j["keyed_hits"] = keyed_hits;
+    j["keyed_tokens_reused"] = keyed_reused;
+    return j;
+}
+
 static GenOut gen_counted(GenEngine & eng, const std::vector<int32_t> & T, const GenReq & r,
                           const std::function<bool(const std::string &, bool)> & on_text) {
     struct In { In() { ++g_met.inflight; } ~In() { --g_met.inflight; } } in;
@@ -3001,6 +3018,11 @@ static GenOut gen_counted(GenEngine & eng, const std::vector<int32_t> & T, const
         GenOut o = eng.generate(T, r, on_text);
         std::lock_guard<std::mutex> lk(g_met.mu);
         ++g_met.req_ok; g_met.n_prompt += o.n_prompt - o.n_reused; g_met.n_reused += o.n_reused; g_met.n_gen += o.n_gen;
+        if (r.scope && r.scope->keyed) {
+            ++keyed_requests;
+            keyed_hits += o.n_reused > 0;
+            keyed_reused += o.n_reused;
+        }
         g_met.t_prompt += o.t_prompt; g_met.t_gen += o.t_gen;
         return o;
     } catch (...) { std::lock_guard<std::mutex> lk(g_met.mu); ++g_met.req_err; throw; }
@@ -3433,7 +3455,7 @@ int main(int argc, char ** argv) {
         std::lock_guard<std::mutex> lk(g_met.mu);
         return g9native::Counters{g_met.n_prompt, g_met.n_reused, g_met.req_ok, g_met.req_err, g_met.n_gen,
                                   g_met.inflight.load(std::memory_order_relaxed)};
-    }, [] { return g_met.inflight.load(std::memory_order_relaxed); });
+    }, [] { return g_met.inflight.load(std::memory_order_relaxed); }, cache_snapshot);
     rag.routes(svr);   // /v1/embeddings, /v1/rerank: 501 "not enabled" without --embed / --rerank
     // unknown paths: 404 in the path's API format
     svr.set_error_handler([&](const httplib::Request & rq, httplib::Response & res) {
@@ -3948,18 +3970,31 @@ int main(int argc, char ** argv) {
                         "application/json");
     };
 
+    // A turn that will generate: prepared, then bound to its session's prompt cache once it is known to fit. Token counts use
+    // prepare() and never bind or reset.
+    auto prepare_cached = [&](const httplib::Request & rq, json b, const OpenAITools & tools) {
+        const auto req = g9cache::validate(b, rq.get_header_value_count("X-Ruby-Session"),
+            rq.get_header_value("X-Ruby-Session"), !api_key.empty(), arch == Arch::QWEN35);
+        Prep p = prepare(std::move(b), &tools);
+        if (!req.session.empty() && !p.g.imgs.empty()) throw std::invalid_argument("session prompt caching supports text only");
+        if (!too_long(p)) p.g.scope = prompt_cache.bind(req);
+        return p;
+    };
+
     // ======================================================== OpenAI: POST /v1/chat/completions
     svr.Post("/v1/chat/completions", [&](const httplib::Request & rq, httplib::Response & res) {
         json body;
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         Prep p;
         static const OpenAITools chat;
-        try { p = prepare(body, &chat); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        try { p = prepare_cached(rq, body, chat); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p); return; }
         const std::string id = rand_id("chatcmpl-");
         const int64_t created = time(nullptr);
-        auto usage = [](const GenOut & o) {
-            return json{{"prompt_tokens", o.n_prompt}, {"completion_tokens", o.n_gen}, {"total_tokens", o.n_prompt + o.n_gen}};
+        auto usage = [scoped = bool(p.g.scope)](const GenOut & o) {
+            json u{{"prompt_tokens", o.n_prompt}, {"completion_tokens", o.n_gen}, {"total_tokens", o.n_prompt + o.n_gen}};
+            if (scoped) u["prompt_tokens_details"] = {{"cached_tokens", o.n_reused}};
+            return u;
         };
         auto timings = [](const GenOut & o) {
             json t = {{"prompt_n", o.n_prompt - o.n_reused}, {"cache_n", o.n_reused}, {"prompt_ms", o.t_prompt * 1e3},
@@ -4088,7 +4123,7 @@ int main(int argc, char ** argv) {
             turn = response_state.begin(body, g9api::response_session(rq));
             json oai = g9api::responses_to_oai(body, &items.names);
             const OpenAITools tools{&body, &items.names};
-            p = prepare(std::move(oai), &tools);
+            p = prepare_cached(rq, std::move(oai), tools);
         } catch (const g9api::StateError &e) { oai_err(res, e.status, e.what()); return; }
         catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p, "input"); return; }

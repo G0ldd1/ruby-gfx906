@@ -75,8 +75,12 @@ inline Json slots_json(int capacity, const Slots & s) {
             {"truncated", s.count < static_cast<std::size_t>(capacity)}};
 }
 
-inline Json cache_json(const Counters & c) {
-    return {{"prompt_tokens_processed", c.prompt_tokens_processed}, {"prompt_tokens_reused", c.prompt_tokens_reused}};
+// `sessions`: the session cache's own totals. Only these numbers pass, whatever else the cache reports.
+inline Json cache_json(const Counters & c, const Json & sessions) {
+    Json out{{"prompt_tokens_processed", c.prompt_tokens_processed}, {"prompt_tokens_reused", c.prompt_tokens_reused}};
+    for (const char * k : {"keyed_requests", "keyed_hits", "keyed_tokens_reused", "invalidations", "evictions", "namespaces", "namespace_limit"})
+        if (sessions.contains(k) && sessions.at(k).is_number_unsigned()) out[k] = sessions.at(k);
+    return out;
 }
 
 inline Json telemetry_json(const Counters & c) {
@@ -114,12 +118,12 @@ auto handler(bool api_key_configured, Snapshot snapshot) {
     };
 }
 
-template<class ReadSlots, class ReadCounters, class ReadInflight>
+template<class ReadSlots, class ReadCounters, class ReadInflight, class ReadSessions>
 void routes(httplib::Server & svr, bool api_key_configured, Capabilities caps, ReadSlots read_slots,
-            ReadCounters read_counters, ReadInflight read_inflight) {
+            ReadCounters read_counters, ReadInflight read_inflight, ReadSessions read_sessions) {
     svr.Get("/ruby/v1/capabilities", handler(api_key_configured, [=] { return capabilities_json(caps); }));
     svr.Get("/ruby/v1/slots", handler(api_key_configured, [=] { return slots_json(caps.slot_capacity, read_slots()); }));
-    svr.Get("/ruby/v1/cache", handler(api_key_configured, [=] { return cache_json(read_counters()); }));
+    svr.Get("/ruby/v1/cache", handler(api_key_configured, [=] { return cache_json(read_counters(), read_sessions()); }));
     svr.Get("/ruby/v1/telemetry", handler(api_key_configured, [=] { return telemetry_json(read_counters()); }));
     svr.Get("/ruby/v1/scheduler", handler(api_key_configured, [=] {
         return scheduler_json(caps.slot_capacity, read_slots(), read_inflight());

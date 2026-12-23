@@ -9,7 +9,8 @@ BASE = "/ruby/v1/"
 FIELDS = {
     "capabilities": {"architecture", "context_tokens", "slot_capacity", "vision", "video", "kv_host"},
     "slots": {"slot_capacity", "slots", "truncated"},
-    "cache": {"prompt_tokens_processed", "prompt_tokens_reused"},
+    "cache": {"prompt_tokens_processed", "prompt_tokens_reused", "keyed_requests", "keyed_hits", "keyed_tokens_reused",
+              "invalidations", "evictions", "namespaces", "namespace_limit"},
     "telemetry": {"requests_inflight", "requests_completed", "requests_failed", "generated_tokens"},
     "scheduler": {"slot_capacity", "busy_slots", "requests_inflight"},
 }

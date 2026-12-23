@@ -97,11 +97,13 @@ static double prom_value(const std::string & t, const std::string & series) {   
 #include "../src/models/flint/flint_spec.h"
 
 #include "g9-strict-test.h"
+#include "g9-prompt-cache-test.h"
 
 int main() {
     test_response_state();
     CHECK(true, "Responses session state and history");
     test_strict_functions();
+    cache_checks();
     // Flint's copied drafts: latest match wins ties, longest takes precedence.
     {
         g9::FlintSpec f;
