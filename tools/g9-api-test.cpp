@@ -1,6 +1,7 @@
 // g9-api-test: the Ollama / Anthropic / Responses request conversions and the Anthropic and Responses stream events of tools/g9-api.h, and the
 // /metrics prompt-read gauges of tools/g9-server-gauge.h, on the CPU (no model). Every check prints PASS / FAIL; exit 1 on any FAIL.
 #include "g9-api.h"
+#include "g9-gemini-test.h"
 #include "json-schema-to-grammar.h"
 #include "g9-server-gauge.h"
 #include <cctype>
@@ -95,6 +96,7 @@ static double prom_value(const std::string & t, const std::string & series) {   
 #include "../src/models/flint/flint_spec.h"
 
 int main() {
+    g9gemini::test([](bool ok, const char * label) { CHECK(ok, label); });
     // Flint's copied drafts: latest match wins ties, longest takes precedence.
     {
         g9::FlintSpec f;
