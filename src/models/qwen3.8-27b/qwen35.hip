@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include "device.h"
 #include "fast.h"
+#include "fast_layout.h"
+#include "fit.h"
 #include "r19.h"
 #include "r23_qgrid.h"
 #include "r23_tail4.h"
@@ -2508,21 +2510,33 @@ static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig &
 }
 
 // G9_FAST (fast.h, on by default): before the weights, because G9_R11_PACK decides how they are stored
-static const QwenConfig & q4_fast(const GGUFFile & f, const QwenConfig & c) {
-    if (!fast_on() || !c.n_layer) return c;
-    FastModel m; m.qwen4_moe = c.qwen4 && c.moe && !c.gate_up_merged; m.n_embd = c.n_embd; m.expert_ff = c.expert_ff; m.experts_used = c.n_expert_used;
-    for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT"}) if (env_set(v)) m.one_card = false;
-    for (const char * v : {"G9_MOE_LOOP", "G9_MOE_FUSE", "G9_MOE_MMQ"}) if (env_set(v)) m.tuned = true;
-    if (m.qwen4_moe) for (m.n_layer = 0; m.n_layer < c.n_layer; ++m.n_layer) {
-        const auto type = [&](const char * n) { return f.at(L(m.n_layer, n)).type; };
-        const auto g = type("ffn_gate_exps.weight"), d = type("ffn_down_exps.weight");
-        if (g == type("ffn_up_exps.weight")) { m.gate_q4 += g == GGML_TYPE_Q4_K; m.gate_q5 += g == GGML_TYPE_Q5_K; m.gate_q6 += g == GGML_TYPE_Q6_K; }
-        m.down_q5 += d == GGML_TYPE_Q5_K; m.down_q6 += d == GGML_TYPE_Q6_K; m.shared_q8 += type("ffn_gate_shexp.weight") == GGML_TYPE_Q8_0;
+static const QwenConfig & q4_fast(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) {
+    if (!c.qwen4 || !c.moe || c.gate_up_merged || !fast_on() || !fast_single(o.replicas) ||
+        o.share || o.reader || !o.mtp_path.empty() || !o.dflash_path.empty() || !o.ple_path.empty() ||
+        getenv("G9_PLE") || c.n_layer != 40 || c.n_nextn != 1 || c.n_embd != 2048 ||
+        c.expert_ff != 512 || c.shexp_ff != 512 || c.n_expert_used != 8 ||
+        c.n_head != 16 || c.n_head_kv != 2 || c.head_dim != 256) return c;
+    try {
+        if (!fast_identity(f.arch(), f.get_str("general.name"), c.n_expert)) return c;
+        const auto ft = f.get_int("general.file_type", -1);
+        if (ft != 15 && ft != 17) return c; // GGUF Q4_K_M / Q5_K_M families, refined by the complete tensor table
+        const bool q5 = ft == 17;
+        if (!fast_matches(f, q5)) return c;
+        int dev = -1;
+        hipDeviceProp_t prop{};
+        size_t available = 0, total = 0;
+        if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess ||
+            hipMemGetInfo(&available, &total) != hipSuccess) { (void) hipGetLastError(); return c; }
+        const auto fit = fit_qwen_est(f, c, o.load_mtp, o.kv_q8, o.fit_checkpoints, "", 0, c.n_layer, true);
+        if (!fast_device(prop.gcnArchName, available, fit.need(o.n_ctx, o.n_slots), q5 && o.load_mtp)) return c;
+    } catch (const std::runtime_error &) {
+        return c; // optional metadata or estimate unavailable: leave normal loader validation in charge
     }
-    fast_apply(m); return c;
+    fast_apply();
+    return c;
 }
 
-Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : Qwen35(f, q4_fast(f, c), o, nullptr) {}
+Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : Qwen35(f, q4_fast(f, c, o), o, nullptr) {}
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o, const TsRankArg * peer_of) : f_(f), c_(qwen_slice(f, c0)), o_(o) {
     const char * tse = getenv("G9_TSPLIT"), * rse = getenv("G9_RSPLIT");

@@ -1,6 +1,17 @@
 // CPU test of G9_FAST: which switches, for which model, and that a user's own setting wins.
 #include "../src/core/fast.h"
+#include "../src/core/fast_layout.h"
+#include <map>
 using namespace g9;
+struct Table {
+    struct Tensor { ggml_type type; int n_dims; std::vector<int> ne; };
+    std::map<std::string, Tensor> data;
+    const auto & tensors() const { return data; }
+    const Tensor * find(const std::string & name) const {
+        auto it = data.find(name);
+        return it == data.end() ? nullptr : &it->second;
+    }
+};
 static int bad = 0, n = 0;
 static void ok(bool v, const char * what) { ++n; if (!v) { ++bad; printf("FAIL %s\n", what); } }
 static const char * const ALL[] = {"G9_R3_MOE", "G9_R5_ROUTER", "G9_R6_HC", "G9_R8_FUSE", "G9_R9_VER", "G9_R11_PACK",
@@ -9,29 +20,56 @@ static const char * const ALL[] = {"G9_R3_MOE", "G9_R5_ROUTER", "G9_R6_HC", "G9_
 static void clear() { for (auto v : ALL) unsetenv(v); }
 static std::string env(const char * v) { const char * x = getenv(v); return x ? x : "-"; }
 int main() {
-    FastModel q4; q4.qwen4_moe = true; q4.n_embd = 2048; q4.expert_ff = 512; q4.experts_used = 8; q4.n_layer = 40; q4.shared_q8 = 40;
-    FastModel q5 = q4, q6 = q4, m4 = q4;   // the layer mixes of the GGUF files
-    q4.gate_q4 = 24; q4.gate_q5 = 16; q4.down_q5 = 16; q4.down_q6 = 24;   // UD-Q4_K_XL
-    q5.gate_q5 = 32; q5.gate_q6 = 8; q5.down_q6 = 40;                       // UD-Q5_K_XL
-    q6.gate_q5 = 16; q6.gate_q6 = 24; q6.down_q6 = 40;                      // UD-Q6_K
-    m4.gate_q4 = 24; m4.gate_q5 = 8; m4.down_q5 = 32; m4.down_q6 = 8;       // UD-Q4_K_M
-    for (auto & m : {q4, q5}) {
-        clear(); fast_apply(m);
+    unsetenv("G9_FAST");
+    ok(fast_on(), "on by default");
+    for (auto v : {"0", "", "false", "-1", "01", "1 ", "2"}) {
+        clear(); setenv("G9_FAST", v, 1); setenv("G9_R9_VER", "1", 1);
+        ok(!fast_on() && fast_apply().empty() && env("G9_R11_PACK") == "-" && env("G9_R9_VER") == "1", "fail closed; manual switches survive");
+    }
+    setenv("G9_FAST", "1", 1); ok(fast_on(), "explicit on");
+    for (auto k : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_TUNE", "G9_MOE_LOOP", "G9_MOE_FUSE", "G9_MOE_MMQ"}) unsetenv(k);
+    ok(fast_single(1) && !fast_single(2) && !fast_single(0), "one replica only");
+    for (auto k : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_TUNE", "G9_MOE_LOOP", "G9_MOE_FUSE", "G9_MOE_MMQ"}) {
+        setenv(k, "0,1", 1); ok(!fast_single(1), k); unsetenv(k);
+    }
+    setenv("G9_MOE_LOOP", "", 1); ok(!fast_single(1), "presence-based loop override"); unsetenv("G9_MOE_LOOP");
+    const size_t gib = size_t(1) << 30, cache = 204u << 20;
+    ok(fast_device("gfx906:sramecc+:xnack-", 24*gib+cache, 24*gib, true), "exact fit");
+    ok(!fast_device("gfx906", 24*gib+cache-1, 24*gib, true), "R19 short by one");
+    ok(!fast_device("gfx906", 16*gib, 24*gib, false), "16 GiB below model estimate");
+    ok(fast_device("gfx906", 16*gib, 16*gib, false), "budget based on need");
+    for (auto a : {"", "gfx900", "gfx9060", "gfx906:unknown", "gfx90a"}) ok(!fast_device(a, 32*gib, 24*gib, false), "other architecture");
+    const char * name = "Qwen4-35B-A3B";
+    ok(fast_identity("qwen4exp", name, 256) && !fast_identity("clef2", name, 256) &&
+       !fast_identity("qwen4exp", "Qwen4-35B-A3B-other", 256) && !fast_identity("qwen4exp", name, 128), "exact identity");
+    for (bool q5 : {false, true}) {
+        Table f;
+        fast_layout(q5, [&](const std::string & k, ggml_type type, std::initializer_list<int> dims) {
+            return f.data.emplace(k, Table::Tensor{type, int(dims.size()), dims}).second;
+        });
+        ok(fast_matches(f, q5) && !fast_matches(f, !q5), "only one XL layout");
+        auto & a = f.data.at("blk.0.ffn_gate_exps.weight");
+        auto & b = f.data.at("blk.39.ffn_gate_exps.weight");
+        std::swap(a.type, b.type); ok(!fast_matches(f, q5), "same counts in wrong layers"); std::swap(a.type, b.type);
+        --a.ne[2]; ok(!fast_matches(f, q5), "wrong expert dimension"); ++a.ne[2];
+        for (auto k : {"blk.3.attn_q.weight", "blk.40.ffn_up_exps.weight", "blk.24.ffn_up_shexp.weight", "output.weight"}) {
+            auto & t = f.data.at(k); auto old = t.type; t.type = GGML_TYPE_F16;
+            ok(!fast_matches(f, q5), k); t.type = old;
+        }
+        f.data.erase("per_layer_token_embd.weight"); ok(!fast_matches(f, q5), "missing sibling table");
+    }
+    {
+        clear(); fast_apply();
         ok(env("G9_R3_MOE") == "3" && env("G9_R8_FUSE") == "1" && env("G9_R9_VER") == "1" && env("G9_R11_PACK") == "1", "the four measured switches");
         for (auto v : ALL) {
             const bool off = !strcmp(v, "G9_R5_ROUTER") || !strcmp(v, "G9_R6_HC") || !strcmp(v, "G9_R17_HC") || !strncmp(v, "G9_Q6_", 6);
             ok(off ? env(v) == "-" : env(v) == (strcmp(v, "G9_R3_MOE") ? "1" : "3"), v);
         }
-        ok(fast_apply(m).empty(), "a second engine changes nothing");
+        ok(fast_apply().empty(), "a second engine changes nothing");
     }
-    clear(); setenv("G9_R9_VER", "0", 1); setenv("G9_R6_HC", "1", 1); fast_apply(q5);
+    clear(); setenv("G9_R9_VER", "0", 1); setenv("G9_R6_HC", "1", 1); fast_apply();
     ok(env("G9_R9_VER") == "0" && env("G9_R6_HC") == "1" && env("G9_R11_PACK") == "1", "a user's setting wins");
-    for (auto v : ALL) if (strcmp(v, "G9_R5_ROUTER")) { clear(); setenv(v, "0", 1); fast_apply(q4); ok(env(v) == "0", "each setting can be turned off alone"); }
-    clear(); setenv("G9_R9_VER", "", 1); fast_apply(q5); ok(env("G9_R9_VER") == "1", "an empty setting counts as unset");
-    const auto none = [&](FastModel m, const char * what) { clear(); ok(fast_apply(m).empty() && env("G9_R11_PACK") == "-" && env("G9_R8_FUSE") == "-", what); };
-    FastModel m = q4; m.qwen4_moe = false; none(m, "another model"); m = q4; m.one_card = false; none(m, "two cards"); m = q4; m.tuned = true; none(m, "expert path set by hand");
-    none(q6, "UD-Q6_K"); none(m4, "UD-Q4_K_M"); m = q4; m.gate_q4 = 0; none(m, "another gate type"); m = q5; m.shared_q8 = 39; none(m, "a shared expert not in Q8_0"); m = q5; m.n_layer = 41; none(m, "another layer count");
-    m = q4; m.n_embd = 2560; none(m, "another width"); m = q4; m.experts_used = 6; none(m, "another expert count"); none(FastModel{}, "nothing known");
-    unsetenv("G9_FAST"); ok(fast_on(), "on by default"); setenv("G9_FAST", "0", 1); ok(!fast_on(), "0 is off"); setenv("G9_FAST", "1", 1); ok(fast_on(), "1 is on");
+    for (auto v : ALL) if (strcmp(v, "G9_R5_ROUTER")) { clear(); setenv(v, "0", 1); fast_apply(); ok(env(v) == "0", "each setting can be turned off alone"); }
+    clear(); setenv("G9_R9_VER", "", 1); fast_apply(); ok(env("G9_R9_VER") == "", "explicit empty override preserved");
     printf("%s: %d checks, %d failed\n", bad ? "FAIL" : "PASS", n, bad); return bad != 0;
 }
