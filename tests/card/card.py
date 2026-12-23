@@ -154,6 +154,8 @@ def cards():
 
 
 def vram_mb():
+    if os.environ.get("CARD_SELFTEST"):      # selftest.py: other jobs may be using the real cards
+        return 1000
     return sum(int((d / "mem_info_vram_used").read_text()) for d in cards().values()) >> 20
 
 

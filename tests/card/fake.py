@@ -5,7 +5,8 @@ import hashlib, http.server, json, os, struct, sys, threading, time
 prog, args, E = sys.argv[1], sys.argv[2:], os.environ
 on = lambda k, v="1": E.get(k) == v
 WRONG = E.get("FAKE", "")
-new = any(on(k) for k in ("G9_R27_HC", "G9_R25_ASM", "G9_Q6_EXACT", "G9_FAST", "G9_PEN_DRAFT")) or "G9_LAUNCH_ARGS" in E   # the arm under test
+fast = E.get("G9_FAST", "1") == "1" and not {"G9_MOE_FUSE", "G9_MOE_MMQ", "G9_MOE_LOOP"} & set(E)     # on by default, as in src/core/fast.h
+new = any(on(k) for k in ("G9_R27_HC", "G9_R25_ASM", "G9_Q6_EXACT", "G9_PEN_DRAFT")) or "G9_LAUNCH_ARGS" in E or (fast and on("CARD_FAST_NEW"))   # the arm under test
 bad = lambda what: WRONG == what and new
 arg = lambda k, d=None: args[args.index(k) + 1] if k in args else d
 q5 = "Q5_K" in args[0]
@@ -20,7 +21,7 @@ def kernels(widths):
         for w in (1, 2, 3):
             add("k_q4_r27_hc<%d, true>" % w, [52]); add("k_q4_r27_hc<%d, false>" % w, [32])
     add("k_q4_hcf<3>"); add("k_hc_norm_b")
-    if on("G9_FAST") or on("G9_R11_PACK"):
+    if fast or on("G9_R11_PACK"):
         if E.get("G9_R11_PACK") != "0":
             add("k_q4_r11_gu<true>")
             add("k_q4_r25_down" if on("G9_R25_ASM") and not bad("inactive") else "k_q4_r11_down<(ggml_type)14, true, false>",
@@ -29,7 +30,7 @@ def kernels(widths):
             add("k_q4_r9_gu<3>"); add("k_q4_down_tile<3>")
     else:
         add("k_q4_gu<3>"); add("k_q4_down<3>")
-    if on("G9_FAST"):
+    if fast:
         add("k_q4_r8_prep<1>"); add("k_q4_r8_combine<1>")
     if q5 and on("G9_Q6_EXACT") and not bad("inactive"):
         for k in ("k_q6x_router", "k_q6x_gu<true>", "k_q6x_down<true>"):
@@ -54,6 +55,8 @@ def answer(text, n):
 if "G9_LAUNCH_ARGS" in E:
     print("launch_args: %d launches, %d with arguments in card memory; 9 blocks, 3 KB kept; 0 were in card memory already, 0 unknown" %
           (300000, 1000 if bad("unused") else 290000), file=sys.stderr, flush=True)
+if (fast and WRONG != "silent") or WRONG == "forced":
+    print("g9: faster Qwen4 kernels on (G9_FAST=0 turns them off): G9_R3_MOE", file=sys.stderr, flush=True)
 if bad("hang"):
     time.sleep(3600)
 if bad("crash"):

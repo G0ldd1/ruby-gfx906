@@ -17,7 +17,7 @@ CASES += [(Q("q6exact", "q5"), "", 3, "NOT RUN part tools"), (Q("fast", "q5"), "
           (Q("fast"), "text", 1, "the text differs after"), (Q("r27"), "slots", 1, "two chats at once, the text differs"),
           (Q("penalty"), "nomtp", 1, "MTP did not run with penalties"), (Q("r27"), "log", 1, "the server log says"), (Q("r27"), "crash", 1, "exit"),
           (Q("combined", "q5"), "", 3, "NOT RUN part tools"), (Q("combined", "q5"), "inactive", 1, "k_q6x_router never ran"), (Q("combined"), "inactive", 1, "k_q4_r25_down never ran"),
-          (Q("combined"), "nomtp", 1, "MTP did not run with penalties"), (Q("r25", parts="replies"), "", 3, "only checked with the logits part"),
+          (Q("fast"), "silent", 1, "did not say"), (Q("fast"), "forced", 1, "the defaults were on with G9_FAST=0"), (Q("combined"), "silent", 1, "did not say"), (Q("combined"), "nomtp", 1, "MTP did not run with penalties"), (Q("r25", parts="replies"), "", 3, "only checked with the logits part"),
           (S, "", 0, "VERDICT PASS"), (S, "counts", 1, "do not add up")]
 if len(sys.argv) > 1:       # the launch_args library, any file will do
     L = ["launch_args_safety.py", "--quant", "q4", "--lib", sys.argv[1], "--rounds", "8"]
@@ -28,7 +28,7 @@ def one(case):
     args, fake, want, text = case
     with tempfile.TemporaryDirectory() as t:
         env = {k: v for k, v in os.environ.items() if not k.startswith(("G9_", "GPUQ", "ROCR", "FAKE"))}
-        env.update(CARD_OUT=t, FAKE=fake.split("+")[0], PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1", **({"FAKE_WORSE": "1"} if "+" in fake else {}))
+        env.update(CARD_OUT=t, CARD_SELFTEST="1", CARD_FAST_NEW=str(int("fast" in args)), FAKE=fake.split("+")[0], PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1", **({"FAKE_WORSE": "1"} if "+" in fake else {}))
         p = subprocess.run([sys.executable, str(HERE / args[0]), *args[1:], "--fake", FAKE], env=env, capture_output=True, text=True, timeout=280)
         done = [json.loads(x.read_text(encoding="utf-8")) for x in Path(t).glob("*/result.json")]
         ok = p.returncode == want and text in p.stdout and len(done) == 1

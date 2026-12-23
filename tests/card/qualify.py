@@ -26,8 +26,10 @@ VRAM_ROOM = 64      # MB an arm may use more than the first one before it is rep
 
 # env: the arm's switches. must / must_not: kernels (see card.check_kernels). equal: launched equally often. widths: {kernel: grid x values}
 # mtp: True / False: penalised chats must / must not draft
-Arm = namedtuple("Arm", "name env must must_not equal widths mtp", defaults=((), (), (), {}, None))
+# log: text the program must print; without it the text must not appear when G9_FAST=0 is set
+Arm = namedtuple("Arm", "name env must must_not equal widths mtp log", defaults=((), (), (), {}, None, None))
 Feature = namedtuple("Feature", "pr binary_has pins arms limit", defaults=(False,))   # limit: the fixed KLD limit holds too
+FAST = "g9: faster Qwen4 kernels on"                     # the log line of src/core/fast.h, in the program
 Q6 = r"/k_mv_q8_ids2<\(ggml_type\)14\b/"
 
 
@@ -36,33 +38,35 @@ def features(quant):
     r27 = [r"/k_q4_r27_hc<%d, %s>/" % (n, s) for n in (1, 2, 3) for s in ("true", "false")]
     q6 = ("k_q6x_router", "k_q6x_gu", "k_q6x_down")
     plain = ("k_q4_router_r5", "k_q4_r6_hc")
+    fast = ("k_q4_r11_gu", "k_q4_r11_down", "/k_q4_r(8|19)_prep/", "k_q4_r8_combine")
     f = {
-        "r27": Feature(66, "k_q4_r27_hc", dict(G9_R6_HC=0, G9_R17_HC=0, G9_HC_FUSE=1, G9_HC_DM=3, G9_HC_F=1, G9_HC_FN=3, G9_HC_B=1, G9_VERIFY_B=1), [
+        "r27": Feature(66, "k_q4_r27_hc", dict(G9_FAST=0, G9_R6_HC=0, G9_R17_HC=0, G9_HC_FUSE=1, G9_HC_DM=3, G9_HC_F=1, G9_HC_FN=3, G9_HC_B=1, G9_VERIFY_B=1), [
             Arm("off", dict(G9_R27_HC=0), ("/k_q4_hcf<|k_hcfn</", "k_hc_norm_b"), ("k_q4_r27_hc", "k_q4_r6_hc")),
             Arm("on", dict(G9_R27_HC=1), (*r27, "k_hc_norm_b"), ("k_q4_r6_hc",), tuple(zip(r27[::2], r27[1::2])))]),
-        "r25": Feature(69, "k_q4_r25_down", dict(G9_R11_PACK=1, G9_R19_IC=1, G9_MOE_FUSE=1, G9_MOE_MMQ=1, G9_R19_CAP=0, G9_R19_HEAD=0, G9_R6_HC=0,
+        "r25": Feature(69, "k_q4_r25_down", dict(G9_FAST=0, G9_R11_PACK=1, G9_R19_IC=1, G9_MOE_FUSE=1, G9_MOE_MMQ=1, G9_R19_CAP=0, G9_R19_HEAD=0, G9_R6_HC=0,
                                                  G9_R17_HC=0, G9_Q6_FUSE=0), [
             Arm("off", dict(G9_R25_ASM=0), ("k_q4_r11_gu", r11), ("k_q4_r25_down",)),
             Arm("on", dict(G9_R25_ASM=1), ("k_q4_r11_gu", "k_q4_r25_down"), (), (), {"k_q4_r25_down": (1, 2, 3, 4, 5, 6)})]),
-        "q6exact": Feature(76, "k_q6x_router", dict(G9_R11_PACK=1, G9_ROUTE1=1, G9_MOE_FUSE=1, G9_MOE_MMQ=1, G9_R5_ROUTER=0, G9_R6_HC=0, G9_Q6_FUSE=0,
+        "q6exact": Feature(76, "k_q6x_router", dict(G9_FAST=0, G9_R11_PACK=1, G9_ROUTE1=1, G9_MOE_FUSE=1, G9_MOE_MMQ=1, G9_R5_ROUTER=0, G9_R6_HC=0, G9_Q6_FUSE=0,
                                                     G9_Q6_GU_EXACT=0, G9_R12_Q6_GU=0), [
             Arm("off", dict(G9_Q6_EXACT=0), (Q6,) if quant == "q5" else (), ("k_q6x_",)),
             Arm("on", dict(G9_Q6_EXACT=1), q6, (Q6,), ((q6[0], q6[1]), (q6[0], q6[2])), {q6[0]: tuple(range(1, 9))}) if quant == "q5" else
             Arm("on", dict(G9_Q6_EXACT=1), (), ("k_q6x_",))]),                      # Q4 has no all-Q6 layer: the switch must do nothing
-        "fast": Feature(None, "G9_FAST=1", {}, [
-            Arm("off", {}, ("/k_q4_gu</", "/k_q4_down</"), ("k_q4_r11_", "k_q4_r9_", "k_q4_r8_", *plain)),
-            Arm("on", dict(G9_FAST=1), ("k_q4_r11_gu", "k_q4_r11_down", "k_q4_r8_prep", "k_q4_r8_combine"), plain),
-            Arm("on-unpacked", dict(G9_FAST=1, G9_R11_PACK=0), ("k_q4_r9_gu", "k_q4_down_tile"), ("k_q4_r11_", *plain))], True),
-        "penalty": Feature(64, "G9_PEN_MTP", dict(G9_R6_HC=0), [Arm("unset", {}, mtp=False)] + [
+        # nothing set is the default since 2.2.2. R11 takes the packed layers before R3 and R9 can; both XL files are packed throughout
+        "fast": Feature(None, FAST, {}, [
+            Arm("off", dict(G9_FAST=0), ("/k_q4_gu</", "/k_q4_down</"), ("k_q4_r11_", "k_q4_r9_", "k_q4_r8_", *plain)),
+            Arm("on", {}, fast, plain, log=FAST),
+            Arm("on-unpacked", dict(G9_R11_PACK=0), ("k_q4_r9_gu", "k_q4_down_tile"), ("k_q4_r11_", *plain), log=FAST)], True),
+        "penalty": Feature(64, "G9_PEN_MTP", dict(G9_FAST=0, G9_R6_HC=0), [Arm("unset", {}, mtp=False)] + [
             Arm(m + d, dict(G9_PEN_MTP=m, G9_PEN_DRAFT=d), mtp=m == "1") for m in "01" for d in "01"])}
-    on = {k: v.arms[1] for k, v in f.items() if k != "penalty"}
-    stack = [on[k] for k in ("r27", "r25", "q6exact")] + [on["fast"]]
-    env = {**f["r27"].pins, **f["r25"].pins, **f["q6exact"].pins, **{k: v for x in stack for k, v in x.env.items()}, "G9_PEN_MTP": 1, "G9_PEN_DRAFT": 1}
-    f["combined"] = Feature("all", ("k_q4_r27_hc", "k_q4_r25_down", "k_q6x_router", "G9_FAST=1", "G9_PEN_MTP"), {}, [
-        Arm("off", {}, f["fast"].arms[0].must, ("k_q4_r27_hc", "k_q4_r25_down", "k_q6x_", *f["fast"].arms[0].must_not)),
-        # R25 takes over the down kernel of R11
-        Arm("on", env, tuple(dict.fromkeys(m for x in stack for m in x.must if m != "k_q4_r11_down")), tuple(dict.fromkeys(m for x in stack for m in x.must_not)),
-            tuple(e for x in stack for e in x.equal), {k: v for x in stack for k, v in x.widths.items()}, True)], True)
+    # everything together, on top of the defaults. No pins: setting G9_MOE_FUSE or G9_MOE_MMQ would switch the defaults off
+    stack = [f[k].arms[1] for k in ("r27", "r25", "q6exact")]
+    env = {**{k: v for x in stack for k, v in x.env.items()}, "G9_PEN_MTP": 1, "G9_PEN_DRAFT": 1}
+    must = tuple(dict.fromkeys(m for m in fast + tuple(m for x in stack for m in x.must) if m != "k_q4_r11_down"))     # R25 takes over that kernel
+    f["combined"] = Feature("all", ("k_q4_r27_hc", "k_q4_r25_down", "k_q6x_router", FAST, "G9_PEN_MTP"), {}, [
+        Arm("off", {}, fast, ("k_q4_r27_hc", "k_q4_r25_down", "k_q6x_", *plain), log=FAST),
+        Arm("on", env, must, tuple(dict.fromkeys(plain + tuple(m for x in stack for m in x.must_not))),
+            tuple(e for x in stack for e in x.equal), {k: v for x in stack for k, v in x.widths.items()}, True, FAST)], True)
     return f
 
 
@@ -114,6 +118,13 @@ def dispatch(arm, got):
     return bad
 
 
+def preset(f, arm, log):
+    """the 2.2.2 defaults on or off, by what the program printed"""
+    if arm.log and arm.log not in log:
+        return ["%s: the program did not say %r" % (arm.name, arm.log)]
+    return ["%s: the defaults were on with G9_FAST=0" % arm.name] if {**f.pins, **arm.env}.get("G9_FAST") == 0 and FAST in log else []
+
+
 def merge(*all_):
     out = {}
     for got in all_:
@@ -148,7 +159,7 @@ def serve(a, build, out, f, arm, first):
     env = {**COMMON, **f.pins, **arm.env}
     r, bad, notes = {"texts": {}, "kernels": {}}, [], []
     mem = Memory()
-    args = ["--ctx", a.ctx, "--slots", "2", "--mtp", "4", "--mtp-file", card.HEAD, "--alias", "card"]
+    args = ["--ctx", a.ctx, "--slots", "2", "--mtp", "4", "--mtp-file", a.head, "--alias", "card"]
     with card.Server(build, out, arm.name, card.MODEL[a.quant], args, env, observe=a.observe) as s:
         r["vram_loaded"] = card.vram_mb()
         prompts = {64: PENALTY, "all": REPLIES + PENALTY}.get(f.pr, REPLIES)
@@ -189,6 +200,7 @@ def serve(a, build, out, f, arm, first):
         r["kernels"] = s.kernels()
         log = s.text()
     r["vram_peak"] = mem.close()
+    bad += preset(f, arm, log)
     if m := card.BAD_LOG.search(log):
         bad.append("%s: the server log says %r" % (arm.name, m[0]))
     if first:
@@ -223,6 +235,7 @@ def main():
     ap.add_argument("--part", default="logits,replies,slots,tools")
     ap.add_argument("--ctx", type=int, default=32768)
     ap.add_argument("--minutes", type=float, default=30, help="soak")
+    ap.add_argument("--head", default=str(card.HEAD), help="separate MTP head, by default the one ruby pull fetches; none: the one in the model")
     card.add_args(ap)
     a = ap.parse_args()
     a.part = a.part.split(",")
@@ -235,7 +248,7 @@ def main():
     for x in [f.binary_has] if isinstance(f.binary_has, str) else f.binary_has:
         if not build.holds("g9-server", x):
             sys.exit("this build does not hold %s" % x)
-    for p in (card.MODEL[a.quant], card.HEAD):
+    for p in [card.MODEL[a.quant]] + ([card.Path(a.head)] if a.head != "none" else []):
         if not a.fake and not p.is_file():
             sys.exit("missing: %s" % p)
     print("%s on %s, parts %s\n%s" % (a.feature, a.quant, ",".join(a.part), build.identity()))
@@ -254,6 +267,7 @@ def main():
             for arm in f.arms:
                 rc, text, log, k = build.run("g9-gen", [card.MODEL[a.quant], "-p", CODE * 2, "--check-n", "--temp", "0", "--ctx", "4096", "--mtp", "0"],
                                              {**COMMON, **f.pins, **arm.env, "G9_LOGIT_HASH": 1}, out, arm.name + ".check-n", 600, observe=a.observe)
+                bad += preset(f, arm, text + log)
                 h, ok = HASH.search(text), re.search(r"check-n: 0 of (\d+) columns differ.*PASS", text)
                 seen[arm.name].append(k)
                 if rc or not h or not ok:
@@ -295,7 +309,7 @@ def main():
         if "soak" in a.part:
             on = f.arms[-1] if a.feature != "fast" else f.arms[1]
             cmd = [sys.executable, "-B", str(card.LLMS / "gfx906-tooling/do/soak.py"), "run", "--bin", str(build.tree / "build/bin"), "--runtime", build.image,
-                   "--model", str(card.MODEL[a.quant]), "--head", str(card.HEAD), "--minutes", str(a.minutes), "--out", str(out / "soak")]
+                   "--model", str(card.MODEL[a.quant]), "--head", a.head if a.head != "none" else str(card.HEAD), "--minutes", str(a.minutes), "--out", str(out / "soak")]
             cmd += [x for k, v in {**f.pins, **on.env}.items() for x in ("--env", "%s=%s" % (k, v))]
             if a.fake:
                 print(shlex.join(cmd))
