@@ -130,8 +130,9 @@ docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
 
 If your command uses the local name `ruby`, repeat `docker tag ghcr.io/g0ldd1/ruby-gfx906:latest ruby` first.
 Recreate the container with the same settings. Each release is also tagged by number
-(`ghcr.io/g0ldd1/ruby-gfx906:2.2.0`). Pin `ghcr.io/g0ldd1/ruby-gfx906:2.1.3` to go back. From a clone: `git pull`, then `docker build -t ruby .`
-again. Models and settings stay as they are. Since 2.1.2, `--kv-host` / `G9_KV_HOST=1` and `G9_PLE_LOCK=1` need
+(`ghcr.io/g0ldd1/ruby-gfx906:2.2.1`). Pin `ghcr.io/g0ldd1/ruby-gfx906:2.2.0` to go back. Versions before 2.2.1 have a
+[media security problem](security-2.2.1.md), so leave `MMPROJ` unset on them. From a clone: `git pull`, then
+`docker build -t ruby .` again. Models and settings stay as they are. Since 2.1.2, `G9_KV_HOST=1` and `G9_PLE_LOCK=1` need
 `--ulimit memlock=-1` on `docker run`.
 
 If you used `ruby pull qwen4` with 2.0.x, run it again once: it downloads only the new MTP head (0.9 GB) and updates the
