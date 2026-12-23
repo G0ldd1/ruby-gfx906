@@ -26,7 +26,7 @@ The server runs one model. The `model` field of a request is not checked: any na
 | `GET /metrics` | Prometheus | llama.cpp metric names where one exists |
 | `GET /v1/models` | OpenAI, Anthropic | the one model, with the fields both SDKs read |
 | `POST /v1/chat/completions` | OpenAI | streamed (SSE) or not |
-| `POST /v1/responses` | OpenAI | the Responses API (Codex, the SDKs' `responses.create` / `responses.stream`), stateless; streamed (SSE events) or not |
+| `POST /v1/responses` | OpenAI | the Responses API (Codex, the SDKs' `responses.create` / `responses.stream`), stateless by default, with optional session history and SSE |
 | `POST /v1/responses/input_tokens` | OpenAI | the prompt's token count for a Responses request |
 | `POST /tokenize` | llama-server | `{"content": "...", "add_special": false, "with_pieces": false}` -> `{"tokens": [...]}` (`with_pieces`: `[{"id", "piece"}]`) |
 | `POST /detokenize` | llama-server | `{"tokens": [...]}` -> `{"content": "..."}` |
@@ -95,8 +95,8 @@ use. `json_object` allows any JSON object. Ollama's `format` (`"json"` or a sche
 
 ## OpenAI Responses: `/v1/responses`
 
-The server keeps no responses: every request carries the whole conversation in `input`, as Codex and the Agents SDK
-send it. `store` is accepted (the SDKs send it) and always reported as `false`.
+By default every request carries the conversation in `input` and `store` is reported as `false`.
+See [optional session history](responses-state.md) for authenticated storage, continuation, retrieval and deletion.
 
 | Field | Supported |
 |---|---|
@@ -108,7 +108,8 @@ send it. `store` is accepted (the SDKs send it) and always reported as `false`.
 | `reasoning.effort` | The `reasoning_effort` of `/v1/chat/completions` (`none`: thinking off). `reasoning.summary` is ignored: there are no summaries. |
 | `text.format`: `text`, `json_object`, `json_schema` | The `response_format` of `/v1/chat/completions`, see [Structured output](#structured-output). Not with `tools` in the same request (400). |
 | `stream` | SSE: `response.created`, `response.in_progress`, then for each output item `response.output_item.added`, `response.content_part.added`, the deltas (`response.output_text.delta`, `response.reasoning_text.delta`, `response.function_call_arguments.delta`), their `done` events and `response.output_item.done`, and last `response.completed`, `response.incomplete` or `response.failed`. Every event has a `sequence_number`. While the stream waits (a long prompt being read) a `keepalive` event is sent, because Codex gives up on a stream that is silent for five minutes. |
-| `previous_response_id`, `conversation`, `prompt`, `background: true` | 400: nothing is stored between requests. `GET` / `DELETE /v1/responses/ID` are 404. |
+| `previous_response_id` | Requires [session history](responses-state.md). Disabled by default (400, GET and DELETE return 404). |
+| `conversation`, `prompt`, `background: true` | Unsupported (400). |
 | `include`, `metadata`, `truncation`, `prompt_cache_key`, `service_tier`, `user`, `text.verbosity` | Ignored |
 
 - `output` holds `reasoning`, `message`, `function_call` and `custom_tool_call` items. A reasoning item carries the
