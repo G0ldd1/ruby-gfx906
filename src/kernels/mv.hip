@@ -5,6 +5,7 @@
 #include "common.cuh"
 #include "vecdotq.cuh"
 #include "mv.h"
+#include "ink_group_options.h"
 #include "device.h"
 #include <cstring>
 #include <string>
@@ -1039,7 +1040,7 @@ k_ink_groups(const uint8_t * w,size_t bytes,const int * plan,const block_q8_1 * 
 // The routing and projection launches must agree on the maximum group.
 // A three-way match is legal in the four-column kernel.
 static int ink_group_limit(int writers) {
-    static const int limit = getenv("G9_INK_GROUP") ? atoi(getenv("G9_INK_GROUP")) : 0;
+    static const int limit = ink_group_override();
     if (limit == 2 || limit == 4) return limit;
     return writers <= 2 ? 2 : 4;
 }

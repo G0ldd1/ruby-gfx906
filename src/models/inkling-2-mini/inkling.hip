@@ -7,6 +7,7 @@
 #include "device.h"
 #include "upload.h"
 #include "mv.h"
+#include "ink_group_options.h"
 #include <hip/hip_fp16.h>
 #include <algorithm>
 #include <cmath>
@@ -1979,7 +1980,7 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
     if (bat_ && T > 1) {   // decode_batch: each column's K experts as decode runs them (no host sync); down: all T K at once
         const size_t xr = (size_t) (E / QK8) * Q8_BYTES;
         // sel_ has 32 ints per token before wts. ids use eight, plan uses eight.
-        static const int enabled = getenv("G9_INK_GROUP_MASK") ? atoi(getenv("G9_INK_GROUP_MASK")) & 3 : 0;
+        static const int enabled = ink_group_mask();
         const int mode = K == 8 && c.n_expert == 128 && T <= 8 ? enabled : 0;
         int * plan = ids + T * K;
         if (mode) ink_plan_groups(ids, T * K, plan, st_);
