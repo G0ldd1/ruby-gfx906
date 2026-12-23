@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Chat resume after an image.** A Qwen4 slot that had read an image no longer kept or restored text conversations until the server restarted, so chats sharing its slot were read in full again. The slot's pool positions are now rewritten for the restored rows. Image prompts themselves are still not kept. Test: [`tests/resume_image.py`](tests/resume_image.py).
+
 ## 2.2.1
 
 - **Media security.** Ruby restricts FFmpeg and FFprobe input for uploads and files under `--video-dir`. Thanks to [Ranga-Prasath-22](https://github.com/ggml-org/llama.cpp/pull/35296) for the upstream buffer policy. Read the [security notice](docs/security-2.2.1.md). Video sent as a still image now returns HTTP 400 without leaving pipes or child processes behind.
