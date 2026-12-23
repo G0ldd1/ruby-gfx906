@@ -2894,6 +2894,7 @@ Qwen35::~Qwen35() {
         if (xfer_) (void) hipHostFree(xfer_);
     }
     if (tk_host_) (void) hipHostFree(tk_host_);
+    if (ga_host_) (void) hipHostFree(ga_host_);
     for (int g = 0; g < 2; ++g) {
         if (mpin_[g]) (void) hipHostFree(mpin_[g]);
         if (mpev_[g]) (void) hipEventDestroy(mpev_[g]);
@@ -4246,6 +4247,26 @@ void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, f
     if (direct) return;
     G9_CK(hipMemcpyAsync(host, fv, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));
     G9_CK(hipMemcpyAsync(host + 512, fi, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));
+}
+
+// a few logits of each row by id, straight to mapped host memory
+__global__ void k_gather(const float * __restrict__ x, int64_t xs, const int * __restrict__ ids, int n, float * __restrict__ out) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) out[(size_t) blockIdx.y * n + i] = x[blockIdx.y * xs + ids[i]];
+}
+
+const float * Qwen35::gather_rows(const float * src, int64_t stride, int nrows, const int32_t * ids, int n) {
+    if (rs_ || n < 1 || n > GATHER || nrows < 1 || nrows > NMAX) return nullptr;
+    for (int i = 0; i < n; ++i) if (ids[i] < 0 || ids[i] >= c_.n_vocab) return nullptr;
+    if (!ga_host_) {
+        float * host = nullptr;
+        if (hipHostMalloc((void **) &host, (size_t) (NMAX + 1) * GATHER * 4, hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) return nullptr;
+        if (hipHostGetDevicePointer((void **) &ga_mapped_, host, 0) != hipSuccess) { (void) hipHostFree(host); return nullptr; }
+        ga_host_ = host;
+    }
+    memcpy(ga_host_, ids, (size_t) n * 4);
+    k_gather<<<dim3((n + 255) / 256, nrows), 256, 0, st_>>>(src, stride, (const int *) ga_mapped_, n, ga_mapped_ + GATHER);
+    return ga_host_ + GATHER;
 }
 
 void Qwen35::mtp_upload(const float * rows, int n) {

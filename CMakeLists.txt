@@ -146,3 +146,8 @@ add_executable(g9-flint-tools-test EXCLUDE_FROM_ALL tools/g9-flint-tools-test.cp
 target_link_libraries(g9-flint-tools-test PRIVATE llama-common)
 target_include_directories(g9-flint-tools-test PRIVATE src/text)
 set_target_properties(g9-flint-tools-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# CPU only, no model: the sampler with penalties on the top logits against the full row
+add_executable(g9-sampler-test EXCLUDE_FROM_ALL tools/g9-sampler-test.cpp src/text/text.cpp)
+target_link_libraries(g9-sampler-test PRIVATE llama-common)
+target_include_directories(g9-sampler-test PRIVATE src/text)
+set_target_properties(g9-sampler-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

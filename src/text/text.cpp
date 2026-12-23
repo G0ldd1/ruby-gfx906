@@ -277,7 +277,7 @@ Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
     chain_ = llama_sampler_chain_init(llama_sampler_chain_default_params());
     if (p.penalties()) {   // first, so greedy / top-k see the penalised logits; accept() feeds it the reply's tokens
         pen_ = true;
-        llama_sampler_chain_add(chain_, llama_sampler_init_penalties(n_vocab, p.pen_last_n < 0 ? 1 << 16 : p.pen_last_n, p.rep_pen,
+        llama_sampler_chain_add(chain_, llama_sampler_init_penalties(n_vocab, p.pen_window(), p.rep_pen,
                                                                      p.freq_pen, p.pres_pen));
     }
     if (p.temp <= 0.f) {
@@ -292,6 +292,9 @@ Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
     }
     cand_.resize(sizeof(llama_token_data) * n_vocab);
     k_need_ = p.temp <= 0.f ? 1 : p.top_k > 0 && p.top_k <= 64 ? p.top_k : 0;
+    if (pen_ && k_need_ <= 48 && !getenv("G9_NO_TOPK")) pen_need_ = k_need_;   // topk_try / sample_top
+    if (pen_) win_max_ = (size_t) p.pen_window();
+    raise_ = win_max_ > 0 && !p.pen_lowers();
     if (getenv("G9_NO_TOPK") || pen_) k_need_ = 0;   // a penalty can drop a top-k token, so the chain needs them all
 }
 
@@ -369,6 +372,47 @@ int32_t Sampler::sample_topk(const int32_t * ids, const float * vals, int k) {
     return ctr_ ? draw_ctr(a) : a.data[a.selected].id;
 }
 
+int Sampler::topk_try(int rows) const {
+    if (!pen_need_) return k_need_;
+    const int k = std::min({64, 3 * pen_need_ + 13, 512 / std::max(1, rows)});
+    return k > pen_need_ ? k : 0;
+}
+
+bool Sampler::pen_ids(const int32_t * next, int n, int max, std::vector<int32_t> & ids) const {
+    ids.clear();
+    if (!raise_) return true;
+    if ((int) win_n_.size() + n > max) return false;
+    for (const auto & w : win_n_) ids.push_back(w.first);
+    for (int i = 0; i < n; ++i) if (std::find(ids.begin(), ids.end(), next[i]) == ids.end()) ids.push_back(next[i]);
+    return true;
+}
+
+bool Sampler::sample_top(const int32_t * ids, const float * vals, int k, const int32_t * xi, const float * xv, int nx, int32_t & tok) {
+    if (!pen_) { tok = sample_topk(ids, vals, k); return true; }
+    if (!pen_need_ || k <= pen_need_) return false;
+    const float low = vals[k - 1];   // no unlisted token is above
+    top_i_.assign(ids, ids + k); top_v_.assign(vals, vals + k);
+    for (int i = 0; i < nx; ++i) {
+        if (!std::isfinite(xv[i])) return false;
+        if (xv[i] < low || (xv[i] == low && std::find(ids, ids + k, xi[i]) == ids + k)) { top_i_.push_back(xi[i]); top_v_.push_back(xv[i]); }
+    }
+    const int n = (int) top_i_.size();
+    auto * c = (llama_token_data *) cand_.data();
+    for (int i = 0; i < n; ++i) c[i] = {top_i_[i], top_v_[i], 0.f};
+    llama_token_data_array a{c, (size_t) n, -1, false};
+    llama_sampler_apply(llama_sampler_chain_get(chain_, 0), &a);   // the penalties alone; it keeps no trace of the call
+    pen_v_.resize(n);
+    for (int i = 0; i < n; ++i) {
+        if (!std::isfinite(top_v_[i]) || !std::isfinite(c[i].logit)) return false;
+        pen_v_[i] = c[i].logit;
+    }
+    std::partial_sort(pen_v_.begin(), pen_v_.begin() + pen_need_ + 1, pen_v_.end(), std::greater<float>());
+    if (!(pen_v_[pen_need_ - 1] > low)) return false;   // the lowest logit kept: above every unlisted token
+    for (int i = 0; i < pen_need_; ++i) if (!(pen_v_[i] > pen_v_[i + 1])) return false;   // a tie: top_p's cut depends on the order
+    tok = sample_topk(top_i_.data(), top_v_.data(), n);
+    return true;
+}
+
 static uint64_t mix64(uint64_t x) {   // splitmix64's finaliser
     x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
     x ^= x >> 27; x *= 0x94D049BB133111EBull;
@@ -416,7 +460,7 @@ bool Sampler::release_if_cut(int32_t wanted) {
 // G9_PEN_ONCE (default 1): the penalties see each reply token once. 2.1.2 fed it to the chain twice when penalties were
 // set (here and at the end), so frequency_penalty acted twice as strong and repeat_last_n covered half the tokens.
 // 0: as 2.1.2.
-static bool pen_once() { static const bool on = !getenv("G9_PEN_ONCE") || atoi(getenv("G9_PEN_ONCE")) != 0; return on; }
+bool Sampler::pen_once() { static const bool on = !getenv("G9_PEN_ONCE") || atoi(getenv("G9_PEN_ONCE")) != 0; return on; }
 
 void Sampler::accept(int32_t tok) {
     if (pen_ && !pen_once()) llama_sampler_accept(chain_, tok);
@@ -432,6 +476,13 @@ void Sampler::accept(int32_t tok) {
         }
     }
     llama_sampler_accept(chain_, tok);
+    if (win_max_) for (int i = pen_once() ? 1 : 2; i > 0; --i) {
+        win_.push_back(tok); ++win_n_[tok];
+        if (win_.size() <= win_max_) continue;
+        const auto it = win_n_.find(win_.front());
+        if (!--it->second) win_n_.erase(it);
+        win_.pop_front();
+    }
     ++pos_;
     att_ = 0;
 }
