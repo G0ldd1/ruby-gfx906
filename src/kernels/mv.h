@@ -37,6 +37,9 @@ bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_
 // oa + z oz = A[ids[z]] . y_z, ob + z oz = B[ids[z]] . y_z. false (nothing run) otherwise or G9_IDS2=0.
 bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y, int64_t yz, float * oa, float * ob, int64_t oz,
                 hipStream_t s);
+// Only for a single-device Qwen4 gate/up pair. False leaves dispatch to mv_q8_ids2.
+bool mv_q6_static_pair(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y,
+                       int64_t yz, float * oa, float * ob, int64_t oz, hipStream_t s);
 // two one-column matvecs in one launch (blockIdx.z = which): oa = A . ya, ob = B . yb, each with mv_q8's arithmetic.
 // v4 layouts with a fast kernel, A and B of one type and layout only: false (nothing run) otherwise. G9_PAIR=0: off.
 bool mv_q8_pair(const DevMat & A, const void * ya, float * oa, const DevMat & B, const void * yb, float * ob, hipStream_t s);

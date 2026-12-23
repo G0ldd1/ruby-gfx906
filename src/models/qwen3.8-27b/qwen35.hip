@@ -3356,7 +3356,15 @@ void Qwen35::layer_moe(int il, int nt) {
         const void * y = q8_.p;
         int64_t yz = 0;
         if (nt > 1) { k_moe_rows<<<nz, 256, 0, st_>>>((const uint32_t *) q8_.p, nullptr, K, nwe, (uint32_t *) myq_.p); y = myq_.p; yz = E / QK8; }
-        if (mrg || !mv_q8_ids2(Wg, Wu, ids, nz, y, yz, gp, up, GS, st_)) {   // gate + up: one launch when they match
+        static const bool static_pair = [] {
+            const char * flag = getenv("G9_Q6_STATIC_PAIR"), * tune = getenv("G9_TUNE");
+            return flag && std::string(flag) == "1" && tune && !*tune;
+        }();
+        const bool launched = static_pair && c.qwen4 && !mrg && !packed && !rs_ && !split_ && !ts_ && !comm_ &&
+            !o_.share && !o_.reader && o_.n_slots == 1 && o_.dflash_path.empty() && il >= 32 && il < 40 && il < c.n_layer &&
+            E == 2048 && F == 512 && NE == 256 && K == 8 && nt >= 1 && nt <= 8 &&
+            mv_q6_static_pair(Wg, Wu, ids, nz, y, yz, gp, up, GS, st_);
+        if (mrg || (!launched && !mv_q8_ids2(Wg, Wu, ids, nz, y, yz, gp, up, GS, st_))) {   // gate + up: one launch when they match
             if (!mv_q8_ids(Wg, ids, nz, y, yz, gp, GS, st_)) throw nogk(Wg);
             if (!mrg && !mv_q8_ids(Wu, ids, nz, y, yz, up, GS, st_)) throw nogk(Wu);
         }
