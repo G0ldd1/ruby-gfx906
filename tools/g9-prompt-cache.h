@@ -94,6 +94,21 @@ template<class Slot, class Tokens> size_t reusable(const Slot & s, const Scope &
     return n;
 }
 
+// The idle slot for a request: the one it can reuse most of. With nothing to tell slots apart by, an empty slot or one that
+// holds a completion goes before one that holds a chat (an editor sends a completion at every pause, and it shares nothing
+// with a chat: so completions cost at most one chat its slot), then the one used longest ago. -1: all busy.
+template<class Slots, class Tokens, class Busy> int pick(const Slots & slots, const Scope & scope, const Tokens & t, Busy busy, size_t & reuse) {
+    int best = -1;
+    reuse = 0;
+    const auto chat = [&](int i) { return !slots[i].aside && !slots[i].cur.empty(); };
+    for (int i = 0; i < (int) slots.size(); ++i) {
+        if (busy(slots[i])) continue;
+        const size_t n = reusable(slots[i], scope, t);
+        if (best < 0 || n > reuse || (n == reuse && (chat(i) != chat(best) ? chat(best) : slots[i].used < slots[best].used))) { best = i; reuse = n; }
+    }
+    return best;
+}
+
 // Called when a request starts to read into the slot. Empty cur enforces m.reset() on the next read.
 template<class Slot> void assign(Slot & s, const Scope & scope) {
     if (s.scope == scope) return;

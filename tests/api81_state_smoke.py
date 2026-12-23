@@ -8,7 +8,7 @@ def run(client):
     other = {"X-Ruby-Session": secrets.token_hex(32)}
     prompt = dict(model="m", input="Answer with one word: blue.", max_output_tokens=16,
                   temperature=0, store=True, instructions="Keep your answer short.")
-    client.expect("POST", root, prompt, status=400)
+    assert client.expect("POST", root, prompt)["store"] is False   # no session: answered, not stored
     first = client.expect("POST", root, prompt, headers=owner)
     assert first["store"] is True and first["status"] in ("completed", "incomplete")
     path = root + "/" + first["id"]

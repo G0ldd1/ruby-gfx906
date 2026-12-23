@@ -203,6 +203,8 @@ class Responses:
             elif n.endswith("input.done"):
                 eq(f["input"], it["text"], n)
         out = last["response"]["output"]
+        if last["response"]["status"] == "completed":   # a call that broke after a whole one: seen in the events, never offered
+            items = [i for i in items if i["done"] or not i["type"].endswith("_call")]
         eq([(o["id"], o["type"]) for o in out], [(i["id"], i["type"]) for i in items], "output items against events")
         for o, i in zip(out, items):
             if i["done"]:
@@ -843,16 +845,64 @@ def responses__patch_call():
 
 @check
 def responses__bad_patch():
-    """a patch without its envelope, or cut inside it, is an error and never a finished call"""
+    """a patch the client would refuse is its to refuse (Codex tells the model why); a call cut inside its JSON is never finished"""
     api = APIS["responses"]
-    for text in (call("apply_patch", input="*** Add File: a\n+x"), call("apply_patch", input=PATCH[:60]), call("apply_patch", input=PATCH)[:-50]):
-        k = key(); E.say(k, text, times=2)
-        b = dict(api.body([("user", k)]), tools=patch_tools())
-        s = ask_stream(api, b)
-        assert s.error and s.calls == [], s.raw[-1]
-        assert not any(n == "response.output_item.done" and f["item"]["type"] == "custom_tool_call" for n, f in s.raw)
-        st, _, d = S.raw("POST", api.path, b)
-        assert st == 500 or not [i for i in json.loads(d)["output"] if i["type"].endswith("_call")], d[:300]
+    for text in ("*** Add File: a\n+x", PATCH[:60], PATCH + "\n\n"):
+        k = key(); E.say(k, call("apply_patch", input=text), times=2)
+        w, s = ask(api, b := dict(api.body([("user", k)]), tools=patch_tools())), ask_stream(api, b)
+        eq((w.calls, s.calls), ([("apply_patch", {"input": text})],) * 2)
+    k = key(); E.say(k, call("apply_patch", input=PATCH)[:-50], times=2)
+    b = dict(api.body([("user", k)]), tools=patch_tools())
+    s = ask_stream(api, b)
+    assert s.error and s.calls == [], s.raw[-1]
+    assert not any(n == "response.output_item.done" and f["item"]["type"] == "custom_tool_call" for n, f in s.raw)
+    st, _, d = S.raw("POST", api.path, b)
+    assert st == 500 or not [i for i in json.loads(d)["output"] if i["type"].endswith("_call")], d[:300]
+
+
+@check
+def responses__whole_call_then_broken():
+    """Codex runs a call when it is done, and would run it again after a failed reply: the reply ends with it"""
+    api, k = APIS["responses"], key()
+    E.say(k, call("read", path="a") + "\n" + call("read", path="abc")[:-32])
+    s = ask_stream(api, api.body([("user", k)], tools=True))
+    if FEATURES:   # G9_TOOL_BATCH: all or none, and none was sent
+        assert s.error and s.calls == []; return
+    eq((s.raw[-1][0], s.calls), ("response.completed", [("read", {"path": "a"})]))
+
+
+@check
+def responses__developer_message_in_a_chat():
+    """Codex adds them; Qwen3.8's template takes a system message only at the start"""
+    api, k = APIS["responses"], key()
+    E.say(k, "Fine.")
+    items = [{"role": "user", "content": k}, {"role": "assistant", "content": "ok"}, {"role": "developer", "content": "MODE-NOW-READ-ONLY"}, {"role": "user", "content": "go"}]
+    eq(ask(api, {"model": "m", "input": items, "max_output_tokens": 20}).text, "Fine.")
+    p = E.log(k)[0]["prompt"]; assert p.index(k) < p.index("MODE-NOW-READ-ONLY") < p.rindex("go"), p
+
+
+@check
+def responses__websocket_off():
+    if FEATURES:
+        return
+    up = {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
+    eq(S.raw("GET", "/v1/responses", headers=up)[0], 426); eq(S.raw("GET", "/v1/responses")[0], 404)
+    eq(S.raw("GET", "/v1/responses", headers=dict(up, Authorization=None))[0], 401)
+
+
+@check
+def chat__strict_schema_we_cannot_enforce():
+    """openai-agents sends strict: true with every tool, $ref for nested models: never a refusal"""
+    api, k = APIS["chat"], key(); E.say(k, call("read", path="a"))
+    tool = {"type": "function", "function": {"name": "read", "strict": True, "parameters": {"type": "object", "properties": {"path": {"$ref": "#/$defs/P"}},
+            "required": ["path"], "additionalProperties": False, "$defs": {"P": {"type": "string", "minLength": 1}}}}}
+    eq(ask(api, dict(api.body([("user", k)]), tools=[tool])).calls, [("read", {"path": "a"})])
+
+
+@check
+def ollama__show_says_insert():
+    j = S.post("/api/show", {"model": "m"})
+    assert "insert" in j["capabilities"] and ".Suffix" in j["template"], j
 
 
 @check
@@ -865,12 +915,13 @@ def responses__input_tokens():
 
 @check
 def responses__limit_keeps_whole_calls():
-    """one whole call, then the limit inside the second: neither finished nor lost without a word"""
+    """one whole call, then the limit inside the second. Streamed, the first may already be running: the reply ends with it.
+    Whole, nothing went out yet: it is only cut"""
     api, k = APIS["responses"], key()
     E.say(k, call("read", path="a") + "\n" + call("read", path="bbbb cccc dddd eeee ffff gggg hhhh"), times=2)
     b = api.body([("user", k)], tools=True, limit=48)
     s, w = ask_stream(api, b), ask(api, b)
-    eq((s.end, w.end), ("length", "length")); assert len(s.calls) <= 1
+    eq((s.end, w.end), ("length" if FEATURES else "tool", "length")); eq(len(s.calls), 0 if FEATURES else 1)
 
 
 # ======================================================================================= Anthropic and Ollama only

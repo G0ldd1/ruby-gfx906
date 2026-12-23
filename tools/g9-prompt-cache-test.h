@@ -52,6 +52,22 @@ static void cache_checks() {
     g9cache::assign(s, fresh);
     CHECK(s.dirty && s.cur.empty() && !store.cut && !s.mtp_n && !s.kept && s.pt.empty() && !s.bl_ok && !s.in_model,
           "scope change invalidates checkpoint, live and pending MTP state before cancellation");
+    {   // which slot a request takes
+        struct S { Scope scope; std::vector<int> cur; std::shared_ptr<Store> ck = std::make_shared<Store>(); uint64_t used = 0; bool aside = false, busy = false; };
+        std::vector<S> s(3);
+        auto took = [&](std::vector<int> t, const Scope & who = {}) { size_t n = 0; return pick(s, who, t, [](const S & x) { return x.busy; }, n); };
+        s[0].cur = {1, 2, 3}; s[0].used = 1; s[1].cur = {4, 5}; s[1].used = 2; s[2].cur = {6}; s[2].used = 3;
+        CHECK(took({9}) == 0, "slots: nothing to tell them apart: the one used longest ago");
+        CHECK(took({4, 5, 7}) == 1, "slots: the one that can be reused");
+        CHECK(took({4, 5, 7}, fresh) == 0, "slots: another session's is never reused");
+        s[2].aside = true;
+        CHECK(took({9}) == 2, "slots: a completion's before a chat's, whoever asks");
+        CHECK(took({1, 2, 3, 4}) == 0, "slots: reuse comes first");
+        s[1].cur.clear(); s[1].used = 9; s[2].aside = false;
+        CHECK(took({9}) == 1, "slots: an empty one before a chat's");
+        for (auto & x : s) x.busy = true;
+        CHECK(took({9}) == -1, "slots: all busy");
+    }
     store.cut = 2;
     Scope owner = fresh;
     CHECK(!g9cache::moved(owner, fresh, store) && store.cut == 2, "one-conversation engine: the same session keeps its state");

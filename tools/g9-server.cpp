@@ -1650,17 +1650,10 @@ private:
                 q_.pop_front();
                 continue;
             }
-            int best = -1; size_t bl = 0;
             const auto & T = q_.front()->T;
             const auto & scope = q_.front()->r.scope;
-            for (int s = 0; s < (int) S_.size(); ++s) {
-                if (S_[s].job) continue;
-                const size_t L = g9cache::reusable(S_[s], scope, T);
-                // A completion (an editor sends one at every pause) shares nothing with a chat: with nothing to reuse, a request
-                // takes an empty slot or a completion's before one that holds a chat, so completions cost at most one chat its slot
-                const auto chat = [&](int i) { return !S_[i].aside && !S_[i].cur.empty(); };
-                if (best < 0 || L > bl || (L == bl && (chat(s) != chat(best) ? chat(best) : S_[s].used < S_[best].used))) { best = s; bl = L; }
-            }
+            size_t bl = 0;
+            const int best = g9cache::pick(S_, scope, T, [](const Slot & x) { return bool(x.job); }, bl);
             if (best < 0) break;
             Slot & S = S_[best];   // its state changes hands in read()
             S.aside = q_.front()->r.plain_completion;
@@ -4182,14 +4175,17 @@ int main(int argc, char ** argv) {
         return prepare(std::move(oai), &tools);
     };
 #include "responses-compact-http.inc"
-    auto prepare_responses = [&](const httplib::Request & rq, ResponsesTurn & t, bool generate) {   // generate false: checked or counted only
+    auto open_response = [&](ResponsesTurn & t) {   // the response object the reply's events carry
         t.items.new_id = [](const char * pre) { return rand_id(pre); };
+        t.base = g9api::resp_object(t.body, rand_id("resp_"), alias);
+        response_state.decorate(t.state, t.base);
+    };
+    auto prepare_responses = [&](const httplib::Request & rq, ResponsesTurn & t, bool generate) {   // generate false: checked or counted only
         const auto cache = generate ? cache_request(rq, t.body) : g9cache::Request{};
         if (compact_codec.ready()) compact_turn(rq, t, generate);
         else t.p = render_responses(t);
         if (generate && !t.compact_only) cache_bind(cache, t.p);
-        t.base = g9api::resp_object(t.body, rand_id("resp_"), alias);
-        response_state.decorate(t.state, t.base);
+        open_response(t);
     };
     auto respond = [&eng, compact_usage](ResponsesTurn & t, const std::function<bool(const char *, const json &)> & end) {
         const json only = t.compact_only ? compact_usage(t.compact_before) : json();

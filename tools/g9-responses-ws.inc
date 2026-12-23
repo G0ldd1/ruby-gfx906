@@ -48,7 +48,8 @@
                         else if (!parent.empty() && (!response_state.enabled() || session.empty())) throw g9api::StateError(404, "response not found or expired");
                         t.state = response_state.begin(body, session);   // as over HTTP: what cannot be stored is answered unstored
                         t.body = std::move(body);
-                        prepare_responses(rq, t, generate);
+                        if (!generate && t.body.at("input") == json::array()) open_response(t);   // a warm-up with nothing to check yet
+                        else prepare_responses(rq, t, generate);
                     } catch (const g9api::StateError & e) {
                         if (e.status == 404) reject("previous_response_not_found", e.what(), 400, "previous_response_id");
                         else reject("invalid_request", e.what(), e.status);

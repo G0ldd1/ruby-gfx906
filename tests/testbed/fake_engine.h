@@ -115,6 +115,7 @@ public:
             queue_.pop_front();
 #ifdef TB_CACHE
             g9cache::assign(S_[s], r.scope);
+            S_[s].aside = r.plain_completion;
 #endif
             S_[s].rec = rec; S_[s].used = ++tick_;
             rec->slot = s; rec->n_reused = out.n_reused; rec->state = "prefill";
@@ -214,22 +215,24 @@ private:
         bool bl_ok = false, in_model = false, dirty = false;
 #ifdef TB_CACHE
         g9cache::Scope scope;
+        bool aside = false;
 #endif
     };
 
     // the idle slot that shares the longest prefix, else the least recently used one; -1: all busy
     int pick(const std::vector<int32_t> & T, const GenReq & r, int & reuse) const {
-        int best = -1; size_t bl = 0;
+        size_t bl = 0;
+#ifdef TB_CACHE
+        const int best = g9cache::pick(S_, r.scope, T, [](const Slot & x) { return x.rec != nullptr; }, bl);
+#else
+        int best = -1;
         for (int s = 0; s < (int) S_.size(); ++s) {
             if (S_[s].rec) continue;
-#ifdef TB_CACHE
-            const size_t l = g9cache::reusable(S_[s], r.scope, T);
-#else
             const size_t m = std::min(T.size() - 1, S_[s].cur.size());
             const size_t l = std::mismatch(T.begin(), T.begin() + m, S_[s].cur.begin()).first - T.begin();
-#endif
             if (best < 0 || l > bl || (l == bl && S_[s].used < S_[best].used)) { best = s; bl = l; }
         }
+#endif
         reuse = (int) bl;
         return best;
     }
