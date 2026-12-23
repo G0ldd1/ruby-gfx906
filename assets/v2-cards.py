@@ -217,7 +217,7 @@ def hero213(t):
     h, tw, gap, x = 250, 214, 12, 28
     o = head(t, h, "Ruby 2.1.3: Qwen4-35B-A3B on one MI50, " + ", ".join(f"{a} {b} tok/s" for a, b, _ in N["h213"]), "RUBY 2.1.3")
     o += [f'<text x="28" y="70" font-size="28" font-weight="700" fill="{t["ink"]}">Qwen4-35B-A3B at up to {N["h213"][0][1]} tok/s on one MI50</text>',
-          f'<text x="932" y="38" font-size="13" text-anchor="end" fill="{t["ink2"]}">UD-Q4_K_XL · MI50 32 GB · against llama.cpp</text>']
+          f'<text x="932" y="38" font-size="13" text-anchor="end" fill="{t["ink2"]}">UD-Q4_K_XL · MI50 32 GB · 190 W · against llama.cpp</text>']
     for i, (lab, v, f) in enumerate(N["h213"]):
         o += tile(t, x + i * (tw + gap), 92, tw, lab, v, "tok/s", "", f"llama.cpp {f:g} tok/s")
         o.append(mark(t, x + i * (tw + gap) + tw - 16, 120, f"{v / f:.1f}×"))

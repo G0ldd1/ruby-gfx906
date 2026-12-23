@@ -107,7 +107,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
   `ruby`. `GET /health` is the router's own health. `POST /ruby/load` and `POST /ruby/unload` with
   `{"model": NAME}` load or unload by hand; `GET /ruby/status` shows the cards and what is planned on each.
 - `--preload qwen4` loads a model at start; `--idle-unload 30` unloads a model idle for 30 minutes.
-- `-e API_KEY=...`: clients must send `Authorization: Bearer KEY` (or `x-api-key: KEY`).
+- `-e API_KEY=...`: clients must send `Authorization: Bearer KEY` (or `x-api-key: KEY`). Since 2.2.2 the key is checked before the
+  request body is read, and bodies over 100 MiB get HTTP 413.
 - Each model's server log is `/tmp/ruby-serve/NAME.log` in the container (`RUBY_LOG_DIR`).
 
 The printed commands mount the models folder you pulled into, keep the server on this machine (`127.0.0.1`), and pick
