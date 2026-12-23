@@ -5,6 +5,7 @@
 #include "g9-tool-guard.h"
 #include "responses-compact-test.h"
 #include "g9-fim-test.h"
+#include "g9-gemini-test.h"
 #include "json-schema-to-grammar.h"
 #include "g9-server-gauge.h"
 #include <cctype>
@@ -109,6 +110,7 @@ int main() {
     cache_checks();
     responses_stream_checks();
     g9fim::test([](bool ok, const char * label) { CHECK(ok, label); });
+    g9gemini::test([](bool ok, const char * label) { CHECK(ok, label); });
     // Flint's copied drafts: latest match wins ties, longest takes precedence.
     {
         g9::FlintSpec f;

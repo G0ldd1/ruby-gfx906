@@ -53,6 +53,7 @@
 #include "g9-tool-guard.h"   // strict schemas and checked tool batches
 #include "g9-prompt-cache.h"
 #include "g9-fim-vocab.h"
+#include "g9-gemini.h"
 #include "json-schema-to-grammar.h"
 #include "fit.h"
 #include "mtp_head.h"
@@ -3412,7 +3413,12 @@ int main(int argc, char ** argv) {
         res.status = st;
         res.set_content(g9api::anth_error(type, msg).dump(), "application/json");
     };
+    auto gemini_error = [](httplib::Response & res, int code, const std::string & msg) {
+        res.status = code;
+        res.set_content(g9gemini::dump(g9gemini::error(code, msg)), "application/json");
+    };
     auto api_of = [](const std::string & path) {   // 'o'penai, o'l'lama, 'a'nthropic
+        if (g9gemini::path(path)) return 'g';
         if (path.rfind("/api/", 0) == 0) return 'l';
         if (path.rfind("/v1/messages", 0) == 0) return 'a';
         return 'o';
@@ -3441,10 +3447,13 @@ int main(int argc, char ** argv) {
                 for (size_t i = 0; i < want.size(); ++i) diff |= (unsigned) (unsigned char) want[i] ^ (unsigned) (i < h.size() ? (unsigned char) h[i] : 0);
                 return diff == 0;
             };
-            if (same(rq.get_header_value("Authorization"), "Bearer " + api_key) || same(rq.get_header_value("x-api-key"), api_key))
+            if (same(rq.get_header_value("Authorization"), "Bearer " + api_key) || same(rq.get_header_value("x-api-key"), api_key) ||
+                (g9gemini::path(rq.path) && rq.get_header_value_count("x-goog-api-key") == 1 &&
+                 same(rq.get_header_value("x-goog-api-key"), api_key)))
                 return httplib::Server::HandlerResponse::Unhandled;
             const char a = api_of(rq.path);
-            if (a == 'l') ollama_err(res, 401, "invalid or missing API key");
+            if (a == 'g') gemini_error(res, 401, "invalid or missing API key");
+            else if (a == 'l') ollama_err(res, 401, "invalid or missing API key");
             else if (a == 'a') anth_err(res, 401, "invalid or missing API key", "authentication_error");
             else {
                 res.status = 401;
@@ -3474,7 +3483,8 @@ int main(int argc, char ** argv) {
         if (res.status != 404 || !res.body.empty()) return;
         const char a = api_of(rq.path);
         const std::string m = "no such endpoint: " + rq.method + " " + rq.path;
-        if (a == 'l') ollama_err(res, 404, m);
+        if (a == 'g') gemini_error(res, 404, "no such Gemini endpoint");
+        else if (a == 'l') ollama_err(res, 404, m);
         else if (a == 'a') anth_err(res, 404, m, "not_found_error");
         else oai_err(res, 404, m, "not_found_error");
     });
@@ -3484,7 +3494,8 @@ int main(int argc, char ** argv) {
         try { if (ep) std::rethrow_exception(ep); } catch (const std::exception & e) { m += std::string(": ") + e.what(); } catch (...) {}
         fprintf(stderr, "g9-server: %s %s: %s\n", rq.method.c_str(), rq.path.c_str(), m.c_str());
         const char a = api_of(rq.path);
-        if (a == 'l') ollama_err(res, 500, m);
+        if (a == 'g') gemini_error(res, 500, "internal error");
+        else if (a == 'l') ollama_err(res, 500, m);
         else if (a == 'a') anth_err(res, 500, m, "api_error");
         else oai_err(res, 500, m, "server_error");
     });
@@ -3995,6 +4006,7 @@ int main(int argc, char ** argv) {
     };
 
 #include "g9-fim-routes.inc"
+#include "g9-gemini-routes.inc"
 
     // ======================================================== OpenAI: POST /v1/chat/completions
     svr.Post("/v1/chat/completions", [&](const httplib::Request & rq, httplib::Response & res) {
