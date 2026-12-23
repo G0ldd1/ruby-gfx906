@@ -57,7 +57,7 @@ Method and notes: [docs/fine-tunes.md](../../docs/fine-tunes.md).
 
 The fine-tunes run on the same kernels and backend as the base model. Their smaller speed-ups mean the weight
 types they use haven't had the model-specific tuning the main files have had, not that they take a different code
-path. That tuning is on hold for now: a Qwen4 27B model is expected soon, and the tuning time goes there first.
+path.
 
 ## Reproduce
 
