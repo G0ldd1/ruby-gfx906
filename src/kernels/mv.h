@@ -76,6 +76,8 @@ bool mv_q8_glu_ok(const DevMat & up, const DevMat & gate);   // mv_q8_glu would 
 // multi-column use (MTP verify, chunked prefill): ROW layout wherever a ROW kernel exists and 4 rows a block for 2..4
 // columns (UD-IQ3_XXS MTP depth 1: 36.4 -> 44.6 tok/s). Call before loading weights. G9_MULTI=0 / G9_LAYOUT / G9_ROW_RNC override.
 void mv_set_multi(bool on);
+// Effective reduction width, including environment and tune-table overrides.
+int mv_q8_waves(const V4Layout & L, bool grouped);
 int mv_splits(const DevMat & W);   // a good ks for mv_q8 (1 unless the matrix has few row groups)
 
 // Tune table (ruby): launch choices per ggml type, or per matrix shape (TYPE/NxK), overriding the built-in rules.

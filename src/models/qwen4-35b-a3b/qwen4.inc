@@ -388,4 +388,5 @@ __global__ void __launch_bounds__(256) k_moe_route2(const float * __restrict__ l
 #include "qwen4_r8.inc"      // attention tiny-kernel fusion (G9_R8_FUSE)
 #include "qwen4_r9.inc"      // tile-major gate/up for short verifies (G9_R9_VER)
 #include "qwen4_r11.inc"     // same-size packed K experts (G9_R11_PACK)
+#include "qwen4_q6x.inc"     // stock-order all-Q6_K experts (G9_Q6_EXACT)
 #include "qwen4_mixn.inc"    // the mixer for 2 .. 8 columns in one launch

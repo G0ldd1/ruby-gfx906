@@ -631,9 +631,10 @@ bool Qwen35::q4_moe(int il, int nt) {
         return !W.L.row && W.L.type == GGML_TYPE_Q8_0 && W.L.K == K_ && W.L.N == N_ && W.L.rem == 0 && W.L.nsb_full == K_ / 64 && W.L.n_rg == N_ / 64;
     };
     const bool e8 = tg == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q8_0;   // an all-Q8_0 MTP head file
-    if (tg == GGML_TYPE_Q6_K) {
-        // The fused expert path changes greedy output for Q5_K_XL's all-Q6_K layers.
-        // Keep these layers on layer_moe until their fused arithmetic passes identity.
+    // The first fused path changed greedy output for Q5_K_XL's all-Q6_K layers, so they stay on layer_moe,
+    // unless q4_r11_names packed them for G9_Q6_EXACT (qwen4_q6x.inc). Readers inherit the owner's layout.
+    const bool q6x = tg == GGML_TYPE_Q6_K && Wg.L.r11 && Wu.L.r11 && Wd.L.r11 && td == GGML_TYPE_Q6_K;
+    if (tg == GGML_TYPE_Q6_K && !q6x) {
         static const bool requested = getenv("G9_Q6_FUSE") && atoi(getenv("G9_Q6_FUSE")) != 0;
         if (requested) {
             static const int logged = fprintf(stderr, "qwen4: G9_Q6_FUSE requested; Q6_K gate/up use the stock expert path (greedy identity)\n");
@@ -643,7 +644,7 @@ bool Qwen35::q4_moe(int il, int nt) {
     }
     if (e8) { if (!q8e(Wg, E, F) || !q8e(Wu, E, F) || !q8e(Wd, F, E) || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes) return false; }
     else {
-    if (!(tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K) || !(td == GGML_TYPE_Q5_K || td == GGML_TYPE_Q6_K)) return false;
+    if (!(tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K || q6x) || !(td == GGML_TYPE_Q5_K || td == GGML_TYPE_Q6_K)) return false;
     if (!kq(Wg, tg, E, F) || !kq(Wu, tg, E, F) || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes || !kq(Wd, td, F, E)) return false;
     }
     const ggml_type ts = Sg.L.type;   // the shared expert: Q8_0, or Q5_K (blk.40, the MTP layer)
@@ -656,7 +657,10 @@ bool Qwen35::q4_moe(int il, int nt) {
     int * ids = msel_.as<int>();
     float * wts = (float *) (ids + (size_t) mnb_ * K), * sg = wts + (size_t) mnb_ * K;
     static const bool r1 = !getenv("G9_ROUTE1") || atoi(getenv("G9_ROUTE1")) != 0;   // 0: router and route as 2 launches
-    if (r1 && NE <= 256 && nt <= 64)
+    if (r1 && q6x && NE <= 256 && nt <= 64)
+        q6x_router(nt, Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), c.expert_weights_scale,
+                   Vv(L(il, "ffn_gate_inp_shexp.weight")), ids, wts, sg, o_.reader ? 64 : 0, st_);
+    else if (r1 && NE <= 256 && nt <= 64)
     {
         const float * ws = Vv(L(il, "ffn_gate_inp_shexp.weight"));
         // decode_batch B > 1: k_q4_router_b reads the router weights once for all columns (G9_ROUTER_B=0: k_q4_router)
@@ -706,6 +710,10 @@ bool Qwen35::q4_moe(int il, int nt) {
     if (Wg.L.r11 || Wu.L.r11 || Wd.L.r11) {
         if (!Wg.L.r11 || !Wu.L.r11 || !Wd.L.r11 || e8 || ts != GGML_TYPE_Q8_0)
             throw std::runtime_error("qwen4: incompatible R11 expert layouts");
+        if (q6x) {
+            q6x_moe(nt, Wg, Wu, Wd, Sg, Su, Sd, ids, wts, sg, y8, hq, shq, out, st_);
+            return true;
+        }
         auto * run = nt == 1 ? q4_r11_moe<false> : q4_r11_moe<true>;
         run(nt, Wg, Wu, Wd, Sg, Su, Sd, ids, wts, sg, y8, hq, shq, out, st_);
         return true;
