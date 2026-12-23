@@ -989,6 +989,10 @@ static __device__ __forceinline__ void ink_columns(const uint8_t * mat, size_t g
             float tmp[1]={acc[k]};
             fast_sb<T,1,0,0,G,BS,BPQ,W>(words,in[k],0,(int64_t)j*G*BPQ,tmp,lds);
             acc[k]=tmp[0];
+            // Limit live Q8 activation loads to a pair at a time on gfx906.
+            if constexpr (T == GGML_TYPE_Q8_0 && Count == 4) {
+                if (k == 1) __builtin_amdgcn_sched_barrier(0);
+            }
         }
     };
     uint32_t wa[W];
