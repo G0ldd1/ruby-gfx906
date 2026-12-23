@@ -7,7 +7,10 @@ struct GenEngine;
 std::unique_ptr<GenEngine> g9_test_engine(const char * gguf, int n_ctx, int n_slots);
 #define G9_TEST_ENGINE 1
 #define main g9_server_main
-#include "../../tools/g9-server.cpp"
+#ifndef TB_SERVER   // breaks.py: a copy with a fault in it
+#define TB_SERVER "../../tools/g9-server.cpp"
+#endif
+#include TB_SERVER
 #undef main
 #include "fake_engine.h"
 #include "repack.h"

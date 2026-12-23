@@ -55,8 +55,8 @@ class Pi:
     """pi over one of the APIs it speaks"""
     tools = {"write": ("write", "path", "content"), "run": "bash"}
 
-    def __init__(self, api, path):
-        self.api, self.path, self.name = api, path, "pi-" + api
+    def __init__(self, api, path, thinking=True):
+        self.api, self.path, self.name, self.thinking = api, path, "pi-" + api, thinking
 
     def here(self):
         return PI.is_dir()
@@ -67,12 +67,12 @@ class Pi:
     def env(self, s):
         d = HOME / self.name
         d.mkdir(parents=True, exist_ok=True)
-        m = {"id": "ruby-testbed", "name": "ruby", "reasoning": True, "contextWindow": s.ctx, "maxTokens": 2000}
+        m = {"id": "ruby-testbed", "name": "ruby", "reasoning": self.thinking, "contextWindow": s.ctx, "maxTokens": 2000}
         (d / "models.json").write_text(json.dumps({"providers": {"ruby": {"baseUrl": f"http://127.0.0.1:{s.port}{self.path}", "api": self.api, "apiKey": s.key, "models": [m]}}}))
         return dict(KEEP, PI_CODING_AGENT_DIR=str(d), PI_OFFLINE="1", PI_TELEMETRY="0", PI_SKIP_VERSION_CHECK="1")
 
     def argv(self, prompt, more=False):
-        return ["pi", "-p", "--model", "ruby/ruby-testbed", "--thinking", "low", "-na"] + (["-c"] if more else []) + [prompt]
+        return ["pi", "-p", "--model", "ruby/ruby-testbed", "--thinking", "low" if self.thinking else "off", "-na"] + (["-c"] if more else []) + [prompt]
 
 
 def go(cl, s, cwd, prompt, more=False, timeout=60):
@@ -138,7 +138,7 @@ def agent_killed(cl, s):
     try:
         t0 = time.time()
         while not any(r["state"] == "held" for r in mine(s, k)):
-            assert time.time() - t0 < 30, "no request arrived"
+            assert time.time() - t0 < 30 and p.poll() is None, "no request arrived"
             time.sleep(0.02)
     finally:
         os.killpg(p.pid, signal.SIGKILL); p.wait()
@@ -326,7 +326,7 @@ def main():
         binary.chmod(0o755)
     with Server(binary=binary, ctx=65536) as s:   # Claude Code's own prompt is about 20 000 tokens
         if part == "cli":
-            for cl in (Claude(), Pi("openai-completions", "/v1"), Pi("openai-responses", "/v1"), Pi("anthropic-messages", ""), Pi("google-generative-ai", "/v1beta")):
+            for cl in (Claude(), Pi("openai-completions", "/v1"), Pi("openai-responses", "/v1"), Pi("anthropic-messages", ""), Pi("google-generative-ai", "/v1beta", thinking=False)):   # the Gemini routes refuse includeThoughts
                 if not cl.here():
                     run(cl.name, lambda: "SKIP not on this machine"); continue
                 if cl.name == "pi-google-generative-ai" and s.raw("GET", "/v1beta/models")[0] == 404:
