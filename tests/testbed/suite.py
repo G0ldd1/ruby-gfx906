@@ -16,6 +16,7 @@ CHECKS, ALONE, KNOWN = [], [], {}
 _n = itertools.count(1)
 S = None    # the server
 E = None    # its engine
+FEATURES = False   # --features
 
 
 def check(f=None, alone=False, known=None):
@@ -358,6 +359,16 @@ def ask(api, body, status=200):
     return api.whole(j) if status == 200 else j
 
 
+def ask_broken(api, body):
+    """a whole reply that breaks off inside a call. With the tool features on, Chat and Responses may answer with an error"""
+    st, _, d = S.raw("POST", api.path, dict(body, stream=False))
+    if FEATURES and st == 500:
+        assert api.error_ok(json.loads(d)) and "tool" in d.decode(), d[:300]
+        return None
+    assert st == 200, f"HTTP {st} {d[:300]!r}"
+    return api.whole(json.loads(d))
+
+
 def ask_stream(api, body):
     return api.folded(S.stream(api.path, body))
 
@@ -482,8 +493,8 @@ def broken_call(api):
     k = key()
     body = api.body([("user", k)], tools=True)
     E.say(k, "Now.\n" + call("read", path="abc")[:-32], times=2)
-    w = ask(api, body)
-    eq(w.calls, []); assert "abc" in w.text, w.text
+    if w := ask_broken(api, body):
+        eq(w.calls, []); assert "abc" in w.text, w.text
     s = ask_stream(api, body)
     assert s.error and "tool call" in s.error, f"no error in the stream: {s.raw[-2:]}"
     eq(s.calls, [], "calls after an error")
@@ -494,7 +505,9 @@ def broken_call(api):
 def broken_call_reasoning(api):
     k = key()
     E.say(k, "Now.\n" + call("read", path="abc")[:-32], think="SECRET-PLAN")
-    w = ask(api, api.body([("user", k)], tools=True))
+    w = ask_broken(api, api.body([("user", k)], tools=True))
+    if w is None:
+        return
     eq(w.calls, []); assert "</think>" not in w.text and "SECRET-PLAN" not in w.text, f"reasoning in the content: {w.text!r}"
 
 
@@ -913,7 +926,7 @@ def modules(srv, only):
 
 
 def main():
-    global S, E
+    global S, E, FEATURES
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-k", default="", help="only checks whose name holds this")
     ap.add_argument("--jobs", type=int, default=6)
@@ -933,7 +946,7 @@ def main():
         kind = "PASS" if err is None else "FAIL"
         if name in KNOWN:
             sign, what = KNOWN[name]
-            if err is None:
+            if err is None and not FEATURES:   # a feature may well mend it
                 kind, err = "FAIL", "fixed: take it off the KNOWN list (" + what + ")"
             elif sign in err:
                 kind, err = "KNOWN", what
@@ -951,6 +964,7 @@ def main():
         report(name, err, time.time() - t)
 
     env = dict(e.split("=", 1) for e in a.env)
+    FEATURES = a.features
     if a.features:
         env = dict(SWITCHES, **env)
     with Server(binary=a.bin, model=a.model, env=env, log=a.keep_log) as S:
