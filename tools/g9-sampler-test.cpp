@@ -37,7 +37,38 @@ static bool cycle(int window) {
     return true;
 }
 
+// An abandoned draft must not enter the penalty window. An ambiguous or
+// incomplete shortlist must leave the sampler ready for the full row.
+static bool rejected_draft() {
+    SamplerParams p; p.temp = 0; p.pres_pen = -2; p.pen_last_n = 2;
+    Sampler fast(p, 96), full(p, 96);
+    fast.accept(90); full.accept(90);
+    int32_t drafts[] = {80, 80, 81};
+    std::vector<int32_t> extra;
+    if (fast.pen_ids(drafts, 3, 3, extra) || !extra.empty()) return false;
+    if (!fast.pen_ids(drafts, 3, 4, extra)) return false;
+    std::sort(extra.begin(), extra.end());
+    if (extra != std::vector<int32_t>({80, 81, 90})) return false;
+    if (fast.topk_try(512) != 0 || fast.topk_try(1) < 2) return false;
+    const int32_t ids[] = {0, 1, 2};
+    const float vals[] = {3.f, 3.f, 0.f};
+    const float xs[] = {-4.f, -4.f, -4.f};
+    int32_t tok = -1;
+    if (fast.sample_top(ids, vals, 3, extra.data(), xs, 3, tok)) return false;
+    std::vector<float> row(96, -4.f);
+    row[0] = row[1] = 3.f; row[2] = 0.f;
+    tok = fast.sample(row.data());
+    if (tok != full.sample(row.data())) return false;
+    fast.accept(tok); full.accept(tok);
+    if (!fast.pen_ids(drafts, 0, 2, extra) || extra.size() != 2) return false;
+    for (auto id : extra) if (id != 90 && id != tok) return false;
+    row[80] = 4.f;
+    return fast.sample(row.data()) == full.sample(row.data());
+}
+
 int main(int argc, char ** argv) {   // [part parts]: every parts-th case, to run the parts side by side
+    if (!rejected_draft()) { puts("FAIL rejected draft / tie fallback"); return 1; }
+    if (argc == 2 && std::string(argv[1]) == "--rejected-draft") { puts("PASS rejected draft / tie fallback"); return 0; }
     const int part = argc > 2 ? atoi(argv[1]) : 0, parts = argc > 2 ? atoi(argv[2]) : 1;
     int nth = 0;
     std::mt19937_64 rng(22);
