@@ -93,16 +93,16 @@ Past 2051 tokens Qwen4 attends to a selected set of past blocks (QSA, the model'
 selection as llama.cpp. The KV cache lives in one place, chosen when the model loads:
 
 - **In VRAM** (default): up to about 405K tokens on a 32 GB card (UD-Q4_K_XL, f16 KV).
-- **In system RAM** (`--kv-host`): the whole KV cache moves to pinned host RAM and VRAM stays at about 26 GB, up to
+- **In system RAM** (`G9_KV_HOST=1`; `g9-gen` also takes `--kv-host`): the whole KV cache moves to pinned host RAM and VRAM stays at about 26 GB, up to
   1,048,576 tokens. Past about 405K this is the only way. Output is identical either way.
 
-Ruby doesn't move part of the cache once VRAM fills up; pick `--kv-host` for contexts bigger than VRAM holds.
+Ruby doesn't move part of the cache once VRAM fills up; set `G9_KV_HOST=1` for contexts bigger than VRAM holds.
 Details and gates: [docs/qwen4-long-context.md](../../docs/qwen4-long-context.md).
 
 Measured on UD-Q4_K_XL, one MI50 32 GB (single runs, 128 tokens decoded after the prompt). System RAM is what Ruby
 itself uses: the per-layer embeddings (11.5 GB, in system RAM in both modes) plus the KV cache when it's on the host.
 
-| Context | KV in VRAM: VRAM | System RAM | Decode | `--kv-host`: VRAM | System RAM (KV + embeddings) | Decode |
+| Context | KV in VRAM: VRAM | System RAM | Decode | KV in system RAM: VRAM | System RAM (KV + embeddings) | Decode |
 |--:|--:|--:|--:|--:|--:|--:|
 | 32K | 25.9 GB | 11.5 GB | 115.1 tok/s | 25.8 GB | 12.3 GB (0.8 + 11.5) | 110.2 tok/s |
 | 64K | 26.6 GB | 11.5 GB | 109.6 tok/s | 25.8 GB | 13.0 GB (1.5 + 11.5) | 104.0 tok/s |
@@ -116,7 +116,7 @@ itself uses: the per-layer embeddings (11.5 GB, in system RAM in both modes) plu
 - Without MTP. MTP adds about 0.7 to 1.3 GB of VRAM, and about 10 % more host RAM for the KV cache.
 - Leave room for the OS and anything else running: for 1M, a machine with 48 GB or more.
 - Prefill gets slower with length: a 1M-token prompt takes 29.6 minutes (590 tok/s); 256K takes under 5.
-- Server (Docker): `-e CTX=524288 -e G9_KV_HOST=1`; tested to 796K tokens, and a chat's follow-up turn reuses
+- Server (Docker): `--ulimit memlock=-1 -e CTX=524288 -e G9_KV_HOST=1`; tested to 796K tokens, and a chat's follow-up turn reuses
   the conversation (1 s to start at 482K tokens). `g9-gen`: `--ctx 1048576 --kv-host`. Details:
   [docs/qwen4-long-context.md](../../docs/qwen4-long-context.md#use).
 

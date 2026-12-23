@@ -92,7 +92,8 @@ another conversation, the one it leaves is kept in up to MB of host RAM, and goi
 reading it again (a 12K-token Qwen4 chat: 13.4 s -> 0.9 s to the first word). Each kept chat costs host RAM (the
 server logs how much, e.g. about 1.4 GB for a 16K-token Qwen3.8-27B chat); the oldest goes first when the budget is
 full. `--sys-checkpoint` (`G9_SYS_CHECKPOINT=1`) helps new chats that share a long system prompt and tools.
-Chat resume is off with `--kv-host`, a two-card split, and image prompts.
+Chat resume is off with `G9_KV_HOST=1`, a two-card split and image prompts. On a layer split `G9_SPLIT_RESUME=1` turns it
+on ([env.md](env.md)).
 
 More slots also keep chats warm: `-e SLOTS=4` (or `--slots 4`), and a request goes to the slot whose conversation
 matches it the longest. Each slot needs its own KV cache, so less context fits. A reply goes on while another slot
