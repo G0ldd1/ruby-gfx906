@@ -72,3 +72,18 @@ SKIP line with its reason in SUMMARY.txt), with `G9_GATE_RECORDED=DIR`, the prev
 `G9_GATE_PAPER=tests/paper-1.1.8.conf` compares tool-call failures and speed with the previous release's recorded
 figures instead of running its image again (a check with no figure in the file still runs the previous image). Greedy text and vision replies still run the previous image (a few
 minutes). The speed figures come from bench/results.csv, measured on a cool GPU at the same cap.
+
+### Codex and shared API smoke checks
+
+`bash tests/api81_codex.sh --dry-run` previews the CPU-only buildq fixture. Run without the flag to
+exercise the actual conversion and event writer, then replay the emitted SSE through the installed
+OpenAI JS SDK with fetch intercepted. Set G9_TEST_NODE and G9_TEST_OPENAI to local paths if necessary.
+`python3 -IB tests/api81_smoke_test.py` runs the offline client tests. Neither test needs a model.
+
+For the combined gate set G9_API81_FEATURES=codex on the existing layer C run. The hook in api.py
+uses the already loaded Qwen4 server once. Override G9_API81_MODEL for another compatible model.
+Append reviewed modules by slug, separated by commas. Each tests/api81_SLUG_smoke.py exposes run(client).
+A missing module or failed check fails the suite. Do not include opt-in routes in default-only runs.
+Use the same client manually against an already authorized loopback fixture with
+`python3 -IB tests/api81_smoke.py 8080 --features codex`. Add --dry-run to validate selection without requests.
+For a keyed fixture supply RUBY_API_KEY in the environment. Never log request bodies or session headers.
