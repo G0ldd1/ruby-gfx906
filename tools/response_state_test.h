@@ -25,7 +25,8 @@ inline void test_response_state() {
     check(!off.begin(root,"").store && root.at("input") == "hello");
     json plain = {{"input","x"}};
     check(!state.begin(plain,"").store);
-    rejects(400,[&]{ state.begin(root,""); });
+    check(!state.begin(root,"").store);   // no session: answered, not stored
+    rejects(400,[&]{ json chain={{"input","x"},{"previous_response_id","resp_first"}}; state.begin(chain,""); });
     rejects(400,[&]{ state.begin(root,"short"); });
     for (auto bad : {json{{"store",1}}, json{{"store",true},{"input","x"},{"background",true}},
                      json{{"input","x"},{"previous_response_id",12}}, json{{"store",true},{"input","x"},{"conversation","id"}}})
@@ -90,14 +91,20 @@ inline void test_response_state() {
         state.decorate(turn,obj);
         state.finish(turn,resp_done(obj,json::array(),"incomplete",nullptr));
     };
-    save(a,"resp_1"); save(a,"resp_2"); save(a,"resp_3");
+    save(a,"resp_1"); save(a,"resp_0"); state.get(a,"resp_0"); state.get(a,"resp_1"); save(a,"resp_2");
+    rejects(404,[&]{state.get(a,"resp_0");});   // the one used longest ago goes
+    save(a,"resp_3");
     rejects(404,[&]{state.get(a,"resp_1");});
-    check(state.get(a,"resp_2")["status"]=="incomplete");
+    check(state.get(a,"resp_2")["status"]=="incomplete" && state.get(a,"resp_3")["id"]=="resp_3");
     save(b,"resp_4"); save(b,"resp_5");
     rejects(404,[&]{state.get(a,"resp_2");});
     auto huge=final; huge["metadata"]=std::string(9000,'x');
     rejects(413,[&]{state.finish(t,huge);});
     check(state.get(a,"resp_3")["id"]=="resp_3");
+    now += limits.ttl / 2;
+    state.get(a,"resp_3");
+    now += limits.ttl / 2;
+    check(state.get(a,"resp_3")["id"]=="resp_3");   // reading renews it
     now += limits.ttl;
     rejects(404,[&]{state.get(a,"resp_3");});
     std::atomic<int> winners{0}, conflicts{0};
@@ -118,6 +125,8 @@ inline void test_response_state() {
     check(bounded.get(b,"resp_first")==final);
     json over={{"input",std::string(9000,'x')},{"store",true}};
     rejects(413,[&]{state.begin(over,a);});
+    over={{"input",std::string(3000,'x')},{"instructions",std::string(3000,'x')},{"tools",json::array({std::string(3000,'x')})},{"store",true}};
+    rejects(413,[&]{state.begin(over,a);});   // before the reply is generated
     ResponseState live(true);
     live.finish(t,final);
     check(live.get(a,"resp_first")==final);

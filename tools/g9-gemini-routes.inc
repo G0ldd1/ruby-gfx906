@@ -26,6 +26,7 @@
         json chat;
         try {
             chat = g9gemini::request(std::move(body), alias, count, stream);
+            g9api::ParallelCalls::order_results(chat);
         } catch (const json::exception &) {
             gemini_error(res, 400, "missing field or invalid field type");
             return;

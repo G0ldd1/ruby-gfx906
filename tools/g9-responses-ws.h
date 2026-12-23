@@ -63,7 +63,8 @@ inline bool create_body(Json &body) {
 // Responses pipeline so the reader can detect Close and EOF during prefill.
 class Session {
 public:
-    explicit Session(Socket &socket) : socket_(socket) {}
+    // keepalive: after this long without an event a running turn sends one, as SSE does. Codex's idle timer does not count pings.
+    explicit Session(Socket &socket, std::chrono::milliseconds keepalive = std::chrono::seconds(15)) : socket_(socket), keepalive_(keepalive) {}
     ~Session() { stop(); }
 
     std::shared_ptr<std::atomic<bool>> gone = std::make_shared<std::atomic<bool>>(false);
@@ -71,6 +72,7 @@ public:
     bool send(const Json &event) {
         if (disconnected_) return false;
         const auto wire = event.dump(-1, ' ', false, Json::error_handler_t::replace);
+        last_sent_ = Clock::now();
         if (wire.size() <= message_limit && socket_.send(wire)) return true;
         disconnect();
         return false;
@@ -100,7 +102,7 @@ public:
             const auto result = socket_.read(message);
             if (result == httplib::ws::Fail) break;
             if (result == httplib::ws::Timeout) {
-                if (active_) last_message = Clock::now();
+                if (active_) { last_message = Clock::now(); keep_alive(); }
                 else if (Clock::now() - last_message >= std::chrono::minutes(5)) break;
                 continue;
             }
@@ -146,6 +148,12 @@ public:
     }
 
 private:
+    void keep_alive() {
+        if (keepalive_.count() <= 0 || Clock::now() - last_sent_.load() < keepalive_) return;
+        std::lock_guard<std::mutex> lock(turn_mutex_);   // never after the terminal event
+        if (active_) send(Json{{"type", "keepalive"}});
+    }
+
     bool is_active() {
         // Wait for a terminal write already in progress before classifying
         // the client's next frame, which may have arrived just after it.
@@ -181,6 +189,8 @@ private:
     }
 
     Socket &socket_;
+    const std::chrono::milliseconds keepalive_;
+    std::atomic<Clock::time_point> last_sent_{Clock::now()};
     std::thread worker_;
     std::atomic<bool> disconnected_{false};
     std::atomic<bool> active_{false};

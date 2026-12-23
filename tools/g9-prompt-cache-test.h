@@ -8,31 +8,27 @@ static void cache_checks() {
     Registry r;
     const std::string a(64, 'a'), b(64, 'b');
     const json body{{"prompt_cache_key", "private-key"}};
-    auto req = validate(body, 1, a, true, true);
+    auto req = validate(body, 1, a, true);
     auto first = r.bind(req);
     CHECK(first && first == r.bind(req), "same session/key pins a generation");
-    CHECK(!r.bind(validate(json::object(), 0, "", false, true)), "legacy unscoped");
-    CHECK(first != r.bind(validate(json::object(), 1, a, true, true)), "session-only namespace");
-    CHECK(first != r.bind(validate(body, 1, b, true, true)), "same key across tenants isolated");
+    CHECK(!r.bind(validate(json::object(), 0, "", false)), "legacy unscoped");
+    CHECK(first != r.bind(validate(json::object(), 1, a, true)), "session-only namespace");
+    CHECK(first != r.bind(validate(body, 1, b, true)), "same key across tenants isolated");
     CHECK(first != r.bind({a, "other"}), "same tenant distinct keys isolated");
     CHECK(first != Registry().bind(req), "engine restart invalidates all identities");
-    CHECK(throws([&]{ validate(body, 1, a, false, true); }), "API key required");
-    for (bool authenticated : {false, true}) for (bool qwen : {false, true})
-        CHECK(!r.bind(validate({{"prompt_cache_key", json::array()}, {"prompt_cache_retention", "24h"}}, 0, "", authenticated, qwen)),
+    CHECK(throws([&]{ validate(body, 1, a, false); }), "API key required");
+    for (bool authenticated : {false, true})
+        CHECK(!r.bind(validate({{"prompt_cache_key", json::array()}, {"prompt_cache_retention", "24h"}}, 0, "", authenticated)),
               "without a session the OpenAI cache fields change nothing");
-    CHECK(throws([&]{ validate({{"prompt_cache_key", "k"}, {"prompt_cache_reset", true}}, 0, "", true, true); }), "a reset needs a session");
-    CHECK(throws([&]{ validate(body, 2, a, true, true); }), "duplicate header rejected");
-    CHECK(throws([&]{ validate(body, 1, std::string(64, 'Z'), true, true); }), "session format");
-    CHECK(throws([&]{ validate(body, 1, a, true, false); }), "unsupported engine");
+    CHECK(throws([&]{ validate({{"prompt_cache_key", "k"}, {"prompt_cache_reset", true}}, 0, "", true); }), "a reset needs a session");
+    CHECK(throws([&]{ validate(body, 2, a, true); }), "duplicate header rejected");
+    CHECK(throws([&]{ validate(body, 1, std::string(64, 'Z'), true); }), "session format");
     for (json k : {json(""), json(false), json(std::string(129, 'z')), json("a\nb")})
-        CHECK(throws([&]{ validate({{"prompt_cache_key", k}}, 1, a, true, true); }), "invalid key");
-    CHECK(throws([&]{ validate({{"prompt_cache_reset", true}}, 1, a, true, true); }), "reset needs key");
+        CHECK(throws([&]{ validate({{"prompt_cache_key", k}}, 1, a, true); }), "invalid key");
+    CHECK(throws([&]{ validate({{"prompt_cache_reset", true}}, 1, a, true); }), "reset needs key");
     auto bad = body;
     bad["prompt_cache_retention"] = "24h";
-    CHECK(throws([&]{ validate(bad, 1, a, true, true); }), "disk retention refused");
-    bad = body;
-    bad["messages"] = json::parse(R"([{"content":[{"type":"image_url"}]}])");
-    CHECK(throws([&]{ validate(bad, 1, a, true, true); }), "non-text positions excluded");
+    CHECK(throws([&]{ validate(bad, 1, a, true); }), "disk retention refused");
     auto fresh = r.bind({a, req.key, true});
     CHECK(fresh != first && r.bind(req) == fresh, "in-flight old generation fenced after reset");
     struct Store {
@@ -56,6 +52,10 @@ static void cache_checks() {
     g9cache::assign(s, fresh);
     CHECK(s.dirty && s.cur.empty() && !store.cut && !s.mtp_n && !s.kept && s.pt.empty() && !s.bl_ok && !s.in_model,
           "scope change invalidates checkpoint, live and pending MTP state before cancellation");
+    store.cut = 2;
+    Scope owner = fresh;
+    CHECK(!g9cache::moved(owner, fresh, store) && store.cut == 2, "one-conversation engine: the same session keeps its state");
+    CHECK(g9cache::moved(owner, {}, store) && !store.cut && !owner, "one-conversation engine: another session, or none, starts over");
     for (size_t i = 0; i < Registry::limit; ++i) r.bind({a, std::to_string(i)});
     auto j = r.snapshot();
     CHECK(j.at("namespaces") == Registry::limit && j.at("evictions") > 0 && j.at("invalidations") == 1 &&

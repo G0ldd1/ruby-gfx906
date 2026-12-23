@@ -17,25 +17,6 @@ struct ParallelCalls {
         return s;
     }
 
-    // Check item kinds before the distinction is lost in the normalized Chat history.
-    void response_kinds(const json & body) {
-        if (!body.contains("input") || !body.at("input").is_array()) return;
-        std::map<std::string, std::string> outputs;
-        for (const auto & item : body.at("input")) {
-            auto type = resp_str(item, "type");
-            if (type == "function_call" || type == "custom_tool_call") {
-                auto status = resp_str(item, "status");
-                if (item.contains("status") && !item.at("status").is_null() && status != "completed") throw bad_request("unfinished response tool call");
-                key(item, "name");
-                outputs.emplace(key(item, "call_id"), type + "_output");
-            } else if (type == "function_call_output" || type == "custom_tool_call_output") {
-                auto it = outputs.find(key(item, "call_id"));
-                if (it == outputs.end() || it->second != type) throw bad_request("unmatched tool output or wrong output type");
-                outputs.erase(it);
-            }
-        }
-    }
-
     // What this request allows its reply to call, and the call ids its history already uses.
     void policy(const json & body, const json * names = nullptr) {
         active = true;
@@ -86,54 +67,6 @@ struct ParallelCalls {
         }
     }
 
-    void prepare(json & body, const json * responses = nullptr, const json * names = nullptr) {
-        policy(body, names);
-        check_history(body, responses);
-    }
-
-    // The whole tool history must be sound. After history expansion and Responses conversion, before rendering or caching.
-    void check_history(json & body, const json * responses = nullptr) {
-        if (responses) response_kinds(*responses);
-        if (!body.contains("messages") || !body.at("messages").is_array()) return;
-        std::set<std::string> known;
-        auto & msgs = body.at("messages");
-        for (size_t i = 0; i < msgs.size(); ++i) {
-            const auto & m = msgs[i];
-            if (m.value("role", "") == "tool" || (m.contains("tool_call_id") && !m.at("tool_call_id").is_null()))
-                throw bad_request("orphan tool result");
-            if (!m.contains("tool_calls") || m.at("tool_calls").is_null()) continue;
-            const auto & calls = m.at("tool_calls");
-            if (!calls.is_array()) throw bad_request("tool_calls must be an array");
-            if (calls.empty()) continue;
-            if (m.value("role", "") != "assistant") throw bad_request("only assistant messages may contain calls");
-            std::map<std::string, size_t> pending;
-            for (const auto & call : calls) {
-                const auto id = key(call, "id");
-                if (!known.insert(id).second) throw bad_request("duplicate tool call ID");
-                const auto & fn = need(call, "function", "tool call");
-                key(fn, "name");
-                const auto & args = need(fn, "arguments", "function");
-                if (!args.is_object() && !(args.is_string() && json::parse(args.get<std::string>(), nullptr, false).is_object()))
-                    throw bad_request("tool call arguments must encode an object");
-                pending.emplace(id, pending.size());
-            }
-            // The current request's parallel flag never constrains a prior turn.
-            json ordered = json::array();
-            for (size_t j = 0; j < calls.size(); ++j) {
-                if (++i >= msgs.size() || msgs[i].value("role", "") != "tool")
-                    throw bad_request("each tool call needs a result before the next turn");
-                auto & result = msgs[i];
-                if (!result.contains("content") || result.at("content").is_null() || (result.contains("tool_calls") && !result.at("tool_calls").is_null()))
-                    throw bad_request("invalid tool result");
-                auto it = pending.find(key(result, "tool_call_id"));
-                if (it == pending.end()) throw bad_request("duplicate or unmatched tool result");
-                ordered[it->second] = std::move(result);
-                pending.erase(it);
-            }
-            for (size_t j = 0; j < calls.size(); ++j) msgs[i + 1 - calls.size() + j] = std::move(ordered[j]);
-        }
-    }
-
     // Commit no wire IDs or tool deltas until every member is complete and valid.
     void finish(common_chat_msg & msg, const std::string & reason, const std::function<std::string()> & make_id) const {
         if (!active || msg.tool_calls.empty()) return;
@@ -143,8 +76,7 @@ struct ParallelCalls {
         for (auto & c : msg.tool_calls) {
             if (!offered.count(c.name) || (!choice.empty() && choice != c.name))
                 throw std::runtime_error("unexpected tool call");
-            if (!c.id.empty() && (c.id.find_first_not_of(" \t\r\n") == std::string::npos || !used.insert(c.id).second))
-                throw std::runtime_error("duplicate or invalid tool call ID");
+            if (!c.id.empty() && (c.id.find_first_not_of(" \t\r\n") == std::string::npos || !used.insert(c.id).second)) c.id.clear();   // gets a new one
             if (c.arguments.empty()) c.arguments = "{}";
             const auto args = json::parse(c.arguments, nullptr, false);
             if (!args.is_object() || (custom.count(c.name) &&

@@ -30,8 +30,7 @@ int main() {
     check(messages.size() == 4 && messages[0]["content"] == "base\n\nearly", "prefix");
     check(messages[1]["role"]=="user" && messages[2]["role"]=="system" && messages[2]["content"]=="later"
           && messages[3]["role"]=="user", "wrong instruction order");
-    check(names["apply_patch"]["patch"] == true, "patch grammar");
-    check(patch_envelope("*** Begin Patch\r\n*** Delete File: x\r\n*** End Patch"), "CRLF");
+    check(responses_to_oai(body, nullptr, false).at("messages")[2] == json{{"role","user"},{"content","later"}}, "template without a later system role");
     auto id = [](const char * p) { return std::string(p) + "fixture"; };
     auto call = [](std::string input) {
         common_chat_msg_diff d;
@@ -41,14 +40,11 @@ int main() {
         d.tool_call_delta.arguments = json{{"input",input}}.dump();
         return d;
     };
-    for (const auto & bad : {std::string(""),patch.substr(0,26),patch+"surplus",patch+patch}) {
+    // A patch is the client's to judge: Codex tells the model what is wrong with it. A failed reply would be generated again.
+    for (const auto & odd : {std::string(""),patch.substr(0,26),patch+"\n"}) {
         RespItems x;
         x.names=names; x.new_id=id;
-        x.send=[](const char * type, const json &) {
-            check(std::string(type)=="response.output_item.added", "published malformed patch");
-            return true;
-        };
-        check(x.feed(call(bad)) && x.close() && x.invalid_call, "bad patch accepted");
+        check(x.feed(call(odd)) && x.close() && !x.invalid_call && x.output[0]["input"]==odd, "patch changed or refused");
     }
     RespItems lost;
     lost.names=names; lost.new_id=id;

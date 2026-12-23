@@ -25,7 +25,8 @@ def run(client):
     count = path + ":countTokens"
     remote = {"contents": [{"parts": [{"fileData": {"fileUri": "https://invalid.example/x"}}]}]}
     assert client.expect("POST", count, remote, 400)["error"]["status"] == "INVALID_ARGUMENT"
-    client.expect("POST", path + ":generateContent", dict(req, safetySettings=[]), 400)
+    client.expect("POST", path + ":generateContent", dict(req, cachedContent="x"), 400)
+    client.expect("POST", count, dict(req, safetySettings=[]))
     tokens = client.expect("POST", count, req)["totalTokens"]
     assert tokens > 0
     assert client.expect("POST", count, {"generateContentRequest": dict(req, model=model["name"])})["totalTokens"] == tokens

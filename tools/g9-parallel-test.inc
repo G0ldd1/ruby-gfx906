@@ -13,37 +13,16 @@
     auto chat = g9api::responses_to_oai(request, &names);
     const auto reversed = chat;
     ParallelCalls policy;
-    policy.prepare(chat, &request, &names);
+    policy.policy(chat, &names);
+    ParallelCalls::order_results(chat);
     const auto & msgs = chat.at("messages");
     CHECK(msgs[1]["tool_calls"][0]["function"]["name"] == "files__read" &&
           msgs[2]["tool_call_id"] == "old" && msgs[2]["content"] == "first" &&
           msgs[3]["tool_call_id"] == "old2" && msgs[3]["content"] == "second",
           "parallel: out-of-order results follow original calls, including custom namespace");
-    auto invalid = [](json b) { return throws([&] { ParallelCalls{}.prepare(b); }); };
-    auto bad = reversed;
-    bad["parallel_tool_calls"] = "false";
-    CHECK(invalid(bad), "parallel: flags are booleans");
-    bad = reversed;
-    bad["messages"][3]["tool_call_id"] = "old2";
-    CHECK(invalid(bad), "parallel: repeated output");
-    bad = reversed;
-    bad["messages"][1]["tool_calls"][1]["id"] = "old";
-    CHECK(invalid(bad), "parallel: duplicate call");
-    bad = reversed;
-    bad["messages"].erase(3);
-    CHECK(invalid(bad), "parallel: missing output");
-    bad = reversed;
-    bad["messages"].erase(1);
-    CHECK(invalid(bad), "parallel: orphan output");
-    bad = reversed;
-    bad["messages"][1]["tool_calls"][0]["function"]["arguments"] = "{";
-    CHECK(invalid(bad), "parallel: truncated history");
-    bad = request;
-    bad["input"][3]["type"] = "function_call_output";
-    CHECK(throws([&] { ParallelCalls{}.response_kinds(bad); }), "parallel: wrong output kind");
-    bad = request;
-    bad["input"][1]["status"] = "incomplete";
-    CHECK(throws([&] { ParallelCalls{}.response_kinds(bad); }), "parallel: incomplete input call");
+    auto odd = reversed;
+    odd["parallel_tool_calls"] = "false";
+    CHECK(throws([&] { ParallelCalls{}.policy(odd); }), "parallel: flags are booleans");
 
     common_chat_msg reply;
     reply.tool_calls = {{"files__read", "{}", ""}, {"files__note", R"({"input":"ok"})", "fixed"}};
@@ -55,8 +34,8 @@
     auto serial = reversed;
     serial["parallel_tool_calls"] = false;
     ParallelCalls one;
-    one.prepare(serial);
-    CHECK(serial["messages"] == msgs && throws([&] { one.finish(reply, "stop", id); }),
+    one.policy(serial);
+    CHECK( throws([&] { one.finish(reply, "stop", id); }),
           "parallel: false allows parallel history but forbids multiple new calls");
     policy.finish(reply, "stop", id);
     CHECK(gen == 3 && reply.tool_calls[0].id == "fresh" && reply.tool_calls[1].id == "fixed",
@@ -67,7 +46,8 @@
     CHECK(single.tool_calls.size() == 1, "parallel: false allows a single new call");
     auto broken = reply;
     broken.tool_calls[1].id = "fresh";
-    CHECK(throws([&] { policy.finish(broken, "stop", id); }), "parallel: duplicate generated batch ID");
+    policy.finish(broken, "stop", [&]() -> std::string { return "again"; });
+    CHECK(broken.tool_calls[0].id == "fresh" && broken.tool_calls[1].id == "again", "parallel: a repeated ID in the batch is replaced");
     for (const char * args : {"{", "[]", "{}", R"({"input":4})"}) {
         broken = reply;
         broken.tool_calls[1].arguments = args;
@@ -113,7 +93,7 @@
     next["input"].push_back(json{{"type","custom_tool_call_output"},{"call_id","fixed"},{"output","B"}});
     next["input"].push_back(json{{"type","function_call_output"},{"call_id","fresh"},{"output","A"}});
     auto round = g9api::responses_to_oai(next);
-    ParallelCalls{}.prepare(round, &next);
+    ParallelCalls::order_results(round);
     CHECK(round["messages"][5]["content"] == "A" && round["messages"][6]["content"] == "B",
           "parallel: stream items replay with reversed results on second round");
 
@@ -134,13 +114,14 @@
         ToolGuard{}.read(b);
         CHECK(b == before, "tool guard: an odd history is passed on as sent by default");
         setenv("G9_TOOL_BATCH", "1", 1);
-        CHECK(throws([&] { ToolGuard{}.read(b); }), "tool guard: and refused with G9_TOOL_BATCH=1");
+        ToolGuard{}.read(b);
         unsetenv("G9_TOOL_BATCH");
+        CHECK(b == before, "tool guard: and with G9_TOOL_BATCH=1");
     }
     setenv("G9_TOOL_BATCH", "1", 1);
     auto body = reversed;
     ToolGuard on;
-    on.read(body, &request, &names);
+    on.read(body, &names);
     unsetenv("G9_TOOL_BATCH");
     CHECK(on.active && body["messages"] == msgs, "tool guard: batch mode");
     int parses = 0, made = 0;
@@ -153,10 +134,10 @@
         m.content = t.substr(0, bar);
         if (bar == std::string::npos) return m;
         if (!partial && t.back() == '!') throw std::runtime_error("cut");
-        for (size_t i = bar + 1; i < t.size(); ++i) if (t[i] == 'c') m.tool_calls.push_back(common_chat_tool_call{"files__read", "{}", ""});
+        for (size_t i = bar + 1; i < t.size(); ++i) if (t[i] == 'c' || t[i] == 'x') m.tool_calls.push_back(common_chat_tool_call{"files__read", t[i] == 'c' ? "{}" : "{\"a", ""});
         return m;
     };
-    auto run = [&](std::vector<std::string> steps, const char * reason, std::string & text, size_t & calls) {
+    auto run = [&](std::vector<std::string> steps, const char * reason, std::string & text, size_t & calls, int reads = 1) {
         StreamGuard g;
         text.clear(); calls = 0;
         auto take = [&](const common_chat_msg_diff & d) { text += d.content_delta; calls += d.tool_call_index != std::string::npos; return true; };
@@ -166,7 +147,7 @@
         }
         parses = 0;
         for (auto & d : on.final(g, steps.back(), reason, parse, next_id)) take(d);
-        CHECK(parses == 1, "tool guard: one final parse");
+        CHECK(parses == reads, "tool guard: one final parse, a second only to save a call");
         return g.prev;
     };
     std::string text; size_t calls = 0;
@@ -175,7 +156,9 @@
           "tool guard: live text, then the whole batch with ids");
     end = run({"hello|c", "hello|cc"}, "length", text, calls);
     CHECK(text == "hello" && calls == 0 && end.tool_calls.empty(), "tool guard: the token limit gives text and no call");
-    CHECK(throws([&] { run({"hello|c", "hello|c!"}, "stop", text, calls); }) && calls == 0, "tool guard: a batch that cannot be read is an error");
+    end = run({"hello|c", "hello|c!"}, "stop", text, calls, 2);
+    CHECK(calls == 1 && end.tool_calls[0].arguments == "{}", "tool guard: a whole call only the lenient reader finds is sent");
+    CHECK(throws([&] { run({"hello|c", "hello|cx!"}, "stop", text, calls, 2); }) && calls == 0, "tool guard: a batch that cannot be read is an error");
     end = run({"he", "hello"}, "stop", text, calls);
     CHECK(text == "hello" && end.content == "hello", "tool guard: a plain reply is unchanged");
 }

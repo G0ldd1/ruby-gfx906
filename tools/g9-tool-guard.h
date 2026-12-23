@@ -8,7 +8,8 @@
 
 namespace g9api {
 
-// G9_TOOL_BATCH=1: an OpenAI request's tool history is checked (400) and new calls go out as one checked batch. Default 0.
+// G9_TOOL_BATCH=1: the calls of a reply to an OpenAI request go out as one checked batch, all or none. Default 0. The history a
+// client sends is never judged: ids that repeat, trimmed or interrupted calls are what real clients send.
 inline bool tool_batch() { const char * e = getenv("G9_TOOL_BATCH"); return e && std::string(e) == "1"; }
 
 struct ToolGuard {
@@ -16,15 +17,18 @@ struct ToolGuard {
     ParallelCalls calls;
     bool active = false;
 
-    // An OpenAI chat body before a named tool_choice narrows its tools. For Responses also the body it came from (history
-    // already expanded) and the tools that are not plain functions.
-    void read(json & body, const json * responses = nullptr, const json * names = nullptr) {
+    // An OpenAI chat body before a named tool_choice narrows its tools. names: the Responses tools that are not plain functions.
+    void read(json & body, const json * names = nullptr) {
         if (strict_tools()) strict = g9schema::Policy::read(body);
-        const bool batch = tool_batch();
-        active = batch || strict.active();
+        active = tool_batch() || strict.active();
         if (active) calls.policy(body, names);
-        if (batch) calls.check_history(body, responses);
-        else ParallelCalls::order_results(body);
+        ParallelCalls::order_results(body);
+    }
+    // the template cannot hold the model to the schemas: the tools run as ordinary ones
+    void no_strict(const char * why) {
+        for (const auto & t : strict.tools) if (!t.second.is_null()) g9schema::loose(t.first, why);
+        strict = {};
+        active = tool_batch();
     }
 
     // text while the reply is being written: the step's deltas without their calls
@@ -44,12 +48,16 @@ struct ToolGuard {
     std::vector<common_chat_msg_diff> final(StreamGuard & guard, const std::string & text, const std::string & finish,
                                             const Parse & parse, const MakeId & make_id) const {
         common_chat_msg sent = guard.prev, msg;
-        const bool had_call = !sent.tool_calls.empty();
+        const size_t n_sent = sent.tool_calls.size();   // written so far, held back
         sent.tool_calls.clear();
         bool read = false;
         if (finish == "stop") {
             try { msg = parse(text, false); read = true; } catch (const std::exception &) {}
-            if (!read && (had_call || strict.active())) throw std::runtime_error("incomplete tool call batch");
+            if (!read || msg.tool_calls.size() < n_sent) try {   // the lenient reader saves calls the strict one rejects or loses
+                common_chat_msg alt = parse(text, true);
+                if (!alt.tool_calls.empty() && alt.tool_calls.size() >= n_sent) { msg = std::move(alt); read = true; }
+            } catch (const std::exception &) {}
+            if (!read && (n_sent || strict.active())) throw std::runtime_error("incomplete tool call batch");
         } else if (finish == "length") {
             try { msg = parse(text, true); } catch (const std::exception &) {}
             msg.tool_calls.clear();   // a batch the token limit cut is not run, not even its whole calls

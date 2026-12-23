@@ -48,8 +48,9 @@ int main() {
           "a parent that only expired does not cost the reply");
     child = begin("resp_child");
     state.erase(own, "resp_child");
-    check(status_of([&] { finish_turn(state, child, final_of("resp_late", "completed"), yes, [](const J &) { return true; }); }) == 404 && !stored("resp_late"),
-          "a deleted parent does");
+    J told_final;
+    check(finish_turn(state, child, final_of("resp_late", "completed"), yes, [&](const J &f) { told_final = f; return true; }) && !stored("resp_late") &&
+          told_final["store"] == false, "a deleted parent: the reply is told, never stored");
 
     // history: a call cut by the limit is not replayed; the client's own items always are
     const J cut = J::parse(R"([{"type":"message","status":"incomplete","content":[]},{"type":"function_call","call_id":"c1","arguments":"{\"a","status":"incomplete"},

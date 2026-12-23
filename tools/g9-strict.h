@@ -3,7 +3,10 @@
 #pragma once
 #include "chat.h"
 #include <nlohmann/json.hpp>
+#include <cmath>
+#include <cstdio>
 #include <map>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -13,16 +16,18 @@ namespace g9schema {
 using json = nlohmann::ordered_json;
 using std::string;
 
+struct Unsupported : std::invalid_argument { using std::invalid_argument::invalid_argument; };   // valid for OpenAI, not enforced here
+
 inline bool kind(const json & t, const json & v) {
     if (t.is_array()) return kind(t.at(0), v) || kind(t.at(1), v);
     return (t == "object" && v.is_object()) || (t == "array" && v.is_array()) ||
            (t == "string" && v.is_string()) || (t == "null" && v.is_null()) ||
-           (t == "integer" && v.is_number_integer()) || (t == "number" && v.is_number()) ||
+           (t == "integer" && (v.is_number_integer() || (v.is_number_float() && std::fabs(v.get<double>()) >= 9.2e18))) || (t == "number" && v.is_number()) ||
            (t == "boolean" && v.is_boolean());
 }
 
 inline void schema(const json & s, const string & path, unsigned depth, unsigned & budget) {
-    auto fail = [&](const string & why) { throw std::invalid_argument(path + ": " + why); };
+    auto fail = [&](const string & why) { throw Unsupported(path + ": " + why); };
     if (depth > 10 || !budget) fail("strict schema exceeds 10 levels or 512 nodes");
     --budget;
     if (!s.is_object()) fail("expected a schema object");
@@ -74,6 +79,7 @@ inline void schema(const json & s, const string & path, unsigned depth, unsigned
     if (!s.contains("properties") || !s.at("properties").is_object()) fail("properties must be an object");
     if (!s.contains("required") || !s.at("required").is_array()) fail("required must list every property");
     const auto & props = s.at("properties");
+    if (props.size() > budget) fail("strict schema exceeds 512 nodes");
     std::set<string> seen;
     for (const auto & key : s.at("required"))
         if (!key.is_string() || !props.contains(key.get<string>()) || !seen.insert(key.get<string>()).second)
@@ -122,6 +128,16 @@ inline bool arguments(const json & s, const string & raw) {
     catch (const std::invalid_argument &) { return false; }
 }
 
+// A strict tool whose schema cannot be enforced runs as an ordinary one: OpenAI takes schemas this checker does not know, and a
+// client that always sends strict (openai-agents) must not lose the tool. Said once a tool.
+inline void loose(const string & name, const string & why) {
+    static std::mutex mu;
+    static std::set<string> said;
+    std::lock_guard<std::mutex> lock(mu);
+    if (said.size() < 256 && said.insert(name).second)
+        fprintf(stderr, "g9-server: strict is not enforced for tool %s: %s\n", name.c_str(), why.c_str());
+}
+
 struct Policy {
     std::map<string,json> tools;
     string named;
@@ -144,6 +160,7 @@ struct Policy {
         }
         if (!enabled) return p;
         unsigned budget = 512;
+        bool enforced = false;
         for (size_t i = 0; i < ts.size(); ++i) {
             const auto & t = ts.at(i);
             const string path = "tools[" + std::to_string(i) + "].function";
@@ -155,10 +172,14 @@ struct Policy {
             const string name = f.at("name").get<string>();
             if (!p.tools.emplace(name, nullptr).second) throw std::invalid_argument(path + ": duplicate name");
             if (!f.contains("strict") || f.at("strict") != true) continue;
-            if (!f.contains("parameters")) throw std::invalid_argument(path + ": strict requires parameters");
-            schema(f.at("parameters"), path + ".parameters", 1, budget);
-            p.tools.at(name) = f.at("parameters");
+            try {
+                if (!f.contains("parameters")) throw Unsupported(path + ": strict requires parameters");
+                schema(f.at("parameters"), path + ".parameters", 1, budget);
+                p.tools.at(name) = f.at("parameters");
+                enforced = true;
+            } catch (const Unsupported & e) { loose(name, e.what()); }
         }
+        if (!enforced) { p.tools.clear(); return p; }
         if (!body.contains("tool_choice") || body.at("tool_choice").is_null()) return p;
         const auto & c = body.at("tool_choice");
         if (c == "required") p.required = true;

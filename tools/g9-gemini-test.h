@@ -60,7 +60,7 @@ inline void test(Check check) {
         b["contents"][0]["parts"][1]=json::parse(part);
         bad([&]{translate(b);},"gemini.invalid, mixed or remote part");
     }
-    for (const char * ext : {R"({"tools":[{"googleSearch":{}}]})",R"({"safetySettings":[]})",R"({"cachedContent":"x"})",
+    for (const char * ext : {R"({"tools":[{"googleSearch":{}}]})",R"({"cachedContent":"x"})",
              R"({"model":"other"})",R"({"generationConfig":{"candidateCount":2}})",R"({"generationConfig":{"temperature":-1}})",
              R"({"generationConfig":{"maxOutputTokens":4294967297}})",R"({"generationConfig":{"maxOutputTokens":1,"max_output_tokens":2}})",
              R"({"toolConfig":{"functionCallingConfig":{"mode":"ANY"}}})"}) {
@@ -68,6 +68,42 @@ inline void test(Check check) {
         b.update(json::parse(ext));
         bad([&]{translate(b);},"gemini.unsupported setting");
     }
+    // what the SDKs and Gemini CLI send with ordinary requests
+    b = base;
+    b.update(json::parse(R"({"safetySettings":[{"category":"HARM_CATEGORY_HARASSMENT","threshold":"BLOCK_NONE"}],"labels":{},
+        "generationConfig":{"topK":40.0,"maxOutputTokens":8.0,"seed":7,"mediaResolution":"MEDIA_RESOLUTION_LOW","thinkingConfig":{"includeThoughts":true,"thinkingBudget":-1}}})"));
+    auto sdk = translate(b);
+    check(sdk["messages"]==plain["messages"] && sdk["top_k"]==40 && sdk["top_k"].is_number_integer() && sdk["max_tokens"]==8 && !sdk.contains("enable_thinking") &&
+          !sdk.contains("thinking_budget") && sdk["seed"]==7, "gemini.harmless SDK fields");
+    b["generationConfig"] = json::parse(R"({"thinkingConfig":{"thinkingBudget":2048}})");
+    check(translate(b)["thinking_budget"]==2048,"gemini.thinking budget");
+    b["generationConfig"] = json::parse(R"({"thinkingConfig":{"thinkingLevel":"LOW"}})");
+    check(translate(b)["reasoning_effort"]=="low","gemini.thinking level");
+    b["generationConfig"] = json::parse(R"({"topK":40.5})");
+    bad([&]{translate(b);},"gemini.fractional topK");
+    b = base;
+    b["contents"].push_back(json::parse(R"({"role":"model","parts":[{"text":"hmm","thought":true},{"functionCall":{"name":"f","args":{}},"thoughtSignature":"c2ln"},{"functionCall":{"name":"g"}}]})"));
+    b["contents"].push_back(json::parse(R"({"role":"user","parts":[{"functionResponse":{"name":"g","response":{"r":2}}},{"functionResponse":{"name":"f","response":{"r":1}}},{"text":"and now?"}]})"));
+    sdk = translate(b)["messages"];
+    check(sdk.size()==5 && sdk[1]["content"]=="" && sdk[1]["tool_calls"].size()==2 && sdk[2]["name"]=="g" && sdk[3]["content"]==R"({"r":1})" &&
+          sdk[4]["role"]=="user" && sdk[4]["content"]=="and now?", "gemini.signatures, thoughts, text beside results");
+    b["contents"][2] = json::parse(R"({"role":"user","parts":[{"text":"stop, do this instead"}]})");
+    check(translate(b)["messages"].size()==3, "gemini.a call the user interrupted");
+    b["contents"][1] = json::parse(R"({"role":"model","parts":[{"text":"hmm","thought":true},{"thoughtSignature":"c2ln"}]})");
+    check(translate(b)["messages"].size()==2, "gemini.a turn of thoughts only");
+    b = base;
+    b["tools"] = json::parse(R"([{"functionDeclarations":[{"name":"a","parameters":{"type":"OBJECT","nullable":true,"propertyOrdering":["x","y"],"properties":{
+        "x":{"type":"STRING","nullable":true,"minLength":"2"},"y":{"anyOf":[{"type":"INTEGER"},{"type":"STRING"}],"nullable":true},"z":{"type":"STRING","format":"enum","enum":["p"],"nullable":true}}}},
+        {"name":"b","parametersJsonSchema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"q":{"type":["string","null"],"default":null}},"additionalProperties":false}}]}])");
+    b["toolConfig"] = json::parse(R"({"functionCallingConfig":{"mode":"VALIDATED"}})");
+    sdk = translate(b);
+    const auto & px = sdk["tools"][0]["function"]["parameters"];
+    check(px["type"]=="object" && !px.contains("propertyOrdering") && px["properties"]["x"]==json::parse(R"({"type":["string","null"],"minLength":2})") &&
+          px["properties"]["y"]["anyOf"].size()==3 && px["properties"]["z"]==json::parse(R"({"enum":["p",null]})") &&
+          sdk["tools"][1]["function"]["parameters"]==b["tools"][0]["functionDeclarations"][1]["parametersJsonSchema"] && sdk["tool_choice"]=="auto",
+          "gemini.nullable, anyOf and JSON Schema tools");
+    b["toolConfig"] = json::object();
+    check(!translate(b)["tools"].empty(), "gemini.empty tool config");
     json m = {{"content","ok"},{"reasoning_content","private"},{"tool_calls",t["messages"][1]["tool_calls"]}};
     CallPolicy filtered(t);
     bad([&]{final("ruby","r",m,false,"stop",7,5,filtered);},"gemini.undeclared call");

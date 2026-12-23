@@ -10,13 +10,8 @@ namespace g9api {
 
 // The last event of a reply. Whole replies are stored first when the turn asks for it (finish_turn).
 template<class Alive>
-bool end_response(ResponseState & state, const ResponseState::Turn & turn, const json & base, RespItems & it, const char * type,
-                  const json & final, Alive alive) {
-    try {
-        return finish_turn(state, turn, final, alive, [&](const json & f) { return it.emit(type, json{{"response", f}}); });
-    } catch (const StateError & e) {
-        return it.emit("response.failed", json{{"response", resp_done(base, it.output, "failed", nullptr, e.what())}});
-    }
+bool end_response(ResponseState & state, const ResponseState::Turn & turn, RespItems & it, const char * type, const json & final, Alive alive) {
+    return finish_turn(state, turn, final, alive, [&](const json & f) { return it.emit(type, json{{"response", f}}); });
 }
 
 // the reply of a turn its client interrupted: the items that were whole by then
@@ -38,6 +33,23 @@ bool stream_responses(Run run, const std::atomic<bool> & gone, const json & base
         it.close(false);
         return end("response.failed", resp_done(base, it.output, "failed", usage, msg));
     };
+    // The reply broke after a whole call went out. Clients run each call as its done event comes (Codex), and would run it
+    // again after a failed reply: end it as completed with the calls that are whole. The model sees their results and goes on.
+    auto broken = [&](const std::string & msg, const json & usage) {
+        it.close(false);
+        json kept = json::array();
+        bool call = false;
+        for (const auto & item : it.output) {
+            const auto type = resp_str(item, "type");
+            const bool is_call = type == "function_call" || type == "custom_tool_call", whole = resp_str(item, "status") == "completed";
+            if (is_call && !whole) continue;
+            call = call || is_call;
+            kept.push_back(item);
+        }
+        if (!call || it.disconnected || gone.load()) return fail(msg, usage);
+        fprintf(stderr, "g9-server: the reply broke after a whole tool call (%s): it ends with the calls before that\n", msg.c_str());
+        return end("response.completed", resp_done(base, kept, "completed", usage));
+    };
     if (!it.emit("response.created", json{{"response", base}}) || !it.emit("response.in_progress", json{{"response", base}}))
         return fail("the client closed the stream", nullptr);
     if (!first.is_null()) {
@@ -52,18 +64,22 @@ bool stream_responses(Run run, const std::atomic<bool> & gone, const json & base
     StreamGuard guard;
     auto feed = [&](const common_chat_msg_diff & d) { return it.feed(d); };
     decltype(run(guard, feed)) o;
-    try { o = run(guard, feed); } catch (const std::exception & e) { return fail(e.what(), nullptr); }
-    if (gone.load() || it.disconnected || o.finish == "cancelled")
-        return fail("generation cancelled", responses_usage(o.n_prompt, o.n_reused, o.n_gen, it.output));
+    try { o = run(guard, feed); } catch (const std::exception & e) { return broken(e.what(), nullptr); }
+    auto usage = [&] { return responses_usage(o.n_prompt, o.n_reused, o.n_gen, it.output); };
+    if (gone.load() || it.disconnected || o.finish == "cancelled") return fail("generation cancelled", usage());
     if (o.finish == "stop" && guard.unfinished_call()) {
         fprintf(stderr, "g9-server: the model's tool call cannot be read to its end: stream ended with an error\n");
-        return fail("server error: the model wrote a tool call that cannot be read to its end; do not run it, retry the request", nullptr);
+        return broken("server error: the model wrote a tool call that cannot be read to its end; do not run it, retry the request", usage());
     }
     // cut by the token limit: response.incomplete, unless whole calls were written (as finish_reason "tool_calls")
     const bool cut = o.finish == "length" && (!it.any_tool || cut_in_call(guard, o.finish));
+    if (cut && it.any_tool) {   // cut inside a call: the whole calls before it count, else it is only cut
+        for (const auto & item : it.output)
+            if (resp_str(item, "status") == "completed" && resp_str(item, "type").find("_call") != std::string::npos) return broken("max_output_tokens", usage());
+    }
     if (!it.close(!cut)) return fail("the client closed the stream", nullptr);
-    if (it.invalid_call) return fail("invalid tool arguments", nullptr);
+    if (it.invalid_call) return broken("invalid tool arguments", usage());
     return end(cut ? "response.incomplete" : "response.completed",
-               resp_done(base, it.output, cut ? "incomplete" : "completed", responses_usage(o.n_prompt, o.n_reused, o.n_gen, it.output)));
+               resp_done(base, it.output, cut ? "incomplete" : "completed", usage()));
 }
 } // namespace g9api

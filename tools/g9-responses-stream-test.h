@@ -40,6 +40,28 @@ static void responses_stream_checks() {
     t = drive([](StreamGuard &, const auto &) -> Out { throw std::runtime_error("engine broke"); });
     CHECK(t.ends == 1 && t.type == "response.failed" && t.final["error"]["message"] == "engine broke", "stream: an engine error is told");
 
+    // a reply that breaks after a whole call
+    auto call = [](size_t i, const char * args) { common_chat_msg_diff d; d.tool_call_index = i; d.tool_call_delta.name = "f"; d.tool_call_delta.arguments = args; return d; };
+    auto calls = [&](const char * second, const char * finish, bool boom) {
+        return [&call, second, finish, boom](StreamGuard & g, const auto & feed) {
+            feed(call(0, "{}"));
+            feed(call(1, second));
+            g.prev.tool_calls = {{"f", "{}", ""}, {"f", second, ""}};
+            if (boom) throw std::runtime_error("engine broke");
+            Out o; o.finish = finish; return o;
+        };
+    };
+    auto done_calls = [](const Turn & t) { int n = 0; for (auto & e : t.sent) n += e["type"] == "response.output_item.done"; return n; };
+    for (auto & run : {calls("{\"a", "stop", false), calls("{\"a", "length", false), calls("[]", "stop", false), calls("{\"a", "stop", true)}) {
+        t = drive(run);
+        CHECK(t.ends == 1 && t.type == "response.completed" && done_calls(t) == 1 && t.final["output"].size() == 1 && t.final["output"][0]["arguments"] == "{}",
+              "stream: a call that went out whole is never followed by a failed reply");
+    }
+    t = drive(calls("{}", "stop", false));
+    CHECK(t.type == "response.completed" && done_calls(t) == 2 && t.final["output"].size() == 2, "stream: two whole calls");
+    t = drive([&](StreamGuard & g, const auto & feed) { feed(call(0, "{\"a")); g.prev.tool_calls = {{"f", "{\"a", ""}}; return Out{}; });
+    CHECK(t.type == "response.failed" && done_calls(t) == 0, "stream: only a broken call: the reply failed");
+
     // compaction: the item opens the reply, or is all of it
     {
         const json item = {{"type", "compaction"}, {"id", "cmp_1"}, {"encrypted_content", "x"}}, base = {{"id", "resp_1"}}, usage = {{"input_tokens", 9}};
@@ -85,7 +107,7 @@ static void responses_stream_checks() {
         i.send = [&](const char *, const json &) { return deliver; };
         json x = f;
         x["id"] = id;
-        return end_response(state, turn, json{{"id", id}}, i, "response.completed", x, [&] { return alive; });
+        return end_response(state, turn, i, "response.completed", x, [&] { return alive; });
     };
     const json whole = drive(hello("stop")).final, failed = drive(hello("cancelled")).final;
     CHECK(finish("resp_a", whole, true, true) && kept("resp_a"), "store: a delivered reply");

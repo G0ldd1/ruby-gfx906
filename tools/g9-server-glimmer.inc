@@ -187,6 +187,7 @@ public:
         while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
         L = std::min(L, img_agree(cur_imgs_, req, L));
         L = std::min(L, (size_t) N - 1);
+        if (scope_ != r.scope) { L = 0; scope_ = r.scope; }   // another session's state
         if (!r.imgs.empty()) L = uncut(L);
         if (m.n_past() != (int) cur_.size()) L = 0;   // the state is not what cur_ says (an error before): start over
         if (L != cur_.size()) {
@@ -436,6 +437,7 @@ private:
     std::unique_ptr<DFlash2Drafter> dft_;
     DFlash2Ctx dctx_;
     std::vector<int32_t> cur_;      // the tokens the state holds
+    g9cache::Scope scope_;          // the session the state belongs to (X-Ruby-Session), or none
     std::vector<ImgKey> cur_imgs_;  // its image spans by identity
     GlLookGate gate_;               // lookup vs DFlash-2
     int n_ctx_, dev_ = 0;

@@ -72,6 +72,8 @@ public:
             throw StateError(400, "conversation, prompt and background execution are unsupported with response state");
         if (given("truncation") && body.at("truncation") != "disabled")
             throw StateError(400, "automatic history truncation is unsupported");
+        // OpenAI clients may ask for storage without knowing this header: they get their reply, not stored (store: false).
+        if (session.empty() && !given("previous_response_id")) { turn.store = false; return turn; }
         if (!valid_session(session)) throw StateError(400, "state requires one private X-Ruby-Session header (64 lowercase hex digits)");
         if (!given("input") || !(body.at("input").is_string() || body.at("input").is_array()))
             throw StateError(400, "input must be a string or a list of items");
@@ -88,7 +90,12 @@ public:
         } else {
             body["input"] = response_history(body.at("input"), Json::array(), limits_.session_bytes);
         }
-        if (turn.store) turn.input = body.at("input");
+        if (turn.store) {   // refuse now what finish() could not keep: the record holds the input, and the response repeats the options
+            size_t size = std::min<size_t>(64 << 10, limits_.session_bytes / 16);   // room for the reply
+            for (const char *k : {"input", "instructions", "tools"}) if (given(k)) size += body.at(k).dump().size();
+            if (size > std::min(limits_.bytes, limits_.session_bytes)) throw StateError(413, "request is too large to be stored");
+            turn.input = body.at("input");
+        }
         return turn;
     }
 
@@ -195,6 +202,8 @@ private:
         expire(now_());
         auto it = find(session, id);
         if (it == entries_.end()) missing();
+        it->expires = now_() + limits_.ttl;   // in use: it lives on, and the oldest unused goes first
+        entries_.splice(entries_.end(), entries_, it);
         return it->data;
     }
 };

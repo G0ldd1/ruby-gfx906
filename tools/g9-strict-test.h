@@ -40,16 +40,26 @@ static void test_strict_functions() {
         f["parameters"] = good;
         f["parameters"]["properties"]["steps"]["items"][k] = true;
         std::string why;
-        try { Policy::read(chat); } catch (const std::invalid_argument & e) { why = e.what(); }
+        unsigned budget = 512;
+        try { g9schema::schema(f["parameters"], "parameters", 1, budget); } catch (const g9schema::Unsupported & e) { why = e.what(); }
+        CHECK(!Policy::read(chat).active(), "strict: a schema that cannot be enforced runs as an ordinary tool");
         CHECK(why.find("steps.items") != std::string::npos && why.find(k) != std::string::npos,
               "strict unsupported keyword locates nested schema");
     }
     f["parameters"] = good;
     f["parameters"]["additionalProperties"] = true;
-    CHECK(throws([&] { Policy::read(chat); }), "strict closed objects only");
+    CHECK(!Policy::read(chat).active(), "strict closed objects only");
     f["parameters"] = good;
     f["parameters"]["required"] = json::array({"steps","steps"});
-    CHECK(throws([&] { Policy::read(chat); }), "strict required exactly once");
+    CHECK(!Policy::read(chat).active(), "strict required exactly once");
+    {   // one tool of two can be enforced
+        auto two = chat;
+        two["tools"].push_back(two["tools"][0]);
+        two["tools"][1]["function"]["name"] = "other";
+        two["tools"][1]["function"]["parameters"] = good;
+        const auto mixed = Policy::read(two);
+        CHECK(mixed.active() && mixed.tools.at("plan").is_null() && mixed.tools.at("other") == good, "strict: enforced for the tools it can be");
+    }
     f["strict"] = false;
     CHECK(!Policy::read(chat).active(), "non-strict ignores strict subset");
     f.erase("strict");

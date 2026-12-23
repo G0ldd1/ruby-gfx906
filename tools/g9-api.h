@@ -21,6 +21,20 @@ namespace g9api {
 using json = nlohmann::ordered_json;
 using bad_request = std::invalid_argument;   // the caller answers 400 in its API's error format
 
+// JSON is read without recursion but written and converted with it: 50000 open brackets would overrun a thread's stack.
+inline bool too_deep(const std::string & s, int limit = 512) {
+    int depth = 0;
+    bool in_string = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (in_string) { if (c == '\\') ++i; else if (c == '"') in_string = false; }
+        else if (c == '"') in_string = true;
+        else if (c == '[' || c == '{') { if (++depth > limit) return true; }
+        else if (c == ']' || c == '}') --depth;
+    }
+    return false;
+}
+
 // fields sent as null are "not given" (clients that send every field)
 inline void drop_nulls(json & b) {
     if (b.is_object()) for (auto it = b.begin(); it != b.end();) { if (it->is_null()) it = b.erase(it); else ++it; }
@@ -488,7 +502,8 @@ inline bool strict_tools() { const char * e = getenv("G9_STRICT_TOOLS"); return 
 // `names` (optional) gets the tools that are not plain functions, by the name the model sees: {"custom": true} for a
 // custom (freeform) tool, offered as a function with one string argument `input`, and {"namespace", "name"} for a
 // tool of a namespace, offered under resp_tool_name's name.
-inline json responses_to_oai(json b, json * names = nullptr) {
+// late_system: the template takes a system message after the first turn. Where it does not, one is sent as a user turn.
+inline json responses_to_oai(json b, json * names = nullptr, bool late_system = true) {
     if (!b.is_object()) throw bad_request("the request body must be a JSON object");
     drop_nulls(b);
     for (const char * k : {"previous_response_id", "conversation", "prompt"})
@@ -522,10 +537,10 @@ inline json responses_to_oai(json b, json * names = nullptr) {
             else if (role == "user") msgs.push_back(json{{"role", "user"}, {"content", resp_user_content(c)}});
             else if (role == "system" || role == "developer") {
                 // Keep leading instructions together. Later directives stay at their
-                // original position and use the template's system role (including Qwen4).
+                // original position, as system where the template takes one there (Qwen4 does, Qwen3.8 raises an error).
                 const std::string t = resp_text_of(c, "a system message");
                 if (msgs.empty()) sys += (sys.empty() ? "" : "\n\n") + t;
-                else msgs.push_back(json{{"role", "system"}, {"content", t}});
+                else msgs.push_back(json{{"role", late_system ? "system" : "user"}, {"content", t}});
             } else throw bad_request("input: role must be 'user', 'assistant', 'system' or 'developer', got '" + role + "'");
         } else if (type == "reasoning") {   // ours carry the text in content; a summary is read when there is no content
             const char * k = it.contains("content") && it.at("content").is_array() && !it.at("content").empty() ? "content" : "summary";
@@ -578,11 +593,6 @@ inline json responses_to_oai(json b, json * names = nullptr) {
                 if (resp_str(f, "type") == "grammar") d += "\n\nThe input must follow this " + resp_str(f, "syntax") + " grammar:\n" + resp_str(f, "definition");
                 fn["parameters"] = json{{"type", "object"}, {"properties", {{"input", {{"type", "string"}}}}}, {"required", json::array({"input"})}};
                 kinds[name]["custom"] = true;
-                if (ns.empty() && own == "apply_patch" && resp_str(f, "type") == "grammar") {
-                    const auto grammar = resp_str(f, "definition");
-                    if (grammar.find("*** Begin Patch") != std::string::npos && grammar.find("*** End Patch") != std::string::npos)
-                        kinds[name]["patch"] = true;
-                }
             } else fn["parameters"] = t.contains("parameters") && t.at("parameters").is_object() ? t.at("parameters") : json{{"type", "object"}, {"properties", json::object()}};
             if (!d.empty()) fn["description"] = d;
             if (!ns.empty()) { kinds[name]["namespace"] = ns; kinds[name]["name"] = own; }
@@ -675,7 +685,6 @@ struct RespItems {
     bool any_tool = false;
     bool invalid_call = false;
     bool disconnected = false;
-    bool patch = false;
 
     bool emit(const char * type, const json & d) {
         if (disconnected) return false;
@@ -735,8 +744,7 @@ struct RespItems {
             const bool custom = cur == "custom_tool_call";
             if (text.empty()) text = "{}";
             const json args = json::parse(text, nullptr, false);
-            if (!ok || invalid_call || !args.is_object() || (custom && (args.size() != 1 || !args.contains("input") || !args.at("input").is_string() ||
-                (patch && !patch_envelope(args.at("input").get_ref<const std::string &>()))))) {
+            if (!ok || invalid_call || !args.is_object() || (custom && (args.size() != 1 || !args.contains("input") || !args.at("input").is_string()))) {
                 invalid_call = invalid_call || ok;
                 item["status"] = "incomplete";
                 item[custom ? "input" : "arguments"] = text;
@@ -782,7 +790,6 @@ struct RespItems {
                              {"name", k.value("name", d.tool_call_delta.name)}, {custom ? "input" : "arguments", ""}};
                 if (k.contains("namespace")) item["namespace"] = k.at("namespace");
                 if (!open(item)) return false;
-                patch = custom && k.value("patch", false);
             }
             if (cur == "custom_tool_call") text += d.tool_call_delta.arguments;
             else if (!d.tool_call_delta.arguments.empty() && !delta("response.function_call_arguments.delta", d.tool_call_delta.arguments)) return false;

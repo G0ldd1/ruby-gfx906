@@ -21,7 +21,7 @@ struct Request {
     bool reset = false;
 };
 
-inline Request validate(const json & b, size_t headers, const std::string & session, bool authenticated, bool qwen) {
+inline Request validate(const json & b, size_t headers, const std::string & session, bool authenticated) {
     auto has = [&](const char * k) { return b.contains(k) && !b.at(k).is_null(); };
     // Without a session these are the plain OpenAI fields: clients such as Codex send a key with every request, and it stays
     // a hint that changes nothing. Only a caller that names its session asks for a scoped cache.
@@ -37,11 +37,6 @@ inline Request validate(const json & b, size_t headers, const std::string & sess
     if (!authenticated || headers != 1 || session.size() != 64 ||
         session.find_first_not_of("0123456789abcdef") != std::string::npos)
         throw std::invalid_argument("prompt caching requires server API authentication and one 64 lowercase hex X-Ruby-Session");
-    if (!qwen) throw std::invalid_argument("session prompt caching requires a Qwen text engine");
-    if (b.contains("messages")) for (const auto & m : b.at("messages"))
-        if (m.contains("content") && m.at("content").is_array()) for (const auto & p : m.at("content"))
-            if (p.contains("type") && (p.at("type") == "image_url" || p.at("type") == "video_url"))
-                throw std::invalid_argument("session prompt caching supports text only");
     if (!keyed) return {session, {}, false};
     const auto & k = b.at("prompt_cache_key");
     if (!k.is_string()) throw std::invalid_argument("prompt_cache_key must be a string");
@@ -99,8 +94,7 @@ template<class Slot, class Tokens> size_t reusable(const Slot & s, const Scope &
     return n;
 }
 
-// Called only on idle slots, before assigning a request (including one
-// cancelled before read). Empty cur enforces m.reset() on the next read.
+// Called when a request starts to read into the slot. Empty cur enforces m.reset() on the next read.
 template<class Slot> void assign(Slot & s, const Scope & scope) {
     if (s.scope == scope) return;
     s.ck->clear();
@@ -110,5 +104,13 @@ template<class Slot> void assign(Slot & s, const Scope & scope) {
     s.bl_ok = s.in_model = false;
     s.dirty = true;
     s.scope = scope;
+}
+// The engines without such slots: true when the state is another session's, which shares nothing with this request (the
+// caller then starts from a cleared state). The state is this request's from here on.
+template<class Store> bool moved(Scope & held, const Scope & scope, Store & ck) {
+    if (held == scope) return false;
+    ck.clear();
+    held = scope;
+    return true;
 }
 } // namespace g9cache

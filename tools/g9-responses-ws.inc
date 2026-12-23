@@ -9,7 +9,7 @@
             if (rq.has_header("Origin")) oai_err(res, 403, "Responses WebSocket accepts native clients only");
             else if (rq.has_header("Transfer-Encoding") || rq.get_header_value("Content-Length", "0") != "0")
                 oai_err(res, 400, "WebSocket upgrade may not carry a request body");
-            else if (ws_connections.load() >= g9ws::connection_limit) oai_err(res, 503, "Responses WebSocket connection limit reached");
+            else if (ws_connections.load() >= g9ws::connection_limit) oai_err(res, 426, "Responses WebSocket connection limit reached: use HTTP");   // Codex then does, at once
             else return Result::Unhandled;
             return Result::Handled;
         });
@@ -28,11 +28,11 @@
             json last_history;
             const std::string session = g9api::response_session(rq);
             try {
-                g9ws::Session peer(socket);
+                const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
+                g9ws::Session peer(socket, std::chrono::seconds(ping));
                 peer.run([&](json body, bool generate, g9ws::Session & peer) {
                     ResponsesTurn t;
                     std::string parent;
-                    const bool store = body.contains("store") && body.at("store") == true;
                     auto reject = [&](const char * code, const std::string & message, int status = 400, const char * param = nullptr) {
                         peer.finish([&](bool cancelled) {
                             return peer.send(cancelled ? g9ws::error("response_cancelled", "Responses request cancelled")
@@ -44,13 +44,9 @@
                             parent = g9api::str_of(body.at("previous_response_id"), "previous_response_id");
                             if (parent.empty() || parent.size() > 128) throw g9api::bad_request("invalid previous_response_id");
                         }
-                        if (!parent.empty() && parent == last_id) {
-                            if (store) throw g9api::bad_request("store:true cannot continue a reply that was not stored");
-                            g9api::response_expand(body, last_history, last_id);
-                        } else if (response_state.enabled() && (store || (!parent.empty() && !session.empty())))
-                            t.state = response_state.begin(body, session);
-                        else if (!parent.empty()) throw g9api::StateError(404, "response not found or expired");
-                        else if (store) throw g9api::bad_request("store:true requires G9_RESPONSES_STATE=1");
+                        if (!parent.empty() && parent == last_id) g9api::response_expand(body, last_history, last_id);
+                        else if (!parent.empty() && (!response_state.enabled() || session.empty())) throw g9api::StateError(404, "response not found or expired");
+                        t.state = response_state.begin(body, session);   // as over HTTP: what cannot be stored is answered unstored
                         t.body = std::move(body);
                         prepare_responses(rq, t, generate);
                     } catch (const g9api::StateError & e) {
@@ -76,12 +72,12 @@
                             if (cancelled)
                                 return items.emit("response.incomplete", json{{"response", g9api::resp_interrupted(t.base, items.output, final.at("usage"))}});
                             json history;
-                            if (!store && final.at("status") != "failed") {
+                            if (!t.state.store && final.at("status") != "failed") {
                                 try { history = g9api::response_history(t.body.at("input"), final.at("output")); }
                                 catch (const g9api::StateError &) {}    // too long to be continued
                                 catch (const json::exception &) {}      // bytes that are not UTF-8 cannot be replayed as they were
                             }
-                            const bool sent = g9api::end_response(response_state, t.state, t.base, items, type, final, [] { return true; });
+                            const bool sent = g9api::end_response(response_state, t.state, items, type, final, [] { return true; });
                             if (sent && final.at("status") != "failed") {
                                 last_id = history.is_null() ? std::string() : id;
                                 last_history = std::move(history);
@@ -97,4 +93,8 @@
                 if (socket.is_open()) socket.close(g9ws::Close::InternalError);
             }
         });
-    }
+    } else svr.Get("/v1/responses", [&](const httplib::Request & rq, httplib::Response & res) {
+        // Codex set to use WebSockets goes on over HTTP at once after a 426; after a 404 it tries four times first
+        const bool upgrade = httplib::detail::is_websocket_upgrade(rq);
+        oai_err(res, upgrade ? 426 : 404, upgrade ? "Responses over WebSocket is off (G9_RESPONSES_WS=1): use HTTP" : "no such endpoint: GET /v1/responses");
+    });

@@ -50,7 +50,7 @@ static void unit() {
         return Result::Handled;
     });
     svr.WebSocket("/v1/responses", [&](const httplib::Request &, g9ws::Socket &ws) {
-        g9ws::Session peer(ws);
+        g9ws::Session peer(ws, 1500ms);
         peer.run([&](Json body, bool generate, g9ws::Session &turn) {
             turn.set_id("resp_fixture");
             if (generate) {
@@ -109,6 +109,14 @@ static void unit() {
     send(ws, interrupt);
     check(read(ws).at("type") == "response.interrupt.accepted", "late interrupt acknowledges idempotently");
 
+    send(ws, {{"type", "response.create"}, {"input", "quiet"}});
+    check(read(ws).at("type") == "response.created", "quiet turn started");
+    check(read(ws).at("type") == "keepalive", "a quiet turn sends an event, not only pings");
+    send(ws, interrupt);
+    Json quiet = read(ws);
+    while (quiet.at("type") == "keepalive") quiet = read(ws);
+    check(quiet.at("type") == "response.interrupt.accepted" && read(ws).at("type") == "response.incomplete", "quiet turn ended");
+
     send(ws, {{"type", "response.create"}, {"input", "disconnect"}});
     check(read(ws).at("type") == "response.created", "disconnect fixture started");
     ws.close();
@@ -131,6 +139,7 @@ static Json completed(Client &ws, bool expect_delta) {
     for (int i = 0; i < 2000; ++i) {
         const auto event = read(ws);
         const auto type = event.at("type");
+        if (type == "keepalive") continue;
         check(type != "error" && type != "response.failed" && type != "response.incomplete", "unexpected response failure");
         const int next = event.at("sequence_number");
         check(next == sequence + 1, "ordered event sequence");

@@ -592,6 +592,7 @@ private:
         std::unique_ptr<CheckpointStore> ck;
         std::shared_ptr<Job> job;                 // the request it runs, or none
         uint64_t used = 0;                        // last use (least recently used goes first)
+        bool aside = false;                       // it holds a completion (/v1/completions), not a chat
         // the request's decoding state
         int mode = 0;                             // 0 plain sampling, 1 greedy MTP, 2 sampled MTP
         bool ready = false, reading = false;      // prompt read: decoding; its prefill is running
@@ -777,7 +778,7 @@ private:
         if (own_m) stash();
         // ---- prefix reuse
         size_t L = 0;
-        while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
+        if (S.scope == j.r.scope) while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;   // else another session's state
         if (sched_ && S.bl_ok && !S.pt.empty() && m.n_past() == (int) S.cur.size() && ((L == S.cur.size() && L < (size_t) N) || (arch_ && !S.scope))) {
             feed_pairs(s, 1, &m);   // the MTP head catches up with the reply; the h of the last token fed waits in hpend
             G9_CK(hipMemcpyAsync(m.hpend(), S.ph, (size_t) m.h_width() * 4, hipMemcpyDeviceToDevice, st));
@@ -786,8 +787,9 @@ private:
         S.bl_ok = false; S.in_model = false; S.pt.clear();
         // chat resume: the request leaves the slot's conversation, whose rows past L are about to be rewritten
         std::unique_lock<std::mutex> al(arch_mu_, std::defer_lock);   // the reader and the decoding side share the archive
-        if (arch_ && !S.scope) al.lock();
+        if (arch_ && (!S.scope || !j.r.scope)) al.lock();
         if (arch_ && !S.scope && L < S.cur.size()) archive(s, S, L, m);
+        g9cache::assign(S, j.r.scope);   // another session's: all of it goes. A request that left before this changed nothing
         // restore a checkpoint when the state went past the shared prefix, covers all of T, is stale after an error, or
         // (MTP) the slot decoded plainly past mtp_n: its MTP KV has no rows for those tokens, so prefill them again
         const bool mtp_stale = mtp_d_ > 0 && L > S.mtp_n;
@@ -1654,17 +1656,20 @@ private:
             for (int s = 0; s < (int) S_.size(); ++s) {
                 if (S_[s].job) continue;
                 const size_t L = g9cache::reusable(S_[s], scope, T);
-                if (best < 0 || L > bl || (L == bl && S_[s].used < S_[best].used)) { best = s; bl = L; }
+                // A completion (an editor sends one at every pause) shares nothing with a chat: with nothing to reuse, a request
+                // takes an empty slot or a completion's before one that holds a chat, so completions cost at most one chat its slot
+                const auto chat = [&](int i) { return !S_[i].aside && !S_[i].cur.empty(); };
+                if (best < 0 || L > bl || (L == bl && (chat(s) != chat(best) ? chat(best) : S_[s].used < S_[best].used))) { best = s; bl = L; }
             }
             if (best < 0) break;
-            Slot & S = S_[best];
-            g9cache::assign(S, scope);
+            Slot & S = S_[best];   // its state changes hands in read()
+            S.aside = q_.front()->r.plain_completion;
             S.need = T.size() - bl;
             if (S.need >= 4096) {   // a long read: where the prompt stops being one of the chats the slots hold
                 size_t at = 0; int w = -1;
                 for (int s = 0; s < (int) S_.size(); ++s) {
-                    if (S_[s].scope != scope) continue;
                     if (s == rd_slot_ && rd_skip_) continue;   // the reader thread may be assigning its cur
+                    if (S_[s].scope != scope) continue;
                     const auto & c = S_[s].cur; size_t L = 0;
                     while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
                     if (c.size() >= 4096 && L < c.size() && (w < 0 || L > at)) { w = s; at = L; }
@@ -2194,6 +2199,7 @@ public:
         size_t L = 0;
         while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
         L = std::min(L, img_agree(cur_imgs_, req, L));
+        if (g9cache::moved(scope_, r.scope, *ck_)) L = 0;
         if (!r.imgs.empty()) L = uncut(L);
         if (L < cur_.size() || L >= (size_t) N || m.n_past() != (int) cur_.size()) {
             const std::vector<int32_t> pre(T.begin(), T.begin() + std::min<size_t>(L, N - 1));
@@ -2348,6 +2354,7 @@ private:
     std::unique_ptr<Inkling> m_;
     std::unique_ptr<CheckpointStore> ck_;
     std::vector<int32_t> cur_;   // the tokens the state holds
+    g9cache::Scope scope_;       // the session the state belongs to (X-Ruby-Session), or none
     // the image spans the state holds, by full identity (src/core/img_ident.h)
     std::vector<ImgKey> cur_imgs_;
     void ck_save(const std::vector<int32_t> & p, const std::vector<ImgKey> & req) { ck_->save(p, m_->stream(), img_ident(req, p.size())); }
@@ -2422,6 +2429,7 @@ public:
         size_t L = 0;
         while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
         L = std::min<size_t>(L, N - 1);   // at least the last prompt token is read (its logits)
+        if (g9cache::moved(scope_, r.scope, *ck_)) L = 0;
         if (L > 0 && L < cur_.size() && m.n_past() == (int) cur_.size() && (int) L >= m.rewind_min()) {
             m.set_n_past((int) L);   // the rings still hold the window before L: back without a checkpoint
             cur_.resize(L);
@@ -2618,6 +2626,7 @@ private:
     static constexpr int FLINT_SPEC_DEFAULT = 7;
     std::unique_ptr<CheckpointStore> ck_;
     std::vector<int32_t> cur_;   // the tokens the state holds
+    g9cache::Scope scope_;       // the session the state belongs to (X-Ruby-Session), or none
     int n_ctx_;
     int dev_ = 0;
     std::mutex mu_;
@@ -2713,6 +2722,7 @@ public:
 private:
     struct Slot {
         std::vector<int32_t> cur;          // the tokens the slot's state holds
+        g9cache::Scope scope;              // the session the state belongs to, or none
         std::vector<ImgKey> cur_imgs;      // the image spans it holds (InkEngine's cur_imgs_)
         std::unique_ptr<CheckpointStore> ck;
         std::shared_ptr<Job> job;
@@ -2814,6 +2824,7 @@ private:
         size_t L = 0;
         while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
         L = std::min(L, img_agree(S.cur_imgs, req, L));
+        if (g9cache::moved(S.scope, r.scope, *S.ck)) L = 0;
         if (!r.imgs.empty()) L = uncut(L);
         if (L < S.cur.size() || L >= (size_t) N || m.n_past() != (int) S.cur.size()) {
             const std::vector<int32_t> pre(T.begin(), T.begin() + std::min<size_t>(L, N - 1));
@@ -2937,7 +2948,7 @@ private:
                         if (S_[s].job) continue;
                         size_t L = 0;
                         const auto & c = S_[s].cur; const auto & T = q_.front()->T;
-                        while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
+                        if (S_[s].scope == q_.front()->r.scope) while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
                         if (best < 0 || L > bl || (L == bl && S_[s].used < S_[best].used)) { best = s; bl = L; }
                     }
                     if (best < 0) break;
@@ -3604,17 +3615,17 @@ int main(int argc, char ** argv) {
                     std::chrono::duration<double, std::milli>(clk::now() - t0).count());
         return b >= 256 && b < (int) toks.size() - 1 ? b : 0;
     };
-    // An OpenAI request's tools (Chat or Responses); for Responses also its own body and its tools that are not plain functions.
-    struct OpenAITools { const json * responses = nullptr; const json * names = nullptr; };
+    // An OpenAI request's tools (Chat or Responses); names: the Responses tools that are not plain functions.
+    struct OpenAITools { const json * names = nullptr; };
     auto prepare = [&](json body, const OpenAITools * openai = nullptr) {
         Prep p;
         GenReq & g = p.g;
         g9api::drop_nulls(body);
         if (!body.is_object()) throw std::invalid_argument("the request body must be a JSON object");
         // before a named choice narrows the tools
-        if (openai) p.tools.read(body, openai->responses, openai->names);
-        const bool strict = p.tools.strict.active() && !p.tools.strict.none;
-        if (strict && glim) throw std::invalid_argument("strict tools require a template with tool grammar support");
+        if (openai) p.tools.read(body, openai->names);
+        bool strict = p.tools.strict.active() && !p.tools.strict.none;
+        if (strict && glim) { p.tools.no_strict("this model has no tool grammar"); strict = false; }
         // tool_choice naming one function: offer only that tool, and require a call
         if (body.contains("tool_choice") && body["tool_choice"].is_object()) {
             const json & tc = body["tool_choice"];
@@ -3870,12 +3881,10 @@ int main(int argc, char ** argv) {
             if (g.ink_call < 0 || g.ink_text < 0 || g.ink_think < 0) throw std::runtime_error("internal: Inkling's block tokens not found");
         }
         if (strict) {
-            // The sampler normally tolerates a grammar that did not compile. Fail closed here.
-            if (!g.grammar || g.grammar->grammar.empty())
-                throw std::invalid_argument("strict tools require an enabled tool grammar for this template and choice");
+            // The sampler tolerates a grammar that did not compile: look here whether there is one to hold the model to.
             Sampler probe(g.sp, tx.n_vocab());
-            if (!probe.set_tool_grammar(tx, *g.grammar))
-                throw std::invalid_argument("strict tool grammar did not compile for this template");
+            if (!g.grammar || g.grammar->grammar.empty()) p.tools.no_strict("no tool grammar for this template and tool_choice");
+            else if (!probe.set_tool_grammar(tx, *g.grammar)) p.tools.no_strict("the tool grammar did not compile");
         }
         if (body.value("logprobs", false)) {   // OpenAI: logprobs true, top_logprobs 0 .. 20
             const int n = body.value("top_logprobs", 0);
@@ -3974,6 +3983,7 @@ int main(int argc, char ** argv) {
         return p;
     };
     auto parse_body = [](const httplib::Request & rq, json & body) -> std::string {   // "" or what is wrong
+        if (g9api::too_deep(rq.body)) return "bad json: nested too deeply";
         try { body = json::parse(rq.body); } catch (const std::exception & e) { return std::string("bad json: ") + e.what(); }
         return "";
     };
@@ -4008,10 +4018,9 @@ int main(int argc, char ** argv) {
     // Token counts, warm-ups and compaction alone never bind or reset.
     auto cache_request = [&](const httplib::Request & rq, const json & body) {
         return g9cache::validate(body, rq.get_header_value_count("X-Ruby-Session"),
-            rq.get_header_value("X-Ruby-Session"), !api_key.empty(), arch == Arch::QWEN35);
+            rq.get_header_value("X-Ruby-Session"), !api_key.empty());
     };
     auto cache_bind = [&](const g9cache::Request & req, Prep & p) {
-        if (!req.session.empty() && !p.g.imgs.empty()) throw std::invalid_argument("session prompt caching supports text only");
         if (!too_long(p)) p.g.scope = prompt_cache.bind(req);
     };
 
@@ -4153,11 +4162,20 @@ int main(int argc, char ** argv) {
         bool compact_only = false;            // it is the whole reply (compaction_trigger)
         size_t compact_before = 0;            // the prompt's tokens before it
     };
+    // Codex adds developer messages during a chat. Whether the template takes one there (Qwen4) or raises an error (Qwen3.8):
+    const bool late_system = [&] {
+        try {
+            const json turn = json::parse(R"({"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"system","content":"zqx"},{"role":"user","content":"c"}]})");
+            std::string seen;
+            for (int32_t x : prepare(turn).toks) seen += tx.piece(x, true);
+            return seen.find("zqx") != std::string::npos;
+        } catch (const std::exception &) { return false; }
+    }();
     auto render_responses = [&](ResponsesTurn & t, const json * input = nullptr) {   // input: in place of the body's
         json b = t.body;
         if (input) b["input"] = *input;
-        json oai = g9api::responses_to_oai(std::move(b), &t.items.names);
-        const OpenAITools tools{&t.body, &t.items.names};
+        json oai = g9api::responses_to_oai(std::move(b), &t.items.names, late_system);
+        const OpenAITools tools{&t.items.names};
         return prepare(std::move(oai), &tools);
     };
 #include "responses-compact-http.inc"
@@ -4206,11 +4224,9 @@ int main(int argc, char ** argv) {
             Reply r;
             auto & items = t->items;
             auto finish = [&](const json & reply) {
-                try {
-                    g9api::finish_turn(response_state, t->state, reply,
-                        [&] { return !p.g.gone->load() && !rq.is_connection_closed(); },
-                        [&](const json & final) { res.set_content(final.dump(-1, ' ', false, json::error_handler_t::replace), "application/json"); return true; });
-                } catch (const g9api::StateError & e) { oai_err(res, e.status, e.what()); }
+                g9api::finish_turn(response_state, t->state, reply,
+                    [&] { return !p.g.gone->load() && !rq.is_connection_closed(); },
+                    [&](const json & final) { res.set_content(final.dump(-1, ' ', false, json::error_handler_t::replace), "application/json"); return true; });
             };
             if (!t->compaction.is_null()) items.output.push_back(t->compaction);
             if (t->compact_only) { finish(g9api::resp_done(t->base, items.output, "completed", compact_usage(t->compact_before))); return; }
@@ -4234,7 +4250,7 @@ int main(int argc, char ** argv) {
                          "event: keepalive\ndata: {\"type\": \"keepalive\"}\n\n", gone, [&sink] { return sink.is_writable(); });
             t->items.send = [&](const char * ev, const json & j) { return ka.write(std::string("event: ") + ev + "\ndata: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
             if (!respond(*t, [&](const char * type, const json & final) {
-                    return !gone->load() && g9api::end_response(response_state, t->state, t->base, t->items, type, final,
+                    return !gone->load() && g9api::end_response(response_state, t->state, t->items, type, final,
                                                                 [&] { return !gone->load() && sink.is_writable(); });
                 })) return false;
             ka.stop();
@@ -4420,7 +4436,13 @@ int main(int argc, char ** argv) {
         if (auto e = parse_body(rq, body); !e.empty()) { ollama_err(res, 400, e); return; }
         json caps = json::array({"completion", "tools", "thinking"});
         if (vis || gvis) caps.push_back("vision");
-        json j = {{"modelfile", ""}, {"parameters", ""}, {"template", ""}, {"details", ollama_details()},
+        std::string tmpl;   // clients (Continue) send a suffix only to a model whose template has one
+        if (fim.prefix >= 0) {
+            caps.push_back("insert");
+            tmpl = "{{ if .Suffix }}" + tx.piece(fim.prefix, true) + "{{ .Prompt }}" + tx.piece(fim.suffix, true) + "{{ .Suffix }}" + tx.piece(fim.middle, true) +
+                   "{{ else }}{{ .Prompt }}{{ end }}";
+        }
+        json j = {{"modelfile", ""}, {"parameters", ""}, {"template", tmpl}, {"details", ollama_details()},
                   {"model_info", {{"general.architecture", arch_name}, {arch_name + ".context_length", n_ctx}}},
                   {"capabilities", caps}, {"modified_at", g9api::rfc3339_now()}};
         res.set_content(j.dump(), "application/json");
