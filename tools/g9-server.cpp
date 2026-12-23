@@ -43,6 +43,7 @@
 #include "g9-stream.h"
 #include "g9-rag.h"   // --embed / --rerank (embeddings and reranking, off by default)
 #include "g9-api.h"
+#include "g9-strict.h"
 #include "json-schema-to-grammar.h"
 #include "fit.h"
 #include "mtp_head.h"
@@ -2980,6 +2981,7 @@ static std::string rand_id(const char * pre) {
 // A request ready for the engine, whatever API it came in by: prompt tokens, sampler, grammar, and the parser that
 // splits the reply text into reasoning, content and tool calls.
 struct Prep {
+    g9schema::Policy strict;   // API81 schema
     std::shared_ptr<common_chat_params> cp = std::make_shared<common_chat_params>();
     std::vector<int32_t> toks;
     GenReq g;
@@ -3006,6 +3008,10 @@ static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request *
                                             [rq] { return !rq->is_connection_closed(); });
     r.o = gen_counted(eng, p.toks, p.g, [](const std::string &, bool) { return true; });
     watch.reset();
+    if (p.strict.active()) {
+        r.msg = g9schema::final_message(p.strict, p.parse, r.o.text, r.o.finish);
+        return r;
+    }
     StreamGuard guard;
     guard.consumed_end = p.consumed;
     guard.step(r.o.text, true, p.parse);
@@ -3016,6 +3022,15 @@ static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request *
 }
 // streamed: each delta to on_diff (false: the client is gone, the request is cancelled); guard holds what was sent
 static GenOut run_streamed(GenEngine & eng, const Prep & p, StreamGuard & guard, const std::function<bool(const common_chat_msg_diff &)> & on_diff) {
+    // API81 schema: validate the entire batch before exposing even its first call.
+    // KeepAlive still probes disconnects and the normal generator owns accounting.
+    if (p.strict.active()) {
+        GenOut o = gen_counted(eng, p.toks, p.g, [&](const std::string &, bool) {
+            return !p.g.gone || !p.g.gone->load();
+        });
+        g9schema::stream(p.strict, p.parse, o.text, o.finish, guard.prev, on_diff);
+        return o;
+    }
     guard.consumed_end = p.consumed;
     return gen_counted(eng, p.toks, p.g, [&](const std::string & text, bool final) {
         for (auto & d : guard.step(text, final, p.parse)) if (!on_diff(d)) return false;
@@ -3477,11 +3492,15 @@ int main(int argc, char ** argv) {
                     std::chrono::duration<double, std::milli>(clk::now() - t0).count());
         return b >= 256 && b < (int) toks.size() - 1 ? b : 0;
     };
-    auto prepare = [&](json body) {
+    auto prepare = [&](json body, bool openai_tools = false) {
         Prep p;
         GenReq & g = p.g;
         g9api::drop_nulls(body);
         if (!body.is_object()) throw std::invalid_argument("the request body must be a JSON object");
+        // API81 schema: inspect all definitions before narrowing named choices.
+        if (openai_tools) p.strict = g9schema::Policy::read(body);
+        if (p.strict.active() && !p.strict.none && glim)
+            throw std::invalid_argument("strict tools require a template with tool grammar support");
         // tool_choice naming one function: offer only that tool, and require a call
         if (body.contains("tool_choice") && body["tool_choice"].is_object()) {
             const json & tc = body["tool_choice"];
@@ -3734,6 +3753,14 @@ int main(int argc, char ** argv) {
             g.ink_call = one("<|content_invoke_tool_json|>"); g.ink_text = one("<|content_text|>"); g.ink_think = one("<|content_thinking|>");
             if (g.ink_call < 0 || g.ink_text < 0 || g.ink_think < 0) throw std::runtime_error("internal: Inkling's block tokens not found");
         }
+        if (p.strict.active() && !p.strict.none) {
+            // The sampler normally tolerates a grammar that did not compile. Fail closed here.
+            if (!g.grammar || g.grammar->grammar.empty())
+                throw std::invalid_argument("strict tools require an enabled tool grammar for this template and choice");
+            Sampler probe(g.sp, tx.n_vocab());
+            if (!probe.set_tool_grammar(tx, *g.grammar))
+                throw std::invalid_argument("strict tool grammar did not compile for this template");
+        }
         if (body.value("logprobs", false)) {   // OpenAI: logprobs true, top_logprobs 0 .. 20
             const int n = body.value("top_logprobs", 0);
             if (n < 0 || n > 20) throw std::invalid_argument("top_logprobs must be 0 .. 20");
@@ -3865,7 +3892,7 @@ int main(int argc, char ** argv) {
         json body;
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         Prep p;
-        try { p = prepare(body); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        try { p = prepare(body, true); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p); return; }
         const std::string id = rand_id("chatcmpl-");
         const int64_t created = time(nullptr);
@@ -3980,7 +4007,7 @@ int main(int argc, char ** argv) {
         try {
             json o = g9api::responses_to_oai(body);
             o.erase("stream");
-            res.set_content(json{{"object", "response.input_tokens"}, {"input_tokens", (int) prepare(o).toks.size()}}.dump(), "application/json");
+            res.set_content(json{{"object", "response.input_tokens"}, {"input_tokens", (int) prepare(o, true).toks.size()}}.dump(), "application/json");
         } catch (const std::exception & e) { oai_err(res, 400, e.what()); }
     });
     svr.Post("/v1/responses", [&](const httplib::Request & rq, httplib::Response & res) {
@@ -3988,7 +4015,7 @@ int main(int argc, char ** argv) {
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         Prep p;
         g9api::RespItems items;   // the reply's output items; the stream's copy sends their events
-        try { p = prepare(g9api::responses_to_oai(body, &items.names)); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        try { p = prepare(g9api::responses_to_oai(body, &items.names), true); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p, "input"); return; }
         items.new_id = [](const char * pre) { return rand_id(pre); };
         const json base = g9api::resp_object(body, rand_id("resp_"), alias);

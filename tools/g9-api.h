@@ -542,6 +542,15 @@ inline json responses_to_oai(json b, json * names = nullptr) {
         std::function<void(const json &, const std::string &)> add = [&](const json & t, const std::string & ns) {
             if (!t.is_object()) throw bad_request("each tool must be an object");
             const std::string ty = resp_str(t, "type");
+            // API81 schema: keep explicit function strictness through namespace flattening.
+            if (t.contains("function") && t.at("function").contains("strict"))
+                throw bad_request("Responses strict belongs directly on the function tool");
+            if (t.contains("strict") && !t.at("strict").is_null()) {
+                if (ty != "function" || !t.at("strict").is_boolean())
+                    throw bad_request("strict must be a boolean on a function tool");
+                if (t.at("strict") == true && (!t.contains("parameters") || !t.at("parameters").is_object()))
+                    throw bad_request("strict function parameters must be a schema object");
+            }
             if (ty == "namespace" && ns.empty()) {
                 const std::string n = str_of(need(t, "name", "namespace"), "namespace name");
                 if (n.empty() || !t.contains("tools") || !t.at("tools").is_array()) throw bad_request("a namespace needs a name and a list of tools");
@@ -553,6 +562,7 @@ inline json responses_to_oai(json b, json * names = nullptr) {
             if (own.empty() || declared.contains(name)) throw bad_request("empty or ambiguous tool name: " + name);
             declared[name] = json::array({ty, ns, own});
             json fn = {{"name", name}};
+            if (t.contains("strict") && t.at("strict") == true) fn["strict"] = true;
             std::string d = resp_str(t, "description");
             if (ty == "custom") {   // freeform input: one string argument; its grammar is not enforced, the model is told it
                 const json f = t.contains("format") ? t.at("format") : json();
