@@ -169,6 +169,7 @@ public:
         if (spec_mode >= 1 && lk_on) alt = lookup_strip(*tx, T);
 
         std::lock_guard<std::mutex> lk(mu_);
+        g9native::RunningSlot native_slot(native_active_);
         G9_CK(hipSetDevice(dev_));   // an HTTP thread
         Glimmer & m = *m_;
         GenOut out;
