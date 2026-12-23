@@ -187,6 +187,10 @@ Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the engine,
 
 **Qwen4 row split** now stops reading a prompt when the client disconnects during `forward_n` prefill. In a forced-path test the slot was still busy after 20 seconds on 2.2.0. With the fix it was idle after 0.81 seconds and the retry reused 432 tokens.
 
+**Qwen4 chat resume** can save and restore text chats on slots that previously handled an image. Image prompts themselves remain outside the archive.
+
+**[Clef-2](models/clef-2/README.md)** accepts up to 128 fields and 256 total options when the schema fits the context. The decision server still listens on loopback by default. Use `--host` to select another address.
+
 **Qwen4 memory checks** now account for each card’s share of the KV cache and recurrent state. This avoids rejecting some multi-slot row splits that fit on both cards.
 
 **[Inkling 2 Mini](models/inkling-2-mini/README.md)** can reuse expert weights across two to eight active writers. This is off by default.
