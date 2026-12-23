@@ -29,6 +29,7 @@
 #include <nlohmann/json.hpp>
 #include "chat.h"
 #include "g9-server-gauge.h"
+#include "g9-native-runtime.h"
 #include "common.h"
 #include "gguf_file.h"
 #include "config.h"
@@ -289,6 +290,14 @@ struct GenEngine {
     virtual int n_embd() const = 0;
     virtual bool kv_host() const { return false; }
     virtual json slots_json(int id_offset = 0) const { (void) id_offset; return json::array(); }
+    // Native runtime snapshot. Multi-slot engines append their atomic gauges.
+    virtual void native_slots(g9native::Slots & slots) const {
+        slots.add(native_active_.load(std::memory_order_relaxed));
+    }
+protected:
+    std::atomic<bool> native_active_{false};
+
+public:
     // run one request: on_text(text so far, final) as text arrives (in the calling thread); it returns false to cancel
     virtual GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) = 0;
 };
@@ -1985,6 +1994,11 @@ private:
     std::unique_ptr<LiveSlot[]> live_;
     int dev_ = 0;
 public:
+    void native_slots(g9native::Slots & slots) const override {
+        for (int s = 0; s < n_slots() && !slots.full(); ++s)
+            slots.add(live_[s].processing.load(std::memory_order_relaxed));
+    }
+
     json slots_json(int id_offset = 0) const override {
         json arr = json::array();
         const int ns = (int) S_.size();
@@ -2038,6 +2052,12 @@ public:
     int n_slots() const override { return per_ * (int) C_.size(); }
     int n_embd() const override { return C_[0].e->n_embd(); }
     bool kv_host() const override { return C_[0].e->kv_host(); }
+    void native_slots(g9native::Slots & slots) const override {
+        for (const auto & card : C_) {
+            if (slots.full()) break;
+            card.e->native_slots(slots);
+        }
+    }
     json slots_json(int id_offset = 0) const override {
         json arr = json::array();
         int off = id_offset;
@@ -2135,6 +2155,7 @@ public:
             if (im.id.empty()) throw std::runtime_error("internal: an image span without its identity");
         }
         std::lock_guard<std::mutex> lk(mu_);
+        g9native::RunningSlot native_slot(native_active_);
         if (dev_) G9_CK(hipSetDevice(dev_));   // an HTTP thread: its current card is 0 (lazy buffers are made on it)
         Inkling & m = *m_;
         GenOut out;
@@ -2374,6 +2395,7 @@ public:
         if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
         if (!r.imgs.empty()) throw std::runtime_error("Flint takes text only");
         std::lock_guard<std::mutex> lk(mu_);
+        g9native::RunningSlot native_slot(native_active_);
         if (dev_) G9_CK(hipSetDevice(dev_));
         Flint & m = *m_;
         GenOut out;
@@ -2601,6 +2623,9 @@ public:
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
         S_.resize(m_->n_slots());
+        native_live_ = std::make_unique<std::atomic<bool>[]>(S_.size());
+        for (std::size_t s = 0; s < S_.size(); ++s)
+            native_live_[s].store(false, std::memory_order_relaxed);
         const int nv = std::max(1, 4 / (int) S_.size());
         for (int s = 0; s < (int) S_.size(); ++s) {   // a store a slot (each slot's state keeps its addresses)
             m_->use_slot(s);
@@ -2638,6 +2663,10 @@ public:
         fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
     }
     int n_slots() const override { return (int) S_.size(); }
+    void native_slots(g9native::Slots & slots) const override {
+        for (int s = 0; s < n_slots() && !slots.full(); ++s)
+            slots.add(native_live_[s].load(std::memory_order_relaxed));
+    }
     int n_embd() const override { return mc_.ink.n_embd; }
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
         if (T.empty()) throw std::runtime_error("empty prompt");
@@ -2731,6 +2760,7 @@ private:
         j.out.t_gen = std::chrono::duration<double>(clk::now() - S.t1).count();
         publish(j, "", true);
         S.job.reset();
+        native_live_[s].store(false, std::memory_order_relaxed);
         S.smp.reset();
         S.used = ++tick_;
     }
@@ -2895,6 +2925,7 @@ private:
                     }
                     if (best < 0) break;
                     S_[best].job = q_.front(); q_.pop_front();
+                    native_live_[best].store(true, std::memory_order_relaxed);
                     started.push_back(best); reuse.push_back(bl);
                 }
             }
@@ -2937,6 +2968,7 @@ private:
     ModelConfig mc_;
     std::unique_ptr<Inkling> m_;
     std::vector<Slot> S_;
+    std::unique_ptr<std::atomic<bool>[]> native_live_;
     int n_ctx_;
     int dev_ = 0;   // the card (G9_INK_CARDS, ink_card)
     uint64_t tick_ = 0;
@@ -3362,6 +3394,19 @@ int main(int argc, char ** argv) {
         });
     else if (host != "127.0.0.1" && host != "localhost" && host != "::1")
         fprintf(stderr, "g9-server: warning: listening on %s with no --api-key; anyone who can reach this port can use it\n", host.c_str());
+    // Native runtime API: register on the chat listener after its common authentication guard.
+    const g9native::Capabilities native_caps{arch_name, n_ctx, eng.n_slots(),
+                                            (vis && arch != Arch::FLINT) || bool(gvis),
+                                            vis && arch != Arch::FLINT && vis->video(), eng.kv_host()};
+    g9native::routes(svr, !api_key.empty(), native_caps, [&eng] {
+        g9native::Slots slots;
+        eng.native_slots(slots);
+        return slots;
+    }, [] {
+        std::lock_guard<std::mutex> lk(g_met.mu);
+        return g9native::Counters{g_met.n_prompt, g_met.n_reused, g_met.req_ok, g_met.req_err, g_met.n_gen,
+                                  g_met.inflight.load(std::memory_order_relaxed)};
+    }, [] { return g_met.inflight.load(std::memory_order_relaxed); });
     rag.routes(svr);   // /v1/embeddings, /v1/rerank: 501 "not enabled" without --embed / --rerank
     // unknown paths: 404 in the path's API format
     svr.set_error_handler([&](const httplib::Request & rq, httplib::Response & res) {
