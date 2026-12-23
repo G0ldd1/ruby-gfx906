@@ -351,8 +351,8 @@ faster MTP, also put the new MTP head file in the same folder: Ruby picks it up 
 Then point any OpenAI client at `http://127.0.0.1:8080/v1`. The prebuilt image runs on any x86-64 CPU with AVX. To
 tune the CPU side (tokenizer, sampler, image encoder) for your own CPU, build it instead: `docker build -t ruby .` in
 a clone of this repo, then use `ruby` as the image name. [docs/quickstart.md](docs/quickstart.md) goes from a
-fresh machine to a running server, and [docs/clients.md](docs/clients.md) covers Open WebUI, SillyTavern, pi and the
-OpenAI SDK.
+fresh machine to a running server, and [docs/clients.md](docs/clients.md) covers Open WebUI, SillyTavern, pi, Claude Code
+and the OpenAI SDK.
 
 Native build, with a ROCm whose rocBLAS includes gfx906 (CMake 3.21 or newer):
 

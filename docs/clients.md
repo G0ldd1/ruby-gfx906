@@ -77,7 +77,7 @@ claude --model ruby
 **Set the compaction window.** Claude Code does not know how much context your server has, so a long session can grow until
 the server answers 400 (`prompt is too long`). `CLAUDE_CODE_AUTO_COMPACT_WINDOW` tells it when to compact: pick a number some
 way below the context the server prints at startup (140000 above is for a context of 163840). Its minimum is 100000, so with
-a smaller context, run `/compact` yourself before it fills up. This is Claude Code's own setting; we have not yet
+a smaller context, run `/compact` yourself before it fills up. This is Claude Code's own setting; I have not yet
 tested it over a long session.
 
 ## OpenAI SDK and scripts
@@ -98,8 +98,10 @@ What the server supports:
 | Tool calls (`tools`, `tool_choice`, streamed or not, tool results sent back) | Yes |
 | `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Yes (defaults 0.6 / 0.95 / 20 / 0) |
 | `max_tokens`, `max_completion_tokens`, `stop` | Yes |
+| `presence_penalty`, `frequency_penalty`, `repeat_penalty` | Yes, off by default. A request with one decodes without MTP |
 | Images (`image_url` content parts, data URLs) | Yes, when the server is started with `--mmproj` |
-| Fields sent as `null`, and fields Ruby doesn't use (`n`, `user`, `logit_bias`, penalties, `metadata`) | Ignored safely |
+| Video (`video_url` content parts) | Yes, on the Qwen models with `--mmproj` ([docs/video.md](video.md)) |
+| Fields sent as `null`, and fields Ruby doesn't use (`n`, `user`, `logit_bias`, `metadata`) | Ignored safely |
 | `response_format` (`json_object`, `json_schema`) | Yes, enforced by the grammar ([docs/api.md](api.md#structured-output)) |
 | `logprobs`, `top_logprobs` | Yes ([docs/api.md](api.md#logprobs)) |
 | `n` > 1 | Not supported |
