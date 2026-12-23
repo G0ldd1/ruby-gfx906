@@ -1,6 +1,8 @@
 // g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--show-prompt]
 // Generate text with our engine (plain decode graph). --chat wraps PROMPT as a user turn with the model's template.
 // Prints prefill and decode speed (prefill is token-at-a-time until the prefill GEMM lands).
+// --muse-greedy: opt-in experimental Muse generation (raw prompt, bounded greedy through retained KV, vocabulary-only
+// text path, no chat template, no files). Without it a Muse file stays refused like every other unwired arch.
 #include "gguf_file.h"
 #include "config.h"
 #include "qwen35.h"
@@ -12,6 +14,7 @@
 #include "dfl_ctl.h"
 #include "vision.h"
 #include "chat.h"
+#include "muse_diag.h"
 #include <fstream>
 #include <sstream>
 #include <cstdio>
@@ -57,8 +60,115 @@ static int check_pf(const std::vector<std::vector<float>> & la, const std::vecto
     return ok ? 0 : 1;
 }
 
+// --muse-greedy is the short readable path, and short is part of its contract: the bound here is the tool's, and
+// muse_greedy separately refuses prompt+count past the single attention window the model file configures.
+static const int MUSE_GEN_MAX = 256;
+
+// What --muse-greedy needs from the command line before it runs: the options it does not implement, a value an option
+// named that argv does not carry, and the token count it was asked for. The scan walks argv the way the parser below
+// does - an option's value is a value, never an option - so a prompt whose text is "--chat" is a prompt here and not
+// a refusal, and an option with no value left in argv is refused by name instead of reaching the parser's std::stoi,
+// which has no answer for a missing argument.
+struct MuseRequest {
+    bool wanted = false;         // --muse-greedy appeared at an option position
+    std::string refused;         // the first option this path does not run
+    std::string missing_value;   // an option that names a value with none left in argv
+    std::string count_error;     // -n's value: not a plain integer, or outside this path's bound
+};
+
+static bool muse_takes_value(const std::string & a) {
+    static const char * const v[] = {"-p", "-f", "-n", "--mtp", "--mtp-gap", "--draft-vocab", "--depth", "--pp", "--kv",
+                                     "--mtp-file", "--dflash", "--ctx", "--image", "--mmproj", "--batch", "--temp",
+                                     "--top-k", "--top-p", "--min-p", "--seed"};
+    for (const char * const x : v) if (a == x) return true;
+    return false;
+}
+
+// Every option --muse-greedy refuses: sampling and its seed (the path is greedy), the chat template (the prompt is
+// raw), batching and the pipeline, the speculative heads, the multimodal paths, the check modes, and the context and
+// KV knobs that belong to the other engines' runtime. They are refused, never quietly ignored.
+static bool muse_refuses(const std::string & a) {
+    static const char * const b[] = {"--chat", "--no-think", "--temp", "--top-k", "--top-p", "--min-p", "--seed",
+                                     "--mtp", "--mtp-gap", "--mtp-file", "--draft-vocab", "--dflash", "--check-n",
+                                     "--check-pf", "--depth", "--pp", "--kv", "--kv-host", "--ctx", "--image",
+                                     "--mmproj", "--batch", "--pipe"};
+    for (const char * const x : b) if (a == x) return true;
+    return false;
+}
+
+static MuseRequest muse_scan(int argc, char ** argv) {
+    MuseRequest m;
+    std::string last_n;
+    bool n_given = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--muse-greedy") m.wanted = true;
+        else if (m.refused.empty() && muse_refuses(a)) m.refused = a;
+        if (!muse_takes_value(a)) continue;   // a flag: the next token is another option, as the parser below sees it
+        if (i + 1 >= argc) {
+            if (m.missing_value.empty()) m.missing_value = a;
+            break;   // argv ended on an option that asked for a value: there is nothing left to walk
+        }
+        const std::string val = argv[++i];
+        if (a == "-n") { last_n = val; n_given = true; }
+    }
+    if (!n_given) return m;   // no count given: the parser's own default applies and the Muse path bounds it below
+    long long n = 0;
+    bool ok = !last_n.empty();
+    const size_t d = (ok && (last_n[0] == '-' || last_n[0] == '+')) ? 1 : 0;
+    if (d == 1 && last_n.size() == 1) ok = false;   // a lone sign is not a number
+    for (size_t j = d; ok && j < last_n.size(); ++j) ok = last_n[j] >= '0' && last_n[j] <= '9';
+    if (ok) { try { n = std::stoll(last_n); } catch (...) { ok = false; } }
+    if (!ok) m.count_error = "'" + last_n + "' is not a token count: -n takes a plain integer";
+    else if (n < 1 || n > MUSE_GEN_MAX) m.count_error = "'" + last_n + "' is outside this path's 1.." +
+                                                        std::to_string(MUSE_GEN_MAX) + " token bound";
+    return m;
+}
+
+// A token's piece is raw bytes: a piece can end inside a multi-byte character, and a model can emit bytes that are no
+// character at all. The completion is therefore joined first and validated as a whole, and any invalid or unfinished
+// sequence becomes U+FFFD - the handling the server applies to generated text (g9-server.cpp: utf8_ok holds back an
+// unfinished tail while more tokens can still arrive; here nothing more can arrive, so an unfinished tail is invalid).
+static std::string utf8_replaced(const std::string & s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = (unsigned char) s[i];
+        size_t need = 0;
+        if (c < 0x80) need = 1;
+        else if ((c >> 5) == 6) need = 2;
+        else if ((c >> 4) == 14) need = 3;
+        else if ((c >> 3) == 30) need = 4;
+        bool ok = need != 0 && i + need <= s.size();
+        for (size_t j = 1; ok && j < need; ++j) ok = ((unsigned char) s[i + j] & 0xC0) == 0x80;
+        if (ok && need == 3) ok = !((c == 0xE0 && (unsigned char) s[i + 1] < 0xA0) ||   // overlong
+                                    (c == 0xED && (unsigned char) s[i + 1] >= 0xA0));   // a surrogate half
+        if (ok && need == 4) ok = !((c == 0xF0 && (unsigned char) s[i + 1] < 0x90) ||   // overlong
+                                    (c == 0xF4 && (unsigned char) s[i + 1] >= 0x90));   // past U+10FFFF
+        if (ok) { out.append(s, i, need); i += need; }
+        else { out += "\xEF\xBF\xBD"; ++i; }   // U+FFFD for each byte of a sequence that is not one
+    }
+    return out;
+}
+
 static int run(int argc, char ** argv) {
-    if (argc < 2) { fprintf(stderr, "usage: g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] ...\n"); return 1; }
+    if (argc < 2) {
+        fprintf(stderr, "usage: g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] ...\n"
+                        "       g9-gen MODEL.gguf --muse-greedy [-p PROMPT | -f FILE] [-n 1..%d]\n"
+                        "         experimental muse-glimmer generation: the prompt is raw text (no chat template), the\n"
+                        "         run is greedy over the retained KV cache, text comes from the vocabulary alone, the\n"
+                        "         completion goes to stdout and every statement to stderr, and no file is written.\n"
+                        "         G9_DUMP_IDS=1 prints the prompt token ids; G9_MUSE_DEBUG=1 adds the generated ids.\n",
+                MUSE_GEN_MAX);
+        return 1;
+    }
+    const MuseRequest mr = muse_scan(argc, argv);
+    if (mr.wanted && (!mr.missing_value.empty() || !mr.count_error.empty())) {   // refused before the parser reads them
+        if (!mr.missing_value.empty())
+            fprintf(stderr, "g9-gen: --muse-greedy: %s names a value and the arguments end there\n", mr.missing_value.c_str());
+        if (!mr.count_error.empty()) fprintf(stderr, "g9-gen: --muse-greedy: -n %s\n", mr.count_error.c_str());
+        return 1;
+    }
     std::string prompt = "The capital of France is";
     bool chat = false, think = true, show = false;
     int n_gen = 128, n_ctx = 4096, mtp_d = -1;   // -1: not given (the head file's depth, else off); -2: --mtp auto
@@ -69,6 +179,7 @@ static int run(int argc, char ** argv) {
     int depth = 0, pp = 0, batch = 0;
     bool pipe = false;
     bool kv_q8 = false, kv_host = false, pfile = false;
+    bool muse_gen = false;   // --muse-greedy: the opt-in experimental Muse path (refused without it)
     SamplerParams sp;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -99,6 +210,7 @@ static int run(int argc, char ** argv) {
         else if (a == "--mmproj") mmproj = next();
         else if (a == "--batch") batch = std::stoi(next());
         else if (a == "--pipe") pipe = true;   // with --batch: the batched run as two groups in flight (decode_batch_begin / _end)   // test: B prompts in B slots, decode_batch vs each alone (greedy)
+        else if (a == "--muse-greedy") muse_gen = true;   // experimental Muse path: raw prompt, greedy, bounded (see the usage text)
         else if (a == "--temp") sp.temp = std::stof(next());
         else if (a == "--top-k") sp.top_k = std::stoi(next());
         else if (a == "--top-p") sp.top_p = std::stof(next());
@@ -109,6 +221,50 @@ static int run(int argc, char ** argv) {
     GGUFFile f;
     f.open(argv[1]);
     ModelConfig mc = load_config_or_exit(f, "g9-gen");
+    if (muse_gen && mc.arch != Arch::MUSE) {   // the opt-in belongs to Muse; on any other file it is refused, not ignored
+        fprintf(stderr, "g9-gen: --muse-greedy runs a muse-glimmer file only (this file is %s)\n", f.arch().c_str());
+        return 1;
+    }
+    if (mc.arch == Arch::MUSE && muse_gen) {   // the opt-in experimental path; without --muse-greedy Muse stays refused below
+        if (!mr.refused.empty()) {   // every option this path does not run is refused, never silently ignored
+            fprintf(stderr, "g9-gen: --muse-greedy refuses %s (greedy only, raw prompt, single sequence)\n",
+                    mr.refused.c_str());
+            return 1;
+        }
+        if (n_gen < 1 || n_gen > MUSE_GEN_MAX) {
+            fprintf(stderr, "g9-gen: --muse-greedy generates 1..%d tokens (-n %d given)\n", MUSE_GEN_MAX, n_gen);
+            return 1;
+        }
+        Text tx(argv[1]);
+        const std::vector<int32_t> toks = tx.tokenize(prompt, true, true);
+        if (toks.empty()) { fprintf(stderr, "g9-gen: --muse-greedy got a prompt that tokenizes to nothing\n"); return 1; }
+        if (show) fprintf(stderr, "--- prompt (%zu tokens) ---\n%s\n---\n", toks.size(), prompt.c_str());
+        if (getenv("G9_DUMP_IDS")) {   // the same prompt-id format the other arches print: these ids feed g9-muse-diag --ids
+            for (size_t i = 0; i < toks.size(); ++i) fprintf(stderr, "%s%d", i ? "," : "ids: ", (int) toks[i]);
+            fprintf(stderr, "\n");
+        }
+        try {
+            const MuseGenResult g = muse_greedy(argv[1], toks, n_gen, [&tx](int32_t t) { return tx.is_eog(t); });
+            std::string text;   // the fed ids only: neither the end-of-text id nor the pending prediction is ever printed
+            for (const int32_t t : g.ids) text += tx.piece(t);
+            text = utf8_replaced(text);
+            fwrite(text.data(), 1, text.size(), stdout);   // length aware: a vocabulary piece may hold any byte
+            fputc('\n', stdout);
+            fflush(stdout);
+            fprintf(stderr, "muse-gen: %s\nmuse-gen: %s\n", g.pattern.c_str(), g.device_line.c_str());
+            fprintf(stderr, "muse-gen: prompt %zu tokens in %.2f s, generated %zu tokens in %.2f s (%.1f tok/s),"
+                            " stopped: %s\n", toks.size(), g.prefill_s, g.ids.size(), g.decode_s,
+                            g.decode_s > 0 ? (double) g.ids.size() / g.decode_s : 0.0, g.stop.c_str());
+            if (getenv("G9_MUSE_DEBUG")) {   // what the run fed and predicted: statements, kept off stdout either way
+                fprintf(stderr, "muse-gen: %s\n", g.note.c_str());
+                fprintf(stderr, "muse-gen ids (the completion, in order):");
+                for (const int32_t t : g.ids) fprintf(stderr, " %d", (int) t);
+                fprintf(stderr, "\nmuse-gen pending id %d (this run's final prediction, no step consumed it)%s\n",
+                        (int) g.pending, g.stop == "end-of-text" ? " - the end-of-text id that stopped the run" : "");
+            }
+        } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
+        return 0;
+    }
     if (mc.arch != Arch::QWEN35 && mc.arch != Arch::INKLING) {
         fprintf(stderr, "g9-gen: %s cannot be run by this tool (%s)\n", f.arch().c_str(),
                 mc.arch == Arch::NEMOTRON || mc.arch == Arch::MUSE ? "metadata parsed, no runtime wired" : "architecture not supported");

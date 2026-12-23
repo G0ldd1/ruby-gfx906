@@ -15,6 +15,7 @@
 // route computes a logits row for every position, which is a measurement: it does not wire a Muse runtime, g9-gen,
 // g9-server and g9-info still refuse a Muse file, and nothing here is reachable from generation.
 #pragma once
+#include <functional>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -151,5 +152,37 @@ struct DiagReport {
 // untouched: two passes, one table, no ambiguous row name and no overwritten stage file.
 DiagReport muse_diagnostic(const std::string & model_path, const std::vector<int32_t> & tokens,
                            const std::string & out_dir, int n_blocks = 1, int decode_count = 0);
+
+// What the readable generation path leaves behind: the ids it FED, in order - which is exactly the completion, since
+// step 1 feeds the prefill's own top-1 and every later step feeds the previous step's - and the statements a caller
+// prints to make the run checkable without opening a single file. `pending` is the LAST step's own top-1: a
+// prediction with no step to consume it, reported and never included in `ids` and never fed.
+struct MuseGenResult {
+    std::vector<int32_t> ids;
+    std::string stop;              // "requested-count" or "end-of-text" (stop_at accepted the next candidate id)
+    std::string pattern;           // the file's own block classes, counted, as muse_diagnostic states them
+    std::string device_line;       // which device executed the run
+    int32_t pending = -1;          // the unfed final prediction; -1 only when no step ran
+    double pending_margin = 0.0;   // its margin_top1_minus_top2, the row's own number
+    double prefill_s = 0.0, decode_s = 0.0;
+    std::string note;              // bound, retained-KV and per-layer row-count statements
+};
+
+// The generation path: the same full-depth prefill, the same logits head and the same cached greedy step as
+// `muse_diagnostic(..., MUSE_BLOCKS_FULL, decode_count)`, with NOTHING written and nothing read back that the next
+// token does not need. Every number comes from the same code the diagnostic runs: block 0's norm and projections
+// enter the way the prefill computes them, every block after through muse_block_head/muse_block_tail with a retained
+// per-layer KV cache, the head through run_head with empty file paths (its rows are recorded in a throwaway report
+// and its capped logits are read back because the argmax reads them), and each step's next id is that head's own
+// argmax, so generation feeds itself exactly as the measured pass did. Stage values never touch disk and the caller
+// needs no output directory. It shares the diagnostic's refusals before any device work: a non-muse-glimmer file, a
+// pattern that is not the full-depth one, a missing or mis-shaped head tensor, a matrix with no kernel, an empty
+// prompt, a step count below one, and a prompt-plus-count sum past the file's configured attention window or past
+// an int. `stop_at` is consulted for each candidate before it is fed; when it accepts, the run stops with that id
+// reported as `pending`, not included in `ids`. After the last step every layer's cache is checked to hold exactly
+// the prompt rows plus the steps run, the same claim the diagnostic checks. Throws with the diagnostic's messages
+// on any refusal or device error; a throw frees the stream and every buffer through the same guards.
+MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int32_t> & prompt,
+                          int max_steps, const std::function<bool(int32_t)> & stop_at);
 
 } // namespace g9

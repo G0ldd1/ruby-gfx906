@@ -1,6 +1,7 @@
 #include "muse_diag.h"
 
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1167,6 +1168,316 @@ DiagReport muse_diagnostic(const std::string & model_path, const std::vector<int
                         "every step ran the same block sequence";
     }
     return R;
+}
+
+// A reporter for a run that records nothing: every muse_block_head/muse_block_tail stage lands here and is dropped,
+// which is how the generation path runs the block chain's exact code with no table and no stage file. The arithmetic
+// is in the block functions and the kernels, not in the reporter; discarding the rows discards observations, never
+// numbers.
+struct QuietMuseReporter : MuseStageReporter {
+    void stage(const std::string &, const char *, int, const std::vector<int64_t> &, const std::string &,
+               const float *, long long) override {}
+};
+
+MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int32_t> & prompt,
+                          int max_steps, const std::function<bool(int32_t)> & stop_at) {
+    using clk = std::chrono::steady_clock;
+    MuseGenResult G;
+    if (prompt.empty()) throw std::runtime_error("muse-diag: no tokens to run");
+    if (max_steps < 1)
+        throw std::runtime_error("muse-diag: the generation count is " + std::to_string(max_steps) +
+                                 "; generation runs a positive number of tokens or it does not run");
+
+    GGUFFile f;
+    f.open(model_path);
+    const ModelConfig mc = load_config(f);
+    if (mc.arch != Arch::MUSE)
+        throw std::runtime_error("muse-diag: " + f.arch() + " is not muse-glimmer; this generator has no other arch");
+    const MuseConfig & c = mc.muse;
+    // The prompt's length becomes a row count and a buffer extent below, so it is tested while it is still a size_t:
+    // narrowing first would turn an impossible call into a truncated run instead of a refusal.
+    if ((long long) prompt.size() > (long long) 2147483647)
+        throw std::runtime_error("muse-diag: the prompt holds " + std::to_string(prompt.size()) +
+                                 " tokens, more than a row count can name; the run is refused before anything is sized");
+    const int T = (int) prompt.size(), E = c.n_embd;
+    const int64_t QD = c.q_dim(), KVD = c.kv_dim();
+    const int n_blocks = MUSE_BLOCKS_FULL;
+    for (int32_t t : prompt)
+        if (t < 0 || t >= c.n_vocab)
+            throw std::runtime_error("muse-diag: token id " + std::to_string(t) + " is outside the vocabulary " +
+                                     std::to_string(c.n_vocab));
+    expect_pattern(c, n_blocks);
+
+    // The same full-depth requirements muse_diagnostic states before a byte of the accepted run was written: the file
+    // declares this depth, carries the untied head at the shape the head multiply assumes, and weights its final norm.
+    if (c.n_layer != n_blocks)
+        throw std::runtime_error("muse-diag: the generation path runs " + std::to_string(n_blocks) +
+                                 " blocks and this file declares " + std::to_string(c.n_layer) +
+                                 "; refusing to call a shorter run full-depth logits");
+    const TensorInfo * ow = f.find("output.weight");
+    if (!ow)
+        throw std::runtime_error("muse-diag: the generation path needs the untied head tensor output.weight and"
+                                 " this file has none (a tied-embedding head would have to be dequantised on the"
+                                 " host, which is a different run than the one this path is written for)");
+    if (ow->n_dims < 2 || ow->ne[0] != c.n_embd || ow->ne[1] != c.n_vocab)
+        throw std::runtime_error("muse-diag: output.weight must be [n_embd x n_vocab] = [" +
+                                 std::to_string(c.n_embd) + ", " + std::to_string(c.n_vocab) +
+                                 "] to produce the logits a greedy choice is taken from; this file's output.weight is [" +
+                                 std::to_string(ow->ne[0]) + ", " + std::to_string(ow->ne[1]) + "]");
+    const TensorInfo * on = f.find("output_norm.weight");
+    if (!on || on->n_dims != 1 || on->ne[0] != c.n_embd)
+        throw std::runtime_error("muse-diag: the generation path weights its final norm by output_norm.weight of"
+                                 " exactly n_embd entries (muse-glimmer.cpp:168 passes it to build_norm), and this"
+                                 " file does not carry one");
+    G.pattern = std::to_string(c.n_layer) + " blocks: " + std::to_string(c.n_swa_layers()) +
+                " windowed-with-rope, " + std::to_string(c.n_full_layers()) +
+                " full-attention NoPE, counted from " + (c.is_swa.size() ? "the file's is_swa array" : "no array");
+
+    // The same single-window bound, taken in long long and refused BEFORE the KV is sized, exactly as the measured
+    // pass refuses it: the LAST step's attention reads prompt-plus-count keys against the window the file configures.
+    {
+        const long long total_keys = (long long) T + (long long) max_steps;
+        if (total_keys > (long long) 2147483647)
+            throw std::runtime_error("muse-diag: " + std::to_string(T) + " prompt tokens + " +
+                                     std::to_string(max_steps) + " generated steps overflow a position count");
+        const int n_windowed = c.n_swa_layers();
+        if (n_windowed > 0 && c.n_swa > 0 && total_keys > (long long) c.n_swa)
+            throw std::runtime_error(std::string(muse_blk_gap_window) + ": the LAST step of this run would read " +
+                                     std::to_string(total_keys) + " keys (prompt " + std::to_string(T) + " + " +
+                                     std::to_string(max_steps) + " steps) against a configured window of " +
+                                     std::to_string(c.n_swa) + "; the request is refused before the KV is sized");
+    }
+
+    DeviceCaps caps = device_caps();
+    if (!caps.found()) throw std::runtime_error("muse-diag: no device record: " + caps.error);
+    G.device_line = caps.name + " at " + caps.bdf + ", " + caps.arch + ", target " + caps.target;
+
+    hipStream_t st = nullptr;
+    ck(hipStreamCreateWithFlags(&st, hipStreamNonBlocking), "stream create");
+    struct StreamGuard {
+        hipStream_t s;
+        ~StreamGuard() { if (s) (void) hipStreamDestroy(s); }
+    } stream_guard{st};
+
+    // The same upload decisions as the accepted full-depth route, predicate for predicate, so the same bytes arrive on
+    // the card in the same layout: every block's matrices as v4, the norms and the head's fp32 arrays, the embedding
+    // table host-side for embed_row, and nothing else.
+    auto in_blk = [&](const std::string & n) { const int L = blk_layer(n); return L >= 0 && L < n_blocks; };
+    auto is_norm = [](const std::string & n) { return n.find("norm") != std::string::npos; };
+    const TensorInfo & emb = f.at("token_embd.weight");
+    Weights w;
+    w.load(f,
+           [&](const TensorInfo & t) {
+               if (t.name == "output.weight") return true;
+               return in_blk(t.name) && t.n_dims >= 2 && !is_norm(t.name);
+           },
+           [&](const TensorInfo & t) {
+               if (t.name == "token_embd.weight") return true;
+               if (in_blk(t.name)) return false;
+               if (t.name == "output.weight" || t.name == "output_norm.weight") return false;
+               return true;
+           },
+           false);
+
+    // The head is the largest multiply in the run and no path here can recover from a missing kernel for it, so the
+    // answer comes from the same table the measured run consulted - before any block runs.
+    {
+        std::string gap = matrix_kernel_gap(*ow);
+        if (!w.find_mat("output.weight")) gap = gap.empty() ? std::string(muse_blk_gap_matrix) : gap;
+        if (!gap.empty())
+            throw std::runtime_error("muse-diag: the head matrix output.weight (" +
+                                     std::string(ggml_type_name(ow->type)) +
+                                     ", v4 matrix) has no kernel on this engine: " + gap +
+                                     "; the generation path cannot produce logits without it, and no block ran");
+    }
+
+    QuietMuseReporter quiet;
+    // run_head takes the concrete reporter, so its rows land in this throwaway report; with save() refusing
+    // everything, no block-stage row is ever read back, and the head's own file paths stay empty below - its logits
+    // are still read to the host because the argmax that picks the next token reads them. no_dir outlives rep, whose
+    // out_dir member is a reference: a generation run writes nothing, but the reference must still be to a live object.
+    DiagReport r;
+    const std::string no_dir;
+    StageRow hbase;
+    hbase.seq_id = 0;
+    hbase.dtype = "f32";
+    DiagStageReporter rep(r, no_dir, st, hbase);
+    rep.save = [](const std::string &, int) { return false; };
+
+    DevBuf x, embd_norm, q, k, v, g;
+    x.alloc((size_t) T * E * 4);
+    embd_norm.alloc((size_t) T * E * 4);
+    q.alloc((size_t) T * QD * 4);
+    k.alloc((size_t) T * KVD * 4);
+    v.alloc((size_t) T * KVD * 4);
+    g.alloc((size_t) T * QD * 4);
+
+    const clk::time_point t_pre0 = clk::now();
+    std::vector<float> host((size_t) T * E);
+    for (int i = 0; i < T; ++i) embed_row(f, emb, prompt[i], host.data() + (size_t) i * E);
+    ck(hipMemcpyAsync(x.p, host.data(), (size_t) T * E * 4, hipMemcpyHostToDevice, st), "upload embedding rows");
+
+    k_m_rmsnorm_u<<<T, 256, 0, st>>>(x.as<float>(), embd_norm.as<float>(), E, c.eps);
+    ck(hipGetLastError(), "unweighted embedding norm launch");
+    ck(hipStreamSynchronize(st), "unweighted embedding norm");
+
+    const float * an = w.vec("blk.0.attn_norm.weight");
+    if (!an) throw std::runtime_error("muse-diag: blk.0.attn_norm.weight was not uploaded as an fp32 array");
+    DevBuf normed;
+    normed.alloc((size_t) T * E * 4);
+    k_m_rmsnorm<<<T, 256, 0, st>>>(embd_norm.as<float>(), an, normed.as<float>(), E, c.eps);
+    ck(hipGetLastError(), "block 0 attn_norm launch");
+    ck(hipStreamSynchronize(st), "block 0 attn_norm");
+
+    Gemm gemm(st);
+    gemm.begin();
+
+    // Block 0's four projections come from the same normed input through the same GEMM path the measured prefill's
+    // preamble used, in this file, under this file's compile options - the block-0 entry the accepted full-depth
+    // bytes were produced by, not the -ffp-contract=off block head that would re-round them.
+    struct { const char * stage, * weight; DevBuf * dst; int64_t n; } proj[] = {
+        { "Qcur", "blk.0.attn_q.weight",   &q, QD },
+        { "Kcur", "blk.0.attn_k.weight",   &k, KVD },
+        { "Vcur", "blk.0.attn_v.weight",   &v, KVD },
+        { "gate", "blk.0.attn_gate.weight", &g, QD },
+    };
+    for (auto & p : proj) {
+        gemm.run(w.mat(p.weight), normed.as<float>(), E, p.dst->as<float>(), p.n, T);
+        ck(hipStreamSynchronize(st), "projection");
+    }
+    ck(hipStreamSynchronize(st), "projections complete");
+
+    std::vector<int64_t> pos((size_t) T);
+    for (int i = 0; i < T; ++i) pos[(size_t) i] = i;
+
+    MuseKvCache kv;
+    kv.init(n_blocks, (int) ((long long) T + (long long) max_steps), (int) KVD);
+
+    DevBuf * hid = &embd_norm;
+    std::string hid_name = "embd_norm";
+    DevBuf chain[2];
+    int flip = 0;
+    for (int layer = 0; layer < n_blocks; ++layer) {
+        MuseBlockCtx bc{ &c, &w, &gemm, st, layer, T, 0, pos.data(), "consecutive-pairs" };
+        bc.suffix_stages = true;
+        bc.in_name = hid_name;
+        bc.kv = &kv;
+        DevBuf * out = &chain[flip];
+        if (layer == 0) {
+            muse_block_tail(bc, q, k, v, g, *hid, *out, &quiet);
+        } else {
+            DevBuf nm, pq, pk, pv, pg;
+            muse_block_head(bc, *hid, nm, pq, pk, pv, pg, &quiet);
+            muse_block_tail(bc, pq, pk, pv, pg, *hid, *out, &quiet);
+        }
+        hid = out;
+        hid_name = "l_out-" + std::to_string(layer);
+        flip ^= 1;
+    }
+    ck(hipStreamSynchronize(st), "block chain complete");
+
+    hbase.pos_first = 0;
+    hbase.pos_last = T - 1;
+    rep.base = hbase;
+    HeadOut pre = run_head(r, rep, gemm, w, f, c, *hid, T, 0, "l_out-" + std::to_string(n_blocks - 1), "",
+                           std::string(), std::string(), std::string(), st);
+    std::vector<float>().swap(pre.lg);
+    G.prefill_s = std::chrono::duration<double>(clk::now() - t_pre0).count();
+
+    DevBuf demb, demb_norm, dchain[2];
+    // `fed` is the loop's running next-token candidate: the prefill head's top-1 until the first step runs, then
+    // each step's own top-1. The run ends either by exhausting max_steps or by stop_at refusing the candidate; in
+    // both cases whatever `fed` holds at the end is the final prediction this run reported and did NOT feed.
+    int32_t fed = pre.last_top1;
+    double pending_margin = pre.last_margin;
+    int steps = 0;
+    G.stop = "requested-count";
+    const clk::time_point t_dec0 = clk::now();
+    for (int step = 1; step <= max_steps; ++step) {
+        if (stop_at(fed)) {
+            // The loop's candidate is the run's own next prediction; refusing to feed it ends the completion with
+            // that id reported as the unfed final prediction, which is the same rule the measured pass' note states.
+            G.stop = "end-of-text";
+            break;
+        }
+        const int dp = T + step - 1;
+        const int32_t dtok = fed;
+        G.ids.push_back(dtok);
+        const int64_t dpos_one = (int64_t) dp;
+
+        demb.alloc((size_t) E * 4);
+        demb_norm.alloc((size_t) E * 4);
+        {
+            std::vector<float> hrow((size_t) E);
+            embed_row(f, emb, dtok, hrow.data());
+            ck(hipMemcpyAsync(demb.p, hrow.data(), (size_t) E * 4, hipMemcpyHostToDevice, st), "upload decode embedding");
+            ck(hipStreamSynchronize(st), "upload decode embedding");
+        }
+        k_m_rmsnorm_u<<<1, 256, 0, st>>>(demb.as<float>(), demb_norm.as<float>(), E, c.eps);
+        ck(hipGetLastError(), "decode embedding norm launch");
+        ck(hipStreamSynchronize(st), "decode embedding norm");
+
+        int dflip = 0;
+        DevBuf * dhid = &demb_norm;
+        std::string dhid_name = "embd_norm";
+        for (int layer = 0; layer < n_blocks; ++layer) {
+            MuseBlockCtx bc{ &c, &w, &gemm, st, layer, 1, dp, &dpos_one, "consecutive-pairs" };
+            bc.suffix_stages = true;
+            bc.in_name = dhid_name;
+            bc.kv = &kv;
+            DevBuf dn, dq, dk, dv, dg;
+            DevBuf * out = &dchain[dflip];
+            muse_block_head(bc, *dhid, dn, dq, dk, dv, dg, &quiet);
+            muse_block_tail(bc, dq, dk, dv, dg, *dhid, *out, &quiet);
+            dhid = out;
+            dhid_name = "l_out-" + std::to_string(layer);
+            dflip ^= 1;
+        }
+        ck(hipStreamSynchronize(st), "cached step complete");
+
+        hbase.pos_first = dp;
+        hbase.pos_last = dp;
+        rep.base = hbase;
+        HeadOut ho = run_head(r, rep, gemm, w, f, c, *dhid, 1, dp, dhid_name, "",
+                              std::string(), std::string(), std::string(), st);
+        fed = ho.last_top1;
+        pending_margin = ho.last_margin;
+        steps = step;
+    }
+    G.decode_s = std::chrono::duration<double>(clk::now() - t_dec0).count();
+
+    // The same per-layer claim the measured pass checks before it reports: every layer holds exactly the prompt rows
+    // plus one row per step that ran - the rows attention read are the rows these passes produced.
+    for (int l = 0; l < kv.layers; ++l) {
+        const int held = kv.filled[(size_t) l];
+        if (held != T + steps)
+            throw std::runtime_error("muse-diag: block " + std::to_string(l) + "'s KV cache holds " +
+                                     std::to_string(held) + " rows after " + std::to_string(steps) +
+                                     " generated step(s) and this run processed positions 0.." +
+                                     std::to_string(T + steps - 1) + " = " + std::to_string(T) + " prompt rows + " +
+                                     std::to_string(steps) + " step rows; the rows attention read are not the rows "
+                                     "the passes produced");
+    }
+    G.pending = fed;
+    G.pending_margin = pending_margin;
+    std::string note = std::to_string(steps) + " cached step(s), one token each";
+    if (steps > 0)
+        note += ", fed at absolute positions " + std::to_string(T) + ".." + std::to_string(T + steps - 1) +
+                "; step 1's token came from this run's own top-1 at position " + std::to_string(T - 1) +
+                " and every later step from the previous step's own top-1, so the loop consumed its own predictions";
+    else
+        note += " (none ran: this run's top-1 at position " + std::to_string(T - 1) +
+                " was the id stop_at refused, so it was never fed)";
+    char margin_buf[32];
+    std::snprintf(margin_buf, sizeof margin_buf, "%.9g", pending_margin);
+    note += "; the final prediction (id " + std::to_string(fed) + ", margin " + margin_buf +
+            ") is reported and NOT part of the completion";
+    note += "; retained KV " + std::to_string(kv.layers) + " layers x K and V x " + std::to_string(kv.capacity) +
+            " rows x " + std::to_string(kv.kv_dim) + " f16 = " + std::to_string(kv.bytes()) +
+            " bytes; every layer checked to hold " + std::to_string(T + steps) +
+            " rows, which are the rows attention read; nothing was written to disk";
+    G.note = note;
+    return G;
 }
 
 } // namespace g9
