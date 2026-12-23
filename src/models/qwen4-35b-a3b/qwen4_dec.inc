@@ -343,7 +343,7 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
     __syncthreads();
     if (tid == 0) {
         const unsigned long long a = atomicAdd(&g9_hcf_arrive[gridDim.x], 1ull), G = gridDim.x, target = (a / G + 1) * G;
-        while (__hip_atomic_load(&g9_hcf_arrive[gridDim.x], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) __builtin_amdgcn_s_sleep(1);
+        wait_ge(&g9_hcf_arrive[gridDim.x], target, WAIT_HCF);
     }
     __syncthreads();
     if (!up) return;

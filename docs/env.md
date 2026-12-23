@@ -43,6 +43,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_IDS_RULE` | 1 | Grouped expert matvecs (any model) with fewer than 9 superblocks a row (in practice the GSQ IQ gate_up) use 3 waves a block when `G9_IDS_SS` is unset: GSQ decode +2 % and a different sum order (KLD 0.0056 vs 0.0048). `0`: the G9_WAVES rule. | A/B. | stable |
 | `G9_NORM_BS` | `1024` | Block size of the fused add + RMS norm + q8 kernel: 256, 512 or 1024. | Tuning. | debug |
 | `G9_NORM_PF` | 1 | Qwen only: the fused add + RMS norm + q8 kernel loads its strides before the sum of squares. Covers the 1024-thread launch only (the other block sizes keep the plain loop). `0`: the plain loop (same results). | A/B. | stable |
+| `G9_WAIT_LIMIT` | `30` | Qwen4: seconds a GPU block may wait for other blocks of its launch. After that the server prints which kernel was stuck and stops. `0`: no limit. | Finding a hang. | stable |
 | `G9_GDN_PF` | 1 | Qwen GDN decode head kernel loads its state rows at kernel start (in flight during the gate and norm steps). `0`: loaded in the update step (same results). | A/B. | stable |
 
 ## Optional Qwen4 kernels

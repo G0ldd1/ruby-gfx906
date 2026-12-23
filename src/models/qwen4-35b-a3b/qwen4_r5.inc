@@ -40,8 +40,7 @@ __global__ void __launch_bounds__(256) k_q4_router_r5(const float * __restrict__
         return;
     }
     if (e == 0) {
-        while (__hip_atomic_load(&q4_rb_cnt[0], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < 64u)
-            __builtin_amdgcn_s_sleep(1);
+        wait_ge(&q4_rb_cnt[0], 64u, WAIT_R5);
         // Only reset after all nt waiters saw 64. One waiter needs no second counter.
         if (nt == 1) atomicExch(&q4_rb_cnt[0], 0u);
         else if (atomicAdd(&q4_rb_cnt[1], 1u) == (unsigned) nt - 1) {

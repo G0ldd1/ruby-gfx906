@@ -14,6 +14,7 @@
 #include "r23_qgrid.h"
 #include "r23_tail4.h"
 #include "upload.h"
+#include "wait_limit.h"
 #include <hip/hip_fp16.h>
 #include <cmath>
 #include <cstring>
@@ -2550,6 +2551,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     }
     if (o.reader) st_ = stream_own_queue(0);
     else G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
+    wait_arm();   // a deadline for the kernels whose blocks wait for each other (wait_limit.h)
+    if (split_) { DevScope ds(dev_far_); wait_arm(); }
     fuse_ = getenv("G9_NO_FUSE") == nullptr;
     emb_ = &f.at("token_embd.weight");
     const bool tied = f.find("output.weight") == nullptr;
@@ -4431,6 +4434,7 @@ void Qwen35::topk_rows(const float * src, int64_t stride, int nrows, int K, int3
     }
     topk_enqueue(src, stride, nrows, K, tk_host_, nv);
     G9_CK(hipStreamSynchronize(st_));
+    wait_check();
     memcpy(vals, tk_host_, (size_t) nrows * K * 4); memcpy(ids, tk_host_ + 512, (size_t) nrows * K * 4);
 }
 
@@ -4521,6 +4525,7 @@ void Qwen35::decode_batch_begin(int g, const int * slots, const int32_t * toks, 
 const float * Qwen35::decode_batch_end(int g, int32_t * ids, float * vals) {
     if (g < 0 || g > 1 || !gB_[g]) throw std::runtime_error("qwen35: decode_batch_end without a begin");
     G9_CK(hipEventSynchronize(gev_[g]));
+    wait_check();
     memcpy(vals, gtk_[g], (size_t) gB_[g] * gK_[g] * 4); memcpy(ids, gtk_[g] + 512, (size_t) gB_[g] * gK_[g] * 4);
     gB_[g] = 0;
     return glog_[g].as<float>();
@@ -4552,12 +4557,14 @@ void Qwen35::row_to_host(const float * row, float * out) const {
     }
     G9_CK(hipMemcpyAsync(out, row, (size_t) c_.n_vocab * 4, hipMemcpyDeviceToHost, st_));
     G9_CK(hipStreamSynchronize(st_));
+    wait_check();
 }
 
 void Qwen35::logits_to_host(float * out) const {
     if (rs_) { row_to_host(logits_.as<float>(), out); return; }
     G9_CK(hipMemcpyAsync(out, logits_.p, (size_t) c_.n_vocab * 4, hipMemcpyDeviceToHost, st_));
     G9_CK(hipStreamSynchronize(st_));
+    wait_check();
 }
 
 #include "qwen4_host.inc"

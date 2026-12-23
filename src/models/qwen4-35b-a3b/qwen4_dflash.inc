@@ -73,4 +73,5 @@ void Qwen35::dfl_top(const int * slots, const int32_t * last, int Z, int nv) {
         topk_enqueue(dlog_.as<float>() + N, N, P, K, dtk_ + (size_t) z * 1024, (int) N);
     }
     G9_CK(hipStreamSynchronize(st_));
+    wait_check();
 }
