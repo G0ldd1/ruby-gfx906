@@ -9,10 +9,12 @@ reports a speed. **None has run on a card yet.** Each has `--dry-run`, writes `S
 | `qualify.py FEATURE --quant q4\|q5` | one kernel switch off against on: logits, replies with MTP, two chats, tools, memory, and which kernels really ran | a build with that switch: r27 (PR 66), r25 (PR 69), penalty (PR 64), q6exact (PR 76), fast (`G9_FAST`), or all of them (combined) |
 | `api_tools_live.py` | the four APIs, cancelling, cache isolation, tool calls, the ruby tools and Codex on a live server | this branch or later |
 | `spec_observe.py` | tokens drafted, accepted, rejected and emitted per MTP cycle | any |
-| `launch_args_safety.py --lib FILE` | whether launch arguments in card memory change text, leak or hang | any, plus the library from `launch-args` |
+| `launch_args_safety.py --lib FILE` | whether launch arguments in card memory change text, leak or hang | any, plus the library |
 
 `qualify.py --part soak` runs `do/soak.py` with the switch on. One soak per quant on the combined build stands for all features only when
 `qualify.py combined` has passed there: a feature whose kernels did not run in it gets its own soak. `observe.so` (`build.sh`, CPU only) counts the kernels a program launches.
 
 Tests of the tests, without a card: `selftest.py [ANY_FILE]` (a stand-in engine; planted mistakes must be found) and
 `api_tools_live.py --testbed build-testbed/g9-testbed` (the CPU test server).
+
+The model files and the MTP head are pinned by sha256 (`card.py`). The separate head is the default; `--head none` tests the built-in one, and every server run checks from the log that this is the head it loaded.

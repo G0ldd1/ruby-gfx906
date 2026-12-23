@@ -54,6 +54,8 @@ def main():
         return 0
     if not a.fake and not os.environ.get("GPUQ_JOB"):
         sys.exit("run it through gpuq")
+    if not a.fake:
+        card.pinned(model, card.HEAD)
     out = card.new_out("launch-args-%s" % a.quant)
     bad, open_, notes = [], [], []
     ON = {"G9_LAUNCH_ARGS": 2}

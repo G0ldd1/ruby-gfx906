@@ -17,7 +17,7 @@ CASES += [(Q("q6exact", "q5"), "", 3, "NOT RUN part tools"), (Q("fast", "q5"), "
           (Q("fast"), "text", 1, "the text differs after"), (Q("r27"), "slots", 1, "two chats at once, the text differs"),
           (Q("penalty"), "nomtp", 1, "MTP did not run with penalties"), (Q("r27"), "log", 1, "the server log says"), (Q("r27"), "crash", 1, "exit"),
           (Q("combined", "q5"), "", 3, "NOT RUN part tools"), (Q("combined", "q5"), "inactive", 1, "k_q6x_router never ran"), (Q("combined"), "inactive", 1, "k_q4_r25_down never ran"),
-          (Q("fast"), "silent", 1, "did not say"), (Q("fast"), "forced", 1, "the defaults were on with G9_FAST=0"), (Q("combined"), "silent", 1, "did not say"), (Q("combined"), "nomtp", 1, "MTP did not run with penalties"), (Q("r25", parts="replies"), "", 3, "only checked with the logits part"),
+          (Q("fast"), "head", 1, "MTP head: wanted"), ([*Q("fast"), "--head", "none"], "", 3, "INCOMPLETE"), (Q("fast"), "silent", 1, "did not say"), (Q("fast"), "forced", 1, "the defaults were on with G9_FAST=0"), (Q("combined"), "silent", 1, "did not say"), (Q("combined"), "nomtp", 1, "MTP did not run with penalties"), (Q("r25", parts="replies"), "", 3, "only checked with the logits part"),
           (S, "", 0, "VERDICT PASS"), (S, "counts", 1, "do not add up")]
 if len(sys.argv) > 1:       # the launch_args library, any file will do
     L = ["launch_args_safety.py", "--quant", "q4", "--lib", sys.argv[1], "--rounds", "8"]

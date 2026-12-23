@@ -100,6 +100,7 @@ template<class Run> float median_us(Run run) {
 
 int main(int argc, char ** argv) {
     using namespace g9;
+    const bool timed = argc == 2 && !strcmp(argv[1], "--time");   // speeds only when asked: the plain run checks bits
     if (argc == 2 && !strcmp(argv[1], "--resources")) {
         resources("router", (const void *) k_q6x_router);
         resources("gu   1", (const void *) k_q6x_gu<false>);
@@ -161,7 +162,15 @@ int main(int argc, char ** argv) {
         G9_CK(hipMemset(got.t, 0xff, nt * E * 4));
         G9_CK(hipMemset(got.h, 0xff, nz * q8_bytes(F)));
         G9_CK(hipMemset(got.sh, 0xff, nt * q8_bytes(F)));
-        const float stock_us = median_us(stock), fused_us = median_us(fused);
+        float stock_us = 0, fused_us = 0;
+        if (timed) stock_us = median_us(stock), fused_us = median_us(fused);
+        else {
+            stock();
+            G9_CK(hipGetLastError());
+            fused();
+            G9_CK(hipGetLastError());
+            G9_CK(hipDeviceSynchronize());
+        }
         const int dt = differences(ref.t, got.t, nt * E);
         const int dh = differences(ref.h, got.h, nz * q8_bytes(F) / 4) + differences(ref.sh, got.sh, nt * q8_bytes(F) / 4);
         int dr = route_diff(got, NE);
@@ -181,7 +190,8 @@ int main(int argc, char ** argv) {
             printf("t: %d differing floats, h: %d differing words, router: %d differing words", dt, dh, dr);
             bad = true;
         } else printf("identical");
-        printf("  stock %.2f us  fused %.2f us\n", stock_us, fused_us);
+        if (timed) printf("  stock %.2f us  fused %.2f us", stock_us, fused_us);
+        puts("");
     }
     G9_CK(hipStreamDestroy(other));
 

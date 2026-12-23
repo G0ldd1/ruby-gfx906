@@ -106,6 +106,10 @@ else:
             t = {} if pen and (not on("G9_PEN_MTP") or WRONG == "nomtp") else {"draft_accepted_per_cycle": 1.5}
             self.send({"choices": [{"message": {"content": text}, "finish_reason": "stop"}], "usage": {"completion_tokens": q["max_tokens"]}, "timings": t})
     kernels(range(1, 6))
+    if WRONG != "head":
+        print("qwen35: MTP head: %s" % ("built-in" if arg("--mtp-file") == "none" else arg("--mtp-file") + " (a separate file; the built-in head is not loaded)"), file=sys.stderr, flush=True)
+    else:
+        print("qwen35: MTP head: built-in", file=sys.stderr, flush=True)
     if bad("log"):
         print("hipErrorOutOfMemory", file=sys.stderr, flush=True)
     http.server.ThreadingHTTPServer(("127.0.0.1", int(arg("--port"))), H).serve_forever()

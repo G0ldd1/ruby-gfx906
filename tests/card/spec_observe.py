@@ -50,6 +50,8 @@ def main():
     if a.dry_run:
         return 0
     card.one_card(a)
+    if not a.fake:
+        card.pinned(card.MODEL[a.quant], card.HEAD)
     out = card.new_out("spec-%s" % a.quant)
     bad, notes, rows = [], [], []
     try:

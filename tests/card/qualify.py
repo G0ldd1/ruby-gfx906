@@ -200,7 +200,7 @@ def serve(a, build, out, f, arm, first):
         r["kernels"] = s.kernels()
         log = s.text()
     r["vram_peak"] = mem.close()
-    bad += preset(f, arm, log)
+    bad += preset(f, arm, log) + ["%s: %s" % (arm.name, x) for x in card.loaded_head(log, a.head)]
     if m := card.BAD_LOG.search(log):
         bad.append("%s: the server log says %r" % (arm.name, m[0]))
     if first:
@@ -248,9 +248,8 @@ def main():
     for x in [f.binary_has] if isinstance(f.binary_has, str) else f.binary_has:
         if not build.holds("g9-server", x):
             sys.exit("this build does not hold %s" % x)
-    for p in [card.MODEL[a.quant]] + ([card.Path(a.head)] if a.head != "none" else []):
-        if not a.fake and not p.is_file():
-            sys.exit("missing: %s" % p)
+    if not a.fake:
+        card.pinned(card.MODEL[a.quant], *([a.head] if a.head != "none" else []))
     print("%s on %s, parts %s\n%s" % (a.feature, a.quant, ",".join(a.part), build.identity()))
     for arm in f.arms:
         print("  %-12s %s" % (arm.name, " ".join("%s=%s" % x for x in {**f.pins, **arm.env}.items())))
@@ -309,12 +308,14 @@ def main():
         if "soak" in a.part:
             on = f.arms[-1] if a.feature != "fast" else f.arms[1]
             cmd = [sys.executable, "-B", str(card.LLMS / "gfx906-tooling/do/soak.py"), "run", "--bin", str(build.tree / "build/bin"), "--runtime", build.image,
-                   "--model", str(card.MODEL[a.quant]), "--head", a.head if a.head != "none" else str(card.HEAD), "--minutes", str(a.minutes), "--out", str(out / "soak")]
+                   "--model", str(card.MODEL[a.quant]), "--head", a.head if a.head != "none" else str(card.HEAD), *(["--server-arg=--mtp-file", "--server-arg=none"] if a.head == "none" else []), "--minutes", str(a.minutes), "--out", str(out / "soak")]
             cmd += [x for k, v in {**f.pins, **on.env}.items() for x in ("--env", "%s=%s" % (k, v))]
             if a.fake:
                 print(shlex.join(cmd))
             elif rc := subprocess.run(cmd, timeout=a.minutes * 60 + 2700).returncode:
                 bad.append("soak: exit %d, see %s" % (rc, out / "soak"))
+            if not a.fake:
+                bad += ["soak: " + x for x in card.loaded_head("".join(p.read_text(errors="replace") for p in (out / "soak").rglob("server.log")), a.head)]
             notes.append("soak: %g minutes with %s" % (a.minutes, on.name))
         for p in PARTS[:4]:
             if p not in a.part:

@@ -10,9 +10,16 @@ HERE = Path(__file__).resolve().parent
 LLMS = Path.home() / "LLMs"
 OUT = Path(os.environ.get("CARD_OUT", LLMS / "ruby-card-tests/out"))
 OBSERVER = Path(os.environ.get("CARD_OBSERVER", LLMS / "ruby-card-tests/observe.so"))
-HEAD = LLMS / "qwen4/desk-models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf"
+HEAD = LLMS / "qwen4/mtp1207/head/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf"
 MODEL = {"q4": LLMS / "qwen4/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
          "q5": LLMS / "qwen4/audit51-q5/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf"}
+SHA = {   # the files the tests are written for
+    "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+    "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+    "Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf": "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a",
+    "Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf": "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e",
+    "mtp-Qwen4-35B-A3B-1207-Q8_0.gguf": "da9dd83a653cb3cc92aa60e8dee2feacc6ac3ea6204912f5480c2b093f8ae265"}
+HEAD_LOG = "qwen35: MTP head: "
 OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 ROW = struct.Struct("<184sQII24I")
 BAD_LOG = re.compile(r"hipError|HSA_STATUS_ERROR|Segmentation fault|terminate called|a GPU kernel waited longer than|out of (?:GPU )?memory", re.I)
@@ -28,6 +35,32 @@ def sha256(path):
         while b := f.read(1 << 22):
             h.update(b)
     return h.hexdigest()
+
+
+def pinned(*paths):
+    """{path: sha256}, every shard included; exits if a file is not the one in SHA. A file is read again only when it changed"""
+    memo = OUT / "sha256.json"
+    known = json.loads(memo.read_text()) if memo.is_file() else {}
+    got = {}
+    for p in [Path(q) for p in paths for q in ((p, str(p).replace("-00001-of-", "-00002-of-")) if "-00001-of-" in str(p) else (p,))]:
+        if not p.is_file():
+            sys.exit("missing: %s" % p)
+        st = p.stat()
+        key = "%s %d %d %d %d" % (p, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        got[str(p)] = known[key] = known.get(key) or sha256(p)
+        if got[str(p)] != SHA.get(p.name):
+            sys.exit("%s is not the file this test is written for (sha256 %s)" % (p, got[str(p)][:16]))
+    OUT.mkdir(parents=True, exist_ok=True)
+    tmp = memo.with_suffix(".%d" % os.getpid())
+    tmp.write_text(json.dumps(known, indent=1)); tmp.replace(memo)
+    return got
+
+
+def loaded_head(log, want):
+    """[] when the server says it loaded that MTP head and no other; want: a file, or none for the one in the model"""
+    said = {x.split(HEAD_LOG, 1)[1] for x in log.splitlines() if HEAD_LOG in x}
+    want = "built-in" if want == "none" else str(want)
+    return [] if said and all(x == want or x.startswith((want + " ", want + ",", want + ";")) for x in said) else ["MTP head: wanted %s, the server said %s" % (want, sorted(said) or "nothing")]
 
 
 def add_args(ap):
