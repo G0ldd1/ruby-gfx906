@@ -6,6 +6,7 @@
 #include "vecdotq.cuh"
 #include "mv.h"
 #include "device.h"
+#include "r19.h"
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -204,7 +205,7 @@ __global__ void k_quantize_q8_1(const float * __restrict__ x, block_q8_1 * __res
 
 void quantize_q8_1(const float * x, void * y, int64_t K, int nt, hipStream_t s) {
     const int64_t n = K * nt;
-    k_quantize_q8_1<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(x, (block_q8_1 *) y, K, n);
+    k_quantize_q8_1<<<(unsigned) ((n + 255) / 256), 256, r19_lds(n == 16384 ? 8 : 0, 256, 0), s>>>(x, (block_q8_1 *) y, K, n);
 }
 
 #include "mv_fast.inc"
@@ -394,6 +395,8 @@ int mv_splits(const DevMat & W) {
     return (int) std::max<int64_t>(1, std::min<int64_t>(16, L.nsb() / S));
 }
 
+#include "mv_r19_cap.inc"
+
 template <ggml_type T, int NT>
 static void launch_q8(const DevMat & Wd, int64_t m, const void * y, int64_t ys, float * out, int64_t os, int ks, int64_t ps, hipStream_t s) {
     const V4Layout & L = Wd.L;
@@ -401,12 +404,15 @@ static void launch_q8(const DevMat & Wd, int64_t m, const void * y, int64_t ys, 
     if constexpr (Fast<T>::ok) {
         if (!g_generic) {
             static const bool nt_old = getenv("G9_FASTN_OLD") != nullptr;   // A/B: 2..8 columns in the 4-wave kernel
+            static const int fv = getenv("G9_FASTN_V") ? atoi(getenv("G9_FASTN_V")) : 2;
+            const size_t sm = r19_mv_lds(L, NT, S, ks, NT == 1 || (!nt_old && (NT > 4 || fv == 2)));
+            if constexpr (T == GGML_TYPE_Q8_0)
+                if (S == 1 && ks == 1 && m == 0 && (NT == 1 || ys == 64) && r19_head(Wd, y, out, os, NT, sm, s)) return;
             if (NT == 1 || nt_old)
-                k_mv_fast<T, NT><<<dim3((unsigned) L.n_rg, ks), 64 * S, NT * S * 64 * sizeof(float), s>>>(Wd.mat(m), (const block_q8_1 *) y, ys, out, os,
+                k_mv_fast<T, NT><<<dim3((unsigned) L.n_rg, ks), 64 * S, sm, s>>>(Wd.mat(m), (const block_q8_1 *) y, ys, out, os,
                     (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ps);
             else {
-                static const int fv = getenv("G9_FASTN_V") ? atoi(getenv("G9_FASTN_V")) : 2;   // mv_fast.inc variants (NT 2..4)
-#define G9_FN(V) k_mv_fastn<T, NT, V><<<dim3((unsigned) L.n_rg, ks), 64 * S, NT * S * 64 * sizeof(float), s>>>(Wd.mat(m), (const block_q8_1 *) y, ys, out, os,                     (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ps)
+#define G9_FN(V) k_mv_fastn<T, NT, V><<<dim3((unsigned) L.n_rg, ks), 64 * S, sm, s>>>(Wd.mat(m), (const block_q8_1 *) y, ys, out, os,                     (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ps)
                 if (NT > 4 || fv == 0) G9_FN(0);
                 else if constexpr (NT <= 4) { if (fv == 1) G9_FN(1); else if (fv == 2) G9_FN(2); else if (fv == 3) G9_FN(3); else G9_FN(4); }
 #undef G9_FN
@@ -422,7 +428,7 @@ template <ggml_type T, int NT>
 static void launch_f(const DevMat & Wd, int64_t m, const float * x, int64_t xs, float * out, int64_t os, hipStream_t s) {
     const V4Layout & L = Wd.L;
     const int S = waves_for(L);
-    k_mv_f<T, NT><<<(unsigned) L.n_rg, 64 * S, NT * S * 64 * sizeof(float), s>>>(Wd.mat(m), x, xs, out, os,
+    k_mv_f<T, NT><<<(unsigned) L.n_rg, 64 * S, r19_mv_lds(L, NT, S, 1), s>>>(Wd.mat(m), x, xs, out, os,
         (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, 0);
 }
 
@@ -714,7 +720,8 @@ static bool launch_pair(const DevMat & A, const void * ya, float * oa, const Dev
     if constexpr (Fast<T>::ok) {
         const V4Layout & L = A.L;
         const int S = waves_for(L);
-        k_mv_fast_pair<T><<<dim3((unsigned) L.n_rg, 1, 2), 64 * S, S * 64 * sizeof(float), s>>>(A.mat(0), B.mat(0), (const block_q8_1 *) ya,
+        const int cap = T == GGML_TYPE_Q8_0 && S == 8 && L.N == 512 && L.n_rg == 8 ? 12 : 0;
+        k_mv_fast_pair<T><<<dim3((unsigned) L.n_rg, 1, 2), 64 * S, r19_lds(cap, 64 * S, 0, S * 64 * sizeof(float)), s>>>(A.mat(0), B.mat(0), (const block_q8_1 *) ya,
             (const block_q8_1 *) yb, oa, ob, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes);
         return true;
     }
