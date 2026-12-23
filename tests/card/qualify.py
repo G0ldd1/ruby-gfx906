@@ -38,7 +38,7 @@ def features(quant):
     r27 = [r"/k_q4_r27_hc<%d, %s>/" % (n, s) for n in (1, 2, 3) for s in ("true", "false")]
     q6 = ("k_q6x_router", "k_q6x_gu", "k_q6x_down")
     plain = ("k_q4_router_r5", "k_q4_r6_hc")
-    fast = ("k_q4_r11_gu", "k_q4_r11_down", "/k_q4_r(8|19)_prep/", "k_q4_r8_combine")
+    fast = ("k_q4_r11_gu", "k_q4_r11_down", "/k_q4_r(8|19)_prep/", "/k_q4_r(8|20)_combine/")     # R20 up to 2,048 tokens, R8 past them
     f = {
         "r27": Feature(66, "k_q4_r27_hc", dict(G9_FAST=0, G9_R6_HC=0, G9_R17_HC=0, G9_HC_FUSE=1, G9_HC_DM=3, G9_HC_F=1, G9_HC_FN=3, G9_HC_B=1, G9_VERIFY_B=1), [
             Arm("off", dict(G9_R27_HC=0), ("/k_q4_hcf<|k_hcfn</", "k_hc_norm_b"), ("k_q4_r27_hc", "k_q4_r6_hc")),
@@ -54,7 +54,7 @@ def features(quant):
             Arm("on", dict(G9_Q6_EXACT=1), (), ("k_q6x_",))]),                      # Q4 has no all-Q6 layer: the switch must do nothing
         # nothing set is the default since 2.2.2. R11 takes the packed layers before R3 and R9 can; both XL files are packed throughout
         "fast": Feature(None, FAST, {}, [
-            Arm("off", dict(G9_FAST=0), ("/k_q4_gu</", "/k_q4_down</"), ("k_q4_r11_", "k_q4_r9_", "k_q4_r8_", *plain)),
+            Arm("off", dict(G9_FAST=0), ("/k_q4_gu</", "/k_q4_down</"), ("k_q4_r11_", "k_q4_r9_", "k_q4_r8_", "k_q4_r19_", "k_q4_r20_", *plain)),
             Arm("on", {}, fast, plain, log=FAST),
             Arm("on-unpacked", dict(G9_R11_PACK=0), ("k_q4_r9_gu", "k_q4_down_tile"), ("k_q4_r11_", *plain), log=FAST)], True),
         "penalty": Feature(64, "G9_PEN_MTP", dict(G9_FAST=0, G9_R6_HC=0), [Arm("unset", {}, mtp=False)] + [

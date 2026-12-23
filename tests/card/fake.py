@@ -31,7 +31,7 @@ def kernels(widths):
     else:
         add("k_q4_gu<3>"); add("k_q4_down<3>")
     if fast:
-        add("k_q4_r8_prep<1>"); add("k_q4_r8_combine<1>")
+        add("k_q4_r8_prep<1>"); add("k_q4_r20_combine<4>")
     if q5 and on("G9_Q6_EXACT") and not bad("inactive"):
         for k in ("k_q6x_router", "k_q6x_gu<true>", "k_q6x_down<true>"):
             add(k)
