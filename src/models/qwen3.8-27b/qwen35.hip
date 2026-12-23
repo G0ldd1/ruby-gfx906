@@ -10,6 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include "device.h"
+#include "r19.h"
+#include "r23_qgrid.h"
+#include "r23_tail4.h"
 #include "upload.h"
 #include <hip/hip_fp16.h>
 #include <cmath>
@@ -28,6 +31,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -43,6 +47,11 @@ static bool q4_opt(const char * name) {
 static const bool q4_r17_commit = q4_opt("G9_R17_COMMIT");
 static const bool q4_r17_attn = q4_opt("G9_R17_ATTN");
 static const bool q4_r17_kv = q4_opt("G9_R17_KV");
+static const bool q4_r13_attn = q4_opt("G9_R13_ATTN");
+static const bool r13_gdn = q4_opt("G9_R13_GDN");
+static bool r19_ic() { static const bool on = q4_opt("G9_R19_IC"); return on; }
+static const bool r20_gdn = q4_opt("G9_R20_GDN");
+static const bool r20_attn = q4_opt("G9_R20_ATTN");
 
 struct block_q8_1 { __half2 ds; int8_t qs[32]; };   // ggml q8_1 (36 bytes)
 static_assert(sizeof(block_q8_1) == 36, "q8_1");
@@ -411,12 +420,20 @@ __global__ void __launch_bounds__(512) k_gdn_head_b(GdnBTab tab, const block_q8_
         tab.c[b].sin, tab.c[b].sout, cw, KC, key_dim, tab.c[b].S, z + b * zs, nw, y + b * ys, yq + b * (ys / 32), Hk, eps, scale);
 }
 
+// Qwen4 alpha/beta at E=2048. Each active half-block has one wave
+// of 64 Q8 blocks, then three all-+0 waves. Preserve the outer sum too.
+static __device__ __forceinline__ float r20_ab(float p) {
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) p += __shfl_xor(p, o, 64);
+    return (((0.0f + p) + 0.0f) + 0.0f) + 0.0f;
+}
+
 // k_gdn_head over nt (1..NMAX) tokens for forward_n (ruby): per token the same math in the same order; the state is
 // held in registers across the tokens and NOT written (k_gdn_commit advances it by the accepted count), the conv
 // window likewise. Saves each token's normalised k (blocks h < Hk), v and (g, beta) for the commit.
 //   qkv [nt][conv_dim], z / y / yq [nt][H SV], ks [nt][Hk][SV], vs [nt][H][SV], gs [nt][H][2]
 // PF (prefill, ruby): nothing is saved; at the end the state is written back to S and the conv window to sout.
-template <int SV, int BF, bool PF = false>
+template <int SV, int BF, bool PF = false, bool Fixed = false>
 __global__ void __launch_bounds__(512) k_gdn_head_n(int nt, const block_q8_1 * __restrict__ xq, const float * __restrict__ xf,
         const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt,
         const float * __restrict__ sa, const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin,
@@ -425,6 +442,10 @@ __global__ void __launch_bounds__(512) k_gdn_head_n(int nt, const block_q8_1 * _
         float * __restrict__ vs, float * __restrict__ gs, int Hk, int H, float eps, float scale, float * __restrict__ sout = nullptr,
         int64_t qst = 0, int64_t zst = 0) {
     __shared__ float sq[SV], sk[SV], sv[SV], so[SV], red[16], gb[2];
+    if constexpr (Fixed) {
+        static_assert(SV == 128 && BF == 0 && !PF);
+        nt = 1; KC = 4; Hk = 16; H = 32; key_dim = 2048; nbE = 64; rowb = 2176;
+    }
     if (qst == 0) qst = conv_dim;   // floats between the tokens' qkv rows (forward_n's merged qkv + z rows: C + inner)
     if (zst == 0) zst = (int64_t) H * SV;
     constexpr int LPC = 16, RPL = SV / LPC, CPP = 512 / LPC, NP = SV / CPP;
@@ -553,7 +574,7 @@ __global__ void __launch_bounds__(512) k_gdn_head_n(int nt, const block_q8_1 * _
                 const float sc = rsqrtf(ss / SV + eps);
                 const int i = tk * HS + h * SV + t;
                 const float zz = z[(int64_t) tk * zst + h * SV + t];
-                const float yi = (sc * v * nw[t]) * gdn_gate(zz);
+                const float yi = (sc * v * nw[t]) * (Fixed ? 1.0f / (1.0f + expf(-zz)) : gdn_gate(zz));
                 y[i] = yi;
                 float amax = fabsf(yi);
 #pragma unroll
@@ -756,12 +777,20 @@ __global__ void __launch_bounds__(512) k_gdn_head_nb(int nt, const block_q8_1 * 
 //   qs / ks [nt][Hk][SV] (normalised q, k), vs [nt][H][SV], gs [nt][H][2] (g, beta), so [nt][H][SV] (scaled output)
 // pre: block (h, tk) runs steps 1-3 of k_gdn_head_n for token tk (the conv window comes from qkv rows tk - KC + 1 ..
 // tk, or the stored window before row 0); block (h, nt - 1) also writes the new window to sout.
-template <int SV, int BF>
+template <int SV, int BF, bool Verify4 = false, bool Fixed = false>
 __global__ void __launch_bounds__(512) k_gdn_pf_pre(int nt, const block_q8_1 * __restrict__ xq, const float * __restrict__ xf,
         const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt,
         const float * __restrict__ sa, const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin,
         const float * __restrict__ cw, int KC, int key_dim, float * __restrict__ qs, float * __restrict__ ks, float * __restrict__ vs,
         float * __restrict__ gs, int Hk, int H, float eps, float * __restrict__ sout, int64_t qst = 0) {   // qst: floats between qkv rows (0: conv_dim); sout null: the window is not saved
+    if constexpr (Verify4) {
+        // Qwen4 Q8 verify only. No window commit or dynamic win[8].
+        KC = 4; Hk = 16; H = 32; key_dim = 2048; nbE = 64; sout = nullptr;
+    }
+    if constexpr (Fixed) {
+        static_assert(Verify4 && SV == 128 && BF == 0);
+        rowb = 2176; qst = 12288;
+    }
     if (qst == 0) qst = conv_dim;
     __shared__ float sq[SV], sk[SV], red[16];
     const int t = threadIdx.x, h = blockIdx.x, tk = blockIdx.y, hk = h % Hk, wv = t / 64;
@@ -792,22 +821,27 @@ __global__ void __launch_bounds__(512) k_gdn_pf_pre(int nt, const block_q8_1 * _
             for (int k = 0; k < 8; ++k) sumi = __builtin_amdgcn_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xb.qs + 4 * k), sumi, false);
             p = d8_0 * __low2float(xb.ds) * (float) sumi;
         }
+        if constexpr (Fixed) {
+            if (i < 64) p = r20_ab(p);
+        } else {
 #pragma unroll
-        for (int o = 32; o > 0; o >>= 1) p += __shfl_xor(p, o, 64);
-        if ((t & 63) == 0) red[wv] = p;
-        __syncthreads();
+            for (int o = 32; o > 0; o >>= 1) p += __shfl_xor(p, o, 64);
+            if ((t & 63) == 0) red[wv] = p;
+            __syncthreads();
+        }
         if (t == 0 || t == 256) {
-            float s = 0.0f;
-            for (int w = t / 64; w < t / 64 + 4; ++w) s += red[w];
+            float s = Fixed ? p : 0.0f;
+            if constexpr (!Fixed) for (int w = t / 64; w < t / 64 + 4; ++w) s += red[w];
             float * g = gs + ((int64_t) tk * H + h) * 2;
             if (t == 0) { const float x = s + dt[h]; const float sp = x > 20.0f ? x : log1pf(expf(x)); g[0] = sp * sa[h]; }
             else g[1] = 1.0f / (1.0f + expf(-s));
         }
-        __syncthreads();
+        if constexpr (!Fixed) __syncthreads();
     }
     // 2. conv + silu
     const bool mine = t < 3 * SV && (part == 2 || h < Hk);   // q, k channels: the first Hk blocks
-    if (t < 3 * SV) {
+    float local = 0.0f;
+    if (Fixed ? mine : t < 3 * SV) {
         float win[8];
         for (int i = 0; i < KC; ++i) {
             const int r = tk - (KC - 1) + i;
@@ -816,18 +850,23 @@ __global__ void __launch_bounds__(512) k_gdn_pf_pre(int nt, const block_q8_1 * _
         float s = 0.0f;
         for (int i = 0; i < KC; ++i) s += win[i] * cw[ch * KC + i];
         const float o = s / (1.0f + expf(-s));
-        if (part == 0) sq[j] = o; else if (part == 1) sk[j] = o; else vs[((int64_t) tk * H + h) * SV + j] = o;
+        if (Fixed && part < 2) local = o;
+        else if (part == 0) sq[j] = o; else if (part == 1) sk[j] = o; else vs[((int64_t) tk * H + h) * SV + j] = o;
         if (sout && tk == nt - 1 && mine)
             for (int i = 0; i < KC - 1; ++i) {
                 const int r = nt - (KC - 1) + i;
                 sout[ch * (KC - 1) + i] = r < 0 ? sin[ch * (KC - 1) + KC - 1 + r] : qkv[(int64_t) r * qst + ch];
             }
     }
-    __syncthreads();
+    if constexpr (Fixed) {
+        // Only h < Hk publishes Q/K. For those heads the conv owner is
+        // also the norm lane, so the first LDS round trip is unnecessary.
+        if (h >= Hk) return;
+    } else __syncthreads();
     // 3. l2norm q, k
     {
-        float v = 0.0f;
-        if (t < 2 * SV) v = t < SV ? sq[t] : sk[t - SV];
+        float v = local;
+        if (!Fixed && t < 2 * SV) v = t < SV ? sq[t] : sk[t - SV];
         float s = v * v;
 #pragma unroll
         for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
@@ -1089,17 +1128,26 @@ static __device__ __forceinline__ float row16_sum(float v) {
 // columns y * TB / 16 .. + TB / 16 of head h with k_gdn_pf_scan's lanes and sum order. k, q, v, g come in chunks of TC
 // tokens through LDS, the next chunk loaded into registers while this one runs (the one-step register prefetch left
 // a global load's latency in every step of the serial loop)
-template <int SV, int TB, int TC, bool DPP>   // DPP: row16_sum for the two 16-lane sums
+template <int SV, int TB, int TC, bool DPP, bool Verify = false, int Columns = 0>   // Verify: one chunk, no state write
 __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict__ S, const float * __restrict__ qs,
         const float * __restrict__ ks, const float * __restrict__ vs, const float * __restrict__ gs, float * __restrict__ so,
         int Hk, int H, float scale, bool save = true) {   // save false: S stays (a draft check; k_gdn_commit advances it)
+    // Specialize the staging footprint only. Keep the serial token loop
+    // and both unrolled eight-term dot products in their original form.
+    if constexpr (Columns) {
+        static_assert(Verify && SV == 128 && TB == 256 && TC == ((Columns + 1) & ~1));
+        Hk = 16; H = 32;
+    }
+    constexpr int rows = Columns ? Columns : TC;
+    const int valid = Columns ? Columns : nt;
+    using Idx = std::conditional_t<Verify, int, int64_t>;
     constexpr int LPC = 16, RPL = SV / LPC, CPP = TB / LPC, NKQ = TC * SV / TB;
     static_assert(TC * SV % TB == 0 && TC * CPP <= TB && 2 * TC <= TB && LPC == 16, "scan_c staging");
     __shared__ float lk[TC][SV], lq[TC][SV], lv[TC][CPP], lg[TC][2];
     const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, lc = t % LPC, cb = blockIdx.y * CPP, col = cb + t / LPC;
     float m[RPL];
     {
-        const float * row = S + ((int64_t) h * SV + col) * SV;
+        const float * row = S + (Idx(h) * SV + col) * SV;
 #pragma unroll
         for (int r = 0; r < RPL; ++r) m[r] = row[r * LPC + lc];
     }
@@ -1108,23 +1156,23 @@ __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict
 #pragma unroll
         for (int u = 0; u < NKQ; ++u) {
             const int i = t + TB * u, tk = c0 + i / SV;
-            const int64_t o = ((int64_t) tk * Hk + hk) * SV + i % SV;
-            rk[u] = tk < nt ? ks[o] : 0.0f;
-            rq[u] = tk < nt ? qs[o] : 0.0f;
+            const Idx o = (Idx(tk) * Hk + hk) * SV + i % SV;
+            rk[u] = tk < valid ? ks[o] : 0.0f;
+            rq[u] = tk < valid ? qs[o] : 0.0f;
         }
-        if (t < TC * CPP) { const int tk = c0 + t / CPP; rv = tk < nt ? vs[((int64_t) tk * H + h) * SV + cb + t % CPP] : 0.0f; }
-        if (t < 2 * TC) { const int tk = c0 + t / 2; rg = tk < nt ? gs[((int64_t) tk * H + h) * 2 + t % 2] : 0.0f; }
+        if (t < rows * CPP) { const int tk = c0 + t / CPP; rv = tk < valid ? vs[(Idx(tk) * H + h) * SV + cb + t % CPP] : 0.0f; }
+        if (t < 2 * rows) { const int tk = c0 + t / 2; rg = tk < valid ? gs[(Idx(tk) * H + h) * 2 + t % 2] : 0.0f; }
     };
     fetch(0);
-    for (int c0 = 0; c0 < nt; c0 += TC) {
-        __syncthreads();   // the previous chunk's LDS reads are done
+    for (int c0 = 0; c0 < (Verify ? TC : nt); c0 += TC) {
+        if constexpr (!Verify) __syncthreads();   // the previous chunk's LDS reads are done
 #pragma unroll
         for (int u = 0; u < NKQ; ++u) { const int i = t + TB * u; lk[i / SV][i % SV] = rk[u]; lq[i / SV][i % SV] = rq[u]; }
-        if (t < TC * CPP) lv[t / CPP][t % CPP] = rv;
-        if (t < 2 * TC) lg[t / 2][t % 2] = rg;
+        if (t < rows * CPP) lv[t / CPP][t % CPP] = rv;
+        if (t < 2 * rows) lg[t / 2][t % 2] = rg;
         __syncthreads();
-        if (c0 + TC < nt) fetch(c0 + TC);
-        const int n = min(TC, nt - c0);
+        if (!Verify && c0 + TC < nt) fetch(c0 + TC);
+        const int n = Verify ? nt : min(TC, nt - c0);
         for (int tt = 0; tt < n; ++tt) {
             float k[RPL], q[RPL];
 #pragma unroll
@@ -1145,19 +1193,20 @@ __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict
             if (!DPP)
 #pragma unroll
                 for (int o = LPC / 2; o > 0; o >>= 1) at += __shfl_xor(at, o, 64);
-            if (lc == 0) so[((int64_t) (c0 + tt) * H + h) * SV + col] = at * scale;
+            if (lc == 0) so[(Idx(c0 + tt) * H + h) * SV + col] = at * scale;
         }
     }
-    if (!save) return;
+    if (Verify || !save) return;
     float * row = S + ((int64_t) h * SV + col) * SV;
 #pragma unroll
     for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[r];
 }
 
 // post: step 5 of k_gdn_head_n (gated rms norm + q8_1) for block (h, tk); SV threads
-template <int SV>
+template <int SV, bool Fixed = false>
 __global__ void __launch_bounds__(SV) k_gdn_pf_post(const float * __restrict__ so, const float * __restrict__ z,
         const float * __restrict__ nw, float * __restrict__ y, block_q8_1 * __restrict__ yq, int H, float eps, int64_t zst = 0) {   // zst: floats between z rows (0: H SV)
+    if constexpr (Fixed) { H = 32; zst = 12288; }
     __shared__ float red[SV / 64];
     const int t = threadIdx.x, h = blockIdx.x, tk = blockIdx.y, HS = H * SV;
     const int i = tk * HS + h * SV + t;
@@ -1171,7 +1220,7 @@ __global__ void __launch_bounds__(SV) k_gdn_pf_post(const float * __restrict__ s
     for (int k = 0; k < SV / 64; ++k) ss += red[k];
     const float sc = rsqrtf(ss / SV + eps);
     const float zz = z[zst ? tk * zst + h * SV + t : i];
-    const float yi = (sc * v * nw[t]) * gdn_gate(zz);
+    const float yi = (sc * v * nw[t]) * (Fixed ? 1.0f / (1.0f + expf(-zz)) : gdn_gate(zz));
     y[i] = yi;
     float amax = fabsf(yi);
 #pragma unroll
@@ -1422,19 +1471,26 @@ __global__ void k_attn_decode(const float * __restrict__ q, const __half * __res
 // head share every K / V load. Steps of 32 keys: scores by 8 lanes a key (32 dims each, xor-shuffle sum), an online
 // softmax per head (running max m, sum l), then thread d accumulates V[key][d] for every head. Writes acc / m / l per
 // (chunk, q head); k_attn_combine merges the chunks and applies the sigmoid gate. hd == 256.
-template <int G>   // G = gqa (q heads a kv head), a template parameter: runtime guards made the code a maze of branches
+template <int G, bool UnrollQ = false, bool Single = false>   // G = gqa (q heads a kv head), a template parameter: runtime guards made the code a maze of branches
 static __device__ __forceinline__ void attn_split_body(const float * __restrict__ q, const __half * __restrict__ K,
         const __half * __restrict__ V, float * __restrict__ part, int n_kv, int n_head_kv, int CH, float scale, int n_head, int kvh, int ch, int nch) {
     constexpr int HD = 256;
     __shared__ float qs[G][HD], sc[G][32], cr[G], ml[G][2];
     const int t = threadIdx.x, key = t >> 3, part8 = t & 7;
-    for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = q[kvh * G * HD + i];
-    if (t < G) { ml[t][0] = -INFINITY; ml[t][1] = 0.0f; }
+    if constexpr (UnrollQ) {
+        static_assert(G == 8 && HD == 256, "R13 dense Q staging");
+#pragma unroll
+        for (int h = 0; h < G; ++h) qs[h][t] = q[(kvh * G + h) * HD + t];
+    } else {
+        for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = q[kvh * G * HD + i];
+    }
+    if (!Single && t < G) { ml[t][0] = -INFINITY; ml[t][1] = 0.0f; }
     float acc[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
     const int p0 = ch * CH, p1 = min(n_kv, p0 + CH);
-    const int64_t rs = (int64_t) n_head_kv * HD;   // halves a cache row
+    using Stride = std::conditional_t<Single, int, int64_t>;
+    const Stride rs = Stride(n_head_kv) * HD;   // halves a cache row
     __syncthreads();
     for (int pb = p0; pb < p1; pb += 32) {
         const int p = pb + key;
@@ -1472,17 +1528,25 @@ static __device__ __forceinline__ void attn_split_body(const float * __restrict_
             float mx = x;
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 64));
-            const float mo = ml[h][0], mn = fmaxf(mo, mx);
+            const float mo = Single ? -INFINITY : ml[h][0], mn = fmaxf(mo, mx);
             const float e = x == -INFINITY ? 0.0f : expf(x - mn);
             float sum = e;
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
             sc[h][k] = e;
-            if (k == 0) { const float c = mo == -INFINITY ? 0.0f : expf(mo - mn); cr[h] = c; ml[h][0] = mn; ml[h][1] = ml[h][1] * c + sum; }
+            if (k == 0) {
+                if constexpr (Single) { ml[h][0] = mn; ml[h][1] = 0.0f + sum; }
+                else {
+                    const float c = mo == -INFINITY ? 0.0f : expf(mo - mn);
+                    cr[h] = c; ml[h][0] = mn; ml[h][1] = ml[h][1] * c + sum;
+                }
+            }
         }
         __syncthreads();
+        if constexpr (!Single) {
 #pragma unroll
-        for (int h = 0; h < G; ++h) acc[h] *= cr[h];
+            for (int h = 0; h < G; ++h) acc[h] *= cr[h];
+        }
         __half vh[32];   // all 32 loads in flight before the math
 #pragma unroll
         for (int k = 0; k < 32; ++k) vh[k] = V[min(pb + k, p1 - 1) * rs + kvh * HD + t];   // weight 0 past the end
@@ -1492,6 +1556,7 @@ static __device__ __forceinline__ void attn_split_body(const float * __restrict_
 #pragma unroll
             for (int h = 0; h < G; ++h) acc[h] += sc[h][k] * v;
         }
+        if constexpr (Single) break;   // no next step can overwrite sc
         __syncthreads();
     }
     float * pa = part + (int64_t) ch * n_head * HD;                                  // acc [chunk][q head][d]
@@ -2200,11 +2265,11 @@ __global__ void k_swiglu_q8(const float * __restrict__ g, const float * __restri
 }
 
 // prefill MoE rows and items on the device (Inkling's k_moe_group, three matrices): the nz (token, slot) pairs (ids, K a
-// token) grouped by expert into rows, each expert's rows padded to 8 (pad rows: token 0, outputs unused); for matrix j MMQ
+// token) grouped by expert, padded to 8 or 4 per expert (pad rows: token 0, outputs unused); for matrix j MMQ
 // items of up to m[j] rows (e | rows << 16, r0) in expert order, then (0, 0) items (0 rows: the kernel returns) up to
 // imax[j]. cnt = rows, items of each matrix. An expert's rows are in atomic order: a row's values do not depend on its place
 // (the MMQ kernels compute each row on its own), so the results are the host build's.
-struct MoeItems { int * it[3]; int m[3], imax[3]; };
+struct MoeItems { int * it[3]; int m[3], imax[3], pad_mask; };
 __global__ void __launch_bounds__(1024) k_moe_group(const int * __restrict__ ids, int nz, int K, int ne, MoeItems mi,
         int * __restrict__ rtok, int * __restrict__ srow, int * __restrict__ cnt) {
     __shared__ int c[512], off[513], oi[3][513];
@@ -2217,7 +2282,7 @@ __global__ void __launch_bounds__(1024) k_moe_group(const int * __restrict__ ids
         int r = 0, g[3] = {0, 0, 0};
         for (int e = 0; e < ne; ++e) {
             off[e] = r;
-            const int p = (c[e] + 7) & ~7;
+            const int p = (c[e] + mi.pad_mask) & ~mi.pad_mask;
             r += p;
             for (int j = 0; j < 3; ++j) { oi[j][e] = g[j]; if (mi.m[j]) g[j] += (p + mi.m[j] - 1) / mi.m[j]; }
         }
@@ -3211,17 +3276,24 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         static const int logged = fprintf(stderr, "qwen4: G9_R8_FUSE=1 active (attention, 1..5 columns)\n");
         (void) logged;
     }
-    // Both trunk and draft used to call qsa_index immediately before layer_attn.
-    if (c.qwen4 && idx_on_) qsa_index(il, nt, pbase, r8);
-    if ((r8 && nt == 1 && q8_src_ == xn_.as<float>() &&
-         q4_r8_kv(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), st_)) ||
-        (q4_r17_kv && c.qwen4 && nt >= 2 && nt <= 8 && nt <= mv_cols_ && !o_.reader && !split_ && !comm_ && !rs_ &&
-         !g_q4_slots && !kvh_ && !attn_old_ && E == Q4_E && hd == 256 && c.n_head_kv == 2 && q8_src_ == xn_.as<float>() &&
-         q4_r17_kv_cols(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), nt, st_)))
-        mv(L(il, "attn_q.weight"), xn_.as<float>(), E, qg_.as<float>(), nt);
-    else
-        mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
-            xn_.as<float>(), E, nt);
+    // Only the deferred R8 index path has no intermediate cache consumer.
+    // A false return enqueued nothing, so all original launches still run.
+    static const bool qgrid = q4_opt("G9_R23_QGRID");
+    if (!(qgrid && r8 && idx_on_ && nt <= 6 && q8_src_ == xn_.as<float>() &&
+          r23_qgrid(M(L(il, "attn_q.weight")), M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")),
+                    M(L(il, "indexer.k_proj.weight")), xn_.as<float>(), q8_.p, qg_.as<float>(),
+                    kk_.as<float>(), vv_.as<float>(), kidx_.as<float>(), nt, st_))) {
+        if (c.qwen4 && idx_on_) qsa_index(il, nt, pbase, r8);
+        if ((r8 && nt == 1 && q8_src_ == xn_.as<float>() &&
+             q4_r8_kv(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), st_)) ||
+            (q4_r17_kv && c.qwen4 && nt >= 2 && nt <= 8 && nt <= mv_cols_ && !o_.reader && !split_ && !comm_ && !rs_ &&
+             !g_q4_slots && !kvh_ && !attn_old_ && E == Q4_E && hd == 256 && c.n_head_kv == 2 && q8_src_ == xn_.as<float>() &&
+             q4_r17_kv_cols(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), nt, st_)))
+            mv(L(il, "attn_q.weight"), xn_.as<float>(), E, qg_.as<float>(), nt);
+        else
+            mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
+                xn_.as<float>(), E, nt);
+    }
     if (pbase + nt > o_.n_ctx) throw std::runtime_error("qwen35: context full");
     if (c.qwen4 && !r8 && q4_attn(il, pos4, nt, pbase, false)) return;   // QSA past the dense-exact range (qwen4_qsa.inc)
     uint8_t * kc = (uint8_t *) kv_k_[il].p + (size_t) pbase * c.n_head_kv * kv_rb_;
@@ -3230,7 +3302,10 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     if (r8 && idx_on_) {
         const Q4R8Index ix{kidx_.as<float>(), ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")),
                            ip_[il].as<__half>(), q4_pool_pos_.as<int>(), pbase, pos_off_};
-        k_q4_r8_prep<<<dim3(c.n_head + c.n_head_kv + 1, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
+        const bool text = !img_pos_ && !ix.pool_pos && pos4[0] == pos4[1] && pos4[0] == pos4[2] && pos4[0] == pos4[3];
+        auto * prep = r19_ic() && text && !kvq8_ && rp.n_dims <= 128 ? k_q4_r19_prep : k_q4_r8_prep;
+        const size_t sm = r19_lds(nt == 2 ? 24 : nt == 5 ? 16 : 0, hd, 0, (hd + 8) * 4);
+        prep<<<dim3(c.n_head + c.n_head_kv + 1, nt), hd, sm, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
             Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), kc, vc,
             c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kvq8_ ? 1 : 0, img_pos_, ix);
         if (q4_attn(il, pos4, nt, pbase, true)) return;   // selected attention sees the new pools and KV rows
@@ -3294,8 +3369,10 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     } else {   // chunks of a multiple of 32 keys, at most 256 of them
         const int CH = 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch()), nch = (n_kv + CH - 1) / CH;
         const dim3 gr(c.n_head_kv, nch);
+        // k_attn_split<8>: qs[8][256], sc[8][32], cr[8], ml[8][2].
+        const int cap = c.n_head_kv == 2 && c.n_head == 16 ? (nch == 8 ? 8 : nch == 3 ? 4 : 0) : 0;
 #define G9_AS(G) if (kvq8_) k_attn_split_q8<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head); \
-                 else k_attn_split<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head)
+                 else k_attn_split<G><<<gr, 256, r19_lds(cap, 256, 9312), st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head)
         if (a2) {
             if (kvq8_) k_attn_split2<6, true, 1, 1><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head);
             else k_attn_split2<6, false, 1, 1><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head);
@@ -3463,7 +3540,7 @@ void Qwen35::layer_moe(int il, int nt) {
             chk(Wd, "down", mhq_.p, F / QK8, mdn_.as<float>(), E);
         }
     } else {
-        // 2b. prefill chunk: rows grouped by expert, each expert's rows padded to 8 (pad rows: token 0, outputs unused), one
+        // 2b. prefill chunk: rows grouped by expert and padded per reader (pad rows: token 0, outputs unused), one
         // launch a matrix over (expert, row tile) items; MMQ items (NVFP4 / Q8_0 experts) as Inkling; per-expert mv_q8
         // launches when a type has no item kernel (or G9_MOE_LOOP=1)
         const DevMat * Wm[3] = {&Wg, &Wu, &Wd};
@@ -3490,19 +3567,29 @@ void Qwen35::layer_moe(int il, int nt) {
             const int ne = std::min(NE, nz), nrmax = std::min(mrows_max_, nz + 7 * ne);
             int * d = mrow_.as<int>();
             int * rtok = d, * srw = d + mrows_max_, * it0 = srw + nz, * cn = d + 7 * (size_t) mrows_max_ + (size_t) mnb_ * K;
+            // A compact item must never reach an eight-row reader. Resolve the whole layer first.
+            R23Tail4Reader readers[3];
+            const bool tail4 = packed && !mrg && r23_tail4_plan(Wm, step, E, F, NE, readers);
             MoeItems mi{};
+            mi.pad_mask = tail4 ? 3 : 7;
+            const int row_limit = tail4 ? std::min(nrmax, nz + 3 * ne) : nrmax;
+            // Keep the old imax bound. Padding to 4 or 8 gives the same ceil(count / 16).
             for (int j = 0; j < 3; ++j) {
                 mi.it[j] = it0 + (size_t) j * 2 * mrows_max_;
                 mi.m[j] = (j == 1 && mrg) ? 0 : step[j];
                 mi.imax[j] = mi.m[j] ? std::min(nrmax / 8, (nrmax + step[j] - 1) / step[j] + ne) : 0;
             }
             k_moe_group<<<1, 1024, 0, st_>>>(ids, nz, K, NE, mi, rtok, srw, cn);
-            k_moe_rows<<<nrmax, 256, 0, st_>>>((const uint32_t *) q8_.p, rtok, K, nwe, (uint32_t *) myq_.p, cn);
-            mv_mmq_items(Wg, mi.it[0], mi.imax[0], myq_.p, E / QK8, gp, GS, st_);
-            if (!mrg) mv_mmq_items(Wu, mi.it[1], mi.imax[1], myq_.p, E / QK8, up, GS, st_);
-            k_swiglu_q8<<<dim3((Fr + 255) / 256, nrmax), 256, 0, st_>>>(gp, up, Fr, GS, hql, cn);
-            hjoin(nrmax);
-            mv_mmq_items(Wd, mi.it[2], mi.imax[2], mhq_.p, F / QK8, mdn_.as<float>(), Er, st_);
+            k_moe_rows<<<row_limit, 256, 0, st_>>>((const uint32_t *) q8_.p, rtok, K, nwe, (uint32_t *) myq_.p, cn);
+            auto run = [&](int j, const void * y, int64_t ys, float * out, int64_t os) {
+                if (tail4) readers[j](Wm[j]->d, mi.it[j], mi.imax[j], y, out, st_);
+                else mv_mmq_items(*Wm[j], mi.it[j], mi.imax[j], y, ys, out, os, st_);
+            };
+            run(0, myq_.p, E / QK8, gp, GS);
+            if (!mrg) run(1, myq_.p, E / QK8, up, GS);
+            k_swiglu_q8<<<dim3((Fr + 255) / 256, row_limit), 256, 0, st_>>>(gp, up, Fr, GS, hql, cn);
+            hjoin(row_limit);
+            run(2, mhq_.p, F / QK8, mdn_.as<float>(), Er);
             srow = srw;
         } else {
         mids_h_.resize(nz);
@@ -3617,6 +3704,9 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C, const float *
         throw std::runtime_error("qwen35: forward_n needs the fused GDN head (ROW alpha, beta)");
     const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
     const int NM = std::max((int) NMAX, (int) VMAX);
+    const bool fixed = r20_gdn && !slots && !rs_ && c.qwen4 && fq8 && nt >= 1 && nt <= 8 && E == 2048 &&
+        Hk == 16 && H == 32 && c.ssm_conv == 4 && Wa.L.row_bytes == 2176 && Wb.L.row_bytes == 2176 &&
+        qst == 12288 && zst == 12288;
     if (nb && !slots) {
         auto * kb = (ff32 ? k_gdn_head_nb<128, 2, NMAX> : fbf ? k_gdn_head_nb<128, 1, NMAX> : k_gdn_head_nb<128, 0, NMAX>);
         kb<<<H, 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
@@ -3630,14 +3720,30 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C, const float *
         float * ks = g, * vs = g + NM * Hk * SV, * gs = g + NM * (Hk * SV + H * SV), * qs = gpf_.as<float>(), * so = qs + (size_t) nt * c.key_dim();
         if (rs_gdn_ver2(il, nt, qkvs, qst, ks, vs, gs, zp, zst)) return;   // rs_gdn.inc (G9_RS_GDN=1)
         auto * pre = (ff32 ? k_gdn_pf_pre<128, 2> : fbf ? k_gdn_pf_pre<128, 1> : k_gdn_pf_pre<128, 0>);
+        if (r19_ic() && c.qwen4 && fq8 && E == 2048 && Hk == 16 && H == 32 && c.ssm_conv == 4)
+            pre = k_gdn_pf_pre<128, 0, true>;
+        if (fixed) pre = k_gdn_pf_pre<128, 0, true, true>;
         pre<<<dim3(H, nt), 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
             Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (n_past_ & 1) * half,
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), qs, ks, vs, gs, Hk, H, c.eps, nullptr, qst);
         if (rs_gdn_ver(il, nt, qs, ks, vs, gs, zp, zst)) return;   // rs_gdn.inc (G9_RS_GDN=1)
-        k_gdn_pf_scan_c<128, 256, 8, true><<<dim3(H, 8), 256, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, 1.0f / sqrtf((float) SV), false);
-        k_gdn_pf_post<128><<<dim3(H, nt), 128, 0, st_>>>(so, zp, Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, H, c.eps, zst);
+        // S has H*128*128 elements. Even the padded staging indices fit in 8*H*128.
+        const bool one = r13_gdn && nt >= 1 && nt <= 8 && Hk > 0 && Hk <= H && H <= INT_MAX / (128 * 128);
+        auto * scan = one ? k_gdn_pf_scan_c<128, 256, 8, true, true> : k_gdn_pf_scan_c<128, 256, 8, true>;
+        if (one && fixed) {
+#define R20_SCAN(N) case N: scan = k_gdn_pf_scan_c<128, 256, ((N + 1) & ~1), true, true, N>; break
+            switch (nt) {
+                R20_SCAN(1); R20_SCAN(2); R20_SCAN(3); R20_SCAN(4);
+                R20_SCAN(5); R20_SCAN(6); R20_SCAN(7); R20_SCAN(8);
+            }
+#undef R20_SCAN
+        }
+        scan<<<dim3(H, 8), 256, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, 1.0f / sqrtf((float) SV), false);
+        auto * post = fixed ? k_gdn_pf_post<128, true> : k_gdn_pf_post<128>;
+        post<<<dim3(H, nt), 128, 0, st_>>>(so, zp, Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, H, c.eps, zst);
     } else {
     auto * kern = (ff32 ? k_gdn_head_n<128, 2> : fbf ? k_gdn_head_n<128, 1> : k_gdn_head_n<128, 0>);
+    if (fixed && nt == 1) kern = k_gdn_head_n<128, 0, false, true>;
     for (int o = 0; o < nt; o += slots ? C : nt) {   // verify_batch: a launch a slot on its own state and columns
         const int s = slots ? slots[o / C] : slot_;
         const size_t SI = (size_t) H * SV;
@@ -4327,6 +4433,8 @@ void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, f
     if (m > 4096 * 4) throw std::runtime_error("qwen35: top-k pass 2 too large");
     float * cv = tkv_.as<float>(); int * ci = (int *) tki_.p;
     // all rows in one launch a pass; pass 2 writes after the rows' candidates (rows x K <= 512: the buffers hold 512 a block + 512)
+    // Only the final 1-block pass benefits. rv[16], ri[16], win are fixed LDS.
+    const size_t top_sm = r19_lds(nrows == 1 && n == 248320 ? 12 : 0, 1024, 132);
     k_topk<4><<<dim3(nb, nrows), 1024, 0, st_>>>(src, stride, nullptr, n, K, cv, ci, m);
     float * fv = cv + (size_t) nrows * m; int * fi = ci + (size_t) nrows * m;
     // Each final winner is stored once. For greedy/verify and draft
@@ -4335,7 +4443,7 @@ void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, f
     // Graph and batched queues use different buffers and keep their copies.
     const bool direct = tk_mapped_ && host == tk_host_ && K <= 2;
     if (direct) { fv = tk_mapped_; fi = (int *) (tk_mapped_ + 512); }
-    if (m <= 4096) k_topk<4><<<dim3(1, nrows), 1024, 0, st_>>>(cv, m, ci, m, K, fv, fi, K);
+    if (m <= 4096) k_topk<4><<<dim3(1, nrows), 1024, top_sm, st_>>>(cv, m, ci, m, K, fv, fi, K);
     else k_topk<16><<<dim3(1, nrows), 1024, 0, st_>>>(cv, m, ci, m, K, fv, fi, K);
     if (direct) return;
     G9_CK(hipMemcpyAsync(host, fv, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));

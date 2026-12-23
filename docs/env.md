@@ -264,6 +264,21 @@ Enable only one switch when checking numerical parity.
 The R17 HC path is disabled because its workgroups can wait without a bound
 for other workgroups on the same grid.
 
+## Qwen4 decode paths (opt-in)
+
+All off by default and read once. `1` turns a path on; every other value leaves it off. The output is bit-identical with and without them. One card; they build on `G9_R11_PACK`, `G9_R8_FUSE` and `G9_R6_HC`, and fall back to the default path where they do not apply.
+
+| Variable | What it does | Needs |
+|---|---|---|
+| `G9_R13_ATTN`, `G9_R13_GDN` | Unrolled Q staging in batch attention; the verify scan of the recurrent layers in one chunk. | |
+| `G9_R19_CAP` | Asks for more LDS at launch, so fewer groups are resident, on the kernels that read HBM faster that way. | |
+| `G9_R19_IC` | Smaller code for the recurrent prep, router, attention prep and one-column gate/up. | |
+| `G9_R19_HEAD` | Earlier loads in the Q8_0 head, and a copy of the MTP draft rows in read order (204 MiB, only if 268 MiB are free). | |
+| `G9_R22_SEG` | Q8_0 projections: the next bank of weights is requested before the current one is used. | |
+| `G9_R23_QGRID` | Q, K, V and the index key in one launch. | `G9_R8_FUSE` |
+| `G9_R23_TAIL4` | Prompt reading: experts padded to four rows instead of eight. | |
+| `G9_R20_ATTN`, `G9_R20_GDN` | Qwen4's fixed sizes folded into the attention and recurrent verify kernels. | `G9_R8_FUSE` for `ATTN`, `G9_R13_GDN` for part of `GDN` |
+
 ## Kept only for A/B tests
 
 These select an older or alternative path that measured slower or equal. They stay so a regression can be bisected without a rebuild:
