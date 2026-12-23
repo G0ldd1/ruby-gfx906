@@ -3360,6 +3360,9 @@ int main(int argc, char ** argv) {
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     std::unique_ptr<GenEngine> engp;
     try {
+#ifdef G9_TEST_ENGINE   // tests/testbed (CPU, scripted replies): never defined in the shipped server
+        if ((engp = g9_test_engine(argv[1], n_ctx, n_slots))) {} else
+#endif
         if (arch == Arch::QWEN35 && cards.size() > 1) engp = std::make_unique<Cards>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards);
         else
         if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max);
