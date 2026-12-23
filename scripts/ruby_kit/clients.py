@@ -79,20 +79,6 @@ def opencode(s, path):
     return Job(path, dump(d), "opencode --model ruby/%s" % s.model)
 
 
-def toml(v):
-    return json.dumps(v, ensure_ascii=False)
-
-
-def codex(s, path):
-    path = path or os.path.join(os.environ.get("CODEX_HOME") or home(".codex"), "ruby.config.toml")
-    lines = ["# written by ruby client codex: codex --profile ruby reads this file on top of config.toml",
-             "model = " + toml(s.model), 'model_provider = "ruby"', "model_context_window = %d" % s.ctx,
-             "model_auto_compact_token_limit = %d" % (s.ctx * 8 // 10), 'web_search = "disabled"', "",
-             "[model_providers.ruby]", 'name = "Ruby"', "base_url = " + toml(s.url + "/v1"), 'wire_api = "responses"',
-             "requires_openai_auth = false", "supports_websockets = false"] + (["env_key = " + toml(s.key)] if s.key else [])
-    return Job(path, "\n".join(lines) + "\n", "codex --profile ruby", ["config.toml and your ChatGPT login are not touched"])
-
-
 def claude(s, path):
     path = path or os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or home(".claude"), "ruby-settings.json")
     path = os.path.abspath(path)
@@ -122,7 +108,7 @@ def hermes(s, path):
     return Job(path, "model:\n" + "".join("  %s: %s\n" % (a, b if isinstance(b, int) else json.dumps(b)) for a, b in keys), "hermes")
 
 
-CLIENTS = {"pi": pi, "opencode": opencode, "codex": codex, "claude-code": claude, "hermes": hermes}
+CLIENTS = {"pi": pi, "opencode": opencode, "claude-code": claude, "hermes": hermes}
 PROGRAM = {"claude-code": "claude"}
 
 
@@ -130,12 +116,6 @@ def verify(name, text):
     """the new text parses in its own format."""
     if name in ("pi", "opencode", "claude-code"):
         json.loads(text)
-    elif name == "codex":
-        try:
-            import tomllib
-        except ImportError:
-            return
-        tomllib.loads(text)
 
 
 def run(a, rb):
@@ -182,7 +162,7 @@ def run(a, rb):
 
 
 def add(sub_, common):
-    p = sub_.add_parser("client", help="set up pi, OpenCode, Codex, Claude Code or Hermes for a Ruby server")
+    p = sub_.add_parser("client", help="set up pi, OpenCode, Claude Code or Hermes for a Ruby server")
     p.add_argument("name", choices=sorted(CLIENTS))
     add_server_args(p)
     p.add_argument("--model", help="the model's name (default: what the server serves)")
