@@ -2,7 +2,7 @@
 
 On 2026-12-07 Qwen updated the MTP weights of Qwen4-35B-A3B. GGUF files made before that date carry the old MTP head.
 unsloth has since uploaded its UD quants again with the new one. `ruby pull` still fetches the earlier upload, the one Ruby is
-measured on, and adds the new head as a separate file. Ruby ships the new head as a separate small file. Put it next to the model and Ruby
+measured on. Ruby ships the new head as a separate small file. Put it next to the model and Ruby
 drafts with it; the model file itself stays as it is.
 
 | | |

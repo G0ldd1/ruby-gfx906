@@ -95,7 +95,7 @@ cache with `G9_KV_HOST=1`.
 
 - Qwen4-35B-A3B needs a 32 GB card or two 16 GB ones. [Qwen3.5 9B and 4B](../models/qwen3.5/README.md) fit on 16 GB.
 - `ruby pull MODEL --dry-run` shows the file and settings it picks for your cards.
-- The 27B figures are without the vision projector, which leaves less room.
+- `ruby pull` estimates less (about 25K for UD-IQ3_XXS). The `fit:` line the server prints at start has the real figure.
 - The 16 GB figures were measured on a 32 GB MI50 limited to 16 GB with `G9_VRAM_LIMIT_GB=16`, not on a real
   16 GB card. To see what fits on a 32 GB card as if it were a 16 GB one, set the same variable.
 - The desktop uses VRAM too. On a card that also drives a display, expect less context than the table says.
