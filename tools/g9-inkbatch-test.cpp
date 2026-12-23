@@ -1,4 +1,4 @@
-// g9-inkbatch-test MODEL.gguf [--slots S] [-n N] [--ctx C] [--speed-only | --write-logits FILE | --check-logits FILE]: Inkling slots and decode_batch on the GPU.
+// g9-inkbatch-test MODEL.gguf [--slots S] [-n N] [--ctx C] [--speed-only | --check-only] [--write-logits FILE | --check-logits FILE]: Inkling slots and decode_batch on the GPU.
 // 1. identity: S chat prompts, each greedy N tokens alone on its own slot (decode); then the same prompts again with
 //    every step a decode_batch of all S slots, fed the solo run's tokens (teacher-forced, so positions match): per step
 //    and slot KL(solo || batch) of the softmax, top-1 agreement, max |logit diff|. Then a free greedy batched run: the
@@ -6,6 +6,7 @@
 // 2. speed: greedy (device top-1) at B = 1 (the single decode), 2, 4, .. S slots: aggregate and per-slot tok/s.
 #include "gguf_file.h"
 #include "config.h"
+#include "fit.h"
 #include "inkling.h"
 #include "text.h"
 #include <algorithm>
@@ -87,9 +88,9 @@ static bool check_topk(Inkling & m) {
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 2) { fprintf(stderr, "usage: g9-inkbatch-test MODEL.gguf [--slots S] [-n N] [--ctx C] [--speed-only | --write-logits FILE | --check-logits FILE]\n"); return 1; }
+    if (argc < 2) { fprintf(stderr, "usage: g9-inkbatch-test MODEL.gguf [--slots S] [-n N] [--ctx C] [--speed-only | --check-only] [--write-logits FILE | --check-logits FILE]\n"); return 1; }
     int S = 4, N = 64, ctx = 4096;
-    bool speed_only = false;
+    bool speed_only = false, check_only = false;
     const char * reference = nullptr;
     bool write_ref = false;
     for (int i = 2; i < argc; ++i) {
@@ -98,11 +99,16 @@ int main(int argc, char ** argv) {
         else if (a == "-n") N = atoi(argv[++i]);
         else if (a == "--ctx") ctx = atoi(argv[++i]);
         else if (a == "--speed-only") speed_only = true;
+        else if (a == "--check-only") check_only = true;
         else if (a == "--write-logits" || a == "--check-logits") {
             if (reference || i+1 >= argc) { fprintf(stderr, "expected one reference path\n"); return 1; }
             reference = argv[++i];
             write_ref = a == "--write-logits";
         } else { fprintf(stderr, "unknown argument: %s\n", a.c_str()); return 1; }
+    }
+    if (check_only && (speed_only || N < 1 || S < 1 || S > 8)) {
+        fprintf(stderr, "--check-only requires 1..8 slots, positive steps and no --speed-only\n");
+        return 1;
     }
     if (reference && (speed_only || N < 1)) { fprintf(stderr, "logit comparison needs decode steps\n"); return 1; }
     const char * Q[8] = {"Write a haiku about the sea.", "Explain how a hash map works, briefly.", "List three prime numbers above 100.",
@@ -115,7 +121,9 @@ int main(int argc, char ** argv) {
     ModelConfig mc = load_config(f);
     if (mc.arch != Arch::INKLING) { fprintf(stderr, "not an Inkling model\n"); return 1; }
     InkOptions io; io.n_ctx = ctx; io.n_slots = S;
+    if (check_only) vram_limit_from_env();
     Inkling m(f, mc.ink, io);
+    if (check_only) print_vram_use("g9-inkbatch-test");
     S = m.n_slots();
     const int V = m.n_vocab();
     std::vector<std::vector<int32_t>> P(S);
@@ -220,6 +228,10 @@ int main(int argc, char ** argv) {
           if (!same) ++fails; }
     }
     if (!speed_only && !check_topk(m)) ++fails;
+    if (check_only) {
+        printf("%s\n", fails ? "FAIL" : "done");
+        return fails ? 1 : 0;
+    }
     // speed: greedy, device top-1, B columns
     const int NS = std::max(N, 128);
     for (int B : {1, 2, 4, 8}) {

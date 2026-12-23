@@ -7,6 +7,7 @@
 #include "device.h"
 #include "upload.h"
 #include "mv.h"
+#include "ink_group_options.h"
 #include <hip/hip_fp16.h>
 #include <algorithm>
 #include <cmath>
@@ -1978,14 +1979,20 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
     const float * sgu = Vf(p + "ffn_gate_up_exps.scale"), * sdn = Vf(p + "ffn_down_exps.scale");
     if (bat_ && T > 1) {   // decode_batch: each column's K experts as decode runs them (no host sync); down: all T K at once
         const size_t xr = (size_t) (E / QK8) * Q8_BYTES;
-        // The eight selected experts for a token share its activation row.
-        if (K != 8 || !mv_q8_gate8(Wgu, ids, T, xq, gu_.as<float>(), st_)) {
+        // sel_ has 32 ints per token before wts. ids use eight, plan uses eight.
+        static const int enabled = ink_group_mask();
+        const int mode = K == 8 && c.n_expert == 128 && T <= 8 ? enabled : 0;
+        int * plan = ids + T * K;
+        if (mode) ink_plan_groups(ids, T * K, plan, st_);
+        const bool paired = (mode & 1) && ink_mv_grouped(Wgu, plan, T, true, xq, gu_.as<float>(), st_);
+        if (!paired && (K != 8 || !mv_q8_gate8(Wgu, ids, T, xq, gu_.as<float>(), st_))) {
             for (int t = 0; t < T; ++t)
                 if (!mv_q8_ids(Wgu, ids + t * K, K, (const char *) xq + t * xr, 0, gu_.as<float>() + (size_t) t * K * 2 * F, 2 * F, st_))
                     throw std::runtime_error("inkling: no grouped kernel for gate_up");
         }
         k_situ<<<dim3(nb(F), T * K), 256, 0, st_>>>(gu_.as<float>(), F, ids, sgu, c.situ_beta, c.situ_linear_beta, nullptr, (Q8B *) q8h_.p);
-        if (!mv_q8_ids(Wdn, ids, T * K, q8h_.p, F / QK8, dn_.as<float>(), E, st_)) throw std::runtime_error("inkling: no grouped kernel for down");
+        if (!((mode & 2) && ink_mv_grouped(Wdn, plan, T, false, q8h_.p, dn_.as<float>(), st_)) &&
+            !mv_q8_ids(Wdn, ids, T * K, q8h_.p, F / QK8, dn_.as<float>(), E, st_)) throw std::runtime_error("inkling: no grouped kernel for down");
         k_moe_sum<<<dim3(nb(E), T), 256, 0, st_>>>(dn_.as<float>(), K, E, ids, wts, sdn, nullptr, out);
         return;
     }
