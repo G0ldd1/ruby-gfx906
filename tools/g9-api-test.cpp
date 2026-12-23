@@ -1,6 +1,7 @@
 // g9-api-test: the Ollama / Anthropic / Responses request conversions and the Anthropic and Responses stream events of tools/g9-api.h, and the
 // /metrics prompt-read gauges of tools/g9-server-gauge.h, on the CPU (no model). Every check prints PASS / FAIL; exit 1 on any FAIL.
 #include "g9-api.h"
+#include "g9-parallel.h"
 #include "json-schema-to-grammar.h"
 #include "g9-server-gauge.h"
 #include <cctype>
@@ -270,6 +271,7 @@ int main() {
         x.feed(d); x.close();
         CHECK(!done && x.output.at(0).at("status") == "incomplete", "resp.malformed custom input never completed");
     }
+#include "g9-parallel-test.inc"
     // ---- OpenAI /v1/responses
     {
         json b = json::parse(R"({"model":"x","instructions":"sys","store":true,"include":["reasoning.encrypted_content"],"input":[

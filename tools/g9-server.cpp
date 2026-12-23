@@ -43,6 +43,7 @@
 #include "g9-stream.h"
 #include "g9-rag.h"   // --embed / --rerank (embeddings and reranking, off by default)
 #include "g9-api.h"
+#include "g9-parallel.h"
 #include "json-schema-to-grammar.h"
 #include "fit.h"
 #include "mtp_head.h"
@@ -2980,6 +2981,7 @@ static std::string rand_id(const char * pre) {
 // A request ready for the engine, whatever API it came in by: prompt tokens, sampler, grammar, and the parser that
 // splits the reply text into reasoning, content and tool calls.
 struct Prep {
+    g9api::ParallelCalls calls;
     std::shared_ptr<common_chat_params> cp = std::make_shared<common_chat_params>();
     std::vector<int32_t> toks;
     GenReq g;
@@ -2991,6 +2993,15 @@ struct Reply {
     common_chat_msg msg;
     GenOut o;
 };
+// #4: only commit a batch confirmed by the final parser, never a partial rescue.
+static void finish_calls(const Prep & p, const GenOut & out, common_chat_msg & msg) {
+    if (!p.calls.active || msg.tool_calls.empty()) return;
+    if (out.finish == "stop") {
+        try { g9api::ParallelCalls::check_final(msg, p.parse(out.text, false)); }
+        catch (const std::exception &) { throw std::runtime_error("incomplete tool call batch"); }
+    }
+    p.calls.finish(msg, out.finish, [] { return rand_id("call_"); });
+}
 // not streamed: the whole reply, parsed with the same rescue as streaming; a half-read call is given as the text it
 // was, not as a call
 // G9_WHOLE_PROBE (default 1): a request answered in one piece (no stream) stops when its client leaves. Its socket is looked
@@ -3011,16 +3022,31 @@ static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request *
     guard.step(r.o.text, true, p.parse);
     r.msg = guard.prev;
     r.msg.role = "assistant";
+    if (p.calls.active && r.o.finish == "length" && !r.msg.tool_calls.empty()) r.msg.content = r.o.text;
+    finish_calls(p, r.o, r.msg);
     if ((r.o.finish == "stop" && guard.unfinished_call()) || cut_in_call(guard, r.o.finish)) { r.msg.tool_calls.clear(); r.msg.content = r.o.text; }
     return r;
 }
 // streamed: each delta to on_diff (false: the client is gone, the request is cancelled); guard holds what was sent
 static GenOut run_streamed(GenEngine & eng, const Prep & p, StreamGuard & guard, const std::function<bool(const common_chat_msg_diff &)> & on_diff) {
     guard.consumed_end = p.consumed;
-    return gen_counted(eng, p.toks, p.g, [&](const std::string & text, bool final) {
-        for (auto & d : guard.step(text, final, p.parse)) if (!on_diff(d)) return false;
+    GenOut out = gen_counted(eng, p.toks, p.g, [&](const std::string & text, bool final) {
+        for (auto & d : guard.step(text, final, p.parse)) {
+            // #4: retain live text/reasoning. Never send a prefix of an unverified tool batch.
+            if (p.calls.active && d.tool_call_index != std::string::npos) {
+                if (d.content_delta.empty() && d.reasoning_content_delta.empty()) continue;
+                d.tool_call_index = std::string::npos;
+                d.tool_call_delta = {};
+            }
+            if (!on_diff(d)) return false;
+        }
         return true;
     });
+    if (p.calls.active && !guard.prev.tool_calls.empty()) {
+        finish_calls(p, out, guard.prev);
+        if (!g9api::ParallelCalls::publish(guard.prev, on_diff)) out.finish = "cancelled";
+    }
+    return out;
 }
 // the reply message as OpenAI JSON, every tool call with an id
 static std::string utf8_clean(const std::string & s) {   // invalid UTF-8 bytes as U+FFFD (a model can write any bytes)
@@ -3860,12 +3886,20 @@ int main(int argc, char ** argv) {
                         "application/json");
     };
 
+    // #4: validate expanded OpenAI histories before either template sees the results.
+    auto prepare_openai = [&](json oai, const json * original = nullptr, const json * names = nullptr) {
+        g9api::ParallelCalls calls;
+        calls.prepare(oai, original, names);
+        Prep p = prepare(std::move(oai));
+        p.calls = std::move(calls);
+        return p;
+    };
     // ======================================================== OpenAI: POST /v1/chat/completions
     svr.Post("/v1/chat/completions", [&](const httplib::Request & rq, httplib::Response & res) {
         json body;
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         Prep p;
-        try { p = prepare(body); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        try { p = prepare_openai(body); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p); return; }
         const std::string id = rand_id("chatcmpl-");
         const int64_t created = time(nullptr);
@@ -3948,6 +3982,7 @@ int main(int argc, char ** argv) {
             } catch (const std::exception & e) {
                 send(json{{"error", {{"message", e.what()}, {"type", "server_error"}, {"code", 500}}}}); ka.stop(); sink.done(); return false;
             }
+            if (o.finish == "cancelled") { ka.stop(); sink.done(); return false; }
             if (o.finish == "stop" && guard.unfinished_call()) {
                 fprintf(stderr, "g9-server: the model's tool call cannot be read to its end: stream ended with an error\n");
                 send(json{{"error", {{"message", "server error: the model wrote a tool call that cannot be read to its end; do not run it, retry the request"},
@@ -3980,7 +4015,7 @@ int main(int argc, char ** argv) {
         try {
             json o = g9api::responses_to_oai(body);
             o.erase("stream");
-            res.set_content(json{{"object", "response.input_tokens"}, {"input_tokens", (int) prepare(o).toks.size()}}.dump(), "application/json");
+            res.set_content(json{{"object", "response.input_tokens"}, {"input_tokens", (int) prepare_openai(std::move(o), &body).toks.size()}}.dump(), "application/json");
         } catch (const std::exception & e) { oai_err(res, 400, e.what()); }
     });
     svr.Post("/v1/responses", [&](const httplib::Request & rq, httplib::Response & res) {
@@ -3988,7 +4023,7 @@ int main(int argc, char ** argv) {
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         Prep p;
         g9api::RespItems items;   // the reply's output items; the stream's copy sends their events
-        try { p = prepare(g9api::responses_to_oai(body, &items.names)); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        try { p = prepare_openai(g9api::responses_to_oai(body, &items.names), &body, &items.names); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p, "input"); return; }
         items.new_id = [](const char * pre) { return rand_id(pre); };
         const json base = g9api::resp_object(body, rand_id("resp_"), alias);
@@ -4028,13 +4063,13 @@ int main(int argc, char ** argv) {
             };
             try { o = run_streamed(eng, p, guard, [&](const common_chat_msg_diff & d) { return it.feed(d); }); }
             catch (const std::exception & e) { fail(e.what()); return false; }
+            if (o.finish == "cancelled") { ka.stop(); sink.done(); return false; }
             if (o.finish == "stop" && guard.unfinished_call()) {
                 fprintf(stderr, "g9-server: the model's tool call cannot be read to its end: stream ended with an error\n");
                 fail("server error: the model wrote a tool call that cannot be read to its end; do not run it, retry the request");
                 return true;
             }
-            // cut by the token limit: response.incomplete, unless whole calls were written (as finish_reason "tool_calls")
-            const bool cut = o.finish == "length" && (!it.any_tool || cut_in_call(guard, o.finish));
+            const bool cut = o.finish == "length";   // no calls published at the token limit
             it.close(!cut);
             if (it.invalid_call) { fail("invalid tool arguments"); return true; }
             it.emit(cut ? "response.incomplete" : "response.completed",
