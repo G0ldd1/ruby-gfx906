@@ -295,8 +295,8 @@ public:
             out.finish = "length";
             // one token's text: false when the reply ends here (a stop string, max_tokens, the client gone)
             auto emit = [&](int32_t y) {
-                if (glimmer_end(y)) { out.finish = "stop"; return false; }
-                out.text += tx->piece(y, true);   // <|start|>, <|message|>, <|eom|> are the parser's delimiters
+                if (glimmer_end(y) || r.fim.stops(y)) { out.finish = "stop"; return false; }
+                out.text += tx->piece(y, !r.plain_completion);   // <|start|>, <|message|>, <|eom|> are the parser's delimiters
                 ++out.n_gen;
                 live_.n_decoded.store(out.n_gen, std::memory_order_relaxed);
                 for (auto & s : r.stop) {
