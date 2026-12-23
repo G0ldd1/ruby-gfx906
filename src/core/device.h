@@ -6,8 +6,10 @@
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #define G9_CK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { \
     fprintf(stderr, "HIP error %s at %s:%d: %s\n", hipGetErrorString(e_), __FILE__, __LINE__, #x); abort(); } } while (0)
@@ -30,9 +32,52 @@ inline long long g9_pinned_room() {
     return tot < 0 ? -1 : std::max(0ll, tot - used);
 }
 constexpr long long G9_PINNED_SPARE = 1536ll << 20;   // left in the pool for the runtime and the small buffers
-inline const bool g9_userptr_default = [] {   // a pool that is full already (another program's): the old way, so that we start at all
-    const long long r = g9_pinned_room();
-    if (r < 0 || r >= G9_PINNED_SPARE) setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0);
+// Linux lists the mapped filename behind the .so.1 symlink. Match the ROCr
+// 1.18 family by basename, including an unlinked library still in use.
+inline bool g9_legacy_rocr_mapping(std::string_view line) {
+    const auto slash = line.rfind('/');
+    if (slash == std::string_view::npos) return false;
+    line.remove_prefix(slash + 1);
+    if (!line.empty() && line.back() == '\n') line.remove_suffix(1);
+    constexpr std::string_view deleted = " (deleted)";
+    if (line.size() >= deleted.size() && line.substr(line.size() - deleted.size()) == deleted)
+        line.remove_suffix(deleted.size());
+    constexpr std::string_view name = "libhsa-runtime64.so.1.18";
+    if (line.substr(0, name.size()) != name) return false;
+    line.remove_prefix(name.size());
+    if (line.empty()) return true;
+    return line.size() > 1 && line.front() == '.' &&
+           line.find_first_not_of("0123456789", 1) == std::string_view::npos;
+}
+
+// If ROCr is loaded later or has another name, use the pair. Older thunks
+// that lack the SVM control ignore it.
+inline bool g9_legacy_gtt() {
+    FILE * f = fopen("/proc/self/maps", "r");
+    if (!f) return false;
+    char line[4096];
+    bool legacy = false;
+    while (fgets(line, sizeof line, f))
+        if (g9_legacy_rocr_mapping(line)) { legacy = true; break; }
+    fclose(f);
+    return legacy;
+}
+
+inline const bool g9_userptr_default = [] {
+    const char * u = getenv("HSA_USERPTR_FOR_PAGED_MEM");
+    if (u && std::strcmp(u, "0")) return true;
+    if (!u) {
+        const long long r = g9_pinned_room();
+        if (r >= 0 && r < G9_PINNED_SPARE) return true;
+    }
+    // ROCr 1.22 otherwise backs the AQL pointer page with SVM, without the BO KFD requires.
+    // Disable that fallback first. With an explicit SVM opt-in, leave USERPTR to the caller.
+    if (!g9_legacy_gtt()) {
+        const char * s = getenv("HSA_SVM_FOR_PAGED_MEM");
+        if (s && std::strcmp(s, "0")) return true;
+        if (setenv("HSA_SVM_FOR_PAGED_MEM", "0", 0)) return true;
+    }
+    setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0);
     return true;
 }();
 
