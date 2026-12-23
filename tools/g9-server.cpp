@@ -43,6 +43,8 @@
 #include "g9-stream.h"
 #include "g9-rag.h"   // --embed / --rerank (embeddings and reranking, off by default)
 #include "g9-api.h"
+#include "g9-responses-ws.h" // API81 #5
+#include "response_history.h"
 #include "json-schema-to-grammar.h"
 #include "fit.h"
 #include "mtp_head.h"
@@ -3022,6 +3024,8 @@ static GenOut run_streamed(GenEngine & eng, const Prep & p, StreamGuard & guard,
         return true;
     });
 }
+#include "g9-responses-stream.inc" // API81 #5, shared Responses stream
+
 // the reply message as OpenAI JSON, every tool call with an id
 static std::string utf8_clean(const std::string & s) {   // invalid UTF-8 bytes as U+FFFD (a model can write any bytes)
     return json::parse(json(s).dump(-1, ' ', false, json::error_handler_t::replace)).get<std::string>();
@@ -3983,19 +3987,19 @@ int main(int argc, char ** argv) {
             res.set_content(json{{"object", "response.input_tokens"}, {"input_tokens", (int) prepare(o).toks.size()}}.dump(), "application/json");
         } catch (const std::exception & e) { oai_err(res, 400, e.what()); }
     });
+    // API81 #5: common validation/preparation for HTTP and WebSocket Responses.
+    auto prepare_responses = [&](const json &body, g9api::RespItems &items) {
+        items.new_id = [](const char *pre) { return rand_id(pre); };
+        return prepare(g9api::responses_to_oai(body, &items.names));
+    };
     svr.Post("/v1/responses", [&](const httplib::Request & rq, httplib::Response & res) {
         json body;
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         Prep p;
         g9api::RespItems items;   // the reply's output items; the stream's copy sends their events
-        try { p = prepare(g9api::responses_to_oai(body, &items.names)); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        try { p = prepare_responses(body, items); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p, "input"); return; }
-        items.new_id = [](const char * pre) { return rand_id(pre); };
         const json base = g9api::resp_object(body, rand_id("resp_"), alias);
-        auto usage = [](const GenOut & o) {   // input_tokens is the whole prompt, cached_tokens the prefix reused from the last request
-            return json{{"input_tokens", o.n_prompt}, {"input_tokens_details", {{"cached_tokens", o.n_reused}}}, {"output_tokens", o.n_gen},
-                        {"total_tokens", o.n_prompt + o.n_gen}};
-        };
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
             Reply r;
@@ -4004,46 +4008,28 @@ int main(int argc, char ** argv) {
             items.whole(oai_message(r.msg));
             items.close(!cut);
             if (items.invalid_call) { oai_err(res, 500, "invalid tool arguments", "server_error"); return; }
-            res.set_content(g9api::resp_done(base, items.output, cut ? "incomplete" : "completed", usage(r.o)).dump(-1, ' ', false, json::error_handler_t::replace),
+            res.set_content(g9api::resp_done(base, items.output, cut ? "incomplete" : "completed", response_usage(r.o)).dump(-1, ' ', false, json::error_handler_t::replace),
                             "application/json");
             return;
         }
         res.set_header("Cache-Control", "no-cache");
-        res.set_chunked_content_provider("text/event-stream", [&eng, p, base, items, usage](size_t, httplib::DataSink & sink) {
+        res.set_chunked_content_provider("text/event-stream", [&eng, p, base, items](size_t, httplib::DataSink & sink) {
             const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
             // the keep-alive is an event, not a comment line: Codex gives up on a stream with no event for five minutes
             KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping),
                          "event: keepalive\ndata: {\"type\": \"keepalive\"}\n\n", p.g.gone, [&sink] { return sink.is_writable(); });
             g9api::RespItems it = items;
             it.send = [&](const char * ev, const json & j) { return ka.write(std::string("event: ") + ev + "\ndata: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
-            it.emit("response.created", json{{"response", base}});
-            it.emit("response.in_progress", json{{"response", base}});
-            StreamGuard guard;
-            GenOut o;
-            auto fail = [&](const std::string & msg) {   // the open item ends as incomplete (a call: never done), then response.failed
-                it.close(false);
-                it.emit("response.failed", json{{"response", g9api::resp_done(base, it.output, "failed", nullptr, msg)}});
-                ka.stop();
-                sink.done();
-            };
-            try { o = run_streamed(eng, p, guard, [&](const common_chat_msg_diff & d) { return it.feed(d); }); }
-            catch (const std::exception & e) { fail(e.what()); return false; }
-            if (o.finish == "stop" && guard.unfinished_call()) {
-                fprintf(stderr, "g9-server: the model's tool call cannot be read to its end: stream ended with an error\n");
-                fail("server error: the model wrote a tool call that cannot be read to its end; do not run it, retry the request");
-                return true;
-            }
-            // cut by the token limit: response.incomplete, unless whole calls were written (as finish_reason "tool_calls")
-            const bool cut = o.finish == "length" && (!it.any_tool || cut_in_call(guard, o.finish));
-            it.close(!cut);
-            if (it.invalid_call) { fail("invalid tool arguments"); return true; }
-            it.emit(cut ? "response.incomplete" : "response.completed",
-                    json{{"response", g9api::resp_done(base, it.output, cut ? "incomplete" : "completed", usage(o))}});
+            const bool ok = stream_responses(eng, p, base, it, [](g9api::RespItems &out, const char *type, json final) {
+                return out.emit(type, json{{"response", std::move(final)}});
+            });
             ka.stop();
             sink.done();
-            return true;
+            return ok;
         });
     });
+
+    #include "g9-responses-ws.inc" // API81 #5, optional GET upgrade
 
     // ======================================================== /tokenize, /detokenize (llama-server's shapes)
     svr.Post("/tokenize", [&](const httplib::Request & rq, httplib::Response & res) {
