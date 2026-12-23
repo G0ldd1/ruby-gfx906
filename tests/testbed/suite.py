@@ -7,7 +7,7 @@ taken off the list. The checks run with the server's defaults; the tests/api81_*
 tests/api81_smoke.py's client on a second server with every opt-in feature on (harness.SWITCHES). --features turns those on
 for the checks as well: what they promise must hold with the features too.
 It proves the HTTP side only: no model, no KV cache, no GPU and no speed."""
-import argparse, base64, concurrent.futures, itertools, os, re, runpy, sys, threading, time, traceback
+import argparse, base64, concurrent.futures, http.client, itertools, os, re, runpy, sys, threading, time, traceback
 import json
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 from harness import MARKUP, ROOT, SWITCHES, Server, call
@@ -597,11 +597,22 @@ def leave(api):
     text = "Reading.\n" + call("read", path="some/long/path/of/a/file.txt")
     cases = [(stream, stage) for stream in (False, True) for stage in ("prefill", 3, 13, 30)
              if not (api is APIS["ollama"] and stream)]   # the ollama.leave-* checks below
-    runs = []
+    runs, held = [], []
+    try:
+        leave_cases(api, text, cases, runs, held)
+    finally:   # a server that misses it must not lose the slots for the other checks as well
+        for sid in held:
+            E.release(sid)
+    k = key()
+    E.say(k, "Still here.")
+    eq(ask(api, api.body([("user", k)])).text, "Still here.")
+
+
+def leave_cases(api, text, cases, runs, held):
     for stream, stage in cases:
         k = key()
         kw = {"hold_prefill": True} if stage == "prefill" else {"hold_after": stage}
-        E.say(k, text, think="Let me think about this file now", **kw)
+        held.append(E.say(k, text, think="Let me think about this file now", **kw))
         c = S.open(api.path, dict(api.body([("user", k)], tools=True), stream=stream))
         runs.append((k, stream, stage, c))
         if len(runs) == 4 or (stream, stage) == cases[-1]:   # four at a time: other checks need slots too
@@ -614,10 +625,7 @@ def leave(api):
             for k, stream, stage, _ in runs:
                 r = E.wait(k, "cancelled", timeout=t0[k] + 3 - time.time())
                 eq(r["n_gen"], 0 if stage == "prefill" else stage, "tokens after the client left")
-            runs = []
-    k = key()
-    E.say(k, "Still here.")
-    eq(ask(api, api.body([("user", k)])).text, "Still here.")
+            runs.clear()
 
 
 OL = "a streamed /api/chat or /api/generate request has no look at its client (the other APIs' KeepAlive has): "
@@ -925,6 +933,24 @@ def modules(srv, only):
     return out
 
 
+def deep_json(srv):
+    """200 000 nested arrays in an unknown field: refused or ignored on every route, never the end of the server"""
+    deep = "[" * 200000 + "]" * 200000
+    say = lambda role, text, more="": '{"role":"%s","content":"%s"%s}' % (role, text, more)
+    items = "[" + ",".join([say("user", "one"), say("assistant", "Progress note. " * 600, ',"z":' + deep), say("user", "two"), say("user", "three")]) + "]"
+    for path, body in (("/v1/chat/completions", '{"model":"m","messages":' + items), ("/v1/messages", '{"model":"m","max_tokens":20,"messages":' + items),
+                       ("/api/chat", '{"model":"m","stream":false,"messages":' + items), ("/v1/responses", '{"model":"m","store":false,"input":' + items),
+                       ("/v1/responses/compact", '{"model":"m","store":false,"input":' + items),
+                       ("/v1/responses", '{"model":"m","store":false,"context_management":[{"type":"compaction","compact_threshold":1000}],"input":' + items)):
+        try:
+            st = srv.raw("POST", path, body + "}", {"X-Ruby-Session": "ab" * 32})[0]
+        except (OSError, http.client.HTTPException) as e:
+            st = repr(e)
+        time.sleep(0.02)
+        assert srv.p.poll() is None, f"{path}{' with context_management' if 'context_management' in body else ''}: the server is gone, code {srv.p.poll()}"
+        assert st in (200, 400, 404, 413, 501), f"{path}: {st}"
+
+
 def main():
     global S, E, FEATURES
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -989,6 +1015,9 @@ def main():
             for m in modules(S, a.k):
                 report(*m)
             run(("features.quiet-at-the-end", quiet))
+        if a.k in "features.deep-json":
+            with Server(binary=a.bin, model=a.model, env=dict(SWITCHES, **env)) as srv:   # its own: a server that fails this is dead
+                run(("features.deep-json", lambda: deep_json(srv)))
     total = sum(res.values())
     print(f"{'FAILED' if res['FAIL'] else 'OK'}: {res['PASS']} passed, {res['FAIL']} failed, {res['KNOWN']} known of {total} in {time.time() - t0:.1f} s (server start {start:.2f} s)")
     return 1 if res["FAIL"] or not total else 0
