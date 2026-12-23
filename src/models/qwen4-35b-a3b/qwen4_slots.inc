@@ -46,7 +46,7 @@ __global__ void __launch_bounds__(256) k_q4_router_b(const float * __restrict__ 
     }
     const int t = blockIdx.x - nrb;
     if (threadIdx.x == 0) {
-        while (__hip_atomic_load(&q4_rb_cnt[0], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < (unsigned) nrb) __builtin_amdgcn_s_sleep(1);
+        wait_ge(&q4_rb_cnt[0], (unsigned) nrb, WAIT_ROUTER_B);
         if (atomicAdd(&q4_rb_cnt[1], 1u) == (unsigned) nt - 1) { atomicExch(&q4_rb_cnt[1], 0u); atomicExch(&q4_rb_cnt[0], 0u); }
     }
     __syncthreads();

@@ -141,8 +141,7 @@ __global__ void __launch_bounds__(256, 2) k_q4_r6_hc(const uint8_t * __restrict_
     for (int j = 0; j < 4; ++j) q8v4_load(base + (size_t) j * 17 * 256, lane, wu[j]);
     __asm__ volatile("" ::: "memory");
     if (tid == 0) {
-        while (__hip_atomic_load(&epoch.done, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target)
-            __builtin_amdgcn_s_sleep(1);
+        wait_ge(&epoch.done, target, WAIT_R6);
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     }
     __syncthreads();
