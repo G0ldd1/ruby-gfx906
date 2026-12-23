@@ -7,6 +7,8 @@
   ruby list                local models, what fits these GPUs, and what `ruby pull` would pick
   ruby add NAME FILE [...] record a GGUF of your own (a fine-tune) so `ruby serve` can serve it
   ruby serve [--port P]    one OpenAI-compatible endpoint for every recorded model (see ruby_router.py)
+  ruby catalog | inspect | configure | doctor | client | bench | top | transcript | profile
+                           the tools in ruby_kit/ (docs/utilities.md)
 
 Models folder: --models-dir, else $RUBY_MODELS, else /models (in the image), else ~/models.
 Docs: docs/models.md.
@@ -963,8 +965,8 @@ def main(argv=None):
         sys.stdout.reconfigure(line_buffering=True)   # keep the plan and the progress lines in order in a log
     except (AttributeError, ValueError):
         pass
-    ap = argparse.ArgumentParser(prog="ruby", description="Ruby model management: pull, list, add, remove, serve")
-    sub = ap.add_subparsers(dest="cmd")
+    ap = argparse.ArgumentParser(prog="ruby", description="Ruby: models (pull, list, add, remove, serve) and tools")
+    sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
 
     def common(p):
         p.add_argument("--models-dir", help="models folder (default $RUBY_MODELS, /models, ~/models)")
@@ -1011,6 +1013,14 @@ def main(argv=None):
     p.add_argument("--idle-unload", type=float, default=float(os.environ.get("RUBY_IDLE_UNLOAD_MIN", "0")),
                    help="unload a model idle this many minutes (default 0: only when the VRAM is needed)")
     p.add_argument("--server-bin", default=os.environ.get("RUBY_SERVER_BIN", "g9-server"))
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    try:                                              # the tools (docs/utilities.md); the commands above work without them
+        import ruby_kit
+        ruby_kit.add_commands(sub, common)
+    except ImportError as e:
+        ruby_kit = None
+        ap.epilog = "inspect, configure, doctor and the other tools are not installed (%s)" % e
     a = ap.parse_args(argv)
     if a.cmd == "pull":
         return cmd_pull(a)
@@ -1021,9 +1031,10 @@ def main(argv=None):
     if a.cmd == "remove":
         return cmd_remove(a)
     if a.cmd == "serve":
-        sys.path.insert(0, HERE)
         import ruby_router
         return ruby_router.serve(a)
+    if a.cmd:
+        return ruby_kit.run(a, sys.modules[__name__])
     ap.print_help()
     return 0
 
