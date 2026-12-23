@@ -1,10 +1,19 @@
 // Diagnostic forward for muse-glimmer on Ruby's own g9core/HIP path. This is NOT a runtime: g9-gen, g9-server and
 // g9-info keep refusing a Muse file ("metadata parsed, no runtime wired"), nothing here is reachable from generation,
-// and the only entry point is tools/g9-muse-diag. It runs the first rungs of the parity ladder - the Q3_K embedding row
-// decode and the unweighted embedding RMSNorm, then block 0's pre-attention norm and its four IQ2_S projections
-// (q, k, v, gate) - and writes every stage's rows keyed by absolute position and sequence id, so a stage can be matched
-// against the pinned reference's capture by operation and inputs rather than by a name either side invented.
-// It also states which device it ran on (PCI bus id) and which kernel path each matrix actually took.
+// and the only entry point is tools/g9-muse-diag. It runs the parity ladder - the Q3_K embedding row
+// decode and the unweighted embedding RMSNorm, then all of block 0: its pre-attention norm and four IQ2_S projections
+// (q, k, v, gate), the 128-wide weighted Q/K norms, rotary where the sliding-window pattern asks for it, causal
+// attention with the output gate applied before the output projection, the post-attention norm and residual, the
+// normalized SwiGLU, and the post-FFN norm and residual - and writes every stage's rows keyed by absolute position and
+// sequence id, so a stage can be matched against the pinned reference's capture by operation and inputs rather than by
+// a name either side invented. The block itself is muse_block.hip, indexed by layer, so a later rung runs block 3
+// through the same code with rotary off and full attention, and the full-depth route runs all 52 blocks of the verified
+// model through that same loop - 39 windowed blocks that rotate and 13 full-attention blocks that do not - and then the
+// head: the weighted final norm, the untied projection to n_vocab, the metadata logit scale and the tanh softcap. Which
+// of the three depths runs is `n_blocks`, and no route has its own copy of the block arithmetic.
+// It also states which device it ran on (PCI bus id) and which kernel path each matrix actually took. The full-depth
+// route computes a logits row for every position, which is a measurement: it does not wire a Muse runtime, g9-gen,
+// g9-server and g9-info still refuse a Muse file, and nothing here is reachable from generation.
 #pragma once
 #include <string>
 #include <vector>
@@ -34,18 +43,113 @@ struct DiagMatrix {
     bool int8_path = false;   // the prefill runs on quantised activations
 };
 
+// The full-depth route's block count. Named instead of spelled at the call site, and checked against the selected
+// file's own block_count before anything is uploaded: "run every block, then produce logits" is written for this
+// verified model, so a file of another depth must be refused rather than silently run shorter and reported as logits.
+const int MUSE_BLOCKS_FULL = 52;
+
 struct DiagReport {
     int device_index = -1;
     std::string device_name, device_bdf, device_arch, device_target, matrix_units;
     int tokens = 0;
+    // What the file's own pattern says about the blocks the run executed, counted from `is_swa` rather than asserted:
+    // how many blocks rotate in the sliding-window class and how many are full-attention NoPE. Stated for the
+    // full-depth route, where the 39/13 split is part of what "all 52 layers" means. Empty on the shorter routes,
+    // whose per-block lines already carry the same fact block by block.
+    std::string pattern;
+    // One line per block actually run, stating the branch that block took and where its residual came from:
+    // rope applied or not, windowed or full attention, and the name of the tensor that served as both its
+    // input and its residual addend. This is the run's own statement of the block chain - which block read
+    // which block - so a four-block table can be read without re-deriving the pattern from a layer number.
+    std::vector<std::string> blocks;
     std::vector<StageRow> stages;
     std::vector<DiagMatrix> matrices;
+    // The logits tail, present only on the full-depth route. `logit_rows` holds one line per position in exactly the
+    // reference driver's own row format (`<pos> top1=<id> bits=<f32 bits of the top value> margin=<top1 - top2>
+    // rowhash=<fnv64 of the row's bytes>`), so the native table and the CPU table diff line against line without a
+    // converter and without grading anything by a single whole-run hash. `logits_file` is every position's row as raw
+    // f32, `[T][n_vocab]`, and `logits_note` states the extents, the finite count and the byte arithmetic that was
+    // checked before the file was opened.
+    std::vector<std::string> logit_rows;
+    // The last position of `logit_rows`, ranked five deep in the same `rank= id= bits= margin_from_top1=` form
+    // `decode_top5` uses, so the two passes' final rows can be read against each other five deep rather than only by
+    // their top-1. Computed from the capped values the run wrote, from no other source.
+    std::vector<std::string> logit_top5;
+    // `logits_precap_file` is the same [T][n_vocab] extent BEFORE both the metadata logit scale and the tanh cap: the
+    // head projection's own output, which is muse-glimmer.cpp:173, while the scale is :174 and the cap :176-180. (The
+    // first version of this comment said it was taken after the scale, which is what the code does NOT do: the file's
+    // row says `logit_scale=not-yet-applied,softcap=not-yet-applied`, and a header that contradicts the row it
+    // describes is worse than no header, because the row is what a comparison is written against.) It is kept because
+    // the cap is a contraction (d/dx cap*tanh(x/cap) = sech^2(x/cap) <= 1): with only the capped values a
+    // head-projection error and a cap that is hiding one look the same, and at depth that is the difference between a
+    // fixable divergence and a run to discard. `logits_last_file` isolates position T-1 so it can be put against a
+    // single reference row without slicing.
+    std::string logits_file, logits_precap_file, logits_last_file, logits_fingerprint, logits_note;
+    long long logits_bytes = 0;
+
+    // ---- a bounded greedy loop through retained state (opt-in: muse_diagnostic's `decode_count`) ----------------
+    // The prefill above can leave each layer's K and V on the card instead of throwing them away with the call. When
+    // it does, this second pass runs a fixed number of single-token steps: step 1 feeds the token id whose logit was
+    // largest in the prefill's last row, and every later step feeds the id THIS pass' previous step ranked first -
+    // each at the next absolute position, reading the retained rows as its prefix, recomputing nothing that is
+    // already there. The count is stated before the run and the loop stops by itself; this is a measurement, not a
+    // sampler. Everything below is that pass' own measurement, kept in its own fields so the prefill stage table,
+    // logits table and notes that a comparison is already written against stay byte for byte what they were.
+    bool decode_ran = false;
+    int decode_steps = 0;          // cached steps actually run; 1 is the route the single-step option runs
+    int32_t decode_pos = -1;       // absolute position of the LAST step's token: tokens + decode_steps - 1
+    int32_t decode_token = -1;     // the id fed into the last step (the previous step's own top-1; the prefill's at step 1)
+    std::string decode_logits_file, decode_precap_file, decode_result_norm_file, decode_kv_tsv;
+    // The FIRST step's logits pair and final norm, kept separately and only when more than one step ran (their rows
+    // carry the `-dec1` suffix), so the first cached step of a multi-step run can be put against a single-step run's
+    // `-dec` bytes: cache capacity is a number a step never reads, and whether that is invisible in the step's own
+    // logits is exactly what that comparison settles. Empty when one step ran - then the `-dec` files ARE step 1's.
+    std::string decode_first_logits_file, decode_first_precap_file, decode_first_result_norm_file;
+    // `decode_logit_rows` holds one row per step in exactly the format `logit_rows` uses, keyed by that step's OWN
+    // absolute position, so a next-token comparison reads them the same way. `decode_top5` ranks the LAST step's row
+    // five deep (`rank=<n> id=<vocab id> bits=<f32 bits> margin_from_top1=<top1 - this>`), because a next token that
+    // differs is only interpretable against how far behind the runner-up actually was.
+    std::vector<std::string> decode_logit_rows, decode_top5;
+    // The loop's ordered result as one table without a vocabulary dump per step: one line per step in
+    // `decode_trace` (`step pos fed_id next_id margin` header included when written), and the file it goes to. The
+    // K fed ids, one per line, also land in `decode_generated_ids_file`: the ids a later full recomputation of the
+    // SAME sequence must feed are read from that file, never copied out of a log by hand.
+    std::vector<std::string> decode_trace;
+    std::string decode_trace_file, decode_generated_ids_file;
+    // The steps' own block lines, kept OUT of `blocks`: that vector is the prefill chain's, its length is the block
+    // count a reader counts, and the accepted 52-line table is what comparisons were written against. It carries the
+    // LAST step's lines - every step ran the same block sequence, decode_note says so - in the same format, because
+    // it is the same function, so the two lists can be read line against line.
+    std::vector<std::string> decode_blocks;
+    std::string decode_note, kv_note;
+    // The retained cache's own size and per-layer table, so "it read what prefill wrote" is a checked statement about
+    // named bytes rather than an inference from a passing exit code.
+    long long kv_bytes = 0;
 };
 
 // Runs the diagnostic over `tokens` at absolute positions 0 .. n-1 for sequence id 0, writing stage values and a
-// ruby_stages.tsv under out_dir. Throws if the file is not muse-glimmer, if a stage cannot be produced, or if any
-// write does not land in full - a partial stage file is a failure, never a smaller success.
+// ruby_stages.tsv under out_dir. `n_blocks` selects how far the prefill runs: 1 (the default) is the accepted
+// one-block bring-up, blocks 0 only; 4 runs blocks 0, 1, 2 and 3 in series, each block reading the previous block's
+// device-residual output; MUSE_BLOCKS_FULL runs every block of a file that declares exactly that many and then the
+// logits tail - final weighted RMS norm at the metadata epsilon, the untied projection to n_vocab, the metadata logit
+// scale, then the configured tanh softcap on the scaled values. Any other value is refused rather than rounded. On the
+// full-depth route only the chain's own `l_out` rows on a checkpoint grid keep their bytes; every other block stage is
+// recorded as a row with no file, because 52 blocks of per-stage values would add size and a PCIe transfer without
+// adding anything a row does not already state. Throws if the file is not muse-glimmer, if a stage cannot be produced,
+// if the pattern does not match what the requested route claims, or if any write does not land in full - a partial
+// stage file is a failure, never a smaller success.
+// `decode_count` > 0 asks for a bounded greedy pass after the logits: keep each block's K and V on the card (they are
+// the same f16 rows attention already read, so retaining them changes no arithmetic), then run exactly that many
+// single-token steps. Step 1 feeds the id this run's own logits rank first at position `tokens` - 1; every later step
+// feeds the id the previous step ranked first, at absolute position `tokens` + k - 1. Each step reads its layer's
+// retained rows from row zero and appends only its own row. A count of 1 is exactly the single-step route that was
+// measured first - same names, same files, same checks. It requires the full-depth route, because without logits
+// there is no first greedy token to feed in, and a count that would put a windowed block past its window, or the
+// position sum past an integer, is refused before the KV is sized or a byte is allocated. The pass reports through
+// the `decode_*` fields; its rows carry a `-dec` (last step), `-dec1` (first step, only when the count exceeds one)
+// or `-dec<k>` (middle steps, rows recorded, values not written) name suffix, so the prefill tables above it are
+// untouched: two passes, one table, no ambiguous row name and no overwritten stage file.
 DiagReport muse_diagnostic(const std::string & model_path, const std::vector<int32_t> & tokens,
-                           const std::string & out_dir);
+                           const std::string & out_dir, int n_blocks = 1, int decode_count = 0);
 
 } // namespace g9

@@ -1,8 +1,11 @@
 #include "muse_diag.h"
 
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -15,6 +18,7 @@
 #include "gemm.h"
 #include "gguf_file.h"
 #include "model.h"
+#include "muse_block.h"
 
 namespace g9 {
 
@@ -66,10 +70,28 @@ __global__ void __launch_bounds__(256) k_m_rmsnorm(const float * __restrict__ x,
     for (int i = threadIdx.x; i < n; i += 256) yr[i] = scale * xr[i] * w[i];
 }
 
+// y = cap * tanh(x * scale * (1/cap)) - the head's two transforms, in the order the pinned reference applies them:
+// ggml_scale(cur, f_logit_scale) at muse-glimmer.cpp:174, then the three-node softcap at :176-180 whose first node is
+// ggml_scale(cur, 1.0f / f_final_logit_softcapping). The four float roundings stay separate and no addition appears
+// anywhere, so no multiply-add contraction can fold them into fewer roundings than the reference performs. inv_cap is
+// the host-side 1.0f/cap, the same expression the reference evaluates, because 1/20 is not exact in binary and
+// dividing by 20.0f is not the same arithmetic as multiplying by its rounded reciprocal - nor is it better here.
+// The guard mirrors the reference's own test - `if (hparams.f_final_logit_softcapping)` at :177 - which is
+// truthiness, not positivity, so a negative cap applies the cap here exactly as it would there. cap == 0 means the
+// file configures no cap at all (config.cpp accepts 0.0) and only the scale runs; the stage row
+// states which of the two applied, so the arithmetic a comparison assumes is the arithmetic that ran.
+__global__ void __launch_bounds__(256) k_m_logit_scale_cap(const float * __restrict__ x, float * __restrict__ y,
+                                                          long long n, float scale, float inv_cap, float cap) {
+    const long long i = (long long) blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    float v = x[i] * scale;
+    if (cap != 0.0f) { v = v * inv_cap; v = tanhf(v); v = v * cap; }
+    y[i] = v;
+}
+
 static void ck(hipError_t e, const char * what) {
     if (e != hipSuccess) throw std::runtime_error(std::string("muse-diag: ") + what + ": " + hipGetErrorString(e));
 }
-
 static unsigned long long fnv64(const void * p, size_t n) {
     unsigned long long h = 1469598103934665603ull;      // FNV-1a 64, the same binding the reference capture uses
     const unsigned char * b = (const unsigned char *) p;
@@ -88,10 +110,401 @@ static void write_stage(const std::string & path, const float * host, size_t n) 
                                  ", close " + std::to_string(f2) + ")");
 }
 
+// A text sibling of write_stage, for the tables this run reports alongside the arrays. It is as strict about a
+// short write as the array writer: a truncated table would be read as a complete one, and the whole point of these
+// tables is that a reader can check a claim in them without running anything.
+static void write_text(const std::string & path, const std::string & text) {
+    FILE * f = fopen(path.c_str(), "wb");
+    if (!f) throw std::runtime_error("muse-diag: cannot open " + path + " for writing");
+    const size_t w = fwrite(text.data(), 1, text.size(), f);
+    const int f1 = fflush(f), f2 = fclose(f);
+    if (w != text.size() || f1 != 0 || f2 != 0)
+        throw std::runtime_error("muse-diag: text write incomplete for " + path + ": " + std::to_string(w) +
+                                 " of " + std::to_string(text.size()) + " bytes (flush " + std::to_string(f1) +
+                                 ", close " + std::to_string(f2) + ")");
+}
+
+// blk.<n>.<tail> -> n, and -1 for anything that is not a block tensor. Which blocks a run uploads is decided from a
+// tensor name because Weights::load takes predicates rather than a layer list, and "which blocks does this run
+// touch" is precisely the difference between the one-block route and the four-block one. Names that are not of that
+// form - "blk.", "blk.0a.x", a bare "blk" - return -1 and are treated as out of range, never as block 0.
+static int blk_layer(const std::string & n) {
+    if (n.rfind("blk.", 0) != 0) return -1;
+    size_t i = 4;
+    while (i < n.size() && n[i] >= '0' && n[i] <= '9') ++i;
+    if (i == 4 || i >= n.size() || n[i] != '.') return -1;      // no digits, or digits not closed by a dot
+    const long v = std::strtol(n.c_str() + 4, nullptr, 10);
+    return v > 2147483647L ? -1 : (int) v;
+}
+
+// What the selected file's own pattern says about the blocks about to run, checked before a single launch. The
+// multi-block route is scoped as blocks 0, 1, 2 windowed with rotary and block 3 full attention without it; if the
+// file's pattern disagrees, the run refuses and quotes what it found. A block-3 comparison written against NoPE
+// bytes is worthless if the block that ran rotated, and a refusal that names the layer is cheaper than a table of
+// numbers nobody can interpret. One block has nothing to claim here beyond what muse_block.hip already enforces per
+// block, so a one-block run is not constrained by this.
+//
+// The full-depth route is the same rule over more blocks, which is exactly why the check matters more there: over
+// 52 layers it turns "this model has 39 rotary windowed blocks and 13 full-attention NoPE blocks" from an assumption
+// into a fact the run verified, and a trunk that rotated a NoPE block at layer 39 would otherwise be reported as
+// fifty-two blocks of logits. Since 52 is a multiple of 4, the route's last block is one of the NoPE ones, which is
+// also the block whose output feeds the head.
+//
+// is_rope(i) IS is_swa(i) for this architecture - config.h records the windowed blocks as the RoPE blocks - so one
+// array decides both, and testing them as two independent conditions would be a check that cannot fail.
+static void expect_pattern(const MuseConfig & c, int n_blocks) {
+    if (n_blocks <= 1) return;
+    if ((size_t) n_blocks > c.is_swa.size())
+        throw std::runtime_error("muse-diag: the file carries " + std::to_string(c.is_swa.size()) +
+                                 " sliding-window pattern entries but " + std::to_string(n_blocks) +
+                                 " blocks were asked for");
+    for (int L = 0; L < n_blocks; ++L) {
+        const bool windowed = c.is_swa[L];
+        const bool want_windowed = (L % 4) != 3;      // the pattern this file type repeats: 1,1,1,0
+        if (windowed == want_windowed) continue;
+        throw std::runtime_error("muse-diag: block " + std::to_string(L) + " is windowed=" +
+                                 (windowed ? "yes" : "no") + " and rope=" + (c.is_rope(L) ? "yes" : "no") +
+                                 " in this file's pattern, but every multi-block route here is written for the"
+                                 " pattern this file type repeats - blocks where (L%4)!=3 windowed with rope and"
+                                 " blocks where (L%4)==3 full attention without rope, which over blocks 0-3 is"
+                                 " exactly 0-2 then 3; refusing to produce bytes for a different pattern than the"
+                                 " one the comparison names");
+    }
+}
+
+// A block's own account of the branch it took and of the tensor it read, recorded AFTER it ran, so the statement
+// describes what executed rather than what was asked for. `input` is a stage row's name - embd_norm for block 0,
+// then the previous block's l_out-<n> - which is what turns the run into a readable chain instead of a loop the
+// reader has to unroll. The window and mask facts are deliberately NOT repeated here: the attention row already
+// carries them, and two places stating the same fact in two words is how a contradiction gets written.
+static std::string block_fact(int layer, const MuseConfig & c, const std::string & input) {
+    const bool windowed = (size_t) layer < c.is_swa.size() && c.is_swa[layer];
+    return "block " + std::to_string(layer) + ": rope=" + (c.is_rope(layer) ? "yes" : "no") +
+           ",attention=" + (windowed ? "windowed-class-block" : "full-attention-block") +
+           ",pattern=is_swa=" + (windowed ? "yes" : "no") + ",so-is_rope=" + (windowed ? "yes" : "no") +
+           ",weights=blk." + std::to_string(layer) + ".*" +
+           ",input=" + input + ",residual=" + input +
+           ",window_and_mask_facts_are_in_the_attention_row=yes";
+}
+
+namespace {
+
+// The block runner in muse_block.hip reports each stage it produces through this, and it records a
+// stage exactly the way the rungs above do: one read of the device values, one FNV-1a over those
+// bytes, one stage file, one row pushed onto the report. Files are numbered from how many rows
+// already exist, so the accepted 01..07 keep their names and their bytes and the block's own stages
+// continue the sequence. The row template carries the sequence id and the position range, which is
+// what makes a new row joinable to the reference capture by operation and inputs rather than by a
+// name either side invented.
+struct DiagStageReporter : MuseStageReporter {
+    DiagReport & R;
+    const std::string & out_dir;
+    hipStream_t st;
+    StageRow base;
+    std::vector<float> host;
+
+    DiagStageReporter(DiagReport & R, const std::string & out_dir, hipStream_t st, const StageRow & base)
+        : R(R), out_dir(out_dir), st(st), base(base) {}
+
+    // Which stages this run copies back and writes to disk. The default is every one, which is what both accepted
+    // routes do and is why their stage bytes are comparable. The full-depth route restricts it to a checkpoint grid:
+    // 52 blocks x ~19 stages is close to a thousand stage files and about 2 GB of device-to-host copying, to produce
+    // bytes no comparison will read. Every stage still gets its row - what ran, on which inputs, at what extent - and
+    // the grid's rows carry the values that localise where a divergence begins. A row whose values stayed on the
+    // device says so where its file name would go, and carries NO hash: an all-zero fnv64 sitting next to a claimed
+    // file would be a fabricated observation, and a stage that was never read cannot have been hashed.
+    //
+    // The layer comes with the name because the grid is a statement about BLOCKS. Reading the block out of the name's
+    // characters tied it to one naming scheme: a second pass recorded in the same table names its rows `l_out-0-dec`,
+    // and a rule that parses `l_out-<digits>` out of that finds nothing and silently keeps nothing - a grid that
+    // quietly saves no files at all is the worst shape this can take, because the table still looks complete.
+    std::function<bool(const std::string & name, int layer)> save = [](const std::string &, int) { return true; };
+
+    void stage(const std::string & name, const char * op, int layer, const std::vector<int64_t> & ne,
+               const std::string & inputs, const float * dev, long long floats) override {
+        StageRow s = base;
+        s.name = name;
+        s.op = op;
+        s.layer = layer;
+        s.ne = ne;
+        s.inputs = inputs;
+        s.bytes = 4 * floats;
+        if (!save(name, layer)) {
+            s.file = "not-saved:values-stayed-on-device,and-fnv64-was-never-computed";
+            R.stages.push_back(s);
+            return;
+        }
+        host.resize((size_t) floats);
+        ck(hipMemcpyAsync(host.data(), (const void *) dev, (size_t) floats * sizeof(float), hipMemcpyDeviceToHost, st),
+           "read stage");
+        ck(hipStreamSynchronize(st), "read stage");
+        s.fnv64 = fnv64(host.data(), host.size() * sizeof(float));
+        const int n = (int) R.stages.size() + 1;
+        s.file = out_dir + "/" + std::string(n < 10 ? "0" : "") + std::to_string(n) + "_" + name + ".f32.bin";
+        write_stage(s.file, host.data(), host.size());
+        R.stages.push_back(s);
+    }
+};
+
+} // namespace
+
+// The checkpoint grid, stated once, because a prefill chain and a cached step recorded in the same run have to keep the
+// SAME blocks. Deciding the cached pass' grid from its own row names would either save a different set of blocks than
+// the prefill did - making a per-block comparison impossible - or, if the rule parsed `l_out-<digits>`, silently save
+// nothing at all for rows named `l_out-0-dec`. The rule itself is the accepted one: blocks 0-3, so a deep run can
+// still be put stage for stage against the accepted four-block bytes at identical names; then every eighth block; then
+// the last block before the head; plus the head's own final norm, which is where a tail bug first shows.
+static bool grid_saves(const std::string & name, int layer, int n_blocks) {
+    // The head's rows have no block of their own, so they are keyed by name. `result_norm` is a PREFIX here, not an
+    // exact name: a run that also records a cached step has a `result_norm-dec` row, and its 6656 floats are exactly
+    // what the cached-versus-recomputed check compares first, because they are the last thing before the head
+    // multiply. Anything else that reaches layer < 0 is not part of the grid and stays on the device.
+    if (layer < 0) return name.rfind("result_norm", 0) == 0;
+    if (name.rfind("l_out", 0) != 0) return false;
+    return layer < 4 || layer == n_blocks - 1 || (layer % 8) == 7;
+}
+
+// The logits head, and the ONLY place its arithmetic exists: weighted final RMS norm at the metadata epsilon, the
+// untied projection to n_vocab, the metadata logit scale, then the tanh softcap on the scaled values - in that order
+// and no further (muse-glimmer.cpp:168-169 for the norm, :173 for the projection, :174 for the scale, :176-180 for the
+// cap; no second scale, no shift, no re-normalisation). Both the prefill tail and the cached one-token step call this,
+// because a head written twice is a head that can disagree with itself, and a disagreement between two routes would be
+// indistinguishable from the divergence the run exists to measure.
+//
+// Row names and file paths come in as arguments rather than being chosen by a mode flag inside, so one stage table can
+// hold a prefill pass (`logits`) and a cached step (`logits-dec`) with no row name claimed twice and no stage file
+// overwritten by the second pass. `last_file` empty means "do not copy the final row out separately", which is the
+// right answer when the run IS one row: a second file of the same 202048 floats would be a duplicate, not evidence.
+struct HeadOut {
+    std::vector<float> lg;                // the capped logits, host, [T][n_vocab] row-major by position
+    long long floats = 0, bytes = 0;
+    int32_t last_top1 = -1;               // this head's own greedy choice at the last position, same rule as the rows
+    // The runner-up at the same position, and the margin between the two formed in double exactly the way the row's
+    // margin text forms it. A greedy loop's trace states how far ahead each step's choice was, and that is the same
+    // number the row already carries - read off here rather than re-derived by whoever formats the trace.
+    int32_t last_top2 = -1;
+    double last_margin = 0.0;
+    std::string note;                     // extents, finite count, cap state: the run's own statement of what it wrote
+    std::string fingerprint;              // whole-tensor observation, computed by the same rule for both routes
+    std::vector<std::string> rows;        // driver-format row per position, keyed by absolute position pos_base + p
+    std::vector<std::string> top5;        // the last position ranked five deep
+};
+
+static HeadOut run_head(DiagReport & R, DiagStageReporter & rep, Gemm & gemm, Weights & w, const GGUFFile & f,
+                        const MuseConfig & c, const DevBuf & hidden, int T, int pos_base,
+                        const std::string & trunk_name, const std::string & sfx, const std::string & precap_file,
+                        const std::string & cap_file, const std::string & last_file, hipStream_t st) {
+    HeadOut ho;
+    const int E = c.n_embd, V = c.n_vocab;
+    const long long lfloats = (long long) T * (long long) V;
+    const long long lbytes = lfloats * (long long) sizeof(float);
+    ho.floats = lfloats;
+    ho.bytes = lbytes;
+    {
+        // The extents are settled before a byte is allocated or a file opened, because the file's length IS the claim
+        // a comparison is written against: T rows of n_vocab floats, 96 x 202048 x 4 = 77,586,432 bytes on the prefill
+        // route. If that arithmetic, the allocation or the write disagrees, the run says so rather than writing a
+        // shorter file and calling it the logits.
+        const long long per_row = (long long) V * (long long) sizeof(float);
+        if (per_row / (long long) sizeof(float) != V || lbytes / per_row != T)
+            throw std::runtime_error("muse-diag: logits byte arithmetic does not hold: " + std::to_string(T) +
+                                     " positions x " + std::to_string(V) + " vocabulary");
+        ho.note = "logits extents: " + std::to_string(T) + " positions x " + std::to_string(V) +
+                  " vocabulary, f32, row-major by position = " + std::to_string(lfloats) + " floats = " +
+                  std::to_string(lbytes) + " bytes";
+    }
+
+    const float * onorm = w.vec("output_norm.weight");
+    if (!onorm)
+        throw std::runtime_error("muse-diag: output_norm.weight was selected for upload but is not present as an"
+                                 " fp32 array; the final norm is weighted and refuses to run as an unweighted one");
+    DevBuf rnorm;
+    rnorm.alloc((size_t) T * E * 4);
+    k_m_rmsnorm<<<T, 256, 0, st>>>(hidden.as<float>(), onorm, rnorm.as<float>(), E, c.eps);
+    ck(hipGetLastError(), "result_norm launch");
+    ck(hipStreamSynchronize(st), "result_norm");
+    rep.stage("result_norm" + sfx, "RMS_NORM", -1, { E, T, 1, 1 },
+              trunk_name + ",output_norm.weight,eps=" + std::to_string(c.eps) +
+                  ",weighted,reference-cb-name=result_norm(muse-glimmer.cpp:168-169)",
+              rnorm.as<float>(), (long long) T * E);
+
+    const DevMat * head = w.find_mat("output.weight");
+    if (!head) throw std::runtime_error("muse-diag: output.weight was selected for upload but is not on the card");
+    DevBuf precap, capped;
+    precap.alloc((size_t) lbytes);
+    capped.alloc((size_t) lbytes);
+    gemm.run(*head, rnorm.as<float>(), E, precap.as<float>(), V, T);
+    ck(hipStreamSynchronize(st), "lm_head multiply");
+
+    // One bounded host buffer serves both the pre-cap and post-cap reads, so the tail's host footprint is the size of
+    // the result rather than twice it.
+    ho.lg.resize((size_t) lfloats);
+    float * lg = ho.lg.data();
+    const TensorInfo * oti = f.find("output.weight");
+    const std::string head_type = oti ? ggml_type_name(oti->type) : "unknown";
+    auto tail_stage = [&](const char * name, const char * op, const std::string & inputs, const float * dev,
+                          const std::string & path) {
+        ck(hipMemcpyAsync(lg, (const void *) dev, (size_t) lbytes, hipMemcpyDeviceToHost, st), name);
+        ck(hipStreamSynchronize(st), name);
+        StageRow s = rep.base;
+        s.name = name;
+        s.op = op;
+        s.ne = { V, T, 1, 1 };
+        s.inputs = inputs;
+        s.bytes = lbytes;
+        s.fnv64 = fnv64(lg, (size_t) lfloats * sizeof(float));
+        // An empty path means this head ran as a MIDDLE step of a greedy loop: the values were read back because the
+        // next step's input is this head's argmax, but they are not a kept output, so no file is written and the row
+        // says exactly that. The fnv64 stays - it was computed over the real bytes, unlike the grid's non-saved rows
+        // whose values were never read at all - and it fingerprints a step whose values a comparison does not open.
+        if (path.empty()) {
+            s.file = "not-saved:middle-greedy-step,values-read-back-for-the-next-token,and-fnv64-above-is-computed";
+        } else {
+            s.file = path;
+            write_stage(path, lg, (size_t) lfloats);
+        }
+        R.stages.push_back(s);
+    };
+    tail_stage(("logits_precap" + sfx).c_str(), "MULMAT",
+               ("result_norm" + sfx + ",output.weight(" + head_type + "),logit_scale=not-yet-applied,"
+                "softcap=not-yet-applied,reference-cb-name=before-muse-glimmer.cpp:174").c_str(),
+               precap.as<float>(), precap_file);
+
+    const float cap = c.softcap;
+    const float inv_cap = cap != 0.0f ? 1.0f / cap : 0.0f;
+    const unsigned cap_grid = (unsigned) ((lfloats + 255) / 256);
+    k_m_logit_scale_cap<<<cap_grid, 256, 0, st>>>(precap.as<float>(), capped.as<float>(), lfloats, c.logit_scale,
+                                                  inv_cap, cap);
+    ck(hipGetLastError(), "logit scale and softcap launch");
+    ck(hipStreamSynchronize(st), "logit scale and softcap");
+
+    // Read the capped values back and inspect them BEFORE the comparison files are written: a run that produced a
+    // non-finite logit has no logits to compare, and stopping here leaves the pre-cap file as the evidence of where
+    // it went wrong instead of a table of NaNs with a passing exit code.
+    ck(hipMemcpyAsync(lg, (const void *) capped.p, (size_t) lbytes, hipMemcpyDeviceToHost, st), "read logits");
+    ck(hipStreamSynchronize(st), "read logits");
+    long long nonfinite = 0, first_bad = -1;
+    for (long long i = 0; i < lfloats; ++i) {
+        if (std::isfinite(lg[(size_t) i])) continue;
+        if (nonfinite == 0) first_bad = i;
+        ++nonfinite;
+    }
+    if (nonfinite != 0) {
+        ho.note += ", finite values " + std::to_string(lfloats - nonfinite) + " of " + std::to_string(lfloats) +
+                   ", first non-finite at flat index " + std::to_string(first_bad) + " (position " +
+                   std::to_string(pos_base + first_bad / V) + ", vocabulary id " + std::to_string(first_bad % V) + ")";
+        throw std::runtime_error("muse-diag: " + ho.note);
+    }
+
+    tail_stage(("logits" + sfx).c_str(), "SCALE_SOFTCAP",
+               ("logits_precap" + sfx + ",op-label-is-local-diagnostic=yes,realised=SCALE(logit_scale)"
+                "-then-softcap(muse-glimmer.cpp:174-180),logit_scale=" + std::to_string(c.logit_scale) +
+                ",softcap=" + std::to_string(cap) +
+                ",softcap-applied=" + (cap != 0.0f ? "yes" : "no,file-configures-zero-cap") +
+                ",bounds-final-values-after-scaling=yes").c_str(),
+               capped.as<float>(), cap_file);
+
+    // The last position's row on its own, named by the position it holds: it is the row a next-token comparison
+    // actually uses, and slicing it out of a 74 MiB file invites an off-by-one in the comparison itself.
+    if (!last_file.empty()) {
+        write_stage(last_file, lg + (size_t) (T - 1) * V, (size_t) V);
+    }
+
+    // Per-position top-1 and margin, in the reference driver's own row format and derived the same way it derives them
+    // (strict > so the lowest index wins a tie, second place scanned over the whole row excluding the top, the margin
+    // formed in double from the two f32 values). The whole-tensor fingerprint is recorded because the reference prints
+    // one and a reader will ask, but the row table is the comparison: agreement is top-1 identity with the margin
+    // stated at each disagreement, and a whole-run hash that differs says nothing about which position moved.
+    unsigned long long fp = 0;
+    for (int p = 0; p < T; ++p) {
+        const float * r = lg + (size_t) p * V;
+        int best = 0, second = -1;
+        for (int i = 1; i < V; ++i) {
+            if (r[i] > r[best]) best = i;
+        }
+        for (int i = 0; i < V; ++i) {
+            if (i != best && (second < 0 || r[i] > r[second])) second = i;
+        }
+        unsigned int bits = 0;
+        std::memcpy(&bits, &r[best], sizeof bits);
+        char line[192];
+        std::snprintf(line, sizeof line, "%d top1=%d bits=%08x margin=%.9g rowhash=%016llx", pos_base + p, best, bits,
+                      (double) r[best] - (double) r[second], fnv64(r, (size_t) V * sizeof(float)));
+        ho.rows.push_back(line);
+        fp = fnv64(r, (size_t) V * sizeof(float)) ^ (fp * 31 + (unsigned long long) (pos_base + p));
+        if (p == T - 1) {
+            ho.last_top1 = (int32_t) best;
+            ho.last_top2 = (int32_t) second;
+            ho.last_margin = (double) r[best] - (double) r[second];
+        }
+    }
+    {
+        char hex[24];
+        std::snprintf(hex, sizeof hex, "%016llx", fp);
+        ho.fingerprint = hex;
+    }
+
+    // The last row ranked five deep, with each rank's distance from the top in the same double arithmetic the margin
+    // uses. A next token that differs from another run's is only interpretable against how far behind the runner-up
+    // actually was: "the two runs disagree" and "the two runs disagree about a near-tie 0.0002 apart" are different
+    // findings, and the row's own margin gives only the first two places.
+    {
+        const float * r = lg + (size_t) (T - 1) * V;
+        std::vector<char> taken((size_t) V, 0);
+        for (int rank = 1; rank <= 5 && rank <= V; ++rank) {
+            int pick = -1;
+            for (int i = 0; i < V; ++i) {
+                if (taken[(size_t) i]) continue;
+                if (pick < 0 || r[i] > r[pick]) pick = i;      // strict >: lowest index wins a tie, as the rows do
+            }
+            if (pick < 0) break;
+            taken[(size_t) pick] = 1;
+            unsigned int bits = 0;
+            std::memcpy(&bits, &r[pick], sizeof bits);
+            char line[128];
+            std::snprintf(line, sizeof line, "rank=%d id=%d bits=%08x margin_from_top1=%.9g", rank, pick, bits,
+                          (double) r[ho.last_top1 >= 0 ? ho.last_top1 : pick] - (double) r[pick]);
+            ho.top5.push_back(line);
+        }
+    }
+
+    ho.note += ", finite values " + std::to_string(lfloats) + " of " + std::to_string(lfloats) +
+               ", non-finite 0; logit_scale " + std::to_string(c.logit_scale) + ", softcap " +
+               std::to_string(cap) + (cap != 0.0f ? " applied after scaling" : " not applied");
+    if (!last_file.empty()) {
+        ho.note += "; last position " + std::to_string(pos_base + T - 1) + " also isolated in " + last_file;
+    } else {
+        ho.note += "; this pass ran one position, so the capped file is that position's row";
+    }
+    ho.note += "; whole-run fingerprint is an observation, not a grade";
+    return ho;
+}
+
+// True when a stage row's name ends in a cached-step suffix: exactly `-dec`, or `-dec` followed by digits and
+// nothing else (`-dec1`, `-dec14`). The loop names its steps that way, and the post-loop checks - one-token extents,
+// and which final-norm rows have files - must see every step's rows and no others. A prefix test would miss `-dec1`
+// and a substring test would let a name like `-decode` in, so the shape is matched exactly once, here.
+static bool is_cached_step_row(const std::string & name) {
+    const size_t i = name.rfind("-dec");
+    if (i == std::string::npos) return false;
+    for (size_t j = i + 4; j < name.size(); ++j)
+        if (name[j] < '0' || name[j] > '9') return false;
+    return true;
+}
+
 DiagReport muse_diagnostic(const std::string & model_path, const std::vector<int32_t> & tokens,
-                           const std::string & out_dir) {
+                           const std::string & out_dir, int n_blocks, int decode_count) {
     DiagReport R;
     if (tokens.empty()) throw std::runtime_error("muse-diag: no tokens to run");
+    // Three routes exist and all three are named here, because a value in between would silently run a chain nobody
+    // has reviewed: 1 is the accepted block-0 bring-up whose rung bytes are evidence, 4 is the short prefill through
+    // blocks 0, 1, 2 and 3 (the first block whose attention class is different), and MUSE_BLOCKS_FULL is the full
+    // depth of the verified model, which is also the only route that reaches the logits head. Anything else is
+    // refused with the values that do work, not rounded to the nearest one.
+    if (n_blocks != 1 && n_blocks != 4 && n_blocks != MUSE_BLOCKS_FULL)
+        throw std::runtime_error("muse-diag: n_blocks must be 1 (block 0 only, the accepted bring-up), 4 (blocks 0-3"
+                                 " in series) or " + std::to_string(MUSE_BLOCKS_FULL) + " (every block of a file that"
+                                 " declares that many, then the logits head); got " + std::to_string(n_blocks));
 
     GGUFFile f;
     f.open(model_path);
@@ -105,6 +518,82 @@ DiagReport muse_diagnostic(const std::string & model_path, const std::vector<int
         if (t < 0 || t >= c.n_vocab)
             throw std::runtime_error("muse-diag: token id " + std::to_string(t) + " is outside the vocabulary " +
                                      std::to_string(c.n_vocab));
+    // The pattern claim is checked here, before the device record, the stream, a single weight upload or a single
+    // launch. If this file's blocks are not the blocks the route is written for, the cheapest honest outcome is a
+    // run that stops immediately and quotes the pattern, not one that writes stage files for the wrong blocks.
+    expect_pattern(c, n_blocks);
+
+    // The full-depth route is written for one specific model depth, and the file itself decides whether it is that
+    // model: `n_layer` comes from block_count and config.cpp already refused a block_count that disagrees with the
+    // stored tensor blocks. A shallower file must be refused here, before an upload or a launch, rather than run to
+    // its end and reported as "the logits of the 52-layer model". The head tensors are named and shaped here for the
+    // same reason: the tail multiplies output.weight and weights its final norm by output_norm.weight, so a file
+    // without either, or with a head that is not [n_embd x n_vocab], cannot produce a comparison against the
+    // reference's logits table at all. Everything the shorter routes need was already enough for them; this route
+    // states its own requirements instead of inheriting theirs.
+    const bool full = (n_blocks == MUSE_BLOCKS_FULL);
+    // The cached pass needs a first greedy token, and only the route that reaches the logits has one. Asked for on a
+    // shorter route the honest answer is a refusal naming what is missing: those routes stop before the head, so
+    // "the token this run would take next" does not exist yet, and inventing an input from a hidden state would be a
+    // different experiment from the one this option says it runs.
+    if (decode_count != 0 && !full)
+        throw std::runtime_error("muse-diag: the cached greedy pass was asked for on a route that never reaches the"
+                                 " logits head, so there is no first greedy token to feed in; it requires --blocks " +
+                                 std::to_string(MUSE_BLOCKS_FULL));
+    // A count is a count, not a mode flag: 0 means the pass does not run (the caller should not have set it), and a
+    // negative one would size the cache below the prefill and turn every later row count into a coincidence. The
+    // refusal is cheap, says which, and runs before the device record like everything else in this preamble.
+    if (decode_count < 0)
+        throw std::runtime_error("muse-diag: the cached-step count is " + std::to_string(decode_count) +
+                                 "; the option runs a positive number of single-token steps or it does not run");
+    if (full) {
+        if (c.n_layer != MUSE_BLOCKS_FULL)
+            throw std::runtime_error("muse-diag: the full-depth route runs " + std::to_string(MUSE_BLOCKS_FULL) +
+                                     " blocks and this file declares " + std::to_string(c.n_layer) +
+                                     "; refusing to call a shorter run full-depth logits");
+        const TensorInfo * ow = f.find("output.weight");
+        if (!ow)
+            throw std::runtime_error("muse-diag: the full-depth route needs the untied head tensor output.weight and"
+                                     " this file has none (a tied-embedding head would have to be dequantised on the"
+                                     " host, which is a different run than the one this route is written for)");
+        if (ow->n_dims < 2 || ow->ne[0] != c.n_embd || ow->ne[1] != c.n_vocab)
+            throw std::runtime_error("muse-diag: output.weight must be [n_embd x n_vocab] = [" +
+                                     std::to_string(c.n_embd) + ", " + std::to_string(c.n_vocab) + "] to produce the"
+                                     " logits the comparison is written against; this file's output.weight is [" +
+                                     std::to_string(ow->ne[0]) + ", " + std::to_string(ow->ne[1]) + "]");
+        const TensorInfo * on = f.find("output_norm.weight");
+        if (!on || on->n_dims != 1 || on->ne[0] != c.n_embd)
+            throw std::runtime_error("muse-diag: the full-depth route weights its final norm by output_norm.weight of"
+                                     " exactly n_embd entries (muse-glimmer.cpp:168 passes it to build_norm), and this"
+                                     " file does not carry one");
+        // Counted from the file's own pattern, never asserted: "all 52 layers" for this architecture means the rotary
+        // windowed class and the full-attention NoPE class in whatever split the metadata states, and a reader of the
+        // run record should see the split the file gave, not the split the route assumed.
+        R.pattern = std::to_string(c.n_layer) + " blocks: " + std::to_string(c.n_swa_layers()) +
+                    " windowed-with-rope, " + std::to_string(c.n_full_layers()) +
+                    " full-attention NoPE, counted from " + (c.is_swa.size() ? "the file's is_swa array" : "no array");
+    }
+
+    // The greedy loop's bounds, all of them BEFORE the KV is sized or a byte of it allocated. The count itself is
+    // positive (checked above, and the tool refuses non-numeric text before this call exists); the prompt-plus-count
+    // sum is taken in long long so no wrap can disguise a too-long sequence as a short one; and the LAST step's key
+    // row - prompt plus steps, because attention in the final step reads every row written before it - must stay
+    // inside the window the file configures. b_validate checks the same inequality per windowed block at run time,
+    // and would stop the run at the block that first reads too many keys; checking it here turns an over-long request
+    // into a refusal that names its own numbers before a single weight is uploaded. Exactly-window (sum == n_swa) is
+    // accepted, matching b_validate's `>`; one past it is refused, not truncated and never wrapped.
+    if (decode_count > 0) {
+        const long long total_keys = (long long) T + (long long) decode_count;
+        if (total_keys > (long long) 2147483647)
+            throw std::runtime_error("muse-diag: " + std::to_string(T) + " prompt tokens + " +
+                                     std::to_string(decode_count) + " cached steps overflow a position count");
+        const int n_windowed = c.n_swa_layers();
+        if (n_windowed > 0 && c.n_swa > 0 && total_keys > (long long) c.n_swa)
+            throw std::runtime_error(std::string(muse_blk_gap_window) + ": the LAST step of this run would read " +
+                                     std::to_string(total_keys) + " keys (prompt " + std::to_string(T) + " + " +
+                                     std::to_string(decode_count) + " steps) against a configured window of " +
+                                     std::to_string(c.n_swa) + "; the request is refused before the KV is sized");
+    }
 
     DeviceCaps caps = device_caps();
     if (!caps.found()) throw std::runtime_error("muse-diag: no device record: " + caps.error);
@@ -125,26 +614,84 @@ DiagReport muse_diagnostic(const std::string & model_path, const std::vector<int
         ~StreamGuard() { if (s) (void) hipStreamDestroy(s); }
     } stream_guard{st};
 
-    // Block 0 only, for now: the point of this increment is the embedding path and the first projections, and loading
-    // all 52 blocks would put ~12 GB on the card to measure two rungs.
-    auto in_blk0 = [](const std::string & n) { return n.rfind("blk.0.", 0) == 0; };
+    // The tensors that go on the card. For the two shorter routes they are the blocks in range and nothing else: 0 for
+    // the accepted bring-up, 0..3 for the short prefill, because uploading all 52 blocks to measure a four-block
+    // prefill would put the model's whole weight set on the card to read fifteen tensors, and a run that cannot
+    // allocate is less useful than one that states which block it stopped at. The full-depth route has no such choice:
+    // it runs every block, so every block's matrices go up, plus the two head tensors its tail multiplies and weights
+    // with - output.weight as a v4 matrix and output_norm.weight as an fp32 array, the same two kinds every block's
+    // own norms and projections already use, so the head needs no upload path of its own. The set is still decided per
+    // tensor name: matrices of an in-range block go up in v4 layout, that block's norms go up as fp32 arrays (they are
+    // not matrices and are not skipped, which is what model.h's "others with n_dims <= 2 become fp32 arrays" clause
+    // means for them), and everything else is skipped outright. For n_blocks == 1 the two predicates accept and reject
+    // exactly the names the previous blk.0-prefix test did, which is checked against the selected file's own list.
+    auto in_blk = [&](const std::string & n) { const int L = blk_layer(n); return L >= 0 && L < n_blocks; };
     auto is_norm = [](const std::string & n) { return n.find("norm") != std::string::npos; };
     const TensorInfo & emb = f.at("token_embd.weight");
     Weights w;
     w.load(f,
-           [&](const TensorInfo & t) { return in_blk0(t.name) && t.n_dims >= 2 && !is_norm(t.name); },
-           [&](const TensorInfo & t) { return t.name == "token_embd.weight" || t.name == "output.weight" || !in_blk0(t.name); },
+           [&](const TensorInfo & t) {
+               if (full && t.name == "output.weight") return true;      // the head is multiplied like any other matrix
+               return in_blk(t.name) && t.n_dims >= 2 && !is_norm(t.name);
+           },
+           [&](const TensorInfo & t) {
+               if (t.name == "token_embd.weight") return true;          // looked up on the host, never uploaded
+               if (in_blk(t.name)) return false;
+               if (full && (t.name == "output.weight" || t.name == "output_norm.weight")) return false;
+               return true;                                             // incl. the head on the two shorter routes
+           },
            false);
 
-    for (const char * n : { "blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight", "blk.0.attn_gate.weight" }) {
-        const TensorInfo & t = f.at(n);
+    // Every matrix every block in this run multiplies, in the order the blocks read them, each with the reason this
+    // engine can or cannot execute it. The list is assembled for the whole run first, so a four-block route states
+    // a missing kernel in block 3 before it has run a single launch - the same "say it before you need it" property
+    // the one-block run already had, extended to the blocks it now walks. The first four entries of each block's
+    // eight are the projection rungs; the rest are what the attention and FFN tails need.
+    std::vector<std::string> mats;
+    for (int L = 0; L < n_blocks; ++L) {
+        const std::vector<std::string> one = muse_block_matrices(L);
+        mats.insert(mats.end(), one.begin(), one.end());
+    }
+    // The head joins the list on the route that multiplies it, for the same reason the blocks' own matrices are all
+    // listed before the first launch: output.weight is [6656 x 202048] and the largest single multiply in the run, so
+    // "this engine has no prefill kernel for that type/shape" must be said before five dozen blocks have run, not
+    // after them. matrix_kernel_gap answers it from the same table the serving path uses.
+    if (full) mats.push_back("output.weight");
+    for (const std::string & n : mats) {
+        const TensorInfo * t = f.find(n);
         DiagMatrix dm;
         dm.name = n;
-        dm.type = ggml_type_name(t.type);
+        if (!t) {
+            dm.type = "not-in-file";
+            dm.layout = "-";
+            dm.kernel_gap = muse_blk_gap_tensor;
+            R.matrices.push_back(dm);
+            continue;
+        }
+        dm.type = ggml_type_name(t->type);
         dm.layout = "v4 matrix";
-        dm.kernel_gap = matrix_kernel_gap(t);
-        dm.int8_path = Gemm::int8_path(w.mat(n));
+        dm.kernel_gap = matrix_kernel_gap(*t);
+        const DevMat * m = w.find_mat(n);
+        if (!m) {
+            dm.kernel_gap = dm.kernel_gap.empty() ? std::string(muse_blk_gap_matrix) : dm.kernel_gap;
+        } else {
+            dm.int8_path = Gemm::int8_path(*m);
+        }
         R.matrices.push_back(dm);
+    }
+
+    // The head is the one matrix in this run that no earlier route ever multiplied, and the largest one in it. A
+    // "no kernel for this type at this shape" found after 52 blocks have run is a run thrown away, and one found at
+    // the multiply itself would surface as a device error instead of what it is: an engine coverage gap. Answer it
+    // here, from the same table the serving path consults, so the run says the same thing the engine would have said
+    // when it came to use the kernel - before the blocks, not after them.
+    if (full) {
+        for (const DiagMatrix & dm : R.matrices) {
+            if (dm.name != "output.weight" || dm.kernel_gap.empty()) continue;
+            throw std::runtime_error("muse-diag: the head matrix output.weight (" + dm.type + ", " + dm.layout +
+                                     ") has no kernel on this engine: " + dm.kernel_gap +
+                                     "; the full-depth route cannot produce logits without it, and no block ran");
+        }
     }
 
     // the buffer names carry what they hold, so a stage cannot silently read the wrong one: `x` is the raw embedding
@@ -253,6 +800,372 @@ DiagReport muse_diagnostic(const std::string & model_path, const std::vector<int
     }
 
     ck(hipStreamSynchronize(st), "projections complete");
+
+    // The chain. Block 0 finishes here - QK-norm, rotary, causal attention with the gate, the output projection,
+    // the post-attention norm and residual, the normalized SwiGLU, the post-FFN norm and the final residual -
+    // through the shared block code in muse_block.hip, entering through the tail and not through the head because
+    // rungs 01 to 07 above are accepted evidence whose bytes must not move: recomputing attn_norm and the four
+    // projections would re-round them. Every block after it enters through the head - its attn_norm and its four
+    // projections have never been on the card, so there is no rung of block 1, 2 or 3 to preserve - and then the
+    // same tail. One attention tail and one FFN tail for all four blocks is the point: a windowed-with-rope block
+    // and a full-attention NoPE block cannot quietly take different arithmetic because they are the same code, run
+    // with a different layer.
+    //
+    // Absolute positions: HOST storage, length T, contiguous from zero for the documented short batch, and SHARED by
+    // every block in the chain - each block rotates its own Q and K by the token's ORIGINAL absolute position, never
+    // by a within-block index, because the tokens never move. muse_block_tail uploads the vector to the device on
+    // this same stream before either rotary launch, so nothing here hands a host pointer to a kernel (B0-2). The
+    // eighth initializer below is that host vector; the block's own field is named pos_host so the distinction
+    // cannot be lost at a glance.
+    std::vector<int64_t> pos((size_t) T);
+    for (int i = 0; i < T; ++i) pos[(size_t) i] = i;   // absolute positions 0..T-1
+    DiagStageReporter rep(R, out_dir, st, row);
+
+    // `hid` is the hidden state the next block reads, and it is always the tensor the previous block PRODUCED on the
+    // card: embd_norm for block 0 (the reference's inpL for the first block, muse-glimmer.cpp:69-70) and block L-1's
+    // l_out for every block after. Nothing recomputes the embedding to feed a later block, and nothing reads a
+    // stage FILE back in: the chain is device pointer to device pointer. Both of a block's uses of it are that one
+    // tensor, because each block's inpSA is its own inpL (muse-glimmer.cpp:83) - block 3 reads block 2's output as
+    // its projections' input AND as its residual addend.
+    //
+    // Each block reads the buffer its predecessor produced and writes into the OTHER of two alternating buffers, which
+    // is what lets 52 blocks run without 52 hidden states alive at once (each is T x 6656 f32, so a retained one per
+    // block would hold ~133 MB on the card for numbers nothing after the run reads). Alternating is safe here and the
+    // reason is worth stating because the failure mode is silent: a block reads its input twice over - as the
+    // projections' input and as the residual addend - and the buffer being overwritten belonged to the block two
+    // steps back, whose every stage readback already ended in hipStreamSynchronize inside the reporter before that
+    // block returned. Handing the SAME buffer to one block as both input and output would still be wrong, because
+    // muse_block_tail allocates l_out and DevBuf::alloc releases what the buffer held: the addend would be freed
+    // while the add is reading it. The head's five buffers are per-iteration locals and outlive the tail call that
+    // reads them.
+    //
+    // `in_name` is the same route decision as `suffix_stages`, from the same integer: a row that consumes the block's
+    // input names the row that produced it (embd_norm for block 0, l_out-<n-1> after that) instead of naming a
+    // placeholder. Left unset for the one-block route, whose archived table is evidence and said `block_in`.
+    DevBuf * hid = &embd_norm;
+    std::string hid_name = "embd_norm";
+    DevBuf chain[2];
+    int flip = 0;
+    // The full-depth checkpoint grid - stated once, in grid_saves, so a cached step recorded after this pass keeps the
+    // same blocks rather than a different set that cannot be compared block for block.
+    if (full) {
+        rep.save = [n_blocks](const std::string & name, int layer) { return grid_saves(name, layer, n_blocks); };
+    }
+    // Retained KV, for the route that asked for it. Sized at T + K rows per layer: the T rows this prefill writes and
+    // the K rows the greedy loop appends, one per step. One row is n_head_kv*head_dim f16 = 256 halves = 512 bytes,
+    // so a full-depth run at 97 rows retains 52 x 2 x 97 x 256 x 2 = 5,165,056 bytes (4.93 MiB) and one at 104 rows
+    // retains 52 x 2 x 104 x 256 x 2 = 5,537,792 bytes (5.28 MiB), on a card with gigabytes free - which is why a
+    // ring or a paged cache is not worth writing today. The window bound above caps the total rows at the same
+    // number the first windowed block's own attention test enforces, so sizing for prompt-plus-count is sizing for
+    // the largest sequence this route is willing to run at all, and b_validate still refuses a windowed block whose
+    // keys pass its window rather than letting an undersized cache stand in for a mask.
+    //
+    // Attaching it changes no arithmetic: the same pack kernel writes the same f16 rows at offset 0 of a longer buffer,
+    // and Gemm::attn reads the same rows it always read. What changes is only whether those bytes outlive the call.
+    // That is why the accepted one-block, four-block and 52-block routes are untouched by this patch - they pass a null
+    // cache and take the scratch route - and why a retained run's stage table says `cache=per-layer-retained-f16` on
+    // every attention row instead of the `per-call-scratch` text the accepted tables carry.
+    MuseKvCache kv;
+    const bool retain = decode_count > 0;   // already restricted to the full-depth route, and to a positive count
+    if (retain) {
+        kv.init(n_blocks, (int) ((long long) T + (long long) decode_count), (int) KVD);
+        R.kv_bytes = kv.bytes();
+    }
+    for (int layer = 0; layer < n_blocks; ++layer) {
+        MuseBlockCtx bc{ &c, &w, &gemm, st, layer, T, 0, pos.data(), "consecutive-pairs" };
+        // The naming rule and the route are the same integer, which is the point: a one-block run writes the
+        // unsuffixed rows and files the accepted bring-up already wrote, and a chain suffixes them so fifteen stages
+        // per block stay attributable. Nothing here can produce a four-block run that names its rows like a one-block
+        // run, because both come from n_blocks.
+        bc.suffix_stages = (n_blocks > 1);
+        if (bc.suffix_stages) bc.in_name = hid_name;
+        // This pass is the prefix. It fills the cache it hands to the step that reads it, and its own names keep the
+        // empty suffix, so its rows are the ones every accepted comparison already points at.
+        bc.kv = retain ? &kv : nullptr;
+        DevBuf * out = &chain[flip];
+        if (layer == 0) {
+            muse_block_tail(bc, q, k, v, g, *hid, *out, &rep);
+        } else {
+            DevBuf nm, pq, pk, pv, pg;
+            muse_block_head(bc, *hid, nm, pq, pk, pv, pg, &rep);
+            muse_block_tail(bc, pq, pk, pv, pg, *hid, *out, &rep);
+        }
+        R.blocks.push_back(block_fact(layer, c, hid_name));
+        hid = out;
+        hid_name = "l_out-" + std::to_string(layer);   // the row name the next block's input is recorded under
+        flip ^= 1;
+    }
+
+    ck(hipStreamSynchronize(st), "block chain complete");
+
+    // ---- the logits head: full depth only ---------------------------------------------------------------
+    // The trunk ends where the pinned reference says it ends, and the head's order is the reference's own, read from
+    // muse-glimmer.cpp rather than from a summary of it: build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1) at
+    // :168 - WEIGHTED, because the weight is the second argument, which is how attn_norm (:86), the QK norms (:98-99)
+    // and ffn_norm (:142) all pass theirs, and why the embedding norm at :70 passes nullptr and is unweighted - then
+    // build_lora_mm(model.output, cur) at :173, then ggml_scale(cur, f_logit_scale) at :174, then the softcap at
+    // :176-180. Nothing else: no second scale, no shift, no re-normalisation.
+    //
+    // That order now exists once, in run_head, and this is where its output is filed, so the prefill's row names, file
+    // paths and note text are the ones the accepted 52-block run wrote. A non-finite logit is a failure in its own
+    // right, not a caveat: the value a sample would draw from it is meaningless, and a zero exit status must not be
+    // able to carry one through.
+    if (!full) return R;
+
+    const std::string last_file = out_dir + "/logits_p" + std::to_string(T - 1) + ".f32.bin";
+    HeadOut pre = run_head(R, rep, gemm, w, f, c, *hid, T, 0, "l_out-" + std::to_string(n_blocks - 1), "",
+                           out_dir + "/logits_precap.f32.bin", out_dir + "/logits.f32.bin", last_file, st);
+    R.logits_file = out_dir + "/logits.f32.bin";
+    R.logits_precap_file = out_dir + "/logits_precap.f32.bin";
+    R.logits_last_file = last_file;
+    R.logits_bytes = pre.bytes;
+    R.logits_fingerprint = pre.fingerprint;
+    R.logit_rows = std::move(pre.rows);
+    R.logit_top5 = std::move(pre.top5);
+    R.logits_note = std::move(pre.note);
+    // The prefill's capped values are on disk and summarised in the rows above, so holding another 77 MB of host memory
+    // through the step below buys nothing. Dropping it here also means the step cannot read the prefill's logits by
+    // accident: `pre.last_top1` is the only thing carried forward, and it is one integer.
+    std::vector<float>().swap(pre.lg);
+
+    // ---- a bounded greedy loop at absolute positions T .. T+K-1, through the state the prefill retained ---------
+    //
+    // Everything above ran T positions and left each layer's K and V on the card. This runs K single-token steps:
+    // step 1 feeds the id THIS run's own capped logits rank first at position T-1, and every later step feeds the id
+    // the PREVIOUS step of this loop ranked first - the loop reads its own output, which is the whole difference
+    // from replaying a recorded sequence. Step k runs at absolute position T+k-1, reads T+k-1 retained keys, and
+    // appends its own row at every layer. Nothing already run is re-run: each projection in a step multiplies one
+    // row, each attention call reads keys of which the step computed exactly one, and every row the pass records is
+    // named `-dec` (the LAST step), `-dec1` (the first step, only when K > 1) or `-dec<k>` (middle steps, rows
+    // recorded with their extents and inputs, values not written). A count of 1 takes the else-of-every `K > 1`
+    // branch, which is the accepted single-step route: same suffix, same files, same checks, same table.
+    //
+    // The ids come from this run rather than from a reference capture because the loop has to be able to prove what
+    // it fed: all K consumed ids, in order, also land in decode_generated_ids.txt, so the full native recompute of
+    // the SAME sequence - the decisive comparison, and one that needs no reference at all - is fed ids THIS run
+    // states rather than ids copied out of a log by hand.
+    if (decode_count == 0) return R;
+
+    {
+        const int K = decode_count;
+        R.decode_ran = true;
+        R.decode_steps = K;
+
+        // One set of per-step buffers for all K steps. The block code re-allocates every output buffer it is given,
+        // so declaring the step's scratch ONCE and handing the same objects to every step keeps the pass' whole
+        // device footprint at one step's size - nothing here grows with K. dchain survives between the blocks of a
+        // step for the reason the prefill's chain gives: a block reads its predecessor's buffer while writing the
+        // other, and DevBuf::alloc releases what a buffer held, so neither may be re-allocated mid-chain.
+        DevBuf demb, demb_norm, dchain[2];
+        int32_t fed = pre.last_top1;    // step 1's token: the prefill head's own choice, from its own capped logits
+        std::vector<int32_t> fed_ids;   // the K consumed ids, in the order they were fed
+        HeadOut last_ho;                // the final step's rows and five-deep ranking, kept after the loop
+        for (int step = 1; step <= K; ++step) {
+            const int dp = T + step - 1;    // absolute position this step's token runs at
+            const int32_t dtok = fed;       // step 1: the prefill's top-1; step k: step k-1's own top-1
+            fed_ids.push_back(dtok);
+            // Names and retained bytes per step: the LAST step's rows carry `-dec` (its logits are the pass' final
+            // prediction, the file a recomputation's matching row is compared against), the FIRST step of a
+            // multi-step run carries `-dec1` (so its numbers can be put against a single-step run's `-dec` bytes at
+            // the same position, which settles whether a longer cache is invisible to the step), and middle steps
+            // carry `-dec<k>` with values unwritten - K vocabulary dumps per run would be size no comparison has
+            // been written against. The single-step route hits none of the multi-step branches.
+            const bool is_last = (step == K);
+            const bool keep_bytes = is_last || (K > 1 && step == 1);
+            const std::string sfx = is_last ? std::string("-dec") : (std::string("-dec") + std::to_string(step));
+            R.decode_pos = dp;              // the loop's report names are the LAST step's; every step is in decode_trace
+            R.decode_token = dtok;
+
+            // The position vector this step's rotary reads: ONE entry, holding the token's ORIGINAL absolute
+            // position T+k-1, never a within-batch index (BL-34 is the gap that made this a rule). muse_block_tail
+            // uploads the host vector on the run's stream before either rotary launch, so no kernel is handed a
+            // host pointer.
+            const int64_t dpos_one = (int64_t) dp;
+
+            // The new token's input is its embedding row, read out of the model file the way the prefill read its T
+            // rows and uploaded on the same stream, then put through the same UNWEIGHTED norm the reference applies
+            // to embeddings (muse-glimmer.cpp:69-70, weight nullptr) and no other. It is recorded because it is the
+            // first place a cached step could have gone wrong silently: re-embedding the prompt would have looked
+            // like the same code with a different row count, and `embd-dec` says one row. Its inputs column names
+            // where the id came from, which for every step after the first is this loop's own previous head.
+            demb.alloc((size_t) E * 4);
+            demb_norm.alloc((size_t) E * 4);
+            {
+                std::vector<float> hrow((size_t) E);
+                embed_row(f, emb, dtok, hrow.data());
+                ck(hipMemcpyAsync(demb.p, hrow.data(), (size_t) E * 4, hipMemcpyHostToDevice, st), "upload decode embedding");
+                ck(hipStreamSynchronize(st), "upload decode embedding");
+            }
+
+            StageRow drow;
+            drow.seq_id = 0;
+            drow.pos_first = dp;
+            drow.pos_last = dp;
+            drow.dtype = "f32";
+            DiagStageReporter drep(R, out_dir, st, drow);
+            // The same checkpoint grid as the prefill, with the same blocks, for the steps whose bytes are kept: a
+            // step that saved a different set of layers could not be put against the pass that built the cache it
+            // read. Middle steps record their rows and write nothing - every row still states what ran, at what
+            // extent, on which inputs.
+            if (keep_bytes) drep.save = rep.save;
+            else drep.save = [](const std::string &, int) { return false; };
+
+            k_m_rmsnorm_u<<<1, 256, 0, st>>>(demb.as<float>(), demb_norm.as<float>(), E, c.eps);
+            ck(hipGetLastError(), "decode embedding norm launch");
+            ck(hipStreamSynchronize(st), "decode embedding norm");
+            drep.stage("embd" + sfx, "GET_ROWS", -1, { E, 1, 1, 1 },
+                       "token_embd.weight(" + std::string(ggml_type_name(emb.type)) +
+                           "),one token id " + std::to_string(dtok) + " at absolute position " + std::to_string(dp) +
+                           ",taken-from=" + (step == 1
+                                                 ? "this-run's-logits-top1-at-position-" + std::to_string(T - 1)
+                                                 : "cached-step-" + std::to_string(step - 1) + "-logits-top1-at-position-" +
+                                                       std::to_string(dp - 1)),
+                       demb.as<float>(), (long long) E);
+            drep.stage("embd_norm" + sfx, "RMS_NORM", -1, { E, 1, 1, 1 },
+                       "embd" + sfx + ",eps=" + std::to_string(c.eps) +
+                           ",unweighted,reference-cb-name=inpL(muse-glimmer.cpp:69-70)",
+                       demb_norm.as<float>(), (long long) E);
+
+            // Every block of every step enters through the head, including block 0: the accepted rungs 01-07 belong
+            // to the prefill's block 0 and are not touched by anything below, so there is no rung whose bytes a head
+            // pass would re-round. One ctx per block carries the layer, so the pattern flags that decided rotary and
+            // the mask for the prefill decide them again here - the same 52-layer pattern, a layer at a time, one
+            // token at a time, pbase grown to the rows this step sees.
+            int dflip = 0;
+            DevBuf * dhid = &demb_norm;
+            std::string dhid_name = "embd_norm" + sfx;
+            R.decode_blocks.clear();   // the report carries ONE step's chain (the last), and decode_note says so
+            for (int layer = 0; layer < n_blocks; ++layer) {
+                MuseBlockCtx bc{ &c, &w, &gemm, st, layer, 1, dp, &dpos_one, "consecutive-pairs" };
+                bc.suffix_stages = true;
+                bc.stage_suffix = sfx;
+                bc.in_name = dhid_name;
+                bc.kv = &kv;   // every row written before this step, at every layer; this block appends row dp
+                DevBuf dn, dq, dk, dv, dg;
+                DevBuf * out = &dchain[dflip];
+                muse_block_head(bc, *dhid, dn, dq, dk, dv, dg, &drep);
+                muse_block_tail(bc, dq, dk, dv, dg, *dhid, *out, &drep);
+                R.decode_blocks.push_back(block_fact(layer, c, dhid_name));
+                dhid = out;
+                dhid_name = muse_blk_stage_name(bc, "l_out");   // the name the NEXT row's input is recorded under
+                dflip ^= 1;
+            }
+            ck(hipStreamSynchronize(st), "cached step complete");
+
+            // The head runs for EVERY step, because the loop's next input is this head's argmax; its FILES are
+            // written only for the steps whose bytes are kept (empty paths tell run_head to record the row, with the
+            // hash it really computed, and write nothing).
+            const std::string pre_file = (is_last ? out_dir + "/logits_precap-dec.f32.bin"
+                                                  : (keep_bytes ? out_dir + "/logits_precap-dec1.f32.bin"
+                                                                : std::string()));
+            const std::string cap_file = (is_last ? out_dir + "/logits-dec.f32.bin"
+                                                  : (keep_bytes ? out_dir + "/logits-dec1.f32.bin"
+                                                                : std::string()));
+            HeadOut ho = run_head(R, drep, gemm, w, f, c, *dhid, 1, dp, dhid_name, sfx, pre_file, cap_file, "", st);
+
+            // The trace line for this step: its ordinal, its absolute position, the id it was FED, the id it chose
+            // NEXT, and how far ahead that choice was. This is the loop's ordered result as one small table - one
+            // line per step, no vocabulary dump - and the margin is the row's own margin number, not a fresh one.
+            // Written, and fed forward, while `ho` is still whole: the scalars would survive a memberwise move,
+            // but a trace that cannot care about ordering is the only kind worth writing next to a move.
+            char line[128];
+            std::snprintf(line, sizeof line, "%d\t%d\t%d\t%d\t%.9g", step, dp, (int) dtok, (int) ho.last_top1,
+                          ho.last_margin);
+            R.decode_trace.push_back(line);
+            fed = ho.last_top1;   // the loop feeding itself: step k+1 consumes step k's own capped argmax
+
+            if (is_last) last_ho = std::move(ho);
+            else R.decode_logit_rows.insert(R.decode_logit_rows.end(), ho.rows.begin(), ho.rows.end());
+        }
+
+        R.decode_logit_rows.insert(R.decode_logit_rows.end(), last_ho.rows.begin(), last_ho.rows.end());
+        R.decode_top5 = std::move(last_ho.top5);
+        R.decode_logits_file = out_dir + "/logits-dec.f32.bin";
+        R.decode_precap_file = out_dir + "/logits_precap-dec.f32.bin";
+        if (K > 1) {
+            R.decode_first_logits_file = out_dir + "/logits-dec1.f32.bin";
+            R.decode_first_precap_file = out_dir + "/logits_precap-dec1.f32.bin";
+        }
+
+        // Three things are checked rather than asserted, because each is a failure this route could have: that every
+        // row EVERY step recorded describes ONE token (a row describing more would mean the prefix was re-run while
+        // the run claimed it was not - the token dimension is ne[1] for a per-token row and ne[1] divided by the
+        // head count for the two shapes attention keeps per head, so the legal values are 1, n_head and n_head_kv,
+        // and 96 or 1536 or 768 stops the run); that every layer's cache holds exactly what the prefill wrote plus
+        // ONE row per step, which is the same claim as "the rows attention read are the rows this run produced",
+        // per layer, against the positions actually processed; and that the ids the loop fed are the ids the loop
+        // said it fed - step 1's from the prefill's own head, step k's from step k-1's own head, with the final
+        // step's own top-1 present in the trace as this pass' NEXT prediction and consumed by NOTHING.
+        long long dec_rows = 0;
+        for (const StageRow & s : R.stages) {
+            if (!is_cached_step_row(s.name)) continue;
+            ++dec_rows;
+            const long long n1 = s.ne.size() > 1 ? (long long) s.ne[1] : -1;
+            if (n1 == 1 || n1 == c.n_head || n1 == c.n_head_kv) continue;
+            throw std::runtime_error("muse-diag: a cached step recorded a stage that is not one token: " + s.name +
+                                     " has token extent " + std::to_string(n1) +
+                                     "; a cached step must run one token and read its prefix, not re-run it");
+        }
+        for (const StageRow & s : R.stages) {
+            // The final norm of each KEPT step, by its row name. Middle steps have no file to find - their rows say
+            // so where a name would go - and the search only claims files that exist.
+            if (s.file.rfind("not-saved", 0) == 0) continue;
+            if (s.name == "result_norm-dec") R.decode_result_norm_file = s.file;
+            if (s.name == "result_norm-dec1") R.decode_first_result_norm_file = s.file;
+        }
+        {
+            std::string t = "layer\tkv_rows_prefill\tkv_rows_decode\tkv_rows_held\tkv_capacity\tkv_layer_bytes"
+                            "\tkv_row_layout\n";
+            const long long lb = (long long) kv.capacity * kv.kv_dim * (long long) sizeof(__half);
+            for (int l = 0; l < kv.layers; ++l) {
+                const int held = kv.filled[(size_t) l];
+                t += std::to_string(l) + "\t" + std::to_string(T) + "\t" + std::to_string(K) + "\t" +
+                     std::to_string(held) + "\t" + std::to_string(kv.capacity) + "\t" + std::to_string(2 * lb) +
+                     "\tn_head_kv*head_dim,f16,row=absolute-position\n";
+                if (held != T + K)
+                    throw std::runtime_error("muse-diag: block " + std::to_string(l) + "'s KV cache holds " +
+                                             std::to_string(held) + " rows after " + std::to_string(K) +
+                                             " cached step(s) and this run processed positions 0.." +
+                                             std::to_string(T + K - 1) + " = " + std::to_string(T) + " prompt rows + " +
+                                             std::to_string(K) + " step rows; the rows attention read are not the rows "
+                                             "the passes produced");
+            }
+            R.kv_note = std::to_string(kv.layers) + " layers x K and V x " + std::to_string(kv.capacity) +
+                        " rows x " + std::to_string(kv.kv_dim) + " f16 = " + std::to_string(kv.bytes()) +
+                        " bytes retained, row layout n_head_kv*head_dim f16 which is exactly what Gemm::attn reads; " +
+                        "every layer was checked to hold the prefill's " + std::to_string(T) +
+                        " rows plus the loop's " + std::to_string(K);
+            R.decode_kv_tsv = out_dir + "/kv_cache.tsv";
+            write_text(R.decode_kv_tsv, t);
+        }
+        {
+            // The trace and the generated ids, both text siblings of the strict writers above. The ids file is the
+            // hook for the paired full recomputation: prompt ids then THESE ids, never ids copied from a log.
+            std::string tr = "step\tabs_pos\tfed_id\tnext_id\tmargin_top1_minus_top2\n";
+            for (const std::string & l : R.decode_trace) tr += l + "\n";
+            R.decode_trace_file = out_dir + "/ruby_decode_trace.tsv";
+            write_text(R.decode_trace_file, tr);
+            std::string ids;
+            for (int32_t id : fed_ids) ids += std::to_string(id) + "\n";
+            R.decode_generated_ids_file = out_dir + "/decode_generated_ids.txt";
+            write_text(R.decode_generated_ids_file, ids);
+        }
+        R.decode_note = std::to_string(K) + " cached step(s), one token each, fed at absolute positions " +
+                        std::to_string(T) + ".." + std::to_string(T + K - 1) + "; step 1's token came from this run's "
+                        "own top-1 at position " + std::to_string(T - 1) + " and every later step from the previous "
+                        "step's own top-1, so the loop consumes its own predictions: " + std::to_string(K) +
+                        " ids generated AND consumed (decode_generated_ids.txt), and the next prediction (id " +
+                        std::to_string(last_ho.last_top1) + ", position " + std::to_string(T + K - 1) +
+                        ", five deep above) is reported and NOT fed - it has no step to consume it here; each step "
+                        "ran " + std::to_string(n_blocks) + " blocks with batch 1, reading rows grown from " +
+                        std::to_string(T + 1) + " to " + std::to_string(T + K) + " of which it computed one; the "
+                        "prefix was never re-run (" + std::to_string(dec_rows) + " rows of this pass recorded, every "
+                        "one of them one token); rows named `-dec` for the last step" +
+                        (K > 1 ? " and `-dec<k>` for the others, values kept for the first and last steps only"
+                               : "") +
+                        ", so no prefill row is reused or renamed; the block chain printed is the LAST step's, "
+                        "every step ran the same block sequence";
+    }
     return R;
 }
 
