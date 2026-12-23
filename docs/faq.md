@@ -106,8 +106,8 @@ one reply is being written; several at once use it or batched steps, whichever i
 
 ## How were the numbers measured?
 
-Every result is a row in [bench/results.csv](../bench/results.csv): the date, the commit, the file, the power cap,
-the KLD against llama.cpp, and a llama.cpp baseline measured the same day on the same file.
+The headline results are rows in [bench/results.csv](../bench/results.csv): the date, the commit, the file, the power cap,
+the KLD against llama.cpp, and a llama.cpp baseline on the same file. The 2.2.0 release checks are in [bench/2.2.0.md](../bench/2.2.0.md).
 [bench/README.md](../bench/README.md) has the tables and the method: an idle GPU, a cool-down, one warm-up run,
 then two measured runs. [CONTRIBUTING.md](../CONTRIBUTING.md) has the full protocol.
 
@@ -116,7 +116,7 @@ The published speeds come from a cool card. A card that runs hot for a long time
 
 ## How does it compare with llama.cpp?
 
-On Qwen4-35B-A3B (UD-Q4_K_XL, one MI50 32 GB, same session as llama.cpp) Ruby decodes at 161 tok/s with MTP, 2.7x
+On Qwen4-35B-A3B (UD-Q4_K_XL, one MI50 32 GB) Ruby decodes at 161 tok/s with MTP, 2.7x
 llama.cpp, and 127 tok/s without, 2.1x; prefill is 1807 tok/s, 1.6x. Ruby loads the same GGUF files. Every kernel has to pass a KLD check against a llama.cpp reference on the same file
 before it ships, so the output should match llama.cpp's closely. The speed-ups are in
 [bench/README.md](../bench/README.md).
@@ -126,13 +126,13 @@ Qwen3.5 9B and 4B or Inkling 2 Mini on gfx906 cards.
 
 ## How does it compare with other engines?
 
-On every model Ruby runs, it is faster than llama.cpp on the same card and GGUF file. That is what we have
-measured; we don't claim more. The figures:
+On these three models Ruby is faster than llama.cpp on the same card and GGUF file. I haven't compared the speed of Qwen3.5,
+Flint or Clef-2. The figures:
 
 | Model | Against | Ruby | Other engine |
 |---|---|--:|--:|
 | Qwen4-35B-A3B UD-Q4_K_XL | upstream llama.cpp, decode, same session | 127.2 tok/s (161 with MTP) | 59.9 tok/s |
-| Qwen4-35B-A3B UD-Q4_K_XL | upstream llama.cpp, prefill 512, same session | 1807 tok/s | 1150 tok/s |
+| Qwen4-35B-A3B UD-Q4_K_XL | upstream llama.cpp, prefill 512 | 1807 tok/s | 1150 tok/s |
 | Qwen3.8-27B UD-IQ3_XXS | llama.cpp-gfx906 (mi50-playground kernels), decode | 38.9 tok/s (57.6 with MTP) | 30.3 tok/s |
 | Inkling 2 Mini UD-Q4_K_XL | upstream llama.cpp, decode | 84.1 tok/s | 28.1 tok/s |
 
@@ -143,5 +143,5 @@ on one MI50 with a GSQ-RCO IQ3_XXS file, Ruby 128.5 against 71.0, but there llam
 
 Not measured yet on the same card and file: Strata, the vLLM forks for gfx906, other llama.cpp builds for gfx906
 (such as iacopPBK's fork and sixvolts' furnace) and reinstinct. Some of them publish Qwen4-35B-A3B figures from their
-own setups; until we run them side by side we make no claim either way. If you have numbers from one of them on your card, please post them in
+own setups; until I run them side by side I make no claim either way. If you have numbers from one of them on your card, please post them in
 [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions/2).

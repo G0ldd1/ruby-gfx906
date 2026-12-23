@@ -9,7 +9,8 @@ same GGUF. Report mean KLD before and after in the pull request.
 - Reference, once per GGUF, with upstream llama.cpp:
   `llama-perplexity -m MODEL.gguf -f TEXT.txt -c 512 --chunks 4 -ub 1 --kl-divergence-base MODEL.kldbase`.
   Keep it and the text file: every later run compares against the same reference.
-- Gate: `build/bin/g9-kld MODEL.gguf MODEL.kldbase` passes at mean KLD <= 0.01 and same top token >= 95 %.
+- Gate: `build/bin/g9-kld MODEL.gguf MODEL.kldbase` passes at mean KLD <= 0.01 and same top token >= 95 %. Qwen4-35B-A3B has
+  its own bound, relative to llama.cpp's noise ([its page](models/qwen4-35b-a3b/README.md)).
 
 Speed changes also need token identity: `g9-gen --check-n` (0 columns differ), MTP greedy output identical to
 plain greedy, and a fresh process fed a prompt longer than one prefill chunk (over 1024 tokens) giving the same
