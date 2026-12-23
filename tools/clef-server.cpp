@@ -1,4 +1,4 @@
-// g9-server --clef MODEL.gguf [--ctx N] [--port N]. Experimental loopback-only service.
+// g9-server --clef MODEL.gguf [--host H] [--ctx N] [--port N]. Experimental service (loopback by default).
 #include "clef-api.h"
 #include "qwen35.h"
 #include "text.h"
@@ -57,8 +57,9 @@ static Record media_rows(const Json & req, Vision * vision, int ctx) {
     return out;
 }
 static int run(int argc,char ** argv) {
-    require(argc>=3,"usage: g9-server --clef MODEL.gguf [--ctx N] [--port N] [--stdin]");
+    require(argc>=3,"usage: g9-server --clef MODEL.gguf [--host H] [--ctx N] [--port N] [--stdin]");
     int ctx=32768, port=8080;
+    std::string host="127.0.0.1";
     std::string projector;
     bool batch=false;
     for (int i=3;i<argc;++i) {
@@ -67,6 +68,7 @@ static int run(int argc,char ** argv) {
         else if (flag=="--mmproj" && i+1<argc) projector=argv[++i];
         else if (flag=="--ctx" && i+1<argc) ctx=number(argv[++i],32768);
         else if (flag=="--port" && i+1<argc) port=number(argv[++i],65535);
+        else if (flag=="--host" && i+1<argc) host=argv[++i];
         else throw std::invalid_argument("unknown or incomplete option: "+flag);
     }
     if (batch) micro();
@@ -120,7 +122,8 @@ static int run(int argc,char ** argv) {
         }
         res.set_content("{\"error\":\"invalid SystemOne request\"}","application/json");
     });
-    return http.listen("127.0.0.1",port) ? 0 : 1;
+    if (host.empty()) throw std::invalid_argument("empty host");
+    return http.listen(host,port) ? 0 : 1;
 }
 }
 int clef_main(int argc,char ** argv) {
