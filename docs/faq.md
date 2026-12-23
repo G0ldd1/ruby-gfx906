@@ -28,8 +28,8 @@ For several agents on a 16 GB card, see [Qwen3.5 9B and 4B](../models/qwen3.5/RE
 - UD-IQ3_XXS is the file most numbers in this repo use, and it includes the MTP head that makes decoding faster.
 - On a 16 GB card, UD-IQ2_S (8.4 GB) leaves room for more context, at some cost in quality.
   [Troubleshooting](troubleshooting.md#16-gb-and-32-gb-cards) has the context that fits each one.
-- For images with Qwen3.8-27B, also download the vision projector (`mmproj-Qwen3.8-27B-BF16.gguf`) and pass it
-  with `--mmproj` (Docker: `MMPROJ`).
+- For images, also download the vision projector (`mmproj-BF16.gguf` on the same page) and pass it with `--mmproj` (Docker:
+  `MMPROJ`). `ruby pull` fetches it for the Qwen models. Keep the projectors of different models apart: they share that name.
 - To check a file before you load it, run `g9-info MODEL.gguf`. It shows the architecture, whether the MTP head is
   there, and any matrix in a quant type Ruby can't run.
 
