@@ -490,6 +490,8 @@ inline json responses_to_oai(json b, json * names = nullptr) {
     if (b.contains("background") && b.at("background") == true) throw bad_request("background is not supported");
     json declared = json::object();
     json o = json::object(), msgs = json::array(), kinds = json::object();
+    for (const char * k : {"prompt_cache_key", "prompt_cache_reset", "prompt_cache_retention"})
+        if (b.contains(k)) o[k] = b.at(k);
     std::string sys = b.contains("instructions") ? str_of(b.at("instructions"), "instructions") : "";
     auto turn = [&]() -> json & {   // the open assistant turn
         if (msgs.empty() || msgs.back()["role"] != "assistant") msgs.push_back(json{{"role", "assistant"}, {"content", ""}});
@@ -613,7 +615,7 @@ inline json responses_to_oai(json b, json * names = nullptr) {
 // whatever was sent: nothing is kept.
 inline json resp_object(const json & b, const std::string & id, const std::string & model) {
     auto get = [&](const char * k, const json & def) { return b.is_object() && b.contains(k) && !b.at(k).is_null() ? b.at(k) : def; };
-    return json{{"id", id}, {"object", "response"}, {"created_at", (int64_t) time(nullptr)}, {"status", "in_progress"}, {"background", false},
+    json result{{"id", id}, {"object", "response"}, {"created_at", (int64_t) time(nullptr)}, {"status", "in_progress"}, {"background", false},
                 {"error", nullptr}, {"incomplete_details", nullptr}, {"instructions", get("instructions", nullptr)},
                 {"max_output_tokens", get("max_output_tokens", nullptr)}, {"model", model}, {"output", json::array()},
                 {"parallel_tool_calls", get("parallel_tool_calls", true)}, {"previous_response_id", nullptr},
@@ -621,6 +623,8 @@ inline json resp_object(const json & b, const std::string & id, const std::strin
                 {"temperature", get("temperature", nullptr)}, {"text", get("text", json{{"format", {{"type", "text"}}}})},
                 {"tool_choice", get("tool_choice", "auto")}, {"tools", get("tools", json::array())}, {"top_p", get("top_p", nullptr)},
                 {"truncation", "disabled"}, {"usage", nullptr}, {"metadata", get("metadata", json::object())}};
+    if (!get("prompt_cache_key", nullptr).is_null()) result["prompt_cache_key"] = b.at("prompt_cache_key");
+    return result;
 }
 
 // the response object at its end. status: completed, incomplete (cut by the token limit) or failed (`error` says why)
