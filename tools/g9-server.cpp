@@ -30,6 +30,7 @@
 #include "chat.h"
 #include "g9-server-gauge.h"
 #include "g9-native-runtime.h"
+#include "responses-compact-codec.h"
 #include "common.h"
 #include "gguf_file.h"
 #include "config.h"
@@ -3978,15 +3979,15 @@ int main(int argc, char ** argv) {
                         "application/json");
     };
 
-    // A turn that will generate: prepared, then bound to its session's prompt cache once it is known to fit. Token counts use
-    // prepare() and never bind or reset.
-    auto prepare_cached = [&](const httplib::Request & rq, json b, const OpenAITools & tools) {
-        const auto req = g9cache::validate(b, rq.get_header_value_count("X-Ruby-Session"),
+    // A turn that will generate is bound to its session's prompt cache last: once, with its final prompt, when that fits.
+    // Token counts, warm-ups and compaction alone never bind or reset.
+    auto cache_request = [&](const httplib::Request & rq, const json & body) {
+        return g9cache::validate(body, rq.get_header_value_count("X-Ruby-Session"),
             rq.get_header_value("X-Ruby-Session"), !api_key.empty(), arch == Arch::QWEN35);
-        Prep p = prepare(std::move(b), &tools);
+    };
+    auto cache_bind = [&](const g9cache::Request & req, Prep & p) {
         if (!req.session.empty() && !p.g.imgs.empty()) throw std::invalid_argument("session prompt caching supports text only");
         if (!too_long(p)) p.g.scope = prompt_cache.bind(req);
-        return p;
     };
 
     // ======================================================== OpenAI: POST /v1/chat/completions
@@ -3995,7 +3996,11 @@ int main(int argc, char ** argv) {
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         Prep p;
         static const OpenAITools chat;
-        try { p = prepare_cached(rq, body, chat); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        try {
+            const auto cache = cache_request(rq, body);
+            p = prepare(body, &chat);
+            cache_bind(cache, p);
+        } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p); return; }
         const std::string id = rand_id("chatcmpl-");
         const int64_t created = time(nullptr);
@@ -4109,18 +4114,6 @@ int main(int argc, char ** argv) {
     // Stateless unless G9_RESPONSES_STATE=1: the conversation comes whole in `input` and previous_response_id is a 400.
     g9api::response_routes(svr, response_state);
     g9api::ApiRoutes<httplib::Server> routes{svr};
-    routes.input_tokens([&](const httplib::Request & rq, httplib::Response & res) {
-        json body;
-        if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
-        try {
-            response_state.begin(body, g9api::response_session(rq)); // read only
-            json o = g9api::responses_to_oai(body);
-            o.erase("stream");
-            const OpenAITools tools{&body, nullptr};
-            res.set_content(json{{"object", "response.input_tokens"}, {"input_tokens", (int) prepare(std::move(o), &tools).toks.size()}}.dump(), "application/json");
-        } catch (const g9api::StateError &e) { oai_err(res, e.status, e.what()); }
-        catch (const std::exception & e) { oai_err(res, 400, e.what()); }
-    });
     // One Responses turn, for HTTP, SSE and WebSockets: its saved history is put into `body` first (state), then it is prepared
     // here, generated, and ended by g9api::end_response / finish_turn.
     struct ResponsesTurn {
@@ -4128,20 +4121,45 @@ int main(int argc, char ** argv) {
         g9api::ResponseState::Turn state;
         g9api::RespItems items;               // the reply's output items
         Prep p;
+        json compaction;                      // the compaction item that opens the reply, null: none
+        bool compact_only = false;            // it is the whole reply (compaction_trigger)
+        size_t compact_before = 0;            // the prompt's tokens before it
     };
-    auto prepare_responses = [&](const httplib::Request & rq, ResponsesTurn & t, bool generate) {   // generate false: checked only
-        t.items.new_id = [](const char * pre) { return rand_id(pre); };
-        json oai = g9api::responses_to_oai(t.body, &t.items.names);
+    auto render_responses = [&](ResponsesTurn & t, const json * input = nullptr) {   // input: in place of the body's
+        json b = t.body;
+        if (input) b["input"] = *input;
+        json oai = g9api::responses_to_oai(std::move(b), &t.items.names);
         const OpenAITools tools{&t.body, &t.items.names};
-        t.p = generate ? prepare_cached(rq, std::move(oai), tools) : prepare(std::move(oai), &tools);
+        return prepare(std::move(oai), &tools);
+    };
+#include "responses-compact-http.inc"
+    auto prepare_responses = [&](const httplib::Request & rq, ResponsesTurn & t, bool generate) {   // generate false: checked or counted only
+        t.items.new_id = [](const char * pre) { return rand_id(pre); };
+        const auto cache = generate ? cache_request(rq, t.body) : g9cache::Request{};
+        if (compact_codec.ready()) compact_turn(rq, t, generate);
+        else t.p = render_responses(t);
+        if (generate && !t.compact_only) cache_bind(cache, t.p);
         t.base = g9api::resp_object(t.body, rand_id("resp_"), alias);
         response_state.decorate(t.state, t.base);
     };
-    auto respond = [&eng](ResponsesTurn & t, const std::function<bool(const char *, const json &)> & end) {
+    auto respond = [&eng, compact_usage](ResponsesTurn & t, const std::function<bool(const char *, const json &)> & end) {
+        const json only = t.compact_only ? compact_usage(t.compact_before) : json();
         return g9api::stream_responses([&](StreamGuard & guard, const std::function<bool(const common_chat_msg_diff &)> & feed) {
             return run_streamed(eng, t.p, guard, feed);
-        }, *t.p.g.gone, t.base, t.items, end);
+        }, *t.p.g.gone, t.base, t.items, end, t.compaction, only);
     };
+    routes.input_tokens([&](const httplib::Request & rq, httplib::Response & res) {
+        ResponsesTurn t;
+        if (auto e = parse_body(rq, t.body); !e.empty()) { oai_err(res, 400, e); return; }
+        try {
+            t.state = response_state.begin(t.body, g9api::response_session(rq));   // read only
+            if (t.body.is_object()) t.body.erase("stream");
+            prepare_responses(rq, t, false);
+            res.set_content(json{{"object", "response.input_tokens"}, {"input_tokens", (int) t.p.toks.size()}}.dump(), "application/json");
+        } catch (const g9api::StateError &e) { oai_err(res, e.status, e.what()); }
+        catch (const compact::Error & e) { compact_error(res, e); }
+        catch (const std::exception & e) { oai_err(res, 400, e.what()); }
+    });
     routes.responses([&](const httplib::Request & rq, httplib::Response & res) {
         auto t = std::make_shared<ResponsesTurn>();
         if (auto e = parse_body(rq, t->body); !e.empty()) { oai_err(res, 400, e); return; }
@@ -4149,15 +4167,25 @@ int main(int argc, char ** argv) {
             t->state = response_state.begin(t->body, g9api::response_session(rq));
             prepare_responses(rq, *t, true);
         } catch (const g9api::StateError &e) { oai_err(res, e.status, e.what()); return; }
+        catch (const compact::Error & e) { compact_error(res, e); return; }
         catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         Prep & p = t->p;
-        if (too_long(p)) { oai_too_long(res, p, "input"); return; }
-        const bool saved = !t->state.session.empty();
+        if (!t->compact_only && too_long(p)) { oai_too_long(res, p, "input"); return; }
+        const bool saved = !t->state.session.empty() || !t->compaction.is_null();
         if (saved) res.set_header("Cache-Control", "private, no-store");
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
             Reply r;
             auto & items = t->items;
+            auto finish = [&](const json & reply) {
+                try {
+                    g9api::finish_turn(response_state, t->state, reply,
+                        [&] { return !p.g.gone->load() && !rq.is_connection_closed(); },
+                        [&](const json & final) { res.set_content(final.dump(-1, ' ', false, json::error_handler_t::replace), "application/json"); return true; });
+                } catch (const g9api::StateError & e) { oai_err(res, e.status, e.what()); }
+            };
+            if (!t->compaction.is_null()) items.output.push_back(t->compaction);
+            if (t->compact_only) { finish(g9api::resp_done(t->base, items.output, "completed", compact_usage(t->compact_before))); return; }
             try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
             const bool cut = r.o.finish == "length" && r.msg.tool_calls.empty();   // a call cut by the limit is text here (run_whole)
             if (p.g.gone->load()) return;
@@ -4165,12 +4193,8 @@ int main(int argc, char ** argv) {
             items.whole(oai_message(r.msg));
             items.close(!cut);
             if (items.invalid_call) { oai_err(res, 500, "invalid tool arguments", "server_error"); return; }
-            try {
-                g9api::finish_turn(response_state, t->state, g9api::resp_done(t->base, items.output, cut ? "incomplete" : "completed",
-                                                                              g9api::responses_usage(r.o.n_prompt, r.o.n_reused, r.o.n_gen, items.output)),
-                    [&] { return !p.g.gone->load() && !rq.is_connection_closed(); },
-                    [&](const json & final) { res.set_content(final.dump(-1, ' ', false, json::error_handler_t::replace), "application/json"); return true; });
-            } catch (const g9api::StateError & e) { oai_err(res, e.status, e.what()); }
+            finish(g9api::resp_done(t->base, items.output, cut ? "incomplete" : "completed",
+                                    g9api::responses_usage(r.o.n_prompt, r.o.n_reused, r.o.n_gen, items.output)));
             return;
         }
         if (!saved) res.set_header("Cache-Control", "no-cache");

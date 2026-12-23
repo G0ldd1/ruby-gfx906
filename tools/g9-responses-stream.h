@@ -30,14 +30,25 @@ inline json resp_interrupted(const json & base, const json & output, const json 
 
 // run(guard, on_diff) generates and returns the engine's GenOut. end(type, final) is called exactly once with the terminal
 // object, also when the client left or cancelled: the transport decides whether it can still be told.
+// first: a whole item that opens the reply (compaction); with its usage in `only` it is all of the reply and nothing is generated.
 template<class Run, class End>
-bool stream_responses(Run run, const std::atomic<bool> & gone, const json & base, RespItems & it, End end) {
+bool stream_responses(Run run, const std::atomic<bool> & gone, const json & base, RespItems & it, End end,
+                      const json & first = nullptr, const json & only = nullptr) {
     auto fail = [&](const std::string & msg, const json & usage) {   // the open item ends as incomplete (a call: never done)
         it.close(false);
         return end("response.failed", resp_done(base, it.output, "failed", usage, msg));
     };
     if (!it.emit("response.created", json{{"response", base}}) || !it.emit("response.in_progress", json{{"response", base}}))
         return fail("the client closed the stream", nullptr);
+    if (!first.is_null()) {
+        it.output.push_back(first);
+        const json at = {{"output_index", it.output.size() - 1}, {"item", first}};
+        if (!it.emit("response.output_item.added", at) || !it.emit("response.output_item.done", at)) return fail("the client closed the stream", nullptr);
+        if (!only.is_null()) {
+            if (gone.load()) return fail("the client closed the stream", nullptr);
+            return end("response.completed", resp_done(base, it.output, "completed", only));
+        }
+    }
     StreamGuard guard;
     auto feed = [&](const common_chat_msg_diff & d) { return it.feed(d); };
     decltype(run(guard, feed)) o;

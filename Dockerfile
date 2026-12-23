@@ -19,7 +19,7 @@
 
 FROM mixa3607/rocm-gfx906:7.14-complete@sha256:2dfc7673bc16a68ad1b3b72d4e9ec9304f335f8a41c037143e58f1541538b3ae AS toolchain
 
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake ninja-build \
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # scripts/build.sh image (ruby-dev): the toolchain plus ccache, for builds from a checkout

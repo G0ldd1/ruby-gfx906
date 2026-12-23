@@ -40,6 +40,25 @@ static void responses_stream_checks() {
     t = drive([](StreamGuard &, const auto &) -> Out { throw std::runtime_error("engine broke"); });
     CHECK(t.ends == 1 && t.type == "response.failed" && t.final["error"]["message"] == "engine broke", "stream: an engine error is told");
 
+    // compaction: the item opens the reply, or is all of it
+    {
+        const json item = {{"type", "compaction"}, {"id", "cmp_1"}, {"encrypted_content", "x"}}, base = {{"id", "resp_1"}}, usage = {{"input_tokens", 9}};
+        for (bool only : {false, true}) {
+            RespItems i;
+            std::vector<std::string> types;
+            json final;
+            bool ran = false;
+            i.new_id = [](const char * p) { return std::string(p) + "1"; };
+            i.send = [&](const char * type, const json &) { types.push_back(type); return true; };
+            std::atomic<bool> gone{false};
+            stream_responses([&](StreamGuard &, const auto & feed) { ran = true; feed(text("Hi")); return Out{}; }, gone, base, i,
+                             [&](const char *, const json & f) { final = f; return true; }, item, only ? usage : json());
+            CHECK(final["status"] == "completed" && final["output"][0] == item && final["output"].size() == (only ? 1u : 2u) && ran == !only &&
+                  types[2] == "response.output_item.added" && types[3] == "response.output_item.done" && (!only || final["usage"] == usage),
+                  only ? "compaction alone: no generation" : "compaction first, then the reply");
+        }
+    }
+
     // the end of a turn a client interrupted: the event the interrupt held back leaves no gap, whole items stay
     RespItems it;
     std::vector<int> seq;

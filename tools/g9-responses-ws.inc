@@ -57,8 +57,9 @@
                         if (e.status == 404) reject("previous_response_not_found", e.what(), 400, "previous_response_id");
                         else reject("invalid_request", e.what(), e.status);
                         return;
-                    } catch (const std::exception & e) { reject("invalid_request", e.what()); return; }
-                    if (too_long(t.p)) { reject("context_length_exceeded", too_long_msg(t.p)); return; }
+                    } catch (const compact::Error & e) { reject(e.code, e.what(), e.status); return; }
+                    catch (const std::exception & e) { reject("invalid_request", e.what()); return; }
+                    if (!t.compact_only && too_long(t.p)) { reject("context_length_exceeded", too_long_msg(t.p)); return; }
                     if (!parent.empty()) t.base["previous_response_id"] = parent;
                     const std::string id = t.base.at("id");
                     auto & items = t.items;

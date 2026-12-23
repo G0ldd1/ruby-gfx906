@@ -3,6 +3,7 @@
 #include "g9-api.h"
 #include "response_state_test.h"
 #include "g9-tool-guard.h"
+#include "responses-compact-test.h"
 #include "json-schema-to-grammar.h"
 #include "g9-server-gauge.h"
 #include <cctype>
@@ -552,6 +553,7 @@ int main() {
         CHECK(!prom_problem("# TYPE a gauge\na 1\n# TYPE b gauge\nb 1\na{s=\"1\"} 2\n").empty(), "prom check: a family split refused");
         CHECK(prom_problem("# HELP a x\n# TYPE a gauge\na 1\na{s=\"1\"} 2\n").empty(), "prom check: one family, plain and labelled samples accepted");
     }
+    CHECK(g9compact_tests::run() == 0, "Responses compaction contract");
     printf("%s: %d checks, %d failed\n", fails ? "FAIL" : "PASS", n, fails);
     return fails ? 1 : 0;
 }

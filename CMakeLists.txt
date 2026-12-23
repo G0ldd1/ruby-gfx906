@@ -134,6 +134,12 @@ target_sources(g9-server PRIVATE tools/clef-server.cpp)
 if (TARGET g9-server)
     target_include_directories(g9-server PRIVATE ${LCPP}/vendor ${LCPP}/vendor/cpp-httplib)
     target_link_libraries(g9-server PRIVATE vendor::hash)   # Muse Glimmer images: SHA-256 ids (stb_image comes with mtmd)
+    # API #7: a build without OpenSSL still serves all legacy routes.
+    find_package(OpenSSL QUIET COMPONENTS Crypto)
+    if (TARGET OpenSSL::Crypto)
+        target_compile_definitions(g9-server PRIVATE G9_COMPACTION_OPENSSL)
+        target_link_libraries(g9-server PRIVATE OpenSSL::Crypto)
+    endif()
 endif()
 # Image identity regression on the device and host checkpoint stores.
 add_executable(g9-ckpt-image-test EXCLUDE_FROM_ALL tools/g9-ckpt-image-test.cpp)
@@ -165,6 +171,10 @@ set_target_properties(g9-q4bool-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE
 # CPU only: the Ollama / Anthropic request conversions and stream events of g9-server (tools/g9-api.h)
 add_executable(g9-api-test EXCLUDE_FROM_ALL tools/g9-api-test.cpp)
 target_link_libraries(g9-api-test PRIVATE llama-common)
+if (TARGET OpenSSL::Crypto)
+    target_compile_definitions(g9-api-test PRIVATE G9_COMPACTION_OPENSSL)
+    target_link_libraries(g9-api-test PRIVATE OpenSSL::Crypto)
+endif()
 target_include_directories(g9-api-test PRIVATE ${LCPP}/vendor)
 set_target_properties(g9-api-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 # CPU-only native runtime contract and privacy checks (no model or listener).
