@@ -505,6 +505,36 @@ def rtext(r):
     return "".join(c.get("text", "") for it in r["output"] if it["type"] == "message" for c in it["content"])
 
 
+def rs_disconnect():
+    # End a live response after its first nonempty text delta. The same
+    # single-slot server must recover and produce the earlier greedy reply.
+    control = {"model": "m", "temperature": 0, "reasoning": {"effort": "none"},
+               "input": Q, "max_output_tokens": 128}
+    expected = rtext(resp(control))
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    try:
+        req_body = dict(control, stream=True, max_output_tokens=2048,
+                        input="Write a very long story about a lighthouse.")
+        conn.request("POST", "/v1/responses", json.dumps(req_body), {"Content-Type": "application/json"})
+        with conn.getresponse() as stream:
+            if stream.status != 200 or not stream.getheader("Content-Type", "").startswith("text/event-stream"):
+                raise RuntimeError(f"expected SSE, got HTTP {stream.status}")
+            for line in stream:
+                if not line.startswith(b"data: "):
+                    continue
+                event = json.loads(line[6:])
+                if event.get("type") == "response.output_text.delta" and event.get("delta"):
+                    break
+            else:
+                raise RuntimeError("no text delta before end of stream")
+    finally:
+        conn.close()
+    status, _, data = req("POST", "/v1/responses", control, timeout=60)
+    result = json.loads(data)
+    say(status == 200 and result.get("status") == "completed" and expected.strip() and rtext(result) == expected,
+        "responses.disconnect", "greedy recovery after a mid-stream disconnect")
+
+
 def rs_basic():
     base = {"model": "m", "input": Q, "temperature": 0, "max_output_tokens": 256, "reasoning": {"effort": "none"}}
     a = resp(base)
@@ -605,5 +635,5 @@ def rs_errors():
 
 
 for c, f in [("responses.basic", rs_basic), ("responses.limit", rs_limit), ("responses.reasoning", rs_think), ("responses.tools", rs_tools),
-             ("responses.json-schema", rs_schema), ("responses.errors", rs_errors)]:
+             ("responses.json-schema", rs_schema), ("responses.errors", rs_errors), ("responses.disconnect", rs_disconnect)]:
     run(c, f)
