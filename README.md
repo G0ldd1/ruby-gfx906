@@ -261,7 +261,7 @@ Ruby packs inputs for dense verification, writes small top-k results directly an
 - **Experimental:** [Flint 40B](models/flint/README.md) for single-slot text and [Clef-2](models/clef-2/README.md) for decisions
 - **GPUs:** one or two gfx906 cards ([docs/multi-gpu.md](docs/multi-gpu.md))
 - **Speculative decoding:** MTP, lossless (the output is what the model would pick anyway)
-- **Server:** OpenAI, Ollama and Anthropic APIs, streaming, tool calls, thinking, structured output, embeddings,
+- **Server:** OpenAI (chat completions and Responses), Ollama and Anthropic APIs, streaming, tool calls, thinking, structured output, embeddings,
   reranking, `/metrics`
 - **Context:** up to 262K, with an f16 or q8_0 KV cache; Qwen4-35B-A3B up to 1M with the KV cache in host RAM
 - **Fit check:** Ruby checks that the model fits before it loads, picks the largest context that does, and says

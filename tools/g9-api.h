@@ -1,7 +1,7 @@
 // The other APIs g9-server speaks, as conversions to and from its OpenAI chat request: Ollama (/api/chat,
-// /api/generate) and Anthropic Messages (/v1/messages). A request is turned into an OpenAI chat body and goes down the
-// same path as /v1/chat/completions (template, tools, grammar, thinking, images); the reply is written back in the
-// caller's format. JSON only: no engine, so g9-api-test checks it on the CPU.
+// /api/generate), Anthropic Messages (/v1/messages) and OpenAI Responses (/v1/responses). A request is turned into an
+// OpenAI chat body and goes down the same path as /v1/chat/completions (template, tools, grammar, thinking, images); the
+// reply is written back in the caller's format. JSON only: no engine, so g9-api-test checks it on the CPU.
 #pragma once
 #include "chat.h"
 #include <set>
@@ -430,6 +430,331 @@ struct AnthBlocks {
             if (!d.tool_call_delta.arguments.empty() && !delta(json{{"type", "input_json_delta"}, {"partial_json", d.tool_call_delta.arguments}})) return false;
         }
         return true;
+    }
+};
+
+// ---------------------------------------------------------------- OpenAI Responses
+
+inline std::string resp_str(const json & o, const char * k) {   // an optional string field, "" when it is not there
+    return o.is_object() && o.contains(k) && o.at(k).is_string() ? o.at(k).get<std::string>() : std::string();
+}
+
+// a namespace's tool as the one function name the model sees: namespace + name, with "__" between them unless one
+// brings an underscore there ("mcp__files" + "read" -> "mcp__files__read")
+inline std::string resp_tool_name(const std::string & ns, const std::string & name) {
+    return ns + (ns.empty() || ns.back() == '_' || name.empty() || name[0] == '_' ? "" : "__") + name;
+}
+
+// a string, or the text of content parts joined (input_text, output_text, reasoning_text, summary_text, a refusal). In
+// a tool output (tool_output = true) an image becomes a placeholder, as in the Anthropic path (no vision in tool messages).
+inline std::string resp_text_of(const json & content, const char * where, bool tool_output = false) {
+    if (content.is_string()) return content.get<std::string>();
+    if (!content.is_array()) throw bad_request(std::string(where) + " must be a string or a list of content parts");
+    std::string s;
+    auto add = [&](const std::string & x) { if (!s.empty()) s += "\n"; s += x; };
+    for (auto & pt : content) {
+        const std::string t = resp_str(pt, "type");
+        if (pt.is_object() && pt.contains("text") && pt.at("text").is_string()) add(pt.at("text").get<std::string>());
+        else if (t == "refusal") add(resp_str(pt, "refusal"));
+        else if (tool_output && t == "input_image") add("[image omitted: images are not supported in tool results]");
+        else throw bad_request("content part type '" + t + "' is not supported in " + where);
+    }
+    return s;
+}
+
+// a user message's content -> OpenAI chat content: a string, or text / image_url parts when it holds an image
+inline json resp_user_content(const json & c) {
+    json parts = json::array();
+    bool img = false;
+    if (c.is_array()) for (auto & pt : c) {
+        if (resp_str(pt, "type") != "input_image") { parts.push_back(json{{"type", "text"}, {"text", resp_text_of(json::array({pt}), "a user message")}}); continue; }
+        if (resp_str(pt, "image_url").empty()) throw bad_request("input_image needs image_url (a base64 data: URL); file_id is not supported");
+        parts.push_back(json{{"type", "image_url"}, {"image_url", {{"url", pt.at("image_url")}}}});
+        img = true;
+    }
+    if (img) return parts;
+    return resp_text_of(c, "a user message");
+}
+
+// POST /v1/responses (and input_tokens) body -> OpenAI chat body. The server keeps no responses: the conversation comes
+// whole in `input`. Adjacent reasoning, assistant message and function_call items are one assistant turn, as the model
+// wrote it, so the template renders the prompt the reply was written after and the server reuses that prefix.
+// `names` (optional) gets the tools that are not plain functions, by the name the model sees: {"custom": true} for a
+// custom (freeform) tool, offered as a function with one string argument `input`, and {"namespace", "name"} for a
+// tool of a namespace, offered under resp_tool_name's name.
+inline json responses_to_oai(json b, json * names = nullptr) {
+    if (!b.is_object()) throw bad_request("the request body must be a JSON object");
+    drop_nulls(b);
+    for (const char * k : {"previous_response_id", "conversation", "prompt"})
+        if (b.contains(k)) throw bad_request(std::string(k) + " is not supported: this server stores nothing between requests, send the whole conversation in input");
+    if (b.contains("background") && b.at("background") == true) throw bad_request("background is not supported");
+    json o = json::object(), msgs = json::array(), kinds = json::object();
+    std::string sys = b.contains("instructions") ? str_of(b.at("instructions"), "instructions") : "";
+    auto turn = [&]() -> json & {   // the open assistant turn
+        if (msgs.empty() || msgs.back()["role"] != "assistant") msgs.push_back(json{{"role", "assistant"}, {"content", ""}});
+        return msgs.back();
+    };
+    auto call = [&](const json & it, const std::string & args) {
+        turn()["tool_calls"].push_back(json{{"id", str_of(need(it, "call_id", "function_call"), "call_id")}, {"type", "function"},
+                                            {"function", {{"name", resp_tool_name(resp_str(it, "namespace"), str_of(need(it, "name", "function_call"), "name"))},
+                                                          {"arguments", args.empty() ? "{}" : args}}}});
+    };
+    const json & in = need(b, "input", "responses");
+    if (in.is_string()) msgs.push_back(json{{"role", "user"}, {"content", in}});
+    else if (!in.is_array()) throw bad_request("input must be a string or a list of items");
+    else for (auto & it : in) {
+        if (!it.is_object()) throw bad_request("each input item must be an object");
+        std::string type = resp_str(it, "type");
+        if (type.empty() && it.contains("role")) type = "message";   // {"role", "content"} without a type
+        if (type == "message") {
+            const std::string role = str_of(need(it, "role", "message"), "role");
+            const json & c = need(it, "content", "message");
+            if (role == "assistant") { json & m = turn(); m["content"] = m["content"].get<std::string>() + resp_text_of(c, "an assistant message"); }
+            else if (role == "user") msgs.push_back(json{{"role", "user"}, {"content", resp_user_content(c)}});
+            else if (role == "system" || role == "developer") {
+                // one system message, at the start (a template takes no other): those before the first turn join the
+                // instructions, a later one is a user turn where it stands, so the prompt before it stays as it was
+                const std::string t = resp_text_of(c, "a system message");
+                if (msgs.empty()) sys += (sys.empty() ? "" : "\n\n") + t;
+                else msgs.push_back(json{{"role", "user"}, {"content", t}});
+            } else throw bad_request("input: role must be 'user', 'assistant', 'system' or 'developer', got '" + role + "'");
+        } else if (type == "reasoning") {   // ours carry the text in content; a summary is read when there is no content
+            const char * k = it.contains("content") && it.at("content").is_array() && !it.at("content").empty() ? "content" : "summary";
+            const std::string r = it.contains(k) ? resp_text_of(it.at(k), "a reasoning item") : "";
+            if (!r.empty()) { json & m = turn(); m["reasoning_content"] = m.value("reasoning_content", std::string()) + r; }
+        } else if (type == "function_call") {
+            const json & a = it.contains("arguments") ? it.at("arguments") : json();
+            call(it, a.is_string() ? a.get<std::string>() : a.is_null() ? "" : a.dump());
+        } else if (type == "custom_tool_call") call(it, json{{"input", str_of(need(it, "input", "custom_tool_call"), "input")}}.dump());
+        else if (type == "function_call_output" || type == "custom_tool_call_output")
+            msgs.push_back(json{{"role", "tool"}, {"tool_call_id", str_of(need(it, "call_id", type.c_str()), "call_id")},
+                                {"content", resp_text_of(need(it, "output", type.c_str()), "a tool output", true)}});
+        else throw bad_request("input item type '" + type + "' is not supported" + (type == "item_reference" ? ": this server stores nothing between requests, send the item itself" : ""));
+    }
+    if (!sys.empty()) msgs.insert(msgs.begin(), json{{"role", "system"}, {"content", sys}});
+    if (msgs.empty()) throw bad_request("input is empty: send at least one message");
+    o["messages"] = msgs;
+    if (b.contains("tools")) {
+        const json & ts = b.at("tools");
+        if (!ts.is_array()) throw bad_request("tools must be a list");
+        json out = json::array();
+        std::function<void(const json &, const std::string &)> add = [&](const json & t, const std::string & ns) {
+            if (!t.is_object()) throw bad_request("each tool must be an object");
+            const std::string ty = resp_str(t, "type");
+            if (ty == "namespace" && ns.empty()) {
+                const std::string n = str_of(need(t, "name", "namespace"), "namespace name");
+                if (n.empty() || !t.contains("tools") || !t.at("tools").is_array()) throw bad_request("a namespace needs a name and a list of tools");
+                for (auto & x : t.at("tools")) add(x, n);
+                return;
+            }
+            if (ty != "function" && ty != "custom") { skipped_tool(ty); return; }   // OpenAI's own tools (web_search, tool_search, ...) run on their servers
+            const std::string own = str_of(need(t, "name", "tool"), "tool name"), name = resp_tool_name(ns, own);
+            json fn = {{"name", name}};
+            std::string d = resp_str(t, "description");
+            if (ty == "custom") {   // freeform input: one string argument; its grammar is not enforced, the model is told it
+                const json f = t.contains("format") ? t.at("format") : json();
+                if (resp_str(f, "type") == "grammar") d += "\n\nThe input must follow this " + resp_str(f, "syntax") + " grammar:\n" + resp_str(f, "definition");
+                fn["parameters"] = json{{"type", "object"}, {"properties", {{"input", {{"type", "string"}}}}}, {"required", json::array({"input"})}};
+                kinds[name]["custom"] = true;
+            } else fn["parameters"] = t.contains("parameters") && t.at("parameters").is_object() ? t.at("parameters") : json{{"type", "object"}, {"properties", json::object()}};
+            if (!d.empty()) fn["description"] = d;
+            if (!ns.empty()) { kinds[name]["namespace"] = ns; kinds[name]["name"] = own; }
+            out.push_back(json{{"type", "function"}, {"function", fn}});
+        };
+        for (auto & t : ts) add(t, "");
+        if (!out.empty()) o["tools"] = out;
+    }
+    if (b.contains("tool_choice")) {
+        const json & tc = b.at("tool_choice");
+        const std::string ty = tc.is_string() ? tc.get<std::string>() : resp_str(tc, "type");
+        if (tc.is_string() && (ty == "auto" || ty == "none" || ty == "required")) o["tool_choice"] = ty;
+        else if (tc.is_object() && (ty == "function" || ty == "custom"))   // one named tool: /v1/chat/completions offers only that one, and requires a call
+            o["tool_choice"] = json{{"type", "function"}, {"function", {{"name", resp_tool_name(resp_str(tc, "namespace"), str_of(need(tc, "name", "tool_choice"), "tool_choice.name"))}}}};
+        else throw bad_request("tool_choice '" + ty + "' is not supported: it must be auto, none, required, or name a function or custom tool (tools of other types are skipped)");
+    }
+    if (b.contains("parallel_tool_calls")) o["parallel_tool_calls"] = b.at("parallel_tool_calls").get<bool>();
+    if (b.contains("max_output_tokens")) {
+        const json & mt = b.at("max_output_tokens");
+        const long long cap = 1 << 30;   // more is no limit either, and would not fit the int it ends up in
+        const long long n = mt.is_number_unsigned() ? (mt.get<unsigned long long>() > (unsigned long long) cap ? cap : mt.get<long long>()) : mt.is_number_integer() ? mt.get<long long>() : 0;
+        if (n < 1) throw bad_request("max_output_tokens must be a positive integer");
+        o["max_tokens"] = n > cap ? cap : n;
+    } else o["max_tokens"] = 1 << 30;   // none (Codex has no setting for one): the context is the limit, not the chat default of 8192
+    for (const char * k : {"temperature", "top_p"})
+        if (b.contains(k)) { if (!b.at(k).is_number()) throw bad_request(std::string(k) + " must be a number"); o[k] = b.at(k); }
+    if (b.contains("reasoning")) {   // reasoning.effort: /v1/chat/completions maps it to the template (none: thinking off)
+        const json & r = b.at("reasoning");
+        if (!r.is_object()) throw bad_request("reasoning must be an object");
+        if (r.contains("effort") && !r.at("effort").is_null()) o["reasoning_effort"] = r.at("effort");
+    }
+    if (b.contains("text")) {
+        const json & tx = b.at("text");
+        if (!tx.is_object()) throw bad_request("text must be an object");
+        const json f = tx.contains("format") ? tx.at("format") : json();
+        const std::string ty = resp_str(f, "type");
+        if (ty == "json_schema") o["response_format"] = json{{"type", "json_schema"}, {"json_schema", {{"name", resp_str(f, "name")}, {"schema", need(f, "schema", "text.format")}}}};
+        else if (ty == "json_object") o["response_format"] = json{{"type", "json_object"}};
+        else if (!f.is_null() && ty != "text") throw bad_request("text.format.type must be text, json_object or json_schema");
+    }
+    if (b.contains("stream")) o["stream"] = b.at("stream").get<bool>();
+    if (names) *names = kinds;
+    return o;
+}
+
+// the response object before its reply: what the request asked for, as OpenAI's SDKs read it back. `store` is false
+// whatever was sent: nothing is kept.
+inline json resp_object(const json & b, const std::string & id, const std::string & model) {
+    auto get = [&](const char * k, const json & def) { return b.is_object() && b.contains(k) && !b.at(k).is_null() ? b.at(k) : def; };
+    return json{{"id", id}, {"object", "response"}, {"created_at", (int64_t) time(nullptr)}, {"status", "in_progress"}, {"background", false},
+                {"error", nullptr}, {"incomplete_details", nullptr}, {"instructions", get("instructions", nullptr)},
+                {"max_output_tokens", get("max_output_tokens", nullptr)}, {"model", model}, {"output", json::array()},
+                {"parallel_tool_calls", get("parallel_tool_calls", true)}, {"previous_response_id", nullptr},
+                {"reasoning", get("reasoning", json{{"effort", nullptr}, {"summary", nullptr}})}, {"store", false},
+                {"temperature", get("temperature", nullptr)}, {"text", get("text", json{{"format", {{"type", "text"}}}})},
+                {"tool_choice", get("tool_choice", "auto")}, {"tools", get("tools", json::array())}, {"top_p", get("top_p", nullptr)},
+                {"truncation", "disabled"}, {"usage", nullptr}, {"metadata", get("metadata", json::object())}};
+}
+
+// the response object at its end. status: completed, incomplete (cut by the token limit) or failed (`error` says why)
+inline json resp_done(json r, const json & output, const std::string & status, const json & usage, const std::string & error = "") {
+    r["status"] = status;
+    r["output"] = output;
+    r["usage"] = usage;
+    if (status == "completed") r["completed_at"] = (int64_t) time(nullptr);
+    else if (status == "incomplete") r["incomplete_details"] = json{{"reason", "max_output_tokens"}};
+    else r["error"] = json{{"code", "server_error"}, {"message", error}};
+    return r;
+}
+
+// Streamed reply -> Responses output items and their events: response.output_item.added, the deltas, the done events.
+// send(event, data) returns false when the client is gone. `output` is the response's output so far. A whole reply
+// goes through whole() with no send, so a reply has the same items streamed or not.
+struct RespItems {
+    std::function<bool(const char *, const json &)> send;
+    std::function<std::string(const char *)> new_id;   // an id with this prefix
+    json names = json::object();           // from responses_to_oai: the custom and namespace tools
+    json output = json::array();
+    int seq = 0;                           // the next event's sequence_number
+    std::string cur;                       // the open item's type, "" none
+    std::string text;                      // the open item's text, or its call's arguments, so far
+    size_t tool = std::string::npos;       // the open call's index
+    bool any_tool = false;
+
+    bool emit(const char * type, const json & d) {
+        json e = {{"type", type}, {"sequence_number", seq++}};
+        for (auto it = d.begin(); it != d.end(); ++it) e[it.key()] = it.value();
+        return !send || send(type, e);
+    }
+    bool is_call() const { return cur == "function_call" || cur == "custom_tool_call"; }
+    json at() const {   // where an event of the open item belongs
+        json d = {{"item_id", output.back().at("id")}, {"output_index", output.size() - 1}};
+        if (!is_call()) d["content_index"] = 0;
+        return d;
+    }
+    json part() const {
+        if (cur == "reasoning") return json{{"type", "reasoning_text"}, {"text", text}};
+        return json{{"type", "output_text"}, {"text", text}, {"annotations", json::array()}};
+    }
+    bool open(json item) {
+        if (!close()) return false;
+        cur = item.at("type").get<std::string>();
+        item["status"] = "in_progress";
+        output.push_back(item);
+        if (!emit("response.output_item.added", json{{"output_index", output.size() - 1}, {"item", item}})) return false;
+        if (is_call()) return true;
+        json d = at();
+        d["part"] = part();
+        return emit("response.content_part.added", d);
+    }
+    bool delta(const char * event, const std::string & s) {
+        text += s;
+        json d = at();
+        d["delta"] = s;
+        if (cur == "message") d["logprobs"] = json::array();
+        return emit(event, d);
+    }
+    // the open item ends. ok = false (the reply was cut, or failed, inside it): its status is "incomplete". A call that
+    // is not ok, or whose arguments are not whole JSON, gets no done events: a client that runs each call as it is
+    // done (Codex) must never see a half-written one.
+    bool close(bool ok = true) {
+        if (cur.empty()) return true;
+        json & item = output.back();
+        json d = at();
+        item["status"] = ok ? "completed" : "incomplete";
+        if (!is_call()) {
+            const json p = part();
+            item["content"] = json::array({p});
+            d["text"] = text;
+            if (cur == "message") d["logprobs"] = json::array();
+            if (!emit(cur == "message" ? "response.output_text.done" : "response.reasoning_text.done", d)) return false;
+            d.erase("text"); d.erase("logprobs");
+            d["part"] = p;
+            if (!emit("response.content_part.done", d)) return false;
+        } else {
+            const bool custom = cur == "custom_tool_call";
+            if (text.empty()) text = "{}";
+            const json args = json::parse(text, nullptr, false);
+            if (!ok || args.is_discarded()) { item["status"] = "incomplete"; item[custom ? "input" : "arguments"] = text; cur.clear(); text.clear(); return true; }
+            if (custom) {   // the function's one argument is the tool's input; it goes out whole
+                item["input"] = args.is_object() && args.contains("input") && args.at("input").is_string() ? args.at("input").get<std::string>() : text;
+                d["delta"] = item["input"];
+                if (!emit("response.custom_tool_call_input.delta", d)) return false;
+                d.erase("delta");
+                d["input"] = item["input"];
+                if (!emit("response.custom_tool_call_input.done", d)) return false;
+            } else {
+                item["arguments"] = text;
+                d["name"] = item["name"];
+                d["arguments"] = text;
+                if (!emit("response.function_call_arguments.done", d)) return false;
+            }
+        }
+        cur.clear(); text.clear();
+        return emit("response.output_item.done", json{{"output_index", output.size() - 1}, {"item", item}});
+    }
+
+    bool feed(const common_chat_msg_diff & d) {
+        if (!d.reasoning_content_delta.empty()) {
+            if (cur != "reasoning" && !open(json{{"type", "reasoning"}, {"id", new_id("rs_")}, {"summary", json::array()}, {"content", json::array()}})) return false;
+            if (!delta("response.reasoning_text.delta", d.reasoning_content_delta)) return false;
+        }
+        if (!d.content_delta.empty()) {
+            if (cur != "message" && !open(json{{"type", "message"}, {"id", new_id("msg_")}, {"role", "assistant"}, {"content", json::array()}})) return false;
+            if (!delta("response.output_text.delta", d.content_delta)) return false;
+        }
+        if (d.tool_call_index != std::string::npos) {
+            if (!is_call() || tool != d.tool_call_index) {
+                any_tool = true;
+                tool = d.tool_call_index;
+                const json k = names.value(d.tool_call_delta.name, json::object());
+                const bool custom = k.value("custom", false);
+                json item = {{"type", custom ? "custom_tool_call" : "function_call"}, {"id", new_id(custom ? "ctc_" : "fc_")},
+                             {"call_id", d.tool_call_delta.id.empty() ? new_id("call_") : d.tool_call_delta.id},
+                             {"name", k.value("name", d.tool_call_delta.name)}, {custom ? "input" : "arguments", ""}};
+                if (k.contains("namespace")) item["namespace"] = k.at("namespace");
+                if (!open(item)) return false;
+            }
+            if (cur == "custom_tool_call") text += d.tool_call_delta.arguments;
+            else if (!d.tool_call_delta.arguments.empty() && !delta("response.function_call_arguments.delta", d.tool_call_delta.arguments)) return false;
+        }
+        return true;
+    }
+    // a finished reply (OpenAI message JSON: reasoning_content, content, tool_calls) as the same items
+    void whole(const json & mj) {
+        common_chat_msg_diff d;
+        d.reasoning_content_delta = resp_str(mj, "reasoning_content");
+        d.content_delta = resp_str(mj, "content");
+        feed(d);
+        if (!mj.contains("tool_calls")) return;
+        size_t i = 0;
+        for (auto & tc : mj.at("tool_calls")) {
+            d = {};
+            d.tool_call_index = i++;
+            d.tool_call_delta.id = resp_str(tc, "id");
+            d.tool_call_delta.name = resp_str(tc.at("function"), "name");
+            d.tool_call_delta.arguments = resp_str(tc.at("function"), "arguments");
+            feed(d);
+        }
     }
 };
 
