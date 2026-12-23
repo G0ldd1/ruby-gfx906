@@ -38,14 +38,16 @@ import time
 import urllib.parse
 
 import ruby
+import ruby_models_api
 
 EMBED_PATHS = {"/v1/embeddings", "/embeddings"}
 RERANK_PATHS = {"/v1/rerank", "/rerank", "/v1/reranking", "/reranking"}
 CHAT_PATHS = {"/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions", "/v1/messages",
               "/api/chat", "/api/generate"}
 WANT = {"embed": "an embedding", "rerank": "a reranker", "chat": "a chat"}
+KEYED = ("G9_RESPONSES_STATE", "G9_RESPONSES_COMPACT", "G9_RESPONSES_WS")
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
-       "transfer-encoding", "upgrade", "content-length", "host", "authorization", "x-api-key"}
+       "transfer-encoding", "upgrade", "content-length", "host", "authorization", "x-api-key", "x-ruby-model-admin-key"}
 
 
 def log(msg):
@@ -200,6 +202,47 @@ class Router:
 
     # --------------------------------------------------------------------------------------------- load / unload
 
+    def _reserve_load(self, b, placement):
+        b.cards, b.need = placement
+        b.state, b.error = "loading", None
+        self.busy = True
+
+    def _admission_result(self, b):
+        """Immediate result if admission cannot or need not start. Caller holds cond."""
+        info = ruby_models_api.record(self, b)
+        if info["state"] == "ready":
+            return 200, info
+        if self.busy or b.state in ("loading", "stopping") or b.inflight:
+            return 409, None
+        if b.state == "failed" and time.time() - b.failed_at < 10:
+            return 503, None
+        return None
+
+    def load_available(self, b):
+        """Load an operator-configured backend using only spare capacity."""
+        with self.cond:
+            result = self._admission_result(b)
+            if result is not None:
+                return result
+
+        # File metadata can be slow on a mounted volume. Keep inference free to acquire.
+        available = not (b.entry.get("args") or b.entry.get("env")) and ruby_models_api.local_files(self, b)
+        with self.cond:
+            result = self._admission_result(b)
+            if result is not None:
+                return result
+            if not available:
+                return 501, None
+            placement = self.place(b, (b,))
+            if placement is None:
+                return 409, None
+            self._reserve_load(b, placement)
+        # _start owns completion and wakes any inference waiter. It never evicts.
+        self._start(b)
+        with self.cond:
+            info = ruby_models_api.record(self, b)
+            return (200, info) if info["state"] == "ready" else (503, None)
+
     def acquire(self, name):
         """the ready backend for name, with a request counted on it; loads (and unloads others) as needed."""
         b = self.backends[name]
@@ -224,9 +267,7 @@ class Router:
                 else:
                     pl = self.place(b)
                     if pl:
-                        b.cards, b.need = pl
-                        b.state, b.error = "loading", None
-                        self.busy = True
+                        self._reserve_load(b, pl)
                         act = ("load", b)
                     else:
                         vs = self.victims(b)
@@ -257,7 +298,7 @@ class Router:
             b.last_used = time.time()
             self.cond.notify_all()
 
-    def _start(self, b):
+    def _spawn(self, b):
         e = b.entry
         args, env_extra = ruby.server_args(e, self.mdir, host="127.0.0.1", port=b.port)
         argv = shlex.split(self.server_bin) + args + (["--alias", b.name] if self.typ(b.name) == "chat" else [])
@@ -265,6 +306,11 @@ class Router:
         env.pop("G9_VRAM_LIMIT_GB", None)            # the router plans the cards; a ballast per process would stack
         env.pop("API_KEY", None)
         env.update(env_extra)
+        env.pop("RUBY_MODEL_ADMIN_KEY", None)
+        # The key is checked here, not in the model servers, and a server refuses to start with these and no key.
+        for k in KEYED:
+            if env.pop(k, None) == "1":
+                log("%s has no effect behind ruby serve (docs/api.md)" % k)
         if all(self.cards[c].get("hip_env") is not None for c in b.cards):
             # the card's number among every GPU this process's ROCR_VISIBLE_DEVICES shows (a display Radeon counts)
             cards = [str(self.cards[c]["hip_env"]) for c in b.cards]
@@ -277,16 +323,18 @@ class Router:
         log("loading %s on card%s %s (about %.1f GB a card of %s planned): %s" % (
             b.name, "s" if len(b.cards) > 1 else "", ",".join(map(str, b.cards)), b.need,
             "/".join("%.1f" % ruby.usable_gb(self.cards[c]) for c in b.cards), " ".join(argv)))
-        t0 = time.time()
-        err = None
-        try:
-            lf = open(b.log_path, "ab")
+        with open(b.log_path, "ab") as lf:
             lf.write(("\n==== %s %s\n" % (time.strftime("%F %T"), " ".join(argv))).encode())
             lf.flush()
             b.proc = subprocess.Popen(argv, env=env, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                       start_new_session=True)
-            lf.close()
-        except OSError as ex:
+
+    def _start(self, b):
+        t0 = time.time()
+        err = None
+        try:
+            self._spawn(b)
+        except (OSError, ValueError, TypeError, KeyError, IndexError) as ex:
             err = "could not start %s: %s" % (self.server_bin, ex)
         while err is None:
             if b.proc.poll() is not None:
@@ -428,6 +476,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "ruby-serve/1"
     router = None
     api_key = None
+    models_admin_key = None
+    models_admin_enabled = False
     request_timeout = 3600.0
 
     def log_message(self, fmt, *a):
@@ -436,11 +486,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # ---------------------------------------------------------------------------------------------------- replies
 
-    def send_json(self, status, obj):
+    def send_json(self, status, obj, *, no_store=False):
         b = json.dumps(obj).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(b)))
+        if no_store:
+            self.send_header("Cache-Control", "no-store")
+            if self.close_connection:
+                self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(b)
@@ -476,6 +530,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
+        # API81 management owns this subtree. Never forward it to a backend.
+        if ruby_models_api.model_route(u.path):
+            return ruby_models_api.serve(self, u)
         R = self.router
         if u.path in ("/", "/health"):
             return self.send_json(200, {"status": "ok", "models": {n: b.state for n, b in R.backends.items()}})
@@ -517,6 +574,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urllib.parse.urlsplit(self.path)
+        # API81 management owns this subtree. Never forward it to a backend.
+        if ruby_models_api.model_route(u.path):
+            return ruby_models_api.serve(self, u)
         R = self.router
         try:
             body = self.read_body()
@@ -636,6 +696,9 @@ def serve(a):
             key = f.read().strip()
     R = Router(reg, mdir, cards, a.server_bin, os.environ.get("RUBY_LOG_DIR", "/tmp/ruby-serve"), a.idle_unload * 60)
     Handler.router, Handler.api_key = R, key or None
+    Handler.models_admin_key = os.environ.get("RUBY_MODEL_ADMIN_KEY")
+    Handler.models_admin_enabled = ruby_models_api.admin_enabled(
+        Handler.api_key, Handler.models_admin_key, os.environ.get("RUBY_MODEL_ADMIN") == "1")
     Handler.request_timeout = float(os.environ.get("RUBY_REQUEST_TIMEOUT", "3600"))
     srv = Server((a.host, a.port), Handler)
 

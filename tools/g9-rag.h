@@ -15,6 +15,7 @@
 #include "embed.h"
 #include "text.h"
 #include "httplib.h"
+#include "ruby-models-api.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <atomic>
@@ -306,6 +307,13 @@ inline int rag_main(int argc, char ** argv) {
         rag.model_entries(j["data"]);
         res.set_content(j.dump(), "application/json");
     });
+    // API81 management: auxiliary-only servers also expose their loaded inventory.
+    {
+        rjson inventory = rjson::array(), rag_models = rjson::array();
+        rag.model_entries(rag_models);
+        g9models::append_rag(inventory, rag_models);
+        g9models::routes(svr, !api_key.empty(), inventory);
+    }
     svr.Get("/metrics", [&](const httplib::Request &, httplib::Response & res) {
         char b[512];
         snprintf(b, sizeof b, "# HELP ruby_rag_tokens_total Tokens embedded or reranked.\n# TYPE ruby_rag_tokens_total counter\nruby_rag_tokens_total %ld\n"

@@ -54,6 +54,7 @@
 #include "g9-prompt-cache.h"
 #include "g9-fim-vocab.h"
 #include "g9-gemini.h"
+#include "ruby-models-api.h"
 #include "json-schema-to-grammar.h"
 #include "fit.h"
 #include "mtp_head.h"
@@ -3550,6 +3551,15 @@ int main(int argc, char ** argv) {
         rag.model_entries(j["data"]);
         res.set_content(j.dump(), "application/json");
     });
+
+    // API81 management: register once after common auth, independently of /v1/models.
+    {
+        json inventory = json::array({g9models::ready_model(alias, "chat", n_ctx)});
+        json rag_models = json::array();
+        rag.model_entries(rag_models);
+        g9models::append_rag(inventory, rag_models);
+        g9models::routes(svr, !api_key.empty(), inventory);
+    }
 
     // ---- an OpenAI chat body -> Prep (throws on a bad request: the caller answers 400)
     auto sampler_from = [&sp_def](const json & body, GenReq & g) {
