@@ -47,6 +47,8 @@
 #include "g9-api-routes.h"
 #include "response_state_http.h"
 #include "response_turn.h"
+#include "g9-responses-stream.h"
+#include "g9-responses-ws.h"
 #include "g9-tool-guard.h"   // strict schemas and checked tool batches
 #include "g9-prompt-cache.h"
 #include "json-schema-to-grammar.h"
@@ -3419,6 +3421,12 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "g9-server: G9_RESPONSES_STATE=1 requires an API key\n");
         return 1;
     }
+    const char * ws_opt = getenv("G9_RESPONSES_WS");
+    const bool ws_enabled = ws_opt && std::string(ws_opt) == "1";
+    if (ws_enabled && api_key.empty()) {
+        fprintf(stderr, "g9-server: G9_RESPONSES_WS=1 requires an API key\n");
+        return 1;
+    }
     g9api::ResponseState response_state(state_enabled);
     httplib::Server svr;
     if (!api_key.empty())   // every route but /health needs "Authorization: Bearer KEY" or "x-api-key: KEY" (compared in constant time)
@@ -4113,30 +4121,43 @@ int main(int argc, char ** argv) {
         } catch (const g9api::StateError &e) { oai_err(res, e.status, e.what()); }
         catch (const std::exception & e) { oai_err(res, 400, e.what()); }
     });
-    routes.responses([&](const httplib::Request & rq, httplib::Response & res) {
-        json body;
-        if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
+    // One Responses turn, for HTTP, SSE and WebSockets: its saved history is put into `body` first (state), then it is prepared
+    // here, generated, and ended by g9api::end_response / finish_turn.
+    struct ResponsesTurn {
+        json body, base;                      // the request with its history; the response object without its output
+        g9api::ResponseState::Turn state;
+        g9api::RespItems items;               // the reply's output items
         Prep p;
-        g9api::RespItems items;   // the reply's output items; the stream's copy sends their events
-        g9api::ResponseState::Turn turn;
+    };
+    auto prepare_responses = [&](const httplib::Request & rq, ResponsesTurn & t, bool generate) {   // generate false: checked only
+        t.items.new_id = [](const char * pre) { return rand_id(pre); };
+        json oai = g9api::responses_to_oai(t.body, &t.items.names);
+        const OpenAITools tools{&t.body, &t.items.names};
+        t.p = generate ? prepare_cached(rq, std::move(oai), tools) : prepare(std::move(oai), &tools);
+        t.base = g9api::resp_object(t.body, rand_id("resp_"), alias);
+        response_state.decorate(t.state, t.base);
+    };
+    auto respond = [&eng](ResponsesTurn & t, const std::function<bool(const char *, const json &)> & end) {
+        return g9api::stream_responses([&](StreamGuard & guard, const std::function<bool(const common_chat_msg_diff &)> & feed) {
+            return run_streamed(eng, t.p, guard, feed);
+        }, *t.p.g.gone, t.base, t.items, end);
+    };
+    routes.responses([&](const httplib::Request & rq, httplib::Response & res) {
+        auto t = std::make_shared<ResponsesTurn>();
+        if (auto e = parse_body(rq, t->body); !e.empty()) { oai_err(res, 400, e); return; }
         try {
-            turn = response_state.begin(body, g9api::response_session(rq));
-            json oai = g9api::responses_to_oai(body, &items.names);
-            const OpenAITools tools{&body, &items.names};
-            p = prepare_cached(rq, std::move(oai), tools);
+            t->state = response_state.begin(t->body, g9api::response_session(rq));
+            prepare_responses(rq, *t, true);
         } catch (const g9api::StateError &e) { oai_err(res, e.status, e.what()); return; }
         catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        Prep & p = t->p;
         if (too_long(p)) { oai_too_long(res, p, "input"); return; }
-        items.new_id = [](const char * pre) { return rand_id(pre); };
-        json base = g9api::resp_object(body, rand_id("resp_"), alias);
-        response_state.decorate(turn, base);
-        if (!turn.session.empty()) res.set_header("Cache-Control", "private, no-store");
-        auto usage = [](const GenOut & o, const json & output) {
-            return g9api::responses_usage(o.n_prompt, o.n_reused, o.n_gen, output);
-        };
+        const bool saved = !t->state.session.empty();
+        if (saved) res.set_header("Cache-Control", "private, no-store");
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
             Reply r;
+            auto & items = t->items;
             try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
             const bool cut = r.o.finish == "length" && r.msg.tool_calls.empty();   // a call cut by the limit is text here (run_whole)
             if (p.g.gone->load()) return;
@@ -4145,53 +4166,31 @@ int main(int argc, char ** argv) {
             items.close(!cut);
             if (items.invalid_call) { oai_err(res, 500, "invalid tool arguments", "server_error"); return; }
             try {
-                g9api::finish_turn(response_state, turn, g9api::resp_done(base, items.output, cut ? "incomplete" : "completed", usage(r.o, items.output)),
+                g9api::finish_turn(response_state, t->state, g9api::resp_done(t->base, items.output, cut ? "incomplete" : "completed",
+                                                                              g9api::responses_usage(r.o.n_prompt, r.o.n_reused, r.o.n_gen, items.output)),
                     [&] { return !p.g.gone->load() && !rq.is_connection_closed(); },
                     [&](const json & final) { res.set_content(final.dump(-1, ' ', false, json::error_handler_t::replace), "application/json"); return true; });
             } catch (const g9api::StateError & e) { oai_err(res, e.status, e.what()); }
             return;
         }
-        if (turn.session.empty()) res.set_header("Cache-Control", "no-cache");
-        res.set_chunked_content_provider("text/event-stream", [&eng, &response_state, turn, p, base, items, usage](size_t, httplib::DataSink & sink) {
+        if (!saved) res.set_header("Cache-Control", "no-cache");
+        res.set_chunked_content_provider("text/event-stream", [&response_state, &respond, t](size_t, httplib::DataSink & sink) {
             const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
+            const auto gone = t->p.g.gone;
             // the keep-alive is an event, not a comment line: Codex gives up on a stream with no event for five minutes
             KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping),
-                         "event: keepalive\ndata: {\"type\": \"keepalive\"}\n\n", p.g.gone, [&sink] { return sink.is_writable(); });
-            g9api::RespItems it = items;
-            it.send = [&](const char * ev, const json & j) { return ka.write(std::string("event: ") + ev + "\ndata: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
-            if (!it.emit("response.created", json{{"response", base}}) ||
-                !it.emit("response.in_progress", json{{"response", base}})) return false;
-            StreamGuard guard;
-            GenOut o;
-            auto fail = [&](const std::string & msg) {   // the open item ends as incomplete (a call: never done), then response.failed
-                if (p.g.gone->load() || !it.close(false)) return;
-                it.emit("response.failed", json{{"response", g9api::resp_done(base, it.output, "failed", nullptr, msg)}});
-                ka.stop();
-                sink.done();
-            };
-            try { o = run_streamed(eng, p, guard, [&](const common_chat_msg_diff & d) { return it.feed(d); }); }
-            catch (const std::exception & e) { fail(e.what()); return false; }
-            if (p.g.gone->load() || it.disconnected) return false;
-            if (o.finish == "cancelled") { fail("generation cancelled"); return true; }
-            if (o.finish == "stop" && guard.unfinished_call()) {
-                fprintf(stderr, "g9-server: the model's tool call cannot be read to its end: stream ended with an error\n");
-                fail("server error: the model wrote a tool call that cannot be read to its end; do not run it, retry the request");
-                return true;
-            }
-            // cut by the token limit: response.incomplete, unless whole calls were written (as finish_reason "tool_calls")
-            const bool cut = o.finish == "length" && (!it.any_tool || cut_in_call(guard, o.finish));
-            if (!it.close(!cut)) return false;
-            if (it.invalid_call) { fail("invalid tool arguments"); return true; }
-            try {
-                if (!g9api::finish_turn(response_state, turn, g9api::resp_done(base, it.output, cut ? "incomplete" : "completed", usage(o, it.output)),
-                        [&] { return !p.g.gone->load() && sink.is_writable(); },
-                        [&](const json & final) { return it.emit(cut ? "response.incomplete" : "response.completed", json{{"response", final}}); })) return false;
-            } catch (const g9api::StateError & e) { fail(e.what()); return true; }
+                         "event: keepalive\ndata: {\"type\": \"keepalive\"}\n\n", gone, [&sink] { return sink.is_writable(); });
+            t->items.send = [&](const char * ev, const json & j) { return ka.write(std::string("event: ") + ev + "\ndata: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
+            if (!respond(*t, [&](const char * type, const json & final) {
+                    return !gone->load() && g9api::end_response(response_state, t->state, t->base, t->items, type, final,
+                                                                [&] { return !gone->load() && sink.is_writable(); });
+                })) return false;
             ka.stop();
             sink.done();
             return true;
         });
     });
+#include "g9-responses-ws.inc"
 
     // ======================================================== /tokenize, /detokenize (llama-server's shapes)
     svr.Post("/tokenize", [&](const httplib::Request & rq, httplib::Response & res) {

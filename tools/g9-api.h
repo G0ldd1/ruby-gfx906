@@ -679,10 +679,11 @@ struct RespItems {
 
     bool emit(const char * type, const json & d) {
         if (disconnected) return false;
-        json e = {{"type", type}, {"sequence_number", seq++}};
+        json e = {{"type", type}, {"sequence_number", seq}};
         for (auto it = d.begin(); it != d.end(); ++it) e[it.key()] = it.value();
-        if (send && !send(type, e)) disconnected = true;
-        return !disconnected;
+        if (send && !send(type, e)) return !(disconnected = true);
+        ++seq;   // only what was sent counts
+        return true;
     }
     bool is_call() const { return cur == "function_call" || cur == "custom_tool_call"; }
     json at() const {   // where an event of the open item belongs
