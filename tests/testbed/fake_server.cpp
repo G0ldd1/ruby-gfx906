@@ -3,6 +3,8 @@
 // parsers and streaming. Only the engine behind GenEngine::generate is replaced (fake_engine.h). Of MODEL the header is
 // read (vocabulary, chat template, sizes), never the weights. Never part of the shipped server or image.
 #include <memory>
+#include <signal.h>
+#include <sys/prctl.h>
 struct GenEngine;
 std::unique_ptr<GenEngine> g9_test_engine(const char * gguf, int n_ctx, int n_slots);
 #define G9_TEST_ENGINE 1
@@ -27,6 +29,7 @@ size_t device_total_bytes() { size_t f, t; hipMemGetInfo(&f, &t); return t; }
 std::unique_ptr<GenEngine> g9_test_engine(const char * gguf, int n_ctx, int n_slots) { return std::make_unique<testbed::FakeEngine>(gguf, n_ctx, n_slots); }
 
 int main(int argc, char ** argv) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);   // a test script that is killed takes its server along
     std::vector<char *> a;
     int cport = 0;
     for (int i = 0; i < argc; ++i) {
