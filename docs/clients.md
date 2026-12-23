@@ -82,21 +82,29 @@ tested it over a long session.
 
 ## Codex
 
-Codex uses the OpenAI Responses API ([`/v1/responses`](api.md#openai-responses-v1responses)). Start the server with
-`--alias ruby` (Docker: `-e ALIAS=ruby`), then in `~/.codex/config.toml`:
+Use the [Ruby model profile](ruby.config.toml) with the HTTP [Responses API](api.md#openai-responses-v1responses).
+The installed Codex CLI 0.180.0-alpha.5 loads named profiles from `$CODEX_HOME/<name>.config.toml`.
+Save the example as `ruby.config.toml` there, usually under `~/.codex`. It assumes a loopback server
+on port 8080 with `--alias ruby --ctx 32768` and an API key. Set `RUBY_API_KEY` in the client environment
+to the same secret. Adjust both context limits for a smaller server. Do not put a key in the file.
+For a trusted loopback server without a key, omit the `env_key` line.
 
-```toml
-model = "ruby"
-model_provider = "ruby"
-
-[model_providers.ruby]
-name = "Ruby"
-base_url = "http://127.0.0.1:8080/v1"
-wire_api = "responses"
+```sh
+codex --profile ruby
 ```
 
-Codex sends every tool of every MCP server and app it has with each request, which can be tens of thousands of
-tokens: for a local model, turn off the ones you do not need. Its web search runs on OpenAI's servers and is left out.
+For an optional live smoke check in a trusted test repository, start from an environment without MCP servers,
+apps or hooks. Keep the sandbox read-only. Check the exit status and final text.
+
+```sh
+codex exec --profile ruby --ephemeral --sandbox read-only "Do not use tools. Reply with exactly RUBY_OK."
+```
+
+The model name identifies the local alias. The client selects its tool set. Keep tool descriptions short
+and disable unneeded integrations. Codex's bundled models use freeform patches. When a client offers
+`apply_patch` as a custom grammar tool, Ruby returns the original patch string for the client to validate
+and approve. Ruby never applies a patch. Keep chat history in the client and send complete items each turn.
+This profile uses SSE and does not require stored responses or a remote search provider.
 
 ## OpenAI SDK and scripts
 

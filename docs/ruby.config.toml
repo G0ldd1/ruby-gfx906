@@ -1,0 +1,14 @@
+# Codex CLI profile for a Ruby server with --alias ruby --ctx 32768 and an API key.
+model = "ruby"
+model_provider = "ruby"
+model_context_window = 32768
+model_auto_compact_token_limit = 24576
+web_search = "disabled"
+
+[model_providers.ruby]
+name = "Ruby"
+base_url = "http://127.0.0.1:8080/v1"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+env_key = "RUBY_API_KEY"

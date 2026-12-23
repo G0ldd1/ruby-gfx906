@@ -43,6 +43,7 @@
 #include "g9-stream.h"
 #include "g9-rag.h"   // --embed / --rerank (embeddings and reranking, off by default)
 #include "g9-api.h"
+#include "g9-api-routes.h"
 #include "json-schema-to-grammar.h"
 #include "fit.h"
 #include "mtp_head.h"
@@ -3974,7 +3975,8 @@ int main(int argc, char ** argv) {
 
     // ======================================================== OpenAI: POST /v1/responses, /v1/responses/input_tokens
     // Stateless: nothing is stored, the conversation comes whole in `input` (previous_response_id is a 400).
-    svr.Post("/v1/responses/input_tokens", [&](const httplib::Request & rq, httplib::Response & res) {
+    g9api::ApiRoutes<httplib::Server> routes{svr};
+    routes.input_tokens([&](const httplib::Request & rq, httplib::Response & res) {
         json body;
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         try {
@@ -3983,7 +3985,7 @@ int main(int argc, char ** argv) {
             res.set_content(json{{"object", "response.input_tokens"}, {"input_tokens", (int) prepare(o).toks.size()}}.dump(), "application/json");
         } catch (const std::exception & e) { oai_err(res, 400, e.what()); }
     });
-    svr.Post("/v1/responses", [&](const httplib::Request & rq, httplib::Response & res) {
+    routes.responses([&](const httplib::Request & rq, httplib::Response & res) {
         json body;
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         Prep p;
@@ -3992,19 +3994,20 @@ int main(int argc, char ** argv) {
         if (too_long(p)) { oai_too_long(res, p, "input"); return; }
         items.new_id = [](const char * pre) { return rand_id(pre); };
         const json base = g9api::resp_object(body, rand_id("resp_"), alias);
-        auto usage = [](const GenOut & o) {   // input_tokens is the whole prompt, cached_tokens the prefix reused from the last request
-            return json{{"input_tokens", o.n_prompt}, {"input_tokens_details", {{"cached_tokens", o.n_reused}}}, {"output_tokens", o.n_gen},
-                        {"total_tokens", o.n_prompt + o.n_gen}};
+        auto usage = [](const GenOut & o, const json & output) {
+            return g9api::responses_usage(o.n_prompt, o.n_reused, o.n_gen, output);
         };
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
             const bool cut = r.o.finish == "length" && r.msg.tool_calls.empty();   // a call cut by the limit is text here (run_whole)
+            if (p.g.gone->load()) return;
+            if (r.o.finish == "cancelled") { oai_err(res, 503, "generation cancelled", "server_error"); return; }
             items.whole(oai_message(r.msg));
             items.close(!cut);
             if (items.invalid_call) { oai_err(res, 500, "invalid tool arguments", "server_error"); return; }
-            res.set_content(g9api::resp_done(base, items.output, cut ? "incomplete" : "completed", usage(r.o)).dump(-1, ' ', false, json::error_handler_t::replace),
+            res.set_content(g9api::resp_done(base, items.output, cut ? "incomplete" : "completed", usage(r.o, items.output)).dump(-1, ' ', false, json::error_handler_t::replace),
                             "application/json");
             return;
         }
@@ -4016,18 +4019,20 @@ int main(int argc, char ** argv) {
                          "event: keepalive\ndata: {\"type\": \"keepalive\"}\n\n", p.g.gone, [&sink] { return sink.is_writable(); });
             g9api::RespItems it = items;
             it.send = [&](const char * ev, const json & j) { return ka.write(std::string("event: ") + ev + "\ndata: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
-            it.emit("response.created", json{{"response", base}});
-            it.emit("response.in_progress", json{{"response", base}});
+            if (!it.emit("response.created", json{{"response", base}}) ||
+                !it.emit("response.in_progress", json{{"response", base}})) return false;
             StreamGuard guard;
             GenOut o;
             auto fail = [&](const std::string & msg) {   // the open item ends as incomplete (a call: never done), then response.failed
-                it.close(false);
+                if (p.g.gone->load() || !it.close(false)) return;
                 it.emit("response.failed", json{{"response", g9api::resp_done(base, it.output, "failed", nullptr, msg)}});
                 ka.stop();
                 sink.done();
             };
             try { o = run_streamed(eng, p, guard, [&](const common_chat_msg_diff & d) { return it.feed(d); }); }
             catch (const std::exception & e) { fail(e.what()); return false; }
+            if (p.g.gone->load() || it.disconnected) return false;
+            if (o.finish == "cancelled") { fail("generation cancelled"); return true; }
             if (o.finish == "stop" && guard.unfinished_call()) {
                 fprintf(stderr, "g9-server: the model's tool call cannot be read to its end: stream ended with an error\n");
                 fail("server error: the model wrote a tool call that cannot be read to its end; do not run it, retry the request");
@@ -4035,10 +4040,10 @@ int main(int argc, char ** argv) {
             }
             // cut by the token limit: response.incomplete, unless whole calls were written (as finish_reason "tool_calls")
             const bool cut = o.finish == "length" && (!it.any_tool || cut_in_call(guard, o.finish));
-            it.close(!cut);
+            if (!it.close(!cut)) return false;
             if (it.invalid_call) { fail("invalid tool arguments"); return true; }
-            it.emit(cut ? "response.incomplete" : "response.completed",
-                    json{{"response", g9api::resp_done(base, it.output, cut ? "incomplete" : "completed", usage(o))}});
+            if (!it.emit(cut ? "response.incomplete" : "response.completed",
+                    json{{"response", g9api::resp_done(base, it.output, cut ? "incomplete" : "completed", usage(o, it.output))}})) return false;
             ka.stop();
             sink.done();
             return true;

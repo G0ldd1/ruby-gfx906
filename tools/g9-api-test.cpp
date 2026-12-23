@@ -294,7 +294,7 @@ int main() {
         json names;
         json o = g9api::responses_to_oai(b, &names);
         const json & m = o["messages"];
-        CHECK(m.size() == 8, "resp.input eight OpenAI messages (system, user, assistant, three tool, user, user)");
+        CHECK(m.size() == 8, "resp.input eight OpenAI messages (system, user, assistant, three tool, system, user)");
         CHECK(m[0]["role"] == "system" && m[0]["content"] == "sys\n\ndev", "resp.instructions and a leading developer message -> one system message");
         CHECK(m[1]["content"][0]["text"] == "look" && m[1]["content"][1]["image_url"]["url"] == "data:image/png;base64,QUJD", "resp.input_text / input_image -> text and image_url parts");
         CHECK(m[2]["role"] == "assistant" && m[2]["reasoning_content"] == "think" && m[2]["content"] == "ok" && m[2]["tool_calls"].size() == 3,
@@ -305,7 +305,7 @@ int main() {
         CHECK(m[2]["tool_calls"][2]["function"]["name"] == "apply_patch" && m[2]["tool_calls"][2]["function"]["arguments"] == "{\"input\":\"*** Begin Patch\"}", "resp.custom_tool_call -> arguments {input}");
         CHECK(m[3]["role"] == "tool" && m[3]["tool_call_id"] == "call_1" && m[3]["content"] == "res", "resp.function_call_output string -> tool message");
         CHECK(m[4]["content"] == "a\n[image omitted: images are not supported in tool results]\nb" && m[5]["tool_call_id"] == "call_3" && m[5]["content"] == "Done", "resp.function_call_output list, custom_tool_call_output");
-        CHECK(m[6]["role"] == "user" && m[6]["content"] == "later" && m[7]["content"] == "and?", "resp.a later developer message -> a user turn in place");
+        CHECK(m[6]["role"] == "system" && m[6]["content"] == "later" && m[7]["content"] == "and?", "resp.late developer directive retains its position and system authority");
         const json & t = o["tools"];
         CHECK(t.size() == 3 && t[0]["type"] == "function" && t[0]["function"]["name"] == "get" && t[0]["function"]["parameters"]["properties"]["k"]["type"] == "string" && t[0]["function"]["description"] == "d",
               "resp.flat function tool -> chat tool, hosted tool skipped");

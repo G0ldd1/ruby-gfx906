@@ -4,6 +4,7 @@
 // reply is written back in the caller's format. JSON only: no engine, so g9-api-test checks it on the CPU.
 #pragma once
 #include "chat.h"
+#include "g9-codex.h"
 #include <set>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -513,11 +514,11 @@ inline json responses_to_oai(json b, json * names = nullptr) {
             if (role == "assistant") { json & m = turn(); m["content"] = m["content"].get<std::string>() + resp_text_of(c, "an assistant message"); }
             else if (role == "user") msgs.push_back(json{{"role", "user"}, {"content", resp_user_content(c)}});
             else if (role == "system" || role == "developer") {
-                // one system message, at the start (a template takes no other): those before the first turn join the
-                // instructions, a later one is a user turn where it stands, so the prompt before it stays as it was
+                // Keep leading instructions together. Later directives stay at their
+                // original position and use the template's system role (including Qwen4).
                 const std::string t = resp_text_of(c, "a system message");
                 if (msgs.empty()) sys += (sys.empty() ? "" : "\n\n") + t;
-                else msgs.push_back(json{{"role", "user"}, {"content", t}});
+                else msgs.push_back(json{{"role", "system"}, {"content", t}});
             } else throw bad_request("input: role must be 'user', 'assistant', 'system' or 'developer', got '" + role + "'");
         } else if (type == "reasoning") {   // ours carry the text in content; a summary is read when there is no content
             const char * k = it.contains("content") && it.at("content").is_array() && !it.at("content").empty() ? "content" : "summary";
@@ -559,6 +560,11 @@ inline json responses_to_oai(json b, json * names = nullptr) {
                 if (resp_str(f, "type") == "grammar") d += "\n\nThe input must follow this " + resp_str(f, "syntax") + " grammar:\n" + resp_str(f, "definition");
                 fn["parameters"] = json{{"type", "object"}, {"properties", {{"input", {{"type", "string"}}}}}, {"required", json::array({"input"})}};
                 kinds[name]["custom"] = true;
+                if (ns.empty() && own == "apply_patch" && resp_str(f, "type") == "grammar") {
+                    const auto grammar = resp_str(f, "definition");
+                    if (grammar.find("*** Begin Patch") != std::string::npos && grammar.find("*** End Patch") != std::string::npos)
+                        kinds[name]["patch"] = true;
+                }
             } else fn["parameters"] = t.contains("parameters") && t.at("parameters").is_object() ? t.at("parameters") : json{{"type", "object"}, {"properties", json::object()}};
             if (!d.empty()) fn["description"] = d;
             if (!ns.empty()) { kinds[name]["namespace"] = ns; kinds[name]["name"] = own; }
@@ -648,11 +654,15 @@ struct RespItems {
     size_t tool = std::string::npos;       // the open call's index
     bool any_tool = false;
     bool invalid_call = false;
+    bool disconnected = false;
+    bool patch = false;
 
     bool emit(const char * type, const json & d) {
+        if (disconnected) return false;
         json e = {{"type", type}, {"sequence_number", seq++}};
         for (auto it = d.begin(); it != d.end(); ++it) e[it.key()] = it.value();
-        return !send || send(type, e);
+        if (send && !send(type, e)) disconnected = true;
+        return !disconnected;
     }
     bool is_call() const { return cur == "function_call" || cur == "custom_tool_call"; }
     json at() const {   // where an event of the open item belongs
@@ -686,6 +696,7 @@ struct RespItems {
     // is not ok, or whose arguments are not whole JSON, gets no done events: a client that runs each call as it is
     // done (Codex) must never see a half-written one.
     bool close(bool ok = true) {
+        if (disconnected) return false;
         if (cur.empty()) return true;
         json & item = output.back();
         json d = at();
@@ -703,7 +714,8 @@ struct RespItems {
             const bool custom = cur == "custom_tool_call";
             if (text.empty()) text = "{}";
             const json args = json::parse(text, nullptr, false);
-            if (!ok || invalid_call || !args.is_object() || (custom && (args.size() != 1 || !args.contains("input") || !args.at("input").is_string()))) {
+            if (!ok || invalid_call || !args.is_object() || (custom && (args.size() != 1 || !args.contains("input") || !args.at("input").is_string() ||
+                (patch && !patch_envelope(args.at("input").get_ref<const std::string &>()))))) {
                 invalid_call = invalid_call || ok;
                 item["status"] = "incomplete";
                 item[custom ? "input" : "arguments"] = text;
@@ -729,6 +741,7 @@ struct RespItems {
     }
 
     bool feed(const common_chat_msg_diff & d) {
+        if (disconnected) return false;
         if (!d.reasoning_content_delta.empty()) {
             if (cur != "reasoning" && !open(json{{"type", "reasoning"}, {"id", new_id("rs_")}, {"summary", json::array()}, {"content", json::array()}})) return false;
             if (!delta("response.reasoning_text.delta", d.reasoning_content_delta)) return false;
@@ -748,6 +761,7 @@ struct RespItems {
                              {"name", k.value("name", d.tool_call_delta.name)}, {custom ? "input" : "arguments", ""}};
                 if (k.contains("namespace")) item["namespace"] = k.at("namespace");
                 if (!open(item)) return false;
+                patch = custom && k.value("patch", false);
             }
             if (cur == "custom_tool_call") text += d.tool_call_delta.arguments;
             else if (!d.tool_call_delta.arguments.empty() && !delta("response.function_call_arguments.delta", d.tool_call_delta.arguments)) return false;
