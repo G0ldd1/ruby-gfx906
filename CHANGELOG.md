@@ -6,6 +6,7 @@
 
 ## 2.2.2
 
+- **[Clef-2](models/clef-2/README.md).** Thanks to tolylee for [#85](https://github.com/G0ldd1/ruby-gfx906/pull/85). SystemOne accepts up to 128 fields and 256 total options within the context limit. The server logs rejected records without their contents and accepts `--host`, defaulting to loopback.
 - **[Muse Glimmer 1.5 30B](docs/muse-glimmer.md).** Thanks to Bryan Smith (brabsmit) for the [engine and tensor split](https://github.com/G0ldd1/ruby-gfx906/pull/60), [DFlash-2](https://github.com/G0ldd1/ruby-gfx906/pull/61), [ATEM chat and server support](https://github.com/G0ldd1/ruby-gfx906/pull/62) and [CPU vision encoder](https://github.com/G0ldd1/ruby-gfx906/pull/63). Added server checks for chat, tool calls, queued requests and images.
 - **Disconnects.** Qwen4 row split checks for a disconnected client during `forward_n` prefill. A retry can reuse the processed prefix. Thanks to iskyun for [#57](https://github.com/G0ldd1/ruby-gfx906/issues/57).
 - **Qwen4.** Added the optional [staged down projection](docs/env.md#optional-qwen4-kernels) from aberthondeleo’s [#58](https://github.com/G0ldd1/ruby-gfx906/pull/58). Q6_K gate/up fusion remains disabled. The experimental row-split mixers now ignore their switches outside row split.

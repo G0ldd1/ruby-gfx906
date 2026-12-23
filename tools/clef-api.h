@@ -30,7 +30,7 @@ Record encode(const Json & req, int capacity, Tokenize tokens, Record media={}) 
     require(req.is_object() && req.contains("state") && req.at("model").is_string(), "model and state required");
     require((!req.contains("images") && !req.contains("videos")) || !media.images.empty(), "empty media");
     const auto & questions = req.at("questions");
-    require(questions.is_object() && !questions.empty() && questions.size() <= 64, "expected 1..64 questions");
+    require(questions.is_object() && !questions.empty() && questions.size() <= 128, "expected 1..128 questions");
     auto limit = req.value("max_length", Json(capacity));
     require(limit.is_number_integer() && limit > 0 && limit <= capacity, "invalid max_length");
     Record r{};
@@ -58,7 +58,7 @@ Record encode(const Json & req, int capacity, Tokenize tokens, Record media={}) 
         require(f.instruction.end>f.instruction.begin, "empty instruction");
         add("\nALLOWED OPTIONS:\n");
         auto option = [&](std::string key, const Json & desc) {
-            require(++count <= 128, "maximum 128 total options");
+            require(++count <= 256, "maximum 256 total options");
             add("OPTION " + std::to_string(f.keys.size()+1) + ": ");
             Json sem = {{"option_id",key}};
             if (!desc.is_null()) sem["description"] = desc;
