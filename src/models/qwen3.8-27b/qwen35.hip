@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "device.h"
+#include "fast.h"
 #include "r19.h"
 #include "r23_qgrid.h"
 #include "r23_tail4.h"
@@ -2505,7 +2506,17 @@ static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig &
     return names;
 }
 
-Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : Qwen35(f, c, o, nullptr) {}
+// G9_FAST=1 (fast.h): before the weights, because G9_R11_PACK decides how they are stored
+static const QwenConfig & q4_fast(const GGUFFile & f, const QwenConfig & c) {
+    if (!fast_on() || !c.n_layer) return c;
+    FastModel m; m.qwen4_moe = c.qwen4 && c.moe && !c.gate_up_merged; m.n_embd = c.n_embd; m.expert_ff = c.expert_ff; m.experts_used = c.n_expert_used;
+    for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT"}) if (env_set(v)) m.one_card = false;
+    for (const char * v : {"G9_MOE_LOOP", "G9_MOE_FUSE", "G9_MOE_MMQ"}) if (env_set(v)) m.tuned = true;
+    if (m.qwen4_moe) { m.gate = f.at(L(0, "ffn_gate_exps.weight")).type; m.down = f.at(L(0, "ffn_down_exps.weight")).type; m.shared = f.at(L(0, "ffn_gate_shexp.weight")).type; }
+    fast_apply(m); return c;
+}
+
+Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : Qwen35(f, q4_fast(f, c), o, nullptr) {}
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o, const TsRankArg * peer_of) : f_(f), c_(qwen_slice(f, c0)), o_(o) {
     const char * tse = getenv("G9_TSPLIT"), * rse = getenv("G9_RSPLIT");

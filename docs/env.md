@@ -47,6 +47,8 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 
 ## Optional Qwen4 kernels
 
+`G9_FAST=1` turns on the settings below that were measured to pay for your model, and prints which. Today: `G9_R3_MOE=3`, `G9_R8_FUSE`, `G9_R9_VER` and `G9_R11_PACK` for Qwen4-35B-A3B in Q4_K_XL and Q5_K_XL on one card. A setting you give yourself always wins. Other models, quants and two-card runs are left alone.
+
 These settings from [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53) and [#58](https://github.com/G0ldd1/ruby-gfx906/pull/58) default to 0. Leave them unset for normal use. If you test a setting, restart the server and check the reply hashes from [bench6.py](../bench/bench6.py) alongside the decode rate. The benchmark uses the second pass over six prompts and excludes prompt processing.
 
 | Setting | What it changes |
