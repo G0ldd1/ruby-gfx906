@@ -60,6 +60,18 @@ folder and container label, then the split layer on both cards.
 The release passes when all three SUMMARY.txt files end in GATE PASS (the third job starts only if the first passed:
 check the second's SUMMARY too).
 
+## Parts of the gate, as many small jobs
+
+`G9_GATE_PART=A,B,T` runs only these parts (unset: the whole gate, as before): A B C M R are the layers; D the agent loop,
+SDKs and chat; T tools.py; E, G, H; IE edited prompts with slots, IS a model's slots soak; IL the long prompt, I4 and I8 the
+soaks, IA agents, ID the desk setup, IK the checkpoint spill; S the split layer. `T:1/2` runs every second case and loop
+of tools.py, starting at the first: two jobs on two cards share it, and `tests/tools_merge.py CHECK A.json,B.json PREV`
+judges the halves as one run (every request answered once, no more failures than PREV, a count or the previous JSON).
+A run of only A and B needs no card.
+
+`~/LLMs/gfx906-tooling/do/ruby-do gate BRANCH` does all of this by itself: it picks the parts the diff touches, writes the
+scope file, splits the parts into jobs for two cards and merges the results into one SUMMARY.txt.
+
 ## Against recorded figures
 
 A patch release can leave out what its diff does not touch: `G9_GATE_SCOPE=tests/scope-2.1.1.conf` (each skipped check gets a
