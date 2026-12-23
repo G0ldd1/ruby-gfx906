@@ -8,7 +8,7 @@ FAKE = '"%s" "%s"' % (Path(sys.executable).as_posix(), (HERE / "fake.py").as_pos
 Q = lambda f, q="q4", parts="logits,replies,slots": ["qualify.py", f, "--quant", q, "--part", parts]
 S = ["spec_observe.py", "--quant", "q4", "--depth", "2,4", "-n", "96"]
 CASES = []      # (arguments, FAKE, exit code, text the summary must hold)
-for f in ("r27", "r25", "fast", "q6exact", "penalty"):
+for f in ("r27", "r25", "fast", "q6exact", "penalty", "combined"):
     CASES += [(Q(f), "", 3, "NOT RUN part tools")]
 CASES += [(Q("q6exact", "q5"), "", 3, "NOT RUN part tools"), (Q("fast", "q5"), "", 3, "NOT RUN"),
           (Q("r27"), "inactive", 1, "never ran"), (Q("r25"), "inactive", 1, "k_q4_r25_down never ran"), (Q("q6exact", "q5"), "inactive", 1, "k_q6x_router never ran"),
@@ -16,7 +16,8 @@ CASES += [(Q("q6exact", "q5"), "", 3, "NOT RUN part tools"), (Q("fast", "q5"), "
           (Q("r25"), "logits", 3, "NOT bit-identical"), (Q("r27"), "logits+worse", 1, "worse than off"), (Q("r27"), "check-n", 1, "check-n"),
           (Q("fast"), "text", 1, "the text differs after"), (Q("r27"), "slots", 1, "two chats at once, the text differs"),
           (Q("penalty"), "nomtp", 1, "MTP did not run with penalties"), (Q("r27"), "log", 1, "the server log says"), (Q("r27"), "crash", 1, "exit"),
-          (Q("r25", parts="replies"), "", 3, "only checked with the logits part"),
+          (Q("combined", "q5"), "", 3, "NOT RUN part tools"), (Q("combined", "q5"), "inactive", 1, "k_q6x_router never ran"), (Q("combined"), "inactive", 1, "k_q4_r25_down never ran"),
+          (Q("combined"), "nomtp", 1, "MTP did not run with penalties"), (Q("r25", parts="replies"), "", 3, "only checked with the logits part"),
           (S, "", 0, "VERDICT PASS"), (S, "counts", 1, "do not add up")]
 if len(sys.argv) > 1:       # the launch_args library, any file will do
     L = ["launch_args_safety.py", "--quant", "q4", "--lib", sys.argv[1], "--rounds", "8"]

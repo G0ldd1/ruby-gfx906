@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """qualify.py FEATURE --quant q4|q5 --tree DIR [--part LIST] [--dry-run]: one optional kernel switch, off against on, in one build.
 
-FEATURE: r27 (PR 66), r25 (PR 69), penalty (PR 64), q6exact (PR 76), fast (G9_FAST). One card, through gpuq, no speed verdict.
+FEATURE: r27 (PR 66), r25 (PR 69), penalty (PR 64), q6exact (PR 76), fast (G9_FAST), combined
+(all five together: every one's kernels must run, or its soak cannot be shared). One card, through gpuq, no speed verdict.
 Parts (default: all but kld and soak):
   logits   check-n (every batch width against plain decoding, bit for bit) and one hash over all logits: the arms must agree
   replies  fixed prompts with MTP 4, temperature 0: the same text in every arm; penalised prompts for the penalty switch
@@ -54,6 +55,14 @@ def features(quant):
             Arm("on-unpacked", dict(G9_FAST=1, G9_R11_PACK=0), ("k_q4_r9_gu", "k_q4_down_tile"), ("k_q4_r11_", *plain))], True),
         "penalty": Feature(64, "G9_PEN_MTP", dict(G9_R6_HC=0), [Arm("unset", {}, mtp=False)] + [
             Arm(m + d, dict(G9_PEN_MTP=m, G9_PEN_DRAFT=d), mtp=m == "1") for m in "01" for d in "01"])}
+    on = {k: v.arms[1] for k, v in f.items() if k != "penalty"}
+    stack = [on[k] for k in ("r27", "r25", "q6exact")] + [on["fast"]]
+    env = {**f["r27"].pins, **f["r25"].pins, **f["q6exact"].pins, **{k: v for x in stack for k, v in x.env.items()}, "G9_PEN_MTP": 1, "G9_PEN_DRAFT": 1}
+    f["combined"] = Feature("all", ("k_q4_r27_hc", "k_q4_r25_down", "k_q6x_router", "G9_FAST=1", "G9_PEN_MTP"), {}, [
+        Arm("off", {}, f["fast"].arms[0].must, ("k_q4_r27_hc", "k_q4_r25_down", "k_q6x_", *f["fast"].arms[0].must_not)),
+        # R25 takes over the down kernel of R11
+        Arm("on", env, tuple(dict.fromkeys(m for x in stack for m in x.must if m != "k_q4_r11_down")), tuple(dict.fromkeys(m for x in stack for m in x.must_not)),
+            tuple(e for x in stack for e in x.equal), {k: v for x in stack for k, v in x.widths.items()}, True)], True)
     return f
 
 
@@ -142,7 +151,7 @@ def serve(a, build, out, f, arm, first):
     args = ["--ctx", a.ctx, "--slots", "2", "--mtp", "4", "--mtp-file", card.HEAD, "--alias", "card"]
     with card.Server(build, out, arm.name, card.MODEL[a.quant], args, env, observe=a.observe) as s:
         r["vram_loaded"] = card.vram_mb()
-        prompts = PENALTY if f.pr == 64 else REPLIES
+        prompts = {64: PENALTY, "all": REPLIES + PENALTY}.get(f.pr, REPLIES)
         if "replies" in a.part:
             cycles = 0
             for name, prompt, n, more in prompts:
@@ -223,8 +232,9 @@ def main():
     a.arms = f.arms
     a.observe = any(x.must or x.must_not for x in f.arms)
     build = card.Build(a, ["g9-server", "g9-gen", "g9-kld"])
-    if not build.holds("g9-server", f.binary_has):
-        sys.exit("this build does not hold %s" % f.binary_has)
+    for x in [f.binary_has] if isinstance(f.binary_has, str) else f.binary_has:
+        if not build.holds("g9-server", x):
+            sys.exit("this build does not hold %s" % x)
     for p in (card.MODEL[a.quant], card.HEAD):
         if not a.fake and not p.is_file():
             sys.exit("missing: %s" % p)
@@ -295,7 +305,7 @@ def main():
         for p in PARTS[:4]:
             if p not in a.part:
                 open_.append("part " + p)
-        if a.feature == "penalty":
+        if a.feature in ("penalty", "combined"):
             notes.append("not covered here: that G9_PEN_DRAFT changes the draft side only (the PR's own tests/penalty_q4.py and g9-sampler-test)")
     except (card.Stall, RuntimeError) as e:
         bad.append(str(e))
