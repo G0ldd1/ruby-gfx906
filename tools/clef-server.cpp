@@ -1,5 +1,5 @@
 // g9-server --clef MODEL.gguf [--host H] [--ctx N] [--port N]. Experimental service (loopback by default).
-#include "clef-api.h"
+#include "clef-options.h"
 #include "qwen35.h"
 #include "text.h"
 #include "vision.h"
@@ -8,14 +8,7 @@ std::string b64_decode(const std::string &);
 #include "httplib.h"
 #include <iostream>
 #include <mutex>
-#include <charconv>
 namespace g9::clef {
-static int number(const std::string & s, int maximum) {
-    int value=0;
-    auto p=std::from_chars(s.data(),s.data()+s.size(),value);
-    require(p.ec==std::errc{} && p.ptr==s.data()+s.size() && value>0 && value<=maximum,"invalid numeric flag");
-    return value;
-}
 // Media are inline base64 only. Never open a path or fetch a user-supplied URL.
 static Record media_rows(const Json & req, Vision * vision, int ctx) {
     Record out{};
@@ -57,21 +50,10 @@ static Record media_rows(const Json & req, Vision * vision, int ctx) {
     return out;
 }
 static int run(int argc,char ** argv) {
-    require(argc>=3,"usage: g9-server --clef MODEL.gguf [--host H] [--ctx N] [--port N] [--stdin]");
-    int ctx=32768, port=8080;
-    std::string host="127.0.0.1";
-    std::string projector;
-    bool batch=false;
-    for (int i=3;i<argc;++i) {
-        std::string flag=argv[i];
-        if (flag=="--stdin") batch=true;
-        else if (flag=="--mmproj" && i+1<argc) projector=argv[++i];
-        else if (flag=="--ctx" && i+1<argc) ctx=number(argv[++i],32768);
-        else if (flag=="--port" && i+1<argc) port=number(argv[++i],65535);
-        else if (flag=="--host" && i+1<argc) host=argv[++i];
-        else throw std::invalid_argument("unknown or incomplete option: "+flag);
-    }
-    if (batch) micro();
+    const ServerOptions opts(argc,argv);
+    const auto & ctx=opts.ctx;
+    const auto & projector=opts.projector;
+    if (opts.batch) micro();
     for (const char * key: {"G9_RSPLIT","G9_SPLIT","G9_TSPLIT","G9_LAYERS"})
         if (getenv(key) && *getenv(key)) throw std::invalid_argument("single complete Clef trunk required");
     GGUFFile file;
@@ -98,9 +80,14 @@ static int run(int argc,char ** argv) {
         auto record=encode(req,ctx,[&](const std::string & s){return text.tokenize(s,false,true);},std::move(media));
         return response(req,record,head.score(trunk,record)).dump();
     };
-    if(batch) {
+    if(opts.batch) {
         std::string line;
-        while(std::getline(std::cin,line)) std::cout<<handle(line)<<std::endl;
+        try {
+            while(std::getline(std::cin,line)) std::cout<<handle(line)<<std::endl;
+        } catch (const std::exception &) {
+            std::cerr<<"Clef: SystemOne record failed\n";
+            return 1;
+        }
         return 0;
     }
     httplib::Server http;
@@ -108,23 +95,25 @@ static int run(int argc,char ** argv) {
     http.Get("/health",[](const auto &,auto & res){res.set_content("{\"status\":\"ok\"}","application/json");});
     http.Post("/v1/systemone",[&](const httplib::Request & req,httplib::Response & res) {
         try { res.set_content(handle(req.body),"application/json"); return; }
-        catch (const Json::exception &) { res.status=400; }
+        catch (const Json::exception &) {
+            std::cerr<<"Clef reject: invalid JSON record\n";
+            res.status=400;
+        }
         catch (const std::invalid_argument & e) {
-            std::cerr<<"Clef reject: "<<e.what()<<std::endl;
+            std::cerr<<"Clef reject: invalid SystemOne request\n";
             res.status=400;
             res.set_content(Json{{"error",e.what()}}.dump(),"application/json");
             return;
         }
-        catch (const std::exception & e) {
-            std::cerr<<"Clef: "<<e.what()<<std::endl;
+        catch (const std::exception &) {
+            std::cerr<<"Clef: decision failed\n";
             res.status=500;
             res.set_content("{\"error\":\"decision failed\"}","application/json");
             return;
         }
         res.set_content("{\"error\":\"invalid SystemOne request\"}","application/json");
     });
-    if (host.empty()) throw std::invalid_argument("empty host");
-    return http.listen(host,port) ? 0 : 1;
+    return http.listen(opts.host,opts.port) ? 0 : 1;
 }
 }
 int clef_main(int argc,char ** argv) {
