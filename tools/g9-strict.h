@@ -188,30 +188,4 @@ struct Policy {
     }
 };
 
-// API81 schema: never promote a partial parse or an earlier valid prefix.
-template<class Parser> common_chat_msg final_message(const Policy & policy, const Parser & parse,
-                                                      const string & text, const string & finish) {
-    common_chat_msg msg;
-    if (finish == "stop") {
-        try { msg = parse(text, false); }
-        catch (const std::exception &) { throw std::runtime_error("incomplete strict tool response"); }
-        policy.verify(msg.tool_calls);
-    } else if (finish == "length") {
-        // Preserve ordinary text when possible, never publish a length-cut call.
-        try { msg = parse(text, false); } catch (const std::exception &) {}
-        msg.tool_calls.clear();
-    }
-    msg.role = "assistant";
-    return msg;
-}
-
-// Both SSE encoders receive the same already-validated message. Never send
-// index zero while a later call might still invalidate the batch.
-template<class Parser, class Send>
-void stream(const Policy & policy, const Parser & parse, const string & text, const string & finish,
-            common_chat_msg & result, const Send & send) {
-    result = final_message(policy, parse, text, finish);
-    for (const auto & d : common_chat_msg_diff::compute_diffs(common_chat_msg{}, result))
-        if (!send(d)) break;
-}
 } // namespace g9schema

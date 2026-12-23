@@ -47,7 +47,7 @@
 #include "g9-api-routes.h"
 #include "response_state_http.h"
 #include "response_turn.h"
-#include "g9-strict.h"
+#include "g9-tool-guard.h"   // strict schemas and checked tool batches
 #include "json-schema-to-grammar.h"
 #include "fit.h"
 #include "mtp_head.h"
@@ -3016,7 +3016,7 @@ static std::string rand_id(const char * pre) {
 // A request ready for the engine, whatever API it came in by: prompt tokens, sampler, grammar, and the parser that
 // splits the reply text into reasoning, content and tool calls.
 struct Prep {
-    g9schema::Policy strict;   // API81 schema
+    g9api::ToolGuard tools;   // strict schemas and checked batches (off: calls stream as they are written)
     std::shared_ptr<common_chat_params> cp = std::make_shared<common_chat_params>();
     std::vector<int32_t> toks;
     GenReq g;
@@ -3043,12 +3043,13 @@ static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request *
                                             [rq] { return !rq->is_connection_closed(); });
     r.o = gen_counted(eng, p.toks, p.g, [](const std::string &, bool) { return true; });
     watch.reset();
-    if (p.strict.active()) {
-        r.msg = g9schema::final_message(p.strict, p.parse, r.o.text, r.o.finish);
-        return r;
-    }
     StreamGuard guard;
     guard.consumed_end = p.consumed;
+    if (p.tools.active) {
+        p.tools.final(guard, r.o.text, r.o.finish, p.parse, [] { return rand_id("call_"); });
+        r.msg = guard.prev;
+        return r;
+    }
     guard.step(r.o.text, true, p.parse);
     r.msg = guard.prev;
     r.msg.role = "assistant";
@@ -3057,16 +3058,16 @@ static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request *
 }
 // streamed: each delta to on_diff (false: the client is gone, the request is cancelled); guard holds what was sent
 static GenOut run_streamed(GenEngine & eng, const Prep & p, StreamGuard & guard, const std::function<bool(const common_chat_msg_diff &)> & on_diff) {
-    // API81 schema: validate the entire batch before exposing even its first call.
-    // KeepAlive still probes disconnects and the normal generator owns accounting.
-    if (p.strict.active()) {
-        GenOut o = gen_counted(eng, p.toks, p.g, [&](const std::string &, bool) {
-            return !p.g.gone || !p.g.gone->load();
-        });
-        g9schema::stream(p.strict, p.parse, o.text, o.finish, guard.prev, on_diff);
-        return o;
-    }
     guard.consumed_end = p.consumed;
+    if (p.tools.active) {   // calls are held, then checked and sent as one batch
+        GenOut out = gen_counted(eng, p.toks, p.g, [&](const std::string & text, bool final) {
+            return final || g9api::ToolGuard::live(guard, text, p.parse, on_diff);
+        });
+        if (out.finish == "cancelled" || (p.g.gone && p.g.gone->load())) { out.finish = "cancelled"; return out; }
+        for (auto & d : p.tools.final(guard, out.text, out.finish, p.parse, [] { return rand_id("call_"); }))
+            if (!on_diff(d)) { out.finish = "cancelled"; break; }
+        return out;
+    }
     return gen_counted(eng, p.toks, p.g, [&](const std::string & text, bool final) {
         for (auto & d : guard.step(text, final, p.parse)) if (!on_diff(d)) return false;
         return true;
@@ -3548,15 +3549,17 @@ int main(int argc, char ** argv) {
                     std::chrono::duration<double, std::milli>(clk::now() - t0).count());
         return b >= 256 && b < (int) toks.size() - 1 ? b : 0;
     };
-    auto prepare = [&](json body, bool openai_tools = false) {
+    // An OpenAI request's tools (Chat or Responses); for Responses also its own body and its tools that are not plain functions.
+    struct OpenAITools { const json * responses = nullptr; const json * names = nullptr; };
+    auto prepare = [&](json body, const OpenAITools * openai = nullptr) {
         Prep p;
         GenReq & g = p.g;
         g9api::drop_nulls(body);
         if (!body.is_object()) throw std::invalid_argument("the request body must be a JSON object");
-        // API81 schema: inspect all definitions before narrowing named choices.
-        if (openai_tools && g9api::strict_tools()) p.strict = g9schema::Policy::read(body);
-        if (p.strict.active() && !p.strict.none && glim)
-            throw std::invalid_argument("strict tools require a template with tool grammar support");
+        // before a named choice narrows the tools
+        if (openai) p.tools.read(body, openai->responses, openai->names);
+        const bool strict = p.tools.strict.active() && !p.tools.strict.none;
+        if (strict && glim) throw std::invalid_argument("strict tools require a template with tool grammar support");
         // tool_choice naming one function: offer only that tool, and require a call
         if (body.contains("tool_choice") && body["tool_choice"].is_object()) {
             const json & tc = body["tool_choice"];
@@ -3654,6 +3657,7 @@ int main(int argc, char ** argv) {
             gl::ParseOptions po;
             po.tools = tools.empty() ? json() : tools;
             po.parallel_tool_calls = body.value("parallel_tool_calls", true);
+            p.tools.calls.parallel = po.parallel_tool_calls;
             po.prefilled_recipient = rd.prefilled_recipient;
             auto to_msg = [](const gl::Msg & m) {
                 common_chat_msg c;
@@ -3701,6 +3705,7 @@ int main(int argc, char ** argv) {
         const bool par_def = par_tmpl && common_chat_templates_get_caps(tx.templates()).value("supports_parallel_tool_calls", false);
         in.parallel_tool_calls = body.contains("parallel_tool_calls") && !body["parallel_tool_calls"].is_null()
                                      ? body["parallel_tool_calls"].get<bool>() : par_def;
+        p.tools.calls.parallel = in.parallel_tool_calls;
         in.add_generation_prompt = true;
         in.use_jinja = true;
         in.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
@@ -3809,7 +3814,7 @@ int main(int argc, char ** argv) {
             g.ink_call = one("<|content_invoke_tool_json|>"); g.ink_text = one("<|content_text|>"); g.ink_think = one("<|content_thinking|>");
             if (g.ink_call < 0 || g.ink_text < 0 || g.ink_think < 0) throw std::runtime_error("internal: Inkling's block tokens not found");
         }
-        if (p.strict.active() && !p.strict.none) {
+        if (strict) {
             // The sampler normally tolerates a grammar that did not compile. Fail closed here.
             if (!g.grammar || g.grammar->grammar.empty())
                 throw std::invalid_argument("strict tools require an enabled tool grammar for this template and choice");
@@ -3948,7 +3953,8 @@ int main(int argc, char ** argv) {
         json body;
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         Prep p;
-        try { p = prepare(body, true); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        static const OpenAITools chat;
+        try { p = prepare(body, &chat); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p); return; }
         const std::string id = rand_id("chatcmpl-");
         const int64_t created = time(nullptr);
@@ -4031,6 +4037,7 @@ int main(int argc, char ** argv) {
             } catch (const std::exception & e) {
                 send(json{{"error", {{"message", e.what()}, {"type", "server_error"}, {"code", 500}}}}); ka.stop(); sink.done(); return false;
             }
+            if (o.finish == "cancelled") { ka.stop(); sink.done(); return false; }
             if (o.finish == "stop" && guard.unfinished_call()) {
                 fprintf(stderr, "g9-server: the model's tool call cannot be read to its end: stream ended with an error\n");
                 send(json{{"error", {{"message", "server error: the model wrote a tool call that cannot be read to its end; do not run it, retry the request"},
@@ -4066,7 +4073,8 @@ int main(int argc, char ** argv) {
             response_state.begin(body, g9api::response_session(rq)); // read only
             json o = g9api::responses_to_oai(body);
             o.erase("stream");
-            res.set_content(json{{"object", "response.input_tokens"}, {"input_tokens", (int) prepare(o, true).toks.size()}}.dump(), "application/json");
+            const OpenAITools tools{&body, nullptr};
+            res.set_content(json{{"object", "response.input_tokens"}, {"input_tokens", (int) prepare(std::move(o), &tools).toks.size()}}.dump(), "application/json");
         } catch (const g9api::StateError &e) { oai_err(res, e.status, e.what()); }
         catch (const std::exception & e) { oai_err(res, 400, e.what()); }
     });
@@ -4078,7 +4086,9 @@ int main(int argc, char ** argv) {
         g9api::ResponseState::Turn turn;
         try {
             turn = response_state.begin(body, g9api::response_session(rq));
-            p = prepare(g9api::responses_to_oai(body, &items.names), true);
+            json oai = g9api::responses_to_oai(body, &items.names);
+            const OpenAITools tools{&body, &items.names};
+            p = prepare(std::move(oai), &tools);
         } catch (const g9api::StateError &e) { oai_err(res, e.status, e.what()); return; }
         catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p, "input"); return; }

@@ -1,6 +1,6 @@
 // CPU-only cases for the existing g9-api-test target.
 #pragma once
-#include "g9-strict.h"
+#include "g9-tool-guard.h"
 
 static void test_strict_functions() {
     using g9schema::Policy;
@@ -73,7 +73,12 @@ static void test_strict_functions() {
         if (partial) throw std::runtime_error("partial parser");
         return m;
     };
-    auto finish = [&](const char * reason) { return g9schema::final_message(policy, parser, "", reason); };
+    g9api::ToolGuard guard;
+    guard.read(chat);
+    CHECK(guard.active && guard.calls.active, "strict schemas also hold and check the batch");
+    int ids = 0;
+    auto call_id = [&] { return "call_" + std::to_string(++ids); };
+    auto finish = [&](const char * reason) { StreamGuard g; guard.final(g, "", reason, parser, call_id); return g.prev; };
     CHECK(finish("stop").tool_calls.at(0).arguments == raw, "strict exact argument bytes");
     CHECK(finish("length").tool_calls.empty(), "strict no calls at token limit");
     m.tool_calls.push_back(call);
@@ -87,10 +92,9 @@ static void test_strict_functions() {
         if (std::string(ev) == "response.function_call_arguments.done" && event.at("arguments") == raw) ++done;
         return true;
     };
-    common_chat_msg delivered;
     auto publish = [&](const char * reason) {
-        g9schema::stream(policy, parser, "", reason, delivered,
-                         [&](const common_chat_msg_diff & d) { return items.feed(d); });
+        StreamGuard g;
+        for (auto & d : guard.final(g, "", reason, parser, call_id)) if (!items.feed(d)) break;
     };
     CHECK(throws([&] { publish("stop"); }) && items.seq == 0, "strict bad second call emits no SSE");
     publish("length");
