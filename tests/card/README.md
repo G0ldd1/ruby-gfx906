@@ -9,6 +9,7 @@ reports a speed. **None has run on a card yet.** Each has `--dry-run`, writes `S
 | `qualify.py FEATURE --quant Q` | one kernel switch off against on: logits, replies with MTP, two chats, tools, memory, and which kernels really ran | a build with that switch: r27 (PR 66), r25 (PR 69), penalty (PR 64), q6exact (PR 76), fast (`G9_FAST`), or all of them (combined). `quant` runs the 2.2.2 switches on the other five files: a short check, the full one only on UD-IQ3_XXS |
 | `api_tools_live.py` | the four APIs, cancelling, cache isolation, tool calls, the ruby tools and Codex on a live server | this branch or later |
 | `spec_observe.py` | tokens drafted, accepted, rejected and emitted per MTP cycle | any |
+| `split_cancel.py` | Qwen3.8-27B on two cards (`G9_TSPLIT`): how long the cards work for a client that left mid-prompt, and that the next replies equal a fresh server's | this branch or later; two cards |
 | `launch_args_safety.py --lib FILE` | whether launch arguments in card memory change text, leak or hang | any, plus the library |
 
 `qualify.py --part soak` runs `do/soak.py` with the switch on. One soak per quant on the combined build stands for all features only when

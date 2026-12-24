@@ -24,6 +24,9 @@ CASES += [(L5(q), "", 0, "VERDICT PASS") for q in ("q4m", "q3xl", "iq4", "iq2")]
           (L5("iq3", "--part", "logits,replies,slots"), "", 3, "NOT RUN part tools"), (L5("q4m", "--with", "r25,r27"), "", 0, "VERDICT PASS"),
           (L5("iq2"), "inactive", 1, "_prep/ never ran"), (L5("q4m"), "inactive", 1, "_combine/ never ran"), (L5("iq4", "--with", "r27"), "logits+worse", 1, "worse than off"),
           (L5("iq2", "--with", "r27"), "text", 1, "the text differs after"), (L5("iq4"), "forced", 1, "the defaults were on with G9_FAST=0")]
+L6 = ["split_cancel.py", "--tokens", "2000"]
+CASES += [(L6, "", 0, "VERDICT PASS"), (L6, "slow", 1, "idle only after"), (L6, "stale", 1, "differs from a fresh server's"), (L6, "log", 1, "the server log says"),
+          ([*L6, "--only-old"], "", 0, "VERDICT PASS")]
 if len(sys.argv) > 1:       # the launch_args library, any file will do
     L = ["launch_args_safety.py", "--quant", "q4", "--lib", sys.argv[1], "--rounds", "8"]
     CASES += [(L, "", 0, "VERDICT PASS"), (L, "unused", 1, "1000 with arguments"), (L, "text", 1, "differs with the library")]

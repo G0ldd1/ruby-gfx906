@@ -1,12 +1,12 @@
 """A stand-in for the engine's programs, for selftest.py: fake.py PROGRAM ARGS... It answers with fixed text, prints the lines the
 tests read and writes the kernel counts the real switches would give. FAKE=NAME[:ARM text] makes one mistake (see selftest.py)."""
-import hashlib, http.server, json, os, struct, sys, threading, time
+import hashlib, http.server, json, os, select, struct, sys, threading, time
 
 prog, args, E = sys.argv[1], sys.argv[2:], os.environ
 on = lambda k, v="1": E.get(k) == v
 WRONG = E.get("FAKE", "")
 fast = E.get("G9_FAST", "1") == "1" and not {"G9_MOE_FUSE", "G9_MOE_MMQ", "G9_MOE_LOOP"} & set(E)     # on by default, as in src/core/fast.h
-new = any(on(k) for k in ("G9_R27_HC", "G9_R25_ASM", "G9_Q6_EXACT", "G9_PEN_DRAFT")) or "G9_LAUNCH_ARGS" in E or (fast and on("CARD_FAST_NEW"))   # the arm under test
+new = any(on(k) for k in ("G9_R27_HC", "G9_R25_ASM", "G9_Q6_EXACT", "G9_PEN_DRAFT", "G9_TSPLIT_CANCEL")) or "G9_LAUNCH_ARGS" in E or (fast and on("CARD_FAST_NEW"))   # the arm under test
 bad = lambda what: WRONG == what and new
 arg = lambda k, d=None: args[args.index(k) + 1] if k in args else d
 q5 = "Q5_K" in args[0]
@@ -84,7 +84,7 @@ elif prog == "g9-kld":
     worse = bad("logits") and WRONG == "logits" and E.get("FAKE_WORSE")
     print("Mean KLD: %s\nSame top p: %s\nRESULT positions %d\nKLD GATE PASS" % ("0.009" if worse else "0.004", "96.1", int(arg("--chunks")) * 255))
 else:
-    busy, lock = [0], threading.Lock()
+    busy, lock, read, left = [0], threading.Lock(), [0], [0]
 
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -93,21 +93,33 @@ else:
             b = json.dumps(x).encode()
             self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
         def do_GET(self):
-            self.send([{"is_processing": i < busy[0]} for i in range(2)] if self.path == "/slots" else {"status": "ok"})
+            self.send([{"is_processing": i < busy[0], "n_prompt_tokens": 1000, "n_prompt_tokens_processed": read[0]} for i in range(2)] if self.path == "/slots" else {"status": "ok"})
         def do_POST(self):
             q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if self.path == "/tokenize":
                 return self.send({"tokens": q["content"].split()})
             with lock: busy[0] += 1
+            if q.get("stream"):         # a long prompt, 7 s to read: a client that leaves ends it only with the switch on
+                for read[0] in range(100, 1000, 10):
+                    time.sleep(0.08)
+                    if new and not bad("slow") and select.select([self.connection], [], [], 0)[0]:
+                        left[0] = 1
+                        print("g9-server: slot 0: the client left while its prompt was read: the 500 tokens read so far are kept", file=sys.stderr, flush=True)
+                        break
+                read[0], self.close_connection = 0, True
+                with lock: busy[0] -= 1
+                return
             time.sleep(0.15)
             two = busy[0] > 1
             with lock: busy[0] -= 1
             pen = any(q.get(k) for k in ("presence_penalty", "frequency_penalty"))
-            text = answer(q["messages"][-1]["content"], q["max_tokens"]) + ("?" if two and bad("slots") else "")
+            text = answer(q["messages"][-1]["content"], q["max_tokens"]) + ("?" if two and bad("slots") or left[0] and bad("stale") else "")
             t = {} if pen and (not on("G9_PEN_MTP") or WRONG == "nomtp") else {"draft_accepted_per_cycle": 1.5}
             self.send({"choices": [{"message": {"content": text}, "finish_reason": "stop"}], "usage": {"completion_tokens": q["max_tokens"]}, "timings": t})
     kernels(range(1, 6))
-    if WRONG != "head":
+    if "--mtp-file" not in args:
+        pass
+    elif WRONG != "head":
         print("qwen35: MTP head: %s" % ("built-in" if arg("--mtp-file") == "none" else arg("--mtp-file") + " (a separate file; the built-in head is not loaded)"), file=sys.stderr, flush=True)
     else:
         print("qwen35: MTP head: built-in", file=sys.stderr, flush=True)
