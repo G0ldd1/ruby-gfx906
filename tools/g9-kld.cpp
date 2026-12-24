@@ -8,6 +8,7 @@
 #include "config.h"
 #include "qwen35.h"
 #include "inkling.h"
+#include "muse_diag.h"
 #include <memory>
 #include "device.h"
 #include <cstdio>
@@ -53,6 +54,7 @@ int main(int argc, char ** argv) {
     const int bos = (int) f.get_int("tokenizer.ggml.bos_token_id", -1);
     std::unique_ptr<Qwen35> qm;
     std::unique_ptr<Inkling> im;
+    std::unique_ptr<MuseModel> mm;
     if (mc.arch == Arch::QWEN35) {
         QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0;
         qm.reset(new Qwen35(f, mc.qwen, o));
@@ -60,17 +62,21 @@ int main(int argc, char ** argv) {
         InkOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true;   // --prefill: chunks of G9_INK_UB (1024) tokens through Inkling::forward
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         im.reset(new Inkling(f, mc.ink, o));
+    } else if (mc.arch == Arch::MUSE) {
+        try { mm.reset(new MuseModel(argv[1])); }   // MuseModel opens the file itself; score_chunk is the per-chunk teacher-forced surface
+        catch (const std::exception & e) { fprintf(stderr, "g9-kld: muse: %s\n", e.what()); return 1; }
     } else {
-        fprintf(stderr, "g9-kld: arch %s parses but has no KLD forward wired (Qwen35 and Inkling only)\n", f.arch().c_str());
+        fprintf(stderr, "g9-kld: arch %s parses but has no KLD forward wired (Qwen35, Inkling and Muse only)\n", f.arch().c_str());
         return 2;
     }
-    const int m_vocab = qm ? qm->n_vocab() : im->n_vocab();
+    const int m_vocab = qm ? qm->n_vocab() : im ? im->n_vocab() : mm->n_vocab();
     if (m_vocab != n_vocab) { fprintf(stderr, "vocab %d vs base %d\n", m_vocab, n_vocab); return 1; }
     printf("kld: %s vs %s\n  n_ctx %u, %d chunks (running %d), vocab %d, add_bos %d, scored %d per chunk (from position %d)\n", argv[1], argv[2],
            n_ctx, n_chunk, std::min(n_chunk, max_chunks), n_vocab, add_bos, nscore, first);
 
     std::vector<uint16_t> base((size_t) nscore * nv);
-    std::vector<float> lg(n_vocab), all(pf ? (size_t) (n_ctx - 1 - off) * n_vocab : 0);
+    std::vector<float> lg(n_vocab), all(!mm && pf ? (size_t) (n_ctx - 1 - off) * n_vocab : 0);   // Muse fills mlg, not all
+    std::vector<float> mlg(mm ? (size_t) nscore * n_vocab : 0);   // Muse score_chunk output: [nscore][n_vocab], row j-first holds position j
     std::vector<double> klds;
     double s_nll = 0, s_nll_base = 0, s_pd2 = 0;
     long same = 0, cnt = 0;
@@ -78,10 +84,17 @@ int main(int argc, char ** argv) {
     for (int ch = 0; ch < std::min(n_chunk, max_chunks); ++ch) {
         in.read((char *) base.data(), base.size() * 2);
         if (!in) { fprintf(stderr, "short read at chunk %d\n", ch); return 1; }
-        if (qm) qm->reset(); else im->reset();
+        if (qm) qm->reset(); else if (im) im->reset();
         const int32_t * tk = tokens.data() + (size_t) ch * n_ctx;
         double c_kld = 0; long c_same = 0;
-        if (pf) {
+        if (mm) {
+            // Muse: one score_chunk call per chunk fills every scored position's logits; no per-position decode.
+            std::vector<int32_t> in(n_ctx - 1);
+            for (int j = 0; j < (int) n_ctx - 1; ++j) in[j] = (j == 0 && add_bos) ? bos : tk[j];
+            std::fill(mlg.begin(), mlg.end(), std::nanf(""));   // unwritten cells stay NaN, so the finite check below catches a short write
+            try { mm->score_chunk(in.data(), (int) n_ctx - 1, first, pf, mlg.data()); }
+            catch (const std::exception & e) { fprintf(stderr, "g9-kld: muse chunk %d: score_chunk failed: %s\n", ch, e.what()); return 1; }
+        } else if (pf) {
             std::vector<int32_t> in(n_ctx - 1);
             for (int j = 0; j < (int) n_ctx - 1; ++j) in[j] = (j == 0 && add_bos) ? bos : tk[j];
             if (qm) {
@@ -97,9 +110,13 @@ int main(int argc, char ** argv) {
         }
         for (int j = 0; j < (int) n_ctx - 1; ++j) {
             const int tok = (j == 0 && add_bos) ? bos : tk[j];
-            if (!pf) { if (qm) qm->decode(tok); else im->decode(tok); }
+            if (!pf) { if (qm) qm->decode(tok); else if (im) im->decode(tok); }
             if (j < first) continue;
-            if (pf) memcpy(lg.data(), all.data() + (size_t) (j - off) * n_vocab, (size_t) n_vocab * 4);
+            if (mm) {
+                memcpy(lg.data(), mlg.data() + (size_t) (j - first) * n_vocab, (size_t) n_vocab * 4);
+                for (int i = 0; i < n_vocab; ++i)
+                    if (!std::isfinite(lg[i])) { fprintf(stderr, "g9-kld: muse chunk %d position %d: non-finite or unwritten logit at %d\n", ch, j, i); return 1; }
+            } else if (pf) memcpy(lg.data(), all.data() + (size_t) (j - off) * n_vocab, (size_t) n_vocab * 4);
             else if (qm) qm->logits_to_host(lg.data()); else im->logits_to_host(lg.data());
             const uint16_t * bp = base.data() + (size_t) (j - first) * nv;
             float scale, minlp;

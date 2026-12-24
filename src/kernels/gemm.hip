@@ -1281,7 +1281,26 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
     static const bool f32out = getenv("G9_GEMM_OUT") && !strcmp(getenv("G9_GEMM_OUT"), "f32");
     static const bool notrans = getenv("G9_GEMM_NT") != nullptr;   // weights [N][K] (T, N GEMM) instead of [K][N] (N, N)
     if (f32out && nw > 1) throw std::runtime_error("gemm: G9_GEMM_OUT=f32 with a group");
-    if (g.i8) { run_i8(g, x, ldx, out, nt); return; }
+    // The decode column an engine opts into (the MuseDecodePhase in muse_diag.hip): default off, so every
+    // other model, every prefill (any T, n == 1 included) and every verification batch keep the scheduling
+    // below exactly as it is. With it on, mv.h reads the weights once in their quantised form where the slot
+    // path repacks each matrix a call (packed read + int8 write + int8 read). The mv arithmetic is q8_1
+    // activations, as in the Qwen and inkling decode paths: equal within its rounding, not bit-identical.
+    // Type support was confirmed in mv.hip's dispatch switches (mv_q8's own row branch, dispatch_q8), not
+    // inferred; an unbacked type throws from mv_q8 rather than swapping silently. Both arms count here:
+    // the counters are relaxed atomics (no timing, no schedule effect) and answer what dispatch each phase
+    // actually took - packed calls must appear in a candidate decode and nowhere in a prefill or control.
+    if (decode_mv_ && g.i8 && nt == 1 && !xjoin && ldx == K) {
+        if (!off_) { off_ = true; G9_CK(hipStreamSynchronize(sdq_)); slot_pos_[0] = slot_pos_[1] = -1; }   // drop the schedule, as the off path does
+        grow(q8_, (size_t) (K / QK8) * Q8_BYTES + 64, st_);
+        quantize_q8_1(x, q8_.p, K, 1, st_);
+        if (nw == 1) mv_q8(*W[0], 0, q8_.p, K / QK8, out[0], W[0]->L.N, 1, st_);
+        else if (nw != 2 || !mv_q8_pair(*W[0], q8_.p, out[0], *W[1], q8_.p, out[1], st_))
+            for (int j = 0; j < nw; ++j) mv_q8(*W[j], 0, q8_.p, K / QK8, out[j], W[j]->L.N, 1, st_);
+        count(phase_, true);
+        return;
+    }
+    if (g.i8) { count(phase_, false); run_i8(g, x, ldx, out, nt); return; }
     if (xjoin) throw std::runtime_error("gemm: a split input needs the int8 path");
     grow(xh_, (size_t) nt * K * 2, st_);
     if (!f32out) grow(oh_, (size_t) nt * N * 2, st_);

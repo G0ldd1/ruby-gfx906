@@ -1514,6 +1514,7 @@ struct MuseModel::Impl {
     std::unique_ptr<Gemm> gemm;
     const TensorInfo * emb = nullptr;   // token_embd.weight, which embed_row reads one row at a time
     std::string pattern, device_line;
+    bool mv_opt = false;               // G9_MUSE_MV=1 read per handle: this handle's decode phases may take mv.h's matvecs
 };
 
 MuseModel::MuseModel(const std::string & model_path) : impl_(new Impl) {
@@ -1570,6 +1571,14 @@ MuseModel::MuseModel(const std::string & model_path) : impl_(new Impl) {
     }
 
     I.gemm = std::make_unique<Gemm>(I.stream.s);
+    // G9_MUSE_MV=1 opts THIS HANDLE into mv.h's packed matvecs for its decode phases (PERF-1A). The variable
+    // is read here, once per handle, and only the decoded bool is kept - no getenv pointer outlives this
+    // constructor. Only Muse reads it, only MuseDecodePhase moves the flag, and a value that is not exactly
+    // "1" says so rather than guessing.
+    const char * mv_env = getenv("G9_MUSE_MV");
+    I.mv_opt = mv_env && !strcmp(mv_env, "1");
+    if (mv_env && !I.mv_opt)
+        fprintf(stderr, "muse: G9_MUSE_MV=%s is not 1: the decode column keeps the slot path\n", mv_env);
 }
 
 MuseModel::~MuseModel() = default;   // the members release themselves, in the order documented on Impl
@@ -1598,6 +1607,52 @@ const std::string & MuseModel::pattern() const { return impl_->pattern; }
 // still on the card when this one starts, and an error partway through releases the same buffers through the same
 // destructors. The arithmetic is the accepted path's own, line for line: block 0's norm and projections enter through
 // this file's compile options and every block after them through muse_block_head/muse_block_tail.
+// RAII: the handle's int8 run_multi calls take the Decode bucket - and, for a handle that opted in, the
+// packed matvec column itself - for exactly this scope. The destructor restores BOTH on every exit, a throw
+// included, so one failed step cannot leave a later prefill or another caller's phase on this handle.
+// Arm defaults to true (an opted-in handle's incremental generation); score_chunk's prefill route passes
+// false, and no other engine or diagnostic ever takes this class.
+template <bool Arm = true>
+struct MuseDecodePhase {
+    Gemm & g;
+    const bool had;
+    const std::chrono::steady_clock::time_point t0;
+    explicit MuseDecodePhase(Gemm & gem, bool opt_in) : g(gem), had(opt_in && Arm), t0(std::chrono::steady_clock::now()) {
+        g.set_phase(Gemm::Phase::Decode);
+        g.set_decode_mv(had);
+    }
+    ~MuseDecodePhase() { g.set_decode_mv(false); g.set_phase(Gemm::Phase::Prefill); }
+};
+
+// RAII for the head's gemm.run calls: they answer to the Head bucket wherever they run, so the per-phase
+// report separates the lm_head dispatch from the block projections without touching what they compute.
+// Per-call dispatch tally for one score_chunk call: reads the buckets on entry and prints the deltas on
+// every exit, a throw included, for BOTH arms. Counters only - it takes no time and changes no schedule.
+struct MuseScoreTally {
+    Gemm & g;
+    const bool opt;
+    const char * route;
+    unsigned long long mv[3], i8[3];
+    MuseScoreTally(Gemm & gem, bool opted, const char * r) : g(gem), opt(opted), route(r) {
+        for (int p = 0; p < 3; ++p) { mv[p] = g.mv_calls(Gemm::Phase(p)); i8[p] = g.i8_calls(Gemm::Phase(p)); }
+    }
+    ~MuseScoreTally() {
+        const char * ph[3] = {"prefill", "decode", "head"};
+        std::string s = "muse-score: dispatch deltas (" + std::string(route) + " route, G9_MUSE_MV=" + (opt ? "1" : "0") + "):";
+        for (int p = 0; p < 3; ++p)
+            s += " " + std::string(ph[p]) + " matvec " + std::to_string(g.mv_calls(Gemm::Phase(p)) - mv[p]) +
+                 " int8 slot " + std::to_string(g.i8_calls(Gemm::Phase(p)) - i8[p]);
+        fprintf(stderr, "%s\n", s.c_str());
+    }
+};
+
+struct Gemm::PhaseGuard {
+    Gemm & g;
+    const Phase prev;
+    PhaseGuard(Gemm & gem, Phase p) : g(gem), prev(g.phase_) { g.phase_ = p; }
+    ~PhaseGuard() { g.phase_ = prev; }
+};
+
 MuseRun MuseModel::run(const MuseRunReq & req) {
     using clk = std::chrono::steady_clock;
     Impl & I = *impl_;
@@ -1715,6 +1770,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     hbase.pos_first = 0;
     hbase.pos_last = T - 1;
     rep.base = hbase;
+    Gemm::PhaseGuard head_ph(gemm, Gemm::Phase::Head);   // this call's dispatch lands in the head bucket
     HeadOut pre = run_head(r, rep, gemm, w, f, c, *hid, T, 0, "l_out-" + std::to_string(n_blocks - 1), "",
                            std::string(), std::string(), std::string(), st);
     std::vector<float>().swap(pre.lg);
@@ -1728,7 +1784,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     double pending_margin = pre.last_margin;
     int steps = 0;
     G.stop = "requested-count";
-    const clk::time_point t_dec0 = clk::now();
+    MuseDecodePhase<> dec_phase(gemm, I.mv_opt);   // decode bucket + the opt-in's column, restored on every exit, a throw included
     for (int step = 1; step <= max_steps; ++step) {
         if (stop_at(fed)) {
             // The loop's candidate is the run's own next prediction; refusing to feed it ends the completion with
@@ -1788,7 +1844,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
         pending_margin = ho.last_margin;
         steps = step;
     }
-    G.decode_s = std::chrono::duration<double>(clk::now() - t_dec0).count();
+    G.decode_s = std::chrono::duration<double>(clk::now() - dec_phase.t0).count();   // read before the guard's destructor restores
 
     // The same per-layer claim the measured pass checks before it reports: every layer holds exactly the prompt rows
     // plus one row per step that ran - the rows attention read are the rows these passes produced.
@@ -1820,8 +1876,206 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
             " rows x " + std::to_string(kv.kv_dim) + " f16 = " + std::to_string(kv.bytes()) +
             " bytes; every layer checked to hold " + std::to_string(T + steps) +
             " rows, which are the rows attention read; nothing was written to disk";
+    // Per-phase dispatch deltas (AB-1.2): the buckets are prefill (everything that is neither a decode step
+    // nor a head call, this run's prefill included), decode (the cached step) and head (every run_head call).
+    // BOTH arms print the same shape: an arm that took no packed call reads matvec 0. Relaxed counters, no
+    // timing, so the report cannot change the schedule it describes.
+    {
+        const char * ph[3] = {"prefill", "decode", "head"};
+        for (int p = 0; p < 3; ++p)
+            note += "; dispatch " + std::string(ph[p]) + ": matvec " + std::to_string(gemm.mv_calls(Gemm::Phase(p))) +
+                    " int8 slot " + std::to_string(gemm.i8_calls(Gemm::Phase(p)));
+        note += std::string("; dispatches counted (G9_MUSE_MV=") + (I.mv_opt ? "1" : "0") + "), no timing taken";
+    }
     G.note = note;
     return G;
+}
+
+// Teacher-forced scoring of one chunk against the loaded weights (M2.0): the surface the KLD consumer
+// (g9-kld.muse.cpp) calls per chunk. Exactly n ids of `ids` are consumed; the engine adds nothing - the caller owns
+// the template and the BOS. Positions are file-local 0..n-1 and the KV is fresh per call: a chunk inherits no rows,
+// no positions and no counters. Rows first..n-1 of the capped full-vocab logits (the same SCALE(logit_scale)-then-
+// softcap head the generation path reads, run_head being the very function that produced the accepted comparison
+// files) are written contiguously to `scored_logits` at (j - first) * n_vocab: n - first rows of n_vocab floats.
+// Every returned row is finite or the call throws (run_head's finite scan, run per position here).
+//
+// prefill = true scores with ONE real prefill of n rows through the same block chain a MuseRun's prefill runs, and
+// every scored row survives that pass: all rows are kept, and one-token prompt evaluation stays on the prefill
+// route, out of the optimized decode. prefill = false scores by n TEACHER-FORCED single-token forwards fed in the
+// caller's id order: the loop never feeds an argmax, so a baseline and a candidate score an identical forced
+// sequence row by row. The forward is the same cached-step block path generation takes; the head runs only for
+// rows j >= first, so scoring stays separate from the forwards.
+//
+// Refusals come before device work, in muse_check_prompt's style: a null pointer, fewer than two ids, a first
+// outside [0, n-1), an id outside the vocabulary, an n past the file's attention window, a card without room.
+void MuseModel::score_chunk(const int32_t * ids, int n, int first, bool prefill, float * scored_logits) {
+    Impl & I = *impl_;
+    const MuseConfig & c = I.mc.muse;
+    const int V = c.n_vocab, E = c.n_embd, n_blocks = MUSE_BLOCKS_FULL;
+    const hipStream_t st = I.stream.s;
+    Gemm & gemm = *I.gemm;
+    if (!ids || !scored_logits) throw std::runtime_error("muse-score: ids and scored_logits must both be set");
+    if (n < 2) throw std::runtime_error("muse-score: a scored chunk needs at least two ids, got " + std::to_string(n));
+    if (first < 0 || first > n - 1)
+        throw std::runtime_error("muse-score: first must be a position of the chunk: 0 <= first <= n-1 = " +
+                                 std::to_string(n - 1) + ", got " + std::to_string(first));
+    // Bounds first, before any read of the caller's n ids (AB-1.2): the SHARED sequence ceiling every other
+    // Muse entry applies, then the file's attention window, then the card's room; only then are the ids
+    // themselves looked at, so a chunk whose shape cannot run is refused without touching ids[n-1].
+    if ((long long) n > muse_seq_ceiling(c))
+        throw std::runtime_error("muse-score: a chunk of " + std::to_string(n) +
+                                 " rows is above the shared sequence ceiling " + std::to_string(muse_seq_ceiling(c)));
+    const int win = c.n_swa > 0 ? c.n_swa : c.n_ctx_train;
+    if (n > win)
+        throw std::runtime_error("muse-score: a chunk feeds positions 0.." + std::to_string(n - 1) +
+                                 " into the file's attention window of " + std::to_string(win) +
+                                 " keys; score it in shorter chunks");
+    muse_check_room(c, n, prefill ? n : 1, "this scored chunk");
+    for (int j = 0; j < n; ++j)
+        if (ids[j] < 0 || ids[j] >= V)
+            throw std::runtime_error("muse-score: id " + std::to_string(j) + " of the chunk is " + std::to_string(ids[j]) +
+                                     " outside the vocabulary [0, " + std::to_string(V) + ")");
+
+    MuseScoreTally tally(gemm, I.mv_opt, prefill ? "prefill" : "decode");   // this call's dispatches, printed on every exit
+
+    QuietMuseReporter quiet;
+    DiagReport r;
+    const std::string no_dir;
+    StageRow hbase;
+    hbase.seq_id = 0;
+    hbase.dtype = "f32";
+    DiagStageReporter rep(r, no_dir, st, hbase);
+    rep.save = [](const std::string &, int) { return false; };   // nothing is written; the head's file paths stay empty
+
+    if (prefill) {
+        DevBuf x, embd_norm, q, k, v, g;
+        x.alloc((size_t) n * E * 4);
+        embd_norm.alloc((size_t) n * E * 4);
+        q.alloc((size_t) n * c.q_dim() * 4);
+        k.alloc((size_t) n * c.kv_dim() * 4);
+        v.alloc((size_t) n * c.kv_dim() * 4);
+        g.alloc((size_t) n * c.q_dim() * 4);
+        std::vector<float> host((size_t) n * E);
+        for (int i = 0; i < n; ++i) embed_row(I.f, *I.emb, ids[i], host.data() + (size_t) i * E);
+        ck(hipMemcpyAsync(x.p, host.data(), (size_t) n * E * 4, hipMemcpyHostToDevice, st), "score upload embedding rows");
+        k_m_rmsnorm_u<<<n, 256, 0, st>>>(x.as<float>(), embd_norm.as<float>(), E, c.eps);
+        ck(hipGetLastError(), "score embedding norm launch");
+        ck(hipStreamSynchronize(st), "score embedding norm");
+        const float * an = I.w.vec("blk.0.attn_norm.weight");
+        if (!an) throw std::runtime_error("muse-diag: blk.0.attn_norm.weight was not uploaded as an fp32 array");
+        DevBuf normed;
+        normed.alloc((size_t) n * E * 4);
+        k_m_rmsnorm<<<n, 256, 0, st>>>(embd_norm.as<float>(), an, normed.as<float>(), E, c.eps);
+        ck(hipGetLastError(), "score block 0 attn_norm launch");
+        ck(hipStreamSynchronize(st), "score block 0 attn_norm");
+        gemm.begin();
+        struct { const char * weight; DevBuf * dst; int64_t n; } proj[] = {
+            { "blk.0.attn_q.weight", &q, c.q_dim() },
+            { "blk.0.attn_k.weight", &k, c.kv_dim() },
+            { "blk.0.attn_v.weight", &v, c.kv_dim() },
+            { "blk.0.attn_gate.weight", &g, c.q_dim() },
+        };
+        for (auto & p : proj) {
+            gemm.run(I.w.mat(p.weight), normed.as<float>(), E, p.dst->as<float>(), p.n, n);
+            ck(hipStreamSynchronize(st), "score projection");
+        }
+        std::vector<int64_t> pos((size_t) n);
+        for (int i = 0; i < n; ++i) pos[(size_t) i] = i;
+        MuseKvCache kv;
+        kv.init(n_blocks, n, (int) c.kv_dim());
+        DevBuf * hid = &embd_norm;
+        std::string hid_name = "embd_norm";
+        DevBuf chain[2];
+        int flip = 0;
+        for (int layer = 0; layer < n_blocks; ++layer) {
+            MuseBlockCtx bc{ &c, &I.w, &gemm, st, layer, n, 0, pos.data(), "consecutive-pairs" };
+            bc.suffix_stages = true;
+            bc.in_name = hid_name;
+            bc.kv = &kv;
+            bc.seq_cap = 0;
+            DevBuf * out = &chain[flip];
+            if (layer == 0) muse_block_tail(bc, q, k, v, g, *hid, *out, &quiet);
+            else {
+                DevBuf nm, pq, pk, pv, pg;
+                muse_block_head(bc, *hid, nm, pq, pk, pv, pg, &quiet);
+                muse_block_tail(bc, pq, pk, pv, pg, *hid, *out, &quiet);
+            }
+            hid = out;
+            hid_name = "l_out-" + std::to_string(layer);
+            flip ^= 1;
+        }
+        ck(hipStreamSynchronize(st), "score block chain complete");
+        hbase.pos_first = first;
+        hbase.pos_last = n - 1;
+        rep.base = hbase;
+        Gemm::PhaseGuard head_ph(gemm, Gemm::Phase::Head);   // the prefill route's head dispatch: the head bucket
+        HeadOut ho = run_head(r, rep, gemm, I.w, I.f, c, *hid, n, 0, "l_out-" + std::to_string(n_blocks - 1), "",
+                              std::string(), std::string(), std::string(), st);
+        for (int l = 0; l < kv.layers; ++l) {
+            const int held = kv.filled[(size_t) l];
+            if (held != n)
+                throw std::runtime_error("muse-score: block " + std::to_string(l) + "'s KV cache holds " +
+                                         std::to_string(held) + " rows after a prefill of positions 0.." +
+                                         std::to_string(n - 1) + "; the rows attention read are not the rows the "
+                                         "pass produced, so the scored rows are not the rows that were asked for");
+        }
+        for (int j = first; j < n; ++j)
+            std::memcpy(scored_logits + (size_t) (j - first) * V, ho.lg.data() + (size_t) j * V, (size_t) V * sizeof(float));
+        return;
+    }
+
+    DevBuf demb, demb_norm, dchain[2];
+    MuseKvCache kv;
+    kv.init(n_blocks, n, (int) c.kv_dim());
+    gemm.begin();
+    MuseDecodePhase<> score_phase(gemm, I.mv_opt);   // the decode bucket AND, for an opted-in handle, the packed column:
+    // these forwards are one token each, exactly what the decode column is, so the gate measures the candidate
+    // path instead of the baseline path twice. The prefill route above never takes either.
+    for (int j = 0; j < n; ++j) {
+        const int64_t dpos = j;
+        demb.alloc((size_t) E * 4);
+        demb_norm.alloc((size_t) E * 4);
+        std::vector<float> hrow((size_t) E);
+        embed_row(I.f, *I.emb, ids[j], hrow.data());
+        ck(hipMemcpyAsync(demb.p, hrow.data(), (size_t) E * 4, hipMemcpyHostToDevice, st), "score upload embedding");
+        ck(hipStreamSynchronize(st), "score upload embedding");
+        k_m_rmsnorm_u<<<1, 256, 0, st>>>(demb.as<float>(), demb_norm.as<float>(), E, c.eps);
+        ck(hipGetLastError(), "score embedding norm launch");
+        ck(hipStreamSynchronize(st), "score embedding norm");
+        int dflip = 0;
+        DevBuf * dhid = &demb_norm;
+        std::string dhid_name = "embd_norm";
+        for (int layer = 0; layer < n_blocks; ++layer) {
+            MuseBlockCtx bc{ &c, &I.w, &gemm, st, layer, 1, j, &dpos, "consecutive-pairs" };
+            bc.suffix_stages = true;
+            bc.in_name = dhid_name;
+            bc.kv = &kv;
+            bc.seq_cap = 0;
+            DevBuf dn, dq, dk, dv, dg;
+            DevBuf * out = &dchain[dflip];
+            muse_block_head(bc, *dhid, dn, dq, dk, dv, dg, &quiet);
+            muse_block_tail(bc, dq, dk, dv, dg, *dhid, *out, &quiet);
+            dhid = out;
+            dhid_name = "l_out-" + std::to_string(layer);
+            dflip ^= 1;
+        }
+        ck(hipStreamSynchronize(st), "score step complete");
+        if (j < first) continue;   // the head runs for the scored rows only: scoring is separate from the forwards
+        hbase.pos_first = j;
+        hbase.pos_last = j;
+        rep.base = hbase;
+        Gemm::PhaseGuard head_ph(gemm, Gemm::Phase::Head);   // the scored rows' head dispatch: the head bucket
+        HeadOut ho = run_head(r, rep, gemm, I.w, I.f, c, *dhid, 1, j, dhid_name, "",
+                              std::string(), std::string(), std::string(), st);
+        std::memcpy(scored_logits + (size_t) (j - first) * V, ho.lg.data(), (size_t) V * sizeof(float));
+    }
+    for (int l = 0; l < kv.layers; ++l) {
+        const int held = kv.filled[(size_t) l];
+        if (held != n)
+            throw std::runtime_error("muse-score: block " + std::to_string(l) + "'s KV cache holds " +
+                                     std::to_string(held) + " rows after scoring positions 0.." + std::to_string(n - 1) +
+                                     "; the rows attention read are not the rows the passes produced");
+    }
 }
 
 // The one-shot view of that path, which is what the command line calls: refuse the ask and the file while both are

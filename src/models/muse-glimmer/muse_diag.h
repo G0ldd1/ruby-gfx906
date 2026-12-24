@@ -263,6 +263,17 @@ public:
 
     MuseRun run(const MuseRunReq & req);
 
+    // Teacher-forced scoring of one caller's chunk (M2.0; the KLD consumer's surface, g9-kld.muse.cpp): exactly
+    // n ids of `ids` are consumed at positions 0..n-1 of a FRESH per-call KV - the caller owns the template and
+    // the BOS, the engine adds nothing. Rows first..n-1 of the capped full-vocab logits (the same head the
+    // generation path reads) are written contiguously to `scored_logits` at (j - first) * n_vocab; every
+    // returned row is finite or the call throws. prefill=true: ONE real prefill of n rows, all scored rows kept,
+    // one-token prompt evaluation staying on the prefill route; prefill=false: n teacher-forced single-token
+    // forwards fed in the caller's order (never an argmax) - the surface where a baseline and a candidate
+    // compare row by row. Refusals (null pointer, n < 2, first outside [0, n-1), an id outside the vocabulary,
+    // n past the attention window, no room) come before any device work of the chunk.
+    void score_chunk(const int32_t * ids, int n, int first, bool prefill, float * scored_logits);
+
     // What the loaded file says about a run's bounds: prompt ids + steps must fit in `window()` (the file's own
     // sliding window - the single-window cap the refusals state) unless the run declares a larger `seq_cap`, which
     // is bounded by its caller and only lets the masked sliding reads pass the window; and no id at or above
