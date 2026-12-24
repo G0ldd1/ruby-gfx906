@@ -34,7 +34,7 @@ The server runs one model. The `model` field of a request is not checked: any na
 | `POST /api/show` | Ollama | details, context length, capabilities |
 | `GET /api/version` | Ollama | reports `0.13.0`, so clients that check the version accept the server |
 | `POST /v1/messages` | Anthropic | streamed (SSE events) or not |
-| `GET /slots` | llama-server | what each slot is doing, for dashboards: prompt tokens read so far, tokens written |
+| `GET /slots` | llama-server | what each slot is doing, for dashboards: prompt tokens read so far, tokens written. An engine that keeps no per-slot view answers `[]`; its slot count is `server.slots` in `GET /v1/diag` |
 | `POST /v1/messages/count_tokens` | Anthropic | the prompt's token count, images included |
 
 ## OpenAI: `/v1/chat/completions`
@@ -140,3 +140,54 @@ Not supported (501 with `{"error": ...}`): `/api/pull`, `/api/push`, `/api/creat
   comes back as text. Streamed, the reply ends with an error (OpenAI: an `error` chunk; Ollama: an `{"error"}` line;
   Anthropic: an `error` event).
 - Images need `--mmproj` and arrive as base64. Remote URLs are not fetched.
+
+## muse-glimmer: `--experimental-muse`
+
+One architecture has a native path of its own: `muse-glimmer` (30B, 52 blocks, a 2048-token window). It is opt-in both
+ways: a `muse-glimmer` file is refused by a server not started with `--experimental-muse`, and that flag on a file of any
+other architecture is refused too. What it runs is this repository's greedy decode of that model, reached through the chat
+endpoint. The word "experimental" is the whole claim. Anything it cannot do is answered with a 400 naming the option, or
+said at startup where the reason can still be given; nothing is approximated, and nothing is dropped without a word.
+
+```bash
+build/bin/g9-server Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf --experimental-muse --host 127.0.0.1 --port 8099
+
+curl -s http://127.0.0.1:8099/v1/chat/completions -d '{
+  "model": "model.gguf",
+  "messages": [{"role": "user", "content": "Name three primary colours, separated by commas."}],
+  "max_tokens": 768
+}'
+```
+
+The reasoning and the answer come back apart, the way the file's template writes them:
+
+```json
+{"choices": [{"message": {"role": "assistant", "content": "Red, Blue, Green",
+                          "reasoning_content": "The user wants three primary colours..."},
+              "finish_reason": "stop"}]}
+```
+
+| | what this path does |
+|---|---|
+| Sequences at once | one. `--slots N` above 1 prints `--slots N is not used` and continues with one; further requests queue behind it. |
+| Sampling | greedy at temperature 0. `--temp 0` and no `--temp` stand; any other value, `--top-p`, `--top-k`, `--min-p`, `--repeat-penalty`, `--presence-penalty`, `--frequency-penalty` and `--repeat-last-n` are refused at startup. Same rule for a request: temperature other than 0, `top_p`, `top_k`, `min_p`, `seed`, the penalties and `logprobs` are refused, so "it was accepted but changed nothing" never happens. |
+| Context | one window, the file's own: 2048 tokens for prompt and reply together. `--ctx` cannot raise it past that; a prompt the window cannot hold is a 400. |
+| KV cache | f16. `--kv q8_0` is refused, and `GET /v1/diag` reports `f16` because that is the only cache this path holds. |
+| MTP, images, video | none. `--mmproj` is refused at startup; a content part with an image or a video is refused in the request. |
+| Prefix reuse, checkpoints | none. A request is computed from the weights alone, so the same prompt answers the same again in the same process. |
+| `tools`, `response_format`, a forced tool block, `enable_thinking` | refused (400). `/api/show` lists `completion` and `thinking` for this model and not `tools`; a `tools` request then matches what the listing says. |
+| `--no-think`, `enable_thinking`, `reasoning_effort` | `--no-think` prints that it is not used: the file's template has no thinking switch, so a request sending `enable_thinking` (any value) is refused. `reasoning_effort` passes through only when the file's own template names that value; any other value is a 400 naming it, never a silent default. |
+
+### The window is shared with the thinking
+
+This file's template asks the model to reason before it answers, and it does. Measured on one MI50 at 2.6 tokens/second:
+a one-line ask renders to 160 prompt tokens; the reply to "Reply with the name of a colour." spent about 250 tokens
+reasoning before its first answer token, and ended on its own at 257; a second one-line ask ran 720 tokens and still ended
+on its own inside the window. Those are measurements of this file at its template's own default effort, not a bound: how
+long the reasoning runs is the model's choice, and a harder prompt spends more of the shared window on it.
+
+So leave room in `max_tokens`. A reply the limit cuts before the answer begins comes back `finish_reason: "length"`, with
+the reasoning up to the cut in `reasoning_content` and an **empty `content`**: that is not a failure and nothing was
+withheld from `content`, the answer had simply not started. A cut that lands inside the file's own block markup sends that
+markup to nobody: it is where one block ends and the next begins, and no part of it is an answer. Ask for what the answer
+needs (768 above) or send no limit and let the reply end on its own.

@@ -40,6 +40,7 @@
 #include "img_ident.h"
 #include "vision.h"
 #include "g9-stream.h"
+#include "g9-muse-turn.h"   // muse-glimmer: the shape of one assistant turn in the file's own vocabulary (see the header)
 #include "g9-rag.h"   // --embed / --rerank (embeddings and reranking, off by default)
 #include "g9-api.h"
 #include "json-schema-to-grammar.h"
@@ -2743,7 +2744,10 @@ public:
                 cut = true;
                 return false;
             }
-            const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
+            // no half character, no split stop word (both as InkEngine streams), and none of this file's block delimiters:
+            // a stream cannot take a delta back, so a delimiter of this turn shape reaches a client whole or not at all.
+            const size_t utf8 = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
+            const size_t safe = muse_stream_safe(out.text, utf8);
             if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; gone = true; return false; }
             return true;
         };
@@ -2804,6 +2808,7 @@ struct Prep {
     bool stream = false;
     std::function<common_chat_msg(const std::string &, bool)> parse;
     std::function<size_t(const std::string &)> consumed;   // Inkling: see StreamGuard::consumed_end
+    std::function<std::string(const std::string &, const std::string &)> missing;   // muse-glimmer: see StreamGuard::missing
 };
 struct Reply {
     common_chat_msg msg;
@@ -2826,6 +2831,7 @@ static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request *
     watch.reset();
     StreamGuard guard;
     guard.consumed_end = p.consumed;
+    guard.missing = p.missing;
     guard.step(r.o.text, true, p.parse);
     r.msg = guard.prev;
     r.msg.role = "assistant";
@@ -2835,6 +2841,7 @@ static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request *
 // streamed: each delta to on_diff (false: the client is gone, the request is cancelled); guard holds what was sent
 static GenOut run_streamed(GenEngine & eng, const Prep & p, StreamGuard & guard, const std::function<bool(const common_chat_msg_diff &)> & on_diff) {
     guard.consumed_end = p.consumed;
+    guard.missing = p.missing;
     return gen_counted(eng, p.toks, p.g, [&](const std::string & text, bool final) {
         for (auto & d : guard.step(text, final, p.parse)) if (!on_diff(d)) return false;
         return true;
@@ -3550,6 +3557,9 @@ static int run(int argc, char ** argv) {
         };
         // Inkling: where its last consumed <|end_message|> ends, so the final step never re-sends the delimiter
         if (ink_chat) p.consumed = [ink_tools](const std::string & text) { size_t e; Text::inkling_parse(text, ink_tools, false, &e); return e; };
+        // muse-glimmer: what the client is owed from the end of a reply, read of this file's own turn shape, so the
+        // words that frame its blocks never go out as an answer and the answer the parser may have lost still does.
+        if (muse_chat) p.missing = muse_answer_missing;
         return p;
     };
     // a raw prompt (Ollama generate with raw): no template, the reply is plain text
@@ -3849,7 +3859,11 @@ static int run(int argc, char ** argv) {
     svr.Post("/api/show", [&](const httplib::Request & rq, httplib::Response & res) {
         json body;
         if (auto e = parse_body(rq, body); !e.empty()) { ollama_err(res, 400, e); return; }
-        json caps = json::array({"completion", "tools", "thinking"});
+        // What this server can do with the loaded model, so a client that reads this does not ask for what it will be
+        // refused: muse-glimmer answers a tools request with a 400 and so does not list tools, and its reply separates
+        // the reasoning from the answer, which is what "thinking" means here. Every other architecture keeps the list
+        // it had, and --mmproj is refused for a muse-glimmer file, so vision cannot be listed on that path either.
+        json caps = muse_chat ? json::array({"completion", "thinking"}) : json::array({"completion", "tools", "thinking"});
         if (vis) caps.push_back("vision");
         json j = {{"modelfile", ""}, {"parameters", ""}, {"template", ""}, {"details", ollama_details()},
                   {"model_info", {{"general.architecture", arch_name}, {arch_name + ".context_length", n_ctx}}},
