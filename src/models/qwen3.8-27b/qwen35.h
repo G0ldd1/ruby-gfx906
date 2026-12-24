@@ -16,6 +16,7 @@
 #include "gguf_file.h"
 #include "model.h"
 #include "ckpt.h"
+#include "draft_tail.h"
 #include "verify_batch.h"
 
 namespace g9 {
@@ -145,6 +146,9 @@ public:
     hipEvent_t prof_lm = nullptr;                   // G9_MTP_PROF (g9-gen): recorded before the lm_head of forward_n / mtp
     int mtp_vocab = 0;                              // > 0: the draft lm_head scores only ids 0 .. mtp_vocab - 1 (BPE merge order)
     int mtp_nlog() const { return mtp_nlog_; }      // logits the last mtp() call wrote (n_vocab, or the reduced count)
+    // a reduced head's logits past the cut are the special tokens' (draft_tail.h): id t's place in the row, -1: not scored.
+    // topk_rows gives ids; gather_rows takes places
+    int mtp_index(int32_t t) const { return dtail_.index(t, mtp_nlog_); }
     const float * draft_head(const DevMat & Wo, const float * x);   // the MTP lm_head (reduced vocab: mtp_vocab)
     float * hpend() { return hpend_.as<float>(); }  // a device row for the caller's pending h (zeroed by reset)
     float * hcat() { return hcat_.as<float>(); }    // NMAX device rows for the caller to assemble pairs in
@@ -340,6 +344,9 @@ private:
     DevBuf r19_jmajor_;   // private Qwen4 draft prefix, allocated only on demand
     const uint8_t * r19_source_ = nullptr;
     int mtp_nlog_ = 0;
+    std::vector<int> spg_;                 // the lm head's 64-row groups with special tokens
+    DraftTail dtail_;                      // the last draft head's rows past its cut (n 0: none)
+    bool draft_special(const DevMat & Wo, int64_t cut, DevMat & Ws);
     size_t gsv_per_ = 0, qkvs_per_ = 0;
     int64_t qst_ = 0;                      // floats between forward_n's saved qkv rows (k_gdn_commit); 0: conv_dim
     int n_recr_ = 0, last_n_ = 0;

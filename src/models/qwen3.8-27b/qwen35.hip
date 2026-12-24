@@ -2837,6 +2837,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     if (mtp_on_) fprintf(stderr, "qwen35: MTP head: %s%s\n", drafter ? o.mtp_path.c_str() : "built-in",
                          ext_head ? " (a separate file; the built-in head is not loaded)" : "");
     if (mtp_on_) { mtpe_.alloc(NB * E * 4); cat_.alloc(NB * (c.qwen4 ? c.hc : 1) * 2 * E * 4); mtph_.alloc(HW * 4); mtplog_.alloc((size_t) c.n_vocab * 4); }
+    if (mtp_on_ && f.has("tokenizer.ggml.token_type")) spg_ = special_groups(f.get_int_arr("tokenizer.ggml.token_type"));
     hpend_.alloc(HW * 4); hcat_.alloc(NB * HW * 4);
     tkv_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 512 * 4); tki_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 512 * 4);
     const bool direct_tk = !getenv("G9_DIRECT_COMBO") || atoi(getenv("G9_DIRECT_COMBO"));
@@ -4418,6 +4419,25 @@ const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0
     return draft_head(M(tied ? "token_embd.weight" : "output.weight"), hl);
 }
 
+// A draft head cut to its first `cut` rows also scores the special tokens past them (<tool_call>, </think>, <|im_end|>: on Qwen4
+// two groups of 64 rows near id 248000), written after the cut's logits: Ws = those rows, dtail_ = their ids. G9_DRAFT_SPECIAL=0,
+// a layer, row or tensor split: false, the cut alone.
+bool Qwen35::draft_special(const DevMat & Wo, int64_t cut, DevMat & Ws) {
+    static const bool on = !getenv("G9_DRAFT_SPECIAL") || atoi(getenv("G9_DRAFT_SPECIAL")) != 0;
+    dtail_ = DraftTail();
+    if (!on || split_ || rs_ || ts_ || comm_ || !Wo.quant() || Wo.L.n_mat != 1 || cut >= Wo.L.N) return false;
+    dtail_ = draft_tail(spg_, cut, Wo.L.N);
+    if (!dtail_.n) return false;
+    Ws = Wo;
+    Ws.L.N = dtail_.n;
+    if (Wo.L.row) Ws.d += (size_t) dtail_.r0 * Wo.L.row_bytes;
+    else { Ws.d += (size_t) (dtail_.r0 / 64) * Wo.L.rg_bytes; Ws.L.n_rg = (Ws.L.N + 63) / 64; }
+    static const int logged = fprintf(stderr, "qwen35: draft head: ids below %lld and the special tokens' rows %d .. %d\n",
+                                      (long long) cut, dtail_.r0, dtail_.r0 + dtail_.n - 1);
+    (void) logged;
+    return true;
+}
+
 // the draft lm_head on one row x (any model's MTP): mtp_vocab > 0 scores only the first rows of the same matrix
 // (ids 0 .. mtp_vocab - 1, BPE merge order: the frequent tokens) - quantized (ROW: exact count, v4: whole 64-row
 // groups) or float (v4). mtp_nlog() = the logits written, for the draft top-k.
@@ -4429,9 +4449,12 @@ const float * Qwen35::draft_head(const DevMat & Wo, const float * x) {
         else { Wr.L.N = std::min<int64_t>((mtp_vocab + 63) / 64 * 64, Wo.L.N); Wr.L.n_rg = (Wr.L.N + 63) / 64; }
     }
     mtp_nlog_ = (int) Wr.L.N;
+    DevMat Ws;
+    const bool sp = draft_special(Wo, Wr.L.N, Ws);
     if (!Wr.quant()) { mv_f32(Wr, 0, x, E, mtplog_.as<float>(), Wr.L.N, 1, st_); return mtplog_.as<float>(); }
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, 1, st_); q8_src_ = x; }
     mvq(Wr, mtplog_.as<float>());
+    if (sp) { mvq(Ws, mtplog_.as<float>() + mtp_nlog_); mtp_nlog_ += dtail_.n; }
     return mtplog_.as<float>();
 }
 
@@ -4509,6 +4532,7 @@ void Qwen35::topk_rows(const float * src, int64_t stride, int nrows, int K, int3
     G9_CK(hipStreamSynchronize(st_));
     wait_check();
     memcpy(vals, tk_host_, (size_t) nrows * K * 4); memcpy(ids, tk_host_ + 512, (size_t) nrows * K * 4);
+    if (nv > 0 && nv == mtp_nlog_ && dtail_.n) for (int i = 0; i < nrows * K; ++i) ids[i] = dtail_.id(ids[i]);   // a cut draft head's rows
 }
 
 // the K largest of each row into host (pinned: values at 0, ids at 512, [row][K]), queued on the stream

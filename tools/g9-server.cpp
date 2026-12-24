@@ -1014,8 +1014,10 @@ private:
         const int nv = m_->mtp_nlog();
         std::vector<int32_t> id;
         bool bound = S.smp->pen_ids(d.data(), k, Qwen35::GATHER, id);   // every token that can go up is here
-        id.erase(std::remove_if(id.begin(), id.end(), [&](int32_t t) { return t >= nv; }), id.end());
-        const float * xv = id.empty() ? nullptr : m_->gather_rows(lg, 0, 1, id.data(), (int) id.size());
+        id.erase(std::remove_if(id.begin(), id.end(), [&](int32_t t) { return m_->mtp_index(t) < 0; }), id.end());
+        std::vector<int32_t> at;   // their places in the row
+        for (int32_t t : id) at.push_back(m_->mtp_index(t));
+        const float * xv = id.empty() ? nullptr : m_->gather_rows(lg, 0, 1, at.data(), (int) at.size());
         int32_t t2[2]; float v2[2];
         m_->topk_rows(lg, 0, 1, nv == 1 ? 1 : 2, t2, v2, nv);
         d[k] = t2[0];

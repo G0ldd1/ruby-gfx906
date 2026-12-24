@@ -1,6 +1,7 @@
 // g9-sampler-test (CPU, no model): penalties with the top-k shortcut. The same seed and logits give the same tokens through
 // Sampler::sample on the full row and through sample_top (sample when it says no).
 #include "text.h"
+#include "../src/core/draft_tail.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -8,6 +9,29 @@
 #include <numeric>
 #include <random>
 using namespace g9;
+
+// a cut draft head's logits: the cut's ids, then the special tokens' rows. Every place gives an id that gives the place back
+static bool tail() {
+    std::vector<int64_t> type(248320, 1);
+    for (int t = 248044; t <= 248076; ++t) type[t] = t < 248058 ? 3 : 4;
+    for (int t = 248077; t < 248320; ++t) type[t] = 5;
+    const auto g = special_groups(type);
+    if (g != std::vector<int>{3875, 3876}) return false;
+    for (int cut : {65536, 98304, 98301, 248000, 248064, 248128}) {
+        const DraftTail t = draft_tail(g, cut, 248320);
+        if (t.n != (cut <= 248000 ? 128 : cut == 248064 ? 64 : 0) || (t.n && t.r0 < cut)) return false;
+        const int nlog = cut + t.n;
+        int seen = 0;
+        for (int32_t id = 0; id < 248320; ++id) { const int i = t.index(id, nlog); if (i >= 0) { ++seen; if (i >= nlog || t.id(i) != id) return false; } }
+        if (seen != nlog) return false;
+        for (int32_t id : {248046, 248058, 248069}) if (t.index(id, nlog) < 0) return false;
+        if (cut <= 98304 && (t.index(cut, nlog) >= 0 || t.index(247999, nlog) >= 0)) return false;
+    }
+    const DraftTail all;   // the whole vocabulary: places are ids
+    if (all.id(248058) != 248058 || all.index(248058, 248320) != 248058 || all.index(98304, 98304) != -1) return false;
+    type[120000] = 3;      // special tokens far apart: no tail
+    return draft_tail(special_groups(type), 98304, 248320).n == 0 && draft_tail({}, 98304, 248320).n == 0;
+}
 
 // a cycle of 4 rows with one list of extra ids (the window at its start and the drafts), while tokens leave the window;
 // in the last row only a raised draft, equal to the lowest listed logit, can win
@@ -124,6 +148,9 @@ int main(int argc, char ** argv) {   // [part parts]: every parts-th case, to ru
         if (diff) ++bad;
         printf("%s %-24s rows %d V %6d K %2d: %d of %d differ, %.1f %% full rows\n", diff ? "FAIL" : "ok  ", s.name, rows, V, K, diff, N, 100.0 * full / N);
     }
+    const bool dt = tail();
+    printf("%s draft tail\n", dt ? "ok  " : "FAIL");
+    if (!dt) ++bad;
     printf("%s\n", bad ? "FAIL" : "PASS");
     return bad != 0;
 }
