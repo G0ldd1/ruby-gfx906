@@ -28,9 +28,9 @@
 **Ruby 2.2.2** runs Qwen, [Muse Glimmer](docs/muse-glimmer.md) and Inkling GGUF files on AMD gfx906 cards, with experimental support for Flint and Clef-2. It ships as a Docker image with an
 OpenAI-compatible server, an Anthropic endpoint and [Ruby-Harness](harness/README.md) for terminal use.
 
-In the 2.2.0 tests on one MI50 32 GB at 150 W, Qwen4-35B-A3B read a 512-token prompt at **1,727 tok/s** and wrote at
-**159 tok/s** with MTP 1. Qwen3.5 9B wrote at **105 tok/s** and 4B at **163 tok/s** without MTP.
-[2.2.0 measurements](bench/2.2.0.md) · [What's new in 2.2.2](#new-in-222) · [Changes and credits](CHANGELOG.md)
+On one MI50 32 GB at 150 W, Qwen4-35B-A3B writes chat text at **172 tok/s**, code at **233 tok/s** and edits at
+**349 tok/s** with MTP. In the 2.2.0 tests it read a 512-token prompt at **1,727 tok/s**.<!-- 222-speed:prefill --> Qwen3.5 9B wrote at **105 tok/s** and 4B at **163 tok/s** without MTP.
+[2.2.2 measurements](bench/2.2.2.md) · [2.2.0 measurements](bench/2.2.0.md) · [What's new in 2.2.2](#new-in-222) · [Changes and credits](CHANGELOG.md)
 
 Ruby runs GGUF models on gfx906 with its own GPU kernels: native-quant matvecs, int8 prefill GEMMs, fused Gated
 DeltaNet layers, split-K attention and MTP speculative decoding. It repacks the weights losslessly at load and serves
@@ -40,22 +40,20 @@ See [model quality](models/README.md#quality) for the checks against llama.cpp a
 
 <a href="models/qwen4-35b-a3b/README.md">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/v213-hero-dark.svg">
-    <img alt="Ruby 2.1.3: Qwen4-35B-A3B on one MI50 with MTP at 304 tok/s editing (4.5x llama.cpp), 219 tok/s code (3.2x) and 159 tok/s chat (2.4x); prefill 1813 tok/s (1.6x)." src="assets/v213-hero-light.svg" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/v222-hero-dark.svg">
+    <img alt="Ruby 2.2.2: Qwen4-35B-A3B on one MI50 at 150 W with MTP: 349 tok/s editing, 233 tok/s code, 172 tok/s chat and 257 tok/s over six tasks, 12 to 15 % faster than Ruby 2.2.1." src="assets/v222-hero-light.svg" width="100%">
   </picture>
 </a>
 
-**Qwen4-35B-A3B on Ruby 2.1.3**, one MI50 32 GB, UD-Q4_K_XL, through the server with MTP ([mtp-head.md](docs/mtp-head.md)), tok/s:
+**Qwen4-35B-A3B on Ruby 2.2.2**, one MI50 32 GB at 150 W, UD-Q4_K_XL, through the server with the separate 1207 MTP head at depth 4 ([mtp-head.md](docs/mtp-head.md)), tok/s:
 
-| <img width="1000" height="0"> | Chat <img width="1000" height="0"> | Code <img width="1000" height="0"> | Edit <img width="1000" height="0"> | Prefill 512 <img width="1000" height="0"> |
-|---|--:|--:|--:|--:|
-| Ruby 2.1.3 | **159** (2.4x) | **219** (3.2x) | **304** (4.5x) | **1813** (1.6x) |
-| Ruby 2.1.2 | 158 | 218 | 302 | 1769 |
-| llama.cpp | 67.4 | 67.6 | 67.0 | 1150 |
+| <img width="1000" height="0"> | Chat <img width="1000" height="0"> | Code <img width="1000" height="0"> | JSON <img width="1000" height="0"> | Maths <img width="1000" height="0"> | Edit <img width="1000" height="0"> |
+|---|--:|--:|--:|--:|--:|
+| Ruby 2.2.2 | **172** (+14 %) | **233** (+15 %) | **246** (+16 %) | **275** (+16 %) | **349** (+12 %) |
+| Ruby 2.2.1 | 151 | 202 | 213 | 237 | 313 |
 
-Same card and GGUF file, 190 W cap, cool card. Ruby 2.1.3 and 2.1.2: the same session on 17 December, medians of 3 runs
-each, alternated. The llama.cpp 15dd330 numbers are recorded ones, from 5 and 9 December at 190 W, measured
-with other prompts; its speed hardly changes with the text. Ruby's does: an edit repeats much of its input, so MTP drafts more of it. Several chats at once: about
+Both versions ran in the same session on 24 December, with the same card, files, prompts and replies, one chat at a time. llama.cpp 15dd330 wrote at about
+67 tok/s on this card on 5 and 9 December, at 190 W and with other prompts. Its speed hardly changes with the text. Ruby's does: an edit repeats much of its input, so MTP drafts more of it. Several chats at once: about
 340 tok/s in total with 8 slots in 2.1 (306 in 2.0). Seven Qwen4 quants are tested, UD-IQ2_M to UD-Q5_K_XL, and context goes up to 1M
 tokens with the KV cache in host RAM. Details: [Qwen4-35B-A3B](models/qwen4-35b-a3b/README.md).
 
