@@ -112,7 +112,7 @@ For [Muse Glimmer](muse-glimmer.md), use one slot, F16 KV and an optional DFlash
 | `MODEL` | (required) | GGUF file name in the mounted `/models` folder |
 | `CTX` | 32768, lowered to fit | Context length |
 | `MTP` | auto | Draft depth. `0` disables it. With `auto`, a matching head file can set the depth. With a built-in head, Qwen4-35B-A3B defaults to 2 and Qwen3.8-27B to 3 (gap 2). Without a head, MTP stays off. [Head files and defaults](mtp-head.md) |
-| `KV` | f16 | `q8_0` halves the KV cache: about twice the context and faster decoding in long chats. For Qwen4 plain-text JSON with thinking off, prefer F16 or use [structured output](api.md#structured-output). Q8 can leak reasoning into the reply ([#24](https://github.com/G0ldd1/ruby-gfx906/issues/24)) |
+| `KV` | f16 | `q8_0` halves the KV cache: about twice the context and faster decoding in long chats. For Qwen4 plain-text JSON with thinking off, prefer F16 or use [structured output](api.md#structured-output). Q8 can add reasoning to the reply ([why](troubleshooting.md#extra-text-in-a-json-reply)) |
 | `MMPROJ` | none | Vision projector GGUF in `/models`, to accept images (and video on the Qwen models). It is `mmproj-BF16.gguf` on the model's Hugging Face page; `ruby pull` saves it with the model's name, such as `mmproj-Qwen3.8-27B-BF16.gguf` |
 | `SLOTS` | 1 | Concurrent requests (`--slots`). Qwen4-35B-A3B, Qwen3.5 4B and 9B, Qwen3.8-27B and Inkling 2 Mini were tested with 8 slots. The server can schedule more slots than it decodes in one batch. A reply goes on, with MTP, while another slot reads its prompt; replies written at the same time share the GPU with MTP or in batched steps, whichever is faster. Agent frameworks: give each concurrent agent its own slot, or the agents evict each other's prompt cache and re-prefill it every step. Measure your own mix: [agent benchmark](agent-benchmark.md) |
 | `PORT` | 8080 | Port inside the container |
@@ -138,6 +138,9 @@ docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
 If your command uses the local name `ruby`, repeat `docker tag ghcr.io/g0ldd1/ruby-gfx906:latest ruby` first.
 Recreate the container with the same settings. Each release is also tagged by number
 (`ghcr.io/g0ldd1/ruby-gfx906:2.2.2`). Glimmer requires 2.2.2 or later.
+
+2.2.2 turns on faster kernels for two Qwen4 files. If something looks wrong after the update, try `-e G9_FAST=0` before you roll back
+([what it does](env.md#faster-qwen4-kernels)).
 
 To roll back a model supported by 2.2.1, pull the earlier image. Run the second command only if you use the local name `ruby`.
 

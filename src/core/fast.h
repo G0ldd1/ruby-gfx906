@@ -24,6 +24,12 @@ inline bool fast_single(int cards) {
     return !getenv("G9_MOE_LOOP") && !getenv("G9_MOE_FUSE") && !getenv("G9_MOE_MMQ");
 }
 
+// R19 uses the Q5 trunk output and a 98,304-row view (rounded up to 64).
+// Zero can select an adaptive vocabulary. Budget for the largest applicable case.
+inline bool fast_cache(bool q5, bool mtp, int vocab) {
+    return q5 && mtp && (vocab <= 0 || (vocab > 98304 - 64 && vocab <= 98304));
+}
+
 inline bool fast_device(const std::string & arch, size_t available, size_t need, bool draft_cache) {
     if (arch.substr(0, 6) != "gfx906") return false;
     for (size_t i = 6; i < arch.size();) {

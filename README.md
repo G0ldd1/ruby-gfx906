@@ -25,12 +25,12 @@
 
 ---
 
-**Ruby 2.2.2** runs Qwen, [Muse Glimmer](docs/muse-glimmer.md) and Inkling GGUF files and includes experimental Flint and Clef support on AMD gfx906 cards. It ships as a Docker image with an
+**Ruby 2.2.2** runs Qwen, [Muse Glimmer](docs/muse-glimmer.md) and Inkling GGUF files on AMD gfx906 cards, with experimental support for Flint and Clef-2. It ships as a Docker image with an
 OpenAI-compatible server, an Anthropic endpoint and [Ruby-Harness](harness/README.md) for terminal use.
 
-In the 2.2.0 tests on one MI50 32 GB at 150 W, Qwen4-35B-A3B read a 512-token prompt at **1,727 tok/s** and wrote at
-**159 tok/s** with MTP 1. Qwen3.5 9B wrote at **105 tok/s** and 4B at **163 tok/s** without MTP.
-[Measurements against 2.1.3](bench/2.2.0.md) · [Changes and credits](CHANGELOG.md)
+On one MI50 32 GB at 150 W, Qwen4-35B-A3B writes chat text at **172 tok/s**, code at **233 tok/s** and edits at
+**349 tok/s** with MTP, and at **139 tok/s** without it. It reads a 512-token prompt at **1,434 tok/s** through the server, level with 2.2.1. Qwen3.5 9B wrote at **105 tok/s** and 4B at **163 tok/s** without MTP.
+[2.2.2 measurements](bench/2.2.2.md) · [2.2.0 measurements](bench/2.2.0.md) · [What's new in 2.2.2](#new-in-222) · [Changes and credits](CHANGELOG.md)
 
 Ruby runs GGUF models on gfx906 with its own GPU kernels: native-quant matvecs, int8 prefill GEMMs, fused Gated
 DeltaNet layers, split-K attention and MTP speculative decoding. It repacks the weights losslessly at load and serves
@@ -40,22 +40,20 @@ See [model quality](models/README.md#quality) for the checks against llama.cpp a
 
 <a href="models/qwen4-35b-a3b/README.md">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/v213-hero-dark.svg">
-    <img alt="Ruby 2.1.3: Qwen4-35B-A3B on one MI50 with MTP at 304 tok/s editing (4.5x llama.cpp), 219 tok/s code (3.2x) and 159 tok/s chat (2.4x); prefill 1813 tok/s (1.6x)." src="assets/v213-hero-light.svg" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/v222-hero-dark.svg">
+    <img alt="Ruby 2.2.2: Qwen4-35B-A3B on one MI50 at 150 W with MTP: 349 tok/s editing, 233 tok/s code, 172 tok/s chat and 257 tok/s over six tasks, 12 to 15 % faster than Ruby 2.2.1." src="assets/v222-hero-light.svg" width="100%">
   </picture>
 </a>
 
-**Qwen4-35B-A3B on Ruby 2.1.3**, one MI50 32 GB, UD-Q4_K_XL, through the server with MTP ([mtp-head.md](docs/mtp-head.md)), tok/s:
+**Qwen4-35B-A3B on Ruby 2.2.2**, one MI50 32 GB at 150 W, UD-Q4_K_XL, through the server with the separate 1207 MTP head at depth 4 ([mtp-head.md](docs/mtp-head.md)), tok/s:
 
-| <img width="1000" height="0"> | Chat <img width="1000" height="0"> | Code <img width="1000" height="0"> | Edit <img width="1000" height="0"> | Prefill 512 <img width="1000" height="0"> |
-|---|--:|--:|--:|--:|
-| Ruby 2.1.3 | **159** (2.4x) | **219** (3.2x) | **304** (4.5x) | **1813** (1.6x) |
-| Ruby 2.1.2 | 158 | 218 | 302 | 1769 |
-| llama.cpp | 67.4 | 67.6 | 67.0 | 1150 |
+| <img width="1000" height="0"> | Chat <img width="1000" height="0"> | Code <img width="1000" height="0"> | JSON <img width="1000" height="0"> | Maths <img width="1000" height="0"> | Edit <img width="1000" height="0"> |
+|---|--:|--:|--:|--:|--:|
+| Ruby 2.2.2 | **172** (+14 %) | **233** (+15 %) | **246** (+16 %) | **275** (+16 %) | **349** (+12 %) |
+| Ruby 2.2.1 | 151 | 202 | 213 | 237 | 313 |
 
-Same card and GGUF file, 190 W cap, cool card. Ruby 2.1.3 and 2.1.2: the same session on 17 December, medians of 3 runs
-each, alternated. The llama.cpp 15dd330 numbers are recorded ones, from 5 and 9 December at 190 W, measured
-with other prompts; its speed hardly changes with the text. Ruby's does: an edit repeats much of its input, so MTP drafts more of it. Several chats at once: about
+Both versions ran in the same session on 24 December, with the same card, files, prompts and replies, one chat at a time. llama.cpp 15dd330 wrote at about
+67 tok/s on this card on 5 and 9 December, at 190 W and with other prompts. Its speed hardly changes with the text. Ruby's does: an edit repeats much of its input, so MTP drafts more of it. Several chats at once: about
 340 tok/s in total with 8 slots in 2.1 (306 in 2.0). Seven Qwen4 quants are tested, UD-IQ2_M to UD-Q5_K_XL, and context goes up to 1M
 tokens with the KV cache in host RAM. Details: [Qwen4-35B-A3B](models/qwen4-35b-a3b/README.md).
 
@@ -173,29 +171,45 @@ Clef scores supplied choices with one inference at a time. The reference check i
 <details>
 <summary><b>Muse Glimmer 1.5 30B</b> · Q4_K_M · one slot · text and still images</summary>
 
-Use `Muse-Glimmer-1.5-30B-Q4_K_M.gguf` with one card that has enough free VRAM or two cards via `G9_TSPLIT=0,1`. The optional BF16 projector runs on the CPU. The optional DFlash-2 drafter uses VRAM on the first card. [Docker example and limits](docs/muse-glimmer.md)
+| File <img width="1000" height="0"> | Size <img width="1000" height="0"> | Runs on <img width="1000" height="0"> | Needed for <img width="1000" height="0"> |
+|---|--:|---|---|
+| **Q4_K_M** | 19.25 GB | One card, or two with `G9_TSPLIT=0,1` | Text and tool calls |
+| DFlash-2 drafter Q4_K_M | 1.88 GB | The first card | Drafting for text (optional) |
+| Projector BF16 | 3.85 GB | The CPU | Still images (optional) |
+
+Speed and quality against llama.cpp haven't been measured yet. On two cards, greedy replies were the same with and without the drafter. [Docker example and limits](docs/muse-glimmer.md)
 
 Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the engine, DFlash-2, ATEM chat and vision contributions (#60–63).
 
 </details>
 
-[Historical benchmark logs](bench/README.md) · [2.2.0 results](bench/2.2.0.md) · [Releases](https://github.com/G0ldd1/ruby-gfx906/releases) · [Changelog](CHANGELOG.md)
+[Historical benchmark logs](bench/README.md) · [2.2.2 results](bench/2.2.2.md) · [2.2.0 results](bench/2.2.0.md) · [Releases](https://github.com/G0ldd1/ruby-gfx906/releases) · [Changelog](CHANGELOG.md)
 
 ## New in 2.2.2
 
-**[Muse Glimmer 1.5 30B](docs/muse-glimmer.md)** runs on one MI50 with enough VRAM or across two with tensor split. The Q4_K_M model supports text chat and tool calls. Add the BF16 projector for still images on the CPU or the DFlash-2 drafter for text generation. The server queues requests one at a time.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/v222-key-dark.svg">
+  <img alt="Ruby 2.2.2 key takeaways. A Qwen4 chat after a picture reuses 10,073 of 10,074 tokens, up from 0. The memory estimate for six slots on two 32 GB cards falls from 41.0 to 30.9 GB a card. A slot is free 0.81 s after a disconnect; before it was still busy at 20 s. Clef-2 takes 128 fields, up from 64." src="assets/v222-key-light.svg" width="100%">
+</picture>
 
-**Qwen4 row split** now stops reading a prompt when the client disconnects during `forward_n` prefill. In a forced-path test the slot was still busy after 20 seconds on 2.2.0. With the fix it was idle after 0.81 seconds and the retry reused 432 tokens.
+- **Faster Qwen4 kernels by default.** Qwen4-35B-A3B UD-Q4_K_XL and UD-Q5_K_XL on one card now use the decode kernels that were optional before,
+  all from pull requests by [@aberthondeleo](https://github.com/aberthondeleo). `-e G9_FAST=0` goes back to the 2.2.1 defaults. [What it covers](docs/env.md#faster-qwen4-kernels)
+  With MTP at depth 4, one chat at a time, Q4_K_XL went from 224 to 257 tok/s over six tasks (+15 %) and Q5_K_XL from 188 to 208 (+11 %).
+  Without MTP, Q4_K_XL went from 129 to 139 tok/s (+8 %). Prompt reading is about the same as in 2.2.1.
+- **New model: [Muse Glimmer 1.5 30B](docs/muse-glimmer.md).** Text chat and tool calls on one MI50, or across two with a tensor split. Still images need the
+  optional projector, which runs on the CPU. A DFlash-2 drafter is optional. One request runs at a time and the rest queue.
+- **Qwen4 chats resume after a picture.** With chat resume on, a slot that had read an image stopped keeping text chats until a restart.
+  In the test, four chats of about 10,000 tokens now come back with all but one token reused. Prompts with images are still not kept.
+- **Row split: more slots fit.** Ruby counted too much memory for each card and refused setups that fit. Six Qwen4 slots at 262,144 context with
+  Q8 KV now load on two 32 GB cards.
+- **Row split: a disconnect frees the slot.** On the forced `forward_n` prompt path the slot was still busy after 20 seconds in 2.2.0. It is now free after 0.81 seconds.
+- **[Clef-2](models/clef-2/README.md)** takes up to 128 fields and 256 options in total, twice as many as before, and `--host` sets the address it listens on.
+- **Qwen3.5 4B and 9B** can reuse a long system prompt when an image follows a short first text message.
+- **ROCm 10.4.** Ruby sets up host memory the way the newer runtime expects, instead of stopping with an out-of-memory error. I haven't run it on 10.4 myself.
+- **`ruby serve`** checks the API key before it reads a request and refuses bodies over 100 MiB.
+- **Ruby-Harness** shows the whole command before it asks you to approve it.
 
-**Qwen4 chat resume** can save and restore text chats on slots that previously handled an image. Image prompts themselves remain outside the archive.
-
-**[Clef-2](models/clef-2/README.md)** accepts up to 128 fields and 256 total options when the schema fits the context. The decision server still listens on loopback by default. Use `--host` to select another address.
-
-**Qwen4 memory checks** now account for each card’s share of the KV cache and recurrent state. This avoids rejecting some multi-slot row splits that fit on both cards.
-
-**[Inkling 2 Mini](models/inkling-2-mini/README.md)** can reuse expert weights across two to eight active writers. This is off by default.
-
-See the [changelog](CHANGELOG.md#222) for the optional Qwen4 kernels and contributor credits.
+[Before and after, with settings](bench/2.2.2.md) · [All changes and credits](CHANGELOG.md#222) · [Known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24)
 
 ## New in 2.2.1
 
@@ -208,9 +222,9 @@ Adding or removing a picture now keeps the shared text in the cache. In a 5,269-
 | Add a picture | 5,315 | 46 |
 | Remove it | 5,316 | 48 |
 
-Tool calls and structured replies preserve small exponents and long integer IDs. Inkling gets new decode kernels. Qwen4 adds optional kernels and a [six-task server benchmark](bench/bench6.py). The Qwen4 defaults stay the same.
+Tool calls and structured replies preserve small exponents and long integer IDs. Inkling gets new decode kernels. Qwen4 gets optional kernels, on by default since 2.2.2, and a [six-task server benchmark](bench/bench6.py).
 
-[Changes, limitations and credits](CHANGELOG.md#221) · [Qwen4 settings](docs/env.md#optional-qwen4-kernels)
+[Changes, limitations and credits](CHANGELOG.md#221) · [Qwen4 settings](docs/env.md#faster-qwen4-kernels)
 
 ## New in 2.2.0
 
@@ -227,7 +241,6 @@ Tool calls and structured replies preserve small exponents and long integer IDs.
 - **Eight slots on one card.** [Qwen3.5 9B and 4B](models/qwen3.5/README.md) each completed 48 requests from
   eight workers with the same replies as one worker. Tested on a 32 GB MI50 limited to 16 GiB, at 8,192 tokens per slot.
 - **Two cards.** On a Qwen4 row split, other slots can now make progress between chunks of a long prompt.
-
 - **[Flint 40B](models/flint/README.md)** runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
 - **[Clef-2](models/clef-2/README.md)** scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
 
@@ -281,11 +294,12 @@ Ruby packs inputs for dense verification, writes small top-k results directly an
 ## What Ruby does
 
 - **Models:** Qwen4-35B-A3B (text, images, video, MTP; 7 UD quants), Qwen3.8-27B (text, images, video, MTP),
-  [Qwen3.5 9B and 4B](models/qwen3.5/README.md) (text, images and video) and
+  [Qwen3.5 9B and 4B](models/qwen3.5/README.md) (text, images and video),
+  [Muse Glimmer 1.5 30B](docs/muse-glimmer.md) (text and still images, one request at a time) and
   Inkling 2 Mini (text and still images), plus [7 tested fine-tunes](docs/fine-tunes.md)
 - **Experimental:** [Flint 40B](models/flint/README.md) for single-slot text and [Clef-2](models/clef-2/README.md) for decisions
 - **GPUs:** one or two gfx906 cards ([docs/multi-gpu.md](docs/multi-gpu.md))
-- **Speculative decoding:** MTP, lossless (the output is what the model would pick anyway)
+- **Speculative decoding:** MTP, and DFlash-2 on Muse Glimmer, lossless (the output is what the model would pick anyway)
 - **Server:** OpenAI (chat completions and Responses), Ollama and Anthropic APIs, streaming, tool calls, thinking, structured output, embeddings,
   reranking, `/metrics`
 - **Context:** up to 262K, with an f16 or q8_0 KV cache; Qwen4-35B-A3B up to 1M with the KV cache in host RAM
@@ -425,9 +439,11 @@ If Ruby saves you time or money, you can [support it on Ko-fi](https://ko-fi.com
 
 ## Credits
 
-Thanks to [@aberthondeleo](https://github.com/aberthondeleo) for [the tool parser fix](https://github.com/G0ldd1/ruby-gfx906/pull/43)
-and [the thinking limit](https://github.com/G0ldd1/ruby-gfx906/pull/44), and to [@urani-dev](https://github.com/urani-dev)
-for [the tool replay report](https://github.com/G0ldd1/ruby-gfx906/issues/48).
+Thanks to everyone whose work is in 2.2.2: Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for Muse Glimmer,
+[@randomdreft](https://github.com/randomdreft) for chat resume after images, [@tolylee](https://github.com/tolylee) for Clef-2,
+[@aberthondeleo](https://github.com/aberthondeleo) for the Qwen4 kernels and build work, [@AIndoria](https://github.com/AIndoria) for Inkling,
+[@urani-dev](https://github.com/urani-dev) for the row-split docs, and [@iskyun](https://github.com/iskyun) for the row-split reports.
+The [changelog](CHANGELOG.md) credits each change, and those of earlier releases.
 
 Ruby vendors [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) for CPU-side code: the GGUF reader,
 tokenizer, chat templates, sampler and image encoder ([details](third_party/README.md)). The GPU kernels are Ruby's

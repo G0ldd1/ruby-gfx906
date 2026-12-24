@@ -6,23 +6,77 @@
 
 ## 2.2.2
 
-- **Qwen4 chat resume.** With chat resume enabled, a slot that has processed an image can again save and restore text conversations. Ruby rebuilds the pool positions for restored text rows. Image prompts stay out of the archive. Thanks to randomdreft for [#82](https://github.com/G0ldd1/ruby-gfx906/pull/82). See [the regression test](tests/resume_image.py).
-- **[Clef-2](models/clef-2/README.md).** Thanks to tolylee for [#85](https://github.com/G0ldd1/ruby-gfx906/pull/85). SystemOne accepts up to 128 fields and 256 total options within the context limit. The server logs rejected records without their contents and accepts `--host`, defaulting to loopback.
-- **[Muse Glimmer 1.5 30B](docs/muse-glimmer.md).** Thanks to Bryan Smith (brabsmit) for the [engine and tensor split](https://github.com/G0ldd1/ruby-gfx906/pull/60), [DFlash-2](https://github.com/G0ldd1/ruby-gfx906/pull/61), [ATEM chat and server support](https://github.com/G0ldd1/ruby-gfx906/pull/62) and [CPU vision encoder](https://github.com/G0ldd1/ruby-gfx906/pull/63). Added server checks for chat, tool calls, queued requests and images.
-- **Disconnects.** Qwen4 row split checks for a disconnected client during `forward_n` prefill. A retry can reuse the processed prefix. Thanks to iskyun for [#57](https://github.com/G0ldd1/ruby-gfx906/issues/57).
-- **Qwen4.** Added the optional [staged down projection](docs/env.md#optional-qwen4-kernels) from aberthondeleo’s [#58](https://github.com/G0ldd1/ruby-gfx906/pull/58). Q6_K gate/up fusion remains disabled. The experimental row-split mixers now ignore their switches outside row split.
-- **Qwen4 row split.** Ruby checks both cards and counts only the KV rows and recurrent state held on each. This fixes a false out-of-memory rejection with six slots on two 32 GB cards. Thanks to iskyun for [#79](https://github.com/G0ldd1/ruby-gfx906/issues/79) and urani-dev for correcting the documented defaults of `G9_RS_PF`, `G9_RS_OUT` and `G9_RS_FFN3` (all off, [#78](https://github.com/G0ldd1/ruby-gfx906/pull/78)).
-- **Inkling 2 Mini.** Abe Indoria (AIndoria) added [optional expert weight reuse](models/inkling-2-mini/README.md#optional-expert-reuse) across two to eight active writers ([#77](https://github.com/G0ldd1/ruby-gfx906/pull/77)). The default stays off.
-- **Qwen4 experiments.** Thanks to aberthondeleo for fewer launches during MTP verification ([#67](https://github.com/G0ldd1/ruby-gfx906/pull/67), with the HC path disabled), kernel and output head changes ([#68](https://github.com/G0ldd1/ruby-gfx906/pull/68)), Q8_0 projection prefetch ([#70](https://github.com/G0ldd1/ruby-gfx906/pull/70)), attention and recurrent kernels ([#71](https://github.com/G0ldd1/ruby-gfx906/pull/71)) and shorter prompt padding and combined projections ([#72](https://github.com/G0ldd1/ruby-gfx906/pull/72)). These [decode options](docs/env.md#qwen4-decode-paths-opt-in) are off by default. A separate [HIP launch](docs/env.md#q6_k-gate-and-up-projections) for a specific Q6_K layout was inspired by [#65](https://github.com/G0ldd1/ruby-gfx906/pull/65).
-- **Qwen3.5 4B and 9B.** With a vision projector and one slot, Ruby can save a long system prefix on a short first text turn for reuse when an image follows. The dense Qwen tool checkpoint remains opt-in.
-- **Builds and diagnostics.** Thanks to aberthondeleo for configurable HIP targets via `RUBY_HIP_ARCH` (default gfx906, [#73](https://github.com/G0ldd1/ruby-gfx906/pull/73)), ROCr 1.22 startup compatibility ([#74](https://github.com/G0ldd1/ruby-gfx906/pull/74)) and an optional hash of all decode logits with `G9_LOGIT_HASH=1` and `g9-gen --check-n` ([#75](https://github.com/G0ldd1/ruby-gfx906/pull/75)).
+[Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.2) · [Before and after, with settings](bench/2.2.2.md)
+
+### Faster Qwen4 by default
+
+Qwen4-35B-A3B UD-Q4_K_XL and UD-Q5_K_XL on one card now use these decode kernels without any setting. Ruby recognises the two files by their contents. Other files, other models and anything on two cards run as before. `G9_FAST=0` goes back to the 2.2.1 defaults, and a single setting you give yourself wins. [What it needs](docs/env.md#faster-qwen4-kernels) · [Tests](bench/2.2.2.md#faster-qwen4-by-default)
+
+Thanks to aberthondeleo for all of them.
+
+| Setting | What it does | From |
+|---|---|---|
+| `G9_R11_PACK`, `G9_R3_MOE`, `G9_R9_VER` | Expert weights packed for faster reading, with faster paths for layers that aren't packed | [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53) |
+| `G9_R8_FUSE` | Small attention steps combined into fewer launches | [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53) |
+| `G9_R12_DOWN` | Stages the packed expert down projection for 2–5 columns | [#58](https://github.com/G0ldd1/ruby-gfx906/pull/58) |
+| `G9_R17_COMMIT`, `G9_R17_KV`, `G9_R17_ATTN` | Fewer launches while MTP checks its drafts | [#67](https://github.com/G0ldd1/ruby-gfx906/pull/67) |
+| `G9_R19_CAP`, `G9_R19_IC`, `G9_R19_HEAD` | Fewer resident groups, smaller code, and an output head that loads earlier | [#68](https://github.com/G0ldd1/ruby-gfx906/pull/68) |
+| `G9_R22_SEG` | Q8_0 projections request the next weights early | [#70](https://github.com/G0ldd1/ruby-gfx906/pull/70) |
+| `G9_R13_ATTN`, `G9_R13_GDN`, `G9_R20_ATTN`, `G9_R20_GDN` | Shorter attention and recurrent verify kernels | [#71](https://github.com/G0ldd1/ruby-gfx906/pull/71) |
+| `G9_R23_QGRID`, `G9_R23_TAIL4` | Q, K, V and the index key in one launch, and shorter prompt padding | [#72](https://github.com/G0ldd1/ruby-gfx906/pull/72) |
+
+Four parts stay off. `G9_R5_ROUTER` and `G9_R6_HC` were both on when a long Q5 rewrite stalled on 21 December, and I haven't found the cause. The mixer path from #67 is disabled because its workgroups can wait on each other without a limit. `G9_Q6_FUSE` is disabled because it changed replies.
+
+### New model: Muse Glimmer 1.5 30B
+
+Thanks to Bryan Smith (brabsmit). [Setup and limits](docs/muse-glimmer.md).
+
+- Text engine with its own Q4_K kernel, on one card or a tensor split over two with `G9_TSPLIT` ([#60](https://github.com/G0ldd1/ruby-gfx906/pull/60)).
+- DFlash-2 drafter with `--dflash-file`, up to 15 drafts a cycle (`--dflash-n-max`), and prompt lookup ([#61](https://github.com/G0ldd1/ruby-gfx906/pull/61)).
+- Chat, reasoning levels and tool calls in `g9-server` ([#62](https://github.com/G0ldd1/ruby-gfx906/pull/62)).
+- Still images with `--mmproj`, encoded on the CPU ([#63](https://github.com/G0ldd1/ruby-gfx906/pull/63)).
+- `g9-info` and the `ruby serve` planner know its memory needs. Added a [server test](tests/glimmer_server.py) for chat, tool calls, queued requests and images.
+
+### Fixes
+
+- **Qwen4 chat resume after images.** A slot that has read an image can save and restore text chats again. Before, it stopped until the server restarted. Ruby rebuilds the pool positions of the restored text. Prompts with images still aren't kept. Thanks to randomdreft for [#82](https://github.com/G0ldd1/ruby-gfx906/pull/82). [Test](tests/resume_image.py).
+- **Qwen4 row split, memory check.** Ruby checks both cards and counts only the KV rows and recurrent state each one holds. Six slots on two 32 GB cards were refused and now load (262,144 context, Q8 KV, MTP 2: 41.0 GB estimated per card before, 30.9 GB now). Thanks to iskyun for [#79](https://github.com/G0ldd1/ruby-gfx906/issues/79). [Test](tests/fit_row_cpu.py).
+- **Qwen4 row split, disconnects.** The `forward_n` prompt path checks for a client that has left, frees the slot and keeps the processed prefix for a retry. Thanks to iskyun for [#57](https://github.com/G0ldd1/ruby-gfx906/issues/57). [Test](tests/row_abort.py).
+- **Qwen3.5 4B and 9B, images.** With a vision projector and one slot, a long system prompt followed by a short first text message is saved, so adding an image next can reuse it. It applies with thinking set off and without tools. [Test](tests/image_prefix.py).
+- **ROCm 10.4 (ROCr 1.22).** Ruby asks for driver-backed host memory in the way the newer runtime expects. Without this, HIP reported out of memory at startup. ROCr 1.18 and values you set yourself are left alone. Thanks to aberthondeleo for [#74](https://github.com/G0ldd1/ruby-gfx906/pull/74).
+- **`G9_RS_HC` and `G9_RS_HC_FN`** are ignored outside a row split.
+
+### Server and tools
+
+- **[Clef-2](models/clef-2/README.md).** Up to 128 fields and 256 options in total (64 and 128 before), `--host` for the listen address (loopback by default), and a log line for each rejected record without its contents. Thanks to tolylee for [#85](https://github.com/G0ldd1/ruby-gfx906/pull/85).
+- **`ruby serve`.** The router checks the API key and the request's framing before it reads a body. Bodies over 100 MiB get HTTP 413 and malformed framing gets HTTP 400.
+- **Ruby-Harness.** The approval prompt for `run_command` shows the complete final arguments, with terminal control characters escaped. It used to cut them at 300 characters.
+
+### Optional settings, off by default
+
+- **Qwen4.** `G9_Q6_STATIC_PAIR` is a [fixed-layout HIP launch](docs/env.md#q6_k-gate-and-up-projections) for Q6_K gate and up. I wrote it separately after aberthondeleo's idea in [#65](https://github.com/G0ldd1/ruby-gfx906/pull/65).
+- **Inkling 2 Mini.** `G9_INK_GROUP_MASK` lets two to eight active writers that pick the same expert [share its weight reads](models/inkling-2-mini/README.md#optional-expert-reuse), and `G9_INK_GROUP` sets the group size. Thanks to Abe Indoria (AIndoria) for [#77](https://github.com/G0ldd1/ruby-gfx906/pull/77).
+- **Qwen3.5 and Qwen3.8.** `G9_TOOL_CHECKPOINT` saves an extra checkpoint for tool requests with thinking off. It can change replies on 4B.
+
+### Known issues
+
+- With thinking off, Qwen4-35B-A3B UD-Q5_K_XL can write a few sentences before the JSON when asked in plain text to reply with only JSON. 2.2.1 gives the same reply. Use [structured output](docs/api.md#structured-output) if you need only JSON.
+- A Q4 run also stopped while loading the model on 21 December, with R5 and R6 off. I haven't found the cause. [What to do if the server stops answering](docs/troubleshooting.md#qwen4-stops-answering)
+- The rest are in [#24](https://github.com/G0ldd1/ruby-gfx906/issues/24).
+
+### Builds, diagnostics and docs
+
+- `RUBY_HIP_ARCH` picks the HIP target, gfx906 by default. Thanks to aberthondeleo for [#73](https://github.com/G0ldd1/ruby-gfx906/pull/73).
+- `G9_LOGIT_HASH=1` with `g9-gen --check-n` prints one hash of all decode logits, to compare two runs. Thanks to aberthondeleo for [#75](https://github.com/G0ldd1/ruby-gfx906/pull/75).
+- The defaults of `G9_RS_PF`, `G9_RS_OUT` and `G9_RS_FFN3` are documented correctly (all off). Thanks to urani-dev for [#78](https://github.com/G0ldd1/ruby-gfx906/pull/78).
+- New CPU tests cover the HIP target, ROCr startup and Inkling grouping settings. The model-switching test no longer picks ports that other programs can take.
 
 ## 2.2.1
 
 - **Media security.** Ruby restricts FFmpeg and FFprobe input for uploads and files under `--video-dir`. Thanks to [Ranga-Prasath-22](https://github.com/ggml-org/llama.cpp/pull/35296) for the upstream buffer policy. Read the [security notice](docs/security-2.2.1.md). Video sent as a still image now returns HTTP 400 without leaving pipes or child processes behind.
 - **Image caching.** Adding or removing an image preserves the shared text prefix. Thanks to Nequrim for [#54](https://github.com/G0ldd1/ruby-gfx906/issues/54) and AIndoria for [#56](https://github.com/G0ldd1/ruby-gfx906/pull/56).
 - **Structured output.** Tool calls and `response_format` preserve exponent notation and long integers. Ruby bounds schema pattern compilation and rejects excessively nested Clef records.
-- **Qwen4.** Thanks to aberthondeleo for [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53). Added the [six-task benchmark](bench/bench6.py), optional reply space with `G9_CTX_ROOM` and [opt-in kernels](docs/env.md#optional-qwen4-kernels). Q6 fusion remains disabled. Avoid combining R5 and R6 on Q5.
+- **Qwen4.** Thanks to aberthondeleo for [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53). Added the [six-task benchmark](bench/bench6.py), optional reply space with `G9_CTX_ROOM` and [opt-in kernels](docs/env.md#faster-qwen4-kernels). Q6 fusion remains disabled. Avoid combining R5 and R6 on Q5.
 - **Inkling.** AIndoria improved the residual mixer and attention bias reads and added cross-build logit checks in [#55](https://github.com/G0ldd1/ruby-gfx906/pull/55). All 102,429,696 values matched at eight slots across F16 and Q8 KV.
 - **Two GPUs.** Corrected DFlash2 row-split documentation and added a [disconnect test](tests/row_abort.py) for iskyun’s [#57](https://github.com/G0ldd1/ruby-gfx906/issues/57). The reported hang with built-in MTP remains open.
 

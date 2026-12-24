@@ -10,6 +10,9 @@ to 1M tokens with the KV cache in host RAM: see [Context and memory](#context-an
 Several requests at once: up to 8 (`SLOTS=8`), each slot with its own KV cache. Replies written at the same time use MTP or
 batched steps, whichever is faster. One card or two: see [docs/multi-gpu.md](../../docs/multi-gpu.md).
 
+Since 2.2.2, UD-Q4_K_XL and UD-Q5_K_XL use a set of [faster decode kernels](../../docs/env.md#faster-qwen4-kernels) on one card.
+`G9_FAST=0` turns them off. The tables below were measured before that. [2.2.2 tests](../../bench/2.2.2.md#faster-qwen4-by-default)
+
 The server warms itself up at load (a second or two), so the first request is as fast as the rest.
 `G9_WARMUP=0` skips it.
 

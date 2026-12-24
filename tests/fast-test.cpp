@@ -2,6 +2,7 @@
 #include "../src/core/fast.h"
 #include "../src/core/fast_layout.h"
 #include <map>
+#include <fstream>
 using namespace g9;
 struct Table {
     struct Tensor { ggml_type type; int n_dims; std::vector<int> ne; };
@@ -13,6 +14,9 @@ struct Table {
     }
 };
 struct Head : Table {
+    std::vector<uint8_t> payload;
+    const uint8_t * single_file_data() const { return payload.data(); }
+    size_t file_size() const { return payload.size(); }
     std::string a = "qwen4exp", name = "Qwen4-35B-A3B MTP head (2026-12-07 update)", src = "Qwen/Qwen4-35B-A3B@e45bb9529f2e6c3f4c2c91984926a3e1619f296d mtp.* (Apache-2.0)";
     std::string arch() const { return a; }
     std::string get_str(const char * k) const { return strcmp(k, "general.name") ? src : name; }
@@ -24,16 +28,39 @@ static const char * const ALL[] = {"G9_R3_MOE", "G9_R5_ROUTER", "G9_R6_HC", "G9_
     "G9_R20_ATTN", "G9_R20_GDN", "G9_R22_SEG", "G9_R23_QGRID", "G9_R23_TAIL4", "G9_Q6_FUSE", "G9_Q6_STATIC_PAIR"};
 static void clear() { for (auto v : ALL) unsetenv(v); }
 static std::string env(const char * v) { const char * x = getenv(v); return x ? x : "-"; }
-int main() {
+int main(int argc, char ** argv) {
     {   // the separate MTP head
         Head h;
         for (auto k : {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_shexp", "nextn.eh_proj"}) h.data[std::string("blk.40.") + k + ".weight"] = {GGML_TYPE_Q8_0, 0, {}};
         while (h.data.size() < 30) h.data["other." + std::to_string(h.data.size())] = {GGML_TYPE_F32, 0, {}};
-        ok(fast_head(h), "the head ruby pull fetches");
-        auto x = h; x.name = "Qwen4-35B-A3B"; ok(!fast_head(x), "another head's name"); x = h; x.src = "other"; ok(!fast_head(x), "a head from other weights"); x = h; x.a = "dflash"; ok(!fast_head(x), "a DFlash drafter");
-        x = h; x.data["blk.40.ffn_down_exps.weight"].type = GGML_TYPE_Q4_K; ok(!fast_head(x), "a head with other expert types");
-        x = h; x.data["extra"] = {GGML_TYPE_F32, 0, {}}; ok(!fast_head(x), "a head with more tensors");
+        ok(fast_head_metadata(h), "stock metadata");
+        // SHA-256 test vector. Same identity, size and metadata across payload changes.
+        const char * digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        h.payload = {'a','b','c'};
+        ok(fast_head_matches(h, 3, digest), "matching bytes");
+        h.payload.back() ^= 1;
+        ok(!fast_head_matches(h, 3, digest), "changed bytes");
+        h.payload.back() ^= 1;
+        ok(fast_head_matches(h, 3, digest), "recheck on next load");
+        ok(!fast_head(h), "metadata alone cannot qualify a short file");
+        // Optional real-file check. Mutate only the in-memory payload, leaving its GGUF metadata intact.
+        if (argc == 2) {
+            std::ifstream in(argv[1], std::ios::binary);
+            h.payload.resize(915170816);
+            if (!in.read(reinterpret_cast<char *>(h.payload.data()), h.payload.size()) || in.peek() != EOF) return 2;
+            ok(fast_head(h), "the head ruby pull fetches");
+            h.payload[h.payload.size()/2] ^= 1;
+            ok(!fast_head(h), "same metadata and size, changed real payload");
+            h.payload.clear();
+        }
+        auto x = h; x.name = "Qwen4-35B-A3B"; ok(!fast_head_metadata(x), "another head's name"); x = h; x.src = "other"; ok(!fast_head_metadata(x), "a head from other weights"); x = h; x.a = "dflash"; ok(!fast_head_metadata(x), "a DFlash drafter");
+        x = h; x.data["blk.40.ffn_down_exps.weight"].type = GGML_TYPE_Q4_K; ok(!fast_head_metadata(x), "a head with other expert types");
+        x = h; x.data["extra"] = {GGML_TYPE_F32, 0, {}}; ok(!fast_head_metadata(x), "a head with more tensors");
     }
+    ok(!fast_cache(true, true, 65536), "1207 stock vocabulary");
+    ok(fast_cache(true, true, 98304) && fast_cache(true, true, 98241), "R19 rounded view");
+    ok(!fast_cache(true, true, 98240) && !fast_cache(true, true, 98305), "outside R19 view");
+    ok(fast_cache(true, true, 0) && !fast_cache(false, true, 98304) && !fast_cache(true, false, 98304), "adaptive Q5 MTP only");
     unsetenv("G9_FAST");
     ok(fast_on(), "on by default");
     for (auto v : {"0", "", "false", "-1", "01", "1 ", "2"}) {

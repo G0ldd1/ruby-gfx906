@@ -25,6 +25,7 @@ class DFlash2;
 struct DflState;
 
 struct QwenOptions {
+    int fit_draft_vocab = 0;  // zero includes adaptive vocabularies
     int replicas = 1, fit_checkpoints = 0;  // server layout for automatic kernel admission
     int n_ctx = 4096;
     bool load_mtp = true;
