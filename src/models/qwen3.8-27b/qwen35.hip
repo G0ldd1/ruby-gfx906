@@ -10,6 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include "device.h"
+#include "fast.h"
+#include "fast_layout.h"
+#include "fit.h"
 #include "r19.h"
 #include "r23_qgrid.h"
 #include "r23_tail4.h"
@@ -44,14 +47,15 @@ static bool q4_opt(const char * name) {
     const char * v = getenv(name);
     return v && !strcmp(v, "1");
 }
-static const bool q4_r17_commit = q4_opt("G9_R17_COMMIT");
-static const bool q4_r17_attn = q4_opt("G9_R17_ATTN");
-static const bool q4_r17_kv = q4_opt("G9_R17_KV");
-static const bool q4_r13_attn = q4_opt("G9_R13_ATTN");
-static const bool r13_gdn = q4_opt("G9_R13_GDN");
+// Read at first use, not at program start: G9_FAST (fast.h) fills these in when the model is known.
+static bool q4_r17_commit() { static const bool on = q4_opt("G9_R17_COMMIT"); return on; }
+static bool q4_r17_attn() { static const bool on = q4_opt("G9_R17_ATTN"); return on; }
+static bool q4_r17_kv() { static const bool on = q4_opt("G9_R17_KV"); return on; }
+static bool q4_r13_attn() { static const bool on = q4_opt("G9_R13_ATTN"); return on; }
+static bool r13_gdn() { static const bool on = q4_opt("G9_R13_GDN"); return on; }
 static bool r19_ic() { static const bool on = q4_opt("G9_R19_IC"); return on; }
-static const bool r20_gdn = q4_opt("G9_R20_GDN");
-static const bool r20_attn = q4_opt("G9_R20_ATTN");
+static bool r20_gdn() { static const bool on = q4_opt("G9_R20_GDN"); return on; }
+static bool r20_attn() { static const bool on = q4_opt("G9_R20_ATTN"); return on; }
 
 struct block_q8_1 { __half2 ds; int8_t qs[32]; };   // ggml q8_1 (36 bytes)
 static_assert(sizeof(block_q8_1) == 36, "q8_1");
@@ -2505,9 +2509,44 @@ static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig &
     return names;
 }
 
+// G9_FAST (fast.h, on by default): before the weights, because G9_R11_PACK decides how they are stored
+static void q4_fast(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o, std::unique_ptr<GGUFFile> & mapped) {
+    if (!c.qwen4 || !c.moe || c.gate_up_merged || !fast_on() || !fast_single(o.replicas) ||
+        o.share || o.reader || !o.dflash_path.empty() || !o.ple_path.empty() ||
+        getenv("G9_PLE") || c.n_layer != 40 || c.n_nextn != 1 || c.n_embd != 2048 ||
+        c.expert_ff != 512 || c.shexp_ff != 512 || c.n_expert_used != 8 ||
+        c.n_head != 16 || c.n_head_kv != 2 || c.head_dim != 256) return;
+    try {
+        if (!fast_identity(f.arch(), f.get_str("general.name"), c.n_expert)) return;
+        const auto ft = f.get_int("general.file_type", -1);
+        if (ft != 15 && ft != 17) return; // GGUF Q4_K_M / Q5_K_M families, refined by the complete tensor table
+        const bool q5 = ft == 17;
+        if (!fast_matches(f, q5)) return;
+        const bool head = o.load_mtp && !o.mtp_path.empty();
+        const auto off = [](const char * why) { fprintf(stderr, "g9: faster Qwen4 kernels off: %s\n", why); };
+        if (head) {
+            auto file = std::make_unique<GGUFFile>();
+            file->open(o.mtp_path);
+            mapped = std::move(file);
+        }
+        int dev = -1;
+        hipDeviceProp_t prop{};
+        size_t available = 0, total = 0;
+        if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess ||
+            hipMemGetInfo(&available, &total) != hipSuccess) { (void) hipGetLastError(); return; }
+        const auto fit = fit_qwen_est(f, c, o.load_mtp, o.kv_q8, o.fit_checkpoints, head ? o.mtp_path : std::string(), 0, c.n_layer, true, mapped.get());
+        if (!fast_device(prop.gcnArchName, available, fit.need(o.n_ctx, o.n_slots), fast_cache(q5, o.load_mtp, o.fit_draft_vocab))) { off("not a gfx906 card, or not enough free memory"); return; }
+        if (head && !fast_head(*mapped)) { off("MTP head does not match the 1207 Q8_0 manifest"); return; }
+    } catch (const std::runtime_error &) {
+        return; // optional metadata or estimate unavailable: leave normal loader validation in charge
+    }
+    fast_apply();
+}
+
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : Qwen35(f, c, o, nullptr) {}
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o, const TsRankArg * peer_of) : f_(f), c_(qwen_slice(f, c0)), o_(o) {
+    if (!peer_of) q4_fast(f, c0, o, mf_);
     const char * tse = getenv("G9_TSPLIT"), * rse = getenv("G9_RSPLIT");
     if (rse && *rse) {
         if (tse && *tse) throw std::runtime_error("G9_RSPLIT and G9_TSPLIT exclude each other");
@@ -2695,8 +2734,10 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     const size_t kvr = o.reader ? 1 : qsa_kv_rows(c, o);   // a reader works on lent slots
     kv_k_.resize(nl); kv_v_.resize(nl); ssm_.resize(nl); conv_.resize(nl);
     if (drafter) {   // only blk.<n_layer> (the nextn block); embedding and LM head come from the trunk
-        mf_ = std::make_unique<GGUFFile>();
-        mf_->open(o.mtp_path);
+        if (!mf_) { // FAST may already have mapped and verified this exact file
+            mf_ = std::make_unique<GGUFFile>();
+            mf_->open(o.mtp_path);
+        }
         const std::string pre = L(c.n_layer, "");
         if (!mf_->find(pre + "nextn.eh_proj.weight")) throw std::runtime_error("qwen35: " + o.mtp_path + " has no " + pre + "nextn block");
         kernel_check(*mf_, [&](const TensorInfo & t) { return t.name.rfind(pre, 0) == 0; });
@@ -3286,7 +3327,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         if (c.qwen4 && idx_on_) qsa_index(il, nt, pbase, r8);
         if ((r8 && nt == 1 && q8_src_ == xn_.as<float>() &&
              q4_r8_kv(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), st_)) ||
-            (q4_r17_kv && c.qwen4 && nt >= 2 && nt <= 8 && nt <= mv_cols_ && !o_.reader && !split_ && !comm_ && !rs_ &&
+            (q4_r17_kv() && c.qwen4 && nt >= 2 && nt <= 8 && nt <= mv_cols_ && !o_.reader && !split_ && !comm_ && !rs_ &&
              !g_q4_slots && !kvh_ && !attn_old_ && E == Q4_E && hd == 256 && c.n_head_kv == 2 && q8_src_ == xn_.as<float>() &&
              q4_r17_kv_cols(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), nt, st_)))
             mv(L(il, "attn_q.weight"), xn_.as<float>(), E, qg_.as<float>(), nt);
@@ -3712,7 +3753,7 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C, const float *
         throw std::runtime_error("qwen35: forward_n needs the fused GDN head (ROW alpha, beta)");
     const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
     const int NM = std::max((int) NMAX, (int) VMAX);
-    const bool fixed = r20_gdn && !slots && !rs_ && c.qwen4 && fq8 && nt >= 1 && nt <= 8 && E == 2048 &&
+    const bool fixed = r20_gdn() && !slots && !rs_ && c.qwen4 && fq8 && nt >= 1 && nt <= 8 && E == 2048 &&
         Hk == 16 && H == 32 && c.ssm_conv == 4 && Wa.L.row_bytes == 2176 && Wb.L.row_bytes == 2176 &&
         qst == 12288 && zst == 12288;
     if (nb && !slots) {
@@ -3736,7 +3777,7 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C, const float *
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), qs, ks, vs, gs, Hk, H, c.eps, nullptr, qst);
         if (rs_gdn_ver(il, nt, qs, ks, vs, gs, zp, zst)) return;   // rs_gdn.inc (G9_RS_GDN=1)
         // S has H*128*128 elements. Even the padded staging indices fit in 8*H*128.
-        const bool one = r13_gdn && nt >= 1 && nt <= 8 && Hk > 0 && Hk <= H && H <= INT_MAX / (128 * 128);
+        const bool one = r13_gdn() && nt >= 1 && nt <= 8 && Hk > 0 && Hk <= H && H <= INT_MAX / (128 * 128);
         auto * scan = one ? k_gdn_pf_scan_c<128, 256, 8, true, true> : k_gdn_pf_scan_c<128, 256, 8, true>;
         if (one && fixed) {
 #define R20_SCAN(N) case N: scan = k_gdn_pf_scan_c<128, 256, ((N + 1) & ~1), true, true, N>; break
@@ -4284,7 +4325,7 @@ void Qwen35::commit(int a) {
     bool ple_done = false;
     auto run = [&](const DevBuf & cl, int nr) {
         if (nr > 0 && rs_gdn_commit(cl, nr, a)) return;   // rs_gdn.inc (G9_RS_GDN=1)
-        if (q4_r17_commit && nr > 0 && cl.p && !split_ && !comm_ && !rs_ &&
+        if (q4_r17_commit() && nr > 0 && cl.p && !split_ && !comm_ && !rs_ &&
                 !o_.reader && !kvh_ && !g_q4_slots && c.qwen4 && c.ple_layer >= 0 && c.ple_conv > 1 &&
                 c.ple_ngram > 0 && pconv_.p && pn_.p && c.ssm_k_heads > 0 && c.ssm_v_heads > 0 &&
                 c.ssm_state == 128 && c.ssm_conv == 4 && c.key_dim() == (int64_t) c.ssm_k_heads * 128 &&

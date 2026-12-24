@@ -364,7 +364,7 @@ class Engine : public GenEngine {
 public:
     bool kv_host() const override { return m_->kv_host(); }
     void set_slot_base(int b) { pf_off_ = b; }   // --cards: the slot ids of this card's gauges start at b
-    Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax, int dev = 0)
+    Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax, int dev = 0, int replicas = 1)
         : mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev));   // the llama backend init leaves another card current when several are visible
@@ -373,6 +373,9 @@ public:
         if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: only qwen35 so far");
         if (n_slots < 1) n_slots = 1;
         QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8; o.n_slots = n_slots; o.dflash_path = dflash_path;
+        o.fit_draft_vocab = draft_vocab;
+        o.replicas = replicas;
+        o.fit_checkpoints = std::max(1, 4 / n_slots);
         m_ = std::make_unique<Qwen35>(f_, mc_.qwen, o);
         if (mtp_d_ > 0 && !m_->has_mtp()) { fprintf(stderr, "g9-server: no MTP head: --mtp off\n"); mtp_d_ = 0; }
         if (draft_vocab > 0) m_->mtp_vocab = draft_vocab;   // the draft lm_head scores only ids 0 .. N - 1 (the verify is exact)
@@ -2029,7 +2032,7 @@ public:
             fprintf(stderr, "g9-server: card %d: the whole model, %d slots\n", d, per);
             C_.emplace_back();
             C_.back().dev = d;
-            C_.back().e = std::make_unique<Engine>(path, n_ctx, mtp_d, mtp_file, kv_q8, per, std::min(bmax, per), d);
+            C_.back().e = std::make_unique<Engine>(path, n_ctx, mtp_d, mtp_file, kv_q8, per, std::min(bmax, per), d, n);
             C_.back().e->set_slot_base(per * ((int) C_.size() - 1));
         }
         per_ = per;

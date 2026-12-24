@@ -2,7 +2,7 @@
 PORT=${G9_TEST_PORT:-18190}
 # G9_GATE_LABEL: this run's container label and name prefix (two gate jobs at once, one a GPU, each its own)
 TLAB=${G9_GATE_LABEL:-1}; TPRE=ruby-test${G9_GATE_LABEL:+-$G9_GATE_LABEL}
-UNIT="g9-clef-test g9-api-test g9-stream-test g9-inkstream-test g9-inktools-test g9-grammar-test g9-q4tools-test g9-q4fuzz g9-q4bool-test g9-loader-test"
+UNIT="g9-fast-test g9-clef-test g9-api-test g9-stream-test g9-inkstream-test g9-inktools-test g9-grammar-test g9-q4tools-test g9-q4fuzz g9-q4bool-test g9-loader-test"
 FAILS=0
 
 res() {   # res NAME PASS|FAIL DETAIL: a FAIL that tests/waivers.txt lists (unexpired) becomes WAIVED

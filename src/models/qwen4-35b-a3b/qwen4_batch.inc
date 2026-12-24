@@ -336,7 +336,7 @@ bool Qwen35::q4_attn_dense_b(int il, const int * slots, int B, const int *offset
     const int64_t qs = (int64_t) nh * hd, ps = (int64_t) attn_nch() * nh * (hd + 2);
     k_attn_prep_b<<<dim3(nh + nkv, B), hd, (hd + 8) * 4, st_>>>(tab, qg_.as<float>(), kk_.as<float>(), vv_.as<float>(), Vv(L(il, "attn_q_norm.weight")),
         Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), nh, nkv, hd, c.eps, rp, kvq8_ ? 1 : 0);
-    auto split = kvq8_ ? k_attn_split_b<8, true> : q4_r13_attn ? k_attn_split_b<8, false, true> : k_attn_split_b<8>;
+    auto split = kvq8_ ? k_attn_split_b<8, true> : q4_r13_attn() ? k_attn_split_b<8, false, true> : k_attn_split_b<8>;
     split<<<dim3(nkv, ncm, B), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh);
     k_attn_combine_b<<<dim3(nh, 4, B), 1024, 0, st_>>>(tab, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), qs, ps, nh);
     return true;
@@ -350,7 +350,7 @@ bool Qwen35::q4_attn_cols(int il, int nt, int pbase, bool r8) {
     static const bool on = !getenv("G9_ATTN_COLS") || atoi(getenv("G9_ATTN_COLS")) != 0;
     // R8 has already checked one-card 16:2 x 256, nt in 1..8, with
     // contiguous dense columns. The longest column bounds every chunk count.
-    if (r20_attn && r8 && !kvq8_ && (nt == 1 || on) && pbase >= 0 && pbase + nt <= 2048 &&
+    if (r20_attn() && r8 && !kvq8_ && (nt == 1 || on) && pbase >= 0 && pbase + nt <= 2048 &&
         (pbase + nt + 31) / 32 <= attn_nch()) {
         const int chunks = (pbase + nt + 31) / 32, ps = attn_nch() * 16 * 258;
         const int cap = nt != 1 ? 0 : chunks == 8 ? 8 : chunks == 3 ? 4 : 0;
@@ -375,10 +375,10 @@ bool Qwen35::q4_attn_cols(int il, int nt, int pbase, bool r8) {
     const int64_t qs = (int64_t) nh * hd, ps = (int64_t) attn_nch() * nh * (hd + 2);
     int ncm = 1;
     for (int b = 0; b < nt; ++b) ncm = std::max(ncm, tab.c[b].nch);
-    auto split = q4_r13_attn ? k_attn_split_b<8, false, true> : k_attn_split_b<8>;
+    auto split = q4_r13_attn() ? k_attn_split_b<8, false, true> : k_attn_split_b<8>;
     split<<<dim3(nkv, ncm, nt), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh);
     // Fuse only the dense combine. Keep the stock prep and QSA routing.
-    const bool r17 = q4_r17_attn && nt >= 6 && nt <= mv_cols_ && !o_.reader && !split_ && !comm_ &&
+    const bool r17 = q4_r17_attn() && nt >= 6 && nt <= mv_cols_ && !o_.reader && !split_ && !comm_ &&
         !rs_ && !g_q4_slots && c.n_embd == Q4_E && nh == 16 && nkv == 2 &&
         M(L(il, "attn_output.weight")).quant();
     if (r17) {
