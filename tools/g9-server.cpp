@@ -2656,9 +2656,11 @@ private:
 // 200001, eot_token_id 200008 in the pinned file) ends the reply, as does the request's own bound, its stop strings,
 // and a client that has left.
 //
-// The cap is the file's own single attention window (muse-glimmer.attention.sliding_window: 2048 on the pinned file),
-// not a longer number this server would have to fake: --ctx above it is lowered to it, and a request gets at most
-// window - prompt tokens of its reply (finish "length").
+// The cap is the file's own single attention window (muse-glimmer.attention.sliding_window: 2048 on the pinned file).
+// An explicit --ctx above it is the opt-in long-context step (CTX-1): accepted up to MUSE_SEQ_CAP_MAX, refused past
+// it, and the window itself never moves - a sliding-window block reads each query's last 2048 keys and a
+// full-attention block reads the whole prefix, so a request gets at most bound - prompt tokens of its reply (finish
+// "length"). An un-given --ctx keeps the accepted behavior byte for byte: the run is the file's window.
 //
 // The smallest thing that asks it for text (loopback, after the model has loaded - minutes, ~11 GB read and uploaded):
 //   g9-server Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf --experimental-muse --port 8080
@@ -2673,13 +2675,42 @@ public:
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev_));   // the upload and the handle's stream are made on this card (HIP's current card is per thread)
         m_ = std::make_unique<MuseModel>(path);
-        if (n_ctx_ > m_->window()) n_ctx_ = m_->window();   // the file's window is the cap, whatever --ctx said
+        // CTX-1: at or below the file's window this engine is the accepted one: n_ctx_ is the window and seq_cap_
+        // stays 0, and every refusal, mask and byte of those routes is unchanged. Above it - only an explicit --ctx
+        // gets here, main() checked the bound before the model was named - n_ctx_ is the declared sequence bound:
+        // what the retained KV is sized for and what a sliding read is masked down to per query, while
+        // full-attention blocks read the whole prefix. The engine re-checks the bound on its own way in, exactly as
+        // it re-applied the window before: a request cannot pass what startup refused.
+        // CTX-6: the IMPLICIT bound first. With no declared bound the run's effective bound is the file's own
+        // window, so a window above the ceiling leaves the verified envelope whatever the caller typed - the
+        // engine refuses the file at startup, naming the same ceiling muse_check_bound enforces on every run.
+        if ((long long) m_->window() > m_->seq_ceiling())
+            throw std::runtime_error("muse-glimmer: this file's window of " + std::to_string(m_->window()) +
+                                     " keys is above the bound this server answers (" +
+                                     std::to_string(m_->seq_ceiling()) + ": the smaller of the built ceiling and"
+                                     " this file's trained context); an un-declared run still reads to the window");
+        if (n_ctx_ > m_->window()) {
+            // CTX-2: the ceiling named here is the library's own number (built ceiling vs this file's trained
+            // context), so a bound that would pass this door and fail muse_check_bound's cannot exist.
+            const long long ceiling = m_->seq_ceiling();
+            if (n_ctx_ > ceiling)
+                throw std::runtime_error("muse-glimmer: a sequence bound of " + std::to_string(n_ctx_) +
+                                         " keys is above the bound this server answers (" +
+                                         std::to_string(ceiling) + "); ask --ctx " +
+                                         std::to_string(ceiling) +
+                                         " or less, or ask for nothing and get the file's window");
+            seq_cap_ = n_ctx_;
+        }
         // The turn terminator the file's own template closes an assistant turn with. Asked of the file's vocabulary,
         // not hardcoded as a number: a file that has no such single token stops on its eos alone.
         const std::vector<int32_t> e = tx->tokenize("<|eot|>", false, true);
         if (e.size() == 1) eot_ = e[0];
         fprintf(stderr, "g9-server: muse-glimmer (experimental): %s; %s\n", m_->pattern().c_str(), m_->device_line().c_str());
-        fprintf(stderr, "g9-server: muse-glimmer: one sequence at a time, one window of %d tokens (prompt + reply), greedy\n", n_ctx_);
+        if (seq_cap_ == 0)
+            fprintf(stderr, "g9-server: muse-glimmer: one sequence at a time, one window of %d tokens (prompt + reply), greedy\n", n_ctx_);
+        else
+            fprintf(stderr, "g9-server: muse-glimmer: one sequence at a time, sliding window %d per query, sequence bound "
+                            "%d tokens (prompt + reply), greedy\n", m_->window(), n_ctx_);
     }
     int n_slots() const override { return 1; }   // one sequence: the requests queue, they do not share a step
     int n_embd() const override { return m_->n_embd(); }
@@ -2716,7 +2747,7 @@ public:
                                      std::to_string(r.max_tokens) + ")");
         if (N + 1 > n_ctx_)
             throw std::runtime_error("prompt of " + std::to_string(N) + " tokens leaves nothing to generate inside muse-glimmer's"
-                                     " single attention window of " + std::to_string(n_ctx_) + " tokens (prompt + reply)");
+                                     " sequence bound of " + std::to_string(n_ctx_) + " tokens (prompt + reply)");
         const int max_new = std::min(r.max_tokens, n_ctx_ - N);
         std::lock_guard<std::mutex> lk(mu_);   // one sequence at a time: the run holds the card until it ends
         if (dev_) G9_CK(hipSetDevice(dev_));   // an HTTP thread: its current card is 0
@@ -2729,6 +2760,7 @@ public:
         MuseRunReq q;
         q.ids = T;
         q.max_steps = max_new;
+        q.seq_cap = seq_cap_;   // 0 unless --ctx declared a bound above the window; the run clamps and refuses on it
         q.stop_at = [&](int32_t y) { return tx->is_eog(y) || (eot_ >= 0 && y == eot_); };
         // Each token as the run decides to feed it: text and stops here, the same safe-prefix rule InkEngine streams
         // by (no half UTF-8 character, no split stop string), and false to end the loop instead of running the step.
@@ -2766,6 +2798,7 @@ public:
 private:
     std::unique_ptr<MuseModel> m_;
     int n_ctx_;
+    int seq_cap_ = 0;   // CTX-1: 0 = the accepted window-bound route; else the declared sequence bound from --ctx
     int dev_ = 0;   // the card (ink_card): one card, and the handle's stream belongs to it
     int eot_ = -1;  // the file's own assistant-turn terminator, by its vocabulary; -1: it has none
     std::mutex mu_;
@@ -2919,6 +2952,8 @@ static int run(int argc, char ** argv) {
     int vocab_arg = -1;
     float gap_arg = -1;
     bool think_default = true, kv_q8 = false, ctx_given = false, bmax_given = false, muse_opt_in = false;
+    std::string ctx_text;   // CTX-2: the raw --ctx text; the Muse route validates the TEXT before any parse sees it
+    int ctx_seen = 0;       // CTX-6: the loop would otherwise keep the last of several --ctx without saying so
     bool temp_given = false, top_given = false, pen_given = false;   // did the operator ask for it? (muse-glimmer refuses what it cannot run)
     std::string kv_arg;   // --kv's own word, empty when not given: for the same reason
     SamplerParams sp_def;   // --temp ... --repeat-last-n: what a request gets for the fields it leaves out
@@ -2941,7 +2976,7 @@ static int run(int argc, char ** argv) {
             if (api_key.empty()) { fprintf(stderr, "g9-server: %s is empty\n", p.c_str()); return 1; }
         }
         else if (a == "--port") port = std::stoi(next());
-        else if (a == "--ctx") { n_ctx = std::stoi(next()); ctx_given = true; }
+        else if (a == "--ctx") { ctx_text = next(); ctx_given = true; ++ctx_seen; }
         else if (a == "--mtp") { const std::string v = next(); mtp_d = v == "auto" ? -2 : std::stoi(v); }
         else if (a == "--mtp-gap") gap_arg = std::stof(next());
         else if (a == "--mtp-file") mtp_file = next();
@@ -2978,6 +3013,42 @@ static int run(int argc, char ** argv) {
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
+    // CTX-2: an explicit --ctx on the Muse route declares a sequence bound, so its TEXT is checked before anything
+    // parses it: a whole positive decimal. A sign, a suffix, whitespace or an empty string is a named malformed
+    // refusal; pure digits past int range are a named overflow - std::stoi either reads a numeric prefix and drops
+    // the suffix ("4096x" becomes 4096) or throws out_of_range with nothing to call it. The ceiling proper waits
+    // for this file's metadata, where muse_seq_ceiling names 4097 too. Every architecture other than Muse keeps
+    // the accepted parse: std::stoi on the same text with the same exceptions, only a few lines later than the
+    // loop that used to call it. The default --ctx (never typed) is unchanged on every route.
+    if (muse_opt_in && ctx_given) {
+        // CTX-6: on this route --ctx is a bound, so one occurrence, non-empty, whole positive decimal, and not
+        // zero. Repetition is refused before anything parses it: the loop kept only the last text, and an engine
+        // that quietly picked one of two stated bounds is a bound nobody agreed on.
+        if (ctx_seen > 1) {
+            fprintf(stderr, "g9-server: --ctx given %d times: muse-glimmer (--experimental-muse) reads one --ctx"
+                            " bound and refuses to guess which occurrence you meant\n", ctx_seen);
+            return 1;
+        }
+        bool digits = !ctx_text.empty();
+        for (char ch : ctx_text) if (ch < '0' || ch > '9') digits = false;
+        if (!digits) {
+            fprintf(stderr, "g9-server: --ctx '%s': muse-glimmer (--experimental-muse) reads --ctx as a sequence"
+                            " bound: a whole positive decimal - digits only, no sign, no suffix\n", ctx_text.c_str());
+            return 1;
+        }
+        const long long cv = std::strtoll(ctx_text.c_str(), nullptr, 10);
+        if (cv > (long long) 2147483647) {
+            fprintf(stderr, "g9-server: --ctx %s: that decimal cannot be read as a count of keys; the bound this"
+                            " route answers is at most %d\n", ctx_text.c_str(), MUSE_SEQ_CAP_MAX);
+            return 1;
+        }
+        if (cv == 0) {
+            fprintf(stderr, "g9-server: --ctx 0: a declared bound is a positive number of keys; omit --ctx to keep"
+                            " this file's window\n");
+            return 1;
+        }
+    }
+    if (ctx_given) n_ctx = std::stoi(ctx_text);   // the accepted parse for every route, one place now
     // embedding / reranker models first: the chat model's fit check then sees the VRAM they hold
     try { rag.load(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     Arch arch = Arch::QWEN35;
@@ -3042,9 +3113,29 @@ static int run(int argc, char ** argv) {
             if (win < 2)
                 throw std::runtime_error("muse-glimmer: this file gives no usable attention window or context length (" +
                                          std::to_string(win) + ")");
-            if (n_ctx > win) {
+            // CTX-1/CTX-2: the window itself never moves. An explicit --ctx above it is now the opt-in bounded
+            // long-context route, accepted only up to the route's ceiling - muse_seq_ceiling, the smaller of the
+            // built MUSE_SEQ_CAP_MAX and this file's trained context, the library's own number - and refused past it
+            // with the ceiling named (so --ctx 4097 is refused by name here, before the engine is built). The
+            // sliding blocks mask each query to the window, the full-attention blocks read the whole prefix, and
+            // the run validates its KV + prefill logits against the card before allocating them. An un-given --ctx
+            // (the default, and every accepted measured run) stays exactly as it was: the window is the cap,
+            // seq_cap 0, no clamp can bite.
+            const long long ceiling = muse_seq_ceiling(mc.muse);
+            if (n_ctx > win && ctx_given && (long long) n_ctx > ceiling)
+                throw std::runtime_error("muse-glimmer: --ctx " + std::to_string(n_ctx) + " asks for a sequence bound"
+                                         " above this engine's ceiling of " + std::to_string(ceiling) +
+                                         " keys (the smaller of the route's " + std::to_string(MUSE_SEQ_CAP_MAX) +
+                                         "-key ceiling and this file's trained context); the window stays " +
+                                         std::to_string(win) + " and a bounded run reaches at most the ceiling");
+            if (n_ctx > win && !(ctx_given && (long long) n_ctx <= ceiling)) {
+                // No bound was declared (the 32768 default): lower to the window, as every accepted run did.
                 if (ctx_given) fprintf(stderr, "g9-server: muse-glimmer: --ctx %d is above the file's single attention window: %d\n", n_ctx, win);
                 n_ctx = win;   // the file's cap; MuseEngine applies it again on the way in, so a request cannot pass it
+            } else if (n_ctx > win && ctx_given) {
+                fprintf(stderr, "g9-server: muse-glimmer: --ctx %d is a bounded long-context run: sliding window %d per"
+                                " query, sequence bound %d (KV and prefill logits validated before allocation)\n",
+                        n_ctx, win, n_ctx);
             }
         }
         if (arch == Arch::INKLING) {

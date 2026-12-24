@@ -4,7 +4,8 @@
 // absolute position and sequence id, and so the record says which device and which kernel path produced it.
 //
 //   g9-muse-diag --model FILE --ids FILE --out DIR [--gpu N] [--expect-bdf 0000:0f:00.0] [--tokens a,b,c]
-//                [--blocks N] [--decode-one | --decode-n K]
+//                [--blocks N] [--decode-one | --decode-n K] [--seq-cap N]
+//   g9-muse-diag --model FILE --out DIR --attn-edge-check [--gpu N] [--expect-bdf 0000:0f:00.0]
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,7 +21,8 @@
 
 static int usage(const char * argv0) {
     fprintf(stderr,
-            "usage: %s --model FILE --out DIR (--ids FILE | --tokens a,b,c) [--gpu N] [--expect-bdf BDF] [--blocks N]\n"
+            "usage: %s --model FILE --out DIR (--ids FILE | --tokens a,b,c) [--gpu N] [--expect-bdf BDF] [--blocks N] [--seq-cap N]\n"
+            "       %s --model FILE --out DIR --attn-edge-check [--gpu N] [--expect-bdf BDF]\n"
             "  diagnostic ladder for muse-glimmer on Ruby's own HIP path; writes DIR/ruby_stages.tsv and the stage\n"
             "  values, and exits nonzero if the run lands on a device other than --expect-bdf or any stage is partial.\n"
             "  --blocks N: 1 (the default) runs block 0 only, which is the accepted bring-up; 4 runs the short prefill\n"
@@ -53,8 +55,26 @@ static int usage(const char * argv0) {
             "  row lands in DIR/ruby_logits_decode.tsv keyed by its own position, the ordered trace (step, position,\n"
             "  fed id, next id, margin) in DIR/ruby_decode_trace.tsv, the K consumed ids one per line in\n"
             "  DIR/decode_generated_ids.txt - feed that file plus the prompt to the full recomputation of the same\n"
-            "  sequence, never ids copied by hand - and the still-unfed prediction five deep in the printed output.\n",
-            argv0);
+            "  sequence, never ids copied by hand - and the still-unfed prediction five deep in the printed output.\n"
+            "  --seq-cap N: the declared sequence bound, in keys, for a bounded long-context run (CTX-1). Un-given it\n"
+            "  is 0, which is the file's own window and every accepted comparison written that way. A bound at least\n"
+            "  the window's makes prompt + K keys fit inside the BOUND instead of the window: the retained KV is\n"
+            "  sized to it, the sliding blocks clamp per query to the window, and the full-attention blocks read the\n"
+            "  whole prefix. A clamped block states the clamp in its own row text (window_applied=left-clamp-per-query\n"
+            "  with the visible count and first visible key at the last query). The diagnostic re-validates the bound\n"
+            "  against the file's metadata and its ceiling, and refuses a run whose KV + prefill logits would not fit\n"
+            "  the card before sizing any of it.\n"
+            "  --attn-edge-check: CTX-4's numerical proof of the window clamp, through the actual attention path\n"
+            "  (Gemm::attn and the softmax kernel a Muse block calls) on synthetic exact inputs: every key zero, so\n"
+            "  the softmax over the VISIBLE keys is uniform and each marked key's one-hot value row must read back\n"
+            "  in its own output dimension as its share, while a key dropped by the clamp or by causality reads back\n"
+            "  as exact 0.0f. It shows key 0 contributing at query position 2047 and excluded at 2048 in sliding\n"
+            "  mode, key 1 included as the new first key there, key 0 retained at 2048 in full (win 0) mode, the\n"
+            "  position-2049 key excluded as future at 2048 and visible at 2049, on a nonzero position offset\n"
+            "  (pbase 3). Writes DIR/muse_attn_edge.tsv, one row per assertion, and exits nonzero naming the first\n"
+            "  failed one. It uploads no weights and needs no prompts; --ids, --tokens, --blocks, --decode-one,\n"
+            "  --decode-n and --seq-cap belong to the ladder route it replaces and are refused beside it.\n",
+            argv0, argv0);
     return 1;
 }
 
@@ -73,6 +93,8 @@ int main(int argc, char ** argv) {
     // are parsed, so a request that states the step count in both ways is refused rather than one winning.
     bool decode_one = false;
     int decode_n = 0;
+    int seq_cap = 0;   // CTX-1: declared sequence bound in keys; 0 is the file's own window, as every accepted run
+    bool attn_edge = false;   // CTX-4: run only the deterministic attention-path edge probe, then exit
     std::string dec_n_txt;   // empty = --decode-n was not given; kept verbatim for the conflict message's text
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -131,9 +153,42 @@ int main(int argc, char ** argv) {
             }
             decode_n = (int) n;
         }
+        else if (a == "--seq-cap") {
+            // CTX-1: the declared sequence bound. Text before parsing, the rule --decode-n follows: only a bare
+            // positive decimal reaches the diagnostic, which owns whether the bound is at least the file's window,
+            // within its ceiling, and covers prompt + steps - this tool cannot see the file's metadata.
+            const std::string v = next("--seq-cap");
+            size_t d = 0;
+            while (d < v.size() && v[d] >= '0' && v[d] <= '9') ++d;
+            if (d == 0 || d != v.size()) {
+                fprintf(stderr, "g9-muse-diag: --seq-cap takes a positive decimal key count, got %s\n", v.c_str());
+                return usage(argv[0]);
+            }
+            const long long n = std::strtoll(v.c_str(), nullptr, 10);
+            if (n < 1 || (int) n > g9::MUSE_SEQ_CAP_MAX) {
+                fprintf(stderr, "g9-muse-diag: --seq-cap takes a key count between 1 and %d; got %s\n",
+                        g9::MUSE_SEQ_CAP_MAX, v.c_str());
+                return usage(argv[0]);
+            }
+            seq_cap = (int) n;
+        }
+        else if (a == "--attn-edge-check") attn_edge = true;
         else { fprintf(stderr, "g9-muse-diag: unknown arg %s\n", a.c_str()); return usage(argv[0]); }
     }
-    if (model.empty() || out_dir.empty() || (ids_file.empty() && tok_str.empty())) return usage(argv[0]);
+    if (attn_edge) {
+        // CTX-4: the probe is its own route. It asks the attention path numerical questions and answers nothing
+        // else, so the options belonging to the ladder (--ids/--tokens/--blocks/--decode-one/--decode-n/--seq-cap)
+        // are refused by name rather than accepted and ignored, exactly as every other mismatch on this tool is.
+        if (model.empty() || out_dir.empty()) {
+            fprintf(stderr, "g9-muse-diag: --attn-edge-check needs --model FILE (for its window) and --out DIR\n");
+            return usage(argv[0]);
+        }
+        if (!ids_file.empty() || !tok_str.empty() || blocks != 1 || !dec_n_txt.empty() || decode_one || seq_cap != 0) {
+            fprintf(stderr, "g9-muse-diag: --attn-edge-check runs only the attention-path edge probe; --ids, --tokens,"
+                            " --blocks, --decode-one, --decode-n and --seq-cap belong to the ladder route it replaces\n");
+            return usage(argv[0]);
+        }
+    } else if (model.empty() || out_dir.empty() || (ids_file.empty() && tok_str.empty())) return usage(argv[0]);
     // A step count spelled two ways is a count nobody agreed on: --decode-one IS --decode-n 1, so a command line
     // carrying both states two intentions - even when the text says 1 - and refusal beats choosing. Exactly one
     // spelling survives as the diagnostic's integer; neither gives the prefill-only run it always was.
@@ -154,14 +209,16 @@ int main(int argc, char ** argv) {
         }
         if (!cur.empty()) toks.push_back((int32_t) std::strtol(cur.c_str(), nullptr, 10));
     };
-    if (!tok_str.empty()) feed(tok_str);
-    else {
-        std::ifstream in(ids_file);
-        if (!in) { fprintf(stderr, "g9-muse-diag: cannot read %s\n", ids_file.c_str()); return 1; }
-        std::string blob((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        feed(blob);
+    if (!attn_edge) {
+        if (!tok_str.empty()) feed(tok_str);
+        else {
+            std::ifstream in(ids_file);
+            if (!in) { fprintf(stderr, "g9-muse-diag: cannot read %s\n", ids_file.c_str()); return 1; }
+            std::string blob((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            feed(blob);
+        }
     }
-    if (toks.empty()) { fprintf(stderr, "g9-muse-diag: no token ids read from %s\n", ids_file.c_str()); return 1; }
+    if (!attn_edge && toks.empty()) { fprintf(stderr, "g9-muse-diag: no token ids read from %s\n", ids_file.c_str()); return 1; }
 
     if (gpu >= 0) {
         const hipError_t e = hipSetDevice(gpu);
@@ -171,9 +228,29 @@ int main(int argc, char ** argv) {
     std::filesystem::create_directories(out_dir, ec);
     if (ec) { fprintf(stderr, "g9-muse-diag: cannot create %s: %s\n", out_dir.c_str(), ec.message().c_str()); return 1; }
 
+    if (attn_edge) {
+        // CTX-4: the numerical proof of the window clamp through the actual attention path. Same discipline as the
+        // ladder: the run's own device bus id must equal --expect-bdf or the numbers are not reported.
+        try {
+            g9::muse_attn_edge_check(model, out_dir);
+        } catch (const std::exception & e) {
+            fprintf(stderr, "g9-muse-diag: %s\n", e.what());
+            return 3;
+        }
+        const g9::DeviceCaps caps = g9::device_caps();
+        if (!want_bdf.empty() && caps.bdf != want_bdf) {
+            fprintf(stderr, "g9-muse-diag: ran on bus id %s but %s was required - these numbers are not reported\n",
+                    caps.bdf.c_str(), want_bdf.c_str());
+            return 5;
+        }
+        printf("attn-edge: the window clamp's numerical checks were written to %s/muse_attn_edge.tsv (bus id %s)\n",
+               out_dir.c_str(), caps.bdf.c_str());
+        return 0;
+    }
+
     g9::DiagReport R;
     try {
-        R = g9::muse_diagnostic(model, toks, out_dir, blocks, decode_n);
+        R = g9::muse_diagnostic(model, toks, out_dir, blocks, decode_n, seq_cap);
     } catch (const std::exception & e) {
         fprintf(stderr, "g9-muse-diag: %s\n", e.what());
         return 3;

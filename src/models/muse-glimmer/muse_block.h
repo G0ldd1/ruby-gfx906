@@ -184,6 +184,15 @@ struct MuseBlockCtx {
     // so a row cannot point at a name the table does not contain. Empty is every accepted route, and an empty suffix
     // leaves every accepted name exactly as it is.
     std::string stage_suffix;
+
+    // How many keys in front of a query a WINDOWED block of this run may read at most - the run's declared sequence
+    // bound, not the file's window. 0 is every route that exists today: a windowed block reads no more than one
+    // window (b_validate refuses past it exactly as before) and no window clamp can bite. Non-zero, from a caller
+    // that sized its KV for that many rows and asked for the bounded long-sequence route: a windowed block reads up
+    // to that many keys, and the attention kernel drops each query's keys before position q - n_swa + 1, the
+    // published sliding rule. Full-attention blocks are untouched by either form. Appended last so every
+    // construction of this struct that exists today keeps compiling and keeps its behavior.
+    int seq_cap = 0;
 };
 
 // The one place a block's stage row names itself: `name`, plus `-<layer>` when the batch is part of a chain, plus
@@ -242,7 +251,7 @@ std::vector<std::string> muse_block_matrices(int layer);
 const char * const muse_blk_gap_head_dim   = "muse-block: QK-norm needs head_dim == 128 (muse_qknorm.hip's fixed row length)";
 const char * const muse_blk_gap_kv_heads   = "muse-block: n_head must be an exact multiple of n_head_kv (attention groups per KV head)";
 const char * const muse_blk_gap_position   = "muse-block: this batch has keys in front of it, so it needs the layer-specific KV to read them from and none was given - a prefix with no cache is nothing to attend over";
-const char * const muse_blk_gap_window     = "muse-block: the keys this batch reads are longer than the block's sliding window, and this engine has no windowed mask yet - a windowed block past one window is NOT plain causal attention";
+const char * const muse_blk_gap_window     = "muse-block: the keys this batch reads pass this run's declared sequence bound for a windowed block - the sliding mask covers one window per query, and the bound is what the retained KV was sized for";
 const char * const muse_blk_gap_cache_rows = "muse-block: the rows this layer's KV cache holds do not match the prefix this batch claims to read; a cached step must read exactly what the earlier pass wrote, in that order";
 const char * const muse_blk_gap_cache_cap  = "muse-block: this batch would write past the retained KV cache's capacity; the cache is sized for the sequence this run declared and does not grow";
 const char * const muse_blk_gap_cache_init = "muse-block: the KV cache was used before it was initialised with a layer count, a capacity and a kv width";

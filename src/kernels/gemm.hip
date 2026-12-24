@@ -1457,15 +1457,18 @@ __global__ void k_attn_q2h(const float * __restrict__ q, __half * __restrict__ q
     const int r = (int) (i / hd), d = (int) (i % hd), tk = t0 + r / G, j = r % G;
     qh[i] = __float2half(q[((int64_t) tk * n_head + g * G + j) * hd + d]);
 }
-// row r: keys 0 .. pbase + tk; p = exp(s - max) / sum (fp16), 0 past the causal edge (up to nk)
-__global__ void __launch_bounds__(256) k_attn_softmax(const float * __restrict__ S, __half * __restrict__ P, int nk, int pbase, int t0, int G) {
+// row r: keys lo .. pbase + tk, with lo 0 unless a window win > 0 lifts it to pbase + tk + 1 - win; p = exp(s - max) / sum
+// (fp16), 0 outside [lo, nv). win 0 is the plain causal route and computes lo 0: every loop starts and steps exactly
+// where it did before, so rows within one window are bit-identical to the accepted runs.
+__global__ void __launch_bounds__(256) k_attn_softmax(const float * __restrict__ S, __half * __restrict__ P, int nk, int pbase, int t0, int G, int win) {
     __shared__ float red[4];
     const int r = blockIdx.x, t = threadIdx.x;
     const int nv = pbase + t0 + r / G + 1;
+    const int lo = win > 0 ? max(0, nv - win) : 0;
     const float * s = S + (int64_t) r * nk;
     __half * p = P + (int64_t) r * nk;
     float m = -INFINITY;
-    for (int k = t; k < nv; k += 256) m = fmaxf(m, s[k]);
+    for (int k = lo + t; k < nv; k += 256) m = fmaxf(m, s[k]);
 #pragma unroll
     for (int o = 32; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 64));
     if ((t & 63) == 0) red[t / 64] = m;
@@ -1473,13 +1476,13 @@ __global__ void __launch_bounds__(256) k_attn_softmax(const float * __restrict__
     m = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
     __syncthreads();
     float sum = 0.0f;
-    for (int k = t; k < nv; k += 256) sum += expf(s[k] - m);
+    for (int k = lo + t; k < nv; k += 256) sum += expf(s[k] - m);
 #pragma unroll
     for (int o = 32; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
     if ((t & 63) == 0) red[t / 64] = sum;
     __syncthreads();
     const float inv = 1.0f / (red[0] + red[1] + red[2] + red[3]);
-    for (int k = t; k < nk; k += 256) p[k] = __float2half(k < nv ? expf(s[k] - m) * inv : 0.0f);
+    for (int k = t; k < nk; k += 256) p[k] = (k >= lo && k < nv) ? __float2half(expf(s[k] - m) * inv) : __float2half(0.0f);
 }
 __global__ void k_attn_gate(const float * __restrict__ O, const float * __restrict__ gate, float * __restrict__ ao, int t0, int rows,
                             int G, int g, int n_head, int hd) {
@@ -1491,7 +1494,7 @@ __global__ void k_attn_gate(const float * __restrict__ O, const float * __restri
 }
 
 void Gemm::attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
-                int n_head, int n_head_kv, int hd, float scale) {
+                int n_head, int n_head_kv, int hd, float scale, int win) {
     const int G = n_head / n_head_kv;
     const int64_t L = (int64_t) n_head_kv * hd, nkmax = pbase + nt;
     static const size_t budget = (getenv("G9_ATTN_PF_MB") ? atoll(getenv("G9_ATTN_PF_MB")) : 512) << 20;   // S + P bytes
@@ -1513,7 +1516,7 @@ void Gemm::attn(const float * q, const void * kc, const void * vc, const float *
                 (const __half *) kc + (int64_t) g * hd, rocblas_datatype_f16_r, (rocblas_int) L, aq_.p, rocblas_datatype_f16_r, hd,
                 &zero, as_.p, rocblas_datatype_f32_r, nk, as_.p, rocblas_datatype_f32_r, nk, rocblas_datatype_f32_r,
                 rocblas_gemm_algo_standard, 0, 0));
-            k_attn_softmax<<<rows, 256, 0, st_>>>(as_.as<float>(), ap_.as<__half>(), nk, pbase, t0, G);
+            k_attn_softmax<<<rows, 256, 0, st_>>>(as_.as<float>(), ap_.as<__half>(), nk, pbase, t0, G, win);
             // O[r][d] (column-major C(d, r)) = sum_key V(key, d) P(r, key)
             G9_RB(rocblas_gemm_ex(h, rocblas_operation_none, rocblas_operation_none, hd, rows, nk, &one,
                 (const __half *) vc + (int64_t) g * hd, rocblas_datatype_f16_r, (rocblas_int) L, ap_.p, rocblas_datatype_f16_r, nk,

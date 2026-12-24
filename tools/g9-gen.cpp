@@ -61,7 +61,8 @@ static int check_pf(const std::vector<std::vector<float>> & la, const std::vecto
 }
 
 // --muse-greedy is the short readable path, and short is part of its contract: the bound here is the tool's, and
-// muse_greedy separately refuses prompt+count past the single attention window the model file configures.
+// muse_greedy separately refuses prompt+count past the bound that run carries - the file's window unless --ctx
+// declared a longer one (CTX-1).
 static const int MUSE_GEN_MAX = 256;
 
 // What --muse-greedy needs from the command line before it runs: the options it does not implement, a value an option
@@ -74,6 +75,7 @@ struct MuseRequest {
     std::string refused;         // the first option this path does not run
     std::string missing_value;   // an option that names a value with none left in argv
     std::string count_error;     // -n's value: not a plain integer, or outside this path's bound
+    std::string ctx_error;       // CTX-2: --ctx's value: not a whole positive decimal, or past int range
 };
 
 static bool muse_takes_value(const std::string & a) {
@@ -85,12 +87,14 @@ static bool muse_takes_value(const std::string & a) {
 }
 
 // Every option --muse-greedy refuses: sampling and its seed (the path is greedy), the chat template (the prompt is
-// raw), batching and the pipeline, the speculative heads, the multimodal paths, the check modes, and the context and
-// KV knobs that belong to the other engines' runtime. They are refused, never quietly ignored.
+// raw), batching and the pipeline, the speculative heads, the multimodal paths, the check modes, and the KV knob
+// that belongs to the other engines' runtime. They are refused, never quietly ignored. --ctx is the exception since
+// CTX-1: on this path it means the declared sequence bound, validated against the file's window below and carried
+// to muse_greedy - not the other engines' runtime knob, which this path still does not have.
 static bool muse_refuses(const std::string & a) {
     static const char * const b[] = {"--chat", "--no-think", "--temp", "--top-k", "--top-p", "--min-p", "--seed",
                                      "--mtp", "--mtp-gap", "--mtp-file", "--draft-vocab", "--dflash", "--check-n",
-                                     "--check-pf", "--depth", "--pp", "--kv", "--kv-host", "--ctx", "--image",
+                                     "--check-pf", "--depth", "--pp", "--kv", "--kv-host", "--image",
                                      "--mmproj", "--batch", "--pipe"};
     for (const char * const x : b) if (a == x) return true;
     return false;
@@ -98,7 +102,8 @@ static bool muse_refuses(const std::string & a) {
 
 static MuseRequest muse_scan(int argc, char ** argv) {
     MuseRequest m;
-    std::string last_n;
+    std::string last_n, last_ctx;
+    int ctx_seen = 0;   // CTX-6: every --ctx occurrence is counted; the parser below would stoi every one
     bool n_given = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -111,6 +116,30 @@ static MuseRequest muse_scan(int argc, char ** argv) {
         }
         const std::string val = argv[++i];
         if (a == "-n") { last_n = val; n_given = true; }
+        if (a == "--ctx") { ++ctx_seen; last_ctx = val; }   // captured as text; validated below iff the Muse path was asked for
+    }
+    if (m.wanted && ctx_seen > 0 && m.ctx_error.empty()) {
+        // CTX-2/CTX-6: the TEXT rule for the declared bound, before the parser's std::stoi can read a numeric
+        // prefix ("4096x"), choke on an empty value or throw a nameless out_of_range - and before it processes
+        // a SECOND occurrence, which is a bound nobody agreed on, so repetition is refused outright rather than
+        // last-value-wins. Whole positive decimals only; the window and ceiling proper are checked below, where
+        // the file's metadata is in hand; -1 is refused here as malformed, which is what it is to a key count.
+        // Checked after the walk so --muse-greedy may be typed either side of --ctx.
+        if (ctx_seen > 1) {
+            m.ctx_error = "given " + std::to_string(ctx_seen) + " times: this path reads one --ctx bound and refuses"
+                            " to guess which occurrence you meant";
+        } else if (last_ctx.empty()) {
+            m.ctx_error = "names no value: --ctx on this path takes a whole positive decimal";
+        } else {
+            bool digits = true;
+            for (char ch : last_ctx) if (ch < '0' || ch > '9') digits = false;
+            if (!digits)
+                m.ctx_error = "'" + last_ctx + "' is not a sequence bound: --ctx on this path takes a whole positive"
+                                " decimal - digits only, no sign, no suffix";
+            else if (std::strtoll(last_ctx.c_str(), nullptr, 10) > (long long) 2147483647)
+                m.ctx_error = "'" + last_ctx + "' is too large to read as a number of keys; --ctx on this path reaches at"
+                                " most " + std::to_string(g9::MUSE_SEQ_CAP_MAX);
+        }
     }
     if (!n_given) return m;   // no count given: the parser's own default applies and the Muse path bounds it below
     long long n = 0;
@@ -154,24 +183,30 @@ static std::string utf8_replaced(const std::string & s) {
 static int run(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] ...\n"
-                        "       g9-gen MODEL.gguf --muse-greedy [-p PROMPT | -f FILE] [-n 1..%d]\n"
+                        "       g9-gen MODEL.gguf --muse-greedy [-p PROMPT | -f FILE] [-n 1..%d] [--ctx N]\n"
                         "         experimental muse-glimmer generation: the prompt is raw text (no chat template), the\n"
                         "         run is greedy over the retained KV cache, text comes from the vocabulary alone, the\n"
                         "         completion goes to stdout and every statement to stderr, and no file is written.\n"
+                        "         --ctx above the file's window opts into the bounded long-context route (window per\n"
+                        "         query on sliding layers, KV + prefill logits validated before allocation).\n"
                         "         G9_DUMP_IDS=1 prints the prompt token ids; G9_MUSE_DEBUG=1 adds the generated ids.\n",
                 MUSE_GEN_MAX);
         return 1;
     }
     const MuseRequest mr = muse_scan(argc, argv);
-    if (mr.wanted && (!mr.missing_value.empty() || !mr.count_error.empty())) {   // refused before the parser reads them
+    if (mr.wanted && (!mr.missing_value.empty() || !mr.count_error.empty() || !mr.ctx_error.empty())) {
+        // refused before the parser reads them
         if (!mr.missing_value.empty())
             fprintf(stderr, "g9-gen: --muse-greedy: %s names a value and the arguments end there\n", mr.missing_value.c_str());
         if (!mr.count_error.empty()) fprintf(stderr, "g9-gen: --muse-greedy: -n %s\n", mr.count_error.c_str());
+        if (!mr.ctx_error.empty()) fprintf(stderr, "g9-gen: --muse-greedy: --ctx %s\n", mr.ctx_error.c_str());
         return 1;
     }
     std::string prompt = "The capital of France is";
     bool chat = false, think = true, show = false;
     int n_gen = 128, n_ctx = 4096, mtp_d = -1;   // -1: not given (the head file's depth, else off); -2: --mtp auto
+    bool ctx_given = false;   // CTX-1: --ctx is refused by other Muse paths and validated as a bound by this one
+    std::string ctx_text;     // CTX-2: the raw --ctx text; the Muse path validates the TEXT before any parse sees it
     bool check_n = false, check_pf_ = false;
     float mtp_gap = -1;
     int draft_vocab = -1;
@@ -205,7 +240,7 @@ static int run(int argc, char ** argv) {
         else if (a == "--kv") kv_q8 = next() == "q8_0";            // KV cache type: f16 (default) or q8_0   // bench: start at KV depth N (zero rows), tg at depth
         else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF; "none": no auto-pickup (mtp_head.h)            // forward_n / commit vs decode(), logits bit for bit
         else if (a == "--dflash") dflash = next();   // Qwen4, greedy: drafts from a DFlash2 GGUF
-        else if (a == "--ctx") n_ctx = std::stoi(next());
+        else if (a == "--ctx") { n_ctx = std::stoi(next()); ctx_given = true; }
         else if (a == "--image") image = next();     // with --mmproj: the prompt is a user turn with this image before it
         else if (a == "--mmproj") mmproj = next();
         else if (a == "--batch") batch = std::stoi(next());
@@ -235,6 +270,25 @@ static int run(int argc, char ** argv) {
             fprintf(stderr, "g9-gen: --muse-greedy generates 1..%d tokens (-n %d given)\n", MUSE_GEN_MAX, n_gen);
             return 1;
         }
+        // CTX-1/CTX-2: --ctx on this path is the declared sequence bound, not the other engines' runtime knob. Its
+        // TEXT was already guarded before the parser (whole positive decimals, overflow named). Here the file's own
+        // numbers finish the check: the bound must name more than the window (below it there is nothing to extend,
+        // and this path refuses to pretend a bound was honored when the window already applied) and stay inside the
+        // route's ceiling - the smaller of the built MUSE_SEQ_CAP_MAX and this file's trained context. Un-given, the
+        // accepted route stands: muse_greedy sizes seq_cap 0 and prompt + count must fit the window, as measured.
+        int muse_seq_cap = 0;
+        if (ctx_given) {
+            const long long win = mc.muse.n_swa > 0 ? mc.muse.n_swa : mc.muse.n_ctx_train;
+            const long long ceiling = g9::muse_seq_ceiling(mc.muse);
+            if ((long long) n_ctx <= win || (long long) n_ctx > ceiling) {
+                fprintf(stderr, "g9-gen: --muse-greedy --ctx %d: on this path --ctx declares a sequence bound: it must"
+                                " be above this file's window (%lld keys) and at most %lld (the smaller of the route's"
+                                " %d-key ceiling and this file's trained context); ask for nothing to keep the accepted"
+                                " window-bound run\n", n_ctx, win, ceiling, g9::MUSE_SEQ_CAP_MAX);
+                return 1;
+            }
+            muse_seq_cap = n_ctx;
+        }
         Text tx(argv[1]);
         const std::vector<int32_t> toks = tx.tokenize(prompt, true, true);
         if (toks.empty()) { fprintf(stderr, "g9-gen: --muse-greedy got a prompt that tokenizes to nothing\n"); return 1; }
@@ -244,7 +298,7 @@ static int run(int argc, char ** argv) {
             fprintf(stderr, "\n");
         }
         try {
-            const MuseGenResult g = muse_greedy(argv[1], toks, n_gen, [&tx](int32_t t) { return tx.is_eog(t); });
+            const MuseGenResult g = muse_greedy(argv[1], toks, n_gen, [&tx](int32_t t) { return tx.is_eog(t); }, muse_seq_cap);
             std::string text;   // the fed ids only: neither the end-of-text id nor the pending prediction is ever printed
             for (const int32_t t : g.ids) text += tx.piece(t);
             text = utf8_replaced(text);

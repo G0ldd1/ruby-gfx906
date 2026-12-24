@@ -45,8 +45,12 @@ public:
     void set_stream(hipStream_t s);   // the old one must be idle
     // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over an f16 KV cache (key row stride
     // n_head_kv * hd halves): ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
+    // win 0 (the default, and every caller except the Muse sliding blocks): plain causal, exactly as every accepted
+    // route ran. win > 0: a query at position q additionally drops keys before q - win + 1, the published sliding
+    // rule (a window of W keeps W keys including the query's own). A query inside its first window has boundary 0:
+    // the same keys, in the same order, summed the same way - bit-identical, not merely equal.
     void attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
-              int n_head, int n_head_kv, int hd, float scale);
+              int n_head, int n_head_kv, int hd, float scale, int win = 0);
     double dq_ms = 0, mm_ms = 0;   // G9_GEMM_PROF=1: per-phase times (synchronising; turns the overlap off)
 private:
     struct Grp {

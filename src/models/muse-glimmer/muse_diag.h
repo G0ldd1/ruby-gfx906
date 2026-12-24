@@ -53,6 +53,31 @@ struct DiagMatrix {
 // verified model, so a file of another depth must be refused rather than silently run shorter and reported as logits.
 const int MUSE_BLOCKS_FULL = 52;
 
+// The outer bound on a run's declared sequence limit (CTX-1): a caller may ask for a bound above the file's window
+// only up to this number - and only up to the file's own trained context when THAT is smaller, which muse_check_bound
+// in muse_diag.hip enforces at BOTH shared entry paths (muse_check_prompt, so the handle's run and muse_greedy, and
+// the diagnostic ladder directly: library calls included, prefill-only runs included) before any upload or sizing.
+// It bounds the ASK, not the allocation - what an ask actually sizes is muse_seq_bytes / scratch_bytes_for, and
+// whether that fits the card is answered by muse_check_room inside MuseModel::run and muse_diagnostic BEFORE
+// anything is allocated. Two steps of the pinned file's own 2048 window: a bounded extension, not a leap to some
+// other model's 32K or 512K.
+const int MUSE_SEQ_CAP_MAX = 4096;
+
+struct MuseConfig;   // config.h: the free ceiling helper below reads its trained-context field; no include here (pimpl header)
+
+// The one ceiling a declared bound may reach: min(MUSE_SEQ_CAP_MAX, the file's trained context when stated).
+// The library enforces it at both shared entry paths; every tool that refuses --ctx on its own asks THE SAME number.
+long long muse_seq_ceiling(const MuseConfig & c);
+
+// CTX-4: run the window clamp's numerical proof through the actual attention path (Gemm::attn plus its softmax
+// kernel, the same call a Muse block makes) on synthetic exact inputs, and refuse non-numeric failure loudly:
+// zero-value keys make every visible score zero, so each value row's one-hot marker must read back in its own
+// dimension as exactly that key's uniform share, and a key dropped by the clamp or by causality must read back as
+// exact 0.0f. Writes DIR/muse_attn_edge.tsv (one row per assertion) and throws naming the first failed assertion
+// when any check fails. The window it proves is the FILE's: it opens `model_path` for metadata only, uploads no
+// weights, and its exact shares are written for the file's 2048-key window.
+void muse_attn_edge_check(const std::string & model_path, const std::string & out_dir);
+
 struct DiagReport {
     int device_index = -1;
     std::string device_name, device_bdf, device_arch, device_target, matrix_units;
@@ -153,9 +178,13 @@ struct DiagReport {
 // position sum past an integer, is refused before the KV is sized or a byte is allocated. The pass reports through
 // the `decode_*` fields; its rows carry a `-dec` (last step), `-dec1` (first step, only when the count exceeds one)
 // or `-dec<k>` (middle steps, rows recorded, values not written) name suffix, so the prefill tables above it are
-// untouched: two passes, one table, no ambiguous row name and no overwritten stage file.
+// untouched: two passes, one table, no ambiguous row name and no overwritten stage file. `seq_cap` (the bounded
+// long-context step) raises only the key-count bound of a run that explicitly asks for it: 0 is the file's own
+// window and every accepted comparison was written that way; a non-zero bound never raises the window itself -
+// blocks inside one window mask as always, and past it the sliding blocks clamp per query to the window while the
+// full-attention blocks read the whole prefix. A clamped block states the clamp in its own row text.
 DiagReport muse_diagnostic(const std::string & model_path, const std::vector<int32_t> & tokens,
-                           const std::string & out_dir, int n_blocks = 1, int decode_count = 0);
+                           const std::string & out_dir, int n_blocks = 1, int decode_count = 0, int seq_cap = 0);
 
 // What the readable generation path leaves behind: the ids it FED, in order - which is exactly the completion, since
 // step 1 feeds the prefill's own top-1 and every later step feeds the previous step's - and the statements a caller
@@ -185,6 +214,12 @@ struct MuseGenResult {
 struct MuseRunReq {
     std::vector<int32_t> ids;
     int max_steps = 1;
+    // The run's declared sequence bound in keys (CTX-1): 0 is every route accepted so far - prompt + steps must fit
+    // in the file's window, refused before anything is sized. Non-zero asks the bounded long-context step: the bound
+    // must be at least the file's window, prompt + steps must fit inside it, the retained KV is sized to it, and the
+    // sliding blocks then read each query's last window keys while the full-attention blocks read the whole prefix.
+    // The window itself is never raised: it is the file's number, and this bound only lets reads pass it masked.
+    int seq_cap = 0;
     std::function<bool(int32_t)> stop_at;
     std::function<bool(int32_t)> on_token;
 };
@@ -229,11 +264,22 @@ public:
     MuseRun run(const MuseRunReq & req);
 
     // What the loaded file says about a run's bounds: prompt ids + steps must fit in `window()` (the file's own
-    // sliding window - the single-window cap the refusals state), and no id at or above `n_vocab()` is accepted.
+    // sliding window - the single-window cap the refusals state) unless the run declares a larger `seq_cap`, which
+    // is bounded by its caller and only lets the masked sliding reads pass the window; and no id at or above
+    // `n_vocab()` is accepted.
     int window() const;
+    // What the loaded file allows as a declared sequence bound: muse_seq_ceiling of its own config - the built
+    // MUSE_SEQ_CAP_MAX, or the file's trained context when that is smaller. MuseEngine and the CLIs ask for it so
+    // the refusal they print before loading is the refusal the library would give after.
+    long long seq_ceiling() const;
     int n_vocab() const;
     int n_embd() const;
     int n_blocks() const;
+    // The bytes one run of `rows` rows will size before its first block runs: the per-layer retained KV (every
+    // layer's K and V, f16, `rows` rows) plus the logits head's device scratch for a full-rows prefill (pre-cap and
+    // capped fp32). A caller validating a declared seq_cap asks THIS question before the model sizes any of it;
+    // the answer is arithmetic the run itself would do, not an estimate.
+    long long scratch_bytes_for(int rows) const;
     const std::string & device_line() const;   // which device a run of this handle executes on
     const std::string & pattern() const;       // the file's block classes, counted, as muse_diagnostic states them
 
@@ -259,6 +305,6 @@ private:
 // the prompt rows plus the steps run, the same claim the diagnostic checks. Throws with the diagnostic's messages
 // on any refusal or device error; a throw frees the stream and every buffer through the same guards.
 MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int32_t> & prompt,
-                          int max_steps, const std::function<bool(int32_t)> & stop_at);
+                          int max_steps, const std::function<bool(int32_t)> & stop_at, int seq_cap = 0);
 
 } // namespace g9

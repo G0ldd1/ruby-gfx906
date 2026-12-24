@@ -493,8 +493,244 @@ static bool is_cached_step_row(const std::string & name) {
     return true;
 }
 
+// The device bytes a run sizes at its peak, computed with the same arithmetic the allocators use, BEFORE a byte of it
+// is asked for. Two extents grow with the ask, and they grow differently: the retained KV is laid out exactly as
+// MuseKvCache does (every layer, K and V, f16, `kv_rows` deep - see MuseKvCache::init and ::bytes) and lives the whole
+// run, while the logits head's device scratch (pre-cap and capped fp32, one row per position) is allocated for the
+// longest single head call - a prefill of `prefill_rows` rows - and is at its peak ON TOP of the whole KV. The peak
+// is therefore at least KV(kv_rows) + 2*prefill_rows*n_vocab*4 - an at-least, not the peak: what the card ALSO holds
+// (live attention scratch budgeted by G9_ATTN_PF_MB, hidden and per-block chain buffers, FFN scratch, the GEMM
+// workspace, the HIP context) is not modelled here, and muse_check_room stands in for it with a fixed headroom.
+// For `kv_rows` 0 the KV term is zero: a run that sizes no cache is still asked about the buffers it does size.
+// This bounded increment deliberately keeps the full [T][V] logits and their finite scan on every route, numerical
+// or not. Cutting a generation run's head to its last row only (one row per call instead of T) is the next scaling
+// task before this route is pushed past 32K rows: it moves where a non-finite logit aborts a run from any position
+// to the last row only, which is a decision, not a detail, so it is not taken silently here.
+static long long muse_seq_bytes(const MuseConfig & c, long long kv_rows, long long prefill_rows) {
+    const long long kv = (long long) c.n_layer * 2LL * kv_rows * (long long) c.kv_dim() * (long long) sizeof(__half);
+    const long long lg = 2LL * prefill_rows * (long long) c.n_vocab * 4LL;
+    return kv + lg;
+}
+
+// The fixed stand-in for what muse_seq_bytes does not model - and labeled as what it is: an ESTIMATE, not a
+// measured margin. The one observation behind its size: the pinned Q4_K route showed a device footprint of
+// 19,046,084,608 bytes during a SHORT generation run - neither a 2,048-row prefill measurement nor a measured
+// peak, and no full-prefill run has been measured at all. The stand-in is sized generously above the unmodelled
+// part on that one sample, on purpose. It makes the check approve an ask whose true peak could still be tight
+// and refuse one where even the lower bound plus the headroom cannot fit; the allocation itself remains the
+// final authority either way.
+static const long long MUSE_ROOM_HEADROOM_B = 8LL * 1024 * 1024 * 1024;
+
+// Ask the card, once, before a run sizes its buffers: what it reports free against the lower bound of what this
+// ask would size, plus the headroom. Both callers get here after the weights are up and BEFORE the run's first
+// big device allocation (CTX-6): the reading is the honest one, and a refusal leaves nothing on the card.
+// When the card does not answer the question: an ask inside the file's window proceeds as it always has (the
+// allocation itself refuses), and an ask PAST the window is refused - a route that extends how far attention
+// reaches does not run on a card nobody checked.
+static void muse_check_room(const MuseConfig & c, long long kv_rows, long long prefill_rows, const char * who) {
+    const bool extended = kv_rows > (long long) c.n_swa || prefill_rows > (long long) c.n_swa;
+    size_t free_b = 0, total_b = 0;
+    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) {
+        if (extended)
+            throw std::runtime_error(std::string("muse-diag: ") + who + " asks past this file's window of " +
+                                     std::to_string(c.n_swa) + " rows and the card would not answer the free-memory"
+                                     " question; refused before allocating");
+        return;
+    }
+    const long long lower = muse_seq_bytes(c, kv_rows, prefill_rows);
+    const long long need = lower + MUSE_ROOM_HEADROOM_B;
+    if (need > (long long) free_b)
+        throw std::runtime_error(std::string("muse-diag: ") + who + " would size AT LEAST " + std::to_string(need) +
+                                 " bytes: a lower bound of " + std::to_string(lower) + " (retained KV " +
+                                 std::to_string(kv_rows) + " rows + full-prefill logits " + std::to_string(prefill_rows) +
+                                 " rows, without the live attention/hidden/FFN/GEMM scratch) plus " +
+                                 std::to_string(MUSE_ROOM_HEADROOM_B) + " headroom for them; the card reports " +
+                                 std::to_string(free_b) + " bytes free; refused before allocating");
+}
+
+// The one ceiling a declared bound may reach: the smaller of the built MUSE_SEQ_CAP_MAX and the file's own trained
+// context when that is stated and smaller. Exported so the MuseEngine startup line and the CLI Muse branches check
+// the SAME number the library enforces - CTX-2 asked for one rule, not three that happen to agree.
+long long muse_seq_ceiling(const MuseConfig & c) {
+    const long long built = MUSE_SEQ_CAP_MAX;
+    const long long trained = c.n_ctx_train > 0 ? (long long) c.n_ctx_train : built;
+    return trained < built ? trained : built;
+}
+
+// The one ceiling rule for a declared sequence bound, asked at every entry point that accepts one: the diagnostic
+// ladder directly, and muse_check_prompt (so the handle's run and muse_greedy both pass through it) - before any
+// upload and before the KV is sized. A bound must be positive or absent: zero is not a value but the internal
+// default that keeps the run on the file's own window, which is every accepted comparison. It may not pass
+// muse_seq_ceiling (built ceiling vs the file's trained context, whichever is smaller), and it never sits below the
+// window it extends. Tools guard their own text earlier; the library is the ceiling, so a library caller gets it too.
+static void muse_check_bound(const MuseConfig & c, int seq_cap) {
+    if (seq_cap < 0)
+        throw std::runtime_error("muse-diag: a declared bound of " + std::to_string(seq_cap) +
+                                 " is not a key count; a bound is a positive number of keys or absent (0)");
+    if (seq_cap == 0) {
+        // CTX-6: absent is not unchecked. The run's EFFECTIVE bound is then the file's own window - attention
+        // reads that far whatever any caller typed - so the window itself must sit inside the ceiling. A file
+        // whose window passes the built bound, or its own trained context when that is smaller, leaves the
+        // verified envelope with or without a declared bound; the route refuses the file rather than run it
+        // outside what was measured, at either entry, before any upload or sizing.
+        const long long win = c.n_swa > 0 ? (long long) c.n_swa : (long long) c.n_ctx_train;
+        const long long ceiling = muse_seq_ceiling(c);
+        if (win > ceiling)
+            throw std::runtime_error("muse-diag: this file's window of " + std::to_string(win) + " keys is above"
+                                     " the bound this route answers (" + std::to_string(ceiling) + ": the smaller"
+                                     " of the built ceiling " + std::to_string((long long) MUSE_SEQ_CAP_MAX) +
+                                     " and this file's trained context " + std::to_string(c.n_ctx_train) +
+                                     "); an un-declared run still reads to the window, so the route refuses the"
+                                     " file rather than run outside its verified envelope");
+        return;
+    }
+    const long long ceiling = muse_seq_ceiling(c);
+    if ((long long) seq_cap > ceiling)
+        throw std::runtime_error("muse-diag: a declared bound of " + std::to_string(seq_cap) + " keys is above this"
+                                 " route's ceiling of " + std::to_string(ceiling) + " (the smaller of the built"
+                                 " ceiling " + std::to_string((long long) MUSE_SEQ_CAP_MAX) + " and this file's trained"
+                                 " context " + std::to_string(c.n_ctx_train) + "); refused before any upload or sizing");
+    if (c.n_swa > 0 && (long long) seq_cap < (long long) c.n_swa)
+        throw std::runtime_error("muse-diag: a declared bound of " + std::to_string(seq_cap) +
+                                 " keys is below this file's window of " + std::to_string(c.n_swa) +
+                                 "; the bound extends how far reads may reach, it never shortens the window");
+}
+
+// CTX-4: the numerical proof of the window clamp, run through the ACTUAL attention path (Gemm::attn and the
+// k_attn_softmax kernel a Muse block calls), so a mask error is discriminated by values and not by what any stage
+// row says about itself. The inputs are synthetic and exact: every key is zero, so every visible score is exactly
+// zero and the softmax over the VISIBLE keys is uniform - 1/visible each. A value row carrying a one-hot marker at a
+// distinct dimension then reads back in that dimension as exactly that key's share, and a key dropped by the clamp
+// or by causality contributes EXACTLY 0.0f - the accumulation of zero terms - so exclusion is proven by an exact
+// equality and inclusion by the value matching the marked share. Positions start at 3: the clamp is arithmetic on
+// absolute positions, and assuming row 0 is position 0 is exactly the error this probe exists to catch (query row r
+// answers position pbase + r; key row j sits at position j - what a decode's nt=1, pbase=P call already means).
+// Two calls put the same numbers through the two shapes a block reads with: win = the file's window (a sliding
+// block's clamp) and win = 0 (the plain causal path a full-attention block takes). Window positions on the pinned
+// file: key 0 is visible at query position 2047 and excluded at 2048 (where key 1 is the new first visible key),
+// in both calls; the full call retains key 0 at 2048; the key at position 2049 is future to 2048 and reads as
+// exact zero there and as its share at 2049. Shares whose denominators are 2048 or 4 are exact f32 values, so they
+// are checked to equality; the 2049/2050-denominator shares are checked with a tiny relative tolerance.
+void muse_attn_edge_check(const std::string & model_path, const std::string & out_dir) {
+    GGUFFile f;
+    f.open(model_path);
+    const ModelConfig mc = load_config(f);
+    const MuseConfig & c = mc.muse;
+    const int window = c.n_swa;
+    if (window < 1)
+        throw std::runtime_error("muse-diag: the edge probe wants a file that configures a sliding window; this one"
+                                 " declares none, so every block is full attention and there is no clamp to prove");
+    if (window != 2048)   // the probe's exact shares are written for the file's 2048-key window; anything else is
+        throw std::runtime_error("muse-diag: the edge probe's exact shares are written for the file's 2048-key window;"
+                                 " this file declares " + std::to_string(window) + " - the probe must be widened deliberately");
+    hipStream_t st = nullptr;
+    ck(hipStreamCreate(&st), "edge stream");
+    // The guard is declared BEFORE the Gemm and outlives it: the stream must be alive when Gemm's destructor runs.
+    struct StreamGuard {
+        hipStream_t s;
+        ~StreamGuard() { if (s) hipStreamDestroy(s); }
+    } sg{st};
+    Gemm gemm(st);
+    const int HD = c.head_dim > 0 ? c.head_dim : 128, NH = 1, NKV = 1;
+    const int pbase = 3;                       // a nonzero query offset; see the note above
+    // CTX-5: keys and queries are different extents. Gemm::attn sizes its score and probability tiles with
+    // nk = pbase + (last query's nt index + 1) - every query-tile gemm reads key rows 0 .. pbase+nt-1 at FULL
+    // width, and causality plus the window are applied afterwards, by softmax writing exact zeros outside
+    // [lo, nv). So a query at position q READS key row q whatever the mask says, and the allocation must cover
+    // it. Keys therefore span rows 0 .. window+1 (nk = window + 2 = 2050 rows, the last one existing to be
+    // future to every checked query), and the queries are the nq = window + 2 - pbase = 2047 rows at offset
+    // pbase: their positions run pbase .. pbase + nq - 1 = window + 1 = 2049. Last query row index 2046; last
+    // key row read pbase + nq - 1 = 2049 = the last allocated row; the largest read extent pbase + nq = 2050
+    // = the allocation, exactly. An nt that ran to window+2 with this pbase would have attn read rows 2050 to
+    // 2052 - three rows past any allocation - which is the bug this comment used to be the code for.
+    const int nk = window + 2;                 // key/V rows 0 .. window+1, as above
+    const int nq = window + 2 - pbase;         // submitted queries at positions pbase .. window+1; pbase + nq = nk
+    DevBuf q, kc, vc, aoA, aoB;
+    q.alloc((size_t) nq * NH * HD * sizeof(float));
+    kc.alloc((size_t) nk * NKV * HD * sizeof(__half));
+    vc.alloc((size_t) nk * NKV * HD * sizeof(__half));
+    aoA.alloc((size_t) nq * NH * HD * sizeof(float));
+    aoB.alloc((size_t) nq * NH * HD * sizeof(float));
+    std::vector<float> hq((size_t) nq * NH * HD, 0.5f);                        // nonzero queries: scores are zero because the keys are
+    std::vector<__half> hk((size_t) nk * NKV * HD, __float2half(0.0f));        // every key zero: every visible score is exactly 0
+    std::vector<__half> hv((size_t) nk * NKV * HD, __float2half(0.0f));
+    const size_t vrow = (size_t) NKV * HD;
+    hv[0 * vrow + 0] = __float2half(1024.0f);                                  // key 0 marker: dimension 0
+    hv[1 * vrow + 1] = __float2half(512.0f);                                   // key 1 marker: dimension 1
+    hv[(size_t) (window + 1) * vrow + 2] = __float2half(256.0f);               // the position-window+1 key: dimension 2
+    ck(hipMemcpyAsync(q.as<float>(), hq.data(), hq.size() * sizeof(float), hipMemcpyHostToDevice, st), "edge q upload");
+    ck(hipMemcpyAsync(kc.as<__half>(), hk.data(), hk.size() * sizeof(__half), hipMemcpyHostToDevice, st), "edge k upload");
+    ck(hipMemcpyAsync(vc.as<__half>(), hv.data(), hv.size() * sizeof(__half), hipMemcpyHostToDevice, st), "edge v upload");
+    gemm.attn(q.as<float>(), kc.p, vc.p, nullptr, aoA.as<float>(), nq, pbase, NH, NKV, HD, 1.0f, window);
+    ck(hipStreamSynchronize(st), "edge attn sliding");
+    gemm.attn(q.as<float>(), kc.p, vc.p, nullptr, aoB.as<float>(), nq, pbase, NH, NKV, HD, 1.0f, 0);
+    ck(hipStreamSynchronize(st), "edge attn full");
+    std::vector<float> a((size_t) nq * NH * HD), b((size_t) nq * NH * HD);
+    ck(hipMemcpyAsync(a.data(), aoA.p, a.size() * sizeof(float), hipMemcpyDeviceToHost, st), "edge read sliding");
+    ck(hipMemcpyAsync(b.data(), aoB.p, b.size() * sizeof(float), hipMemcpyDeviceToHost, st), "edge read full");
+    ck(hipStreamSynchronize(st), "edge read sync");
+    const auto ov = [&](const std::vector<float> & o, int row, int dim) { return o[(size_t) row * NH * HD + dim]; };
+    const int r0 = 0, r_w_1 = window - 1 - pbase, r_w = window - pbase, r_w1 = window + 1 - pbase;   // positions w-1, w, w+1
+    // mode, query row, dim, expected, exact-zero expectation - each line states one fact about which keys contributed.
+    // The expected value MODELS the kernel's fp16 probability rounding (CTX-5.2): softmax stores each probability
+    // as __float2half(1/nv) - exact when nv is a power of two, rounded otherwise - and the marked output is that
+    // stored probability times the f16 marker, all other V entries zero. Every visible score is exactly 0, so
+    // nv = min(nv, win) visible keys share uniformly: rows at positions window-1, window and window+1 see 2048
+    // keys sliding (the boundary lifts to keep the window), and full mode sees position+1 keys - 2049 and 2050.
+    // The 1e-4 relative check is slack for accumulation order, not for the rounding, which is computed exactly.
+    struct EdgeCase { const char * what; const char * mode; int row; int dim; int denom; double marker; bool exact_zero; };
+    const std::vector<EdgeCase> cases = {
+        {"key0 contributes at row0",                 "sliding", r0,   0, 4,    1024.0, false},
+        {"key1 contributes at row0",                 "sliding", r0,   1, 4,     512.0, false},
+        {"key0 contributes at q=window-1",           "sliding", r_w_1, 0, 2048, 1024.0, false},
+        {"key1 contributes at q=window-1",           "sliding", r_w_1, 1, 2048,  512.0, false},
+        {"key0 EXCLUDED at q=window",                "sliding", r_w,  0, 0,        0.0, true},
+        {"key1 included as new first key at q=window", "sliding", r_w, 1, 2048,  512.0, false},
+        {"future key excluded at q=window",          "sliding", r_w,  2, 0,        0.0, true},
+        {"key0 excluded one step further",           "sliding", r_w1, 0, 0,        0.0, true},
+        {"key1 excluded one step further",           "sliding", r_w1, 1, 0,        0.0, true},
+        {"the future key is visible at its own q",   "sliding", r_w1, 2, 2048,  256.0, false},
+        {"full mode matches inside the first window", "full",    r_w_1, 0, 2048, 1024.0, false},
+        {"key0 RETAINED at q=window in full mode",   "full",    r_w,  0, 2049, 1024.0, false},
+        {"key1 kept at its share in full mode",      "full",    r_w,  1, 2049,  512.0, false},
+        {"full mode still masks the future",         "full",    r_w,  2, 0,        0.0, true},
+        {"full mode keeps every earlier key at q=window+1", "full", r_w1, 0, 2050, 1024.0, false},
+    };
+    FILE * tsv = fopen((out_dir + "/muse_attn_edge.tsv").c_str(), "wb");
+    if (!tsv) throw std::runtime_error("muse-diag: the edge probe could not write " + out_dir + "/muse_attn_edge.tsv");
+    std::string table = "mode\tquery_row\tquery_position\tdim\texpected\tmeasured\tabs_error\tcheck\n";
+    int fails = 0;
+    std::string first_failure;
+    for (const EdgeCase & e : cases) {
+        const std::vector<float> & o = e.mode == std::string("sliding") ? a : b;
+        const float got = ov(o, e.row, e.dim);
+        const double expect = e.exact_zero ? 0.0 : (double) __float2half(1.0f / (float) e.denom) * e.marker;
+        const bool ok = e.exact_zero ? (got == 0.0f)
+                                     : (std::abs((double) got - expect) <= std::abs(expect) * 1e-4);
+        table += std::string(e.mode) + '\t' + std::to_string(e.row) + '\t' + std::to_string(pbase + e.row) + '\t' +
+                 std::to_string(e.dim) + '\t' + std::to_string(expect) + '\t' + std::to_string(got) + '\t' +
+                 std::to_string(std::abs((double) got - expect)) + '\t' + (ok ? "PASS" : "FAIL") + '\n';
+        if (!ok) {
+            ++fails;
+            if (first_failure.empty())
+                first_failure = std::string(e.what) + " [" + e.mode + " q_pos " + std::to_string(pbase + e.row) +
+                                " dim " + std::to_string(e.dim) + "]: expected " + std::to_string(expect) +
+                                ", measured " + std::to_string(got);
+        }
+    }
+    const size_t written = fwrite(table.data(), 1, table.size(), tsv);
+    fclose(tsv);
+    if (written != table.size())
+        throw std::runtime_error("muse-diag: the edge probe's table could not be written completely");
+    fprintf(stderr, "muse-attn-edge: %zu checks through Gemm::attn at window %d, pbase %d, %d key rows, %d queries - %s\n",
+            cases.size(), window, pbase, nk, nq, fails == 0 ? "all passed" : "FAILED");
+    if (fails != 0)
+        throw std::runtime_error("muse-diag: the attention edge probe failed " + std::to_string(fails) + " of " +
+                                 std::to_string(cases.size()) + " checks; first failure: " + first_failure);
+}
+
 DiagReport muse_diagnostic(const std::string & model_path, const std::vector<int32_t> & tokens,
-                           const std::string & out_dir, int n_blocks, int decode_count) {
+                           const std::string & out_dir, int n_blocks, int decode_count, int seq_cap) {
     DiagReport R;
     if (tokens.empty()) throw std::runtime_error("muse-diag: no tokens to run");
     // Three routes exist and all three are named here, because a value in between would silently run a chain nobody
@@ -583,17 +819,20 @@ DiagReport muse_diagnostic(const std::string & model_path, const std::vector<int
     // and would stop the run at the block that first reads too many keys; checking it here turns an over-long request
     // into a refusal that names its own numbers before a single weight is uploaded. Exactly-window (sum == n_swa) is
     // accepted, matching b_validate's `>`; one past it is refused, not truncated and never wrapped.
-    if (decode_count > 0) {
+    muse_check_bound(c, seq_cap);   // sign, ceiling, trained-context and never-shortens rules: one rule, every entry
+    const long long run_bound = seq_cap > 0 ? (long long) seq_cap : (long long) c.n_swa;
+    {
         const long long total_keys = (long long) T + (long long) decode_count;
         if (total_keys > (long long) 2147483647)
             throw std::runtime_error("muse-diag: " + std::to_string(T) + " prompt tokens + " +
                                      std::to_string(decode_count) + " cached steps overflow a position count");
         const int n_windowed = c.n_swa_layers();
-        if (n_windowed > 0 && c.n_swa > 0 && total_keys > (long long) c.n_swa)
+        if (n_windowed > 0 && c.n_swa > 0 && total_keys > run_bound)
             throw std::runtime_error(std::string(muse_blk_gap_window) + ": the LAST step of this run would read " +
                                      std::to_string(total_keys) + " keys (prompt " + std::to_string(T) + " + " +
-                                     std::to_string(decode_count) + " steps) against a configured window of " +
-                                     std::to_string(c.n_swa) + "; the request is refused before the KV is sized");
+                                     std::to_string(decode_count) + " steps) against this run's bound of " +
+                                     std::to_string(run_bound) + " (window " + std::to_string(c.n_swa) +
+                                     "); the request is refused before the KV is sized");
     }
 
     DeviceCaps caps = device_caps();
@@ -694,6 +933,13 @@ DiagReport muse_diagnostic(const std::string & model_path, const std::vector<int
                                      "; the full-depth route cannot produce logits without it, and no block ran");
         }
     }
+
+    // CTX-6: the room question is asked BEFORE this route's first big device allocation - six T-sized buffers and
+    // the projection scratch below are exactly what a card that cannot hold the run should never see. The weights
+    // are host-side and loaded before this point, so the card's answer is still the honest one for the run ahead.
+    // The KV term is asked for when the route will retain one (decode_count > 0: prefill then greedy decode);
+    // with kv_rows 0 the check still covers both logits buffers the head will size on the prefill-only route too.
+    muse_check_room(c, decode_count > 0 ? (long long) T + (long long) decode_count : 0LL, T, "this measured run");
 
     // the buffer names carry what they hold, so a stage cannot silently read the wrong one: `x` is the raw embedding
     // rows and `embd_norm` is the unweighted norm output, which is also block 0's residual input
@@ -868,6 +1114,7 @@ DiagReport muse_diagnostic(const std::string & model_path, const std::vector<int
     // every attention row instead of the `per-call-scratch` text the accepted tables carry.
     MuseKvCache kv;
     const bool retain = decode_count > 0;   // already restricted to the full-depth route, and to a positive count
+    // (CTX-6: the room question this line used to ask moved to the top of the run, before the first allocation.)
     if (retain) {
         kv.init(n_blocks, (int) ((long long) T + (long long) decode_count), (int) KVD);
         R.kv_bytes = kv.bytes();
@@ -883,6 +1130,9 @@ DiagReport muse_diagnostic(const std::string & model_path, const std::vector<int
         // This pass is the prefix. It fills the cache it hands to the step that reads it, and its own names keep the
         // empty suffix, so its rows are the ones every accepted comparison already points at.
         bc.kv = retain ? &kv : nullptr;
+        // The bound THIS run declared: 0 keeps the accepted one-window refusal, non-zero is the sized bound the
+        // windowed blocks clamp to per query (b_validate and k_attn_softmax), stated in each clamped row's own text.
+        bc.seq_cap = seq_cap;
         DevBuf * out = &chain[flip];
         if (layer == 0) {
             muse_block_tail(bc, q, k, v, g, *hid, *out, &rep);
@@ -1042,6 +1292,7 @@ DiagReport muse_diagnostic(const std::string & model_path, const std::vector<int
                 bc.stage_suffix = sfx;
                 bc.in_name = dhid_name;
                 bc.kv = &kv;   // every row written before this step, at every layer; this block appends row dp
+                bc.seq_cap = seq_cap;
                 DevBuf dn, dq, dk, dv, dg;
                 DevBuf * out = &dchain[dflip];
                 muse_block_head(bc, *dhid, dn, dq, dk, dv, dg, &drep);
@@ -1184,7 +1435,7 @@ struct QuietMuseReporter : MuseStageReporter {
 // past the window the file configures. muse_greedy asks once, while the ask and the file are still cheap to read - so
 // a bad ask is refused without a model being uploaded - and `run` asks again of its own request, so no caller reaches a
 // device with a prompt that should not have been run. Same facts, same words, one place.
-static void muse_check_prompt(const MuseConfig & c, const std::vector<int32_t> & prompt, int max_steps) {
+static void muse_check_prompt(const MuseConfig & c, const std::vector<int32_t> & prompt, int max_steps, int seq_cap) {
     if (prompt.empty()) throw std::runtime_error("muse-diag: no tokens to run");
     if (max_steps < 1)
         throw std::runtime_error("muse-diag: the generation count is " + std::to_string(max_steps) +
@@ -1198,18 +1449,23 @@ static void muse_check_prompt(const MuseConfig & c, const std::vector<int32_t> &
         if (t < 0 || t >= c.n_vocab)
             throw std::runtime_error("muse-diag: token id " + std::to_string(t) + " is outside the vocabulary " +
                                      std::to_string(c.n_vocab));
-    // The same single-window bound, taken in long long and refused BEFORE the KV is sized, exactly as the measured
-    // pass refuses it: the LAST step's attention reads prompt-plus-count keys against the window the file configures.
+    // The bound the LAST step's read must satisfy, taken in long long and refused BEFORE the KV is sized, exactly as
+    // the accepted refusal was: the LAST step's attention reads prompt-plus-count keys. That bound is the window the
+    // file configures, or the larger bound this run declares through seq_cap - which only extends how far a masked
+    // sliding read may reach; it never shortens or replaces the window, and it must not be asked to.
     const long long total_keys = (long long) prompt.size() + (long long) max_steps;
     if (total_keys > (long long) 2147483647)
         throw std::runtime_error("muse-diag: " + std::to_string(prompt.size()) + " prompt tokens + " +
                                  std::to_string(max_steps) + " generated steps overflow a position count");
+    muse_check_bound(c, seq_cap);   // sign, ceiling, trained-context and never-shortens rules: one rule, every entry
+    const long long run_bound = seq_cap > 0 ? (long long) seq_cap : (long long) c.n_swa;
     const int n_windowed = c.n_swa_layers();
-    if (n_windowed > 0 && c.n_swa > 0 && total_keys > (long long) c.n_swa)
+    if (n_windowed > 0 && c.n_swa > 0 && total_keys > run_bound)
         throw std::runtime_error(std::string(muse_blk_gap_window) + ": the LAST step of this run would read " +
                                  std::to_string(total_keys) + " keys (prompt " + std::to_string(prompt.size()) + " + " +
-                                 std::to_string(max_steps) + " steps) against a configured window of " +
-                                 std::to_string(c.n_swa) + "; the request is refused before the KV is sized");
+                                 std::to_string(max_steps) + " steps) against this run's bound of " +
+                                 std::to_string(run_bound) + " (window " + std::to_string(c.n_swa) +
+                                 "); the request is refused before the KV is sized");
 }
 
 // What the file itself must state before this full-depth path will run on it: the pattern the route assumes, this
@@ -1319,9 +1575,21 @@ MuseModel::MuseModel(const std::string & model_path) : impl_(new Impl) {
 MuseModel::~MuseModel() = default;   // the members release themselves, in the order documented on Impl
 
 int MuseModel::window() const { const MuseConfig & c = impl_->mc.muse; return c.n_swa > 0 ? c.n_swa : c.n_ctx_train; }
+long long MuseModel::seq_ceiling() const { return muse_seq_ceiling(impl_->mc.muse); }
 int MuseModel::n_vocab() const { return impl_->mc.muse.n_vocab; }
 int MuseModel::n_embd() const { return impl_->mc.muse.n_embd; }
 int MuseModel::n_blocks() const { return impl_->mc.muse.n_layer; }
+
+// The handle's answer to the sizing question muse_seq_bytes asks: named here so a caller that must validate a
+// declared bound before it lets a run near the card can compute what that bound would size - the retained KV and
+// the full-rows prefill logits, the two extents that grow with the sequence - with the run's own arithmetic.
+long long MuseModel::scratch_bytes_for(int rows) const {
+    if (rows <= 0)
+        throw std::runtime_error("muse-diag: scratch_bytes_for asked about " + std::to_string(rows) + " rows");
+    // The sizing question with both extents at `rows`: the worst case for a sequence this long, where a single
+    // prefill fills the whole sequence's rows and its logits peak lands on top of the whole KV.
+    return muse_seq_bytes(impl_->mc.muse, rows, rows);
+}
 const std::string & MuseModel::device_line() const { return impl_->device_line; }
 const std::string & MuseModel::pattern() const { return impl_->pattern; }
 
@@ -1346,7 +1614,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     const hipStream_t st = I.stream.s;
     const MuseConfig & c = I.mc.muse;
     const TensorInfo & emb = *I.emb;
-    muse_check_prompt(c, prompt, max_steps);
+    muse_check_prompt(c, prompt, max_steps, req.seq_cap);
     const int T = (int) prompt.size(), E = c.n_embd;
     const int64_t QD = c.q_dim(), KVD = c.kv_dim();
     const int n_blocks = MUSE_BLOCKS_FULL;
@@ -1363,6 +1631,11 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     hbase.dtype = "f32";
     DiagStageReporter rep(r, no_dir, st, hbase);
     rep.save = [](const std::string &, int) { return false; };
+
+    // CTX-6: ask the card before this request's first big allocation, not after six T-sized buffers and the
+    // projection scratch are already on it. The KV term covers prompt + every step the run may consume, the
+    // logits term the full-prefill head call below; both before a byte of either is sized.
+    muse_check_room(c, (long long) T + (long long) max_steps, T, "this request");
 
     DevBuf x, embd_norm, q, k, v, g;
     x.alloc((size_t) T * E * 4);
@@ -1412,6 +1685,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     for (int i = 0; i < T; ++i) pos[(size_t) i] = i;
 
     MuseKvCache kv;
+    // (CTX-6: the room question this line used to ask moved to the top of the request, before the first allocation.)
     kv.init(n_blocks, (int) ((long long) T + (long long) max_steps), (int) KVD);
 
     DevBuf * hid = &embd_norm;
@@ -1423,6 +1697,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
         bc.suffix_stages = true;
         bc.in_name = hid_name;
         bc.kv = &kv;
+        bc.seq_cap = req.seq_cap;
         DevBuf * out = &chain[flip];
         if (layer == 0) {
             muse_block_tail(bc, q, k, v, g, *hid, *out, &quiet);
@@ -1493,6 +1768,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
             bc.suffix_stages = true;
             bc.in_name = dhid_name;
             bc.kv = &kv;
+            bc.seq_cap = req.seq_cap;
             DevBuf dn, dq, dk, dv, dg;
             DevBuf * out = &dchain[dflip];
             muse_block_head(bc, *dhid, dn, dq, dk, dv, dg, &quiet);
@@ -1553,7 +1829,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
 // releases on the way out, including on a throw. The arithmetic, the refusals and every statement below come from
 // MuseModel::run above - there is no second copy of any of them here.
 MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int32_t> & prompt,
-                          int max_steps, const std::function<bool(int32_t)> & stop_at) {
+                          int max_steps, const std::function<bool(int32_t)> & stop_at, int seq_cap) {
     MuseGenResult G;
     {
         GGUFFile f;
@@ -1561,13 +1837,14 @@ MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int3
         const ModelConfig mc = load_config(f);
         if (mc.arch != Arch::MUSE)
             throw std::runtime_error("muse-diag: " + f.arch() + " is not muse-glimmer; this generator has no other arch");
-        muse_check_prompt(mc.muse, prompt, max_steps);
+        muse_check_prompt(mc.muse, prompt, max_steps, seq_cap);
         muse_check_file(f, mc.muse, MUSE_BLOCKS_FULL);
     }
     MuseModel m(model_path);
     MuseRunReq q;
     q.ids = prompt;
     q.max_steps = max_steps;
+    q.seq_cap = seq_cap;
     q.stop_at = stop_at;
     const MuseRun R = m.run(q);
     G.ids = R.ids;

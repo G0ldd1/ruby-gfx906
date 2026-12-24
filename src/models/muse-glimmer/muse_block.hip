@@ -344,16 +344,20 @@ static void b_validate(const MuseBlockCtx & bc) {
         throw std::runtime_error(std::string(muse_blk_gap_position) + ": pbase " + std::to_string(bc.pbase));
     if ((size_t) bc.layer >= c.is_swa.size())
         throw std::runtime_error("muse-block: layer " + std::to_string(bc.layer) + " has no sliding-window pattern entry");
-    // What has to fit inside one window is the KEYS the block reads, not the tokens in this batch: a windowed block
-    // whose batch is one token and whose prefix is 4000 long is still past a 2048 window, and a windowed block past
-    // one window is not plain causal attention (the gap BL-53 names). Within one window the causal and causal-windowed
-    // masks select the same set of keys, which is what makes these comparisons possible without inventing a mask; past
-    // it, refuse. With pbase 0 this is exactly the batch-length test the accepted routes ran.
-    if (c.is_swa[bc.layer] && c.n_swa > 0 && (int64_t) bc.pbase + bc.T > (int64_t) c.n_swa)
-        throw std::runtime_error(std::string(muse_blk_gap_window) + ": keys " +
-                                 std::to_string((int64_t) bc.pbase + bc.T) + " (prefix " + std::to_string(bc.pbase) +
-                                 " + batch " + std::to_string(bc.T) + ") > window " + std::to_string(c.n_swa) +
-                                 " at block " + std::to_string(bc.layer));
+    // What has to be bounded is the KEYS the block reads, not the tokens in this batch: a windowed block whose batch
+    // is one token and whose prefix is 4000 long still reads past a 2048 window. Within one window the causal and
+    // causal-windowed masks select the same set of keys, so every route accepted before the window clamp existed ran
+    // the mask-free case exactly. Past one window the clamp is what makes the read meaningful, and it reaches only
+    // as far as the run declared through seq_cap - the bound its retained KV was sized for; with seq_cap 0 this is
+    // exactly the batch-length test the accepted routes ran.
+    if (c.is_swa[bc.layer] && c.n_swa > 0) {
+        const int64_t allowed = bc.seq_cap > 0 ? (int64_t) bc.seq_cap : (int64_t) c.n_swa;
+        if ((int64_t) bc.pbase + bc.T > allowed)
+            throw std::runtime_error(std::string(muse_blk_gap_window) + ": keys " +
+                                     std::to_string((int64_t) bc.pbase + bc.T) + " (prefix " + std::to_string(bc.pbase) +
+                                     " + batch " + std::to_string(bc.T) + ") > bound " + std::to_string(allowed) +
+                                     " (window " + std::to_string(c.n_swa) + ") at block " + std::to_string(bc.layer));
+    }
     if (c.is_rope(bc.layer)) {
         const int nrot = c.rope_dims > 0 ? c.rope_dims : c.head_dim;
         if (nrot != c.head_dim)
@@ -383,7 +387,7 @@ static float b_rope_base(const MuseConfig & c, int layer) {
 //
 // The window text follows the same rule: what must fit inside one window is the keys that were read, so the cached
 // route states the total rather than the batch length. Both are enforced by b_validate, not asserted here.
-static std::string b_mask_fact(const MuseConfig & c, int layer, int T, int pbase, bool cached) {
+static std::string b_mask_fact(const MuseConfig & c, int layer, int T, int pbase, bool cached, int seq_cap) {
     const bool swa = (size_t) layer < c.is_swa.size() && c.is_swa[layer];
     std::string s = "mask=causal";
     if (cached) {
@@ -394,9 +398,17 @@ static std::string b_mask_fact(const MuseConfig & c, int layer, int T, int pbase
     }
     if (!swa) return s + ",window_configured=0,reason=full-attention-block";
     s += ",window_configured=" + std::to_string(c.n_swa);
-    if (cached) {
-        s += ",window_applied=none-all-read-keys-inside-one-window,total_keys=" +
-             std::to_string((int64_t) pbase + T);
+    const int64_t keys = (int64_t) pbase + T;
+    if (seq_cap > 0 && keys > (int64_t) c.n_swa) {
+        // Past one window the clamp is real, and the row states it at the LAST query of this batch: that query is at
+        // position keys-1 and sees exactly window keys, from key keys-window on. This is the published rule BL-30
+        // pinned (the call containing position 2,048 gives sliding layers indices 1..2048 and full layers 0..2048),
+        // and it is what makes the edge and the first excluded key machine-readable from ruby_stages.tsv.
+        s += ",window_applied=left-clamp-per-query,total_keys=" + std::to_string(keys) +
+             ",visible_keys_at_last_query=" + std::to_string(c.n_swa) +
+             ",first_visible_key_at_last_query=" + std::to_string(keys - c.n_swa);
+    } else if (cached) {
+        s += ",window_applied=none-all-read-keys-inside-one-window,total_keys=" + std::to_string(keys);
     } else {
         s += ",window_applied=none-batch-fits-inside-one-window";
     }
@@ -479,7 +491,7 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     const bool rope_on = c.is_rope(bc.layer);
     const int nrot = rope_on ? (c.rope_dims > 0 ? c.rope_dims : c.head_dim) : 0;
     const std::string rope_fact = b_rope_fact(c, bc.layer, bc.rope_mode),
-                    mask_fact = b_mask_fact(c, bc.layer, T, bc.pbase, bc.kv != nullptr);
+                    mask_fact = b_mask_fact(c, bc.layer, T, bc.pbase, bc.kv != nullptr, bc.seq_cap);
     hipStream_t st = bc.st;
     // One block per 256 elements OF THE ARRAY BEING WALKED: an element-count-derived grid, never a
     // borrowed one, because the attention tail moves between QD-wide, E-wide and FF-wide arrays and a
@@ -598,8 +610,13 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     // (:100-101), so applying any other scale here would be a second, invented factor.
     DevBuf ao;
     ao.alloc((size_t) T * QD * 4);
+    // The window argument carries CTX-1's clamp: windowed blocks hand the kernel the file's window, so a query at
+    // position q reads keys max(0, q - window + 1) .. q; full-attention blocks hand 0 and read the whole prefix, as
+    // they always have. Every query inside its first window computes boundary 0 and takes exactly the loops the
+    // accepted runs took, so those bytes do not move - see k_attn_softmax (gemm.hip) for the same statement.
+    const bool swa_layer = (size_t) bc.layer < c.is_swa.size() && c.is_swa[bc.layer];
     bc.gemm->attn(q_rope, kc_r, vc_r, gate.as<float>(), ao.as<float>(), T, bc.pbase, NH, NKV,
-                  HD, 1.0f / sqrtf((float) HD));
+                  HD, 1.0f / sqrtf((float) HD), (swa_layer && c.n_swa > 0) ? c.n_swa : 0);
     b_ck(hipStreamSynchronize(st), "attention");
     // The op token ATTENTION is a LOCAL diagnostic label, not a member of the accepted operation
     // vocabulary: this engine runs no flash-attention kernel, so claiming FLASH_ATTN_EXT would describe a
