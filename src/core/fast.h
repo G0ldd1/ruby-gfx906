@@ -68,7 +68,8 @@ inline std::vector<FastSwitch> fast_switches() {
     return {{"G9_R3_MOE", "3"}, {"G9_R8_FUSE", "1"}, {"G9_R9_VER", "1"}, {"G9_R11_PACK", "1"}, {"G9_R12_DOWN", "1"},
             {"G9_R13_ATTN", "1"}, {"G9_R13_GDN", "1"}, {"G9_R17_COMMIT", "1"}, {"G9_R17_KV", "1"}, {"G9_R17_ATTN", "1"},
             {"G9_R19_CAP", "1"}, {"G9_R19_IC", "1"}, {"G9_R19_HEAD", "1"}, {"G9_R20_ATTN", "1"}, {"G9_R20_GDN", "1"},
-            {"G9_R22_SEG", "1"}, {"G9_R23_QGRID", "1"}, {"G9_R23_TAIL4", "1"}};
+            {"G9_R22_SEG", "1"}, {"G9_R23_QGRID", "1"}, {"G9_R23_TAIL4", "1"},
+            {"G9_MOE_DEV", "1"}};   // prompts: expert rows grouped on the card, 24K tokens in one run each: Q5 1261 -> 1546, Q4 1292 -> 1488 tok/s, same text
 }
 
 // Call before the first kernel and before the weights are loaded: the switches are read once. Returns what was turned on.
