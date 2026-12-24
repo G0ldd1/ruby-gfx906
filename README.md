@@ -25,11 +25,11 @@
 
 ---
 
-**Ruby 2.2.2** runs Qwen, [Muse Glimmer](docs/muse-glimmer.md) and Inkling GGUF files on AMD gfx906 cards, with experimental support for Flint and Clef-2. It ships as a Docker image with an
+**Ruby** runs Qwen, [Muse Glimmer](docs/muse-glimmer.md) and Inkling GGUF files on AMD gfx906 cards, with experimental support for Flint and Clef-2. It ships as a Docker image with an
 OpenAI-compatible server, an Anthropic endpoint and [Ruby-Harness](harness/README.md) for terminal use.
 
 On one MI50 32 GB at 150 W, Qwen4-35B-A3B writes chat text at **172 tok/s**, code at **233 tok/s** and edits at
-**349 tok/s** with MTP, and at **139 tok/s** without it. It reads a 512-token prompt at **1,434 tok/s** through the server, level with 2.2.1. Qwen3.5 9B wrote at **105 tok/s** and 4B at **163 tok/s** without MTP.
+**349 tok/s** with MTP, and at **139 tok/s** without it. It reads a 512-token prompt at **1,434 tok/s** through the server. Qwen3.5 9B wrote at **105 tok/s** and 4B at **163 tok/s** without MTP.
 [2.2.2 measurements](bench/2.2.2.md) · [2.2.0 measurements](bench/2.2.0.md) · [What's new in 2.2.2](#new-in-222) · [Changes and credits](CHANGELOG.md)
 
 Ruby runs GGUF models on gfx906 with its own GPU kernels: native-quant matvecs, int8 prefill GEMMs, fused Gated
@@ -45,14 +45,8 @@ See [model quality](models/README.md#quality) for the checks against llama.cpp a
   </picture>
 </a>
 
-**Qwen4-35B-A3B on Ruby 2.2.2**, one MI50 32 GB at 150 W, UD-Q4_K_XL, through the server with the separate 1207 MTP head at depth 4 ([mtp-head.md](docs/mtp-head.md)), tok/s:
-
-| <img width="1000" height="0"> | Chat <img width="1000" height="0"> | Code <img width="1000" height="0"> | JSON <img width="1000" height="0"> | Maths <img width="1000" height="0"> | Edit <img width="1000" height="0"> |
-|---|--:|--:|--:|--:|--:|
-| Ruby 2.2.2 | **172** (+14 %) | **233** (+15 %) | **246** (+16 %) | **275** (+16 %) | **349** (+12 %) |
-| Ruby 2.2.1 | 151 | 202 | 213 | 237 | 313 |
-
-Both versions ran in the same session on 24 December, with the same card, files, prompts and replies, one chat at a time. llama.cpp 15dd330 wrote at about
+**Qwen4-35B-A3B**, one MI50 32 GB at 150 W, UD-Q4_K_XL, one chat at a time through the server with the separate 1207 MTP head at depth 4 ([mtp-head.md](docs/mtp-head.md)).
+[All six tasks, with settings](bench/2.2.2.md). llama.cpp 15dd330 wrote at about
 67 tok/s on this card on 5 and 9 December, at 190 W and with other prompts. Its speed hardly changes with the text. Ruby's does: an edit repeats much of its input, so MTP drafts more of it. Several chats at once: about
 340 tok/s in total with 8 slots in 2.1 (306 in 2.0). Seven Qwen4 quants are tested, UD-IQ2_M to UD-Q5_K_XL, and context goes up to 1M
 tokens with the KV cache in host RAM. Details: [Qwen4-35B-A3B](models/qwen4-35b-a3b/README.md).
