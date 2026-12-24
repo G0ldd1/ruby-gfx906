@@ -2526,9 +2526,8 @@ static void q4_fast(const GGUFFile & f, const QwenConfig & c, const QwenOptions 
     try {
         if (!fast_identity(f.arch(), f.get_str("general.name"), c.n_expert)) return;
         const auto ft = f.get_int("general.file_type", -1);
-        if (ft != 15 && ft != 17) return; // GGUF Q4_K_M / Q5_K_M families, refined by the complete tensor table
-        const bool q5 = ft == 17;
-        if (!fast_matches(f, q5)) return;
+        const bool q5 = ft == 17;         // the two XL files by the complete tensor table, the other five by the digest of their types
+        if (!((ft == 15 || q5) && fast_matches(f, q5)) && !fast_file(f, int(ft))) return;
         const bool head = o.load_mtp && !o.mtp_path.empty();
         const auto off = [](const char * why) { fprintf(stderr, "g9: faster Qwen4 kernels off: %s\n", why); };
         if (head) {

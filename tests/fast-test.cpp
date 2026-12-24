@@ -3,6 +3,7 @@
 #include "../src/core/fast_layout.h"
 #include <map>
 #include <fstream>
+#include <sstream>
 using namespace g9;
 struct Table {
     struct Tensor { ggml_type type; int n_dims; std::vector<int> ne; };
@@ -44,7 +45,7 @@ int main(int argc, char ** argv) {
         ok(fast_head_matches(h, 3, digest), "recheck on next load");
         ok(!fast_head(h), "metadata alone cannot qualify a short file");
         // Optional real-file check. Mutate only the in-memory payload, leaving its GGUF metadata intact.
-        if (argc == 2) {
+        if (argc >= 2 && strcmp(argv[1], "-")) {
             std::ifstream in(argv[1], std::ios::binary);
             h.payload.resize(915170816);
             if (!in.read(reinterpret_cast<char *>(h.payload.data()), h.payload.size()) || in.peek() != EOF) return 2;
@@ -98,6 +99,29 @@ int main(int argc, char ** argv) {
             ok(!fast_matches(f, q5), k); t.type = old;
         }
         f.data.erase("per_layer_token_embd.weight"); ok(!fast_matches(f, q5), "missing sibling table");
+    }
+    {   // the five smaller files: known by one digest of their tensor types
+        Table f;
+        fast_layout(false, [&](const std::string & k, ggml_type type, std::initializer_list<int> dims) {
+            return f.data.emplace(k, Table::Tensor{type, int(dims.size()), dims}).second;
+        });
+        ok(fast_types(f) == "c61bed8973002f271f6a8bc446a12ccfb2da45969828602422bae0c771132168", "the digest of the real Q4_K_XL file");
+        for (auto & x : FAST_FILES) ok(!fast_file(f, x.file_type), "Q4_K_XL is none of the five");
+        auto & t = f.data.at("blk.7.ffn_up_exps.weight");
+        const auto was = fast_types(f); t.type = GGML_TYPE_IQ3_XXS; ok(fast_types(f) != was, "one tensor of another type"); t.type = GGML_TYPE_Q4_K;
+        --t.ne[2]; ok(fast_types(f).empty(), "one tensor of another shape"); ++t.ne[2];
+        f.data["extra"] = t; ok(fast_types(f).empty(), "one tensor more"); f.data.erase("extra");
+        if (argc == 3) {   // FILE: a table of real files, "=label file_type", then "name type dims..." lines
+            std::ifstream in(argv[2]); std::string word, label; int ft = -1, files = 0; Table g;
+            auto end = [&] { if (label.empty()) return; const auto * x = fast_file(g, ft); ok(x && label == x->name, label.c_str()); ok(!fast_file(g, ft + 1), "another file type"); ++files; };
+            for (std::string line; std::getline(in, line);) {
+                std::istringstream ls(line);
+                if (line[0] == '=') { end(); g.data.clear(); ls.get(); ls >> label >> ft; continue; }
+                int type, d; Table::Tensor y{GGML_TYPE_F32, 0, {}}; ls >> word >> type; while (ls >> d) y.ne.push_back(d);
+                y.type = ggml_type(type); y.n_dims = int(y.ne.size()); g.data[word] = y;
+            }
+            end(); ok(files == 5, "all five files");
+        }
     }
     {
         clear(); fast_apply();

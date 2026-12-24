@@ -1,4 +1,4 @@
-// Tensor table for the two qualified UD layouts. Compare roles, order within
+// Tensor table for the qualified UD layouts. Compare roles, order within
 // the trunk, dimensions and GGML types. Shard boundaries and filenames vary.
 #pragma once
 #include "ggml.h"
@@ -75,6 +75,39 @@ bool fast_matches(const Table & f, bool q5) {
         ++seen;
         return true;
     }) && seen == f.tensors().size();
+}
+
+// Five more UD files with the same tensors and shapes in other types, each known by one digest of its types: "type," for every tensor, in fast_layout's order.
+// On 24 Dec 2026 each gave the same logits (check-n, 74 columns) and the same four replies with the switches on as off.
+struct FastFile { const char * name; int file_type; const char * types; };
+inline constexpr FastFile FAST_FILES[] = {
+    {"UD-Q4_K_M",  15, "6e0cc7288706d0f0e5c860b06b1db42850aa82661dda740d9e8a2ce4b293eeaf"},
+    {"UD-IQ4_XS",  30, "de13a6ee4e89e47bd5764bde2af284ebf0265653b81029ec7698c050d5b9ae69"},
+    {"UD-Q3_K_XL", 12, "0535dfe46a801ead1f577d3402312b6562c59edceb7721db0cd9c42b63e164d2"},
+    {"UD-IQ3_XXS", 23, "4b20883b05c0f2ebbdfce7247b5b15b71b9d30ab8afb37e29bfd6c8e16412b88"},
+    {"UD-IQ2_M",   29, "acb8c34cbe6f9300ec12ce3dc2eca4167b8ac3cbd7a19d5c4c1b46346053f2ef"},
+};
+// "" when a tensor is missing, extra or of another shape
+template<class Table>
+std::string fast_types(const Table & f) {
+    size_t seen = 0;
+    std::string types;
+    const bool shapes = fast_layout(false, [&](const std::string & name, ggml_type, std::initializer_list<int> dims) {
+        const auto * t = f.find(name);
+        if (!t || size_t(t->n_dims) != dims.size()) return false;
+        int j = 0;
+        for (int d : dims) if (t->ne[j++] != d) return false;
+        types += std::to_string(int(t->type)) + ",";
+        ++seen;
+        return true;
+    });
+    return shapes && seen == f.tensors().size() ? hash_sha256_hex(types.data(), types.size()) : "";
+}
+template<class Table>
+const FastFile * fast_file(const Table & f, int file_type) {
+    std::string types;
+    for (auto & x : FAST_FILES) if (x.file_type == file_type && (types.empty() ? types = fast_types(f) : types) == x.types) return &x;
+    return nullptr;
 }
 
 // The separate MTP head that `ruby pull` puts next to the model (docs/mtp-head.md), known by what is in the file, not by its name on disk.

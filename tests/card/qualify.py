@@ -341,6 +341,7 @@ def main():
             on = f.arms[-1] if a.feature != "fast" else f.arms[1]
             cmd = [sys.executable, "-B", str(card.LLMS / "gfx906-tooling/do/soak.py"), "run", "--bin", str(build.tree / "build/bin"), "--runtime", build.image,
                    "--model", str(card.MODEL[a.quant]), "--head", a.head if a.head != "none" else str(card.HEAD), *(["--server-arg=--mtp-file", "--server-arg=none"] if a.head == "none" else []), "--minutes", str(a.minutes), "--out", str(out / "soak")]
+            cmd += ["--ctx", "61440"] if a.quant == "q5" else []      # four chats of 77824 don't fit beside Q5 on one card
             cmd += [x for k, v in {**f.pins, **on.env}.items() for x in ("--env", "%s=%s" % (k, v))]
             if a.fake:
                 print(shlex.join(cmd))
