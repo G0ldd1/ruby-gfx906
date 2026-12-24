@@ -270,7 +270,10 @@ def main():
     f = features(a.quant, a.extra)[a.feature]
     a.arms = f.arms
     a.observe = any(x.must or x.must_not for x in f.arms)
-    build = card.Build(a, ["g9-server", "g9-gen", "g9-kld"])
+    can_kld = bool(a.fake or not a.tree or (a.tree / "build/bin/g9-kld").is_file())   # without it, different logits end as INCOMPLETE
+    if "kld" in a.part and not can_kld:
+        sys.exit("the part kld needs build/bin/g9-kld")
+    build = card.Build(a, ["g9-server", "g9-gen", *(["g9-kld"] if can_kld else [])])
     for x in [f.binary_has] if isinstance(f.binary_has, str) else f.binary_has:
         if not build.holds("g9-server", x):
             sys.exit("this build does not hold %s" % x)
@@ -318,7 +321,10 @@ def main():
                 data["arms"][arm.name]["kernels"] = {n: [c, g] for n, (c, g) in sorted(got.items())}
         elif a.observe:
             open_.append("which kernels ran is only checked with the logits part")
-        if differ or "kld" in a.part:
+        if differ and not can_kld:
+            open_.append("KLD: the logits differ and this build has no g9-kld")
+            notes.append("the logits are NOT bit-identical between the arms")
+        elif differ or "kld" in a.part:
             base = None
             for arm in f.arms:
                 k = data["arms"][arm.name]["kld"] = kld(a, build, out, f, arm)
