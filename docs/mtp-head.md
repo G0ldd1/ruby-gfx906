@@ -42,6 +42,8 @@ g9-server: MTP head: /models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf (found next to the
   rather than loaded.
 - **`--mtp-file none`** turns auto-pickup off; a head built into the model is then used, as before.
 - With a separate head in use, the model's built-in head is not loaded.
+- The [faster Qwen4 kernels](env.md#faster-qwen4-kernels) stay on with this exact file. With any other separate head they turn off, and the
+  log says so.
 - Tensor split (`G9_TSPLIT`) doesn't support a separate head yet. Auto-pickup is off there and the log says so.
 
 ### Settings the head brings
