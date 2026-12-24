@@ -608,10 +608,16 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     const DevMat & Wo = M(q4_lm(f_));
     mtp_nlog_ = rs_ ? c.n_vocab : (int) Wo.L.N;
     dtail_ = DraftTail();
+    ds_n_ = 0;
     if (rs_ && mtp_vocab > 0 && mtp_vocab < c.n_vocab) {
         mtp_nlog_ = std::min<int>((mtp_vocab + 2 * RS_RUN - 1) / (2 * RS_RUN) * (2 * RS_RUN), c.n_vocab);
         rs_lm(xn_.as<float>(), mtplog_.as<float>(), 1, mtp_nlog_);
         return mtplog_.as<float>();
+    }
+    if (ds_.tab.p && mtp_short) {
+        const float * x = xn_.as<float>();
+        if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, 1, st_); q8_src_ = x; }
+        if (ds_head(Wo, x)) return mtplog_.as<float>();
     }
     if (!rs_ && mtp_vocab > 0 && Wo.quant() && Wo.L.n_mat == 1) {   // reduced draft vocab: the first rows of the same matrix (mtp()'s)
         DevMat Wr = Wo;

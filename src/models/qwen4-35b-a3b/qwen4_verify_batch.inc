@@ -42,6 +42,7 @@ const float * Qwen35::project_drafts(float *hidden, int count) {
     const DevMat & Wo = M(q4_lm(f_));
     mtp_nlog_ = (int) Wo.L.N;
     dtail_ = DraftTail();
+    ds_n_ = 0;   // several chats' heads in one launch: no shortlist
     if (mtp_vocab > 0 && Wo.quant() && Wo.L.n_mat == 1) {   // reduced draft vocab: the first rows of the same matrix (mtp()'s)
         DevMat Wr = Wo;
         if (Wr.L.row) Wr.L.N = std::min<int64_t>(mtp_vocab, Wo.L.N);

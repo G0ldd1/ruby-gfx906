@@ -1094,6 +1094,7 @@ private:
         const float gap = mtp_gap;
         int32_t tk2[2]; float tv2[2];
         const bool rerank = pen_drafts(S);
+        m.mtp_short = !rerank;   // the re-ranking reads logits of tokens the shortlist may not hold
         auto draft = [&](const float * lg, int k) {
             if (rerank) return pen_draft(S, lg, d, k, gap);
             if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return true; }
@@ -1273,6 +1274,7 @@ private:
             float v[2];
             int32_t t[2];
             m.mtp_vocab = S.ctl.draft_vocab();
+            m.mtp_short = true;
             m.topk_rows(m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, true), 0, 1, 2, t, v, m.mtp_nlog());
             d[g][0] = t[0];
             if (deep && v[0] - v[1] >= gap2) {

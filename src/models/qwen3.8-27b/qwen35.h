@@ -17,6 +17,7 @@
 #include "model.h"
 #include "ckpt.h"
 #include "draft_tail.h"
+#include "draft_short.h"
 #include "verify_batch.h"
 
 namespace g9 {
@@ -149,6 +150,8 @@ public:
     // a reduced head's logits past the cut are the special tokens' (draft_tail.h): id t's place in the row, -1: not scored.
     // topk_rows gives ids; gather_rows takes places
     int mtp_index(int32_t t) const { return dtail_.index(t, mtp_nlog_); }
+    // G9_DRAFT_SHORTLIST: false, the next draft heads score every row (a caller that reads more than topk_rows' ids and values)
+    bool mtp_short = true;
     const float * draft_head(const DevMat & Wo, const float * x);   // the MTP lm_head (reduced vocab: mtp_vocab)
     float * hpend() { return hpend_.as<float>(); }  // a device row for the caller's pending h (zeroed by reset)
     float * hcat() { return hcat_.as<float>(); }    // NMAX device rows for the caller to assemble pairs in
@@ -347,6 +350,12 @@ private:
     std::vector<int> spg_;                 // the lm head's 64-row groups with special tokens
     DraftTail dtail_;                      // the last draft head's rows past its cut (n 0: none)
     bool draft_special(const DevMat & Wo, int64_t cut, DevMat & Ws);
+    static bool draft_special_on() { static const bool on = !getenv("G9_DRAFT_SPECIAL") || atoi(getenv("G9_DRAFT_SPECIAL")) != 0; return on; }
+    DraftShort ds_;                        // G9_DRAFT_SHORTLIST=1: the lm head's signs (tab.p null: off)
+    const uint8_t * ds_w_ = nullptr;       // the matrix they are of
+    int ds_n_ = 0;                         // the last draft head was a shortlist of this many rows (ids in ds_.ids); 0: not
+    void ds_init();
+    bool ds_head(const DevMat & Wo, const float * x);
     size_t gsv_per_ = 0, qkvs_per_ = 0;
     int64_t qst_ = 0;                      // floats between forward_n's saved qkv rows (k_gdn_commit); 0: conv_dim
     int n_recr_ = 0, last_n_ = 0;
