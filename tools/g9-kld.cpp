@@ -9,6 +9,7 @@
 #include "qwen35.h"
 #include "inkling.h"
 #include "flint.h"
+#include "glimmer.h"
 #include <memory>
 #include "device.h"
 #include <cstdio>
@@ -49,10 +50,14 @@ int main(int argc, char ** argv) {
     std::unique_ptr<Qwen35> qm;
     std::unique_ptr<Inkling> im;
     std::unique_ptr<Flint> fm;
+    std::unique_ptr<Glimmer> gm;
     if (mc.arch == Arch::FLINT) {
         FlintOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true;   // --prefill: chunks of G9_FLINT_UB (1024) tokens through Flint::forward
         if (getenv("G9_FLINT_UB")) o.n_ubatch = atoi(getenv("G9_FLINT_UB"));
         fm.reset(new Flint(f, mc.flint, o));
+    } else if (mc.arch == Arch::GLIMMER) {
+        GlimmerOptions o; o.n_ctx = (int) n_ctx; o.prefill_chunk = std::min((int) n_ctx, 1024);
+        gm.reset(new Glimmer(f, mc.glim, o));
     } else if (mc.arch == Arch::QWEN35) {
         QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0;
         qm.reset(new Qwen35(f, mc.qwen, o));
@@ -61,7 +66,7 @@ int main(int argc, char ** argv) {
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         im.reset(new Inkling(f, mc.ink, o));
     }
-    const int m_vocab = fm ? fm->n_vocab() : qm ? qm->n_vocab() : im->n_vocab();
+    const int m_vocab = fm ? fm->n_vocab() : gm ? gm->n_vocab() : qm ? qm->n_vocab() : im->n_vocab();
     if (m_vocab != n_vocab) { fprintf(stderr, "vocab %d vs base %d\n", m_vocab, n_vocab); return 1; }
     printf("kld: %s vs %s\n  n_ctx %u, %d chunks (running %d), vocab %d, add_bos %d, scored %d per chunk (from position %d)\n", argv[1], argv[2],
            n_ctx, n_chunk, std::min(n_chunk, max_chunks), n_vocab, add_bos, nscore, first);
@@ -75,7 +80,7 @@ int main(int argc, char ** argv) {
     for (int ch = 0; ch < std::min(n_chunk, max_chunks); ++ch) {
         in.read((char *) base.data(), base.size() * 2);
         if (!in) { fprintf(stderr, "short read at chunk %d\n", ch); return 1; }
-        if (fm) fm->reset(); else if (qm) qm->reset(); else im->reset();
+        if (fm) fm->reset(); else if (gm) gm->reset(); else if (qm) qm->reset(); else im->reset();
         const int32_t * tk = tokens.data() + (size_t) ch * n_ctx;
         double c_kld = 0; long c_same = 0;
         if (pf) {
@@ -84,6 +89,9 @@ int main(int argc, char ** argv) {
             if (qm) {
                 if (off) { qm->prefill(in.data(), off, false); qm->prefill(in.data() + off, (int) n_ctx - 1 - off, false, all.data()); }
                 else qm->prefill(in.data(), (int) n_ctx - 1, false, all.data());
+            } else if (gm) {
+                if (off) { gm->prefill(in.data(), off); gm->prefill(in.data() + off, (int) n_ctx - 1 - off, all.data()); }
+                else gm->prefill(in.data(), (int) n_ctx - 1, all.data());
             } else if (fm)
                 for (int j0 = 0; j0 < (int) n_ctx - 1; j0 += fm->n_ubatch()) {
                     const int n = std::min(fm->n_ubatch(), (int) n_ctx - 1 - j0);
@@ -101,10 +109,10 @@ int main(int argc, char ** argv) {
         }
         for (int j = 0; j < (int) n_ctx - 1; ++j) {
             const int tok = (j == 0 && add_bos) ? bos : tk[j];
-            if (!pf) { if (fm) fm->decode(tok); else if (qm) qm->decode(tok); else im->decode(tok); }
+            if (!pf) { if (fm) fm->decode(tok); else if (gm) gm->decode(tok); else if (qm) qm->decode(tok); else im->decode(tok); }
             if (j < first) continue;
             if (pf) memcpy(lg.data(), all.data() + (size_t) (j - off) * n_vocab, (size_t) n_vocab * 4);
-            else if (fm) fm->logits_to_host(lg.data()); else if (qm) qm->logits_to_host(lg.data()); else im->logits_to_host(lg.data());
+            else if (fm) fm->logits_to_host(lg.data()); else if (gm) gm->logits_to_host(lg.data()); else if (qm) qm->logits_to_host(lg.data()); else im->logits_to_host(lg.data());
             const uint16_t * bp = base.data() + (size_t) (j - first) * nv;
             float scale, minlp;
             memcpy(&scale, bp, 4); memcpy(&minlp, bp + 2, 4);
