@@ -12,4 +12,6 @@ harness/dist
 **/__pycache__
 !scripts/ruby.py
 !scripts/ruby_router.py
+!scripts/ruby_models_api.py
+!scripts/ruby_kit
 !models/manifest.json
