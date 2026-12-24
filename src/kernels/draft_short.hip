@@ -126,9 +126,23 @@ template <ggml_type T> struct DQ;
 DS_T(GGML_TYPE_Q4_K,   block_q4_K,   vec_dot_q4_K_q8_1,   VDR_Q4_K_Q8_1_MMVQ)
 DS_T(GGML_TYPE_Q5_K,   block_q5_K,   vec_dot_q5_K_q8_1,   VDR_Q5_K_Q8_1_MMVQ)
 DS_T(GGML_TYPE_Q6_K,   block_q6_K,   vec_dot_q6_K_q8_1,   VDR_Q6_K_Q8_1_MMVQ)
-DS_T(GGML_TYPE_Q8_0,   block_q8_0,   vec_dot_q8_0_q8_1,   VDR_Q8_0_Q8_1_MMVQ)
 DS_T(GGML_TYPE_IQ4_XS, block_iq4_xs, vec_dot_iq4_xs_q8_1, VDR_IQ4_XS_Q8_1_MMVQ)
 #undef DS_T
+// vec_dot_q8_0_q8_1's sums with the 32 bytes, which start in the middle of a dword, joined from registers
+template <> struct DQ<GGML_TYPE_Q8_0> { static constexpr int bs = sizeof(block_q8_0), qk = QK8_0;
+    static __device__ __forceinline__ float dot(const uint32_t * x, const block_q8_1 * y) {
+        const float d = __half2float(*(const half *) x), dy = __half2float(y->ds.x);
+        float s = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; k += 2) {
+            int a = 0;
+#pragma unroll
+            for (int i = k; i < k + 2; ++i) a = ggml_cuda_dp4a((int) (x[i] >> 16 | x[i + 1] << 16), *(const int *) (y->qs + 4 * i), a);
+            s += d * dy * (float) a;
+        }
+        return s;
+    }
+};
 
 // out[i] = row ids[i] of W . y for i < n, then rows r0 .. (their ids added to ids) up to n + nr: a lane a row, the row's superblocks
 // dealt out to S waves. V4: v4 (64 rows side by side,
