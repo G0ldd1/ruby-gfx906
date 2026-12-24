@@ -9,11 +9,52 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cctype>
+#include <fstream>
+#include <sstream>
+#include <sys/stat.h>
 #include "gguf.h"
 
 namespace g9 {
 
-Text::Text(const std::string & path) {
+static bool read_regular_file(const std::string & path, std::string & out) {
+    struct stat sb{};
+    if (stat(path.c_str(), &sb) != 0 || !S_ISREG(sb.st_mode)) return false;
+    std::ifstream fp(path, std::ios::binary);
+    if (!fp) return false;
+    std::ostringstream ss;
+    ss << fp.rdbuf();
+    out = ss.str();
+    return true;
+}
+
+std::string Text::resolve_chat_template(const std::string & spec, bool is_file, std::string * label) {
+    if (spec.empty()) return "";
+    std::string out;
+    if (is_file) {
+        if (!read_regular_file(spec, out) || out.empty())
+            throw std::runtime_error("Text: cannot read chat template file: " + spec);
+        if (label) *label = spec;
+        return out;
+    }
+    const bool looks_inline = spec.find('\n') != std::string::npos ||
+                              spec.find("{{") != std::string::npos ||
+                              spec.find("{%") != std::string::npos;
+    if (!looks_inline) {
+        if (read_regular_file(spec, out)) {
+            if (out.empty()) throw std::runtime_error("Text: chat template file is empty: " + spec);
+            if (label) *label = spec;
+            return out;
+        }
+        const bool looks_path = spec.find('/') != std::string::npos ||
+                                (spec.size() > 6 && spec.compare(spec.size() - 6, 6, ".jinja") == 0);
+        if (looks_path)
+            throw std::runtime_error("Text: chat template file not found: " + spec);
+    }
+    if (label) *label = (!looks_inline && spec.size() <= 64) ? spec : "inline";
+    return spec;
+}
+
+Text::Text(const std::string & path, const std::string & chat_template_override) {
     static bool inited = false;
     if (!inited) { llama_backend_init(); llama_log_set([](ggml_log_level l, const char * t, void *) { if (l >= GGML_LOG_LEVEL_WARN) fputs(t, stderr); }, nullptr); inited = true; }
     llama_model_params mp = llama_model_default_params();
@@ -41,7 +82,18 @@ Text::Text(const std::string & path) {
     model_ = llama_model_load_from_file(path.c_str(), mp);
     if (!model_) throw std::runtime_error("Text: could not load vocab from " + path);
     vocab_ = llama_model_get_vocab(model_);
-    tmpl_ = common_chat_templates_init(model_, "").release();
+    std::string tmpl_src;
+    if (!chat_template_override.empty()) {
+        tmpl_src = resolve_chat_template(chat_template_override, false, &tmpl_label_);
+    } else if (const char * tf = getenv("G9_CHAT_TEMPLATE_FILE"); tf && *tf) {
+        tmpl_src = resolve_chat_template(tf, true, &tmpl_label_);
+    } else if (const char * ts = getenv("G9_CHAT_TEMPLATE"); ts && *ts) {
+        tmpl_src = resolve_chat_template(ts, false, &tmpl_label_);
+    }
+    tmpl_ = common_chat_templates_init(model_, tmpl_src).release();
+    if (!tmpl_src.empty()) {
+        fprintf(stderr, "g9: chat template override active: %s (%zu bytes)\n", tmpl_label_.c_str(), tmpl_src.size());
+    }
 }
 
 Text::~Text() {
@@ -83,6 +135,8 @@ static const std::pair<const char *, int> k_effort_ladder[] = {
 
 static int effort_level(const std::string & v) {
     for (auto & e : k_effort_ladder) if (v == e.first) return e.second;
+    if (v == "disabled") return 0;
+    if (v == "maximum" || v == "extreme") return 5;
     return -1;
 }
 
