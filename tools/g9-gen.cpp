@@ -822,7 +822,7 @@ int main(int argc, char ** argv) {
             G9_CK(hipMemcpyAsync(m.hcat(), m.hpend(), HW * 4, hipMemcpyDeviceToDevice, st));
             if (n > 1) G9_CK(hipMemcpyAsync(m.hcat() + HW, m.h_n(0), (size_t) (n - 1) * HW * 4, hipMemcpyDeviceToDevice, st));
             G9_CK(hipMemcpyAsync(m.hpend(), m.h_n(n - 1), HW * 4, hipMemcpyDeviceToDevice, st));
-            m.mtp(m.hcat(), &toks[s], n, s, false);
+            m.mtp_fill(m.hcat(), &toks[s], n, s);
             nl = n; s += n;
         }
         int32_t y; float yv;
@@ -888,7 +888,9 @@ int main(int argc, char ** argv) {
             const bool d0 = ng == 0 || ctl.mtp_first();   // the MTP head drafts token 0 (else it only takes the pairs)
             m.mtp_vocab = ctl.draft_vocab();
             pbeg();
-            const float * lgd = m.mtp(ph, pt.data(), np, m.n_past() - np + 1, d0);
+            const float * lgd = nullptr;
+            if (d0) lgd = m.mtp(ph, pt.data(), np, m.n_past() - np + 1, true);
+            else m.mtp_fill(ph, pt.data(), np, m.n_past() - np + 1);
             pmid();
             bool more = d0 ? draft(lgd, 0) : false;
             pend(0);

@@ -3358,12 +3358,14 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         prep<<<dim3(c.n_head + c.n_head_kv + 1, nt), hd, sm, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
             Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), kc, vc,
             c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kvq8_ ? 1 : 0, img_pos_, ix);
+        if (mtp_fill_) return;   // the K / V and index rows are written
         if (q4_attn(il, pos4, nt, pbase, true)) return;   // selected attention sees the new pools and KV rows
     } else {
         k_attn_prep<<<dim3(c.n_head + c.n_head_kv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
             Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), kc, vc,
             c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kvq8_ ? 1 : 0, img_pos_);
     }
+    if (mtp_fill_) return;
     auto chf = [](int n) { return 32 * (((n + 31) / 32 + attn_nch() - 1) / attn_nch()); };   // decode()'s chunk size for n keys
     const bool a2 = attn2_on() && c.n_head / c.n_head_kv == 6;   // k_attn_split2 (decode, multi-query, prefill groups)
     const uint8_t * Kp = (const uint8_t *) kv_k_[il].p, * Vp = (const uint8_t *) kv_v_[il].p;
@@ -3949,7 +3951,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
                 G9_CK(hipMemcpyAsync(hcat_.p, hpend_.p, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
                 if (k > 1) G9_CK(hipMemcpyAsync(hcat_.as<float>() + E, h_n(0), (size_t) (k - 1) * E * 4, hipMemcpyDeviceToDevice, st_));
                 G9_CK(hipMemcpyAsync(hpend_.p, h_n(k - 1), (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
-                mtp(hcat_.as<float>(), toks + s, k, p0, false);
+                mtp_fill(hcat_.as<float>(), toks + s, k, p0);
             }
             if (s + k == n && k > 1) G9_CK(hipMemcpyAsync(logits_.p, logits_n(k - 1), (size_t) V * 4, hipMemcpyDeviceToDevice, st_));
             s += k;
@@ -3996,7 +3998,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
             G9_CK(hipMemcpyAsync(hcat_.p, hpend_.p, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
             if (P > 1) G9_CK(hipMemcpyAsync(hcat_.as<float>() + E, hbuf_.p, (size_t) (P - 1) * E * 4, hipMemcpyDeviceToDevice, st_));
             G9_CK(hipMemcpyAsync(hpend_.p, hbuf_.as<float>() + (size_t) (P - 1) * E, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
-            mtp(hcat_.as<float>(), toks + s, P, n_past_, false);
+            mtp_fill(hcat_.as<float>(), toks + s, P, n_past_);
         }
         n_past_ += P;
         if (chunk_done) chunk_done();
@@ -4031,7 +4033,7 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
                 const int po = pos_off_; pos_off_ = 0;   // the MTP row's positions are the image row's (img_pos_)
                 try {
                     set_img_pos(&pos[4 * i], 16);
-                    mtp(hcat_.as<float>(), nullptr, 1, n_past_ - 1, false, embd + (size_t) i * E);
+                    mtp_fill(hcat_.as<float>(), nullptr, 1, n_past_ - 1, embd + (size_t) i * E);
                 } catch (...) {
                     img_pos_ = nullptr;
                     pos_off_ = po;
@@ -4080,7 +4082,7 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
             if (P > 1) G9_CK(hipMemcpyAsync(hcat_.as<float>() + E, hbuf_.p, (size_t) (P - 1) * E * 4, hipMemcpyDeviceToDevice, st_));
             G9_CK(hipMemcpyAsync(hpend_.p, hbuf_.as<float>() + (size_t) (P - 1) * E, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
             const int po = pos_off_; pos_off_ = 0;
-            mtp(hcat_.as<float>(), nullptr, P, n_past_, false, embd + (size_t) s * E);
+            mtp_fill(hcat_.as<float>(), nullptr, P, n_past_, embd + (size_t) s * E);
             pos_off_ = po;
         }
         img_pos_ = nullptr;
@@ -4366,10 +4368,26 @@ void Qwen35::commit(int a) {
     kvh_flush();
 }
 
+void Qwen35::mtp_fill_rank(const float * h, const int32_t * toks, int n, int pos0, const float * embd) {
+    struct Fill { bool & b, was; ~Fill() { b = was; } } f{mtp_fill_, mtp_fill_};
+    mtp_fill_ = true;
+    mtp(h, toks, n, pos0, false, embd);
+}
+
+void Qwen35::mtp_fill(const float * h, const int32_t * toks, int n, int pos0, const float * embd) {
+    static const bool on = !getenv("G9_MTP_FILL") || atoi(getenv("G9_MTP_FILL")) != 0;
+    if (on) mtp_fill_rank(h, toks, n, pos0, embd);
+    else mtp(h, toks, n, pos0, false, embd);
+}
+
 const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd) {
     if (ts_fan()) {
         rs_mtp_tag(h); const rsm::Scope rs_mtp_clear;   // rs_mtp.inc
-        return ts_run([=, v = mtp_vocab](Qwen35 & r) { r.mtp_vocab = v; return r.mtp(h, toks, n, pos0, want_logits, embd); });
+        return ts_run([=, v = mtp_vocab, fill = mtp_fill_](Qwen35 & r) {
+            r.mtp_vocab = v;
+            if (fill) { r.mtp_fill_rank(h, toks, n, pos0, embd); return (const float *) nullptr; }
+            return r.mtp(h, toks, n, pos0, want_logits, embd);
+        });
     }
     const QwenConfig & c = c_;
     const int E = c.n_embd, il = c.n_layer;
@@ -4387,6 +4405,7 @@ const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0
     int pos4[4] = {pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_};
     norm_q8(nullptr, Vv(L(il, "attn_norm.weight")), n);
     layer_attn(il, pos4, n, pos0);
+    if (mtp_fill_) return nullptr;
     ts_sum(t_.as<float>(), (size_t) n * E);
     norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), n);
     layer_ffn(il, n);
