@@ -2,7 +2,7 @@
 PORT=${G9_TEST_PORT:-18190}
 # G9_GATE_LABEL: this run's container label and name prefix (two gate jobs at once, one a GPU, each its own)
 TLAB=${G9_GATE_LABEL:-1}; TPRE=ruby-test${G9_GATE_LABEL:+-$G9_GATE_LABEL}
-UNIT="g9-fast-test g9-sampler-test g9-clef-test g9-api-test g9-stream-test g9-inkstream-test g9-inktools-test g9-grammar-test g9-q4tools-test g9-q4fuzz g9-q4bool-test g9-loader-test g9-native-runtime-test g9-responses-ws-test"
+UNIT="g9-fast-test g9-pipe-test g9-sampler-test g9-clef-test g9-api-test g9-stream-test g9-inkstream-test g9-inktools-test g9-grammar-test g9-q4tools-test g9-q4fuzz g9-q4bool-test g9-loader-test g9-native-runtime-test g9-responses-ws-test"
 FAILS=0
 # G9_GATE_PART: only these parts of the gate run, "A,B,T" (unset: all), so one gate can be many small jobs on two cards.
 # A B C M R as the layers; D agent, SDKs, chat; T tools.py ("T:1/2": half its requests, judged by tools_merge.py); E G H;

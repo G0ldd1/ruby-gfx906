@@ -2983,15 +2983,19 @@ void Qwen35::set_img_pos(const void * host, size_t bytes) {
     img_pos_ = (const int *) posb_.p;
 }
 
-void Qwen35::hop(DevBuf & b, size_t bytes) {
+void Qwen35::hop_out(DevBuf & b, size_t bytes) {
     G9_CK(hipStreamWaitEvent(st_, ev_home_, 0));   // the last hop's upload has read xfer_
     G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
     G9_CK(hipEventRecord(ev_far_, st_));
-    swap_side();
+}
+
+void Qwen35::hop_in(DevBuf & b, size_t bytes) {
     G9_CK(hipStreamWaitEvent(st_, ev_far_, 0));
     G9_CK(hipMemcpyAsync(b.p, xfer_, bytes, hipMemcpyHostToDevice, st_));
     G9_CK(hipEventRecord(ev_home_, st_));
 }
+
+void Qwen35::hop(DevBuf & b, size_t bytes) { hop_out(b, bytes); swap_side(); hop_in(b, bytes); }
 
 void Qwen35::hop_x(const float * pend, int nt) {
     if (pend) norm_q8(pend, Vv(L(split_ - 1, "post_attention_norm.weight")), nt);   // only its add is kept (x += pend)
@@ -4314,27 +4318,34 @@ void Qwen35::seq_restored(int n) {
     q4_record_pool_positions(0, n);   // no table (a slot that has read no image, Qwen3.8): nothing to do
 }
 
+void Qwen35::commit_table_col(DevBuf & cl, int col, int lo, int hi) {
+    const QwenConfig & c = c_;
+    const size_t SV = c.ssm_state, Hv = c.ssm_v_heads, Hk = c.ssm_k_heads, NM = std::max((int) NMAX, (int) VMAX);
+    std::vector<GdnCommitL> tab;
+    for (int il = 0, r = 0; il < c.n_layer; ++il) {
+        if (!c.is_recr[il]) continue;
+        float * g = gsv_.as<float>() + gsv_per_ * r;
+        if (il >= lo && il < hi)
+            tab.push_back({ssm_[il].as<float>(), conv_[il].as<float>(), qkvs_.as<float>() + qkvs_per_ * r + col * qst_, g + col * Hk * SV,
+                           g + NM * Hk * SV + col * Hv * SV, g + NM * (Hk * SV + Hv * SV) + (size_t) col * 2 * Hv});
+        ++r;
+    }
+    cl.alloc(tab.size() * sizeof(GdnCommitL));
+    G9_CK(hipMemcpy(cl.p, tab.data(), cl.n, hipMemcpyHostToDevice));
+}
+
 void Qwen35::commit_col(int s, int col, int a) {
     const QwenConfig & c = c_;
     if (a < 1 || a > vc_last_ || col + a > (int) vtoks_.size()) throw std::runtime_error("qwen35: commit_col");
     use_slot(s);
-    DevBuf & cl = vcl_[{s, col}];
-    if (!cl.p) {
-        const size_t SV = c.ssm_state, Hv = c.ssm_v_heads, Hk = c.ssm_k_heads, NM = std::max((int) NMAX, (int) VMAX);
-        std::vector<GdnCommitL> tab;
-        for (int il = 0, r = 0; il < c.n_layer; ++il) {
-            if (!c.is_recr[il]) continue;
-            float * g = gsv_.as<float>() + gsv_per_ * r;
-            tab.push_back({ssm_[il].as<float>(), conv_[il].as<float>(), qkvs_.as<float>() + qkvs_per_ * r + col * qst_, g + col * Hk * SV,
-                           g + NM * Hk * SV + col * Hv * SV, g + NM * (Hk * SV + Hv * SV) + (size_t) col * 2 * Hv});
-            ++r;
-        }
-        cl.alloc(tab.size() * sizeof(GdnCommitL));
-        G9_CK(hipMemcpy(cl.p, tab.data(), cl.n, hipMemcpyHostToDevice));
+    if (nr_home_ > 0) {   // layer split: the home card's layers
+        DevBuf & cl = vcl_[{s, col}];
+        if (!cl.p) commit_table_col(cl, col, split_, c.n_layer);
+        k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr_home_), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
+            (int64_t) c.conv_dim() * (c.ssm_conv - 1), n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_);
     }
-    k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr_home_), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
-        (int64_t) c.conv_dim() * (c.ssm_conv - 1), n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_);
-    if (c.ple_layer >= 0) ple_commit(vtoks_.data() + col, a, col);
+    if (split_) pipe_commit_far(s, col, a);
+    else if (c.ple_layer >= 0) ple_commit(vtoks_.data() + col, a, col);
     dfl_feed(col, a, n_past_);
     n_past_ += a;
     kvh_flush();
@@ -4676,6 +4687,7 @@ void Qwen35::logits_to_host(float * out) const {
 #include "qwen4_qsa.inc"
 #include "qwen4_batch.inc"
 #include "qwen4_verify_batch.inc"
+#include "qwen4_pipe_verify.inc"
 #include "qwen4_vision.inc"
 #include "qwen4_ple_checkpoint.inc"
 #include "qwen4_dflash.inc"

@@ -15,6 +15,7 @@
 #include "fit.h"
 #include "mtp_head.h"
 #include "spec_ctl.h"
+#include "pipe_groups.h"
 #include "dfl_ctl.h"
 #include "vision.h"
 #include "chat.h"
@@ -301,7 +302,7 @@ int main(int argc, char ** argv) {
         else if (a == "--image") image = next();     // with --mmproj: the prompt is a user turn with this image before it
         else if (a == "--mmproj") mmproj = next();
         else if (a == "--batch") batch = std::stoi(next());
-        else if (a == "--pipe") pipe = true;   // with --batch: the batched run as two groups in flight (decode_batch_begin / _end)   // test: B prompts in B slots, decode_batch vs each alone (greedy)
+        else if (a == "--pipe") pipe = true;   // with --batch: the batched run as two groups in flight (decode_batch_begin / _end; G9_PIPE_MTP=1 and --mtp D: with drafts)   // test: B prompts in B slots, decode_batch vs each alone (greedy)
         else if (a == "--temp") sp.temp = std::stof(next());
         else if (a == "--top-k") sp.top_k = std::stoi(next());
         else if (a == "--top-p") sp.top_p = std::stof(next());
@@ -647,13 +648,87 @@ int main(int argc, char ** argv) {
             t_alone += std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
         }
         std::vector<int> sl(B); std::vector<int32_t> y(B);
+        const bool pipe_mtp = pipe && B >= 2 && mtp_d > 0 && getenv("G9_PIPE_MTP") && atoi(getenv("G9_PIPE_MTP")) == 1;
+        if (pipe_mtp && !m.enable_pipe_verify()) { fprintf(stderr, "g9-gen: G9_PIPE_MTP=1 needs Qwen4 on a layer split (G9_SPLIT) and device KV\n"); return 1; }
+        if (pipe_mtp) for (auto & p : P) if ((int) p.size() + n_gen + PIPE_DRAFTS + 2 > n_ctx) { fprintf(stderr, "g9-gen: --ctx is too small for the prompt and -n\n"); return 1; }
+        std::vector<const float *> ph(B);   // drafts: the slot's h rows and their tokens the MTP head has not read
         for (int b = 0; b < B; ++b) {
             sl[b] = b; m.use_slot(b); m.reset();
-            argmax(m.prefill(P[b].data(), (int) P[b].size(), false), 1);
+            argmax(m.prefill(P[b].data(), (int) P[b].size(), pipe_mtp), 1);
             y[b] = ids[0];
+            ph[b] = m.hpend();
         }
+        double t_full = 0; size_t n_full = 0;   // until the first slot has its n_gen tokens: every slot writing
+        long checks = 0, drafted = 0, held = 0;
         auto a = std::chrono::steady_clock::now();
-        if (pipe && B >= 2) {   // group 0: the first (B + 1) / 2 slots, group 1 the rest; each group's next step queued at once
+        if (pipe_mtp) {   // the server's pipe_mtp, greedy: a slot leaves its group at n_gen tokens
+            const int HW = m.h_width();
+            std::vector<DevBuf> hb(B);
+            for (auto & h : hb) h.alloc((size_t) (PIPE_DRAFTS + 1) * HW * 4);
+            std::vector<std::vector<int32_t>> pt(B), d(B);
+            std::vector<SpecCtl> ctl(B);
+            for (int b = 0; b < B; ++b) { pt[b] = {y[b]}; ctl[b].init(mtp_d, ms.spec, ms.vocab); ctl[b].toks(P[b].begin(), P[b].end()); ctl[b].tok(y[b]); }
+            std::vector<int> grp[2];
+            pipe_split(sl, grp);
+            PipeRows rows[2];
+            auto draft = [&](int g) {
+                std::vector<int> & G = grp[g];
+                G.erase(std::remove_if(G.begin(), G.end(), [&](int b) { return (int) got[b].size() >= n_gen; }), G.end());
+                if (G.empty()) return false;
+                const int cap = std::min(mtp_d, pipe_drafts((int) G.size()));
+                m.mtp_vocab = 1;
+                for (int b : G) { d[b].clear(); const int v = ctl[b].draft_vocab(); m.mtp_vocab = !v || !m.mtp_vocab ? 0 : std::max(m.mtp_vocab, v); }
+                std::vector<std::pair<int, int>> on;   // the slots that draft on, and the hcat row of their last h
+                for (int b : G) on.push_back({b, 0});
+                for (int k = 0; k < cap && !on.empty(); ++k) {
+                    for (int j = 0; j < (int) on.size(); ++j) {
+                        const auto [b, r] = on[j];
+                        m.use_slot(b);
+                        if (k == 0) m.mtp(ph[b], pt[b].data(), (int) pt[b].size(), m.n_past() - (int) pt[b].size() + 1, false);
+                        else m.mtp(m.hcat() + (size_t) r * HW, &d[b][k - 1], 1, m.n_past() + k, false);
+                        G9_CK(hipMemcpyAsync(m.hcat() + (size_t) j * HW, m.mtp_h(), (size_t) HW * 4, hipMemcpyDeviceToDevice, m.stream()));   // j <= r: read already
+                    }
+                    int32_t t[PIPE_LANES]; float v[PIPE_LANES];
+                    const float * lg = m.project_drafts(m.hcat(), (int) on.size());
+                    m.topk_rows(lg, m.mtp_nlog(), (int) on.size(), 1, t, v, m.mtp_nlog());
+                    std::vector<std::pair<int, int>> next;
+                    for (int j = 0; j < (int) on.size(); ++j) {
+                        const int b = on[j].first;
+                        d[b].push_back(t[j]);
+                        if (ctl[b].mtp_depth() > k + 1) next.push_back({b, j});
+                    }
+                    on = next;
+                }
+                rows[g].lay((int) G.size(), [&](int i) { return (int) d[G[i]].size(); }, [&](int i, int k) { return d[G[i]][k]; }, [&](int i) { return y[G[i]]; });
+                return true;
+            };
+            auto settle = [&](int g) {
+                const PipeRows & R = rows[g];
+                int32_t ys[PIPE_ROWS]; float vs[PIPE_ROWS];
+                m.topk_rows(m.logits_n(0), V, R.lanes * R.width, 1, ys, vs);
+                ++checks;
+                for (int i = 0; i < R.lanes; ++i) {
+                    const int b = grp[g][i], c = R.first(i), D = (int) d[b].size();
+                    int k = 0;
+                    while (k < D && d[b][k] == ys[c + k]) ++k;
+                    for (int j = 0; j <= k && (int) got[b].size() < n_gen; ++j) { got[b].push_back(j ? d[b][j - 1] : y[b]); gotv[b].push_back(vs[c + j]); }
+                    m.commit_col(b, c, k + 1);
+                    G9_CK(hipMemcpyAsync(hb[b].p, m.h_n(c), (size_t) (k + 1) * HW * 4, hipMemcpyDeviceToDevice, m.stream()));
+                    ph[b] = hb[b].as<float>();
+                    y[b] = ys[c + k];
+                    pt[b].assign(d[b].begin(), d[b].begin() + k); pt[b].push_back(y[b]);
+                    ctl[b].seen(d[b][0], k > 0, 0, k);
+                    for (int32_t t : pt[b]) ctl[b].tok(t);
+                    drafted += D; held += k;
+                    if (n_full == 0 && (int) got[b].size() >= n_gen) {
+                        for (auto & x : got) n_full += x.size();
+                        t_full = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
+                    }
+                }
+            };
+            pipe_groups(draft, [&](int g) { m.pipe_far(g, grp[g].data(), rows[g].lanes, rows[g].toks.data(), rows[g].width); },
+                        [&](int g) { m.pipe_home(g); }, settle);
+        } else if (pipe && B >= 2) {   // group 0: the first (B + 1) / 2 slots, group 1 the rest; each group's next step queued at once
             const int h = (B + 1) / 2, gb[2] = {0, h}, gn[2] = {h, B - h};
             std::vector<int32_t> gi(B); std::vector<float> gv(B);
             for (int g = 0; g < 2; ++g) {
@@ -688,6 +763,8 @@ int main(int argc, char ** argv) {
         }
         fprintf(stderr, "batch %d%s: %d tokens a slot; alone %.1f tok/s, batched %.1f tok/s total (%.1f a slot, %.2fx); %d of %d slots token- and logit-identical\n",
                 B, pipe ? " (2 groups in flight)" : "", n_gen, B * n_gen / t_alone, B * n_gen / t_b, n_gen / t_b, t_alone / t_b, same, B);
+        if (pipe_mtp) fprintf(stderr, "with drafts: %ld checks, %.2f drafts and %.2f kept a check; %.1f tok/s while all %d slots were writing\n",
+                              checks, (double) drafted / std::max(1L, checks), (double) held / std::max(1L, checks), n_full / std::max(1e-9, t_full), B);
         // kmap reads the last decode line: here a batched step is one "token" (B tokens, one a slot)
         fprintf(stderr, "decode %d tokens %.2f s (%.2f tok/s) (batched steps of %d slots)\n", n_gen, t_b, n_gen / t_b, B);
         return same == B ? 0 : 2;

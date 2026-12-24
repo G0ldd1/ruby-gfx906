@@ -188,6 +188,14 @@ public:
     bool can_verify_batch(int S, int C) const;
     void verify_batch(const int * slots, int S, const int32_t * toks, int C);
     void commit_col(int s, int col, int a);
+    // the same check on a layer split, two groups of slots in flight (G9_PIPE_MTP; qwen4_pipe_verify.inc, the order of the calls in
+    // core/pipe_groups.h): pipe_far queues the far card's layers for S slots of C tokens (S * C <= BMAX), pipe_home the rest;
+    // logits_n(), h_n() and commit_col() are that group's until the other's pipe_home. Meanwhile only the other group's calls
+    // and mtp() for slots that are not in flight. enable: once, false when the model or the layout has none (or no room)
+    bool enable_pipe_verify();
+    void pipe_far(int g, const int * slots, int S, const int32_t * toks, int C);
+    void pipe_home(int g);
+    void pipe_drop();                      // after an error: waits for both cards and forgets the passes
     void drop_n() { last_n_ = 0; }         // after an error between forward_n and commit: forget the forward_n
     const float * prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits = nullptr);
     // an image: n = nx * ny embedding rows (host, n_embd floats each, row-major over the grid) at KV rows n_past ..
@@ -405,6 +413,7 @@ private:
     hipStream_t lst(int il) const { return !split_ || (owner(il) == dev_far_) == far_ ? st_ : alt_st_; }   // layer il's card's stream
     void sync_both() { G9_CK(hipStreamSynchronize(st_)); if (split_) G9_CK(hipStreamSynchronize(alt_st_)); }   // the far card's stream, whichever side is active
     void hop(DevBuf & b, size_t bytes);    // on the far side: b's first bytes to home's b, home becomes current
+    void hop_out(DevBuf & b, size_t bytes), hop_in(DevBuf & b, size_t bytes);   // its two halves: far's copy out, home's copy in
     void hop_x(const float * pend, int nt); // qwen35: add the pending FFN output, hop xres_
     void zero_state(std::vector<DevBuf> & v);   // per-layer buffers on their cards (stream-ordered on one card)
 
@@ -412,12 +421,22 @@ private:
     const float * q4_decode(int token, const float * embd, const int * pos4);
     // decode_batch for qwen4: the trunk on B columns (hc mixers, MoE, matvecs batched); per column on its slot's state:
     // the PLE conv / history, the GDN head, the attention (dense or QSA) and the indexer cache (q4_gdn_b, q4_attn_b)
-    const float * q4_decode_batch(const int * slots, const int32_t * toks, int B);
+    const float * q4_decode_batch(const int * slots, const int32_t * toks, int B, int half = 0);
     void q4_gdn_b(int il, const int * slots, int B);
     int vc_ = 1;                           // decode_batch's columns a slot (verify_batch: C, the slot repeated)
     int vc_last_ = 0;
     std::vector<int32_t> vtoks_;
     std::map<std::pair<int, int>, DevBuf> vcl_;   // (slot, first column): its k_gdn_commit table
+    void commit_table_col(DevBuf & cl, int col, int lo, int hi);   // that table for the current slot's layers lo .. hi - 1
+    // pipe_far / pipe_home: a group's pass (its columns' slots and tokens), group 1's own far rows, the far card's commit tables
+    struct PipePass { std::vector<int> cols; std::vector<int32_t> toks; int C = 0, open = 0; bool at_hop = false; };   // open: slots not committed yet
+    PipePass pipe_[2];
+    bool pipe_on_ = false;
+    int pipe_g_ = -1;                      // the group of the last pipe_home
+    DevBuf pb_gsv_, pb_qkvs_, pb_pn_;
+    std::map<std::pair<int, int>, DevBuf> pipe_cl_;   // (slot, first column + BMAX x group)
+    void pipe_bank(int g);
+    void pipe_commit_far(int s, int col, int a);
     void q4_attn_b(int il, const int * slots, int B, const int *offsets = nullptr);
     bool q4_attn_dense_b(int il, const int * slots, int B, const int *offsets = nullptr);
     void q4_attn_col(int il, int col);                           // column col's attention on the current slot (decode()'s launches)

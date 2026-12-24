@@ -48,7 +48,9 @@ __global__ void __launch_bounds__(1024) k_q4_r17_combine_b(AttnBTab tab, const f
     if (threadIdx.x < 64) q8_1_store(v, q, b * qs + h * 256 + by * 64 + threadIdx.x);
 }
 
-const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, int B) {
+// half (layer split, qwen4_pipe_verify.inc): 1 only the far card's layers, up to the hand-off (nullptr; the far card stays the
+// current one), 2 the rest, 0 all of it
+const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, int B, int half) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, HW = c.hcw();
     if (B < 1 || B > BMAX) throw std::runtime_error("qwen4: decode_batch 1..BMAX slots");
@@ -63,13 +65,15 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
     }
     const int keep = slot_;
     struct Slots { Slots() { g_q4_slots = true; } ~Slots() { g_q4_slots = false; } } slots_on;   // q4-slotsmax kernels (qwen4_slots.inc)
-    for (int b = 0; b < B; ++b) embed_row(f_, *emb_, toks[b], hrow_.data() + (size_t) b * E);
-    go_far();   // layer split: the first layers' card (no-op on one card)
-    q4_embed(hrow_.data(), B);
+    if (half != 2) {
+        for (int b = 0; b < B; ++b) embed_row(f_, *emb_, toks[b], hrow_.data() + (size_t) b * E);
+        go_far();   // layer split: the first layers' card (no-op on one card)
+        q4_embed(hrow_.data(), B);
+    }
     struct Cols { int & m; int v; Cols(int & m_, int nv) : m(m_), v(m_) { m = nv; } ~Cols() { m = v; } } cols(mv_cols_, BMAX);
     static const int hcc = getenv("G9_HC_C") ? std::max(1, atoi(getenv("G9_HC_C"))) : 2;   // hc mixer columns a block
     Cols hcols(hcc_, hcc);
-    if (c.ple_layer >= 0) {   // each column's n-gram window from its slot's token history (ple_gather reads ple_bat_)
+    if (c.ple_layer >= 0 && half != 2) {   // each column's n-gram window from its slot's token history (ple_gather reads ple_bat_)
         const int NP = c.ple_ngram - 1;
         ple_bat_.resize((size_t) B * (NP + 1));
         for (int b = 0; b < B; ++b) {
@@ -95,20 +99,24 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
             }
         }
     }
-    for (int b = 0; b < B; b += vc_) { use_slot(slots[b]); q4_record_pool_positions(n_past_, vc_); }
+    for (int b = 0; b < B && half != 2; b += vc_) { use_slot(slots[b]); q4_record_pool_positions(n_past_, vc_); }
     use_slot(keep);
+    int offs[BMAX];   // a check's rows after its slot's n_past: q8_0 KV then takes the one-launch dense attention too
+    for (int b = 0; b < B; ++b) offs[b] = b % vc_;
     const float * pend = nullptr;
-    for (int il = 0; il < c.n_layer; ++il) {
+    for (int il = half == 2 ? split_ : 0; il < c.n_layer; ++il) {
         if (il == c.ple_layer) { if (pend) hc_post(B); pend = nullptr; ple_apply(B, slots); }
         if (split_ && il == split_) {   // the combine first, then the hc residual crosses (as q4_body)
             if (pend) hc_post(B);
             pend = nullptr;
-            hop(hres_, (size_t) B * HW * 4);
+            if (half == 1) { hop_out(hres_, (size_t) B * HW * 4); return nullptr; }
+            if (half == 2) { hop_in(hres_, (size_t) B * HW * 4); q8_src_ = nullptr; }
+            else hop(hres_, (size_t) B * HW * 4);
         }
         hc_pre(L(il, "hc_attn_"), hres_.as<float>(), B, true, pend);
         dfl_tap(il, B);
         if (c.is_recr[il]) q4_gdn_b(il, slots, B);
-        else q4_attn_b(il, slots, B);
+        else q4_attn_b(il, slots, B, half ? offs : nullptr);
         hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), B, true, t_.as<float>());
         layer_moe(il, B);
         pend = t_.as<float>();
