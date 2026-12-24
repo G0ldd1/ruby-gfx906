@@ -132,6 +132,9 @@ int main(int argc, char ** argv) {
         }
         ok(fast_apply().empty(), "a second engine changes nothing");
     }
+    ok(!fast_layer_split(1), "no layer split without G9_SPLIT");
+    setenv("G9_SPLIT", "0,1", 1); ok(fast_layer_split(1) && !fast_layer_split(2) && !fast_single(1), "a layer split");
+    setenv("G9_RSPLIT", "0,1", 1); ok(!fast_layer_split(1), "not with a row split"); unsetenv("G9_RSPLIT"); unsetenv("G9_SPLIT");
     clear(); setenv("G9_R9_VER", "0", 1); setenv("G9_R6_HC", "1", 1); fast_apply();
     ok(env("G9_R9_VER") == "0" && env("G9_R6_HC") == "1" && env("G9_R11_PACK") == "1", "a user's setting wins");
     for (auto v : ALL) if (strcmp(v, "G9_R5_ROUTER")) { clear(); setenv(v, "0", 1); fast_apply(); ok(env(v) == "0", "each setting can be turned off alone"); }
