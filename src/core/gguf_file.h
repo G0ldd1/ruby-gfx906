@@ -39,6 +39,8 @@ public:
 
     const std::string & path() const { return path_; }
     const std::string & arch() const { return arch_; }
+    // Whole-file identity checks must never treat disjoint shard mappings as contiguous.
+    const uint8_t * single_file_data() const { return extra_.empty() && !n_missing_ ? map_ : nullptr; }
     size_t file_size() const { return size_ + extra_size_; }   // all files of a split model
     int n_files() const { return 1 + (int) extra_.size(); }
     int64_t n_missing() const { return n_missing_; }                    // tensors of split files not found (see open)

@@ -57,7 +57,7 @@ FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, b
 }
 
 FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
-                     int lo, int hi, bool head) {
+                     int lo, int hi, bool head, const GGUFFile * opened_head) {
     FitPlan p;
     // weights: the same tensors and layouts as Weights::load in the Qwen35 constructor (layer split: blk.<lo..hi-1> here,
     // everything else, the MTP block included, with the head)
@@ -75,8 +75,9 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bo
     for (int il = lo; il < hi; ++il) (c.is_recr[il] ? n_recr : n_attn) += 1;
     if (load_mtp && head && mtp_path.empty()) for (int il = c.n_layer; il < c.n_layer_all; ++il) n_attn += !c.is_recr[il];
     if (load_mtp && head && !mtp_path.empty()) {
-        GGUFFile m;
-        m.open(mtp_path);
+        GGUFFile local;
+        if (!opened_head) local.open(mtp_path);
+        const GGUFFile & m = opened_head ? *opened_head : local;
         const std::string pre = "blk." + std::to_string(c.n_layer) + ".";
         for (auto & t : m.tensors()) if (t.name.rfind(pre, 0) == 0) p.weights += mat_bytes(t);
         n_attn += 1;
