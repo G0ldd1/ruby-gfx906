@@ -443,7 +443,8 @@ private:
     std::mutex mu_;
 };
 
-// --mmproj with a Muse Glimmer projector (clip.vision.projector_type muse-glimmer-1.5): GlimmerVisionEncoder on the CPU, an
+// --mmproj with a Muse Glimmer projector (clip.vision.projector_type muse-glimmer-1.5): GlimmerVisionEncoder on the CPU, or with
+// G9_VISION_GPU=1 its tower on the home card (glimmer_vision_gpu.inc; the CPU when the card has no room), an
 // encoder cache keyed by the image file's SHA-256 (G9_GL_VCACHE_MB, default 1024: Claude Code sends every image of a chat
 // with every turn). Encoding is serialised (each call already uses every OpenMP thread).
 struct GlimmerImages {
@@ -459,8 +460,15 @@ struct GlimmerImages {
         if (const char * e = getenv("G9_GL_VTHREADS")) o.n_threads = atoi(e);
         if (const char * e = getenv("G9_GL_IMAGE_MAX_TOKENS")) o.max_tokens = std::max(16, std::min(4096, atoi(e)));
         enc = std::make_unique<g9::GlimmerVisionEncoder>(path, o);
-        fprintf(stderr, "g9-server: Muse Glimmer vision: %s (%zu tensors, %.2f GB, CPU, at most %d rows an image)\n", path.c_str(),
-                enc->n_tensors_bound(), enc->weight_bytes() / 1e9, o.max_tokens);
+        std::string where = "CPU";
+        if (getenv("G9_VISION_GPU") && atoi(getenv("G9_VISION_GPU")) != 0) {   // made after the engine: the first card's room is what is left
+            const char * ts = getenv("G9_TSPLIT");
+            where = "";
+            if (enc->enable_gpu(ts && *ts ? atoi(ts) : 0, where)) where = "GPU: " + where;
+            else where = "CPU, as the GPU encoder is not possible: " + where;
+        }
+        fprintf(stderr, "g9-server: Muse Glimmer vision: %s (%zu tensors, %.2f GB, %s, at most %d rows an image)\n", path.c_str(),
+                enc->n_tensors_bound(), enc->weight_bytes() / 1e9, where.c_str(), o.max_tokens);
     }
     static bool is_glimmer(const std::string & mmproj) {
         const std::string t = g9::GlimmerVisionEncoder::probe_projector_type(mmproj);
@@ -507,7 +515,7 @@ struct GlimmerImages {
         Ent e;
         e.n = o.n_tokens;
         e.rows = std::make_shared<const std::vector<float>>(std::move(o.embd));
-        fprintf(stderr, "g9-server: Muse Glimmer image %dx%d -> %dx%d px, %d rows (%dx%d), encoded in %.0f ms\n", w, h, o.in_w, o.in_h, o.n_tokens, o.nx, o.ny, ms);
+        fprintf(stderr, "g9-server: Muse Glimmer image %dx%d -> %dx%d px, %d rows (%dx%d), encoded in %.0f ms (%s)\n", w, h, o.in_w, o.in_h, o.n_tokens, o.nx, o.ny, ms, o.gpu ? "GPU" : "CPU");
         const size_t b = e.rows->size() * 4;
         if (cap > 0 && b <= cap) {
             lru.push_front(id);

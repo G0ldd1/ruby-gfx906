@@ -19,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace g9 {
@@ -52,6 +53,39 @@ struct GlimmerVisionHParams {
     float std[3] = {0.5f, 0.5f, 0.5f};
 };
 
+// The tower on a card (src/models/muse-glimmer/glimmer_vision_gpu.inc): what the encoder hands it, by pointers into the mmap.
+struct GlimmerVisionGpuDesc {
+    struct M { const void * data = nullptr; bool bf16 = true; int K = 0, N = 0; };   // [N][K]
+    struct L { M q, k, v, o, up, down; const float * bq, * bk, * bv, * bo, * bup, * bdown, * ln1_w, * ln1_b, * ln2_w, * ln2_b; };
+    int D = 0, F = 0, NH = 0, n_merge = 2, sparse_factor = 4, max_patches = 4096;
+    float eps = 1e-5f;
+    bool bf16_act = true;       // Options::bf16_activations: the matmuls' inputs rounded to bf16
+    std::vector<L> layers;
+    M mm0, mm1, mm2;
+    const float * pre_w = nullptr, * pre_b = nullptr, * post_w = nullptr, * post_b = nullptr;
+};
+struct GlimmerVisionGpuJob {
+    int T = 0;                                      // patches
+    const float * x = nullptr;                      // [T][D] after the position table, in window order
+    const int32_t * pos_w = nullptr, * pos_h = nullptr;
+    const float * cs = nullptr;                     // [n_pos][head dim / 4][cos, sin]
+    int n_pos = 0;
+    std::vector<std::pair<int, int>> segs;          // the windows: offset, length
+    int n_out = 0, n_pool = 1;                      // output rows; patches averaged into one before the shuffle
+    const int32_t * src = nullptr;                  // [n_out][4][n_pool]: the patches (window order) of each output row
+    float * out = nullptr;                          // [n_out][proj_dim]
+    const std::function<void(const char *, const float *, int, int)> * debug = nullptr;   // Options::debug: layer_out-<il> (not the last)
+};
+class GlimmerVisionGpu {
+public:
+    virtual ~GlimmerVisionGpu() = default;
+    virtual void run(const GlimmerVisionGpuJob & j) = 0;   // throws when it cannot (the caller encodes on the CPU)
+    virtual int max_patches() const = 0;
+    virtual std::string info() const = 0;
+};
+// null with the reason in `why` when the card has no room or the file another shape. Weak: a program without g9core has none.
+__attribute__((weak)) std::unique_ptr<GlimmerVisionGpu> glimmer_vision_gpu_make(const GlimmerVisionGpuDesc & d, int dev, std::string & why);
+
 struct GlimmerVisionOutput {
     int nx = 0, ny = 0;           // output token grid (merged): rows are in raster order, nx a row
     int n_tokens = 0;             // nx * ny
@@ -59,6 +93,7 @@ struct GlimmerVisionOutput {
     int in_w = 0, in_h = 0;       // the resized input the encoder saw, pixels
     std::vector<float> embd;      // n_tokens * n_embd, row-major
     double preprocess_ms = 0, encode_ms = 0;
+    bool gpu = false;             // encoded on the card
 };
 
 class GlimmerVisionEncoder {
@@ -109,6 +144,11 @@ public:
     static void grid_size(int img_w, int img_h, int patch_hw, int max_tokens, int & out_w, int & out_h);
     void target_size(int img_w, int img_h, bool video, int & out_w, int & out_h) const;
     int n_output_tokens(int img_w, int img_h, bool video = false) const;
+
+    // Run the tower on card dev from now on (the patches and the position table stay on the CPU). False with the reason in
+    // info when it cannot: then, and for any image the card fails on, the CPU encodes. Call it before the first encode.
+    bool enable_gpu(int dev, std::string & info);
+    bool on_gpu() const;
 
     // Encode one still image: packed RGB u8, w*h*3 bytes, row-major. Resizes (Lanczos, Pillow-exact),
     // normalizes, encodes. Thread-safe for concurrent calls (no shared mutable state), though each call
