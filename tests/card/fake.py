@@ -21,7 +21,8 @@ def kernels(widths):
         for w in (1, 2, 3):
             add("k_q4_r27_hc<%d, true>" % w, [52]); add("k_q4_r27_hc<%d, false>" % w, [32])
     add("k_q4_hcf<3>"); add("k_hc_norm_b")
-    if fast or on("G9_R11_PACK"):
+    xl = "_K_XL" in args[0] and "Q3" not in args[0] or "Q4_K_M" in args[0]
+    if xl and (fast or on("G9_R11_PACK")):
         if E.get("G9_R11_PACK") != "0":
             add("k_q4_r11_gu<true>")
             add("k_q4_r25_down" if on("G9_R25_ASM") and not bad("inactive") else "k_q4_r11_down<(ggml_type)14, true, false>",
@@ -30,7 +31,7 @@ def kernels(widths):
             add("k_q4_r9_gu<3>"); add("k_q4_down_tile<3>")
     else:
         add("k_q4_gu<3>"); add("k_q4_down<3>")
-    if fast:
+    if (fast or on("G9_R8_FUSE")) and not (WRONG == "inactive" and "XL-" not in args[0]):
         add("k_q4_r8_prep<1>"); add("k_q4_r20_combine<4>")
     if q5 and on("G9_Q6_EXACT") and not bad("inactive"):
         for k in ("k_q6x_router", "k_q6x_gu<true>", "k_q6x_down<true>"):

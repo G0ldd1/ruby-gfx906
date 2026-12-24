@@ -6,7 +6,7 @@ reports a speed. **None has run on a card yet.** Each has `--dry-run`, writes `S
 
 | Script | What it answers | Tree it needs |
 |---|---|---|
-| `qualify.py FEATURE --quant q4\|q5` | one kernel switch off against on: logits, replies with MTP, two chats, tools, memory, and which kernels really ran | a build with that switch: r27 (PR 66), r25 (PR 69), penalty (PR 64), q6exact (PR 76), fast (`G9_FAST`), or all of them (combined) |
+| `qualify.py FEATURE --quant Q` | one kernel switch off against on: logits, replies with MTP, two chats, tools, memory, and which kernels really ran | a build with that switch: r27 (PR 66), r25 (PR 69), penalty (PR 64), q6exact (PR 76), fast (`G9_FAST`), or all of them (combined). `quant` runs the 2.2.2 switches on the other five files: a short check, the full one only on UD-IQ3_XXS |
 | `api_tools_live.py` | the four APIs, cancelling, cache isolation, tool calls, the ruby tools and Codex on a live server | this branch or later |
 | `spec_observe.py` | tokens drafted, accepted, rejected and emitted per MTP cycle | any |
 | `launch_args_safety.py --lib FILE` | whether launch arguments in card memory change text, leak or hang | any, plus the library |

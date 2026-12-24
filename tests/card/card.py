@@ -12,12 +12,21 @@ OUT = Path(os.environ.get("CARD_OUT", LLMS / "ruby-card-tests/out"))
 OBSERVER = Path(os.environ.get("CARD_OBSERVER", LLMS / "ruby-card-tests/observe.so"))
 HEAD = LLMS / "qwen4/mtp1207/head/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf"
 MODEL = {"q4": LLMS / "qwen4/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
-         "q5": LLMS / "qwen4/audit51-q5/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf"}
+         "q5": LLMS / "qwen4/audit51-q5/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf",
+         **{k: LLMS / ("qwen4/models/Qwen4-35B-A3B-UD-%s-00001-of-00002.gguf" % q) for k, q in (("q4m", "Q4_K_M"), ("iq4", "IQ4_XS"), ("iq3", "IQ3_XXS"), ("iq2", "IQ2_M"))},
+         # no room on the models drive: read from the network drive
+         "q3xl": Path("/mnt/nas/LLM - Models/qwen4-35b-a3b/unsloth__Qwen4-35B-A3B-GGUF/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf")}
 SHA = {   # the files the tests are written for
     "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
     "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
     "Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf": "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a",
     "Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf": "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e",
+    "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf": "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76",
+    "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf": "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967",
+    "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf": "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c",
+    "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf": "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb",
+    "Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf": "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38",
+    **{"Qwen4-35B-A3B-UD-%s-00002-of-00002.gguf" % q: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" for q in ("Q4_K_M", "Q3_K_XL", "IQ4_XS", "IQ3_XXS", "IQ2_M")},     # part 2 is the same file
     "mtp-Qwen4-35B-A3B-1207-Q8_0.gguf": "da9dd83a653cb3cc92aa60e8dee2feacc6ac3ea6204912f5480c2b093f8ae265"}
 HEAD_LOG = "qwen35: MTP head: "
 OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -137,7 +146,7 @@ class Build:
                "--group-add", "video", "--group-add", str(Path("/dev/kfd").stat().st_gid), "--security-opt", "seccomp=unconfined",
                "--ulimit", "core=0", "--user", "%d:%d" % (os.getuid(), os.getgid()), "-e", "HOME=/tmp",
                "-v", "%s:%s:ro" % (LLMS, LLMS), "-v", "%s:%s" % (out, out), "-w", str(self.tree)]
-        for m in mounts:
+        for m in [*mounts, *{x.parent: 0 for x in args if isinstance(x, Path) and x.is_relative_to("/mnt")}]:      # a model outside LLMS
             cmd += ["--mount", "type=bind,source=%s,target=%s,readonly" % (m, m)]
         for k, v in env.items():
             cmd += ["-e", "%s=%s" % (k, v)]

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""qualify.py FEATURE --quant q4|q5 --tree DIR [--part LIST] [--dry-run]: one optional kernel switch, off against on, in one build.
+"""qualify.py FEATURE --quant Q --tree DIR [--part LIST] [--dry-run]: one optional kernel switch, off against on, in one build.
 
 FEATURE: r27 (PR 66), r25 (PR 69), penalty (PR 64), q6exact (PR 76), fast (G9_FAST), combined
-(all five together: every one's kernels must run, or its soak cannot be shared). One card, through gpuq, no speed verdict.
+(all five together: every one's kernels must run, or its soak cannot be shared), all on q4 and q5 (the XL files). quant: the switches of
+src/core/fast.h, set by hand, on a file G9_FAST does not know yet (q4m, q3xl, iq4, iq3, iq2), with --with r27,r25,penalty on top. The code
+is the one q4 and q5 already proved, so it only asks what the other weight formats change (LIGHT). One card, through gpuq, no speed verdict.
 Parts (default: all but kld and soak):
   logits   check-n (every batch width against plain decoding, bit for bit) and one hash over all logits: the arms must agree
   replies  fixed prompts with MTP 4, temperature 0: the same text in every arm; penalised prompts for the penalty switch
@@ -19,7 +21,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import card
 
-KLD = {"q4": ("qwen4-ud-q4kxl", 4), "q5": ("qwen4-ud-q5kxl-q5kxl16", 16)}       # reference, chunks
+KLD = {"q4": ("qwen4-ud-q4kxl", 4), "q5": ("qwen4-ud-q5kxl-q5kxl16", 16),       # reference, chunks
+       **{k: ("qwen4-ud-%s-%s16" % (n, n), 16) for k, n in (("q4m", "q4km"), ("q3xl", "q3kxl"), ("iq4", "iq4xs"), ("iq3", "iq3xxs"), ("iq2", "iq2m"))}}
+LIGHT = {"q4m": "logits,replies", "q3xl": "logits,replies", "iq4": "logits,replies", "iq2": "logits,replies",
+         "iq3": "logits,replies,slots,tools"}       # the file furthest from the XL ones (no packed experts) stands for the others
 COMMON = {"G9_TUNE": "", "G9_SPEC_ADAPT": 0, "G9_LOOKUP": 0, "G9_NGRAM": 0, "G9_WARMUP": 1}
 PARTS = ("logits", "replies", "slots", "tools", "kld", "soak")
 VRAM_ROOM = 64      # MB an arm may use more than the first one before it is reported as a failure (16 GB cards)
@@ -33,7 +38,15 @@ FAST = "g9: faster Qwen4 kernels on"                     # the log line of src/c
 Q6 = r"/k_mv_q8_ids2<\(ggml_type\)14\b/"
 
 
-def features(quant):
+def fast_env():
+    """the switches G9_FAST sets, from its own source"""
+    got = re.findall(r'\{"(G9_\w+)", "(\w+)"\}', (card.HERE.parent.parent / "src/core/fast.h").read_text(encoding="utf-8"))
+    if len(got) < 10:
+        sys.exit("src/core/fast.h: its list of switches was not found")
+    return dict(got)
+
+
+def features(quant, extra=()):
     r11 = r"/k_q4_r11_down<\(ggml_type\)14\b/"
     r27 = [r"/k_q4_r27_hc<%d, %s>/" % (n, s) for n in (1, 2, 3) for s in ("true", "false")]
     q6 = ("k_q6x_router", "k_q6x_gu", "k_q6x_down")
@@ -59,6 +72,12 @@ def features(quant):
             Arm("on-unpacked", dict(G9_R11_PACK=0), ("k_q4_r9_gu", "k_q4_down_tile"), ("k_q4_r11_", *plain), log=FAST)], True),
         "penalty": Feature(64, "G9_PEN_MTP", dict(G9_FAST=0, G9_R6_HC=0), [Arm("unset", {}, mtp=False)] + [
             Arm(m + d, dict(G9_PEN_MTP=m, G9_PEN_DRAFT=d), mtp=m == "1") for m in "01" for d in "01"])}
+    packed = quant == "q4m"         # only Q4_K_M has layers R11 can pack (gate/up Q4_K or Q5_K, down Q5_K or Q6_K)
+    down = "k_q4_r25_down" if "r25" in extra else "k_q4_r11_down"
+    f["quant"] = Feature(None, FAST, dict(G9_FAST=0), [
+        Arm("off", {}, (), (*("k_q4_r%d_" % n for n in (8, 9, 11, 19, 20, 25, 27)), *plain)),
+        Arm("on", {**fast_env(), **{k: v for x in extra for k, v in (dict(G9_PEN_MTP=1, G9_PEN_DRAFT=1) if x == "penalty" else f[x].arms[1].env).items()}},
+            fast[2:] + (("k_q4_r11_gu", down) if packed else ()), plain if packed else (*plain, "k_q4_r11_", "k_q4_r25_down"))])
     # everything together, on top of the defaults. No pins: setting G9_MOE_FUSE or G9_MOE_MMQ would switch the defaults off
     stack = [f[k].arms[1] for k in ("r27", "r25", "q6exact")]
     env = {**{k: v for x in stack for k, v in x.env.items()}, "G9_PEN_MTP": 1, "G9_PEN_DRAFT": 1}
@@ -231,17 +250,24 @@ def kld(a, build, out, f, arm):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("feature", choices=sorted(features("q4")))
-    ap.add_argument("--quant", choices=("q4", "q5"), required=True)
-    ap.add_argument("--part", default="logits,replies,slots,tools")
+    ap.add_argument("--quant", choices=tuple(KLD), required=True)
+    ap.add_argument("--part", help="default: logits,replies,slots,tools; for the feature quant what LIGHT says")
+    ap.add_argument("--with", dest="extra", default="", help="feature quant: further switches to turn on, from r27,r25,penalty")
     ap.add_argument("--ctx", type=int, default=32768)
     ap.add_argument("--minutes", type=float, default=30, help="soak")
     ap.add_argument("--head", default=str(card.HEAD), help="separate MTP head, by default the one ruby pull fetches; none: the one in the model")
     card.add_args(ap)
     a = ap.parse_args()
-    a.part = a.part.split(",")
+    if (a.feature == "quant") != (a.quant in LIGHT):
+        ap.error("the feature quant goes with %s, every other feature with q4 or q5" % ", ".join(LIGHT))
+    a.extra = [x for x in a.extra.split(",") if x]
+    if a.extra and (a.feature != "quant" or set(a.extra) - {"r27", "r25", "penalty"}):
+        ap.error("--with takes r27, r25 and penalty, for the feature quant")
+    plan = (LIGHT.get(a.quant) or "logits,replies,slots,tools").split(",")
+    a.part = a.part.split(",") if a.part else plan
     if set(a.part) - set(PARTS):
         ap.error("parts: " + ", ".join(PARTS))
-    f = features(a.quant)[a.feature]
+    f = features(a.quant, a.extra)[a.feature]
     a.arms = f.arms
     a.observe = any(x.must or x.must_not for x in f.arms)
     build = card.Build(a, ["g9-server", "g9-gen", "g9-kld"])
@@ -319,7 +345,7 @@ def main():
             notes.append("soak: %g minutes with %s" % (a.minutes, on.name))
         for p in PARTS[:4]:
             if p not in a.part:
-                open_.append("part " + p)
+                (open_ if p in plan else notes).append("part " + p + ("" if p in plan else ": not run here, shown on q4, q5 and iq3"))
         if a.feature in ("penalty", "combined"):
             notes.append("not covered here: that G9_PEN_DRAFT changes the draft side only (the PR's own tests/penalty_q4.py and g9-sampler-test)")
     except (card.Stall, RuntimeError) as e:

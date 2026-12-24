@@ -19,6 +19,11 @@ CASES += [(Q("q6exact", "q5"), "", 3, "NOT RUN part tools"), (Q("fast", "q5"), "
           (Q("combined", "q5"), "", 3, "NOT RUN part tools"), (Q("combined", "q5"), "inactive", 1, "k_q6x_router never ran"), (Q("combined"), "inactive", 1, "k_q4_r25_down never ran"),
           (Q("fast"), "head", 1, "MTP head: wanted"), ([*Q("fast"), "--head", "none"], "", 3, "INCOMPLETE"), (Q("fast"), "silent", 1, "did not say"), (Q("fast"), "forced", 1, "the defaults were on with G9_FAST=0"), (Q("combined"), "silent", 1, "did not say"), (Q("combined"), "nomtp", 1, "MTP did not run with penalties"), (Q("r25", parts="replies"), "", 3, "only checked with the logits part"),
           (S, "", 0, "VERDICT PASS"), (S, "counts", 1, "do not add up")]
+L5 = lambda q, *more: ["qualify.py", "quant", "--quant", q, *more]
+CASES += [(L5(q), "", 0, "VERDICT PASS") for q in ("q4m", "q3xl", "iq4", "iq2")] + [
+          (L5("iq3", "--part", "logits,replies,slots"), "", 3, "NOT RUN part tools"), (L5("q4m", "--with", "r25,r27"), "", 0, "VERDICT PASS"),
+          (L5("iq2"), "inactive", 1, "_prep/ never ran"), (L5("q4m"), "inactive", 1, "_combine/ never ran"), (L5("iq4", "--with", "r27"), "logits+worse", 1, "worse than off"),
+          (L5("iq2", "--with", "r27"), "text", 1, "the text differs after"), (L5("iq4"), "forced", 1, "the defaults were on with G9_FAST=0")]
 if len(sys.argv) > 1:       # the launch_args library, any file will do
     L = ["launch_args_safety.py", "--quant", "q4", "--lib", sys.argv[1], "--rounds", "8"]
     CASES += [(L, "", 0, "VERDICT PASS"), (L, "unused", 1, "1000 with arguments"), (L, "text", 1, "differs with the library")]
