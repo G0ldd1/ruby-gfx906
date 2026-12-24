@@ -195,11 +195,12 @@ public:
         while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
         L = std::min(L, img_agree(cur_imgs_, req, L));
         L = std::min(L, (size_t) N - 1);
+        const bool shared = !scope_;   // chats of a session of their own (X-Ruby-Session) never go to the kept chats, which are found by their tokens
         if (scope_ != r.scope) { L = 0; scope_ = r.scope; }   // another session's state
         if (!r.imgs.empty()) L = uncut(L);
         if (m.n_past() != (int) cur_.size()) L = 0;   // the state is not what cur_ says (an error before): start over
-        if (arch_[0] && L < cur_.size()) archive(L);   // the rows past L are about to be rewritten
-        const bool resumed = arch_[0] && r.imgs.empty() && resume(T, L);
+        if (arch_[0] && shared && L < cur_.size()) archive(L);   // the rows past L are about to be rewritten
+        const bool resumed = arch_[0] && !scope_ && r.imgs.empty() && resume(T, L);
         if (!resumed && (L != cur_.size() || m.n_past() != (int) cur_.size())) {
             int f = m.n_past() == (int) cur_.size() ? m.rewind_floor((int) L) : 0;
             if (f < (int) L) {
