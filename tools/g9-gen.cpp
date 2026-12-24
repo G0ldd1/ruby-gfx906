@@ -266,6 +266,8 @@ int main(int argc, char ** argv) {
     float mtp_gap = -1;
     int draft_vocab = -1;
     std::string mtp_file, image, mmproj, dflash;
+    std::vector<LoraSpec> loras = parse_lora_env(getenv("G9_LORA"));
+    bool lora_cli = false;
     int depth = 0, pp = 0, batch = 0;
     bool pipe = false;
     bool kv_q8 = false, kv_host = false, pfile = false, lookup = false;
@@ -308,6 +310,16 @@ int main(int argc, char ** argv) {
         else if (a == "--min-p") sp.min_p = std::stof(next());
         else if (a == "--seed") sp.seed = (uint32_t) std::stoul(next());
         else if (a == "--lookup") lookup = true;   // Glimmer, greedy: prompt-lookup drafts verified by forward_n (up to 24 columns)
+        else if (a == "--lora") {
+            if (!lora_cli) { loras.clear(); lora_cli = true; }
+            loras.push_back(parse_lora_spec(next()));
+        }
+        else if (a == "--lora-scaled") {
+            if (!lora_cli) { loras.clear(); lora_cli = true; }
+            const std::string p = next();
+            const float sc = std::stof(next());
+            loras.push_back({p, sc});
+        }
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
     Text tx(argv[1]);
@@ -587,6 +599,7 @@ int main(int argc, char ** argv) {
     o.fit_draft_vocab = ms.vocab;
     if (batch > 0) o.n_slots = batch;
     o.dflash_path = dflash;
+    o.loras = loras;
     Qwen35 m(f, mc.qwen, o);
     print_vram_use("g9-gen");
     if (!image.empty()) {   // image + text prompt: vision encoder (mtmd, CPU), our prefill_embd, plain decode

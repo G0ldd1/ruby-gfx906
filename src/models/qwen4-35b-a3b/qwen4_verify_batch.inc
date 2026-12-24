@@ -46,6 +46,7 @@ const float * Qwen35::project_drafts(float *hidden, int count) {
         if (Wr.L.row) Wr.L.N = std::min<int64_t>(mtp_vocab, Wo.L.N);
         else { Wr.L.N = std::min<int64_t>((mtp_vocab + 63) / 64 * 64, Wo.L.N); Wr.L.n_rg = (Wr.L.N + 63) / 64; }
         mv_q8(Wr, 0, q8_.p, Wr.L.K / QK8, output, Wr.L.N, count, st_);
+        lora_add(q4_lm(f_), xn_.as<float>(), c_.n_embd, output, Wr.L.N, count, (int) Wr.L.N);
         mtp_nlog_ = (int) Wr.L.N;
     } else mv(q4_lm(f_), xn_.as<float>(), c_.n_embd, output, count);
     return output;
@@ -118,6 +119,10 @@ void Qwen35::forward_verify(const VerifyBatch &batch) {
             const DevMat *w = q4_qkvz_mat(il);
             static const bool merged = !getenv("G9_QKVZ_N") || atoi(getenv("G9_QKVZ_N")) != 0;
             const bool joint = merged && w && qkvs_per_ >= (size_t)NMAX * w->L.N && q4_project_qkvz(w, rows);
+            if (joint) {
+                lora_add(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkv_.as<float>(), w->L.N, rows);
+                lora_add(L(il, "attn_gate.weight"), xn_.as<float>(), E, qkv_.as<float>() + c_.conv_dim(), w->L.N, rows);
+            }
             const DevMat &out = M(L(il, "ssm_out.weight"));
             for (int i = 0; i < batch.count; ++i) {
                 const auto &l = batch.lanes[i];
@@ -128,10 +133,14 @@ void Qwen35::forward_verify(const VerifyBatch &batch) {
                 VerifyView input(xn_, offset * sizeof(float)), output(t_, offset * sizeof(float));
                 VerifyView quant(q8_, offset / QK8 * sizeof(block_q8_1));
                 VerifyView packed(q8b_, joint ? (size_t)l.first * (out.L.K / QK8) * sizeof(block_q8_1) : 0);
+                VerifyView gdn_out(gn_, joint ? (size_t)l.first * c_.ssm_inner * sizeof(float) : 0);
                 q8_src_ = joint ? xn_.as<float>() : nullptr;
                 layer_gdn_n(il, l.width, nullptr, 0, joint ? qkv_.as<float>() + (size_t)l.first * w->L.N : nullptr);
             }
-            if (joint) mv_q8(out, 0, q8b_.p, out.L.K / QK8, t_.as<float>(), out.L.N, rows, st_);
+            if (joint) {
+                mv_q8(out, 0, q8b_.p, out.L.K / QK8, t_.as<float>(), out.L.N, rows, st_);
+                lora_add(L(il, "ssm_out.weight"), gn_.as<float>(), c_.ssm_inner, t_.as<float>(), out.L.N, rows);
+            }
             q8_src_ = nullptr;
         } else {
             q4_attn_b(il, batch.slots.data(), rows, batch.offsets.data());

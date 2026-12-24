@@ -317,6 +317,7 @@ static float mtp_gap = 0;
 // --dflash FILE (or G9_DFLASH), default off: a DFlash2 drafter GGUF for Qwen4-35B-A3B on one card (or --cards): up to 7 drafts
 // a pass beside the MTP head's; the verify is the same, so the text is too. Needs --mtp on.
 static std::string dflash_path;
+static std::vector<LoraSpec> lora_specs;
 // --edit-checkpoint (or G9_EDIT_CHECKPOINT=1), default off: a prompt's prefill also keeps a checkpoint 128 .. 255 tokens before
 // its end (CheckpointStore::prefill), so an edit to the last message re-prefills only the tail. It adds a prefill boundary,
 // which changes Qwen4's greedy output against an unsplit prefill; off, the prefill boundaries are the release's.
@@ -372,7 +373,7 @@ public:
         mc_ = load_config(f_);
         if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: only qwen35 so far");
         if (n_slots < 1) n_slots = 1;
-        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8; o.n_slots = n_slots; o.dflash_path = dflash_path;
+        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8; o.n_slots = n_slots; o.dflash_path = dflash_path; o.loras = lora_specs;
         o.fit_draft_vocab = draft_vocab;
         o.replicas = replicas;
         o.fit_checkpoints = std::max(1, 4 / n_slots);
@@ -3086,6 +3087,7 @@ int main(int argc, char ** argv) {
                         "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
                         "                 [--draft-vocab N] [--mtp-gap G] [--edit-checkpoint] [--sys-checkpoint] [--chat-resume MB]\n"
                         "                 [--dflash-file F] [--dflash-n-max N]   (Muse Glimmer: DFlash-2 drafts)\n"
+                        "                 [--lora PATH[:SCALE] | --lora-scaled PATH SCALE]   (repeatable, PEFT .safetensors or GGUF LoRA)\n"
                         "                 [--video-fps F] [--video-max-frames N] [--video-dir D]\n"
                         "                 [--embed EMB.gguf] [--rerank RERANK.gguf] [--embed-ctx N]\n"
                         "                 [--temp T] [--top-p P] [--top-k K] [--min-p P] [--presence-penalty P]\n"
@@ -3094,6 +3096,8 @@ int main(int argc, char ** argv) {
         return 1;
     }
     if (const char * e = getenv("G9_DFLASH")) dflash_path = e;
+    lora_specs = parse_lora_env(getenv("G9_LORA"));
+    bool lora_cli = false;
     std::string host = "127.0.0.1", alias, mtp_file, api_key, mmproj, video_dir;
     VideoOpts video_def;
     int port = 8080, n_ctx = 32768, mtp_d = -1, n_slots = 1, bmax = 4;   // mtp_d -1: not given (the head file's depth, else off); -2: auto
@@ -3154,6 +3158,16 @@ int main(int argc, char ** argv) {
         else if (a == "--video-fps") video_def.fps = std::stof(next());
         else if (a == "--video-max-frames") video_def.max_frames = std::max(1, std::stoi(next()));
         else if (a == "--video-dir") video_dir = next();
+        else if (a == "--lora") {
+            if (!lora_cli) { lora_specs.clear(); lora_cli = true; }
+            lora_specs.push_back(parse_lora_spec(next()));
+        }
+        else if (a == "--lora-scaled") {
+            if (!lora_cli) { lora_specs.clear(); lora_cli = true; }
+            const std::string p = next();
+            const float sc = std::stof(next());
+            lora_specs.push_back({p, sc});
+        }
         else if (rag.arg(a, next)) {}
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
@@ -3265,6 +3279,7 @@ int main(int argc, char ** argv) {
                 if (cards.size() > 1 || cards[0]) G9_CK(hipSetDevice(cards[i]));
                 struct stat sd;
                 if (!dflash_path.empty() && stat(dflash_path.c_str(), &sd) == 0) fit_extra = DFlash2::vram_bytes((size_t) sd.st_size, per);
+                fit_extra += lora_estimate_vram(lora_specs);
                 n_ctx = fit_qwen_ctx(ff, mc.qwen, mtp_d > 0, kv_q8, std::max(1, 4 / per), mtp_file, n_ctx, ctx_given, per, argv[1]);
             }
         }

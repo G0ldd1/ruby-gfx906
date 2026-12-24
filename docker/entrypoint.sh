@@ -10,6 +10,7 @@
 #   API_KEY  require "Authorization: Bearer <key>" (recommended if the port is reachable from other machines)
 #   ALIAS    model name shown on /v1/models (default: the file name)
 #   MMPROJ   vision projector GGUF in /models (or a full path): accept images
+#   LORA     comma-separated LoRA adapter path(s) (PEFT dir / .safetensors / .gguf, optional :scale; relative to /models)
 #   EMBED    embedding GGUF in /models (or a full path): /v1/embeddings (Qwen3-Embedding); off when unset
 #   RERANK   reranker GGUF in /models (or a full path): /v1/rerank (Qwen3-Reranker); off when unset
 #   EMBED_CTX  the most tokens a text may have for EMBED / RERANK (default 8192)
@@ -79,6 +80,25 @@ if [ -n "$MMPROJ" ]; then
     case "$MMPROJ" in /*) P="$MMPROJ" ;; *) P="/models/$MMPROJ" ;; esac
     [ -f "$P" ] || { echo "ruby: $P not found" >&2; exit 1; }
     set -- "$@" --mmproj "$P"
+fi
+if [ -n "$LORA" ]; then
+    IFS=',' read -ra _LORAS <<< "$LORA"
+    for _item in "${_LORAS[@]}"; do
+        _item="${_item#"${_item%%[![:space:]]*}"}"
+        _item="${_item%"${_item##*[![:space:]]}"}"
+        [ -n "$_item" ] || continue
+        _p="$_item"; _sc=""
+        if [ ! -e "$_p" ] && [[ "$_item" == *:* ]]; then
+            _cand="${_item%:*}"
+            _suf="${_item##*:}"
+            case "$_cand" in /*) ;; *) _cand="/models/$_cand" ;; esac
+            if [ -e "$_cand" ]; then _p="$_cand"; _sc=":$_suf"; fi
+        else
+            case "$_p" in /*) ;; *) _p="/models/$_p" ;; esac
+        fi
+        [ -e "$_p" ] || { echo "ruby: $_p (LORA) not found" >&2; exit 1; }
+        set -- "$@" --lora "${_p}${_sc}"
+    done
 fi
 if [ -n "$API_KEY" ]; then
     printf '%s' "$API_KEY" > /tmp/.api-key

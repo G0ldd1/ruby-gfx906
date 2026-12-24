@@ -2512,7 +2512,7 @@ static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig &
 // G9_FAST (fast.h, on by default): before the weights, because G9_R11_PACK decides how they are stored
 static void q4_fast(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o, std::unique_ptr<GGUFFile> & mapped) {
     if (!c.qwen4 || !c.moe || c.gate_up_merged || !fast_on() || !fast_single(o.replicas) ||
-        o.share || o.reader || !o.dflash_path.empty() || !o.ple_path.empty() ||
+        o.share || o.reader || !o.dflash_path.empty() || !o.ple_path.empty() || !o.loras.empty() ||
         getenv("G9_PLE") || c.n_layer != 40 || c.n_nextn != 1 || c.n_embd != 2048 ||
         c.expert_ff != 512 || c.shexp_ff != 512 || c.n_expert_used != 8 ||
         c.n_head != 16 || c.n_head_kv != 2 || c.head_dim != 256) return;
@@ -2671,6 +2671,15 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         DevScope ds(d);
         const int sig = c.qwen4 ? 1 : 0;
         G9_CK(hipMemcpyToSymbol(HIP_SYMBOL(g9_gdn_sig), &sig, sizeof(int)));
+    }
+    if (o.share && o.share->lora_) {
+        lora_ = o.share->lora_;
+        if (lora_->max_R() > 0) { lora_sc_ = std::make_unique<LoraScratch>(); lora_sc_->prealloc(lora_->max_R(), 8); }
+    } else if (!o.loras.empty()) {
+        if (rs_ || ts_) throw std::runtime_error("lora: tensor split / row split is not supported yet (use single card or layer split)");
+        lora_ = std::make_shared<LoraSet>();
+        lora_->load(o.loras, f, c, split_, dev_far_);
+        if (lora_->max_R() > 0) { lora_sc_ = std::make_unique<LoraScratch>(); lora_sc_->prealloc(lora_->max_R(), 8); }
     }
     if (c.qwen4) {
         for (int il = 0; il < c.n_layer; ++il) {   // merged GDN tensors -> the names layer_gdn* read (row views, no copy)
@@ -3042,6 +3051,7 @@ void Qwen35::set_cus(int n) {
 }
 
 const DevMat & Qwen35::M(const std::string & n) const {
+    if (lora_) if (const DevMat * p = lora_->find_merged(n)) return *p;
     if (const DevMat * p = w_.find_mat(n)) return *p;
     if (split_) if (const DevMat * p = wf_.find_mat(n)) return *p;
     if (mf_) if (const DevMat * p = mw_.find_mat(n)) return *p;
@@ -3052,6 +3062,11 @@ const float * Qwen35::Vv(const std::string & n) const {
     if (split_) if (const float * p = wf_.find_vec(n)) return p;
     if (mf_) if (const float * p = mw_.find_vec(n)) return p;
     return w_.vec(n);
+}
+
+void Qwen35::lora_add(const std::string & name, const float * x, int64_t ldx, float * y, int64_t ldy, int nt, int n_limit) {
+    if (!lora_ || !lora_sc_) return;
+    if (const LoraMat * m = lora_->find(name)) lora_sc_->apply(*m, x, ldx, y, ldy, nt, st_, n_limit);
 }
 
 Qwen35::~Qwen35() {
@@ -3135,6 +3150,7 @@ void Qwen35::mvm(std::initializer_list<std::pair<std::string, float *>> mo, cons
     }
     if (!ok) { for (auto & p : mo) mv(p.first, x, K, p.second, nt); return; }
     gemm_->run_multi(W, n, x, K, out, nt);
+    if (lora_) { int j = 0; for (auto & p : mo) { if (j == 4) break; lora_add(p.first, x, K, p.second, W[j]->L.N, nt); ++j; } }
 }
 
 void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * out, int nt) {
@@ -3148,12 +3164,14 @@ void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * ou
     }
     if (nt > mv_cols_) {   // prefill chunk: fp16 dequant + rocBLAS
         gemm_->run(W, x, K, out, W.L.N, nt);
+        lora_add(name, x, K, out, W.L.N, nt);
         return;
     }
-    if (!W.quant()) { mv_f32(W, 0, x, K, out, W.L.N, nt, st_); return; }
+    if (!W.quant()) { mv_f32(W, 0, x, K, out, W.L.N, nt, st_); lora_add(name, x, K, out, W.L.N, nt); return; }
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, K, nt, st_); q8_src_ = x; }
     if (nt == 1) mvq(W, out);
     else mv_q8(W, 0, q8_.p, K / QK8, out, W.L.N, nt, st_);
+    lora_add(name, x, K, out, W.L.N, nt);
 }
 
 int Qwen35::mv_split(const std::string & name, const float * x, int64_t K, float * out) {
@@ -3218,6 +3236,7 @@ void Qwen35::out_gdn(int il, int nt) {
         y = rsj_.p;
     }
     mv_q8(Wo, 0, y, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt, st_);
+    if (!rs_) lora_add(L(il, "ssm_out.weight"), gn_.as<float>(), c_.ssm_inner, t_.as<float>(), Wo.L.N, nt);
 }
 
 void Qwen35::out_gdn_f(int il, int nt) {
@@ -3320,18 +3339,29 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     // Only the deferred R8 index path has no intermediate cache consumer.
     // A false return enqueued nothing, so all original launches still run.
     static const bool qgrid = q4_opt("G9_R23_QGRID");
-    if (!(qgrid && r8 && idx_on_ && nt <= 6 && q8_src_ == xn_.as<float>() &&
-          r23_qgrid(M(L(il, "attn_q.weight")), M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")),
-                    M(L(il, "indexer.k_proj.weight")), xn_.as<float>(), q8_.p, qg_.as<float>(),
-                    kk_.as<float>(), vv_.as<float>(), kidx_.as<float>(), nt, st_))) {
+    if (qgrid && r8 && idx_on_ && nt <= 6 && q8_src_ == xn_.as<float>() &&
+        r23_qgrid(M(L(il, "attn_q.weight")), M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")),
+                  M(L(il, "indexer.k_proj.weight")), xn_.as<float>(), q8_.p, qg_.as<float>(),
+                  kk_.as<float>(), vv_.as<float>(), kidx_.as<float>(), nt, st_)) {
+        if (lora_) {
+            lora_add(L(il, "attn_q.weight"), xn_.as<float>(), E, qg_.as<float>(), 2 * (int64_t) c.n_head * hd, nt);
+            lora_add(L(il, "attn_k.weight"), xn_.as<float>(), E, kk_.as<float>(), (int64_t) c.n_head_kv * hd, nt);
+            lora_add(L(il, "attn_v.weight"), xn_.as<float>(), E, vv_.as<float>(), (int64_t) c.n_head_kv * hd, nt);
+            lora_add(L(il, "indexer.k_proj.weight"), xn_.as<float>(), E, kidx_.as<float>(), c.idx_dim, nt);
+        }
+    } else {
         if (c.qwen4 && idx_on_) qsa_index(il, nt, pbase, r8);
         if ((r8 && nt == 1 && q8_src_ == xn_.as<float>() &&
              q4_r8_kv(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), st_)) ||
             (q4_r17_kv() && c.qwen4 && nt >= 2 && nt <= 8 && nt <= mv_cols_ && !o_.reader && !split_ && !comm_ && !rs_ &&
              !g_q4_slots && !kvh_ && !attn_old_ && E == Q4_E && hd == 256 && c.n_head_kv == 2 && q8_src_ == xn_.as<float>() &&
-             q4_r17_kv_cols(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), nt, st_)))
+             q4_r17_kv_cols(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), nt, st_))) {
+            if (lora_) {
+                lora_add(L(il, "attn_k.weight"), xn_.as<float>(), E, kk_.as<float>(), (int64_t) c.n_head_kv * hd, nt);
+                lora_add(L(il, "attn_v.weight"), xn_.as<float>(), E, vv_.as<float>(), (int64_t) c.n_head_kv * hd, nt);
+            }
             mv(L(il, "attn_q.weight"), xn_.as<float>(), E, qg_.as<float>(), nt);
-        else
+        } else
             mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
                 xn_.as<float>(), E, nt);
     }
@@ -3461,14 +3491,15 @@ void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const
     const std::string gn = L(il, gate), un = L(il, up), dn = L(il, down);
     const DevMat & Wg = M(gn), & Wu = M(un);
     const int F = (int) Wu.L.N;
-    if (nt == 1 && q8_src_ == xn_.as<float>() && mv_q8_glu(Wu, Wg, q8_.p, fh_.as<float>(), st_)) {   // gate + up + SWIGLU in one kernel
+    const bool gu_lora = lora_has(gn) || lora_has(un);
+    if (!gu_lora && nt == 1 && q8_src_ == xn_.as<float>() && mv_q8_glu(Wu, Wg, q8_.p, fh_.as<float>(), st_)) {   // gate + up + SWIGLU in one kernel
         mv(dn, fh_.as<float>(), F, out);
         return;
     }
     mvm({{gn, fg_.as<float>()}, {un, fu_.as<float>()}}, xn_.as<float>(), E, nt);
     const int n = nt * F;
     static const bool pack = !getenv("G9_DENSE_PACK") || atoi(getenv("G9_DENSE_PACK"));
-    if (pack && !c_.moe && nt > 1 && nt <= mv_cols_ && F % 32 == 0) {
+    if (pack && !c_.moe && !lora_has(dn) && nt > 1 && nt <= mv_cols_ && F % 32 == 0) {
         const DevMat & Wd = M(dn);
         if (Wd.quant() && Wd.L.K == F) {
             const float4 *g = fg_.as<float4>(), *u = fu_.as<float4>();
@@ -3481,7 +3512,7 @@ void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const
             return;
         }
     }
-    if (nt > 1 && mv_q8_glu_ok(Wu, Wg))   // decode() fuses this pair: its epilogue formula
+    if (!gu_lora && nt > 1 && mv_q8_glu_ok(Wu, Wg))   // decode() fuses this pair: its epilogue formula
         k_silu_mul_glu<<<(n + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fh_.as<float>(), n);
     else k_silu_mul<<<(n + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fh_.as<float>(), n);
     mv(dn, fh_.as<float>(), F, out, nt);
@@ -3693,7 +3724,7 @@ void Qwen35::layer_moe(int il, int nt) {
     // 3. the shared expert (q8_ still holds x: the routed part wrote only its own buffers), then the sum into t_
     bool shx = false;
     static const bool shslow = getenv("G9_SHEXP_SLOW") != nullptr;   // A/B: ffn_dense
-    if (c.qwen4 && !shslow && nt <= mv_cols_ && q8_src_ == x) {
+    if (c.qwen4 && !shslow && !lora_has_shexp(il) && nt <= mv_cols_ && q8_src_ == x) {
         // qwen4 decode / forward_n: gate + up (one launch for one token), SwiGLU straight to q8_1, down; the same
         // per-column arithmetic for any nt (check-n)
         const DevMat & Sg = M(L(il, "ffn_gate_shexp.weight")), & Su = M(L(il, "ffn_up_shexp.weight")), & Sd = M(L(il, "ffn_down_shexp.weight"));
@@ -3738,6 +3769,8 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C, const float *
         const float * x = xn_.as<float>();
         if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
         mv_q8(*Wm, 0, q8_.p, E / QK8, qkvs, Wm->L.N, nt, st_);
+        lora_add(L(il, "attn_qkv.weight"), x, E, qkvs, Wm->L.N, nt);
+        lora_add(L(il, "attn_gate.weight"), x, E, qkvs + c.conv_dim(), Wm->L.N, nt);
         qst = zst = Wm->L.N; zp = qkvs + c.conv_dim();
     } else {
         mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkvs, nt);
@@ -4401,9 +4434,11 @@ const float * Qwen35::draft_head(const DevMat & Wo, const float * x) {
         else { Wr.L.N = std::min<int64_t>((mtp_vocab + 63) / 64 * 64, Wo.L.N); Wr.L.n_rg = (Wr.L.N + 63) / 64; }
     }
     mtp_nlog_ = (int) Wr.L.N;
-    if (!Wr.quant()) { mv_f32(Wr, 0, x, E, mtplog_.as<float>(), Wr.L.N, 1, st_); return mtplog_.as<float>(); }
+    const std::string lmn = f_.find("output.weight") ? "output.weight" : "token_embd.weight";
+    if (!Wr.quant()) { mv_f32(Wr, 0, x, E, mtplog_.as<float>(), Wr.L.N, 1, st_); lora_add(lmn, x, E, mtplog_.as<float>(), Wr.L.N, 1, (int) Wr.L.N); return mtplog_.as<float>(); }
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, 1, st_); q8_src_ = x; }
     mvq(Wr, mtplog_.as<float>());
+    lora_add(lmn, x, E, mtplog_.as<float>(), Wr.L.N, 1, (int) Wr.L.N);
     return mtplog_.as<float>();
 }
 
