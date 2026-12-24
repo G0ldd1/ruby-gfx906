@@ -94,6 +94,8 @@ public:
     // two-card tensor split (G9_TSPLIT=a,b; tsplit.inc): this object is card a's half and drives card b's. 0 / 1 rank
     bool tsplit() const { return ts_ != nullptr; }
     bool rsplit() const { return rs_; }
+    // G9_TSPLIT_CANCEL (default 1): on the tensor split a prompt's read meets yield_fn between two chunks, as on the row split
+    static bool ts_cancel() { static const bool v = !getenv("G9_TSPLIT_CANCEL") || atoi(getenv("G9_TSPLIT_CANCEL")) != 0; return v; }
 
     // ---- multi-token forward (MTP verify, chunked prefill) and the MTP head (ruby)
     static constexpr int NMAX = 8;                  // tokens a forward_n (MTP draft depth <= 4, DFlash2 7 drafts)

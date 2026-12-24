@@ -471,7 +471,7 @@ public:
         split_fifo_ = share && m_->split() && (!getenv("G9_SPLIT_FIFO") || atoi(getenv("G9_SPLIT_FIFO")) != 0);
         // G9_READ_TRAIN=1 (default 0, opt-in; see loop): measured (issue 37) no gain; a reply beside 3 agents 79.9 tok/s instead of 86.6
         split_train_ = share && m_->split() && getenv("G9_READ_TRAIN") && atoi(getenv("G9_READ_TRAIN")) != 0;
-        m_->yield_fn = [this, share](bool in_chunk) { if (in_chunk) gone_mid(m_->slot()); else gone_edge(m_->slot(), *m_); if (share) breathe(in_chunk); };
+        m_->yield_fn = [this, share](bool in_chunk) { if (in_chunk) gone_mid(m_->slot()); else gone_edge(m_->slot(), *m_); if (share && (!m_->tsplit() || m_->rsplit())) breathe(in_chunk); };   // tensor split: only the client check; the other chats wait for the read, as in 2.2.2
         m_->yield_want = [this, share] { gone_mid(m_->slot()); return share && !decoding().empty(); };
         m_->chunk_done = [this] { mark_read(m_->slot(), m_->n_past()); g_pf.mark(pf_off_ + m_->slot(), m_->n_past()); };
         open_reader(o);
@@ -876,8 +876,8 @@ private:
             }
             while (a < e) {
                 // Unlike GEMM prefill, this loop does not call the chunk-boundary yield hook.
-                // Both row-split ranks have finished the preceding forward, commit and MTP calls.
-                if (m.rsplit()) gone_edge(s, m);
+                // Both cards have finished the preceding forward, commit and MTP calls.
+                if (m.rsplit() || (m.tsplit() && Qwen35::ts_cancel())) gone_edge(s, m);
                 const int n = std::min(NM, e - a);
                 m.forward_n(&T[a], n);
                 m.commit(n);
