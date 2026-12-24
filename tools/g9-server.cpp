@@ -59,6 +59,7 @@
 #include "fit.h"
 #include "mtp_head.h"
 #include "spec_ctl.h"
+#include "read_order.h"
 #include "dfl_ctl.h"
 #include "../src/models/qwen4-35b-a3b/dflash2.h"
 #include <hip/hip_runtime.h>
@@ -601,6 +602,7 @@ private:
         int mode = 0;                             // 0 plain sampling, 1 greedy MTP, 2 sampled MTP
         bool ready = false, reading = false;      // prompt read: decoding; its prefill is running
         size_t need = 0; int skips = 0;           // tokens left to read (estimate); times another prefill went first
+        size_t over = 0;                          // tokens read ahead of this prompt since its reading began (read_order.h)
         bool dirty = false;                       // a read did not finish: the state is past cur, so the next read rewinds
         size_t kept = 0;                          // G9_READ_KEEP: the prefix a read stopped by its client kept (a checkpoint), 0: none
         bool bl_ok = false;                       // ph / pt complete: MTP can go on
@@ -1749,7 +1751,7 @@ private:
     }
     void read_prompt(int s) {
         Slot & S = S_[s];
-        S.reading = true;
+        S.reading = true; S.over = 0;
         g_pf.begin(pf_off_ + s, (int) S.need, (int) (S.job->T.size() - S.need));
         const double d0 = paid_ms_;
         try { start(s); }
@@ -1811,8 +1813,16 @@ private:
             admit();
             m.use_slot(s);
             const size_t left = S_[s].job->T.size() - std::min(S_[s].job->T.size(), (size_t) m.n_past());
-            const int p = next_prompt(fifo_now() ? left / 8 : left);   // FIFO: only a much shorter one jumps in
-            if (p >= 0) { read_prompt(p); pay(); }
+            // G9_READ_BOUND (default 1; 0: no bound): a long prompt is not held up for ever by shorter ones (read_order.h)
+            static const bool bound = !getenv("G9_READ_BOUND") || atoi(getenv("G9_READ_BOUND")) != 0;
+            const size_t under = bound ? read_first_under(left, S_[s].need, S_[s].over, (size_t) std::max(1, m.pchunk())) : left;
+            const int p = next_prompt(fifo_now() ? std::min(under, left / 8) : under);   // FIFO: only a much shorter one jumps in
+            if (p >= 0) {
+                const size_t n = S_[p].need;
+                read_prompt(p);
+                S_[s].over += n + S_[p].over;
+                pay();
+            }
         }
         m.use_slot(s);
     }
