@@ -34,6 +34,7 @@
 #include "config.h"
 #include "qwen35.h"
 #include "inkling.h"
+#include "muse_diag.h"   // the muse-glimmer generation path (--experimental-muse): MuseModel
 #include "text.h"
 #include "ckpt.h"
 #include "img_ident.h"
@@ -2632,6 +2633,140 @@ private:
     std::thread th_;
 };
 
+// muse-glimmer files (arch muse-glimmer), served only by a server started with --experimental-muse: the pinned greedy
+// generation path of src/models/muse-glimmer (MuseModel), one bounded text request at a time, on one card. The word
+// "experimental" is the whole claim: this is the accepted full-depth greedy decode of the verified 52-block pattern,
+// reached through the chat endpoint, and nothing more. What it does not run is answered rather than quietly dropped or
+// passed to another architecture's behavior, so a request gets a refusal naming the option: sampling of any kind
+// (temperature anything but 0 - a negative one included, which the other paths read as greedy - the penalties, and
+// top_p, top_k, min_p or a seed), a quantized KV cache (--kv q8_0: this path's KV is f16), a tool-call or
+// response_format grammar, a forced tool block, logprobs, image or video input, MTP, and any second sequence at once
+// (requests queue behind each other, as in InkEngine). The operator's own startup options are refused the same way,
+// where the server can still say why, instead of being remembered and quietly never applied.
+// It also keeps no prompt state between requests: MuseModel holds the loaded weights, and every KV row, absolute
+// position and counter belongs to one run and is released when that run ends, so a repeated prompt is computed from
+// nothing but the weights - there is no prefix reuse and no checkpoint to restore here.
+//
+// The prompt is built the way every other arch's prompt is: llama.cpp's chat code applies the model file's own
+// tokenizer.chat_template to the request's messages (prepare(), use_jinja), and the result is tokenized with that
+// file's own vocabulary. No template is invented and no other model's is borrowed: a file whose template this build's
+// Jinja cannot apply is a refusal, not a fallback. The reply is the model's own text, control tokens and all - the
+// assistant turn's terminator as the file's vocabulary names it (<|eot|>, which is not its eos: eos_token_id is
+// 200001, eot_token_id 200008 in the pinned file) ends the reply, as does the request's own bound, its stop strings,
+// and a client that has left.
+//
+// The cap is the file's own single attention window (muse-glimmer.attention.sliding_window: 2048 on the pinned file),
+// not a longer number this server would have to fake: --ctx above it is lowered to it, and a request gets at most
+// window - prompt tokens of its reply (finish "length").
+//
+// The smallest thing that asks it for text (loopback, after the model has loaded - minutes, ~11 GB read and uploaded):
+//   g9-server Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf --experimental-muse --port 8080
+//   curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+//       "model": "muse", "temperature": 0, "max_tokens": 32,
+//       "messages": [{"role": "user", "content": "Name three colors."}]}'
+// "temperature": 0 says what this path can do; leaving temperature out asks for the server default, which is 0 here.
+// The same request with "stream": true answers in SSE pieces, each valid UTF-8 on its own.
+class MuseEngine : public GenEngine {
+public:
+    MuseEngine(const std::string & path, int n_ctx, int dev = 0) : n_ctx_(n_ctx), dev_(dev) {
+        tx = std::make_unique<Text>(path);
+        G9_CK(hipSetDevice(dev_));   // the upload and the handle's stream are made on this card (HIP's current card is per thread)
+        m_ = std::make_unique<MuseModel>(path);
+        if (n_ctx_ > m_->window()) n_ctx_ = m_->window();   // the file's window is the cap, whatever --ctx said
+        // The turn terminator the file's own template closes an assistant turn with. Asked of the file's vocabulary,
+        // not hardcoded as a number: a file that has no such single token stops on its eos alone.
+        const std::vector<int32_t> e = tx->tokenize("<|eot|>", false, true);
+        if (e.size() == 1) eot_ = e[0];
+        fprintf(stderr, "g9-server: muse-glimmer (experimental): %s; %s\n", m_->pattern().c_str(), m_->device_line().c_str());
+        fprintf(stderr, "g9-server: muse-glimmer: one sequence at a time, one window of %d tokens (prompt + reply), greedy\n", n_ctx_);
+    }
+    int n_slots() const override { return 1; }   // one sequence: the requests queue, they do not share a step
+    int n_embd() const override { return m_->n_embd(); }
+    GenOut generate(const std::vector<int32_t> & T, const GenReq & r,
+                    const std::function<bool(const std::string &, bool)> & on_text) override {
+        // What this path cannot do is answered before any device work, in the refusal's own words.
+        if (T.empty()) throw std::runtime_error("empty prompt");
+        if (!r.imgs.empty())
+            throw std::runtime_error("muse-glimmer (experimental): image and video input is not this path's: text prompts only");
+        if (r.grammar)
+            throw std::runtime_error("muse-glimmer (experimental): a tool-call or response_format grammar is not this path's:"
+                                     " send no tools and no response_format");
+        if (r.ink_call >= 0)
+            throw std::runtime_error("muse-glimmer (experimental): a forced tool block is Inkling's, not this path's");
+        if (r.logprobs >= 0)
+            throw std::runtime_error("muse-glimmer (experimental): logprobs are not this path's: ask without logprobs");
+        if (r.sp.penalties())
+            throw std::runtime_error("muse-glimmer (experimental): repetition, presence and frequency penalties are not this path's:"
+                                     " ask with them off");
+        // Asked again here, last before the card: these bounds are the engine's own, not only the route that reached it.
+        const SamplerParams sd;
+        if (r.sp.temp != 0.f) {
+            char b[32];
+            std::snprintf(b, sizeof b, "%g", (double) r.sp.temp);
+            throw std::runtime_error("muse-glimmer (experimental) is greedy: temperature must be 0 (this request asked " +
+                                     std::string(b) + "; a negative value is refused rather than read as greedy)");
+        }
+        if (r.sp.top_p != sd.top_p || r.sp.top_k != sd.top_k || r.sp.min_p != sd.min_p || r.sp.seed != sd.seed)
+            throw std::runtime_error("muse-glimmer (experimental) reads no sampler: top_p, top_k, min_p and seed are not this"
+                                     " path's, so ask without them (temperature 0, nothing else)");
+        const int N = (int) T.size();
+        if (r.max_tokens < 1)
+            throw std::runtime_error("muse-glimmer (experimental): a reply is at least one token (this request asked for " +
+                                     std::to_string(r.max_tokens) + ")");
+        if (N + 1 > n_ctx_)
+            throw std::runtime_error("prompt of " + std::to_string(N) + " tokens leaves nothing to generate inside muse-glimmer's"
+                                     " single attention window of " + std::to_string(n_ctx_) + " tokens (prompt + reply)");
+        const int max_new = std::min(r.max_tokens, n_ctx_ - N);
+        std::lock_guard<std::mutex> lk(mu_);   // one sequence at a time: the run holds the card until it ends
+        if (dev_) G9_CK(hipSetDevice(dev_));   // an HTTP thread: its current card is 0
+        GenOut out;
+        out.n_prompt = N;
+        size_t maxstop = 0;
+        for (auto & x : r.stop) maxstop = std::max(maxstop, x.size());
+        out.finish = "length";
+        bool cut = false, gone = false;   // the reply ended early: a stop string, or the client left
+        MuseRunReq q;
+        q.ids = T;
+        q.max_steps = max_new;
+        q.stop_at = [&](int32_t y) { return tx->is_eog(y) || (eot_ >= 0 && y == eot_); };
+        // Each token as the run decides to feed it: text and stops here, the same safe-prefix rule InkEngine streams
+        // by (no half UTF-8 character, no split stop string), and false to end the loop instead of running the step.
+        q.on_token = [&](int32_t y) {
+            out.text += tx->piece(y, true);   // the reply as the file's vocabulary writes it, control tokens included
+            ++out.n_gen;
+            for (auto & s : r.stop) {
+                const size_t p = s.empty() ? std::string::npos : out.text.find(s);
+                if (p == std::string::npos) continue;
+                out.text.resize(p);
+                out.stop_word = s;
+                out.finish = "stop";
+                cut = true;
+                return false;
+            }
+            const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
+            if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; gone = true; return false; }
+            return true;
+        };
+        const MuseRun R = m_->run(q);
+        out.t_prompt = R.prefill_s;
+        out.t_gen = R.decode_s;
+        if (!cut && !gone) out.finish = R.stop == "end-of-text" ? "stop" : "length";
+        fprintf(stderr, "g9-server: muse-glimmer: prompt %d %.2f s, %d generated (%s), %.1f tok/s\n", out.n_prompt, out.t_prompt,
+                out.n_gen, out.finish.c_str(), out.t_gen > 0 ? out.n_gen / out.t_gen : 0.0);
+        if (getenv("G9_MUSE_DEBUG")) fprintf(stderr, "g9-server: muse-glimmer: %s\n", R.note.c_str());
+        // A client that left was told by the callback that found it gone: the final call would hand that same writer a
+        // second reply it cannot send, after it has already written the finish for the first one.
+        if (!gone) on_text(out.text, true);
+        return out;
+    }
+private:
+    std::unique_ptr<MuseModel> m_;
+    int n_ctx_;
+    int dev_ = 0;   // the card (ink_card): one card, and the handle's stream belongs to it
+    int eot_ = -1;  // the file's own assistant-turn terminator, by its vocabulary; -1: it has none
+    std::mutex mu_;
+};
+
 // GET /metrics (Prometheus text). llama.cpp's metric names where one exists, so dashboards made for llama-server
 // work; ruby_* otherwise. Token and time counters grow when a request finishes.
 struct Metrics {
@@ -2766,7 +2901,7 @@ static int run(int argc, char ** argv) {
                         "                 [--video-fps F] [--video-max-frames N] [--video-dir D]\n"
                         "                 [--embed EMB.gguf] [--rerank RERANK.gguf] [--embed-ctx N]\n"
                         "                 [--temp T] [--top-p P] [--top-k K] [--min-p P] [--presence-penalty P]\n"
-                        "                 [--frequency-penalty P] [--repeat-penalty P] [--repeat-last-n N]   (request defaults)\n"
+                        "                 [--frequency-penalty P] [--repeat-penalty P] [--repeat-last-n N]   (request defaults); [--experimental-muse] serves a muse-glimmer file (greedy text, one sequence, the file's own window as the cap)\n"
                         "       g9-server --embed EMB.gguf [--rerank RERANK.gguf] [--host H] [--port P] ...   (embeddings / reranking only)\n");
         return 1;
     }
@@ -2776,7 +2911,9 @@ static int run(int argc, char ** argv) {
     int port = 8080, n_ctx = 32768, mtp_d = -1, n_slots = 1, bmax = 4;   // mtp_d -1: not given (the head file's depth, else off); -2: auto
     int vocab_arg = -1;
     float gap_arg = -1;
-    bool think_default = true, kv_q8 = false, ctx_given = false, bmax_given = false;
+    bool think_default = true, kv_q8 = false, ctx_given = false, bmax_given = false, muse_opt_in = false;
+    bool temp_given = false, top_given = false, pen_given = false;   // did the operator ask for it? (muse-glimmer refuses what it cannot run)
+    std::string kv_arg;   // --kv's own word, empty when not given: for the same reason
     SamplerParams sp_def;   // --temp ... --repeat-last-n: what a request gets for the fields it leaves out
     g9rag::Rag rag;
     for (int i = 2; i < argc; ++i) {
@@ -2809,15 +2946,16 @@ static int run(int argc, char ** argv) {
         else if (a == "--no-warmup") setenv("G9_WARMUP", "0", 1);   // no load-time warm-up (Engine / InkEngine warmup)
         else if (a == "--alias") alias = next();
         else if (a == "--no-think") think_default = false;
-        else if (a == "--temp") sp_def.temp = std::stof(next());
-        else if (a == "--top-p") sp_def.top_p = std::stof(next());
-        else if (a == "--top-k") sp_def.top_k = std::stoi(next());
-        else if (a == "--min-p") sp_def.min_p = std::stof(next());
-        else if (a == "--presence-penalty") sp_def.pres_pen = std::stof(next());
-        else if (a == "--frequency-penalty") sp_def.freq_pen = std::stof(next());
-        else if (a == "--repeat-penalty") sp_def.rep_pen = std::stof(next());
-        else if (a == "--repeat-last-n") sp_def.pen_last_n = std::stoi(next());
-        else if (a == "--kv") kv_q8 = next() == "q8_0";
+        else if (a == "--temp") { sp_def.temp = std::stof(next()); temp_given = true; }
+        else if (a == "--top-p") { sp_def.top_p = std::stof(next()); top_given = true; }
+        else if (a == "--top-k") { sp_def.top_k = std::stoi(next()); top_given = true; }
+        else if (a == "--min-p") { sp_def.min_p = std::stof(next()); top_given = true; }
+        else if (a == "--presence-penalty") { sp_def.pres_pen = std::stof(next()); pen_given = true; }
+        else if (a == "--frequency-penalty") { sp_def.freq_pen = std::stof(next()); pen_given = true; }
+        else if (a == "--repeat-penalty") { sp_def.rep_pen = std::stof(next()); pen_given = true; }
+        else if (a == "--repeat-last-n") { sp_def.pen_last_n = std::stoi(next()); pen_given = true; }
+        else if (a == "--kv") { kv_arg = next(); kv_q8 = kv_arg == "q8_0"; }   // muse-glimmer reads the word itself, not just the flag
+        else if (a == "--experimental-muse") muse_opt_in = true;   // the opt-in to serve a muse-glimmer file (MuseEngine)
         else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
         else if (a == "--batch-max") { bmax = std::max(1, std::stoi(next())); bmax_given = true; }
         else if (a == "--mmproj") {
@@ -2844,9 +2982,64 @@ static int run(int argc, char ** argv) {
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
-        if (arch != Arch::QWEN35 && arch != Arch::INKLING)
-            throw std::runtime_error(ff.arch() + " cannot be served by this build (" +
-                                   (arch == Arch::NEMOTRON || arch == Arch::MUSE ? "metadata parsed, no runtime wired" : "architecture not supported") + ")");
+        // The opt-in works in both directions: a muse-glimmer file is served only by it, and on any other file it is
+        // refused rather than left sitting there unused (the rule --muse-greedy follows on the command line).
+        if (muse_opt_in && arch != Arch::MUSE)
+            throw std::runtime_error("--experimental-muse runs a muse-glimmer file only (this file is " + ff.arch() + ")");
+        if (arch == Arch::MUSE && !muse_opt_in)
+            throw std::runtime_error(ff.arch() + " cannot be served by this build (metadata parsed, no runtime wired:"
+                                     " --experimental-muse asks for the experimental greedy path, one sequence at a time)");
+        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::MUSE)
+            throw std::runtime_error(ff.arch() + " cannot be served by this build (architecture not supported)");
+        if (arch == Arch::MUSE) {
+            // What this path leaves unused, said once at startup rather than found out per request: one card, one
+            // sequence, no MTP, no media, and no VRAM fit - the load itself is the check this path has. The context is
+            // the file's own single attention window: the cap MuseModel refuses past, which no --ctx raises.
+            // One card, named the way Inkling names its own (ink_card validates the number and says when several were given).
+            ink_dev = ink_card(cards_arg);
+            if (ink_dev) fprintf(stderr, "g9-server: muse-glimmer runs on card %d\n", ink_dev);
+            if (n_slots > 1) { fprintf(stderr, "g9-server: muse-glimmer answers one sequence at a time: --slots %d is not used\n", n_slots); n_slots = 1; }
+            if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head for muse-glimmer: --mtp off\n");
+            mtp_d = 0;
+            if (!mmproj.empty()) throw std::runtime_error("--mmproj: muse-glimmer reads text prompts only (--experimental-muse path)");
+            if (!think_default) fprintf(stderr, "g9-server: muse-glimmer: the file's template has no thinking switch: --no-think is not used\n");
+            if (!video_dir.empty()) fprintf(stderr, "g9-server: muse-glimmer reads text prompts only: --video-dir is not used\n");
+            // This path runs no sampler: the greedy step takes the top logit at temperature 0, and top_p, top_k, min_p
+            // and a seed are never read. An operator option that asks for what this path does anyway stands (--temp 0);
+            // one that asks for anything else is refused here, where the reason can still be said, rather than kept and
+            // quietly not applied to every request. A request's own options follow the same rule in muse_sampling_guard.
+            const SamplerParams spd;   // what a request that says nothing about sampling gets, and so what stands
+            if (temp_given && sp_def.temp != 0.f) {
+                char b[32];
+                std::snprintf(b, sizeof b, "%g", (double) sp_def.temp);
+                throw std::runtime_error("--temp " + std::string(b) + ": muse-glimmer (--experimental-muse) is greedy, so --temp 0 or no --temp at all"
+                                         " (a negative value is refused here rather than read as greedy)");
+            }
+            if (!temp_given && sp_def.temp != 0.f) {
+                // The server's request default temperature is 0.6, so this is the usual path: the default is what a
+                // request that says nothing gets, and it is set to what this path can do rather than refused per request.
+                fprintf(stderr, "g9-server: muse-glimmer is greedy: the default temperature is 0 (a request that asks for"
+                                " more is refused), not %g\n", sp_def.temp);
+                sp_def.temp = 0.f;
+            }
+            if (pen_given && (sp_def.penalties() || sp_def.pen_last_n != spd.pen_last_n))
+                throw std::runtime_error("--repeat-penalty, --presence-penalty, --frequency-penalty and --repeat-last-n ask for"
+                                         " penalties: muse-glimmer (--experimental-muse) applies none, so none of these are usable");
+            if (top_given && (sp_def.top_p != spd.top_p || sp_def.top_k != spd.top_k || sp_def.min_p != spd.min_p))
+                throw std::runtime_error("--top-p, --top-k and --min-p ask for a sampler: muse-glimmer (--experimental-muse) reads"
+                                         " none, so these are not applied (ask for none of them)");
+            if (!kv_arg.empty() && kv_arg != "f16")
+                throw std::runtime_error("--kv " + kv_arg + ": muse-glimmer (--experimental-muse) keeps its KV cache in f16, so"
+                                         " --kv q8_0 is not this path's (and its window stays the file's own)");
+            const int win = mc.muse.n_swa > 0 ? mc.muse.n_swa : mc.muse.n_ctx_train;
+            if (win < 2)
+                throw std::runtime_error("muse-glimmer: this file gives no usable attention window or context length (" +
+                                         std::to_string(win) + ")");
+            if (n_ctx > win) {
+                if (ctx_given) fprintf(stderr, "g9-server: muse-glimmer: --ctx %d is above the file's single attention window: %d\n", n_ctx, win);
+                n_ctx = win;   // the file's cap; MuseEngine applies it again on the way in, so a request cannot pass it
+            }
+        }
         if (arch == Arch::INKLING) {
             ink_dev = ink_card(cards_arg);
             if (ink_dev) G9_CK(hipSetDevice(ink_dev));   // the fit reads this card's free VRAM
@@ -2908,20 +3101,27 @@ static int run(int argc, char ** argv) {
         else
         if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
+        else if (arch == Arch::MUSE) engp = std::make_unique<MuseEngine>(argv[1], n_ctx, ink_dev);   // --experimental-muse
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
     print_vram_use("g9-server");
     Text & tx = *eng.tx;
     const bool ink_chat = tx.inkling_chat();   // Inkling-family reply blocks and reasoning_effort (Text::inkling_parse)
+    const bool muse_chat = arch == Arch::MUSE;   // the experimental greedy path: what it cannot run is refused, not approximated
     std::unique_ptr<Vision> vis;   // --mmproj: image input; encoding is serialised (one mtmd context)
     std::mutex vis_mu;
     if (!mmproj.empty()) vis = std::make_unique<Vision>(mmproj, tx);
-    g9diag::Diag diag({argv[1], alias, arch == Arch::INKLING ? "inkling" : "qwen35", kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
+    // The name each API reports for this model: the file's own architecture word for muse-glimmer, since that is what
+    // its metadata says it is (/api/show's model_info keys are built from it).
+    const std::string arch_label = arch == Arch::INKLING ? "inkling" : arch == Arch::MUSE ? "muse-glimmer" : "qwen35";
+    // The KV word the diagnostics report is the one the engine actually holds: muse-glimmer's is f16 whatever --kv said
+    // (the startup check above refuses --kv q8_0 for it, so the two cannot drift apart).
+    g9diag::Diag diag({argv[1], alias, arch_label, arch == Arch::MUSE ? "f16" : (kv_q8 ? "q8_0" : "f16"), mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });
 
-    const std::string arch_name = arch == Arch::INKLING ? "inkling" : "qwen35";
+    const std::string arch_name = arch_label;
     const int64_t model_bytes = file_size(argv[1]);
     std::string digest;   // Ollama lists a sha256 digest: a stable stand-in from the path and size (no hashing of GBs)
     {
@@ -3069,6 +3269,33 @@ static int run(int argc, char ** argv) {
             else throw std::invalid_argument("stop must be a string or a list of strings");
         }
     };
+    // muse-glimmer (experimental): the ask's own sampling bounds, refused where an answer of 400 is still available. The
+    // greedy step takes the top logit at temperature 0 and reads no other knob, so an option that asks for anything else
+    // is answered rather than ignored: at temperature 0 a top_p or a seed would change nothing, and "changes nothing" is
+    // not the same as "was honoured". A request that says nothing about sampling passes, because the server's default for
+    // this architecture is temperature 0 with every other field at its default. MuseEngine::generate asks for the same
+    // bounds again, being the last thing between the request and the card.
+    auto muse_sampling_guard = [](const GenReq & g) {
+        const SamplerParams d;
+        if (g.sp.temp != 0.f) {
+            char b[32];
+            std::snprintf(b, sizeof b, "%g", (double) g.sp.temp);
+            throw std::invalid_argument("muse-glimmer (experimental) is greedy: send temperature 0 (this request asked " +
+                                        std::string(b) + "; a negative value is refused rather than read as greedy)");
+        }
+        if (g.sp.penalties())
+            throw std::invalid_argument("muse-glimmer (experimental): repetition, presence and frequency penalties are not this path's");
+        if (g.sp.top_p != d.top_p)
+            throw std::invalid_argument("muse-glimmer (experimental): top_p is not this path's: it reads no sampler, so ask without top_p");
+        if (g.sp.top_k != d.top_k)
+            throw std::invalid_argument("muse-glimmer (experimental): top_k is not this path's: it reads no sampler, so ask without top_k");
+        if (g.sp.min_p != d.min_p)
+            throw std::invalid_argument("muse-glimmer (experimental): min_p is not this path's: it reads no sampler, so ask without min_p");
+        if (g.sp.seed != d.seed)
+            throw std::invalid_argument("muse-glimmer (experimental): a seed is for sampling, and this path samples nothing: ask without seed");
+        if (g.logprobs >= 0)
+            throw std::invalid_argument("muse-glimmer (experimental): logprobs are not this path's: ask without logprobs");
+    };
     // --sys-checkpoint: where the system prompt and tools end in a prompt's tokens. The template is rendered again with the
     // first other message's text changed; the boundary is where the two token lists part (inside that message's header,
     // the same for every conversation with this system prompt and tools). 0 when there is nothing before that message,
@@ -3143,12 +3370,40 @@ static int run(int argc, char ** argv) {
         if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("enable_thinking")) { think = body["chat_template_kwargs"]["enable_thinking"].get<bool>(); think_set = true; }
         if (body.contains("enable_thinking")) { think = body["enable_thinking"].get<bool>(); think_set = true; }
         in.enable_thinking = think;
+        // muse-glimmer (experimental): what is only visible while the ask is still a request body is refused here, so
+        // nothing is accepted and then quietly not done. The rest (sampling, penalties, logprobs, an image that got
+        // past this point, a grammar) is refused by MuseEngine::generate, where the engine's own bound applies.
+        if (muse_chat) {
+            if (!in.tools.empty() || body.contains("tool_choice"))
+                throw std::invalid_argument("muse-glimmer (experimental): tool calls are not this path's: send no tools and no tool_choice");
+            if (body.contains("response_format") && !body["response_format"].is_null())
+                throw std::invalid_argument("muse-glimmer (experimental): response_format is not this path's: send no response_format");
+            if (think_set)
+                throw std::invalid_argument("muse-glimmer (experimental): the file's own template has no thinking switch:"
+                                            " send no enable_thinking (its default stands)");
+        }
         json re;
         if (body.contains("reasoning_effort")) re = body["reasoning_effort"];
         if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("reasoning_effort")) re = body["chat_template_kwargs"]["reasoning_effort"];
         if (ink_chat) {   // the Inkling template reads reasoning_effort (none .. max or 0 .. 0.99), not enable_thinking
             if (re.is_null() && !think) re = 0;
             if (!re.is_null()) in.chat_template_kwargs["reasoning_effort"] = re.dump();
+        } else if (muse_chat && !re.is_null()) {
+            // muse-glimmer (experimental): the file's template reads its own reasoning strength and raises on any value
+            // it does not name, so the ask is passed through only when this very template takes it - never dropped, and
+            // never answered with another file's word for it.
+            if (re.is_number()) {   // the number scale clients send to every model: 0 off, above 0 on
+                const double v = re.get<double>();
+                if (!(v >= 0 && v < 1)) throw std::invalid_argument("reasoning_effort as a number must be from 0 to 0.99");
+                re = v > 0 ? "medium" : "none";
+            }
+            if (!re.is_string()) throw std::invalid_argument("reasoning_effort must be a string or a number");
+            const std::string want = re.get<std::string>();
+            const EffortPick e = tx.effort_for(want);   // a word outside the ladder is answered by effort_for itself
+            if (e.value.empty())
+                throw std::invalid_argument("muse-glimmer (experimental): this file's template has no value for"
+                                            " reasoning_effort=" + want + " (ask in the words the file's template names)");
+            in.chat_template_kwargs["reasoning_effort"] = json(e.value).dump();
         } else if (!re.is_null()) {
             // other templates: the nearest value this one takes (a template raises on any other); an effort turns
             // thinking on, none / off turns it off, and a request that says the opposite is a 400
@@ -3286,6 +3541,7 @@ static int run(int argc, char ** argv) {
         }
         p.stream = body.value("stream", false);
         sampler_from(body, g);
+        if (muse_chat) muse_sampling_guard(g);   // the ask's own bounds, in the same words a raw prompt gets below
         for (auto & s : cp.additional_stops) g.stop.push_back(s);
         const bool ic = ink_chat;
         p.parse = [pp, ic, ink_tools](const std::string & text, bool partial) {
@@ -3303,6 +3559,7 @@ static int run(int argc, char ** argv) {
         p.toks = tx.tokenize(prompt, true, false);
         p.stream = body.value("stream", false);
         sampler_from(body, p.g);
+        if (muse_chat) muse_sampling_guard(p.g);   // a raw prompt (Ollama generate with raw) gets the same bounds as a chat one
         if (!g9api::response_schema(body.contains("response_format") ? body["response_format"] : json()).is_null())
             throw std::invalid_argument("format is not supported with raw");
         p.parse = [](const std::string & text, bool) { common_chat_msg m; m.role = "assistant"; m.content = text; return m; };

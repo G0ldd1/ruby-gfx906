@@ -105,7 +105,7 @@ g9_tool(g9-mvtest)
 g9_tool(g9-dqtest)
 g9_tool(g9-kld llama-common)
 g9_tool(g9-gen g9text)
-g9_tool(g9-muse-diag)   # diagnostic ladder only: no Muse runtime, and the public tools keep refusing a Muse file
+g9_tool(g9-muse-diag)   # the parity ladder on its own; the generation path's two opt-ins are g9-gen --muse-greedy and g9-server --experimental-muse
 g9_tool(g9-vbench g9text)   # check passes of 1 .. 8 columns: ms a pass, logits against decode()
 g9_tool(g9-inkbatch-test g9text)   # Inkling slots: decode_batch vs solo decode, batch speed
 g9_tool(g9-lab g9text)   # live kernel-swap bench (interposes hipLaunchKernel in this binary only; scripts/lab.sh)

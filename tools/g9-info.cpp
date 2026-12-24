@@ -106,7 +106,14 @@ int main(int argc, char ** argv) {
         f.open(argv[1]);
         if (lays) {
             ModelConfig lm = load_config(f);
-            if (lm.arch == Arch::NEMOTRON || lm.arch == Arch::MUSE) { printf("%s: tensor layouts are not classified (metadata only, no runtime wired)\n", f.arch().c_str()); return 0; }
+            // Muse's tensors are not classified because the generation path loads the ones it names by name, not through
+            // this classifier; that is a different fact from Nemotron's, which has no path at all.
+            if (lm.arch == Arch::NEMOTRON || lm.arch == Arch::MUSE) {
+                printf("%s: tensor layouts are not classified (%s)\n", f.arch().c_str(), lm.arch == Arch::MUSE ?
+                         "the greedy path loads the tensors it names: g9-gen --muse-greedy, g9-server --experimental-muse" :
+                         "metadata only, no runtime wired");
+                return 0;
+            }
             layouts(f, lm); return 0;
         }
         printf("%s\n  arch %s, %zu tensors, %.2f GB\n", f.path().c_str(), f.arch().c_str(), f.tensors().size(), f.file_size() / 1e9);

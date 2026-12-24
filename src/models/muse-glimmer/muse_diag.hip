@@ -1179,35 +1179,45 @@ struct QuietMuseReporter : MuseStageReporter {
                const float *, long long) override {}
 };
 
-MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int32_t> & prompt,
-                          int max_steps, const std::function<bool(int32_t)> & stop_at) {
-    using clk = std::chrono::steady_clock;
-    MuseGenResult G;
+// The refusals that depend on the ask rather than on the file: an empty prompt, a count that is not a count, a prompt
+// too long to name as rows, an id outside the vocabulary, and the sum of keys the LAST step's attention would read
+// past the window the file configures. muse_greedy asks once, while the ask and the file are still cheap to read - so
+// a bad ask is refused without a model being uploaded - and `run` asks again of its own request, so no caller reaches a
+// device with a prompt that should not have been run. Same facts, same words, one place.
+static void muse_check_prompt(const MuseConfig & c, const std::vector<int32_t> & prompt, int max_steps) {
     if (prompt.empty()) throw std::runtime_error("muse-diag: no tokens to run");
     if (max_steps < 1)
         throw std::runtime_error("muse-diag: the generation count is " + std::to_string(max_steps) +
                                  "; generation runs a positive number of tokens or it does not run");
-
-    GGUFFile f;
-    f.open(model_path);
-    const ModelConfig mc = load_config(f);
-    if (mc.arch != Arch::MUSE)
-        throw std::runtime_error("muse-diag: " + f.arch() + " is not muse-glimmer; this generator has no other arch");
-    const MuseConfig & c = mc.muse;
     // The prompt's length becomes a row count and a buffer extent below, so it is tested while it is still a size_t:
     // narrowing first would turn an impossible call into a truncated run instead of a refusal.
     if ((long long) prompt.size() > (long long) 2147483647)
         throw std::runtime_error("muse-diag: the prompt holds " + std::to_string(prompt.size()) +
                                  " tokens, more than a row count can name; the run is refused before anything is sized");
-    const int T = (int) prompt.size(), E = c.n_embd;
-    const int64_t QD = c.q_dim(), KVD = c.kv_dim();
-    const int n_blocks = MUSE_BLOCKS_FULL;
     for (int32_t t : prompt)
         if (t < 0 || t >= c.n_vocab)
             throw std::runtime_error("muse-diag: token id " + std::to_string(t) + " is outside the vocabulary " +
                                      std::to_string(c.n_vocab));
-    expect_pattern(c, n_blocks);
+    // The same single-window bound, taken in long long and refused BEFORE the KV is sized, exactly as the measured
+    // pass refuses it: the LAST step's attention reads prompt-plus-count keys against the window the file configures.
+    const long long total_keys = (long long) prompt.size() + (long long) max_steps;
+    if (total_keys > (long long) 2147483647)
+        throw std::runtime_error("muse-diag: " + std::to_string(prompt.size()) + " prompt tokens + " +
+                                 std::to_string(max_steps) + " generated steps overflow a position count");
+    const int n_windowed = c.n_swa_layers();
+    if (n_windowed > 0 && c.n_swa > 0 && total_keys > (long long) c.n_swa)
+        throw std::runtime_error(std::string(muse_blk_gap_window) + ": the LAST step of this run would read " +
+                                 std::to_string(total_keys) + " keys (prompt " + std::to_string(prompt.size()) + " + " +
+                                 std::to_string(max_steps) + " steps) against a configured window of " +
+                                 std::to_string(c.n_swa) + "; the request is refused before the KV is sized");
+}
 
+// What the file itself must state before this full-depth path will run on it: the pattern the route assumes, this
+// depth, the untied head at the shape the head multiply assumes, and a final norm weighted at n_embd. The one-shot
+// caller reads these off the metadata before uploading anything, and the handle checks them again as it opens, so
+// neither of them reaches a block with a file this path was not written for.
+static void muse_check_file(const GGUFFile & f, const MuseConfig & c, int n_blocks) {
+    expect_pattern(c, n_blocks);
     // The same full-depth requirements muse_diagnostic states before a byte of the accepted run was written: the file
     // declares this depth, carries the untied head at the shape the head multiply assumes, and weights its final norm.
     if (c.n_layer != n_blocks)
@@ -1229,67 +1239,117 @@ MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int3
         throw std::runtime_error("muse-diag: the generation path weights its final norm by output_norm.weight of"
                                  " exactly n_embd entries (muse-glimmer.cpp:168 passes it to build_norm), and this"
                                  " file does not carry one");
-    G.pattern = std::to_string(c.n_layer) + " blocks: " + std::to_string(c.n_swa_layers()) +
+}
+
+// What a handle holds, and nothing else: the mapped file the embedding rows are read from, the config the arithmetic
+// comes from, the uploaded weights, the stream every kernel of every run is queued on, the GEMM engine that owns the
+// dequantising stream and its scratch, and the two statements a caller prints (which device, which pattern). Members
+// are made in the order below and released in the reverse of it: the GEMM engine goes before the stream it syncs on,
+// and the stream before the buffers it queued work for.
+struct MuseModel::Impl {
+    struct Stream {
+        hipStream_t s = nullptr;
+        ~Stream() { if (s) (void) hipStreamDestroy(s); }
+    };
+    GGUFFile f;
+    ModelConfig mc;
+    Stream stream;
+    Weights w;
+    std::unique_ptr<Gemm> gemm;
+    const TensorInfo * emb = nullptr;   // token_embd.weight, which embed_row reads one row at a time
+    std::string pattern, device_line;
+};
+
+MuseModel::MuseModel(const std::string & model_path) : impl_(new Impl) {
+    Impl & I = *impl_;
+    I.f.open(model_path);
+    I.mc = load_config(I.f);
+    if (I.mc.arch != Arch::MUSE)
+        throw std::runtime_error("muse-diag: " + I.f.arch() + " is not muse-glimmer; this generator has no other arch");
+    const MuseConfig & c = I.mc.muse;
+    const int n_blocks = MUSE_BLOCKS_FULL;
+    muse_check_file(I.f, c, n_blocks);
+    I.pattern = std::to_string(c.n_layer) + " blocks: " + std::to_string(c.n_swa_layers()) +
                 " windowed-with-rope, " + std::to_string(c.n_full_layers()) +
                 " full-attention NoPE, counted from " + (c.is_swa.size() ? "the file's is_swa array" : "no array");
 
-    // The same single-window bound, taken in long long and refused BEFORE the KV is sized, exactly as the measured
-    // pass refuses it: the LAST step's attention reads prompt-plus-count keys against the window the file configures.
-    {
-        const long long total_keys = (long long) T + (long long) max_steps;
-        if (total_keys > (long long) 2147483647)
-            throw std::runtime_error("muse-diag: " + std::to_string(T) + " prompt tokens + " +
-                                     std::to_string(max_steps) + " generated steps overflow a position count");
-        const int n_windowed = c.n_swa_layers();
-        if (n_windowed > 0 && c.n_swa > 0 && total_keys > (long long) c.n_swa)
-            throw std::runtime_error(std::string(muse_blk_gap_window) + ": the LAST step of this run would read " +
-                                     std::to_string(total_keys) + " keys (prompt " + std::to_string(T) + " + " +
-                                     std::to_string(max_steps) + " steps) against a configured window of " +
-                                     std::to_string(c.n_swa) + "; the request is refused before the KV is sized");
-    }
-
     DeviceCaps caps = device_caps();
     if (!caps.found()) throw std::runtime_error("muse-diag: no device record: " + caps.error);
-    G.device_line = caps.name + " at " + caps.bdf + ", " + caps.arch + ", target " + caps.target;
+    I.device_line = caps.name + " at " + caps.bdf + ", " + caps.arch + ", target " + caps.target;
 
-    hipStream_t st = nullptr;
-    ck(hipStreamCreateWithFlags(&st, hipStreamNonBlocking), "stream create");
-    struct StreamGuard {
-        hipStream_t s;
-        ~StreamGuard() { if (s) (void) hipStreamDestroy(s); }
-    } stream_guard{st};
+    // The stream belongs to the device that is current here: a caller that runs this handle on another card sets that
+    // card current first, and every run of the handle is then queued here with the device set the same way.
+    ck(hipStreamCreateWithFlags(&I.stream.s, hipStreamNonBlocking), "stream create");
 
     // The same upload decisions as the accepted full-depth route, predicate for predicate, so the same bytes arrive on
     // the card in the same layout: every block's matrices as v4, the norms and the head's fp32 arrays, the embedding
-    // table host-side for embed_row, and nothing else.
+    // table host-side for embed_row, and nothing else. Once, for as many runs as the handle answers.
     auto in_blk = [&](const std::string & n) { const int L = blk_layer(n); return L >= 0 && L < n_blocks; };
     auto is_norm = [](const std::string & n) { return n.find("norm") != std::string::npos; };
-    const TensorInfo & emb = f.at("token_embd.weight");
-    Weights w;
-    w.load(f,
-           [&](const TensorInfo & t) {
-               if (t.name == "output.weight") return true;
-               return in_blk(t.name) && t.n_dims >= 2 && !is_norm(t.name);
-           },
-           [&](const TensorInfo & t) {
-               if (t.name == "token_embd.weight") return true;
-               if (in_blk(t.name)) return false;
-               if (t.name == "output.weight" || t.name == "output_norm.weight") return false;
-               return true;
-           },
-           false);
+    I.emb = &I.f.at("token_embd.weight");
+    I.w.load(I.f,
+             [&](const TensorInfo & t) {
+                 if (t.name == "output.weight") return true;
+                 return in_blk(t.name) && t.n_dims >= 2 && !is_norm(t.name);
+             },
+             [&](const TensorInfo & t) {
+                 if (t.name == "token_embd.weight") return true;
+                 if (in_blk(t.name)) return false;
+                 if (t.name == "output.weight" || t.name == "output_norm.weight") return false;
+                 return true;
+             },
+             false);
 
     // The head is the largest multiply in the run and no path here can recover from a missing kernel for it, so the
-    // answer comes from the same table the measured run consulted - before any block runs.
+    // answer comes from the same table the measured run consulted - before any block runs, and now before any run.
     {
-        std::string gap = matrix_kernel_gap(*ow);
-        if (!w.find_mat("output.weight")) gap = gap.empty() ? std::string(muse_blk_gap_matrix) : gap;
+        const TensorInfo & ow = I.f.at("output.weight");
+        std::string gap = matrix_kernel_gap(ow);
+        if (!I.w.find_mat("output.weight")) gap = gap.empty() ? std::string(muse_blk_gap_matrix) : gap;
         if (!gap.empty())
             throw std::runtime_error("muse-diag: the head matrix output.weight (" +
-                                     std::string(ggml_type_name(ow->type)) +
+                                     std::string(ggml_type_name(ow.type)) +
                                      ", v4 matrix) has no kernel on this engine: " + gap +
                                      "; the generation path cannot produce logits without it, and no block ran");
     }
+
+    I.gemm = std::make_unique<Gemm>(I.stream.s);
+}
+
+MuseModel::~MuseModel() = default;   // the members release themselves, in the order documented on Impl
+
+int MuseModel::window() const { const MuseConfig & c = impl_->mc.muse; return c.n_swa > 0 ? c.n_swa : c.n_ctx_train; }
+int MuseModel::n_vocab() const { return impl_->mc.muse.n_vocab; }
+int MuseModel::n_embd() const { return impl_->mc.muse.n_embd; }
+int MuseModel::n_blocks() const { return impl_->mc.muse.n_layer; }
+const std::string & MuseModel::device_line() const { return impl_->device_line; }
+const std::string & MuseModel::pattern() const { return impl_->pattern; }
+
+// One request through the loaded model. What a run allocates is local to it - the buffers whose rows are the prompt's
+// length, both scratch chains, the per-layer KV cache and the absolute positions - so nothing of a previous request is
+// still on the card when this one starts, and an error partway through releases the same buffers through the same
+// destructors. The arithmetic is the accepted path's own, line for line: block 0's norm and projections enter through
+// this file's compile options and every block after them through muse_block_head/muse_block_tail.
+MuseRun MuseModel::run(const MuseRunReq & req) {
+    using clk = std::chrono::steady_clock;
+    Impl & I = *impl_;
+    MuseRun G;
+    // The body below names the handle's parts by the names the one-shot path gave them, which is what keeps the two
+    // callers running the same code rather than two copies of it that happen to agree. (`req` keeps its own name:
+    // `q` below is block 0's query rows, as it always was.)
+    const std::vector<int32_t> & prompt = req.ids;
+    const int max_steps = req.max_steps;
+    const auto stop_at = [&](int32_t t) { return req.stop_at && req.stop_at(t); };
+    GGUFFile & f = I.f;
+    Weights & w = I.w;
+    Gemm & gemm = *I.gemm;
+    const hipStream_t st = I.stream.s;
+    const MuseConfig & c = I.mc.muse;
+    const TensorInfo & emb = *I.emb;
+    muse_check_prompt(c, prompt, max_steps);
+    const int T = (int) prompt.size(), E = c.n_embd;
+    const int64_t QD = c.q_dim(), KVD = c.kv_dim();
+    const int n_blocks = MUSE_BLOCKS_FULL;
 
     QuietMuseReporter quiet;
     // run_head takes the concrete reporter, so its rows land in this throwaway report; with save() refusing
@@ -1329,7 +1389,8 @@ MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int3
     ck(hipGetLastError(), "block 0 attn_norm launch");
     ck(hipStreamSynchronize(st), "block 0 attn_norm");
 
-    Gemm gemm(st);
+    // A new chunk for this run: the same call the one-shot path made at the same point, on the handle's engine. The
+    // engine itself outlives the run, so a second request does not build the dequantising stream and scratch again.
     gemm.begin();
 
     // Block 0's four projections come from the same normed input through the same GEMM path the measured prefill's
@@ -1398,6 +1459,13 @@ MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int3
             // The loop's candidate is the run's own next prediction; refusing to feed it ends the completion with
             // that id reported as the unfed final prediction, which is the same rule the measured pass' note states.
             G.stop = "end-of-text";
+            break;
+        }
+        if (req.on_token && !req.on_token(fed)) {
+            // The caller has taken as much as it wants: asked here, before the token is fed, so the step that would
+            // have consumed it never runs and `ids` stays exactly the list of tokens this run fed. Which id the argmax
+            // picked is already decided by the logits; answering this question changes no arithmetic.
+            G.stop = "cancelled";
             break;
         }
         const int dp = T + step - 1;
@@ -1477,6 +1545,40 @@ MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int3
             " bytes; every layer checked to hold " + std::to_string(T + steps) +
             " rows, which are the rows attention read; nothing was written to disk";
     G.note = note;
+    return G;
+}
+
+// The one-shot view of that path, which is what the command line calls: refuse the ask and the file while both are
+// still cheap to read (metadata only, before a weight is uploaded), then run once through a handle this call owns and
+// releases on the way out, including on a throw. The arithmetic, the refusals and every statement below come from
+// MuseModel::run above - there is no second copy of any of them here.
+MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int32_t> & prompt,
+                          int max_steps, const std::function<bool(int32_t)> & stop_at) {
+    MuseGenResult G;
+    {
+        GGUFFile f;
+        f.open(model_path);
+        const ModelConfig mc = load_config(f);
+        if (mc.arch != Arch::MUSE)
+            throw std::runtime_error("muse-diag: " + f.arch() + " is not muse-glimmer; this generator has no other arch");
+        muse_check_prompt(mc.muse, prompt, max_steps);
+        muse_check_file(f, mc.muse, MUSE_BLOCKS_FULL);
+    }
+    MuseModel m(model_path);
+    MuseRunReq q;
+    q.ids = prompt;
+    q.max_steps = max_steps;
+    q.stop_at = stop_at;
+    const MuseRun R = m.run(q);
+    G.ids = R.ids;
+    G.stop = R.stop;
+    G.pending = R.pending;
+    G.pending_margin = R.pending_margin;
+    G.prefill_s = R.prefill_s;
+    G.decode_s = R.decode_s;
+    G.note = R.note;
+    G.pattern = m.pattern();
+    G.device_line = m.device_line();
     return G;
 }
 

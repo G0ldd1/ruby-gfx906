@@ -1,6 +1,8 @@
-// Diagnostic forward for muse-glimmer on Ruby's own g9core/HIP path. This is NOT a runtime: g9-gen, g9-server and
-// g9-info keep refusing a Muse file ("metadata parsed, no runtime wired"), nothing here is reachable from generation,
-// and the only entry point is tools/g9-muse-diag. It runs the parity ladder - the Q3_K embedding row
+// Diagnostic forward for muse-glimmer on Ruby's own g9core/HIP path. g9-info keeps refusing a Muse file
+// ("metadata parsed, no runtime wired"), g9-gen reaches the generation path only through its experimental
+// --muse-greedy option, and g9-server serves a Muse file only when started with --experimental-muse; every other
+// caller refuses it. The two entry points here are the diagnostic (tools/g9-muse-diag) and the generation path
+// (MuseModel below, and muse_greedy on top of it). The diagnostic runs the parity ladder - the Q3_K embedding row
 // decode and the unweighted embedding RMSNorm, then all of block 0: its pre-attention norm and four IQ2_S projections
 // (q, k, v, gate), the 128-wide weighted Q/K norms, rotary where the sliding-window pattern asks for it, causal
 // attention with the output gate applied before the output projection, the post-attention norm and residual, the
@@ -12,10 +14,12 @@
 // head: the weighted final norm, the untied projection to n_vocab, the metadata logit scale and the tanh softcap. Which
 // of the three depths runs is `n_blocks`, and no route has its own copy of the block arithmetic.
 // It also states which device it ran on (PCI bus id) and which kernel path each matrix actually took. The full-depth
-// route computes a logits row for every position, which is a measurement: it does not wire a Muse runtime, g9-gen,
-// g9-server and g9-info still refuse a Muse file, and nothing here is reachable from generation.
+// route computes a logits row for every position, which is a measurement of its own: the generation path below is the
+// only thing here that produces text, and it shares the diagnostic's block, head and step code rather than the
+// diagnostic producing text.
 #pragma once
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -159,7 +163,8 @@ DiagReport muse_diagnostic(const std::string & model_path, const std::vector<int
 // prediction with no step to consume it, reported and never included in `ids` and never fed.
 struct MuseGenResult {
     std::vector<int32_t> ids;
-    std::string stop;              // "requested-count" or "end-of-text" (stop_at accepted the next candidate id)
+    std::string stop;              // "requested-count" or "end-of-text" (stop_at accepted the next candidate id);
+                                   // this caller passes no on_token, so never the third value "cancelled"
     std::string pattern;           // the file's own block classes, counted, as muse_diagnostic states them
     std::string device_line;       // which device executed the run
     int32_t pending = -1;          // the unfed final prediction; -1 only when no step ran
@@ -168,7 +173,78 @@ struct MuseGenResult {
     std::string note;              // bound, retained-KV and per-layer row-count statements
 };
 
-// The generation path: the same full-depth prefill, the same logits head and the same cached greedy step as
+// ---- the persistent handle: the model loaded once, so a request pays for its state and not for the weights --------
+// One run's ask: the prompt's ids, how many cached greedy steps it may take at most, and the two questions the run
+// asks its caller while it goes. `stop_at` is the question muse_greedy already asked - is this candidate the id to
+// stop on - and is asked of every candidate BEFORE it is fed, so a refused id is never fed and never in `ids`.
+// `on_token` is the same candidate one moment later: the run has decided to feed it and asks whether to go on at all.
+// It is asked before the step runs, so a caller that has seen enough (or whose client has gone) stops the loop after
+// the tokens it already took, and neither the token's forward pass nor any later one happens. Answering false is a
+// request to stop, not a refusal of the token: the run keeps its arithmetic decisions to itself, and neither answer
+// changes which id the argmax picked. A caller that wants neither question leaves the field empty.
+struct MuseRunReq {
+    std::vector<int32_t> ids;
+    int max_steps = 1;
+    std::function<bool(int32_t)> stop_at;
+    std::function<bool(int32_t)> on_token;
+};
+
+// What one run of the handle leaves behind: the ids it FED, in order, which is the completion; `stop` as to which
+// bound ended it; the unfed final prediction and its margin; the two timings; and the note. The prompt's state is
+// gone by the time this is returned, so the next run starts from nothing but the weights.
+struct MuseRun {
+    std::vector<int32_t> ids;
+    std::string stop;              // "requested-count", "end-of-text" or "cancelled" (on_token answered false)
+    int32_t pending = -1;          // the unfed final prediction; -1 only when no step ran
+    double pending_margin = 0.0;
+    double prefill_s = 0.0, decode_s = 0.0;
+    std::string note;
+};
+
+// The model a run reads, held open across runs: the file's mapped metadata, the uploaded weights and norms, the
+// embedding table `embed_row` reads from, the stream every kernel is queued on, and the GEMM engine that owns the
+// dequantising stream and its scratch. `muse_greedy` builds one, runs once and lets it go; a server that answers
+// several requests from one process builds one once and calls `run`, so a second request no longer reads the file
+// again or uploads the weights again - which is the whole reason for this class.
+//
+// What is NOT here is the state of a request. Every buffer whose row count is the prompt's length, both scratch
+// chains, the per-layer KV cache and the absolute-position array are locals of `run`, sized to that request, and
+// freed when it returns or throws: a request inherits no rows, no positions and no counters from the one before it,
+// and an error partway through a run releases what that run allocated through the same guards. One run at a time
+// per handle; a caller that has several threads serialises them itself (the server's Muse engine holds a mutex).
+// The device a handle runs on is the one that is current when it is constructed: a caller whose threads start on
+// another card sets that card current before opening the handle and before each run (as the server's engine does).
+//
+// Throws with muse_greedy's refusals - a file that is not muse-glimmer, a pattern or depth that is not the verified
+// one, a missing or mis-shaped head tensor, a matrix with no kernel, no device record - before any block runs, and
+// with the prompt refusals (empty, a count below one, an id outside the vocabulary, a sum past the window) from
+// every `run` before its state is sized.
+class MuseModel {
+public:
+    explicit MuseModel(const std::string & model_path);
+    ~MuseModel();
+    MuseModel(const MuseModel &) = delete;
+    MuseModel & operator=(const MuseModel &) = delete;
+
+    MuseRun run(const MuseRunReq & req);
+
+    // What the loaded file says about a run's bounds: prompt ids + steps must fit in `window()` (the file's own
+    // sliding window - the single-window cap the refusals state), and no id at or above `n_vocab()` is accepted.
+    int window() const;
+    int n_vocab() const;
+    int n_embd() const;
+    int n_blocks() const;
+    const std::string & device_line() const;   // which device a run of this handle executes on
+    const std::string & pattern() const;       // the file's block classes, counted, as muse_diagnostic states them
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// The generation path in one call: open the handle, run once, release it. Same code as `MuseModel` below it line for
+// line - this is the one-shot caller's view, not a second implementation - and the same full-depth prefill, the same
+// logits head and the same cached greedy step as
 // `muse_diagnostic(..., MUSE_BLOCKS_FULL, decode_count)`, with NOTHING written and nothing read back that the next
 // token does not need. Every number comes from the same code the diagnostic runs: block 0's norm and projections
 // enter the way the prefill computes them, every block after through muse_block_head/muse_block_tail with a retained

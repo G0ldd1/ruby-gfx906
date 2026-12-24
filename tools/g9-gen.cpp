@@ -267,7 +267,8 @@ static int run(int argc, char ** argv) {
     }
     if (mc.arch != Arch::QWEN35 && mc.arch != Arch::INKLING) {
         fprintf(stderr, "g9-gen: %s cannot be run by this tool (%s)\n", f.arch().c_str(),
-                mc.arch == Arch::NEMOTRON || mc.arch == Arch::MUSE ? "metadata parsed, no runtime wired" : "architecture not supported");
+                mc.arch == Arch::MUSE ? "pass --muse-greedy for the experimental greedy path (greedy, raw prompt, one sequence)"
+                : mc.arch == Arch::NEMOTRON ? "metadata parsed, no runtime wired" : "architecture not supported");
         return 1;
     }
     Text tx(argv[1]);
