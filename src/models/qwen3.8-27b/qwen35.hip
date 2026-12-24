@@ -49,6 +49,9 @@ static bool q4_opt(const char * name) {
     return v && !strcmp(v, "1");
 }
 // Read at first use, not at program start: G9_FAST (fast.h) fills these in when the model is known.
+// G9_FAST_SPLIT=1: a layer split runs 2.2.2's fast kernels too, but for the fused commit (its two states are on two cards)
+// and the copied draft head. None of them waits between blocks.
+static bool fast_split() { static const bool on = q4_opt("G9_FAST_SPLIT"); return on; }
 static bool q4_r17_commit() { static const bool on = q4_opt("G9_R17_COMMIT"); return on; }
 static bool q4_r17_attn() { static const bool on = q4_opt("G9_R17_ATTN"); return on; }
 static bool q4_r17_kv() { static const bool on = q4_opt("G9_R17_KV"); return on; }
@@ -2518,7 +2521,7 @@ static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig &
 
 // G9_FAST (fast.h, on by default): before the weights, because G9_R11_PACK decides how they are stored
 static void q4_fast(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o, std::unique_ptr<GGUFFile> & mapped) {
-    if (!c.qwen4 || !c.moe || c.gate_up_merged || !fast_on() || !fast_single(o.replicas) ||
+    if (!c.qwen4 || !c.moe || c.gate_up_merged || !fast_on() || !(fast_single(o.replicas) || (fast_split() && fast_layer_split(o.replicas))) ||
         o.share || o.reader || !o.dflash_path.empty() || !o.ple_path.empty() ||
         getenv("G9_PLE") || c.n_layer != 40 || c.n_nextn != 1 || c.n_embd != 2048 ||
         c.expert_ff != 512 || c.shexp_ff != 512 || c.n_expert_used != 8 ||
@@ -2540,6 +2543,12 @@ static void q4_fast(const GGUFFile & f, const QwenConfig & c, const QwenOptions 
         size_t available = 0, total = 0;
         if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess ||
             hipMemGetInfo(&available, &total) != hipSuccess) { (void) hipGetLastError(); return; }
+        if (fast_layer_split(o.replicas)) {   // the memory check below is one card's; nothing here takes more than the plain kernels
+            if (!fast_device(prop.gcnArchName, 1, 1, false)) return;
+            if (head && !fast_head(*mapped)) { off("MTP head does not match the 1207 Q8_0 manifest"); return; }
+            fast_apply(true);
+            return;
+        }
         const auto fit = fit_qwen_est(f, c, o.load_mtp, o.kv_q8, o.fit_checkpoints, head ? o.mtp_path : std::string(), 0, c.n_layer, true, mapped.get());
         if (!fast_device(prop.gcnArchName, available, fit.need(o.n_ctx, o.n_slots), fast_cache(q5, o.load_mtp, o.fit_draft_vocab))) { off("not a gfx906 card, or not enough free memory"); return; }
         if (head && !fast_head(*mapped)) { off("MTP head does not match the 1207 Q8_0 manifest"); return; }
@@ -2672,8 +2681,11 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                 if (b < 0 || ((!o.load_mtp || ext_head) && b >= n_trunk)) return true;   // ext_head: --mtp-file replaces the built-in head
             }
             return far_layer(t);
-        }, true, cut, ts_rank_, split_ || comm_ ? std::set<std::string>{} : q4_r11_names(f, c));
-    if (split_) { DevScope d(dev_far_); wf_.load(f, is_mat, [&](const TensorInfo & t) { return !far_layer(t); }); }
+        }, true, cut, ts_rank_, (split_ && !fast_split()) || comm_ ? std::set<std::string>{} : q4_r11_names(f, c));
+    if (split_) {
+        DevScope d(dev_far_);
+        wf_.load(f, is_mat, [&](const TensorInfo & t) { return !far_layer(t); }, true, {}, 0, fast_split() ? q4_r11_names(f, c) : std::set<std::string>{});
+    }
     for (int d : {dev_far_, -1}) {
         if (d >= 0 && !split_) continue;
         DevScope ds(d);
@@ -3319,7 +3331,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, hd = c.head_dim;
     const bool r8 = c.qwen4 && q4_r8_on() && nt >= 1 && nt <= 5 && nt <= mv_cols_ && !attn_old_ &&
-        !o_.reader && !split_ && !comm_ && !rs_ && !g_q4_slots && !kvh_ && E == Q4_E && hd == 256 &&
+        !o_.reader && (!split_ || fast_split()) && !comm_ && !rs_ && !g_q4_slots && !kvh_ && E == Q4_E && hd == 256 &&
         c.n_head == 16 && c.n_head_kv == 2 && (!idx_on_ || (c.idx_dim == 128 && c.idx_pool == 4)) &&
         M(L(il, "attn_output.weight")).quant();
     if (r8) {
@@ -3336,7 +3348,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         if (c.qwen4 && idx_on_) qsa_index(il, nt, pbase, r8);
         if ((r8 && nt == 1 && q8_src_ == xn_.as<float>() &&
              q4_r8_kv(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), st_)) ||
-            (q4_r17_kv() && c.qwen4 && nt >= 2 && nt <= 8 && nt <= mv_cols_ && !o_.reader && !split_ && !comm_ && !rs_ &&
+            (q4_r17_kv() && c.qwen4 && nt >= 2 && nt <= 8 && nt <= mv_cols_ && !o_.reader && (!split_ || fast_split()) && !comm_ && !rs_ &&
              !g_q4_slots && !kvh_ && !attn_old_ && E == Q4_E && hd == 256 && c.n_head_kv == 2 && q8_src_ == xn_.as<float>() &&
              q4_r17_kv_cols(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), nt, st_)))
             mv(L(il, "attn_q.weight"), xn_.as<float>(), E, qg_.as<float>(), nt);

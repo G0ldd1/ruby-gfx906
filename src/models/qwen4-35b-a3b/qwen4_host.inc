@@ -773,7 +773,7 @@ bool Qwen35::q4_moe(int il, int nt) {
     // grouped GU choices. The Q8_0 draft layer is excluded.
     static const int r3 = getenv("G9_R3_MOE") ? atoi(getenv("G9_R3_MOE")) : 0;
     const bool small = r3 >= 1 && r3 <= 3 && nt >= 2 && nt <= 5 && il < c.n_layer && s8 && !e8 &&
-                       !split_ && !comm_ && !o_.reader && !g_q4_slots && q4_cols();
+                       (!split_ || fast_split()) && !comm_ && !o_.reader && !g_q4_slots && q4_cols();
     const bool pair_gu = small && r3 != 3 && (tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K) &&
                          !(gug > 0 && nt >= std::max(2, gmin));
     const bool tile_dn = small && r3 != 2;
@@ -783,7 +783,7 @@ bool Qwen35::q4_moe(int il, int nt) {
         (void) logged;
     }
     static const bool r9 = getenv("G9_R9_VER") && atoi(getenv("G9_R9_VER")) == 1;
-    if (r9 && nt >= 2 && nt <= 5 && il < c.n_layer && s8 && !e8 && !split_ && !comm_ && !rs_ &&
+    if (r9 && nt >= 2 && nt <= 5 && il < c.n_layer && s8 && !e8 && (!split_ || fast_split()) && !comm_ && !rs_ &&
             !o_.reader && !g_q4_slots && q4_cols() && !pair_gu && !(gug > 0 && nt >= std::max(2, gmin)))
         q4_r9_gu(nt, Wg, Wu, ids, y8, Sg, Su, hq, shq, st_);
     else if (gug > 0 && q4_cols() && nt >= std::max(2, gmin) && nt <= 8 && !e8)

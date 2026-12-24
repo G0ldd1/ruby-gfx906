@@ -378,7 +378,7 @@ bool Qwen35::q4_attn_cols(int il, int nt, int pbase, bool r8) {
     auto split = q4_r13_attn() ? k_attn_split_b<8, false, true> : k_attn_split_b<8>;
     split<<<dim3(nkv, ncm, nt), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh);
     // Fuse only the dense combine. Keep the stock prep and QSA routing.
-    const bool r17 = q4_r17_attn() && nt >= 6 && nt <= mv_cols_ && !o_.reader && !split_ && !comm_ &&
+    const bool r17 = q4_r17_attn() && nt >= 6 && nt <= mv_cols_ && !o_.reader && (!split_ || fast_split()) && !comm_ &&
         !rs_ && !g_q4_slots && c.n_embd == Q4_E && nh == 16 && nkv == 2 &&
         M(L(il, "attn_output.weight")).quant();
     if (r17) {

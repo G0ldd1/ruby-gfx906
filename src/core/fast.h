@@ -24,6 +24,17 @@ inline bool fast_single(int cards) {
     return !getenv("G9_MOE_LOOP") && !getenv("G9_MOE_FUSE") && !getenv("G9_MOE_MMQ");
 }
 
+// two cards, each with some of the layers (G9_SPLIT), and none of the settings above
+inline bool fast_layer_split(int cards) {
+    const char * v = getenv("G9_SPLIT");
+    if (cards != 1 || !v || !*v) return false;
+    for (auto key : {"G9_TSPLIT", "G9_RSPLIT", "G9_TUNE"}) {
+        const char * w = getenv(key);
+        if (w && *w) return false;
+    }
+    return !getenv("G9_MOE_LOOP") && !getenv("G9_MOE_FUSE") && !getenv("G9_MOE_MMQ");
+}
+
 // R19 uses the Q5 trunk output and a 98,304-row view (rounded up to 64).
 // Zero can select an adaptive vocabulary. Budget for the largest applicable case.
 inline bool fast_cache(bool q5, bool mtp, int vocab) {
@@ -62,11 +73,13 @@ inline std::vector<FastSwitch> fast_switches() {
 
 // Call before the first kernel and before the weights are loaded: the switches are read once. Returns what was turned on.
 // Replicated engines are excluded before any environment change.
-inline std::string fast_apply() {
+inline std::string fast_apply(bool split = false) {   // split: G9_FAST_SPLIT
+    // left out there: the commit fuses states that are on two cards, the draft head is a second copy in VRAM
     if (!fast_on()) return {};
     static std::string done;
     std::string on, kept;
     for (const FastSwitch & s : fast_switches()) {
+        if (split && (!strcmp(s.name, "G9_R17_COMMIT") || !strcmp(s.name, "G9_R19_HEAD"))) continue;
         if (!getenv(s.name)) { if (setenv(s.name, s.value, 0)) continue; on += std::string(" ") + s.name; done += std::string(" ") + s.name + " "; }
         else if (done.find(std::string(" ") + s.name + " ") == std::string::npos) kept += std::string(" ") + s.name + "=" + getenv(s.name);
     }

@@ -247,6 +247,7 @@ See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
 
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
+| `G9_FAST_SPLIT` | unset | `1`: a Qwen4 layer split (`G9_SPLIT`) uses the faster kernels of `G9_FAST` too, except the fused commit and the copied draft head. | Two cards, several chats. | experimental |
 | `G9_SPLIT` | unset | Layer split: `far,home` or `far,home:K`. Card `far` holds layers 0 to K-1, card `home` the rest and the output head; without `K` Ruby picks it from the free memory of both cards. Replies are identical to one card. Qwen3.8 and Qwen4. | Two cards: a model or context that does not fit one, long prompts, several chats at once. Two 16 GB cards. | opt-in |
 | `G9_TSPLIT` | unset | Set `a,b` to split tensors over two cards for Qwen3.8-27B or [Muse Glimmer](muse-glimmer.md). Qwen4 refuses tensor split. Qwen3.8-27B supports up to four slots and no separate MTP head file. Excludes `G9_SPLIT` and `G9_RSPLIT`. | Faster single-chat decode on Qwen3.8-27B with two cards. | opt-in |
 | `G9_RS_HC`, `G9_RS_HC_FN` | off | Experimental single-column and multi-column Qwen4 mixers. Ignored outside row split. | Leave unset unless testing row split. | experimental |
