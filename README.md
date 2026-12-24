@@ -20,6 +20,7 @@
   <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-1%20or%202%20MI50%2032%20GB-success">
   <a href="LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-blue"></a>
   <img alt="Visitors" src="https://hitscounter.dev/api/hit?url=https%3A%2F%2Fgithub.com%2FG0ldd1%2Fruby-gfx906&label=visitors&icon=github&color=%23d4143f&style=flat&tz=UTC">
+  <a href="https://github.com/sponsors/G0ldd1"><img alt="Sponsor on GitHub" src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=white"></a>
   <a href="https://ko-fi.com/g0ldd1"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/Ko--fi-support%20Ruby-ff5e5b?logo=ko-fi&logoColor=white"></a>
 </p>
 
@@ -344,7 +345,13 @@ results from your own card and model requests go in [Discussions](https://github
 - [FAQ](docs/faq.md): which file to download, other GPUs, several GPUs, RAM offload, fine-tunes, apps.
 - [Security](SECURITY.md): API key, binding, and how to report a vulnerability.
 
-If Ruby saves you time or money, you can [support it on Ko-fi](https://ko-fi.com/g0ldd1).
+## Support Ruby
+
+Ruby is free and open source, and I build and test it on my own cards. If it saves you time or money, a sponsorship or a coffee helps
+pay for electricity and more hardware to test on.
+
+<a href="https://github.com/sponsors/G0ldd1"><img alt="Sponsor Ruby on GitHub" src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" height="40"></a>
+<a href="https://ko-fi.com/g0ldd1"><img alt="Support Ruby on Ko-fi" src="https://img.shields.io/badge/Support_on_Ko--fi-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white" height="40"></a>
 
 ## Credits
 
