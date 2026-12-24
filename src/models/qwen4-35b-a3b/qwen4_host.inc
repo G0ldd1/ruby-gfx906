@@ -666,10 +666,17 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
     const DevMat & Wo = M(q4_lm(f_));
     mtp_nlog_ = rs_ ? c.n_vocab : (int) Wo.L.N;
+    dtail_ = DraftTail();
+    ds_n_ = 0;
     if (rs_ && mtp_vocab > 0 && mtp_vocab < c.n_vocab) {
         mtp_nlog_ = std::min<int>((mtp_vocab + 2 * RS_RUN - 1) / (2 * RS_RUN) * (2 * RS_RUN), c.n_vocab);
         rs_lm(xn_.as<float>(), mtplog_.as<float>(), 1, mtp_nlog_);
         return mtplog_.as<float>();
+    }
+    if (ds_.tab.p && mtp_short) {
+        const float * x = xn_.as<float>();
+        if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, 1, st_); q8_src_ = x; }
+        if (ds_head(Wo, x)) return mtplog_.as<float>();
     }
     if (!rs_ && mtp_vocab > 0 && Wo.quant() && Wo.L.n_mat == 1) {   // reduced draft vocab: the first rows of the same matrix (mtp()'s)
         DevMat Wr = Wo;
@@ -678,6 +685,8 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
         if (split_ || comm_ || o_.share || !r19_draft(Wr, q8_.p, mtplog_.as<float>(), r19_jmajor_, r19_source_, st_))
             mvq(Wr, mtplog_.as<float>());   // q8_ holds xn_ row 0 (k_hc_mix)
         mtp_nlog_ = (int) Wr.L.N;
+        DevMat Ws;
+        if (draft_special(Wo, Wr.L.N, Ws)) { mvq(Ws, mtplog_.as<float>() + mtp_nlog_); mtp_nlog_ += dtail_.n; }
     } else mv(q4_lm(f_), xn_.as<float>(), E, mtplog_.as<float>(), 1);
     return mtplog_.as<float>();
 }

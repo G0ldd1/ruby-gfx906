@@ -41,12 +41,17 @@ const float * Qwen35::project_drafts(float *hidden, int count) {
     if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
     const DevMat & Wo = M(q4_lm(f_));
     mtp_nlog_ = (int) Wo.L.N;
+    dtail_ = DraftTail();
+    ds_n_ = 0;   // several chats' heads in one launch: no shortlist
     if (mtp_vocab > 0 && Wo.quant() && Wo.L.n_mat == 1) {   // reduced draft vocab: the first rows of the same matrix (mtp()'s)
         DevMat Wr = Wo;
         if (Wr.L.row) Wr.L.N = std::min<int64_t>(mtp_vocab, Wo.L.N);
         else { Wr.L.N = std::min<int64_t>((mtp_vocab + 63) / 64 * 64, Wo.L.N); Wr.L.n_rg = (Wr.L.N + 63) / 64; }
-        mv_q8(Wr, 0, q8_.p, Wr.L.K / QK8, output, Wr.L.N, count, st_);
-        mtp_nlog_ = (int) Wr.L.N;
+        DevMat Ws;
+        const bool sp = draft_special(Wo, Wr.L.N, Ws);
+        mtp_nlog_ = (int) Wr.L.N + dtail_.n;   // a row: the cut's logits, then the special tokens'
+        mv_q8(Wr, 0, q8_.p, Wr.L.K / QK8, output, mtp_nlog_, count, st_);
+        if (sp) mv_q8(Ws, 0, q8_.p, Ws.L.K / QK8, output + Wr.L.N, mtp_nlog_, count, st_);
     } else mv(q4_lm(f_), xn_.as<float>(), c_.n_embd, output, count);
     return output;
 }
