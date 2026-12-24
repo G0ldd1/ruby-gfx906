@@ -9,9 +9,11 @@ Host-independent by construction: base and model are stored as file names under 
 also named by its Hugging Face repository and pinned revision from approved.tsv, the corpus is a repo-relative path,
 reference files are paths relative to --ref-root, and the generating machine stays in the sidecar, never in the pinned
 record. Values carried by the sidecar are re-checked against what is on disk now: a base or model that changed since
-generation is refused rather than re-pinned silently.
+generation is refused rather than re-pinned silently. A split model (split.count > 1) is bound as its complete
+ordered shard set: every part beside part 1 is recorded with its own length and digest, and an absent part
+refuses the record.
 """
-import argparse, hashlib, json, os, struct, subprocess, sys
+import argparse, hashlib, json, os, re, struct, subprocess, sys
 
 MAGICS = ("_logits_", "_logtail")
 
@@ -138,6 +140,26 @@ def main():
                  f"(logical vocab {gm['vocab_size']}, storage {gm.get('vocab_storage')})")
     model_digest = "" if a.no_model_hash else sha256(a.model_abs)
 
+    shard_fields = {}
+    split_count = gm.get("split_count", 1)
+    if split_count > 1:
+        if gm.get("split_no", 0) != 0:
+            sys.exit(f"kldrecord: {a.model_abs} is part {gm['split_no'] + 1} of {split_count}; record from "
+                     "part 1, the file the gate is handed and the loader opens first")
+        m = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", os.path.basename(a.model_abs))
+        if not m or int(m.group(2)) != 1 or int(m.group(3)) != split_count:
+            sys.exit(f"kldrecord: {a.model_abs} is a {split_count}-shard model but its name is not "
+                     f"<stem>-00001-of-{split_count:05d}.gguf; the sibling set cannot be derived")
+        stem, mdir = m.group(1), os.path.dirname(os.path.abspath(a.model_abs))
+        shards = []
+        for k in range(1, split_count + 1):
+            pf = a.model_abs if k == 1 else os.path.join(mdir, "%s-%05d-of-%05d.gguf" % (stem, k, split_count))
+            if not os.path.isfile(pf):
+                sys.exit(f"kldrecord: insufficient multi-shard evidence: part {k} of {split_count} is absent: {pf}")
+            shards.append(dict(part=k, file=os.path.basename(pf), bytes=os.path.getsize(pf),
+                               sha256=model_digest if k == 1 else ("" if a.no_model_hash else sha256(pf))))
+        shard_fields = dict(model_split_count=split_count, model_shards=shards)
+
     prov = parse_prov(a.prov) if a.prov and os.path.isfile(a.prov) else {}
     if prov:
         if prov.get("base_sha256") and prov["base_sha256"] != base_digest:
@@ -193,7 +215,7 @@ def main():
              params_normalized=prov.get("cmd", ""), corpus_sha256=rec["corpus_sha256"],
              rc=int(prov.get("rc", -1)), seconds=prov.get("seconds"), generated_utc=prov.get("generated_utc", ""),
              source_revision=rev, image=rec.get("image", ""),
-             generation_host="see the sidecar beside the base; not pinned here")
+             generation_host="see the sidecar beside the base; not pinned here", **shard_fields)
     if r["reference_tarball_rel"] and prov.get("reference_tarball_sha256") and \
             sha256(os.path.join(a.ref_root, r["reference_tarball_rel"])) != prov["reference_tarball_sha256"]:
         sys.exit(f"kldrecord: {r['reference_tarball_rel']} no longer matches the recorded tarball digest")
@@ -203,9 +225,10 @@ def main():
     rec["records"] = [x for x in rec["records"] if x.get("row") != a.row] + [r]
     rec["legacy_rows"].pop(a.row, None)
     json.dump(rec, open(a.records, "w"), indent=1, sort_keys=True)
+    shard_note = f", {split_count}-shard ordered set bound" if split_count > 1 else ""
     print(f"kldrecord: {a.row}: base {r['base_bytes']} B {r['base_sha256'][:16]}, "
           f"model {r['model_file']} {r['model_arch']} vocab {r['model_vocab']} blocks {r['model_block_count']} "
-          f"{'digest ' + r['model_sha256'][:16] if r['model_sha256'] else 'NOT HASHED (--no-model-hash)'}, "
+          f"{'digest ' + r['model_sha256'][:16] if r['model_sha256'] else 'NOT HASHED (--no-model-hash)'}{shard_note}, "
           f"ref {r['reference']} {r['reference_commit'][:10]} binary {r['reference_binary_sha256'][:16] or '-'}")
     print(f"           {os.path.basename(a.records)}: {len(rec['records'])} managed, {len(rec['legacy_rows'])} legacy rows")
     return 0

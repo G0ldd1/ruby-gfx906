@@ -21,8 +21,14 @@ model_vocab_storage there with the declared width without changing how that row 
 n_vocab must equal the resolved logical width. On a MANAGED row whose parsed architecture is one of PADDED_VOCAB_ARCHS,
 model_vocab_storage is additionally required to be an exact positive integer - missing, null, Boolean and floating values
 are all refused - and must equal the height measured from the two named tensors.
+
+Split-model binding: when the model declares split.count > 1, the loader maps every sibling of part 1, so the record
+must bind the complete ordered model_shards set (part, file, bytes and sha256 for each part 1..N) and every part is
+checked - present, correct length, correct digest - against the siblings the loader derives beside the handed part-1
+file before the row can score. A record that binds only the first shard is refused as insufficient multi-shard
+evidence. Single-file models verify exactly as before.
 """
-import argparse, hashlib, json, os, struct, sys
+import argparse, hashlib, json, os, re, struct, sys
 
 MAGICS = ("_logits_", "_logtail")
 TOK_CHUNK = 1 << 18            # token ids validated in bounded chunks, always, whatever the total
@@ -31,6 +37,7 @@ TOK_CHUNK = 1 << 18            # token ids validated in bounded chunks, always, 
 # its original precedence, and the unpadded key is not consulted there at all.
 PADDED_VOCAB_ARCHS = ("inkling2", "inkling2_loop")
 VOCAB_TENSORS = ("output.weight", "token_embd.weight")
+MAX_SHARDS = 4096
 _digest_cache = {}
 
 
@@ -100,7 +107,7 @@ def read_base(path, errs):
 
 
 def read_gguf_head(path, errs):
-    """Architecture, vocabulary and block count from a GGUF's metadata. Missing or unreadable is a failure, not a None."""
+    """Architecture, vocabulary, block count and split identity from a GGUF's metadata. Missing or unreadable is a failure, not a None."""
     try:
         with open(path, "rb") as f:
             if f.read(4) != b"GGUF":
@@ -281,14 +288,114 @@ def read_gguf_head(path, errs):
             if not isinstance(nb, int) or nb < 1:
                 errs.append(f"{arch}.block_count missing")
                 return None
+            sc = out.get("split.count")
+            if sc is None:
+                split_count = 1
+            elif isinstance(sc, bool) or not isinstance(sc, int) or sc < 1:
+                errs.append(f"split.count is present but is not a usable shard count: {type(sc).__name__} {sc!r}")
+                return None
+            elif sc > MAX_SHARDS:
+                errs.append(f"split.count {sc} exceeds the supported maximum of {MAX_SHARDS} shards")
+                return None
+            else:
+                split_count = sc
+            sn = out.get("split.no")
+            if sn is None:
+                split_no = 0
+            elif isinstance(sn, bool) or not isinstance(sn, int) or sn < 0:
+                errs.append(f"split.no is present but is not a usable part index: {type(sn).__name__} {sn!r}")
+                return None
+            elif sn >= split_count:
+                errs.append(f"split.no {sn} is not a valid index into a {split_count}-shard model")
+                return None
+            else:
+                split_no = sn
             if errs:
                 return None
             return dict(arch=arch, vocab_size=vocab, vocab_storage=storage,
                         vocab_storage_measured=storage_measured, vocab_source=src,
-                        n_block=nb, version=ver)
+                        n_block=nb, version=ver, split_count=split_count, split_no=split_no)
     except (OSError, struct.error) as e:
         errs.append(f"model header unreadable: {e}")
         return None
+
+
+def check_shard_set(a, r, gm, pinned, metadata_only):
+    """Verify the complete ordered shard set of a multi-shard model; returns error strings, empty when sound.
+
+    The loader maps every sibling of part 1 (src/core/gguf_file.cpp), deriving each path by replacing
+    the five part digits in the handed path, so a record that binds only the first shard is
+    insufficient evidence and is refused rather than passed on part one alone. The handed file is
+    checked exactly as handed; every recorded part must be the sibling the loader derives, be present,
+    and match its recorded length and digest before the row can score. The top-level model_sha256 and
+    model_bytes must agree with part 1 - compared against the verified part-1 shard entry, so part 1
+    is never hashed twice. Shard field types are validated before any equality, set or format use, so
+    a malformed record (part=true, file=[]) fails cleanly instead of crashing or coercing."""
+    split_count = gm.get("split_count", 1)
+    if not pinned:
+        return [f"model spans {split_count} shards but row {a.row} is a legacy (unpinned) row: "
+                "multi-shard provenance cannot be bound; refusing"]
+    shards = r.get("model_shards")
+    if not isinstance(shards, list) or not shards:
+        return [f"model spans {split_count} shards (split.count={split_count}) but the record binds no "
+                "ordered model_shards set: insufficient multi-shard evidence; re-record with every part"]
+    if not all(isinstance(s, dict) for s in shards):
+        return ["record model_shards entries must be objects"]
+    for i, s in enumerate(shards):
+        p, f, b, d = s.get("part"), s.get("file"), s.get("bytes"), s.get("sha256")
+        if isinstance(p, bool) or not isinstance(p, int):
+            return [f"record model_shards entry {i}: part must be an integer, got {type(p).__name__} {p!r}"]
+        if not isinstance(f, str):
+            return [f"record model_shards entry {i}: file must be a string, got {type(f).__name__} {f!r}"]
+        if isinstance(b, bool) or not isinstance(b, int):
+            return [f"record model_shards entry {i}: bytes must be an integer, got {type(b).__name__} {b!r}"]
+        if not isinstance(d, str):
+            return [f"record model_shards entry {i}: sha256 must be a string, got {type(d).__name__} {d!r}"]
+    if len(shards) != split_count:
+        return [f"record binds {len(shards)} shards but the model declares split.count={split_count}"]
+    parts = [s.get("part") for s in shards]
+    if parts != list(range(1, split_count + 1)):
+        return [f"record shard parts {parts} are not the ordered complete set 1..{split_count}"]
+    files = [s.get("file") for s in shards]
+    if len(set(files)) != len(files):
+        return ["record shard set contains duplicate file names"]
+    if gm.get("split_no", 0) != 0:
+        return [f"handed model is part {gm['split_no'] + 1} of {split_count}; the gate must be handed part 1 "
+                "(split.no=0), the file the loader opens first"]
+    m = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", os.path.basename(a.model_abs))
+    if not m or int(m.group(2)) != 1 or int(m.group(3)) != split_count:
+        return [f"handed model name is not <stem>-00001-of-{split_count:05d}.gguf; the loader cannot derive "
+                "the sibling set from it"]
+    tail = "-of-%05d.gguf" % split_count
+    at = len(a.model_abs) - len(tail) - 5
+    errs = []
+    if r.get("model_split_count") != split_count:
+        errs.append(f"recorded model_split_count {r.get('model_split_count')!r} != the model's split.count "
+                    f"{split_count}")
+    part1 = shards[0]
+    if r.get("model_sha256") != part1.get("sha256"):
+        errs.append(f"top-level model_sha256 {str(r.get('model_sha256'))[:16]}... != part-1 shard sha256 "
+                    f"{str(part1.get('sha256'))[:16]}...: the split row must keep the part-1 binding")
+    if r.get("model_bytes") is not None and r.get("model_bytes") != part1.get("bytes"):
+        errs.append(f"top-level model_bytes {r.get('model_bytes')} != part-1 shard bytes {part1.get('bytes')}")
+    for s in shards:
+        k = s["part"]
+        pf = a.model_abs if k == 1 else a.model_abs[:at] + "%05d" % k + a.model_abs[at + 5:]
+        if s.get("file") != os.path.basename(pf):
+            errs.append(f"recorded part {k} file {s.get('file')!r} is not the sibling the loader derives: "
+                        f"{os.path.basename(pf)}")
+            continue
+        if not os.path.isfile(pf):
+            errs.append(f"shard part {k} absent: {pf}")
+            continue
+        sb = os.path.getsize(pf)
+        if sb != s.get("bytes"):
+            errs.append(f"shard part {k} length {sb} != recorded {s.get('bytes')}")
+        if not metadata_only:
+            sd = sha256(pf)
+            if sd != s.get("sha256"):
+                errs.append(f"shard part {k} sha256 != recorded (bytes changed under the same name)")
+    return errs
 
 
 def main():
@@ -402,11 +509,17 @@ def main():
         elif gm["vocab_storage_measured"] != want:
             errs.append(f"measured model storage height {gm['vocab_storage_measured']} != recorded "
                         f"model_vocab_storage {want}")
-    if pinned and not a.metadata_only:
+    if gm.get("split_count", 1) > 1:
+        errs.extend(check_shard_set(a, r, gm, pinned, a.metadata_only))
+    elif r.get("model_shards") is not None or r.get("model_split_count") is not None:
+        errs.append("record binds a multi-shard model (model_shards/model_split_count present) but the model "
+                    "header declares a single file (split.count absent or <= 1): refusing a split record "
+                    "against a single-file model")
+    elif pinned and not a.metadata_only:
         md = sha256(a.model_abs)
         if md != r.get("model_sha256"):
             errs.append(f"model sha256 != recorded {str(r.get('model_sha256'))[:16]}... (bytes changed under the same path)")
-    elif a.metadata_only:
+    if a.metadata_only:
         errs.append("--metadata-only skips byte digests: a diagnostic, never an acceptance")
 
     if pinned or r.get("corpus_sha256"):
