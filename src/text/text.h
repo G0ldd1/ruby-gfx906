@@ -44,8 +44,13 @@ struct EffortPick {
 
 class Text {
 public:
-    explicit Text(const std::string & gguf_path);
+    explicit Text(const std::string & gguf_path, const std::string & chat_template_override = "");
     ~Text();
+
+    // Resolve a chat template override from a file path (is_file=true), an existing file path,
+    // an inline Jinja template, or a llama.cpp built-in template name.
+    static std::string resolve_chat_template(const std::string & spec, bool is_file = false, std::string * label = nullptr);
+    const std::string & chat_template_label() const { return tmpl_label_; }
 
     std::vector<int32_t> tokenize(const std::string & s, bool add_special, bool parse_special) const;
     std::string piece(int32_t tok, bool special = false) const;
@@ -84,6 +89,7 @@ private:
     llama_model * model_ = nullptr;
     const llama_vocab * vocab_ = nullptr;
     common_chat_templates * tmpl_ = nullptr;
+    std::string tmpl_label_;
     mutable std::once_flag effort_once_;
     mutable std::vector<std::string> efforts_;
 };
