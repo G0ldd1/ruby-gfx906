@@ -3,18 +3,28 @@
 processes, and accept only the exact bytes each row records. Everything is built in a disposable copy: the bases, the
 models and tests/kld.records.json are checked before and after and must be byte-for-byte unchanged.
 
-Run: python3 -I tests/kldneg-proof.py        (needs the bases under G9_KLD_DIR and the models under /mnt/nvme/llm/models)
+Run: python3 -I tests/kldneg-proof.py        (needs G9_KLD_DIR, G9_MODELS and G9_REF_ROOT; all three are required, with no host-path fallback)
 """
 import hashlib, json, os, shutil, struct, subprocess, sys, tempfile
 
-REPO = os.environ.get("G9_REPO", "/mnt/ssd/projects/ruby-gfx906")
-KLD = os.environ.get("G9_KLD_DIR", "/mnt/nvme/llm/kld")
-MD = os.environ.get("G9_MODELS", "/mnt/nvme/llm/models")
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.environ.get("G9_REPO") or os.path.dirname(HERE)
+KLD = os.environ.get("G9_KLD_DIR", "")
+MD = os.environ.get("G9_MODELS", "")
+REF_ROOT = os.environ.get("G9_REF_ROOT", "")
 REC = f"{REPO}/tests/kld.records.json"
 # G9_NEG_WORK names a PARENT and is never removed. The run owns one exclusive child and cleans only that, so a
 # mis-set variable cannot take a shared tree with it - the previous version deleted the configured path before use.
-NEG_PARENT = os.environ.get("G9_NEG_WORK", "/mnt/nvme/llm/logs/kldneg2")
+NEG_PARENT = os.environ.get("G9_NEG_WORK", os.path.join(REPO, "build", "kldneg"))
 NEG_PREFIX = "run-"
+for _name, _val in (("G9_KLD_DIR", KLD), ("G9_MODELS", MD), ("G9_REF_ROOT", REF_ROOT)):
+    if not _val:
+        sys.exit(f"kldneg-proof: {_name} is required and must be nonempty; refusing to run without it "
+                 "(no host-path fallback, and a missing reference root must not silently weaken the proof)")
+    if not os.path.isdir(_val):
+        sys.exit(f"kldneg-proof: {_name} is not an existing directory: {_val}; refusing to run before any "
+                 "scratch is created (no host-path fallback, and a missing reference root must not silently "
+                 "weaken the proof)")
 os.makedirs(NEG_PARENT, exist_ok=True)
 WORK = tempfile.mkdtemp(prefix=NEG_PREFIX, dir=NEG_PARENT)
 
@@ -65,7 +75,7 @@ if not MODEL:
 def verify(*extra, records = REC, row_name = None, base = None, model = None, bases_root = KLD, extra_flags = ()):
     argv = ["python3", "-I", VER, "--records", records, "--row", row_name or row["row"],
             "--base", base or f"{KLD}/{row['base_file']}", "--model-abs", model or MODEL,
-            "--bases-root", bases_root, "--repo-root", REPO, "--ref-root", "/mnt/nvme/llm/llama-ref"] + list(extra_flags)
+            "--bases-root", bases_root, "--repo-root", REPO, "--ref-root", REF_ROOT] + list(extra_flags)
     p = subprocess.run(argv, capture_output=True, text=True)
     return p.returncode, (p.stdout + p.stderr).strip()
 

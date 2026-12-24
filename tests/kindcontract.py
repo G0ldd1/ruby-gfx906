@@ -18,7 +18,8 @@ checks are independent of it: absent files are reported as unavailable and never
 
 Run: python3 -I tests/kindcontract.py
   G9_CONTRACT_WORK      scratch for the fixtures (must be visible to scripts/run.sh; default <repo>/build/kindcontract)
-  G9_CONTRACT_MODEL     the real hybrid file whose census is checked (default: the pinned Cascade IQ2_S bring-up file)
+  G9_CONTRACT_MODEL     the real hybrid file whose census is checked (default: unset; an absent file is reported
+                        unavailable and never counts as a pass)
   G9_CONTRACT_MTP_MODEL the real MTP-capable file whose fit rows are checked
 """
 import os, re, subprocess, sys
@@ -29,8 +30,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.environ.get("G9_REPO") or os.path.dirname(HERE)
 WORK = os.environ.get("G9_CONTRACT_WORK", os.path.join(REPO, "build", "kindcontract"))
 ARCH = "nemotron_h_moe"
-REAL = os.environ.get("G9_CONTRACT_MODEL", "/mnt/nvme/llm/models/nemotron-cascade-2-30b-a3b/nvidia_Nemotron-Cascade-2-30B-A3B-IQ2_S.gguf")
-MTP_MODEL = os.environ.get("G9_CONTRACT_MTP_MODEL", "/mnt/nvme/llm/models/qwen3.8-27b-gsq-rco/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf")
+REAL = os.environ.get("G9_CONTRACT_MODEL", "")
+MTP_MODEL = os.environ.get("G9_CONTRACT_MTP_MODEL", "")
 
 EMBD, VOCAB, HEAD_DIM = 256, 1024, 128
 NEXP, EXP_FF, SH_FF = 8, 512, 512

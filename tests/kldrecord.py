@@ -13,7 +13,7 @@ generation is refused rather than re-pinned silently. A split model (split.count
 ordered shard set: every part beside part 1 is recorded with its own length and digest, and an absent part
 refuses the record.
 """
-import argparse, hashlib, json, os, re, struct, subprocess, sys
+import argparse, hashlib, json, os, re, shlex, struct, subprocess, sys
 
 MAGICS = ("_logits_", "_logtail")
 
@@ -28,7 +28,8 @@ def sha256(path, block = 1 << 20):
 
 def parse_prov(path):
     """Sidecars are key=value lines; some lines hold several pairs, cmd= keeps its whole remainder, reference= keeps
-    the release label that follows it."""
+    the release label that follows it, and reference_binary= keeps its whole remainder so a path with spaces survives.
+    A reference_binary= remainder that holds further key=value pairs is refused as ambiguous."""
     d = {}
     for line in open(path):
         line = line.strip()
@@ -36,6 +37,14 @@ def parse_prov(path):
             continue
         if line.startswith("cmd="):
             d["cmd"] = line[4:]
+            continue
+        if line.startswith("reference_binary="):
+            rest = line[len("reference_binary="):]
+            if any("=" in p for p in rest.split()[1:]):
+                sys.exit(f"kldrecord: ambiguous reference_binary= line: {line!r}; reference_binary= must be the "
+                         "whole remainder of a standalone line - a path with spaces is kept, but further "
+                         "key=value pairs after it are refused as ambiguous")
+            d["reference_binary"] = rest
             continue
         parts, i = line.split(), 0
         while i < len(parts):
@@ -99,17 +108,88 @@ def gguf_head(path):
 
 
 def approved_entry(model_path):
-    """Repository and pinned revision this model came from, read from the inventory by path (repo, revision, path,
-    bytes, sha256). Read at recording time only: what lands in the record is the repository and commit, not a host path."""
-    for p in (os.environ.get("G9_APPROVED", ""), "/mnt/nvme/llm/models/approved.tsv"):
-        if not p or not os.path.isfile(p):
-            continue
-        for line in open(p):
-            c = line.rstrip("\n").split("\t")
-            if len(c) >= 5 and c[2] == model_path:
-                return dict(model_repo=c[0], model_revision=c[1], model_upstream_sha256=c[4], model_bytes=int(c[3]))
+    """Repository and pinned revision this model came from, read from the inventory named by G9_APPROVED (repo,
+    revision, path, bytes, sha256). Read at recording time only: what lands in the record is the repository and commit,
+    not a host path. G9_APPROVED is optional: when unset the caller notes the absence and no inventory is consulted;
+    a missing or unreadable inventory is a hard error. An inventory that holds no row for this model yields empty and
+    the caller refuses the record, so an explicit but unusable inventory never drops the provenance silently."""
+    p = os.environ.get("G9_APPROVED", "")
+    if not p:
         return {}
+    if not os.path.isfile(p):
+        sys.exit(f"kldrecord: G9_APPROVED names an inventory that is not on disk: {p}")
+    try:
+        lines = open(p).read().splitlines()
+    except OSError as e:
+        sys.exit(f"kldrecord: G9_APPROVED names {p} but it cannot be read: {e}")
+    for line in lines:
+        c = line.rstrip("\n").split("\t")
+        if len(c) >= 5 and c[2] == model_path:
+            try:
+                nbytes = int(c[3])
+            except ValueError:
+                sys.exit(f"kldrecord: G9_APPROVED row for {model_path} has a non-numeric byte count: {c[3]!r}")
+            return dict(model_repo=c[0], model_revision=c[1], model_upstream_sha256=c[4], model_bytes=nbytes)
     return {}
+
+
+def normalize_params(cmd):
+    """Derive params_normalized from the raw generation command recorded in the sidecar. Each known path flag keeps
+    its flag and has only its operand replaced with a documented logical placeholder - MODEL is the model file the
+    gate is handed, CORPUS the corpus file, BASE the KLD base output. This is not a general CLI parser: only the
+    documented forms are recognized.
+
+    Supported separate forms: "-m/--model PATH", "-f/--file PATH", "--kl-divergence-base PATH". Supported attached
+    long forms: "--model=PATH", "--file=PATH", "--kl-divergence-base=PATH". The vendor accepts --model and --file as
+    aliases for -m and -f, so they are normalized the same way rather than retaining an absolute path.
+
+    Refused before any record is written: malformed quoting; a path flag with no operand at the end of the command or
+    with an empty operand; an option-shaped operand, meaning a path flag followed by another option such as "-m -fa"
+    where the path is missing; and an attached short absolute path such as "-m/mnt/..." or "-f/mnt/...". Legitimate
+    options that merely start with -m or -f, such as "-fa 0", are preserved. Every other token - unrelated options,
+    quoted tokens and empty arguments - is preserved and re-serialized with shlex.quote so the argv round-trips:
+    tokens that need quoting are re-quoted, empty argv entries stay empty argv entries, and the token order is kept."""
+    path_flags = {"-m": "MODEL", "--model": "MODEL", "-f": "CORPUS", "--file": "CORPUS",
+                  "--kl-divergence-base": "BASE"}
+    attached_long = {"--model=": "MODEL", "--file=": "CORPUS", "--kl-divergence-base=": "BASE"}
+    try:
+        toks = shlex.split(cmd)
+    except ValueError as e:
+        sys.exit(f"kldrecord: the sidecar cmd= line has malformed quoting ({e}); refusing to normalize instead "
+                 "of storing the raw command with host paths")
+    out, i = [], 0
+    while i < len(toks):
+        t = toks[i]
+        if t in path_flags:
+            if i + 1 >= len(toks):
+                sys.exit(f"kldrecord: the sidecar cmd= line ends with the path flag {t} and no operand; "
+                         "refusing to normalize")
+            nxt = toks[i + 1]
+            if nxt == "":
+                sys.exit(f"kldrecord: the sidecar cmd= line gives the path flag {t} an empty operand; "
+                         "refusing to normalize")
+            if nxt.startswith("-"):
+                sys.exit(f"kldrecord: the sidecar cmd= line gives the path flag {t} an option-shaped operand "
+                         f"({nxt}) instead of a path; refusing to normalize")
+            out.append(t)
+            out.append(path_flags[t])
+            i += 2
+            continue
+        prefix = next((p for p in attached_long if t.startswith(p)), "")
+        if prefix:
+            if t == prefix:
+                sys.exit(f"kldrecord: the sidecar cmd= line gives {prefix[:-1]} an empty operand; "
+                         "refusing to normalize")
+            out.append(prefix + attached_long[prefix])
+            i += 1
+            continue
+        if t.startswith("-m/") or t.startswith("-f/"):
+            sys.exit(f"kldrecord: the sidecar cmd= line uses the attached short absolute path {t}; only the "
+                     "separate forms -m/--model PATH, -f/--file PATH and --kl-divergence-base[=]PATH are "
+                     "supported")
+        out.append(shlex.quote(t))
+        i += 1
+    return " ".join(out)
 
 
 def main():
@@ -121,13 +201,17 @@ def main():
     ap.add_argument("--model-id", required=True, help="logical id used in the model inventory")
     ap.add_argument("--prov")
     ap.add_argument("--repo-root", default="")
-    ap.add_argument("--ref-root", default="/mnt/nvme/llm/llama-ref")
+    ap.add_argument("--ref-root", default="")
     ap.add_argument("--corpus", default="tests/longprompt.txt")
     ap.add_argument("--reference", default="", help="reference release label, default: from the sidecar")
     ap.add_argument("--reference-commit", default="")
     ap.add_argument("--no-model-hash", action="store_true")
     a = ap.parse_args()
     repo_root = a.repo_root or os.path.dirname(os.path.dirname(os.path.abspath(a.records)))
+    ref_root = a.ref_root or os.environ.get("G9_REF_ROOT", "")
+    if not ref_root or not os.path.isdir(ref_root):
+        sys.exit(f"kldrecord: reference pinning needs an existing --ref-root (or G9_REF_ROOT); got {ref_root!r} "
+                 "- refusing before any hashing or record write, with no cwd-relative fallback")
 
     g = base_geometry(a.base)
     real = os.path.getsize(a.base)
@@ -172,6 +256,9 @@ def main():
     ref_label = a.reference or (prov.get("reference", "").split()[-1] if prov.get("reference") else "")
     if not ref_label:
         sys.exit("kldrecord: no reference label: pass --reference or give a sidecar")
+    if os.path.isabs(ref_label) or os.sep in ref_label or ".." in ref_label.split(os.sep):
+        sys.exit(f"kldrecord: the reference label {ref_label!r} is not a plain name; refusing: a label with a "
+                 "path separator or .. cannot stay inside --ref-root")
 
     rec = {"format": "g9-kld-records/2"}
     if os.path.isfile(a.records):
@@ -199,29 +286,50 @@ def main():
     rev = subprocess.run(["git", "-C", repo_root, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 
     rb = prov.get("reference_binary", "")
-    tar = os.path.join(a.ref_root, ref_label + ".tar.gz")
-    r = dict(row=a.row, name=os.path.basename(a.base)[:-7] if a.base.endswith(".kldbase") else os.path.basename(a.base),
+    root_real = os.path.realpath(ref_root)
+    rb_rel = ""
+    if rb:
+        if not os.path.isabs(rb):
+            sys.exit(f"kldrecord: reference binary {rb} is not an absolute path; refusing to pin it "
+                     "(no cwd-relative fallback)")
+        rb_real = os.path.realpath(rb)
+        if not rb_real.startswith(root_real + os.sep):
+            sys.exit(f"kldrecord: reference binary {rb} is not under --ref-root {ref_root}; refusing a path "
+                     "that escapes the root (absolute, traversing or symlinked out)")
+        rb_rel = os.path.relpath(rb_real, root_real)
+    tar = os.path.join(ref_root, ref_label + ".tar.gz")
+    if os.path.isfile(tar) and not os.path.realpath(tar).startswith(root_real + os.sep):
+        sys.exit(f"kldrecord: the reference tarball {tar} resolves outside --ref-root {ref_root} (a symlink "
+                 "escaping the root); refusing")
+    r = dict(row=a.row, name=os.path.basename(a.base)[: -len(".kldbase")] if a.base.endswith(".kldbase") else os.path.basename(a.base),
              policy="managed", base_file=os.path.basename(a.base), base_bytes=real, base_sha256=base_digest, **g,
              model_id=a.model_id, model_file=os.path.basename(a.model_abs),
              model_arch=gm["arch"], model_vocab=gm["vocab_size"], model_vocab_source=gm["vocab_source"],
              model_vocab_storage=gm.get("vocab_storage"),
              model_block_count=gm["n_block"], model_sha256=model_digest,
              reference=ref_label, reference_commit=rec["reference_commits"][ref_label],
-             reference_binary_rel=os.path.relpath(rb, a.ref_root) if rb else "",
+             reference_binary_rel=rb_rel,
              reference_binary_sha256=sha256(rb) if rb and os.path.isfile(rb) else "",
-             reference_tarball_rel=os.path.relpath(tar, a.ref_root) if os.path.isfile(tar) else "",
+             reference_tarball_rel=os.path.relpath(tar, ref_root) if os.path.isfile(tar) else "",
              reference_tarball_sha256=prov.get("reference_tarball_sha256", ""),
              backend=prov.get("backend", ""), placement=prov.get("placement", ""),
-             params_normalized=prov.get("cmd", ""), corpus_sha256=rec["corpus_sha256"],
+             params_normalized=normalize_params(prov.get("cmd", "")), corpus_sha256=rec["corpus_sha256"],
              rc=int(prov.get("rc", -1)), seconds=prov.get("seconds"), generated_utc=prov.get("generated_utc", ""),
              source_revision=rev, image=rec.get("image", ""),
              generation_host="see the sidecar beside the base; not pinned here", **shard_fields)
     if r["reference_tarball_rel"] and prov.get("reference_tarball_sha256") and \
-            sha256(os.path.join(a.ref_root, r["reference_tarball_rel"])) != prov["reference_tarball_sha256"]:
+            sha256(os.path.join(ref_root, r["reference_tarball_rel"])) != prov["reference_tarball_sha256"]:
         sys.exit(f"kldrecord: {r['reference_tarball_rel']} no longer matches the recorded tarball digest")
     if r["reference_binary_sha256"] == "":
         print(f"kldrecord: note: no reference binary on disk for {a.row}: its digest cannot be pinned")
-    r.update(approved_entry(os.path.realpath(a.model_abs)) or approved_entry(a.model_abs))
+    if not os.environ.get("G9_APPROVED", ""):
+        print("kldrecord: note: G9_APPROVED not set; the model repository/revision are not pinned from an inventory")
+    else:
+        entry = approved_entry(os.path.realpath(a.model_abs)) or approved_entry(a.model_abs)
+        if not entry:
+            sys.exit(f"kldrecord: G9_APPROVED names {os.environ['G9_APPROVED']} but it has no row for "
+                     f"{a.model_abs}; refusing to record without the pinned repository/revision")
+        r.update(entry)
     rec["records"] = [x for x in rec["records"] if x.get("row") != a.row] + [r]
     rec["legacy_rows"].pop(a.row, None)
     json.dump(rec, open(a.records, "w"), indent=1, sort_keys=True)

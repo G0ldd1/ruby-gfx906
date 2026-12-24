@@ -9,8 +9,9 @@ Run: python3 -I tests/configneg.py     (fixtures under WORK; runs build/bin/g9-i
 """
 import os, struct, subprocess, sys
 
-REPO = os.environ.get("G9_REPO", "/mnt/ssd/projects/ruby-gfx906")
-WORK = os.environ.get("G9_CFG_WORK", "/mnt/nvme/llm/logs/cfgfix")
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.environ.get("G9_REPO") or os.path.dirname(HERE)
+WORK = os.environ.get("G9_CFG_WORK", os.path.join(REPO, "build", "configneg"))
 ARCH = "nemotron_h_moe"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gguf_fixture import STR, U32, I32, F32, ARR, I64, s, kv, write_gguf
