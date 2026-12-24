@@ -175,7 +175,7 @@ __global__ void __launch_bounds__(1024) k_qsa_topk(const float * __restrict__ sc
     }
 }
 
-// G9_QSA_TK (default 1): k_qsa_topk_r, k_qsa_topk's selection from one read of the row. A query a block of 256 threads,
+// G9_QSA_TK (default 0: no steady gain at 16K to 100K tokens): k_qsa_topk_r, k_qsa_topk's selection from one read of the row. A query a block of 256 threads,
 // thread t holding scores t R .. t R + R - 1 in registers (nv <= 256 R): the same three radix passes over the same bins
 // (the same KB-th score, the same tie rule), then the picks placed in block order by two block scans instead of two
 // scans every 1024 scores. Same lists, so the same bits. G9_QSA_TK=2 (test): both kernels, the lists compared, the
@@ -273,7 +273,7 @@ __global__ void k_qsa_sel_cmp(const int * __restrict__ a, const int * __restrict
 
 // the top-k of ng queries (k_qsa_topk, or G9_QSA_TK's k_qsa_topk_r when the group's longest row fits)
 static void qsa_topk_launch(hipStream_t st, const float * sc, int64_t ldsc, int t0, int ng, int P, int KB, int * sel, int ldsel) {
-    static const int mode = getenv("G9_QSA_TK") ? atoi(getenv("G9_QSA_TK")) : 1;
+    static const int mode = getenv("G9_QSA_TK") ? atoi(getenv("G9_QSA_TK")) : 0;
     const int nvm = (t0 + ng) / P;
     auto fast = [&](int * o) {
         if (nvm <= 256 * 16) k_qsa_topk_r<16><<<ng, 256, 0, st>>>(sc, ldsc, t0, P, KB, o, ldsel);

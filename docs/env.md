@@ -145,8 +145,8 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_GEMM_PROF` | unset | Prints a prefill time split (dequant vs GEMM); serialises like `G9_GEMM_SYNC`. | Profiling. | debug |
 | `G9_DQ_UNTILED` | unset | The untiled dequant kernel for every type (Q3_K always uses it). | A/B, correctness. | debug |
 | `G9_GDN_SOPT` | 1 | Qwen prompts: the GDN recurrence keeps a lane's keys and queries together in local memory and takes each token's exponential once (same bits). `0`: as before. | A/B. | default |
-| `G9_QSA_TK` | 1 | Qwen4 prompts past 2K: the blocks to read are picked from one read of each score row (same picks). `0`: three reads. `2`: both, compared. | A/B. | default |
-| `G9_PLE_PIPE` | 1 | Qwen4 prompts: the next chunk's n-gram rows are gathered while this chunk runs (same rows). `0`: gathered when needed. | A/B. | default |
+| `G9_QSA_TK` | 0 | Qwen4 prompts past 2K: the blocks to read are picked from one read of each score row (same picks). `0`: three reads, `1`: one; no steady gain at 16K to 100K tokens. `2`: both, compared. | A/B. | experimental |
+| `G9_PLE_PIPE` | 0 | Qwen4 prompts: the next chunk's n-gram rows are gathered while this chunk runs (same rows). `0`: gathered when needed. | A/B. | experimental |
 | `G9_GDN_PF_OLD` | unset | Prefill: the old GDN recurrence kernel. | A/B. | debug |
 
 ## Inkling 2 Mini

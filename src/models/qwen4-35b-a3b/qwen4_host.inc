@@ -554,9 +554,9 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
     PleAhead ahead;
     const bool ask = ple_ahead(toks, n, ahead);
     struct Need { int & v; ~Need() { v = 0; } } need{pla_need_};
-    // G9_PLE_PIPE (default 1): chunk k + 1's n-gram rows are gathered on a host thread while chunk k runs, so the GPU does
+    // G9_PLE_PIPE (default 0: no steady gain at 16K to 100K tokens): chunk k + 1's n-gram rows are gathered on a host thread while chunk k runs, so the GPU does
     // not wait for the host gather at the PLE layer (64K prompt, measured: 62 gaps of ~11 ms). The same rows, the same bits.
-    static const bool ple_pipe = !getenv("G9_PLE_PIPE") || atoi(getenv("G9_PLE_PIPE")) != 0;
+    static const bool ple_pipe = getenv("G9_PLE_PIPE") && atoi(getenv("G9_PLE_PIPE")) != 0;
     const bool ppipe = ple_pipe && c.ple_layer >= 0 && pemb_t_ && nch > 1;
     const int PNP = c.ple_ngram - 1;
     const std::vector<int64_t> ptok0(ptok_.end() - std::min<size_t>(ptok_.size(), (size_t) std::max(PNP, 0)), ptok_.end());
