@@ -16,7 +16,10 @@
 // It also states which device it ran on (PCI bus id) and which kernel path each matrix actually took. The full-depth
 // route computes a logits row for every position, which is a measurement of its own: the generation path below is the
 // only thing here that produces text, and it shares the diagnostic's block, head and step code rather than the
-// diagnostic producing text.
+// diagnostic producing text. It does not share the diagnostic's LOGITS extent: a generation run's prefill head
+// projects only the row it samples next (BL-113), because every other row's logits would be computed, copied and
+// discarded. The comparison files and the scored chunk's per-position logits - the things a comparison is written
+// against - still carry every row.
 #pragma once
 #include <functional>
 #include <memory>
@@ -290,7 +293,7 @@ public:
     // layer's K and V, f16, `rows` rows) plus the logits head's device scratch for a full-rows prefill (pre-cap and
     // capped fp32). A caller validating a declared seq_cap asks THIS question before the model sizes any of it;
     // the answer is arithmetic the run itself would do, not an estimate.
-    long long scratch_bytes_for(int rows) const;
+    long long scratch_bytes_for(int rows, long long head_rows = -1) const;
     const std::string & device_line() const;   // which device a run of this handle executes on
     const std::string & pattern() const;       // the file's block classes, counted, as muse_diagnostic states them
 

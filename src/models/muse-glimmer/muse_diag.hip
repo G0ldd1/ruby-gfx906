@@ -90,6 +90,20 @@ __global__ void __launch_bounds__(256) k_m_logit_scale_cap(const float * __restr
     y[i] = v;
 }
 
+// BL-113 block B. The finiteness question the all-rows logit scan asked, asked where a projected head can still ask
+// it: over the hidden rows handed to the head (T x E floats, not T x V), on the device, answering with one integer.
+// `first_bad` is set to 0xffffffff by the caller; atomicMin leaves it there when every value is finite and otherwise
+// holds the lowest offending flat index. The test is relational rather than isfinite() so it needs no header that
+// device code might not have: a NaN fails both comparisons, +inf fails the upper one, -inf fails the lower one, and
+// only a finite value passes both.
+__global__ void __launch_bounds__(256) k_m_first_bad_hidden(const float * __restrict__ x, long long n,
+                                                            unsigned * __restrict__ first_bad) {
+    const long long i = (long long) blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const float v = x[i];
+    if (!(v > -INFINITY && v < INFINITY)) atomicMin(first_bad, (unsigned) i);
+}
+
 static void ck(hipError_t e, const char * what) {
     if (e != hipSuccess) throw std::runtime_error(std::string("muse-diag: ") + what + ": " + hipGetErrorString(e));
 }
@@ -294,10 +308,27 @@ struct HeadOut {
 static HeadOut run_head(DiagReport & R, DiagStageReporter & rep, Gemm & gemm, Weights & w, const GGUFFile & f,
                         const MuseConfig & c, const DevBuf & hidden, int T, int pos_base,
                         const std::string & trunk_name, const std::string & sfx, const std::string & precap_file,
-                        const std::string & cap_file, const std::string & last_file, hipStream_t st) {
+                        const std::string & cap_file, const std::string & last_file, hipStream_t st,
+                        int row0 = 0) {
     HeadOut ho;
     const int E = c.n_embd, V = c.n_vocab;
-    const long long lfloats = (long long) T * (long long) V;
+    // BL-113: which of this hidden block's T rows the head projects. 0 projects every row, which is what the
+    // diagnostic route's comparison files and the scored chunk's per-position logits are written against, and what a
+    // single-token step already does (T == 1). T-1 projects only the row the greedy loop feeds next, which is the only
+    // row a generation run consumes: the device logits buffers, both readbacks, the finite scan and the per-position
+    // row table then cost one row instead of T.
+    //
+    // What is given up is stated rather than discovered later: a projected head never computes the other rows' logits,
+    // so the all-rows scan below cannot report a non-finite logit at a row it did not project. On the diagnostic and
+    // scored routes nothing changes. On the generation prefill that coverage is what block B puts back in a different
+    // form - over hidden rows on the device - and whether that substitution is acceptable is the decision BL-113
+    // records, not something this projection decides for itself.
+    if (row0 < 0 || row0 >= T)
+        throw std::runtime_error("muse-diag: head row projection asks for row " + std::to_string(row0) +
+                                 " of " + std::to_string(T) + " hidden rows");
+    const int Tr = T - row0;
+    const float * hin = hidden.as<float>() + (size_t) row0 * (size_t) E;
+    const long long lfloats = (long long) Tr * (long long) V;
     const long long lbytes = lfloats * (long long) sizeof(float);
     ho.floats = lfloats;
     ho.bytes = lbytes;
@@ -307,12 +338,16 @@ static HeadOut run_head(DiagReport & R, DiagStageReporter & rep, Gemm & gemm, We
         // route. If that arithmetic, the allocation or the write disagrees, the run says so rather than writing a
         // shorter file and calling it the logits.
         const long long per_row = (long long) V * (long long) sizeof(float);
-        if (per_row / (long long) sizeof(float) != V || lbytes / per_row != T)
-            throw std::runtime_error("muse-diag: logits byte arithmetic does not hold: " + std::to_string(T) +
+        if (per_row / (long long) sizeof(float) != V || lbytes / per_row != Tr)
+            throw std::runtime_error("muse-diag: logits byte arithmetic does not hold: " + std::to_string(Tr) +
                                      " positions x " + std::to_string(V) + " vocabulary");
-        ho.note = "logits extents: " + std::to_string(T) + " positions x " + std::to_string(V) +
-                  " vocabulary, f32, row-major by position = " + std::to_string(lfloats) + " floats = " +
-                  std::to_string(lbytes) + " bytes";
+        // The note states the projection as a fact of the run: how many rows were projected, out of how many hidden
+        // rows were offered, and the position of the first projected row. A reader comparing two runs' notes can tell
+        // a projected head from a full one without knowing which route built it.
+        ho.note = "logits extents: " + std::to_string(Tr) + " of " + std::to_string(T) +
+                  " hidden rows projected, first at position " + std::to_string(pos_base + row0) + ", x " +
+                  std::to_string(V) + " vocabulary, f32, row-major by position = " + std::to_string(lfloats) +
+                  " floats = " + std::to_string(lbytes) + " bytes";
     }
 
     const float * onorm = w.vec("output_norm.weight");
@@ -320,21 +355,24 @@ static HeadOut run_head(DiagReport & R, DiagStageReporter & rep, Gemm & gemm, We
         throw std::runtime_error("muse-diag: output_norm.weight was selected for upload but is not present as an"
                                  " fp32 array; the final norm is weighted and refuses to run as an unweighted one");
     DevBuf rnorm;
-    rnorm.alloc((size_t) T * E * 4);
-    k_m_rmsnorm<<<T, 256, 0, st>>>(hidden.as<float>(), onorm, rnorm.as<float>(), E, c.eps);
+    rnorm.alloc((size_t) Tr * E * 4);
+    k_m_rmsnorm<<<Tr, 256, 0, st>>>(hin, onorm, rnorm.as<float>(), E, c.eps);
     ck(hipGetLastError(), "result_norm launch");
     ck(hipStreamSynchronize(st), "result_norm");
-    rep.stage("result_norm" + sfx, "RMS_NORM", -1, { E, T, 1, 1 },
+    rep.stage("result_norm" + sfx, "RMS_NORM", -1, { E, Tr, 1, 1 },
               trunk_name + ",output_norm.weight,eps=" + std::to_string(c.eps) +
-                  ",weighted,reference-cb-name=result_norm(muse-glimmer.cpp:168-169)",
-              rnorm.as<float>(), (long long) T * E);
+                  ",weighted,reference-cb-name=result_norm(muse-glimmer.cpp:168-169)" +
+                  (row0 == 0 ? std::string()
+                             : ",rows-projected=" + std::to_string(Tr) + "of" + std::to_string(T) +
+                                   ",first-row=" + std::to_string(row0)),
+              rnorm.as<float>(), (long long) Tr * E);
 
     const DevMat * head = w.find_mat("output.weight");
     if (!head) throw std::runtime_error("muse-diag: output.weight was selected for upload but is not on the card");
     DevBuf precap, capped;
     precap.alloc((size_t) lbytes);
     capped.alloc((size_t) lbytes);
-    gemm.run(*head, rnorm.as<float>(), E, precap.as<float>(), V, T);
+    gemm.run(*head, rnorm.as<float>(), E, precap.as<float>(), V, Tr);
     ck(hipStreamSynchronize(st), "lm_head multiply");
 
     // One bounded host buffer serves both the pre-cap and post-cap reads, so the tail's host footprint is the size of
@@ -350,7 +388,7 @@ static HeadOut run_head(DiagReport & R, DiagStageReporter & rep, Gemm & gemm, We
         StageRow s = rep.base;
         s.name = name;
         s.op = op;
-        s.ne = { V, T, 1, 1 };
+        s.ne = { V, Tr, 1, 1 };
         s.inputs = inputs;
         s.bytes = lbytes;
         s.fnv64 = fnv64(lg, (size_t) lfloats * sizeof(float));
@@ -391,9 +429,14 @@ static HeadOut run_head(DiagReport & R, DiagStageReporter & rep, Gemm & gemm, We
         ++nonfinite;
     }
     if (nonfinite != 0) {
+        // The flat index is an index into THIS head's projection; the position a reader cares about is the sequence
+        // position, so the projection's offset is added and the message says which is which. With row0 == 0 (every
+        // route but a projected generation prefill) this reads exactly as it did before BL-113.
         ho.note += ", finite values " + std::to_string(lfloats - nonfinite) + " of " + std::to_string(lfloats) +
-                   ", first non-finite at flat index " + std::to_string(first_bad) + " (position " +
-                   std::to_string(pos_base + first_bad / V) + ", vocabulary id " + std::to_string(first_bad % V) + ")";
+                   ", first non-finite at flat index " + std::to_string(first_bad) + " of the projection (position " +
+                   std::to_string(pos_base + row0 + first_bad / V) + " = " + std::to_string(pos_base) + "+" +
+                   std::to_string(row0) + "+" + std::to_string(first_bad / V) + ", vocabulary id " +
+                   std::to_string(first_bad % V) + ")";
         throw std::runtime_error("muse-diag: " + ho.note);
     }
 
@@ -408,7 +451,7 @@ static HeadOut run_head(DiagReport & R, DiagStageReporter & rep, Gemm & gemm, We
     // The last position's row on its own, named by the position it holds: it is the row a next-token comparison
     // actually uses, and slicing it out of a 74 MiB file invites an off-by-one in the comparison itself.
     if (!last_file.empty()) {
-        write_stage(last_file, lg + (size_t) (T - 1) * V, (size_t) V);
+        write_stage(last_file, lg + (size_t) (Tr - 1) * V, (size_t) V);
     }
 
     // Per-position top-1 and margin, in the reference driver's own row format and derived the same way it derives them
@@ -417,7 +460,7 @@ static HeadOut run_head(DiagReport & R, DiagStageReporter & rep, Gemm & gemm, We
     // one and a reader will ask, but the row table is the comparison: agreement is top-1 identity with the margin
     // stated at each disagreement, and a whole-run hash that differs says nothing about which position moved.
     unsigned long long fp = 0;
-    for (int p = 0; p < T; ++p) {
+    for (int p = 0; p < Tr; ++p) {
         const float * r = lg + (size_t) p * V;
         int best = 0, second = -1;
         for (int i = 1; i < V; ++i) {
@@ -429,11 +472,11 @@ static HeadOut run_head(DiagReport & R, DiagStageReporter & rep, Gemm & gemm, We
         unsigned int bits = 0;
         std::memcpy(&bits, &r[best], sizeof bits);
         char line[192];
-        std::snprintf(line, sizeof line, "%d top1=%d bits=%08x margin=%.9g rowhash=%016llx", pos_base + p, best, bits,
-                      (double) r[best] - (double) r[second], fnv64(r, (size_t) V * sizeof(float)));
+        std::snprintf(line, sizeof line, "%d top1=%d bits=%08x margin=%.9g rowhash=%016llx", pos_base + row0 + p,
+                      best, bits, (double) r[best] - (double) r[second], fnv64(r, (size_t) V * sizeof(float)));
         ho.rows.push_back(line);
-        fp = fnv64(r, (size_t) V * sizeof(float)) ^ (fp * 31 + (unsigned long long) (pos_base + p));
-        if (p == T - 1) {
+        fp = fnv64(r, (size_t) V * sizeof(float)) ^ (fp * 31 + (unsigned long long) (pos_base + row0 + p));
+        if (p == Tr - 1) {
             ho.last_top1 = (int32_t) best;
             ho.last_top2 = (int32_t) second;
             ho.last_margin = (double) r[best] - (double) r[second];
@@ -450,7 +493,7 @@ static HeadOut run_head(DiagReport & R, DiagStageReporter & rep, Gemm & gemm, We
     // actually was: "the two runs disagree" and "the two runs disagree about a near-tie 0.0002 apart" are different
     // findings, and the row's own margin gives only the first two places.
     {
-        const float * r = lg + (size_t) (T - 1) * V;
+        const float * r = lg + (size_t) (Tr - 1) * V;
         std::vector<char> taken((size_t) V, 0);
         for (int rank = 1; rank <= 5 && rank <= V; ++rank) {
             int pick = -1;
@@ -497,18 +540,25 @@ static bool is_cached_step_row(const std::string & name) {
 // is asked for. Two extents grow with the ask, and they grow differently: the retained KV is laid out exactly as
 // MuseKvCache does (every layer, K and V, f16, `kv_rows` deep - see MuseKvCache::init and ::bytes) and lives the whole
 // run, while the logits head's device scratch (pre-cap and capped fp32, one row per position) is allocated for the
-// longest single head call - a prefill of `prefill_rows` rows - and is at its peak ON TOP of the whole KV. The peak
-// is therefore at least KV(kv_rows) + 2*prefill_rows*n_vocab*4 - an at-least, not the peak: what the card ALSO holds
+// longest single head call - `head_rows` rows, which is every row of a full-prefill head and ONE row of a
+// projected generation head (BL-113) - and is at its peak ON TOP of the whole KV. The peak
+// is therefore at least KV(kv_rows) + 2*head_rows*n_vocab*4 - an at-least, not the peak: what the card ALSO holds
 // (live attention scratch budgeted by G9_ATTN_PF_MB, hidden and per-block chain buffers, FFN scratch, the GEMM
 // workspace, the HIP context) is not modelled here, and muse_check_room stands in for it with a fixed headroom.
 // For `kv_rows` 0 the KV term is zero: a run that sizes no cache is still asked about the buffers it does size.
-// This bounded increment deliberately keeps the full [T][V] logits and their finite scan on every route, numerical
-// or not. Cutting a generation run's head to its last row only (one row per call instead of T) is the next scaling
-// task before this route is pushed past 32K rows: it moves where a non-finite logit aborts a run from any position
-// to the last row only, which is a decision, not a detail, so it is not taken silently here.
-static long long muse_seq_bytes(const MuseConfig & c, long long kv_rows, long long prefill_rows) {
+// What `head_rows` is, because it is not always the prompt's row count and the difference is the whole point of
+// BL-113: it is the number of rows this run's LARGEST single head call projects, which is the peak the two fp32 logits
+// buffers actually reach. A diagnostic run passes every row it compares (it writes per-position logits, and its
+// comparison files are written against them). A scored chunk passes its scored rows (it copies each of them to the
+// host). A generation run with the projection on - the default since BL-113 - passes ONE: its prefill head projects
+// only the row it samples next (run_head's `row0`), so 2 x 1 rows of n_vocab are on the card at that moment, not
+// 2 x T, and a non-finite logit can only be seen at the projected row - which is why that route scans its hidden rows
+// on the device instead (block B above). With G9_MUSE_FULL_HEAD=1 the same route projects every row and passes T here,
+// so the control arm's estimate matches what that arm really sizes. Nothing else about the model changed: the KV term,
+// the fixed headroom below, and the sequence ceiling above it are the numbers already accepted.
+static long long muse_seq_bytes(const MuseConfig & c, long long kv_rows, long long head_rows) {
     const long long kv = (long long) c.n_layer * 2LL * kv_rows * (long long) c.kv_dim() * (long long) sizeof(__half);
-    const long long lg = 2LL * prefill_rows * (long long) c.n_vocab * 4LL;
+    const long long lg = 2LL * head_rows * (long long) c.n_vocab * 4LL;
     return kv + lg;
 }
 
@@ -527,8 +577,8 @@ static const long long MUSE_ROOM_HEADROOM_B = 8LL * 1024 * 1024 * 1024;
 // When the card does not answer the question: an ask inside the file's window proceeds as it always has (the
 // allocation itself refuses), and an ask PAST the window is refused - a route that extends how far attention
 // reaches does not run on a card nobody checked.
-static void muse_check_room(const MuseConfig & c, long long kv_rows, long long prefill_rows, const char * who) {
-    const bool extended = kv_rows > (long long) c.n_swa || prefill_rows > (long long) c.n_swa;
+static void muse_check_room(const MuseConfig & c, long long kv_rows, long long head_rows, const char * who) {
+    const bool extended = kv_rows > (long long) c.n_swa || head_rows > (long long) c.n_swa;
     size_t free_b = 0, total_b = 0;
     if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) {
         if (extended)
@@ -537,13 +587,14 @@ static void muse_check_room(const MuseConfig & c, long long kv_rows, long long p
                                      " question; refused before allocating");
         return;
     }
-    const long long lower = muse_seq_bytes(c, kv_rows, prefill_rows);
+    const long long lower = muse_seq_bytes(c, kv_rows, head_rows);
     const long long need = lower + MUSE_ROOM_HEADROOM_B;
     if (need > (long long) free_b)
         throw std::runtime_error(std::string("muse-diag: ") + who + " would size AT LEAST " + std::to_string(need) +
                                  " bytes: a lower bound of " + std::to_string(lower) + " (retained KV " +
-                                 std::to_string(kv_rows) + " rows + full-prefill logits " + std::to_string(prefill_rows) +
-                                 " rows, without the live attention/hidden/FFN/GEMM scratch) plus " +
+                                 std::to_string(kv_rows) + " rows + " + std::to_string(head_rows) +
+                                 " projected logits rows (the peak of this run's largest head call), without the live "
+                                 "attention/hidden/FFN/GEMM scratch) plus " +
                                  std::to_string(MUSE_ROOM_HEADROOM_B) + " headroom for them; the card reports " +
                                  std::to_string(free_b) + " bytes free; refused before allocating");
 }
@@ -1515,6 +1566,7 @@ struct MuseModel::Impl {
     const TensorInfo * emb = nullptr;   // token_embd.weight, which embed_row reads one row at a time
     std::string pattern, device_line;
     bool mv_opt = false;               // G9_MUSE_MV=1 read per handle: this handle's decode phases may take mv.h's matvecs
+    bool head_full = false;            // G9_MUSE_FULL_HEAD=1 read per handle: a generation run's prefill head projects every row
 };
 
 MuseModel::MuseModel(const std::string & model_path) : impl_(new Impl) {
@@ -1577,6 +1629,15 @@ MuseModel::MuseModel(const std::string & model_path) : impl_(new Impl) {
     // "1" says so rather than guessing.
     const char * mv_env = getenv("G9_MUSE_MV");
     I.mv_opt = mv_env && !strcmp(mv_env, "1");
+    // G9_MUSE_FULL_HEAD=1 asks THIS HANDLE's generation route for today's full-row head (BL-113's control arm in the
+    // same binary, so a full-vs-projected comparison does not depend on two builds). One bool is read here and it is
+    // the only thing both the room check and the head call below consult, so an arm can never be charged for an extent
+    // it is not projecting. Like G9_MUSE_MV, anything that is not exactly "1" says so rather than guessing.
+    const char * head_env = getenv("G9_MUSE_FULL_HEAD");
+    I.head_full = head_env && !strcmp(head_env, "1");
+    if (head_env && !I.head_full)
+        fprintf(stderr, "muse: G9_MUSE_FULL_HEAD=%s is not 1: a generation run's prefill head projects its last row\n",
+                head_env);
     if (mv_env && !I.mv_opt)
         fprintf(stderr, "muse: G9_MUSE_MV=%s is not 1: the decode column keeps the slot path\n", mv_env);
 }
@@ -1592,12 +1653,21 @@ int MuseModel::n_blocks() const { return impl_->mc.muse.n_layer; }
 // The handle's answer to the sizing question muse_seq_bytes asks: named here so a caller that must validate a
 // declared bound before it lets a run near the card can compute what that bound would size - the retained KV and
 // the full-rows prefill logits, the two extents that grow with the sequence - with the run's own arithmetic.
-long long MuseModel::scratch_bytes_for(int rows) const {
+long long MuseModel::scratch_bytes_for(int rows, long long head_rows) const {
     if (rows <= 0)
         throw std::runtime_error("muse-diag: scratch_bytes_for asked about " + std::to_string(rows) + " rows");
-    // The sizing question with both extents at `rows`: the worst case for a sequence this long, where a single
-    // prefill fills the whole sequence's rows and its logits peak lands on top of the whole KV.
-    return muse_seq_bytes(impl_->mc.muse, rows, rows);
+    if (head_rows < 0) {
+        // The sizing question with both extents at `rows`: the worst case for a sequence this long, where a single
+        // prefill fills the whole sequence's rows and its logits peak lands on top of the whole KV. This is the answer
+        // a caller gets when it does not know which route it will run, and it is unchanged by BL-113.
+        return muse_seq_bytes(impl_->mc.muse, rows, rows);
+    }
+    if (head_rows == 0 || head_rows > rows)
+        throw std::runtime_error("muse-diag: scratch_bytes_for asked about " + std::to_string(head_rows) +
+                                 " projected head rows with a sequence of only " + std::to_string(rows));
+    // The same question with the head's peak named: a generation route that projects one row asks (rows, 1), and a
+    // full-head control run asks (rows, rows) - which is what MuseModel::run charges itself before allocating.
+    return muse_seq_bytes(impl_->mc.muse, rows, head_rows);
 }
 const std::string & MuseModel::device_line() const { return impl_->device_line; }
 const std::string & MuseModel::pattern() const { return impl_->pattern; }
@@ -1688,9 +1758,15 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     rep.save = [](const std::string &, int) { return false; };
 
     // CTX-6: ask the card before this request's first big allocation, not after six T-sized buffers and the
-    // projection scratch are already on it. The KV term covers prompt + every step the run may consume, the
-    // logits term the full-prefill head call below; both before a byte of either is sized.
-    muse_check_room(c, (long long) T + (long long) max_steps, T, "this request");
+    // projection scratch are already on it. The KV term covers prompt + every step the run may consume - the rows
+    // actually retained - and the logits term the peak of the head call below: ONE row when BL-113's projection is on
+    // (the default) and T rows when G9_MUSE_FULL_HEAD=1 asks for the full head. `head_rows` is the same bool the head
+    // call reads, so the estimate and the extent cannot disagree. Both before a byte of either is sized.
+    const long long gen_head_rows = I.head_full ? (long long) T : 1LL;
+    muse_check_room(c, (long long) T + (long long) max_steps, gen_head_rows, "this request");
+    // What that check charged, kept for the run's own note: the same function, the same two extents, so the number a
+    // reader sees is the number the refusal would have named. Nothing is allocated by this line.
+    const long long gen_room_lower = muse_seq_bytes(c, (long long) T + (long long) max_steps, gen_head_rows);
 
     DevBuf x, embd_norm, q, k, v, g;
     x.alloc((size_t) T * E * 4);
@@ -1770,9 +1846,56 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     hbase.pos_first = 0;
     hbase.pos_last = T - 1;
     rep.base = hbase;
+    // BL-113 block B: this route reads one logits row and throws the rest away, so instead of copying T rows of
+    // vocabulary-sized logits to the host to look for a non-finite value, it asks the device the same question about
+    // the T x E hidden rows the head is about to consume and reads back one integer. Four bytes cross the bus, and a
+    // corrupted state is refused before anything is sampled, which is the property the all-row logit scan existed to
+    // give this route. The named position is a hidden row and element, not a vocabulary id - different evidence, and
+    // the message says which.
+    {
+        DevBuf first_bad;
+        first_bad.alloc(4);
+        ck(hipMemsetAsync(first_bad.p, 0xff, 4, st), "hidden-state finite scan init");
+        const long long n_hidden = (long long) T * E;
+        k_m_first_bad_hidden<<<(unsigned) ((n_hidden + 255) / 256), 256, 0, st>>>(
+            hid->as<float>(), n_hidden, first_bad.as<unsigned>());
+        ck(hipGetLastError(), "hidden-state finite scan launch");
+        unsigned bad = 0xffffffffu;
+        ck(hipMemcpyAsync(&bad, first_bad.p, sizeof bad, hipMemcpyDeviceToHost, st), "hidden-state finite scan read");
+        ck(hipStreamSynchronize(st), "hidden-state finite scan");
+        if (bad != 0xffffffffu)
+            throw std::runtime_error("muse-diag: the final hidden state is not finite at flat index " +
+                                     std::to_string(bad) + " (position " + std::to_string(bad / (unsigned) E) +
+                                     ", element " + std::to_string(bad % (unsigned) E) + "); the run refuses to"
+                                     " sample from it");
+    }
     Gemm::PhaseGuard head_ph(gemm, Gemm::Phase::Head);   // this call's dispatch lands in the head bucket
+    // BL-113: with the projection on (the default) only the last hidden row is projected; with G9_MUSE_FULL_HEAD=1
+    // every row is, which is today's behavior and the control arm. Positions 0..T-2 keep their KV rows and their
+    // attention either way - a projected head simply does not compute logits rows this route never reads. `pre` then
+    // holds the projected row(s), and `fed`/`pending_margin` below are that row's argmax and margin as before.
+    //
+    // A projected head is an nt == 1 call OUTSIDE any decode phase, and mv.h's packed matvec is gated on decode_mv_,
+    // which only MuseDecodePhase moves and this route opens further down. That ordering is the reason the packed path
+    // cannot be reached here; it is also cheap to stop asserting and start checking, so the counter is read around the
+    // call: a packed call in the head bucket of a PREFILL head would mean logits computed by a different kernel than
+    // the accepted prefill path, and that is a refusal, not a note.
+    const long long row0 = I.head_full ? 0 : T - 1;
+    const unsigned long long mv_head_before = gemm.mv_calls(Gemm::Phase::Head);
+    // What the card says free at the moment the head is about to size its logits scratch, so the run's own note can
+    // state the extent it reached rather than leave a reader to re-derive it. A query, not a sync and not a timer.
+    size_t free_at_head = 0, total_unused = 0;
+    const hipError_t room_e = hipMemGetInfo(&free_at_head, &total_unused);
     HeadOut pre = run_head(r, rep, gemm, w, f, c, *hid, T, 0, "l_out-" + std::to_string(n_blocks - 1), "",
-                           std::string(), std::string(), std::string(), st);
+                           std::string(), std::string(), std::string(), st, row0);
+    const std::string head_extents = pre.note;      // run_head's own sentence about the rows it projected
+    const int32_t first_id = pre.last_top1;         // the id this run feeds at position T, and its margin: the
+    const double first_margin = pre.last_margin;    // value whose equality across arms BL-113 is measured on
+    if (gemm.mv_calls(Gemm::Phase::Head) != mv_head_before)
+        throw std::runtime_error("muse-diag: the prefill head took mv.h's packed matvec (" +
+                                 std::to_string(gemm.mv_calls(Gemm::Phase::Head) - mv_head_before) +
+                                 " call(s)); the head is not a decode phase and its row projection must not change"
+                                 " which kernel computes the logits");
     std::vector<float>().swap(pre.lg);
     G.prefill_s = std::chrono::duration<double>(clk::now() - t_pre0).count();
 
@@ -1872,6 +1995,23 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     std::snprintf(margin_buf, sizeof margin_buf, "%.9g", pending_margin);
     note += "; the final prediction (id " + std::to_string(fed) + ", margin " + margin_buf +
             ") is reported and NOT part of the completion";
+    // BL-113's own evidence, stated by the run: the extent the head projected, the value that extent produced, and
+    // what the card had free when it was sized. A full-head run and a projected run print the same shape, so the two
+    // arms differ only in the numbers themselves.
+    note += "; " + head_extents;
+    {
+        char fm[32];
+        std::snprintf(fm, sizeof fm, "%.9g", first_margin);
+        note += "; the first sampled id (id " + std::to_string(first_id) + ", margin " + fm + ") is position " +
+                std::to_string(T - 1) + "'s head row, which this run projected as " +
+                std::to_string(T - row0) + " of " + std::to_string(T) + " rows";
+    }
+    note += "; room charged for this ask before allocating: at least " + std::to_string(gen_room_lower) +
+            " bytes (retained KV " + std::to_string(T + max_steps) + " rows + " + std::to_string(gen_head_rows) +
+            " projected logits rows) + " + std::to_string(MUSE_ROOM_HEADROOM_B) + " of stand-in";
+    note += std::string("; card free at the head call: ") +
+            (room_e == hipSuccess ? std::to_string((long long) free_at_head) + " bytes"
+                                  : std::string("not reported (") + hipGetErrorString(room_e) + ")");
     note += "; retained KV " + std::to_string(kv.layers) + " layers x K and V x " + std::to_string(kv.capacity) +
             " rows x " + std::to_string(kv.kv_dim) + " f16 = " + std::to_string(kv.bytes()) +
             " bytes; every layer checked to hold " + std::to_string(T + steps) +
