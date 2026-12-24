@@ -70,7 +70,7 @@ parts of the API that aren't there.
 
 Any GGUF of a Qwen3.8-27B or Inkling 2 Mini fine-tune should work, as long as it keeps the architecture and uses
 quant types Ruby supports. `g9-info MODEL.gguf` checks both. Fine-tunes measured so far are in
-[bench/README.md](../bench/README.md), for example Caveling 2 Mini and a Huihui Qwen3.8-27B Q4_K_M.
+[fine-tunes](fine-tunes.md), for example Caveling 2 Mini.
 
 Qwen4-35B-A3B needs a 32 GB card or two 16 GB cards; 7 of its UD quants are tested (see its page). [Qwen3.5 9B and
 4B](../models/qwen3.5/README.md) work too. [Muse Glimmer 1.5 30B](muse-glimmer.md) supports text and still images on one or two cards. [Flint 40B](../models/flint/README.md) and
@@ -108,7 +108,7 @@ one reply is being written; several at once use it or batched steps, whichever i
 
 The headline results are rows in [bench/results.csv](../bench/results.csv): the date, the commit, the file, the power cap,
 the KLD against llama.cpp, and a llama.cpp baseline on the same file. The 2.2.0 release checks are in [bench/2.2.0.md](../bench/2.2.0.md).
-[bench/README.md](../bench/README.md) has the tables and the method: an idle GPU, a cool-down, one warm-up run,
+[bench/README.md](../bench/README.md) lists the results and the method: an idle GPU, a cool-down, one warm-up run,
 then two measured runs. [CONTRIBUTING.md](../CONTRIBUTING.md) has the full protocol.
 
 The published speeds come from a cool card. A card that runs hot for a long time clocks down; see
@@ -119,7 +119,7 @@ The published speeds come from a cool card. A card that runs hot for a long time
 On Qwen4-35B-A3B (UD-Q4_K_XL, one MI50 32 GB) Ruby decodes at 161 tok/s with MTP, 2.7x
 llama.cpp, and 127 tok/s without, 2.1x; prefill is 1807 tok/s, 1.6x. Ruby loads the same GGUF files. Every kernel has to pass a KLD check against a llama.cpp reference on the same file
 before it ships, so the output should match llama.cpp's closely. The speed-ups are in
-[bench/README.md](../bench/README.md).
+the [README](../README.md#speed-on-the-mi50).
 
 Use llama.cpp for other models, other GPUs, more than two GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Qwen3.8-27B,
 Qwen3.5 9B and 4B, Muse Glimmer or Inkling 2 Mini on gfx906 cards.

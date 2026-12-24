@@ -133,7 +133,7 @@ cache with `G9_KV_HOST=1`.
   `matrices without a v4 layout: N GB`; anything above 0 means the file won't load. The next line,
   `matrices without a decode or prefill kernel: N GB`, counts matrices that would load but have no kernel for prompts
   (a dense Q2_0 or MXFP4 matrix, say); Ruby stops the load on them with the tensor's name. Use another quant of the same
-  model. The files listed in [bench/README.md](../bench/README.md) are the tested ones.
+  model. The files listed in [models/README.md](../models/README.md) are the tested ones.
 
 **`config: ...`, `gguf: missing key ...`, `gguf: missing tensor ...` or `weights: missing matrix ...`**
 
@@ -218,7 +218,7 @@ cache with `G9_KV_HOST=1`.
 
 ## It is slower than expected
 
-Compare like with like: the published numbers in [bench/README.md](../bench/README.md) come from an idle, cool
+Compare like with like: the published numbers in the [README](../README.md#speed-on-the-mi50) come from an idle, cool
 MI50 32 GB; [bench/results.csv](../bench/results.csv) records the power cap of each run (`power_w`).
 
 **MTP is off**
