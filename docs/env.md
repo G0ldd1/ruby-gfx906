@@ -113,6 +113,8 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_ATTN_COLS` | 1 | Qwen4, 2 to 8 columns: a draft check's attention (short contexts, f16 KV in VRAM) runs all columns in one launch (same numbers). `0`: two launches a column. | A/B only. | default |
 | `G9_GDN_COLS` | 2 | Qwen4 and Qwen3.8-27B draft checks of this many columns or more: the GDN head runs as a prompt chunk's three launches over many blocks, not one block a head (same numbers). `0`: off. | A/B only. | default |
 | `G9_MV_WIDE` | 1 | 5 to 8 columns of a matrix in one launch where that measured faster, and the 2-bit types at 8 columns as 4 + 4 (same numbers). `0`: split as before. | A/B only. | default |
+| `G9_MV_KQ` | 0 | `1`: dense Q4_K / Q5_K matrices in the v4 layout (27B: `ffn_down`, `attn_gate`) use their own readers, 1 to 4 columns a launch (same numbers). | Not measured yet. | experimental |
+| `G9_MV_KQ_NC` | 4 | Most columns a launch of those readers, 1 to 4. | A/B only. | debug |
 | `G9_MV_Q4KN` | 1 | Q4_K in the v4 layout: two columns a launch with one decode of the weights (same numbers). `0`: off. | A/B only. | default |
 | `G9_HC_FN` | 3 | Qwen4 draft checks of 2 up to this many columns: the hyper-connection mixer in one launch that reads each weight once (same numbers). `0`: off (norm, down and up launches). Above 3 columns the launches are faster. | A/B only. | default |
 | `G9_QSA_QG` | `64` | Qwen4 QSA prefill: query tokens scored and selected per group. | Tuning prefill memory. | debug |
@@ -123,7 +125,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
-| `G9_DENSE_PACK` | 1 | Pack compatible dense feed-forward activations for multi-token verification. | Set to 0 to use the earlier path. | default |
+| `G9_DENSE_PACK` | 1 | Pack compatible dense feed-forward activations for multi-token verification. | Set to 0 to use the earlier path. `2`: single tokens too, where gate and up differ in type (one launch instead of two, same numbers). | default |
 | `G9_DIRECT_COMBO` | 1 | Write eligible top-1 and top-2 results directly to mapped memory and compute only the final Qwen4 row when possible. | Set to 0 to disable both. | default |
 | `G9_LAYER_HC` | 0 | Allow the fused Qwen4 head-combination path on eligible layer splits. | Set to 1 to opt in. | opt-in |
 | `G9_Q4_FIT_CHUNK` | `1` | Qwen4 single-card, one slot with VRAM KV and no drafter reserves 1024 MiB beyond estimated prompt buffers. Set to `0` to restore 1536 MiB. | Automatic chunk sizing near the VRAM limit. | default |
