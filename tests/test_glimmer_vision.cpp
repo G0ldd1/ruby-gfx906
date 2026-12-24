@@ -3,20 +3,28 @@
 //   g++ -O3 -fopenmp -march=native -std=c++17 -Isrc/text src/text/glimmer_vision.cpp tests/test_glimmer_vision.cpp -o test_glimmer_vision
 //   ./test_glimmer_vision /path/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf [--size WxH] [--threads N] [--dump out.f32] [--ref ref.f32]
 //
+// --gpu DEV: also the tower on that card against this CPU encode (images and a video pair), in a build that links g9core:
+//   the same two objects + build/libg9core.a (see bench/verification/w12-track2.txt); the CMake target has no GPU code and says so.
+//   --cache DIR keeps the CPU's rows there (minutes an image on a small machine); --fill only makes them, without the card.
+//
 // Checks: the GGUF binds completely (every tensor used, none missing), the preprocessing sizes match mtmd's
 // muse_glimmer_grid_size, a synthetic image encodes to [n, 6656] finite rows, twice bit-identically. --dump
 // writes the rows (raw f32) and the synthetic RGB (<out>.rgb) for a parity run against llama.cpp mtmd; --ref
 // compares against such a reference dump (cosine per row, max abs diff).
 #include "glimmer_vision.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 static int g_fail = 0;
@@ -46,6 +54,40 @@ static std::vector<uint8_t> synthetic_rgb(int w, int h) {
     return img;
 }
 
+// between steps: wait while a card is warm (G9_TEST_COOL: HBM / junction C to stop at, default 66; back on 12 below), so that a long gate
+// stays inside a bench machine's limits
+static void cool() {
+    static const int lim = getenv("G9_TEST_COOL") ? atoi(getenv("G9_TEST_COOL")) : 66;
+    auto hottest = [] {
+        int m = 0;
+        for (int c = 0; c < 8; ++c)
+            for (int h = 0; h < 16; ++h)
+                for (int t = 2; t <= 3; ++t) {
+                    const std::string p = "/sys/class/drm/card" + std::to_string(c) + "/device/hwmon/hwmon" + std::to_string(h) + "/temp" + std::to_string(t) + "_input";
+                    if (FILE * f = fopen(p.c_str(), "r")) { int v = 0; if (fscanf(f, "%d", &v) == 1) m = std::max(m, v / 1000); fclose(f); }
+                }
+        return m;
+    };
+    if (lim <= 0 || hottest() < lim) return;
+    for (int i = 0; i < 600 && hottest() >= lim - 12; ++i) std::this_thread::sleep_for(std::chrono::seconds(1));
+}
+
+// rows of b against a: the average cosine, the smallest, rows below 0.99
+static void cosines(const g9::GlimmerVisionOutput & a, const g9::GlimmerVisionOutput & b, double & avg, double & mn, int & below, double & rel) {
+    avg = 0; mn = 1; below = 0;
+    double dn = 0, rn = 0;
+    for (int t = 0; t < a.n_tokens; ++t) {
+        double ab = 0, aa = 0, bb = 0;
+        for (int e = 0; e < a.n_embd; ++e) {
+            const double x = a.embd[(size_t) t * a.n_embd + e], y = b.embd[(size_t) t * a.n_embd + e];
+            ab += x * y; aa += x * x; bb += y * y; dn += (x - y) * (x - y);
+        }
+        const double c = ab / std::sqrt(aa * bb + 1e-30);
+        avg += c / a.n_tokens; mn = std::min(mn, c); below += c < 0.99; rn += aa;
+    }
+    rel = std::sqrt(dn / rn);
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s mmproj.gguf [--size WxH] [--threads N] [--dump out.f32] [--ref ref.f32] [--dump-dir dir] [--fp32-acts] [--fp32-patch] [--max-tokens N]\n", argv[0]);
@@ -56,12 +98,20 @@ int main(int argc, char ** argv) {
     g9::GlimmerVisionEncoder::Options opt;
     opt.verbose = true;
     std::string dump, ref;
+    int gpu = -1;
+    bool fill = false, layers = false;
+    std::string cache, only;   // --only: one of the images below by name (image-896x896): a card cools between runs
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--size" && i + 1 < argc) sscanf(argv[++i], "%dx%d", &W, &H);
         else if (a == "--threads" && i + 1 < argc) opt.n_threads = atoi(argv[++i]);
         else if (a == "--dump" && i + 1 < argc) dump = argv[++i];
         else if (a == "--ref" && i + 1 < argc) ref = argv[++i];
+        else if (a == "--gpu" && i + 1 < argc) gpu = atoi(argv[++i]);
+        else if (a == "--cache" && i + 1 < argc) cache = argv[++i];
+        else if (a == "--fill") fill = true;
+        else if (a == "--layers") layers = true;
+        else if (a == "--only" && i + 1 < argc) only = argv[++i];
         else if (a == "--fp32-acts") opt.bf16_activations = false;
         else if (a == "--fp32-patch") opt.f16_patch_embd = false;
         else if (a == "--max-tokens" && i + 1 < argc) opt.max_tokens = atoi(argv[++i]);
@@ -119,6 +169,90 @@ int main(int argc, char ** argv) {
           enc.n_tensors_bound(), enc.n_tensors_file(), enc.weight_bytes() / 1073741824.0, load_ms);
     CHECK(hp.n_layer == 50 && hp.n_embd == 1536 && hp.n_ff == 8960 && hp.n_head == 16 && hp.patch_size == 14 &&
           hp.n_merge == 2 && hp.proj_dim == 6656 && hp.pos_grid == 32, "ViT-G/14 hparams as expected");
+
+    if (gpu >= 0 || fill) {
+        printf("[card %d against the CPU encode]\n", gpu);
+        // --layers: the residual stream after every layer, the card's against the CPU's (the first image, encoded twice)
+        std::map<std::string, std::vector<float>> lay[2];
+        int side = 0;
+        if (layers) opt.debug = [&](const char * n, const float * d, int r, int c) {
+            if (!lay[side].count(n)) lay[side][n].assign(d, d + (size_t) r * c);
+        };
+        g9::GlimmerVisionEncoder ge(path, opt);
+        std::string info;
+        if (!fill) {
+            const auto tg = std::chrono::steady_clock::now();
+            const bool on = ge.enable_gpu(gpu, info);
+            printf("  %s, set up in %.0f ms\n", info.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg).count());
+            CHECK(on, "the encoder is on the card");
+            if (!on) return 1;
+        }
+        auto cmp = [&](int w, int h, bool video) {
+            const std::string name = std::string(video ? "video" : "image") + "-" + std::to_string(w) + "x" + std::to_string(h);
+            if (!only.empty() && name != only) return;
+            const auto rgb = synthetic_rgb(w, h);
+            auto run = [&](const g9::GlimmerVisionEncoder & e) { return video ? e.encode_video_pair(rgb.data(), rgb.data(), w, h) : e.encode_rgb(rgb.data(), w, h); };
+            g9::GlimmerVisionOutput c;
+            const std::string file = cache + "/" + name + ".f32";
+            std::ifstream f;
+            if (!cache.empty()) f.open(file, std::ios::binary);
+            if (f) {
+                c.n_embd = enc.n_embd_out();
+                c.n_tokens = enc.n_output_tokens(w, h, video);
+                c.embd.resize((size_t) c.n_tokens * c.n_embd);
+                f.read((char *) &c.encode_ms, sizeof(double));
+                f.read((char *) c.embd.data(), c.embd.size() * 4);
+                CHECK((bool) f, "%s: the CPU's rows from %s", name.c_str(), file.c_str());
+            } else if (!cache.empty() && !fill) {
+                printf("  %s: no CPU rows in %s (--fill), skipped\n", name.c_str(), cache.c_str());
+                return;
+            } else {
+                c = run(enc);
+                if (!cache.empty()) {
+                    std::ofstream o(file, std::ios::binary);
+                    o.write((const char *) &c.encode_ms, sizeof(double));
+                    o.write((const char *) c.embd.data(), c.embd.size() * 4);
+                }
+            }
+            if (fill) { printf("  %s: CPU %.0f ms\n", name.c_str(), c.encode_ms); return; }
+            cool(); const auto g0 = run(ge);
+            cool(); const auto g1 = run(ge);
+            cool(); const auto g2 = run(ge);
+            double avg = 0, mn = 0, rel = 0;
+            int below = 0;
+            CHECK(g0.gpu && g1.gpu && g1.n_tokens == c.n_tokens, "%s: encoded on the card, %d rows", name.c_str(), g1.n_tokens);
+            if (g1.n_tokens != c.n_tokens) return;
+            cosines(c, g1, avg, mn, below, rel);
+            printf("  %s: CPU %.0f ms, card %.0f / %.0f / %.0f ms (first / then); cosine avg %.6f min %.6f, rows < 0.99: %d of %d, rel L2 %.4g\n",
+                   name.c_str(), c.encode_ms, g0.encode_ms, g1.encode_ms, g2.encode_ms, avg, mn, below, c.n_tokens, rel);
+            CHECK(avg >= 0.999, "%s: average cosine %.6f >= 0.999", name.c_str(), avg);
+            CHECK(g0.embd == g1.embd && g1.embd == g2.embd, "%s: the same bits every time", name.c_str());
+        };
+        if (layers && !fill) {
+            const auto rgb = synthetic_rgb(W, H);
+            side = 1; (void) ge.encode_rgb(rgb.data(), W, H);
+            side = 0; { g9::GlimmerVisionEncoder ce(path, opt); (void) ce.encode_rgb(rgb.data(), W, H); }
+            std::vector<std::string> names = {"layer_inp_normed-0", "attn_out-0", "ffn_out-0"};
+            for (int il = 0; il < hp.n_layer; ++il) names.push_back("layer_out-" + std::to_string(il));
+            for (auto & nm : names) {
+                const auto a = lay[0].find(nm), b = lay[1].find(nm);
+                if (a == lay[0].end() || b == lay[1].end()) continue;
+                double dn = 0, rn = 0, mx = 0, md = 0;
+                for (size_t i = 0; i < a->second.size(); ++i) {
+                    const double x = a->second[i], d = x - b->second[i];
+                    dn += d * d; rn += x * x; mx = std::max(mx, std::fabs(x)); md = std::max(md, std::fabs(d));
+                }
+                printf("  %-18s rel L2 %.3g, max |x| %.4g, max |diff| %.3g\n", nm.c_str(), std::sqrt(dn / rn), mx, md);
+            }
+            return 0;
+        }
+        cmp(W, H, false);
+        cmp(896, 896, false);
+        cmp(1280, 720, false);
+        cmp(640, 480, true);
+        printf("%s (%d failures)\n", g_fail ? "FAILED" : "PASSED", g_fail);
+        return g_fail ? 1 : 0;
+    }
 
     printf("[encode %dx%d synthetic RGB, CPU]\n", W, H);
     const auto img = synthetic_rgb(W, H);
