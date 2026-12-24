@@ -200,21 +200,6 @@ All 48 replies matched the single-worker run with eight slots at 8,192 tokens ea
 
 [Before and after, with settings](bench/2.2.2.md) · [All changes and credits](CHANGELOG.md#222) · [Known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24)
 
-## New in 2.2.1
-
-**If you serve images or video, use 2.2.1 or later.** Ruby restricts what the decoder can open for uploads and files under `--video-dir`. See the [security notice](docs/security-2.2.1.md) for affected versions and workarounds.
-
-Adding or removing a picture now keeps the shared text in the cache. In a 5,269-token chat, Ruby reused 5,268 tokens on both follow-ups.
-
-| Prompt tokens processed | 2.2.0 | 2.2.1 |
-|---|---:|---:|
-| Add a picture | 5,315 | 46 |
-| Remove it | 5,316 | 48 |
-
-Tool calls and structured replies preserve small exponents and long integer IDs. Inkling gets new decode kernels. Qwen4 gets optional kernels, on by default since 2.2.2, and a [six-task server benchmark](bench/bench6.py).
-
-[Changes, limitations and credits](CHANGELOG.md#221) · [Qwen4 settings](docs/env.md#faster-qwen4-kernels)
-
 ## What Ruby does
 
 - **Models:** Qwen4-35B-A3B (text, images, video, MTP; 7 UD quants), Qwen3.8-27B (text, images, video, MTP),
