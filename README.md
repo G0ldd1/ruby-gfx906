@@ -89,9 +89,9 @@ Ruby 2.2.2, one MI50 at 150 W. Flint missed the quality target and can repeat to
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with DFlash-2 <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
-| **Q4_K_M** | 19.25 GB | **31.6 (1.3×)** | **33.3 (1.4×) ¹** | **309 (1.1×)** | 0.000675 |
+| **Q4_K_M** | 19.25 GB | **31.6 (1.3×)** | 29.2 (1.2×) ¹ | **309 (1.1×)** | 0.000675 |
 
-Ruby 2.2.2, one MI50 at 150 W. ¹ The optional DFlash-2 drafter (1.88 GB), average of six tasks. The card heated up on that run and its power fell to about 110 W. On two cards, set `G9_TSPLIT=0,1`.
+Ruby 2.2.2, one MI50 at 150 W. ¹ The optional DFlash-2 drafter (1.88 GB), average of six tasks of up to 400 tokens. It helps when text repeats: rewriting a file ran at 122 tok/s, but prose fell to 15, so leave it off for normal chat. On two cards, set `G9_TSPLIT=0,1`.
 Still images need the 3.85 GB BF16 projector, which runs on the CPU. [Docker example and limits](docs/muse-glimmer.md)
 
 Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the engine, DFlash-2, ATEM chat and vision contributions (#60–63).
