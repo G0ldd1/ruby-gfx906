@@ -3888,11 +3888,13 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
 // n_past and the MTP hpend_ (both a slot's); pla_need_ is 0. Both ranks run the same calls in the same order, so their
 // exchanges (TsComm seq, the grid barriers' rounds) stay paired. Within a chunk (in_chunk) it does not yield: both ranks'
 // live rows would have to be set aside at a per-layer meeting of the two host threads.
+// Tensor split (comm_ without rs_): the same meeting between chunks (G9_TSPLIT_CANCEL). Until 2.2.2 yield_fn was never called
+// there, so a prompt whose client had left was read to its end.
 void Qwen35::pf_yield(bool in_chunk, bool at_hop) {
-    if (rs_ && comm_) {
+    if (comm_) {
         if (in_chunk || !pf_hand_) return;
         if (ts_rank_) {
-            if (!ts_home_->worker->serve()) throw std::runtime_error("row split: the prompt's read stopped on card 1");
+            if (!ts_home_->worker->serve()) throw std::runtime_error("two cards: the prompt's read stopped on card 1");
             return;
         }
         TsGroup & g = *ts_;
@@ -3903,7 +3905,7 @@ void Qwen35::pf_yield(bool in_chunk, bool at_hop) {
         back.ok = true;
         return;
     }
-    if (!yield_fn || ts_ || comm_) return;
+    if (!yield_fn) return;
     if (!in_chunk) { yield_fn(false); return; }
     if (split_ && (!at_hop || !hop_yield || far_ || dfl_)) return;
     if (img_pos_ || !yield_want || !yield_want()) return;
@@ -3924,8 +3926,8 @@ void Qwen35::pf_yield(bool in_chunk, bool at_hop) {
 }
 
 const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits) {
-    if (ts_fan()) {   // row split: both ranks meet between chunks for rank 0's yield_fn (pf_yield)
-        const bool hand = rs_ && yield_fn != nullptr;
+    if (ts_fan()) {   // both ranks meet between chunks for rank 0's yield_fn (pf_yield)
+        const bool hand = (rs_ || ts_cancel()) && yield_fn != nullptr;
         return ts_run([=](Qwen35 & r) {
             struct Hand { bool & v; const bool old; Hand(bool & v_, bool h) : v(v_), old(v_) { v = h; } ~Hand() { v = old; } } hs(r.pf_hand_, hand);
             return r.prefill(toks, n, mtp_pairs, all_logits);
