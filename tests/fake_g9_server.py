@@ -59,7 +59,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path in ("/", "/health"):
             return self.js({"status": "ok"})
         if self.path == "/v1/models":
-            return self.js({"object": "list", "data": [{"id": alias, "object": "model"}]})
+            return self.js({"object": "list", "data": [{"id": alias, "object": "model", "n_ctx": int(opt("--ctx", 0)) or 90112}]})
         if self.path == "/props":
             return self.js(info)
         self.js({"error": {"message": "not found"}}, 404)

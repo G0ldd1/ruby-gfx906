@@ -272,12 +272,14 @@ def kv_gb(vram, ctx, kv):
     return ctx * vram["kv_kib"] * 1024 * (0.53 if kv == "q8_0" else 1.0) / GB
 
 
-def need_gb(vram, ctx, kv, split=False):
+def need_gb(vram, ctx, kv, split=False, slots=1):
     """estimated VRAM a card for a model at a context (split: each of the two cards). From the fit check's numbers in
-    the manifest; an estimate, the engine's own fit check decides."""
+    the manifest; an estimate, the engine's own fit check decides. Every slot has a KV cache for the whole context;
+    figures marked "fit" (`ruby configure`) count their slots already."""
+    cache = kv_gb(vram, ctx, kv) * (1 if vram.get("fit") else max(1, slots or 1))
     if split:
-        return vram["weights_gb"] / 2 + vram["buffers_gb"] + kv_gb(vram, ctx, kv) / 2 + 0.3
-    return vram["weights_gb"] + vram["buffers_gb"] + kv_gb(vram, ctx, kv) + 0.3
+        return vram["weights_gb"] / 2 + vram["buffers_gb"] + cache / 2 + 0.3
+    return vram["weights_gb"] + vram["buffers_gb"] + cache + 0.3
 
 
 def max_ctx_est(vram, cap_gb, kv, split=False):
@@ -696,7 +698,7 @@ def print_plan(p, mdir, reg):
         print("  context: up to %d tokens, lowered by the fit check to what fits (%s KV cache; estimate: about %dK)" % (
             AUTO_CTX, p["kv"], min(AUTO_CTX, p["max_ctx"]) // 1024))
     if p["type"] == "chat":
-        print("  slots: 1 (%s)" % ("SLOTS=2..%d decodes that many requests together; they split the context" % p["slots_max"]
+        print("  slots: 1 (%s)" % ("SLOTS=2..%d decodes that many requests together, each with the full context" % p["slots_max"]
                                    if p["slots_max"] > 1 else "this model decodes one request at a time"))
         print("  MTP: %s" % (("auto (lossless speculative decoding; g9-server sets depth and gap for the head file)" if p.get("mtp_head")
                               else "auto (lossless speculative decoding at g9-server's depth for this model)")

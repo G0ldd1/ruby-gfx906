@@ -83,13 +83,21 @@ class Backend:
         self.error = None
         self.failed_at = 0.0
         self.loaded_at = 0.0
+        self.n_ctx = None                 # the context a slot has, as its running server reports it
         self.log_path = None
 
     def info(self):
         e = self.entry
         return {"state": self.state, "type": e.get("type", "chat"), "quant": e.get("quant"), "title": e.get("title"), "cards": self.cards,
                 "vram_gb_est": round(self.need, 1) if self.cards else None, "inflight": self.inflight,
-                "ctx": e.get("ctx"), "split": bool(e.get("split")), "error": self.error}
+                "ctx": e.get("ctx"), "slots": e.get("slots", 1), "split": bool(e.get("split")), "error": self.error}
+
+    def context(self):
+        """{"n_ctx": tokens a request can use}, as g9-server's own model list has it: the running server's figure, else the
+        recorded one. {} while an automatic context is not known yet."""
+        e = self.entry
+        n = (self.n_ctx if self.state == "ready" else None) or e.get("ctx" if e.get("type", "chat") == "chat" else "embed_ctx")
+        return {"n_ctx": n} if isinstance(n, int) and n > 0 else {}
 
 
 class Router:
@@ -164,10 +172,15 @@ class Router:
     def need_gb(self, b):
         e = b.entry
         ctx = e.get("ctx") or ruby.AUTO_CTX
-        n = ruby.need_gb(e["vram"], ctx, e.get("kv"), bool(e.get("split")))
-        if not e.get("ctx"):              # g9-server lowers an unset context to what fits: never more than a card
-            n = min(n, max(ruby.usable_gb(c) for c in self.cards) if self.cards else n)
-        return n
+        kv, split = e.get("kv"), bool(e.get("split"))
+        one = ruby.need_gb(e["vram"], ctx, kv, split)
+        n = ruby.need_gb(e["vram"], ctx, kv, split, e.get("slots", 1))
+        if not self.cards:
+            return n
+        most = max(ruby.usable_gb(c) for c in self.cards)
+        # g9-server lowers an unset context to what fits: never more than a card. The estimate runs 2 to 4 GB high, so
+        # extra slots alone never refuse a model that fits with one: it gets a whole card and g9-server's own check decides.
+        return min(n, most) if not e.get("ctx") or one <= most else n
 
     def reserved(self, skip=()):
         r = [0.0] * len(self.cards)
@@ -366,7 +379,9 @@ class Router:
             except (OSError, http.client.HTTPException):
                 pass
             time.sleep(0.5)
+        n_ctx = None if err else self._server_ctx(b)
         with self.cond:
+            b.n_ctx = n_ctx
             if err:
                 b.state, b.error, b.failed_at, b.cards, b.proc = "failed", err, time.time(), [], None
                 log("%s failed to load: %s" % (b.name, err))
@@ -375,6 +390,21 @@ class Router:
                 log("%s ready in %.0f s (port %d)" % (b.name, time.time() - t0, b.port))
             self.busy = False
             self.cond.notify_all()
+
+    def _server_ctx(self, b):
+        """the context the started server really has (it lowers one that doesn't fit), or None if it doesn't say"""
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", b.port, timeout=5)
+            try:
+                c.request("GET", "/v1/models")
+                r = c.getresponse()
+                d = json.loads(r.read(1 << 20))["data"][0]
+            finally:
+                c.close()
+            n = d.get("n_ctx") or (d.get("meta") or {}).get("n_ctx")
+            return n if r.status == 200 and type(n) is int and n > 0 else None
+        except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return None
 
     def _tail(self, b, n=15):
         try:
@@ -596,7 +626,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_json(status, {"error": {"code": status, "status": {401: "UNAUTHENTICATED", 404: "NOT_FOUND"}.get(status, "INVALID_ARGUMENT"), "message": msg}})
 
     def gemini_model(self, n):
-        ctx = self.router.backends[n].entry.get("ctx") or ruby.AUTO_CTX
+        ctx = self.router.backends[n].context().get("n_ctx") or ruby.AUTO_CTX
         return {"name": "models/" + n, "displayName": n, "baseModelId": n, "inputTokenLimit": ctx, "outputTokenLimit": ctx,
                 "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]}
 
@@ -635,15 +665,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.error(401, "invalid API key", "authentication_error")
         if u.path in ("/v1/models", "/models"):
             data = [dict({"id": n, "object": "model", "created": int(R.backends[n].loaded_at or time.time()),
-                          "owned_by": "ruby", "ruby": R.backends[n].info()},
+                          "owned_by": "ruby", "ruby": R.backends[n].info()}, **R.backends[n].context(),
                          **({"meta": {"kind": ruby.KIND[R.typ(n)]}} if R.typ(n) != "chat" else {})) for n in R.order]
             return self.send_json(200, {"object": "list", "data": data})
         if u.path.startswith("/v1/models/"):
             n = R.resolve(urllib.parse.unquote(u.path[len("/v1/models/"):]))
             if not n:
                 return self.error(404, "no such model")
-            return self.send_json(200, {"id": n, "object": "model", "created": int(time.time()), "owned_by": "ruby",
-                                        "ruby": R.backends[n].info()})
+            return self.send_json(200, dict({"id": n, "object": "model", "created": int(time.time()), "owned_by": "ruby",
+                                             "ruby": R.backends[n].info()}, **R.backends[n].context()))
         if u.path == "/ruby/status":
             return self.send_json(200, R.status())
         if u.path in ("/api/tags", "/api/version") and ruby.switch("RUBY_SERVE_OLLAMA"):
