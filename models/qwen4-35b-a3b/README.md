@@ -34,7 +34,8 @@ to a junction of 40 C or less before every run), build 3a2578e, 2026-12-05:
 | Prefill, 512 tokens | 1150 tok/s | **1807 tok/s** | **1.6×** |
 
 - llama.cpp runs with `-ngl 99 -fa 1 -ot per_layer_token_embd=CPU` (the per-layer embeddings on the host, as in Ruby).
-- MTP speed depends on how often the draft is accepted, so on the text.
+- MTP speed depends on how often the draft is accepted, so on the text. An edit repeats much of its input, so MTP drafts more of it.
+- llama.cpp wrote at about 67 tok/s in later runs on 5 and 9 December, at 190 W and with other prompts. Its speed hardly changes with the text.
 
 Log: [bench-mi50.txt](bench-mi50.txt).
 

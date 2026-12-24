@@ -26,14 +26,8 @@
 
 ---
 
-**Ruby** runs Qwen, [Muse Glimmer](docs/muse-glimmer.md) and Inkling GGUF files on AMD gfx906 cards, with experimental support for Flint and Clef-2. It ships as a Docker image with an
-OpenAI-compatible server, an Anthropic endpoint and [Ruby-Harness](harness/README.md) for terminal use.
-
-Ruby runs GGUF models on gfx906 with its own GPU kernels: native-quant matvecs, int8 prefill GEMMs, fused Gated
-DeltaNet layers, split-K attention and MTP speculative decoding. It repacks the weights losslessly at load and serves
-an OpenAI-compatible API.
-
-See [model quality](models/README.md#quality) for the checks against llama.cpp and the context lengths tested.
+**Ruby** runs Qwen, Muse Glimmer and Inkling GGUF files on AMD gfx906 cards with its own GPU kernels. It ships as a Docker
+image with a server that speaks the OpenAI, Ollama and Anthropic APIs, so the apps you already use can talk to it.
 
 <a href="models/qwen4-35b-a3b/README.md">
   <picture>
@@ -42,16 +36,30 @@ See [model quality](models/README.md#quality) for the checks against llama.cpp a
   </picture>
 </a>
 
-**Qwen4-35B-A3B**, one MI50 32 GB at 150 W, UD-Q4_K_XL, one chat at a time through the server with the separate 1207 MTP head at depth 4 ([mtp-head.md](docs/mtp-head.md)).
-[All six tasks, with settings](bench/2.2.2.md). llama.cpp 15dd330 wrote at about
-67 tok/s on this card on 5 and 9 December, at 190 W and with other prompts. Its speed hardly changes with the text. Ruby's does: an edit repeats much of its input, so MTP drafts more of it. Several chats at once: about
-340 tok/s in total with 8 slots in 2.1 (306 in 2.0). Seven Qwen4 quants are tested, UD-IQ2_M to UD-Q5_K_XL, and context goes up to 1M
-tokens with the KV cache in host RAM. Details: [Qwen4-35B-A3B](models/qwen4-35b-a3b/README.md).
+One MI50 32 GB at 150 W: UD-Q4_K_XL, one chat at a time, with the separate [MTP head](docs/mtp-head.md).
+[Settings and all six tasks](bench/2.2.2.md) · [More about this model](models/qwen4-35b-a3b/README.md)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/v2-vision-dark.svg">
-  <img alt="New in Ruby 2.0: images and video for Qwen4-35B-A3B and Qwen3.8-27B, image_url and video_url, an opt-in GPU vision encoder." src="assets/v2-vision-light.svg" width="100%">
-</picture>
+**New in 2.2.2:** faster Qwen4 by default, Muse Glimmer 1.5 30B, and fixes. [What changed](CHANGELOG.md#222)
+
+## Quickstart: Docker on an MI50, MI60 or Radeon VII
+
+```bash
+docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
+mkdir -p ~/models   # then download Qwen3.8-27B (12 GB) into it:
+docker run --rm --user $(id -u):$(id -g) -v ~/models:/models ghcr.io/g0ldd1/ruby-gfx906:latest pull qwen3.8-27b
+docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \
+  --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined \
+  -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf --name ruby ghcr.io/g0ldd1/ruby-gfx906:latest
+```
+
+`pull` prints a command with the best settings for your card. On a 16 GB card, add `-e KV=q8_0` to the one above.
+
+Then chat with it in a second terminal with `docker exec -it ruby ruby-harness`, or point any OpenAI client at `http://127.0.0.1:8080/v1`.
+
+- [Full quickstart](docs/quickstart.md): Qwen4-35B-A3B, 16 GB cards, every setting, and building it yourself
+- [App setup](docs/clients.md): Open WebUI, SillyTavern, pi, Claude Code and the OpenAI SDK
+
+I develop and test on MI50 32 GB cards, and a user runs two Radeon Pro VII 16 GB. The MI60 and Radeon VII have the same chip but are untested.
 
 ## Speed on the MI50
 
@@ -60,9 +68,9 @@ tokens with the KV cache in host RAM. Details: [Qwen4-35B-A3B](models/qwen4-35b-
   <img alt="Ruby vs llama.cpp, decode and prefill speed, same card and file" src="bench/charts/headline-light.svg" width="100%">
 </picture>
 
-One Instinct MI50 32 GB, both engines on the same card and GGUF file, cool GPU, 190 W cap. Qwen4 rows: Ruby 2.1.3 through the server with MTP; the original three quant tables use earlier g9-gen runs.
+One MI50 32 GB, both engines on the same card and file, 190 W cap. The Qwen4 rows are Ruby 2.1.3 with MTP. [How the numbers were measured](docs/faq.md#how-were-the-numbers-measured)
 
-Click a model for its quants. Largest files first. The Qwen4, Inkling and Qwen3.8-27B tables show the speed-up over llama.cpp in brackets. The Qwen3.5 tables use the 150 W release checks. Flint and Clef were tested separately. Size excludes the projector. Lower KLD means closer agreement with llama.cpp.
+Click a model for its files, largest first. Speeds are tokens a second, with the speed-up over llama.cpp in brackets. Lower KLD means closer agreement with llama.cpp. The Qwen3.5 rows were measured at 150 W, and Flint and Clef-2 were tested separately.
 
 <details>
 <summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;<b>Qwen4-35B-A3B</b> · 7 quants · up to 2.7× llama.cpp · 1M context</summary>
@@ -175,32 +183,6 @@ All 48 replies matched the single-worker run with eight slots at 8,192 tokens ea
 
 [Historical benchmark logs](bench/README.md) · [2.2.2 results](bench/2.2.2.md) · [2.2.0 results](bench/2.2.0.md) · [Releases](https://github.com/G0ldd1/ruby-gfx906/releases) · [Changelog](CHANGELOG.md)
 
-## New in 2.2.2
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/v222-key-dark.svg">
-  <img alt="Ruby 2.2.2 key takeaways. A Qwen4 chat after a picture reuses 10,073 of 10,074 tokens, up from 0. The memory estimate for six slots on two 32 GB cards falls from 41.0 to 30.9 GB a card. A slot is free 0.81 s after a disconnect; before it was still busy at 20 s. Clef-2 takes 128 fields, up from 64." src="assets/v222-key-light.svg" width="100%">
-</picture>
-
-- **Faster Qwen4 kernels by default.** Qwen4-35B-A3B UD-Q4_K_XL and UD-Q5_K_XL on one card now use the decode kernels that were optional before,
-  all from pull requests by [@aberthondeleo](https://github.com/aberthondeleo). `-e G9_FAST=0` goes back to the 2.2.1 defaults. [What it covers](docs/env.md#faster-qwen4-kernels)
-  With MTP at depth 4, one chat at a time, Q4_K_XL went from 224 to 257 tok/s over six tasks (+15 %) and Q5_K_XL from 188 to 208 (+11 %).
-  Without MTP, Q4_K_XL went from 129 to 139 tok/s (+8 %). Prompt reading is about the same as in 2.2.1.
-- **New model: [Muse Glimmer 1.5 30B](docs/muse-glimmer.md).** Text chat and tool calls on one MI50, or across two with a tensor split. Still images need the
-  optional projector, which runs on the CPU. A DFlash-2 drafter is optional. One request runs at a time and the rest queue.
-- **Qwen4 chats resume after a picture.** With chat resume on, a slot that had read an image stopped keeping text chats until a restart.
-  In the test, four chats of about 10,000 tokens now come back with all but one token reused. Prompts with images are still not kept.
-- **Row split: more slots fit.** Ruby counted too much memory for each card and refused setups that fit. Six Qwen4 slots at 262,144 context with
-  Q8 KV now load on two 32 GB cards.
-- **Row split: a disconnect frees the slot.** On the forced `forward_n` prompt path the slot was still busy after 20 seconds in 2.2.0. It is now free after 0.81 seconds.
-- **[Clef-2](models/clef-2/README.md)** takes up to 128 fields and 256 options in total, twice as many as before, and `--host` sets the address it listens on.
-- **Qwen3.5 4B and 9B** can reuse a long system prompt when an image follows a short first text message.
-- **ROCm 10.4.** Ruby sets up host memory the way the newer runtime expects, instead of stopping with an out-of-memory error. I haven't run it on 10.4 myself.
-- **`ruby serve`** checks the API key before it reads a request and refuses bodies over 100 MiB.
-- **Ruby-Harness** shows the whole command before it asks you to approve it.
-
-[Before and after, with settings](bench/2.2.2.md) · [All changes and credits](CHANGELOG.md#222) · [Known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24)
-
 ## What Ruby does
 
 - **Models:** Qwen4-35B-A3B (text, images, video, MTP; 7 UD quants), Qwen3.8-27B (text, images, video, MTP),
@@ -216,120 +198,32 @@ All 48 replies matched the single-worker run with eight slots at 8,192 tokens ea
 - **Fit check:** Ruby checks that the model fits before it loads, lowers the default 32K context if it has to, and says
   what to change when something doesn't
 - **Docker:** a prebuilt image with a ROCm that still supports gfx906, so the host needs only the `amdgpu` driver
+- **Images and video:** start Ruby with the model's vision projector ([images](docs/qwen4-vision.md), [video](docs/video.md))
+- **Model management:** `ruby pull` picks and downloads the right file for your cards, and `ruby serve` puts every model behind
+  one port ([docs/models.md](docs/models.md))
+- **[Ruby-Harness](harness/README.md):** a terminal chat with file, picture and command tools that asks before it changes anything
 
 ## Two GPUs
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/v2-gpus-dark.svg">
-  <img alt="Two GPUs, one model: Qwen4-35B-A3B prefill 2320 tok/s on two cards vs 1574 on one; one Qwen4 chat 144 vs 152; one Qwen3.8-27B chat 75 vs 56 with the tensor split." src="assets/v2-gpus-light.svg" width="100%">
-</picture>
-
-Everything here is optional: without these settings Ruby uses one card. [Muse Glimmer](docs/muse-glimmer.md) supports tensor split with one slot. This Qwen table covers
-layer and tensor splits. Row split and a copy on each card follow below.
-
-| <img width="1000" height="0"> | Layer split (`-e G9_SPLIT=1,0`) <img width="1000" height="0"> | Tensor split (`-e G9_TSPLIT=0,1`), opt-in <img width="1000" height="0"> |
-|---|---|---|
-| Models | Qwen4-35B-A3B, Qwen3.8-27B | Qwen3.8-27B |
-| Replies | Identical to one card | Within the KLD bound, not byte-identical |
-| Faster | Long prompts, several chats at once, models that don't fit one card | A single chat on Qwen3.8-27B |
-| Slots | As on one card | At most 4 |
-| Two 16 GB cards | Yes, the recommended mode | Not recommended |
-
-A single chat does not get faster with the layer split: each token still passes every layer in turn. The tensor
-split is refused on Qwen4 (with several slots its replies differed from solo ones, and with one it was slower
-than one card); see [known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24). Numbers and settings: [docs/multi-gpu.md](docs/multi-gpu.md).
-
-For 2.2.0 on two 32 GB MI50s, Qwen4 row split reached 181.6 tok/s on chat and 220.0 on code at MTP 4.
-Qwen3.8-27B tensor split reached 69.1 and 82.8 respectively. [Test details](bench/2.2.0.md)
-
-**Earlier 2.1.3 measurements at 190 W** with the two opt-in configurations below:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/v213-gpus-dark.svg">
   <img alt="Ruby 2.1.3: one Qwen4 chat on two cards against one: an 8K prompt 2073 vs 1717 tok/s, chat 189 vs 159, edits 390 vs 305. With a copy on each card, 8 chats write 567 tok/s in total." src="assets/v213-gpus-light.svg" width="100%">
 </picture>
 
-- **Row split** (`-e G9_RSPLIT=0,1`, Qwen4-35B-A3B): both cards work on every token of one chat. Against one card: an 8K prompt
-  is read about 21 % faster (1717 -> 2073 tok/s), edits are written 28 % faster (305 -> 390 tok/s) and chat 19 % faster (159 -> 189).
-- **A full copy on each card** (`-e G9_CARDS=0,1`): requests run on separate cards behind one server, so they don't slow each other down:
-  567 tok/s in total with 8 chats. One chat isn't faster.
+Two MI50 32 GB at 190 W with Ruby 2.1.3. Everything here is optional; without it Ruby uses one card.
 
-## Images and video
+- **Row split:** one Qwen4 chat runs faster. Needs two 32 GB cards.
+- **Tensor split:** one Qwen3.8-27B chat runs faster.
+- **Layer split:** for long prompts, several chats, or a model too big for one card. Use this one on two 16 GB cards.
+- **A copy on each card:** the most speed in total with several chats.
 
-Use `image_url` for still images and `video_url` for video. Since 2.2.1, sending a video as an image returns HTTP 400.
+[Which one to use, settings and numbers](docs/multi-gpu.md)
 
-Qwen4-35B-A3B, Qwen3.8-27B and Qwen3.5 9B and 4B read pictures (`image_url`) and video (`video_url`) when started with their vision
-projector (`MMPROJ` / `--mmproj`). Video is sampled by frame rate and a frame budget, with each frame's time kept;
-the vision encoder runs on the CPU by default, on the GPU with `G9_VISION_GPU=1` (2-9x faster per image). See [docs/qwen4-vision.md](docs/qwen4-vision.md) and
-[docs/video.md](docs/video.md). For still images on Inkling 2 Mini, load the matching `inkling2v` projector (for example, `--mmproj mmproj-BF16.gguf`) and pass an `image_url` in the chat request.
+## Docs
 
-## Model management
-
-```bash
-ruby pull qwen4               # picks the quant for your cards (1 or 2, 16 or 32 GB), resumes, checks sha256
-ruby list
-ruby serve                   # every pulled model behind one port; the least recently used is unloaded
-```
-
-Details: [docs/models.md](docs/models.md).
-
-## Ruby-Harness
-
-Ruby-Harness is the terminal chat that ships in the image (`docker exec -it ruby ruby-harness`, or `chat`): it
-streams the reply, shows the speed after each one, attaches files, pictures and video with `@file`, and gives the
-model tools for the folder it runs in; nothing that writes or runs anything happens before you say `y`. It works with
-any OpenAI-compatible server or Anthropic's API too. See [harness/](harness/README.md).
-
-## Quickstart: Docker on an MI50, MI60 or Radeon VII
-
-```bash
-docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
-mkdir -p ~/models   # then download Qwen3.8-27B (12 GB) into it:
-docker run --rm --user $(id -u):$(id -g) -v ~/models:/models ghcr.io/g0ldd1/ruby-gfx906:latest pull qwen3.8-27b
-docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \
-  --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined \
-  -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf --name ruby ghcr.io/g0ldd1/ruby-gfx906:latest
-```
-
-`pull` prints a command with the best settings for your card. On a 16 GB card, add `-e KV=q8_0` to the one above.
-
-Then, in a second terminal, chat with it, tools included: `docker exec -it ruby ruby-harness` (or `chat`). Ruby-Harness
-also runs on its own against any OpenAI-compatible server or Anthropic's API ([harness/](harness/README.md)).
-
-For Qwen4-35B-A3B, run `pull qwen4` instead, or put both parts of the file in `~/models` yourself, and set `MODEL` to the first
-(`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`); it needs about 12 GB of free system RAM besides the GPU. For
-faster MTP, also put the new MTP head file in the same folder: Ruby picks it up by itself (see
-[docs/mtp-head.md](docs/mtp-head.md); download: [Goldd1/Qwen4-35B-A3B-MTP-GGUF](https://huggingface.co/Goldd1/Qwen4-35B-A3B-MTP-GGUF) on Hugging Face).
-
-Then point any OpenAI client at `http://127.0.0.1:8080/v1`. The prebuilt image runs on any x86-64 CPU with AVX. To
-tune the CPU side (tokenizer, sampler, image encoder) for your own CPU, build it instead: `docker build -t ruby .` in
-a clone of this repo, then use `ruby` as the image name. [docs/quickstart.md](docs/quickstart.md) goes from a
-fresh machine to a running server, and [docs/clients.md](docs/clients.md) covers Open WebUI, SillyTavern, pi, Claude Code
-and the OpenAI SDK.
-
-Native build, with a ROCm whose rocBLAS includes gfx906 (CMake 3.21 or newer):
-
-```bash
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/rocm \
-  -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
-  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++
-ninja -C build g9-server
-build/bin/g9-server Qwen3.8-27B-UD-IQ3_XXS.gguf --mtp auto
-```
-
-**Hardware:** developed and tested on one and two Instinct MI50 32 GB; a user runs it on two Radeon Pro VII 16 GB ([#22](https://github.com/G0ldd1/ruby-gfx906/issues/22)). A 16 GB card runs Qwen3.8-27B at IQ3_XXS with
-about 38K of context (`--kv q8_0`); two 16 GB cards run Qwen4-35B-A3B UD-Q4_K_XL with the layer split (both checked
-with a simulated 16 GB limit). The MI60 and Radeon VII have the same chip but are untested; results are welcome in Discussions.
-
-## What's next
-
-**Known issues, limits and what's planned** are kept in one place: [issue #24](https://github.com/G0ldd1/ruby-gfx906/issues/24). What each release changed is in the [changelog](CHANGELOG.md).
-
-## How it works
-
-Ruby repacks the GGUF weights at load, runs decode, prefill and MTP on its own gfx906 kernels, and serves the
-result over an OpenAI-compatible API. [How Ruby runs a model](docs/architecture.md) has the diagram and a map of the
-code.
+- **Use it:** [models](docs/models.md) · [settings](docs/env.md) · [API](docs/api.md) · [apps](docs/clients.md) · [fine-tunes](docs/fine-tunes.md)
+- **Understand it:** [how Ruby runs a model](docs/architecture.md) · [quality against llama.cpp](models/README.md#quality) · [benchmarks](bench/README.md)
+- **Keep up:** [known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24) · [changelog](CHANGELOG.md) · [releases](https://github.com/G0ldd1/ruby-gfx906/releases)
 
 ## Help and feedback
 
