@@ -29,7 +29,7 @@
 OpenAI-compatible server, an Anthropic endpoint and [Ruby-Harness](harness/README.md) for terminal use.
 
 On one MI50 32 GB at 150 W, Qwen4-35B-A3B writes chat text at **172 tok/s**, code at **233 tok/s** and edits at
-**349 tok/s** with MTP, and at **139 tok/s** without it. Through the server it read a 512-token prompt at **1,434 tok/s**. Qwen3.5 9B wrote at **105 tok/s** and 4B at **163 tok/s** without MTP.
+**349 tok/s** with MTP, and at **139 tok/s** without it. It reads a 512-token prompt at **1,434 tok/s** through the server, level with 2.2.1. Qwen3.5 9B wrote at **105 tok/s** and 4B at **163 tok/s** without MTP.
 [2.2.2 measurements](bench/2.2.2.md) · [2.2.0 measurements](bench/2.2.0.md) · [What's new in 2.2.2](#new-in-222) · [Changes and credits](CHANGELOG.md)
 
 Ruby runs GGUF models on gfx906 with its own GPU kernels: native-quant matvecs, int8 prefill GEMMs, fused Gated
