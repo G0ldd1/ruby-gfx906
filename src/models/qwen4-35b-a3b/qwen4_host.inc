@@ -502,7 +502,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
         G9_CK(hipMemcpyAsync(hcat_.p, hpend_.p, (size_t) HW * 4, hipMemcpyDeviceToDevice, st_));
         if (k > 1) G9_CK(hipMemcpyAsync(hcat_.as<float>() + HW, hrows, (size_t) (k - 1) * HW * 4, hipMemcpyDeviceToDevice, st_));
         G9_CK(hipMemcpyAsync(hpend_.p, hrows + (size_t) (k - 1) * HW, (size_t) HW * 4, hipMemcpyDeviceToDevice, st_));
-        q4_mtp(hcat_.as<float>(), tk, k, p0, false, nullptr);
+        mtp_fill(hcat_.as<float>(), tk, k, p0);
     };
     if (pm_ <= 0 || (!all_logits && n < pf_min_)) {   // forward_n chunks (decode's arithmetic)
         for (int s = 0; s < n;) {
@@ -587,6 +587,7 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     hc_pre(L(il, "hc_attn_"), hres_.as<float>(), n, true);
     q4_record_pool_positions(pos0, n);
     layer_attn(il, pos4, n, pos0);
+    if (mtp_fill_) return nullptr;   // mtp_fill(): nothing reads this layer's output
     ts_sum(t_.as<float>(), (size_t) n * E);
     hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), n, true, t_.as<float>());
     layer_moe(il, n);

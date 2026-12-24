@@ -503,7 +503,7 @@ public:
                 G9_CK(hipMemcpyAsync(m.hcat(), m.hpend(), HW * 4, hipMemcpyDeviceToDevice, st));
                 G9_CK(hipMemcpyAsync(m.hcat() + HW, m.h_n(0), (size_t) (NM - 1) * HW * 4, hipMemcpyDeviceToDevice, st));
                 G9_CK(hipMemcpyAsync(m.hpend(), m.h_n(NM - 1), HW * 4, hipMemcpyDeviceToDevice, st));
-                m.mtp(m.hcat(), &w[a], NM, a, false);
+                m.mtp_fill(m.hcat(), &w[a], NM, a);
             }
         }
         S_[0].ck->save(std::vector<int32_t>(w.begin(), w.begin() + 2 * NM), st);   // start(): the checkpoint
@@ -886,7 +886,7 @@ private:
                     G9_CK(hipMemcpyAsync(m.hcat(), m.hpend(), HW * 4, hipMemcpyDeviceToDevice, st));
                     if (n > 1) G9_CK(hipMemcpyAsync(m.hcat() + HW, m.h_n(0), (size_t) (n - 1) * HW * 4, hipMemcpyDeviceToDevice, st));
                     G9_CK(hipMemcpyAsync(m.hpend(), m.h_n(n - 1), HW * 4, hipMemcpyDeviceToDevice, st));
-                    m.mtp(m.hcat(), &T[a], n, a, false);
+                    m.mtp_fill(m.hcat(), &T[a], n, a);
                 }
                 nl = n; a += n;
                 mark_pf(a);
@@ -1116,7 +1116,9 @@ private:
         if (ng > 0 && m.n_past() + ng + 1 >= n_ctx_) ng = 0;
         const bool d0 = ng == 0 || ctl.mtp_first();
         m.mtp_vocab = ctl.draft_vocab();
-        const float * lgd = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, d0);
+        const float * lgd = nullptr;
+        if (d0) lgd = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, true);
+        else m.mtp_fill(S.ph, S.pt.data(), np, m.n_past() - np + 1);   // lookup drafts only
         bool more = d0 ? draft(lgd, 0) : false;
         const int32_t md0 = d0 ? d[0] : -1;
         ng = ctl.take(ng, nd.data(), md0);
@@ -1451,7 +1453,7 @@ private:
         const size_t wide = own_m && in_chunk_ ? 0 : std::min<size_t>(HBC, m.pchunk());
         for (size_t i = 0; i < k;) {
             const size_t left = k - i, n = wide >= 32 && left >= 32 ? std::min(wide, left) : std::min<size_t>(Qwen35::NMAX, left);
-            m.mtp(S.hb.as<float>() + i * HW, &S.pt[i], (int) n, m.n_past() - (int) S.pt.size() + 1 + (int) i, false);
+            m.mtp_fill(S.hb.as<float>() + i * HW, &S.pt[i], (int) n, m.n_past() - (int) S.pt.size() + 1 + (int) i);
             i += n;
         }
         for (size_t i = 0; i < keep; ++i)   // row by row: the ranges may overlap

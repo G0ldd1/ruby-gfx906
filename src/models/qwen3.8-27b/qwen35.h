@@ -132,6 +132,9 @@ public:
     // pos0 + n - 1 (its own KV cache). Leaves the last pair's shared-head-normed hidden in mtp_h(); returns the
     // last pair's device logits (nullptr unless want_logits).
     const float * mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd = nullptr);   // embd (host): input rows instead of toks
+    // the MTP head catches up on n pairs nobody drafts from: its K / V and index rows only, no attention, FFN or mtp_h()
+    // (G9_MTP_FILL=0: the whole layer, as mtp(..., false))
+    void mtp_fill(const float * h, const int32_t * toks, int n, int pos0, const float * embd = nullptr);
     const float * mtp_h() const { return mtph_.as<float>(); }
     // ---- the DFlash2 drafter (Qwen4, one card; dflash2.h): its context rows follow every commit by themselves
     bool has_dflash() const { return dfl_ != nullptr; }
@@ -423,6 +426,8 @@ private:
     void q4_forward_n(const int32_t * toks, int n);
     const float * q4_prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits);
     const float * q4_mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd);
+    bool mtp_fill_ = false;   // inside mtp_fill()
+    void mtp_fill_rank(const float * h, const int32_t * toks, int n, int pos0, const float * embd);
     void q4_embed(const float * rows, int nt);                   // host embedding rows -> hres_ (hc copies)
     void q4_body(int nt, const int pos4[4], int pbase, int mode); // the trunk on hres_ (mode 0 decode, 1 forward_n, 2 prefill):
                                                                  // h -> hbuf_, the final mixer's output -> xn_

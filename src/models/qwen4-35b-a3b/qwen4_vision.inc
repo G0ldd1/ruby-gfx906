@@ -55,7 +55,7 @@ const float * Qwen35::q4_prefill_image(const float * embd, int nx, int ny, bool 
                 if (nt > 1)
                     G9_CK(hipMemcpyAsync(hcat_.as<float>() + HW, hbuf_.p, (nt - 1) * row_bytes, hipMemcpyDeviceToDevice, st_));
                 G9_CK(hipMemcpyAsync(hpend_.p, hbuf_.as<float>() + (size_t) (nt - 1) * HW, row_bytes, hipMemcpyDeviceToDevice, st_));
-                q4_mtp(hcat_.as<float>(), nullptr, nt, n_past_, false, rows);
+                mtp_fill(hcat_.as<float>(), nullptr, nt, n_past_, rows);
             }
             img_pos_ = nullptr;
             n_past_ += nt;

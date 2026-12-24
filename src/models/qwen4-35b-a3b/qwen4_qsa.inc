@@ -737,6 +737,7 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
         prep(0, n1);
         if (n1 < nt) prep(n1, nt - n1);
     }
+    if (mtp_fill_) return true;
     const int s0 = nt > NMAX ? 0 : std::max(0, lim - pbase);
     for (int tk = 0; tk < s0; ++tk) {   // decode()'s launch (layer_attn's per-token loop, gqa 8); rows 0 .. n_kv - 1 never wrap here
         const int n_kv = pbase + tk + 1;
