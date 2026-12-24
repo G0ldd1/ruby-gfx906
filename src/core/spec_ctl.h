@@ -40,6 +40,12 @@ inline bool lookup_img_stop() {
     return on;
 }
 
+// G9_LOOKUP_TRAIL (default 1): the long lookups follow a copy past its breaks (LookupTrail) and find it by index. 0: as 2.2.2
+inline bool lookup_trail_on() {
+    static const bool on = !getenv("G9_LOOKUP_TRAIL") || atoi(getenv("G9_LOOKUP_TRAIL")) != 0;
+    return on;
+}
+
 struct SpecCtl {
     int dmax = 1, ngk = 0, depth = 1, probe = 0;
     bool adapt = false, agree = true;
@@ -203,9 +209,9 @@ struct LookupCtl {
         if (n < MIN + 1 || na < MIN + (own ? 0 : 1)) return 0;
         int best = 0;
         for (int i = ix.head[LookupIndex::hash(h(n - 4), h(n - 3), h(n - 2), h(n - 1))]; i >= MIN - 1 && best < CAP; i = ix.prev[i]) {
-            if (!own && i == na - 1) continue;   // nothing after it
+            if (!own && (i == na - 1 || a[i + 1] < 0)) continue;   // nothing after it
             int q = 0;
-            while (q < CAP && q <= i && q < n && a[i - q] == h(n - 1 - q)) ++q;
+            while (q < CAP && q <= i && q < n && (own || a[i - q] >= 0) && a[i - q] == h(n - 1 - q)) ++q;
             if (q > best) { best = q; at = i + 1; }
         }
         if (best < MIN) { at = -1; return 0; }
@@ -311,7 +317,7 @@ struct LookupTrail {
         int at = -1, a2 = -1, cc = 0;
         c = 0;
         check(h, n);
-        bool ow = true, near = false;
+        bool ow = true;
         len = LookupCtl::find_ix(ic, true, h, n, t, 1, cc, at);
         if (!ia.tok.empty() && (tie || len < LookupCtl::CAP)) {
             const int l2 = LookupCtl::find_ix(ia, false, h, n, t, 1, cc, a2);
@@ -327,7 +333,7 @@ struct LookupTrail {
                 if (q >= lmin && (q > best || (q == best && std::abs(i - w) < std::abs(bi - w)))) { best = q; bi = i; }
             }
             if (best && best >= len && a[bi + 1] >= 0) {
-                near = true; ow = bown; at = bi + 1; len = LookupCtl::CAP;
+                ow = bown; at = bi + 1; len = LookupCtl::CAP;
                 if (sub && !told) learn(a, h, n, at, best);
                 told = true;
                 ++n_near;
