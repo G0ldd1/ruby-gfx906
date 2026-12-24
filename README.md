@@ -348,11 +348,7 @@ If Ruby saves you time or money, you can [support it on Ko-fi](https://ko-fi.com
 
 ## Credits
 
-Thanks to everyone whose work is in 2.2.2: Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for Muse Glimmer,
-[@randomdreft](https://github.com/randomdreft) for chat resume after images, [@tolylee](https://github.com/tolylee) for Clef-2,
-[@aberthondeleo](https://github.com/aberthondeleo) for the Qwen4 kernels and build work, [@AIndoria](https://github.com/AIndoria) for Inkling,
-[@urani-dev](https://github.com/urani-dev) for the row-split docs, and [@iskyun](https://github.com/iskyun) for the row-split reports.
-The [changelog](CHANGELOG.md) credits each change, and those of earlier releases.
+Thanks to everyone who has contributed. The [changelog](CHANGELOG.md) credits each change.
 
 Ruby vendors [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) for CPU-side code: the GGUF reader,
 tokenizer, chat templates, sampler and image encoder ([details](third_party/README.md)). The GPU kernels are Ruby's
