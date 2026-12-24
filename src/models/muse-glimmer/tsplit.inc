@@ -268,11 +268,22 @@ private:
     std::thread th_;   // last: starts after the members above exist
 };
 
-// what rank 0 owns. Destroyed in reverse: the worker (joined) first, then rank 1, then the comm
+// what rank 0 owns. Destroyed cleanly: stop worker, drain & destroy peer on card 1, drain card 0, then free comm
 struct GlTsGroup {
     GlTsComm comm;
     std::unique_ptr<Glimmer> peer;
     std::unique_ptr<GlTsWorker> worker;
     bool inside = false;   // a fanned-out call is running: its inner calls (prefill -> pass ..) stay local
     GlTsGroup(int a, int b) : comm(a, b) {}
+    ~GlTsGroup() {
+        worker.reset();
+        int prev = -1;
+        (void) hipGetDevice(&prev);
+        (void) hipSetDevice(comm.dev[1]);
+        (void) hipDeviceSynchronize();
+        peer.reset();
+        (void) hipSetDevice(comm.dev[0]);
+        (void) hipDeviceSynchronize();
+        if (prev >= 0 && prev != comm.dev[0]) (void) hipSetDevice(prev);
+    }
 };
