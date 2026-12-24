@@ -839,9 +839,12 @@ bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int
 int mv_mmq_cols(const DevMat & W) {
     static const int env = getenv("G9_MMQ_NC") ? atoi(getenv("G9_MMQ_NC")) : 16;   // measured: 16 > 8 > 32 > 64 (Inkling UD prefill)
     const V4Layout & L = W.L;
-    if (L.row || !W.quant() || L.rem != 0 || g_generic) return 0;
     static const bool iq4 = !getenv("G9_MMQ_IQ4") || atoi(getenv("G9_MMQ_IQ4")) != 0;   // 0: IQ4_XS experts on the items matvec
     static const bool iq3 = !getenv("G9_MMQ_IQ3") || atoi(getenv("G9_MMQ_IQ3")) != 0;   // 0: IQ3_XXS / IQ3_S experts on the items matvec
+    // a partial superblock: k_mmqk_items' one-block tail of a two-block K-quant (Q6_K, IQ3_XXS, IQ3_S; e.g. Inkling K = 2304 / 768)
+    const bool tail1 = L.rem == 1 && !L.r11 && g_mmq_k &&
+                       (L.type == GGML_TYPE_Q6_K || (iq3 && (L.type == GGML_TYPE_IQ3_XXS || L.type == GGML_TYPE_IQ3_S)));
+    if (L.row || !W.quant() || (L.rem != 0 && !tail1) || g_generic) return 0;
     const bool kq = L.type == GGML_TYPE_Q4_K || L.type == GGML_TYPE_Q5_K || L.type == GGML_TYPE_Q6_K || (iq4 && L.type == GGML_TYPE_IQ4_XS) ||
                     (iq3 && (L.type == GGML_TYPE_IQ3_XXS || L.type == GGML_TYPE_IQ3_S));
     if (L.type != GGML_TYPE_NVFP4 && L.type != GGML_TYPE_Q8_0 && !(kq && g_mmq_k)) return 0;
@@ -857,7 +860,7 @@ static void launch_mmqk(const DevMat & W, int nc, const int2 * it, int n, const 
     static const int kq_env = getenv("G9_MMQ_KQ") ? atoi(getenv("G9_MMQ_KQ")) : 0;
     const int tk = tune_get(TUNE_MMQ_K, L.type, L.N, L.K);
     if constexpr (!R11 && (T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K))
-    if ((tk >= 0 ? tk : kq_env) == 1) {   // k_mmq_kq: 128-row tiles, 256 threads
+    if ((tk >= 0 ? tk : kq_env) == 1 && L.rem == 0) {   // k_mmq_kq: 128-row tiles, 256 threads (no partial superblock)
         for (int i0 = 0; i0 < n; i0 += 65535) {
             const dim3 grid((unsigned) (L.n_rg + 1) / 2, (unsigned) std::min(65535, n - i0)), blk(64, KQ_NW);
 #define G9_KA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.n_rg, (int) L.nsb_full, L.rg_bytes
@@ -871,7 +874,7 @@ static void launch_mmqk(const DevMat & W, int nc, const int2 * it, int n, const 
     }
     for (int i0 = 0; i0 < n; i0 += 65535) {   // grid y <= 65535
         const dim3 grid((unsigned) L.n_rg, (unsigned) std::min(65535, n - i0));
-#define G9_MA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes
+#define G9_MA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes, L.rem
         // G9_MMQK_TB (K-quants, NC 8 / 16): the activation words of TB tokens loaded behind one wait (default 4; 1: one
         // a token). Qwen4 35B pp ABBA vs 1: 512 +4.4 %, 1024 +3.5 %, 4K +2.8 %, 16K +1.2 %, 32K +1.6 %; bit-identical
         static const int tb = getenv("G9_MMQK_TB") ? atoi(getenv("G9_MMQK_TB")) : 4;
