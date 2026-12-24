@@ -29,7 +29,7 @@
 OpenAI-compatible server, an Anthropic endpoint and [Ruby-Harness](harness/README.md) for terminal use.
 
 On one MI50 32 GB at 150 W, Qwen4-35B-A3B writes chat text at **172 tok/s**, code at **233 tok/s** and edits at
-**349 tok/s** with MTP. In the 2.2.0 tests it read a 512-token prompt at **1,727 tok/s**.<!-- 222-speed:prefill --> Qwen3.5 9B wrote at **105 tok/s** and 4B at **163 tok/s** without MTP.
+**349 tok/s** with MTP, and at **139 tok/s** without it. Through the server it read a 512-token prompt at **1,434 tok/s**. Qwen3.5 9B wrote at **105 tok/s** and 4B at **163 tok/s** without MTP.
 [2.2.2 measurements](bench/2.2.2.md) · [2.2.0 measurements](bench/2.2.0.md) · [What's new in 2.2.2](#new-in-222) · [Changes and credits](CHANGELOG.md)
 
 Ruby runs GGUF models on gfx906 with its own GPU kernels: native-quant matvecs, int8 prefill GEMMs, fused Gated
@@ -193,7 +193,9 @@ Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the engine,
 </picture>
 
 - **Faster Qwen4 kernels by default.** Qwen4-35B-A3B UD-Q4_K_XL and UD-Q5_K_XL on one card now use the decode kernels that were optional before,
-  all from pull requests by [@aberthondeleo](https://github.com/aberthondeleo). `-e G9_FAST=0` goes back to the 2.2.1 defaults. [What it covers](docs/env.md#faster-qwen4-kernels)<!-- 222-speed:readme -->
+  all from pull requests by [@aberthondeleo](https://github.com/aberthondeleo). `-e G9_FAST=0` goes back to the 2.2.1 defaults. [What it covers](docs/env.md#faster-qwen4-kernels)
+  With MTP at depth 4, one chat at a time, Q4_K_XL went from 224 to 257 tok/s over six tasks (+15 %) and Q5_K_XL from 188 to 208 (+11 %).
+  Without MTP, Q4_K_XL went from 129 to 139 tok/s (+8 %). Prompt reading is about the same as in 2.2.1.
 - **New model: [Muse Glimmer 1.5 30B](docs/muse-glimmer.md).** Text chat and tool calls on one MI50, or across two with a tensor split. Still images need the
   optional projector, which runs on the CPU. A DFlash-2 drafter is optional. One request runs at a time and the rest queue.
 - **Qwen4 chats resume after a picture.** With chat resume on, a slot that had read an image stopped keeping text chats until a restart.
