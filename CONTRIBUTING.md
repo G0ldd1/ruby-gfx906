@@ -28,6 +28,28 @@ chunks after it, and a short prompt never reaches the second.
 
 One change a commit, with the measured effect in the message.
 
+## Contributors
+
+Thank you to everyone whose work is in Ruby.
+
+**Code and docs:** [@aberthondeleo](https://github.com/aberthondeleo),
+Abe Indoria ([@AIndoria](https://github.com/AIndoria)),
+Bryan Smith ([@brabsmit](https://github.com/brabsmit)),
+[@glock2how](https://github.com/glock2how),
+[@randomdreft](https://github.com/randomdreft),
+[@tolylee](https://github.com/tolylee) and
+[@urani-dev](https://github.com/urani-dev).
+
+**Bug reports, fixes and testing:** [@aCarr0t](https://github.com/aCarr0t),
+[@andyelka-creator](https://github.com/andyelka-creator),
+[@iskyun](https://github.com/iskyun),
+[@kamuiun-source](https://github.com/kamuiun-source),
+[@Nequrim](https://github.com/Nequrim),
+[@TFas](https://github.com/TFas) and
+[@wlatic](https://github.com/wlatic).
+
+The [changelog](CHANGELOG.md) credits each change.
+
 ## Licence
 
 Contributions are accepted under the repository's [MIT licence](LICENSE).
