@@ -98,7 +98,7 @@ def main():
         sys.exit("run it through gpuq --gpus 0,1")
     out = card.new_out("split-cancel")
     bad, notes, data = [], [], {}
-    args = ["--ctx", max(32768, a.tokens + 8192), "--slots", "1", "--mtp", "auto", "--alias", "card"]
+    args = ["--ctx", max(32768, a.tokens + 8192), "--slots", "1", "--mtp", "1", "--mtp-file", "none", "--alias", "card"]
     first, second = long_text(1, a.tokens) + ASK, long_text(2, a.tokens) + ASK
     try:
         for name, b, env in (("old", old, {"G9_TSPLIT_CANCEL": 0}), ("new", build, {"G9_TSPLIT_CANCEL": 1}), ("fresh", build, {"G9_TSPLIT_CANCEL": 1})):
