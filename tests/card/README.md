@@ -1,7 +1,7 @@
 # Card tests
 
-Correctness tests for work that comes after 2.2.2. They need one graphics card and run through gpuq; none of them submits a job, and none
-reports a speed. **None has run on a card yet.** Each has `--dry-run`, writes `SUMMARY.txt` and `result.json`, and exits 0 PASS, 1 FAIL,
+Correctness tests for work that comes after 2.2.2. They need one graphics card and run through gpuq; none of them submits a job, and only
+`lookup_copy.py` reports a speed. **None has run on a card yet.** Each has `--dry-run`, writes `SUMMARY.txt` and `result.json`, and exits 0 PASS, 1 FAIL,
 3 INCOMPLETE.
 
 | Script | What it answers | Tree it needs |
@@ -9,6 +9,7 @@ reports a speed. **None has run on a card yet.** Each has `--dry-run`, writes `S
 | `qualify.py FEATURE --quant Q` | one kernel switch off against on: logits, replies with MTP, two chats, tools, memory, and which kernels really ran | a build with that switch: r27 (PR 66), r25 (PR 69), penalty (PR 64), q6exact (PR 76), fast (`G9_FAST`), or all of them (combined). `quant` runs the 2.2.2 switches on the other five files: a short check, the full one only on UD-IQ3_XXS |
 | `api_tools_live.py` | the four APIs, cancelling, cache isolation, tool calls, the ruby tools and Codex on a live server | this branch or later |
 | `spec_observe.py` | tokens drafted, accepted, rejected and emitted per MTP cycle | any |
+| `lookup_copy.py --quant Q` | copying after an edit (`G9_LOOKUP_TRAIL`) off against on: the same text for an edit, a rename, `grep -n`, a patch, a picture and two chats, then the speed of the four files | this branch or later |
 | `launch_args_safety.py --lib FILE` | whether launch arguments in card memory change text, leak or hang | any, plus the library |
 
 `qualify.py --part soak` runs `do/soak.py` with the switch on. One soak per quant on the combined build stands for all features only when
