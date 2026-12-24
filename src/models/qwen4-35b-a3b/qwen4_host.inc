@@ -561,7 +561,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
     const int PNP = c.ple_ngram - 1;
     const std::vector<int64_t> ptok0(ptok_.end() - std::min<size_t>(ptok_.size(), (size_t) std::max(PNP, 0)), ptok_.end());
     std::vector<float> pbuf[2];
-    int pnext = -1;
+    int pnext = -1, plen = 0;   // the prepared chunk: its first token and its length
     auto prep_rows = [&, toks](int s0, int n0, std::vector<float> & dst) {
         std::vector<int64_t> all((size_t) PNP + n0);
         for (int j = 0; j < PNP + n0; ++j) {
@@ -579,14 +579,14 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
         if (ci) pf_yield(false);
         P = (n - s + nch - ci - 1) / (nch - ci);
         if (ppipe) {
-            const bool ready = pnext == s;
+            const bool ready = pnext == s && plen == P;
             if (pth.joinable()) pth.join();
             ple_pre_ = ready ? pbuf[ci & 1].data() : nullptr;
             if (s + P < n) {
                 const int s1 = s + P, P1 = (n - s1 + nch - ci - 2) / (nch - ci - 1);
                 std::vector<float> & dst = pbuf[(ci + 1) & 1];
                 pth = std::thread([&prep_rows, &dst, s1, P1] { prep_rows(s1, P1, dst); });
-                pnext = s1;
+                pnext = s1; plen = P1;
             }
         }
         go_far();
