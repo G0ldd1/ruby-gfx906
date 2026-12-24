@@ -61,6 +61,7 @@
 #include "spec_ctl.h"
 #include "read_order.h"
 #include "lookup_lines.h"
+#include "pipe_groups.h"
 #include "dfl_ctl.h"
 #include "../src/models/qwen4-35b-a3b/dflash2.h"
 #include <hip/hip_runtime.h>
@@ -414,6 +415,12 @@ public:
                                  VerifyBatch::max_rows, mtp_d_);
             else fprintf(stderr, "g9-server: writer budget requested (G9_MTP_BUDGET=1) but off: %s\n", why.c_str());
         }
+        if (const char * v = getenv("G9_PIPE_MTP"); v && atoi(v) == 1) {
+            const bool piped = !getenv("G9_SPLIT_PIPE") || atoi(getenv("G9_SPLIT_PIPE")) != 0;
+            pipe_mtp_ = sched_ && piped && mtp_d_ > 0 && n_slots >= 2 && m_->enable_pipe_verify();
+            fprintf(stderr, pipe_mtp_ ? "g9-server: MTP with two groups in flight on (G9_PIPE_MTP=1): 2 to 8 writers\n"
+                                      : "g9-server: G9_PIPE_MTP=1 but off: it needs Qwen4 on a layer split, MTP, 2 or more slots, device KV and the slot scheduler\n");
+        }
         const int nv = std::max(1, 4 / n_slots);   // checkpoints a slot kept in VRAM (~160 MB each); the rest go to host RAM
         for (int s = 0; s < n_slots; ++s) {        // each slot's state buffers keep their addresses, so a store per slot
             m_->use_slot(s);
@@ -569,6 +576,7 @@ public:
 
 private:
     bool budget_ = false;
+    bool pipe_mtp_ = false;                       // G9_PIPE_MTP: two groups in flight with drafts (layer split)
     struct Slot {
         g9cache::Scope scope;
         std::vector<int32_t> cur;                 // the tokens the slot's state holds (its n_past)
@@ -1315,7 +1323,8 @@ private:
     };
 
     using Proposals = std::array<Proposal, VerifyBatch::max_slots>;
-    void propose_group(const std::vector<int> &active, Proposals &result) {
+    // cap > 0 (pipe_mtp): at most that many drafts for each writer. 0: the writers share VerifyBatch's rows
+    void propose_group(const std::vector<int> &active, Proposals &result, int cap = 0) {
         Qwen35 &m = *m_;
         constexpr int N = VerifyBatch::max_slots;
         const int n = (int)active.size(), width = m.h_width(), k = mtp_gap > 0 ? 2 : 1;
@@ -1326,7 +1335,7 @@ private:
         float scores[2*N];
         bool more[N]{};
         std::array<int,N> limit{};
-        limit.fill(VerifyBatch::max_drafts);
+        limit.fill(cap ? cap : VerifyBatch::max_drafts);
         static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
         for (int i = 0; i < n; ++i) {
             Slot &s = S_[active[i]];
@@ -1384,9 +1393,11 @@ private:
                     more[i]=!p.ng && d+1 < limit[i] && d+1 < s.ctl.mtp_depth() && (k==1 || scores[off]-scores[off+1]>=mtp_gap);
                 }
             }
+            if (!d && cap)
+                for (int i=0; i<n; ++i) if (auto &p = result[i]; p.ng) p.ng = p.depth = std::min(p.ng, cap);
             // Each lane has a pending row and at least one proposal. Reserve
             // any spare target columns for lanes likely to accept an extra token.
-            if (!d) {
+            if (!d && !cap) {
                 limit.fill(1);
                 for (int left = VerifyBatch::max_rows - 2*n; left > 0; --left) {
                     int best = -1;
@@ -1447,6 +1458,55 @@ private:
             settle(l.slot, d, p.depth, p.md0, p.ng, l.first, &keep[i]);
         }
         m.commit_verify(keep.data());
+    }
+
+    // G9_PIPE_MTP, layer split: every active writer must be able to take part, else the round is the usual one. A tool grammar
+    // is settle's business (as in mtp_pair); penalties and images stay on the usual rounds
+    bool pipe_writers(const std::vector<int> & act, size_t drafting) const {
+        if (!pipe_mtp_ || in_chunk_ || act.size() != drafting || act.size() < 2 || act.size() > 2 * (size_t) PIPE_LANES) return false;
+        for (int s : act) {
+            const Slot & S = S_[s];
+            if (S.job->r.sp.penalties() || !S.job->r.imgs.empty() || S.keep_pairs || !S.ctl.mtp_first() || S.pt.empty() || !pipe_room(S)) return false;
+        }
+        return true;
+    }
+    bool pipe_room(const Slot & S) const { return S.cur.size() + PIPE_DRAFTS + 2 < (size_t) n_ctx_; }
+    // two groups of writers in flight, each with its own drafts (core/pipe_groups.h; Qwen35::pipe_far / pipe_home): while the
+    // far card checks one group's drafts, the home card finishes the other's and drafts again for it. A group's settle is the
+    // paired pass's (settle, commit_col), so the replies are plain decoding's. Up to G9_PIPE_STEPS / 2 checks a group a call (a
+    // check keeps about two tokens), fewer when a request waits for a slot, a reply has ended (the groups are made anew without
+    // it) or one nears the end of its context. Both groups are finished before it returns.
+    void pipe_mtp(const std::vector<int> & act) {
+        Qwen35 & m = *m_;
+        static const int nmax = std::max(1, (getenv("G9_PIPE_STEPS") ? atoi(getenv("G9_PIPE_STEPS")) : 16) / 2);
+        stash();
+        for (int s : act) if (S_[s].pt.size() > Qwen35::NMAX) feed_pairs(s, Qwen35::NMAX);
+        std::vector<int> grp[2];
+        pipe_split(act, grp);
+        Proposals prop[2];
+        PipeRows rows[2];
+        int n[2] = {0, 0};
+        bool stop = false;
+        pipe_groups(
+            [&](int g) {   // the group's drafts
+                { std::lock_guard<std::mutex> lk(qm_); stop = stop || !q_.empty(); }
+                for (int s : grp[g]) stop = stop || S_[s].done || !pipe_room(S_[s]);
+                if (stop || n[g]++ >= nmax) return false;
+                propose_group(grp[g], prop[g], pipe_drafts((int) grp[g].size()));
+                rows[g].lay((int) grp[g].size(), [&](int i) { return prop[g][i].depth; }, [&](int i, int k) { return prop[g][i].drafts[k]; },
+                            [&](int i) { return S_[grp[g][i]].y; });
+                return true;
+            },
+            [&](int g) { m.pipe_far(g, grp[g].data(), rows[g].lanes, rows[g].toks.data(), rows[g].width); },
+            [&](int g) { m.pipe_home(g); },
+            [&](int g) {
+                for (int i = 0; i < rows[g].lanes; ++i) {
+                    const Proposal & p = prop[g][i];
+                    const std::vector<int32_t> d(p.drafts.begin(), p.drafts.begin() + p.depth);
+                    settle(grp[g][i], d, p.depth, p.md0, p.ng, rows[g].first(i));
+                }
+                stash();   // the other group's rows come into the same buffer next
+            });
     }
 
     // pairs still in the model's h rows to their slot's own buffer: before any model call for another slot
@@ -1618,7 +1678,7 @@ private:
 
     // what the decoding slots act do next, mt of them able to use MTP: one batched plain step, MTP cycles in turn, or (2
     // slots) one MTP cycle together, by the measured tokens a ms of each
-    enum Round { PLAIN, TURNS, PAIR, RAGGED };
+    enum Round { PLAIN, TURNS, PAIR, RAGGED, PIPED };
     Round next_round(const std::vector<int> & act, const std::vector<int> & mt) {
         if (mt.empty()) return PLAIN;
         if (act.size() == 1) return TURNS;
@@ -1668,12 +1728,17 @@ private:
             const size_t n1 = held();
             if (n1 > n0) mean(pl_ms_[h][B], ms * B / (n1 - n0), ++pl_n_[h][B]);   // a layer split's call runs several steps
         };
-        const Round what = budget_writers(act, mt.size()) ? RAGGED : next_round(act, mt);
+        const Round what = budget_writers(act, mt.size()) ? RAGGED : pipe_writers(act, mt.size()) ? PIPED : next_round(act, mt);
         sw_.begin();
         if (what == RAGGED) {
             run(act, [&] {
                 try { budget_round(act); }
                 catch (...) { m_->discard_verify(); throw; }
+            });
+        } else if (what == PIPED) {
+            run(act, [&] {
+                try { pipe_mtp(act); }
+                catch (...) { m_->pipe_drop(); throw; }
             });
         } else if (what == PLAIN) plain(act);
         else if (what == PAIR) {
@@ -1706,7 +1771,7 @@ private:
             }
             if (!pl.empty()) plain(pl);
         }
-        sw_.end([&] { return "decode round of " + std::to_string(act.size()) + " slots, " + (what == PLAIN ? "plain" : what == PAIR ? "MTP together" : what == RAGGED ? "ragged" : "MTP in turns") +
+        sw_.end([&] { return "decode round of " + std::to_string(act.size()) + " slots, " + (what == PLAIN ? "plain" : what == PAIR ? "MTP together" : what == RAGGED ? "ragged" : what == PIPED ? "MTP in two groups" : "MTP in turns") +
                              ", reader " + (h ? "busy" : "idle"); });
         for (int s : act) if (S_[s].job && S_[s].done) finish(s);
     }

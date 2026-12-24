@@ -160,6 +160,10 @@ set_target_properties(g9-fast-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_B
 add_executable(g9-read-order-test EXCLUDE_FROM_ALL tests/read-order.cpp)
 target_include_directories(g9-read-order-test PRIVATE src/core)
 set_target_properties(g9-read-order-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# CPU only: the order of the work and the rows of two groups in flight with MTP drafts (src/core/pipe_groups.h)
+add_executable(g9-pipe-test EXCLUDE_FROM_ALL tests/pipe-groups.cpp)
+target_include_directories(g9-pipe-test PRIVATE src/core)
+set_target_properties(g9-pipe-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 # Image identity regression on the device and host checkpoint stores.
 add_executable(g9-ckpt-image-test EXCLUDE_FROM_ALL tools/g9-ckpt-image-test.cpp)
 target_link_libraries(g9-ckpt-image-test PRIVATE g9core)
