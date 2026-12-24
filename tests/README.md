@@ -1,6 +1,6 @@
 # Release gate
 
-`tests/release.sh IMAGE [--prev IMAGE] [--quick]` decides whether an image can ship. Run it through gpuq (on both GPUs: the split layer needs two):
+`tests/release.sh IMAGE [--prev IMAGE] [--quick]` decides whether an image can ship. It needs both GPUs for the split layer. `gpuq` below is my own GPU job queue: leave out everything up to `--` and run the rest directly:
 
     gpuq add -n gate --gpus 0,1 -- tests/release.sh ruby:2.2.2-rc --prev ghcr.io/g0ldd1/ruby-gfx906:2.2.1
 

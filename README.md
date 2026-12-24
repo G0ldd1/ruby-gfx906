@@ -194,6 +194,8 @@ Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the engine,
   <img alt="Ruby 2.2.2 key takeaways. A Qwen4 chat after a picture reuses 10,073 of 10,074 tokens, up from 0. The memory estimate for six slots on two 32 GB cards falls from 41.0 to 30.9 GB a card. A slot is free 0.81 s after a disconnect; before it was still busy at 20 s. Clef-2 takes 128 fields, up from 64." src="assets/v222-key-light.svg" width="100%">
 </picture>
 
+- **Faster Qwen4 kernels by default.** Qwen4-35B-A3B UD-Q4_K_XL and UD-Q5_K_XL on one card now use the decode kernels that were optional before,
+  all from pull requests by [@aberthondeleo](https://github.com/aberthondeleo). `-e G9_FAST=0` goes back to the 2.2.1 defaults. [What it covers](docs/env.md#faster-qwen4-kernels)<!-- 222-speed:readme -->
 - **New model: [Muse Glimmer 1.5 30B](docs/muse-glimmer.md).** Text chat and tool calls on one MI50, or across two with a tensor split. Still images need the
   optional projector, which runs on the CPU. A DFlash-2 drafter is optional. One request runs at a time and the rest queue.
 - **Qwen4 chats resume after a picture.** With chat resume on, a slot that had read an image stopped keeping text chats until a restart.
@@ -207,7 +209,7 @@ Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the engine,
 - **`ruby serve`** checks the API key before it reads a request and refuses bodies over 100 MiB.
 - **Ruby-Harness** shows the whole command before it asks you to approve it.
 
-[Before and after, with settings](bench/2.2.2.md) · [Optional kernels, all changes and credits](CHANGELOG.md#222)
+[Before and after, with settings](bench/2.2.2.md) · [All changes and credits](CHANGELOG.md#222) · [Known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24)
 
 ## New in 2.2.1
 
@@ -220,9 +222,9 @@ Adding or removing a picture now keeps the shared text in the cache. In a 5,269-
 | Add a picture | 5,315 | 46 |
 | Remove it | 5,316 | 48 |
 
-Tool calls and structured replies preserve small exponents and long integer IDs. Inkling gets new decode kernels. Qwen4 adds optional kernels and a [six-task server benchmark](bench/bench6.py). The Qwen4 defaults stay the same.
+Tool calls and structured replies preserve small exponents and long integer IDs. Inkling gets new decode kernels. Qwen4 gets optional kernels, on by default since 2.2.2, and a [six-task server benchmark](bench/bench6.py).
 
-[Changes, limitations and credits](CHANGELOG.md#221) · [Qwen4 settings](docs/env.md#optional-qwen4-kernels)
+[Changes, limitations and credits](CHANGELOG.md#221) · [Qwen4 settings](docs/env.md#faster-qwen4-kernels)
 
 ## New in 2.2.0
 
@@ -239,7 +241,6 @@ Tool calls and structured replies preserve small exponents and long integer IDs.
 - **Eight slots on one card.** [Qwen3.5 9B and 4B](models/qwen3.5/README.md) each completed 48 requests from
   eight workers with the same replies as one worker. Tested on a 32 GB MI50 limited to 16 GiB, at 8,192 tokens per slot.
 - **Two cards.** On a Qwen4 row split, other slots can now make progress between chunks of a long prompt.
-
 - **[Flint 40B](models/flint/README.md)** runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
 - **[Clef-2](models/clef-2/README.md)** scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
 
