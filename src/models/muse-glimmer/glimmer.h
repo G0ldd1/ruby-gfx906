@@ -6,8 +6,10 @@
 // the same attention kernel, so a forward_n column's logits are decode()'s bit for bit (g9-gen --check-n).
 //
 // KV cache, f16 [row][n_head_kv][128]: a global (NoPE) layer keeps every position (row = position); the sliding-window
-// layers keep a window of n_swa + max(prefill_chunk, NMAX) rows that slides (swa_base(): the position of row 0) when a pass
-// would run past its end. A rewind (set_n_past) is possible down to min_rewind().
+// layers a ring of W = n_swa - 1 + max(prefill_chunk, NMAX) rows, position p in row p % W (nothing is ever moved). The ring
+// holds the last W positions a pass wrote (swa_base(): the oldest of them), committed or not, so a rewind (set_n_past) is
+// possible down to min_rewind(): W - n_swa + 1 tokens (the prefill chunk) below the furthest position once it has wrapped.
+// Further back: state_regions() / set_restored(), a copy of the rings taken at that length (g9-server's checkpoints).
 //
 // Hooks for DFlash2 (phase 2) and vision (phase 3):
 //   - set_tap_layers: the residual stream entering the listed layers (llama.cpp's t_layer_inp[il], what dflash2 reads
@@ -38,6 +40,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "ckpt.h"
 #include "config.h"
 #include "gguf_file.h"
 #include "model.h"
@@ -73,6 +76,7 @@ public:
     int n_past() const { return n_past_; }
     int pchunk() const { return pm_; }
     hipStream_t stream() const { return st_; }
+    hipStream_t peer_stream() const;                  // rank 1's stream (null when not tensor-split)
     bool tsplit() const { return comm_ != nullptr; }
     int home_device() const { return dev_; }          // rank 0's card: the logits, taps and lm head live here
     Gemm * gemm_ptr() { return gemm_.get(); }         // rank 0's prefill GEMM (on stream()); a drafter on this card may share it
@@ -83,7 +87,16 @@ public:
     // the longest prefix <= want this state can go back to without throwing: want itself when want >= min_rewind() (or 0),
     // else 0 (reset: the sliding-window rows of shorter prefixes are gone). A server's prefix reuse calls set_n_past on it.
     int rewind_floor(int want) const { return want <= 0 ? 0 : want >= min_rewind() ? want : 0; }
-    int swa_base() const { return sbase_; }
+    int swa_base() const { return sbase_; }   // the oldest position the sliding-window rings hold
+    int swa_rows() const { return W_; }
+
+    // ---- checkpoints (ckpt.h) of a state at n_past(): what a rewind below min_rewind() cannot rebuild
+    // state_regions(rank): the sliding-window rings on card `rank` (0: home; 1: peer, empty when not tensor-split).
+    // seq_regions(rank, n): rows [0, n) of the global layers on card `rank` (ConvArchive, whole-conversation resume).
+    // set_restored(n): called after the regions of a checkpoint / archive at n tokens are copied back to the cards.
+    std::vector<StateRegion> state_regions(int rank = 0) const;
+    std::vector<StateRegion> seq_regions(int rank, int n) const;
+    void set_restored(int n);
 
     // ---- decode: one token at n_past; returns its device logits (home card; n_vocab floats), n_past + 1
     const float * decode(int32_t token);
@@ -148,7 +161,7 @@ private:
     // k_gl_w4 (gl_w4.h: gl_w4_mv, one launch for up to 4 Q4_K matrices on the same q8_1 rows) for this Q4_K product of nt columns
     bool use_w4(const DevMat & W, int nt) const { return w4min_ > 0 && nt >= w4min_ && gl_w4_ok(W); }
     void tap(int il, int nt);
-    void swa_slide(int p0, int nt);           // before a pass: keep its window in the SWA buffers
+    void swa_ring(int p0, int nt);            // before a pass: ring_ for its rows and sbase_ for what remains valid
     const DevMat & M(int il, const char * n) const;
     const float * V(int il, const char * n) const;
 
@@ -167,10 +180,9 @@ private:
     GlTsComm * comm_ = nullptr;
     int rank_ = 0, dev_ = 0;
 
-    // KV: per layer K, V; SWA layers W_ rows from sbase_
+    // KV: per layer K, V; SWA layers a ring of W_ rows (row = pos % W_), positions >= sbase_ valid
     std::vector<DevBuf> kc_, vc_;
-    DevBuf slide_;                            // the shift's scratch
-    int W_ = 0, sbase_ = 0;
+    int W_ = 0, sbase_ = 0, ring_ = 0;        // ring_: gl_row's wrap base for the running pass
     int64_t kvrow_ = 0;                       // halves a KV row (n_head_kv * head_dim)
 
     // pass buffers, T_ rows

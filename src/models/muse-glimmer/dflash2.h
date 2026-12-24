@@ -261,6 +261,10 @@ struct DFlash2Ctx {
     int lo = 0, hi = 0;
     void reset() { lo = hi = 0; }
     int n_past() const { return hi; }
+    // a copy of the state (checkpoints): the ring and these bounds
+    struct Bounds { int lo, hi; };
+    Bounds bounds() const { return {lo, hi}; }
+    void set_bounds(const Bounds & b) { lo = b.lo; hi = b.hi; }
     static size_t bytes() { return (size_t) dfl2::NL * dfl2::NKV * 2 * dfl2::CAP * dfl2::HD * 2; }
 };
 
