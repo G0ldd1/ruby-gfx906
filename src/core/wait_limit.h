@@ -29,8 +29,9 @@ static __device__ __forceinline__ void wait_ge(T * p, T want, int site) {
         if (now - t0 <= lim) continue;
         if (atomicCAS(&g9_wait_dev.claim, 0u, 1u) == 0u) {   // the first one reports; plain stores: no PCIe atomics needed
             WaitRec * r = g9_wait_dev.rec;
-            // gridDim.x would add HIP's 256 hidden argument bytes to every launch of the kernel. The packet has it: threads / block size
-            const auto * pkt = (const unsigned *) __builtin_amdgcn_dispatch_ptr();
+            // gridDim.x would add HIP's 256 hidden argument bytes to every launch of the kernel. The packet has it: threads / block size.
+            // volatile: the packet is in host memory, and the compiler must not move this read (1.3 us) to before the loop
+            const auto * pkt = (const volatile unsigned *) __builtin_amdgcn_dispatch_ptr();
             r->site = site; r->block = blockIdx.x; r->blocks = pkt[3] / (pkt[1] & 0xffffu); r->have = have; r->want = want;
             __hip_atomic_store(&r->stuck, 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         }
