@@ -449,6 +449,8 @@ private:
     const DevMat * q4_qkvz_mat(int il);                          // its checks + tune entry: the merged qkv+z matrix, or null
     void ple_prep(const int32_t * toks, int n);                  // host: the n-gram windows (ple_all_); ple_apply gathers
     void ple_gather();                                           // host: hash + gather of ple_all_ -> pemb_ (overlaps layer 0)
+    void ple_rows(const int64_t * all, int n, float * dst) const;   // host: the n-gram rows of n tokens (all: NP predecessors first)
+    const float * ple_pre_ = nullptr;                            // G9_PLE_PIPE: this chunk's rows, gathered during the chunk before
     struct PleAhead { std::thread t; std::atomic<int> at{0}; std::atomic<bool> stop{false}; std::vector<int64_t> all; ~PleAhead() { stop = true; if (t.joinable()) t.join(); } };
     bool ple_ahead(const int32_t * toks, int n, PleAhead & a);   // prefill: a host thread asks for the pages of the whole prompt's rows; false: off
     const PleAhead * pla_ = nullptr;                             // the running prefill call's (calls nest: a prompt read between two chunks of another)
