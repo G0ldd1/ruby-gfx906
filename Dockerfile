@@ -42,6 +42,8 @@ COPY CMakeLists.txt ./
 COPY third_party third_party
 COPY src src
 COPY tools tools
+# CMakeLists.txt declares g9-fast-test unconditionally, so configuring needs its source
+COPY tests/fast-test.cpp tests/
 RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
       -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm -DRUBY_PORTABLE=${RUBY_PORTABLE} -DG9_GLIMMER_TESTS=OFF \

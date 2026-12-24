@@ -5,6 +5,7 @@
 !third_party
 !src
 !tools
+!tests/fast-test.cpp
 !tune
 !docker/entrypoint.sh
 !harness
