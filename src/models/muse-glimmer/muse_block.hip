@@ -440,15 +440,27 @@ static std::string b_rope_fact(const MuseConfig & c, int layer, const std::strin
            ",rope_theta_base=" + b_num(base) + ",position=absolute";
 }
 
-static void b_launch_sync(hipStream_t st, const char * what) {
+// PERF-5 candidate B. b_wait is the conditional half of b_launch_sync: it does exactly what the call it replaces did,
+// or nothing, and it adds no error check of its own. That matters more than it looks: hipGetLastError() clears the
+// error state, so an extra check in a helper would consume a failure that a later site is today the one to report,
+// and would move where an error surfaces. b_launch_sync keeps its own check in the same order as today - refused
+// launch first, then the wait - so with wait=true the two helpers run the same calls, in the same order, as the code
+// they replace. With wait=false the only difference is the absent hipStreamSynchronize.
+static void b_wait(hipStream_t st, const char * what, bool wait) {
+    if (wait)
+        b_ck(hipStreamSynchronize(st), what);
+}
+
+static void b_launch_sync(hipStream_t st, const char * what, bool wait = true) {
     b_ck(hipGetLastError(), what);
-    b_ck(hipStreamSynchronize(st), what);
+    b_wait(st, what, wait);
 }
 
 void muse_block_head(const MuseBlockCtx & bc, const DevBuf & block_in, DevBuf & normed, DevBuf & q, DevBuf & k,
                      DevBuf & v, DevBuf & gate, MuseStageReporter * rep) {
     b_validate(bc);
     if (!rep) throw std::runtime_error("muse-block: no stage reporter");
+    const bool w = bc.stage_waits;   // false only on a generation route whose reporter reads nothing back
     const MuseConfig & c = *bc.c;
     const int T = bc.T, E = c.n_embd;
     const int QD = c.q_dim(), KVD = c.kv_dim();
@@ -458,7 +470,7 @@ void muse_block_head(const MuseBlockCtx & bc, const DevBuf & block_in, DevBuf & 
     const float * an = need_vec(*bc.w, bc.layer, "attn_norm.weight");
     normed.alloc((size_t) T * E * 4);
     k_b_rmsnorm_w<<<T, 256, 0, st>>>(block_in.as<float>(), an, normed.as<float>(), E, c.eps);
-    b_launch_sync(st, "attn_norm launch");
+    b_launch_sync(st, "attn_norm launch", w);
     rep->stage(muse_blk_stage_name(bc, "attn_norm"), "RMS_NORM", bc.layer, { E, T, 1, 1 },
                b_block_in(bc) + "," + bn(bc.layer, "attn_norm.weight") + ",eps=" + b_num(c.eps) + ",weighted=once",
                normed.as<float>(), (long long) T * E);
@@ -474,7 +486,7 @@ void muse_block_head(const MuseBlockCtx & bc, const DevBuf & block_in, DevBuf & 
     for (auto & p : proj) {
         p.dst->alloc((size_t) T * p.n * 4);
         bc.gemm->run(need_mat(*bc.w, bc.layer, p.tail), normed.as<float>(), E, p.dst->as<float>(), p.n, T);
-        b_ck(hipStreamSynchronize(st), "projection");
+        b_wait(st, "projection", w);
         rep->stage(muse_blk_stage_name(bc, p.stage), "MULMAT", bc.layer, { p.n, T, 1, 1 },
                    b_in(bc, "attn_norm") + "," + bn(bc.layer, p.tail), p.dst->as<float>(), (long long) T * p.n);
     }
@@ -484,6 +496,7 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
                      const DevBuf & gate, const DevBuf & residual_in, DevBuf & l_out, MuseStageReporter * rep) {
     b_validate(bc);
     if (!rep) throw std::runtime_error("muse-block: no stage reporter");
+    const bool w = bc.stage_waits;   // false only on a generation route whose reporter reads nothing back
     const MuseConfig & c = *bc.c;
     const int T = bc.T, E = c.n_embd;
     const int QD = c.q_dim(), KVD = c.kv_dim();
@@ -508,14 +521,14 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     kn.alloc((size_t) T * KVD * 4);
     if (muse_qk_norm_launch(q.as<float>(), qnw, qn.as<float>(), T * NH, c.eps, st) != 0)
         throw std::runtime_error("muse-block: the QK-norm kernel refused to launch for Q");
-    b_ck(hipStreamSynchronize(st), "Qcur_normed");
+    b_wait(st, "Qcur_normed", w);
     rep->stage(muse_blk_stage_name(bc, "Qcur_normed"), "RMS_NORM", bc.layer, { HD, (int64_t) T * NH, 1, 1 },
                b_in(bc, "Qcur") + "," + bn(bc.layer, "attn_q_norm.weight") + ",eps=" + b_num(c.eps) +
                    ",row=head_dim=128,weighted=once",
                qn.as<float>(), (long long) T * QD);
     if (muse_qk_norm_launch(k.as<float>(), knw, kn.as<float>(), T * NKV, c.eps, st) != 0)
         throw std::runtime_error("muse-block: the QK-norm kernel refused to launch for K");
-    b_ck(hipStreamSynchronize(st), "Kcur_normed");
+    b_wait(st, "Kcur_normed", w);
     rep->stage(muse_blk_stage_name(bc, "Kcur_normed"), "RMS_NORM", bc.layer, { HD, (int64_t) T * NKV, 1, 1 },
                b_in(bc, "Kcur") + "," + bn(bc.layer, "attn_k_norm.weight") + ",eps=" + b_num(c.eps) +
                    ",row=head_dim=128,weighted=once,k-weight-is-ones-at-conversion=yes",
@@ -552,13 +565,13 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
         const int64_t qp = (int64_t) T * NH * (nrot / 2);
         k_b_rope<<<(unsigned) ((qp + 255) / 256), 256, 0, st>>>(qn.as<float>(), qr.as<float>(), pos_dev, NH, HD,
                                                                nrot, base, halves, qp);
-        b_launch_sync(st, "Qcur_rope launch");
+        b_launch_sync(st, "Qcur_rope launch", w);
         rep->stage(muse_blk_stage_name(bc, "Qcur_rope"), "ROPE", bc.layer, { HD, (int64_t) T * NH, 1, 1 },
                    b_in(bc, "Qcur_normed") + "," + rope_fact, qr.as<float>(), (long long) T * QD);
         const int64_t kp = (int64_t) T * NKV * (nrot / 2);
         k_b_rope<<<(unsigned) ((kp + 255) / 256), 256, 0, st>>>(kn.as<float>(), kr.as<float>(), pos_dev, NKV, HD,
                                                                nrot, base, halves, kp);
-        b_launch_sync(st, "Kcur_rope launch");
+        b_launch_sync(st, "Kcur_rope launch", w);
         rep->stage(muse_blk_stage_name(bc, "Kcur_rope"), "ROPE", bc.layer, { HD, (int64_t) T * NKV, 1, 1 },
                    b_in(bc, "Kcur_normed") + "," + rope_fact, kr.as<float>(), (long long) T * KVD);
         q_rope = qr.as<float>();
@@ -617,7 +630,7 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     const bool swa_layer = (size_t) bc.layer < c.is_swa.size() && c.is_swa[bc.layer];
     bc.gemm->attn(q_rope, kc_r, vc_r, gate.as<float>(), ao.as<float>(), T, bc.pbase, NH, NKV,
                   HD, 1.0f / sqrtf((float) HD), (swa_layer && c.n_swa > 0) ? c.n_swa : 0);
-    b_ck(hipStreamSynchronize(st), "attention");
+    b_wait(st, "attention", w);
     // The op token ATTENTION is a LOCAL diagnostic label, not a member of the accepted operation
     // vocabulary: this engine runs no flash-attention kernel, so claiming FLASH_ATTN_EXT would describe a
     // kernel that does not exist here. One row covers the reference's attn_out, attn_gate_sig and
@@ -636,7 +649,7 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     DevBuf cur, pan, ffn_inp;
     cur.alloc((size_t) T * E * 4);
     bc.gemm->run(need_mat(*bc.w, bc.layer, "attn_output.weight"), ao.as<float>(), QD, cur.as<float>(), E, T);
-    b_ck(hipStreamSynchronize(st), "attn_output");
+    b_wait(st, "attn_output", w);
     rep->stage(muse_blk_stage_name(bc, "attn_o_proj"), "MULMAT", bc.layer, { E, T, 1, 1 },
                b_in(bc, "attn_gated") + "," + bn(bc.layer, "attn_output.weight"), cur.as<float>(), (long long) T * E);
 
@@ -646,7 +659,7 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     const float * apn = need_vec(*bc.w, bc.layer, "post_attention_norm.weight");
     pan.alloc((size_t) T * E * 4);
     k_b_rmsnorm_w<<<T, 256, 0, st>>>(cur.as<float>(), apn, pan.as<float>(), E, c.post_eps);
-    b_launch_sync(st, "post_attention_norm launch");
+    b_launch_sync(st, "post_attention_norm launch", w);
     rep->stage(muse_blk_stage_name(bc, "attn_post_norm"), "RMS_NORM", bc.layer, { E, T, 1, 1 },
                b_in(bc, "attn_o_proj") + "," + bn(bc.layer, "post_attention_norm.weight") + ",eps=" + b_num(c.post_eps) +
                    ",eps-is-reference-constant-not-metadata=yes,weighted=once",
@@ -655,7 +668,7 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     ffn_inp.alloc((size_t) T * E * 4);
     k_b_add<<<b_grid((int64_t) T * E), 256, 0, st>>>(pan.as<float>(), residual_in.as<float>(), ffn_inp.as<float>(),
                                                      (int64_t) T * E);
-    b_launch_sync(st, "ffn_inp launch");
+    b_launch_sync(st, "ffn_inp launch", w);
     rep->stage(muse_blk_stage_name(bc, "ffn_inp"), "ADD", bc.layer, { E, T, 1, 1 }, b_in(bc, "attn_post_norm") + "," + b_block_in(bc), ffn_inp.as<float>(),
                (long long) T * E);
 
@@ -664,27 +677,27 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     fn.alloc((size_t) T * E * 4);
     k_b_rmsnorm_w<<<T, 256, 0, st>>>(ffn_inp.as<float>(), need_vec(*bc.w, bc.layer, "ffn_norm.weight"),
                                      fn.as<float>(), E, c.eps);
-    b_launch_sync(st, "ffn_norm launch");
+    b_launch_sync(st, "ffn_norm launch", w);
     rep->stage(muse_blk_stage_name(bc, "ffn_norm"), "RMS_NORM", bc.layer, { E, T, 1, 1 },
                b_in(bc, "ffn_inp") + "," + bn(bc.layer, "ffn_norm.weight") + ",eps=" + b_num(c.eps) + ",weighted=once",
                fn.as<float>(), (long long) T * E);
 
     fu.alloc((size_t) T * FF * 4);
     bc.gemm->run(need_mat(*bc.w, bc.layer, "ffn_up.weight"), fn.as<float>(), E, fu.as<float>(), FF, T);
-    b_ck(hipStreamSynchronize(st), "ffn_up");
+    b_wait(st, "ffn_up", w);
     rep->stage(muse_blk_stage_name(bc, "ffn_up"), "MULMAT", bc.layer, { FF, T, 1, 1 }, b_in(bc, "ffn_norm") + "," + bn(bc.layer, "ffn_up.weight"),
                fu.as<float>(), (long long) T * FF);
 
     fg.alloc((size_t) T * FF * 4);
     bc.gemm->run(need_mat(*bc.w, bc.layer, "ffn_gate.weight"), fn.as<float>(), E, fg.as<float>(), FF, T);
-    b_ck(hipStreamSynchronize(st), "ffn_gate");
+    b_wait(st, "ffn_gate", w);
     rep->stage(muse_blk_stage_name(bc, "ffn_gate"), "MULMAT", bc.layer, { FF, T, 1, 1 }, b_in(bc, "ffn_norm") + "," + bn(bc.layer, "ffn_gate.weight"),
                fg.as<float>(), (long long) T * FF);
 
     fsw.alloc((size_t) T * FF * 4);
     k_b_silu_mul<<<b_grid((int64_t) T * FF), 256, 0, st>>>(fg.as<float>(), fu.as<float>(), fsw.as<float>(),
                                                            (int64_t) T * FF);
-    b_launch_sync(st, "ffn_swiglu launch");
+    b_launch_sync(st, "ffn_swiglu launch", w);
     rep->stage(muse_blk_stage_name(bc, "ffn_swiglu"), "SWIGLU", bc.layer, { FF, T, 1, 1 },
                b_in(bc, "ffn_gate") + "," + b_in(bc, "ffn_up") +
                    ",form=silu(gate)*up,silu=x/(1+exp(-x))(vec.h:1090),operand=gate-activated"
@@ -693,7 +706,7 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
 
     cur.alloc((size_t) T * E * 4);
     bc.gemm->run(need_mat(*bc.w, bc.layer, "ffn_down.weight"), fsw.as<float>(), FF, cur.as<float>(), E, T);
-    b_ck(hipStreamSynchronize(st), "ffn_down");
+    b_wait(st, "ffn_down", w);
     // The reference names this tensor ffn_out at the cb() site (muse-glimmer.cpp:151) because build_ffn
     // returns the down-projection result; the row keeps the weight-derived name this ladder uses for
     // MULMAT rows and states the reference's name in the free-text column so the join needs no guessing.
@@ -704,7 +717,7 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     const float * fpn = need_vec(*bc.w, bc.layer, "post_ffw_norm.weight");
     pfn.alloc((size_t) T * E * 4);
     k_b_rmsnorm_w<<<T, 256, 0, st>>>(cur.as<float>(), fpn, pfn.as<float>(), E, c.post_eps);
-    b_launch_sync(st, "post_ffw_norm launch");
+    b_launch_sync(st, "post_ffw_norm launch", w);
     rep->stage(muse_blk_stage_name(bc, "ffn_post_norm"), "RMS_NORM", bc.layer, { E, T, 1, 1 },
                b_in(bc, "ffn_down") + "," + bn(bc.layer, "post_ffw_norm.weight") + ",eps=" + b_num(c.post_eps) +
                    ",eps-is-reference-constant-not-metadata=yes,weighted=once",
@@ -713,7 +726,7 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     l_out.alloc((size_t) T * E * 4);
     k_b_add<<<b_grid((int64_t) T * E), 256, 0, st>>>(pfn.as<float>(), ffn_inp.as<float>(), l_out.as<float>(),
                                                      (int64_t) T * E);
-    b_launch_sync(st, "l_out launch");
+    b_launch_sync(st, "l_out launch", w);
     rep->stage(muse_blk_stage_name(bc, "l_out"), "ADD", bc.layer, { E, T, 1, 1 }, b_in(bc, "ffn_post_norm") + "," + b_in(bc, "ffn_inp"), l_out.as<float>(),
                (long long) T * E);
 

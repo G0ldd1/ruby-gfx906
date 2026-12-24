@@ -193,6 +193,26 @@ struct MuseBlockCtx {
     // published sliding rule. Full-attention blocks are untouched by either form. Appended last so every
     // construction of this struct that exists today keeps compiling and keeps its behavior.
     int seq_cap = 0;
+
+    // Whether a stage of this block waits for the device before the stage is handed to the reporter
+    // (G9_MUSE_NOWAIT=1, PERF-5 candidate B; default true = today). It is a ROUTE property, set by the caller that
+    // knows what its reporter does with the row: a reporter that writes comparison files reads the array, so the wait
+    // is load bearing there, and a reporter that discards every row does not read it, leaving the wait to buy only a
+    // place where an asynchronous failure surfaces and a stage attribution for it. A caller that leaves this true -
+    // which is every construction that exists today, and every diagnostic and scoring route - runs the code that runs
+    // now, wait for wait.
+    //
+    // What this cannot change: the nine b_launch_sync sites go on checking hipGetLastError whatever this flag says,
+    // because that check is in the helper and is not gated. What it does change, and the whole cost of the flag:
+    // hipStreamSynchronize is also where an error from an already-queued kernel is returned, so on a run that skips
+    // the 17 stage waits, a kernel that fails during execution is reported at the next wait that survives - on the
+    // generation route, the step's own "cached step complete" sync, which this diff leaves alone. Later report, same
+    // error, one less stage of attribution; that is the trade being measured, not a hidden hazard.
+    //
+    // Two waits are not stage-feeding and are not gated: the position upload waits on a copy out of the caller's HOST
+    // buffer (same-stream ordering does not cover a host source), and the K/V pack is the last checkpoint before the
+    // attention GEMMs read the packed rows.
+    bool stage_waits = true;
 };
 
 // The one place a block's stage row names itself: `name`, plus `-<layer>` when the batch is part of a chain, plus

@@ -1567,6 +1567,7 @@ struct MuseModel::Impl {
     std::string pattern, device_line;
     bool mv_opt = false;               // G9_MUSE_MV=1 read per handle: this handle's decode phases may take mv.h's matvecs
     bool head_full = false;            // G9_MUSE_FULL_HEAD=1 read per handle: a generation run's prefill head projects every row
+    bool stage_waits = true;           // G9_MUSE_NOWAIT=1 read per handle: false asks the generation route to skip stage waits
 };
 
 MuseModel::MuseModel(const std::string & model_path) : impl_(new Impl) {
@@ -1640,6 +1641,16 @@ MuseModel::MuseModel(const std::string & model_path) : impl_(new Impl) {
                 head_env);
     if (mv_env && !I.mv_opt)
         fprintf(stderr, "muse: G9_MUSE_MV=%s is not 1: the decode column keeps the slot path\n", mv_env);
+    // G9_MUSE_NOWAIT=1 asks this handle's GENERATION route not to wait for the device between one stage's kernel and
+    // the next (PERF-5 candidate B). It reaches the two block loops below and nowhere else, because those are the only
+    // loops whose reporter reads nothing back from the device; every diagnostic and scoring route keeps stage_waits
+    // true and so keeps every wait. Read once per handle like the switch above, and a value that is not "1" says so.
+    const char * wait_env = getenv("G9_MUSE_NOWAIT");
+    I.stage_waits = !(wait_env && !strcmp(wait_env, "1"));
+    if (wait_env && !I.stage_waits)
+        fprintf(stderr, "muse: G9_MUSE_NOWAIT=1: per-stage waits are skipped on the generation route only; every "
+                        "diagnostic and scoring run still waits at every stage. A kernel that fails during execution "
+                        "is then reported at a later stage than the one that failed it.\n");
 }
 
 MuseModel::~MuseModel() = default;   // the members release themselves, in the order documented on Impl
@@ -1829,6 +1840,9 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
         bc.in_name = hid_name;
         bc.kv = &kv;
         bc.seq_cap = req.seq_cap;
+        // G9_MUSE_NOWAIT=1 applies here and in the cached-step loop below, and nowhere else: this loop's reporter is
+        // `quiet`, whose stage() throws the row away, so no read of the device is waiting on that row.
+        bc.stage_waits = I.stage_waits;
         DevBuf * out = &chain[flip];
         if (layer == 0) {
             muse_block_tail(bc, q, k, v, g, *hid, *out, &quiet);
@@ -1948,6 +1962,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
             bc.in_name = dhid_name;
             bc.kv = &kv;
             bc.seq_cap = req.seq_cap;
+            bc.stage_waits = I.stage_waits;   // same route, same discarded rows: see the prefill loop's note
             DevBuf dn, dq, dk, dv, dg;
             DevBuf * out = &dchain[dflip];
             muse_block_head(bc, *dhid, dn, dq, dk, dv, dg, &quiet);
