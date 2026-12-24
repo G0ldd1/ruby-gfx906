@@ -10,14 +10,14 @@
 ## Chat benchmarks
 
 [Ruby 2.2.0 measurements](../bench/2.2.0.md) cover five models, including quality checks for Inkling.
-The table below links to the original llama.cpp comparisons and the separate Qwen3.5 tests.
+The table below is Ruby 2.2.2 against upstream llama.cpp at 150 W. The pages it links to have older measurements, with their dates.
 
 | Model | Decode, Ruby vs llama.cpp | Folder |
 |---|--:|---|
-| Qwen3.5 9B and 4B (IQ4_XS) | 104.5 and 162.5 tok/s, plain decode at 150 W | [qwen3.5](qwen3.5/README.md) |
-| Qwen4-35B-A3B (UD-Q4_K_XL; 7 quants on its page) | 127.2 vs 59.9 tok/s (2.12×); 160.9 with MTP (2.68×) | [qwen4-35b-a3b](qwen4-35b-a3b) |
-| Qwen3.8-27B (UD-IQ3_XXS) | 38.9 vs 30.3 tok/s (1.28×); 57.6 with MTP (1.90×) | [qwen3.8-27b](qwen3.8-27b) |
-| Inkling 2 Mini (UD-Q4_K_XL) | 84.1 vs 28.1 tok/s (2.99×) | [inkling-2-mini](inkling-2-mini) |
+| Qwen3.5 9B and 4B (IQ4_XS) | 104 vs 85.8 tok/s (1.2×) and 164 vs 115 tok/s (1.4×) | [qwen3.5](qwen3.5/README.md) |
+| Qwen4-35B-A3B (UD-Q4_K_XL; 7 quants on its page) | 139 vs 69.4 tok/s (2.0×); 257 with MTP (3.7×) | [qwen4-35b-a3b](qwen4-35b-a3b) |
+| Qwen3.8-27B (UD-IQ3_XXS) | 36.7 vs 18.9 tok/s (1.9×); 58.8 with MTP (3.1×) | [qwen3.8-27b](qwen3.8-27b) |
+| Inkling 2 Mini (UD-Q4_K_XL) | 92.4 vs 42.2 tok/s (2.2×) | [inkling-2-mini](inkling-2-mini) |
 
 [`kld.sh`](kld.sh) is the quality gate for any file; each folder's `bench.sh` runs its speed comparison. The
 benchmark results are in [bench/](../bench/README.md). Model files are not in this repository: each folder links to where
