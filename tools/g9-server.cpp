@@ -896,8 +896,27 @@ private:
             }
             if (a < e) feed_text(a, e);
         };
-        const int sys_cut = j.r.imgs.empty() ? (j.r.sys_end ? j.r.sys_end : j.r.tool_prefix) : 0;
-        if (edit_checkpoint || sys_cut > (int) L)
+        // the tool prompt's own checkpoint (tool_prefix): taken while the range is read in its usual chunks, so the reply keeps every
+        // bit. A range short enough for decode steps is simply cut there, which changes nothing either.
+        const int tool_cut = j.r.imgs.empty() && !j.r.sys_end && !edit_checkpoint && j.r.tool_prefix > (int) L && j.r.tool_prefix < N - 1 ? j.r.tool_prefix : 0;
+        const bool tool_short = tool_cut && N - 1 - (int) L < m.prefill_min();
+        const int sys_cut = !j.r.imgs.empty() ? 0 : j.r.sys_end ? j.r.sys_end : tool_short ? tool_cut : 0;
+        if (tool_cut && !tool_short && m.can_capture()) {
+            S.ck->drop_after(L);
+            bool host = false;
+            void * room = S.ck->reserve({T.begin(), T.begin() + tool_cut}, st, host);
+            struct Cap {   // a read that stops half-way leaves no checkpoint of a state that was never written
+                Qwen35 & m; CheckpointStore & ck; size_t from; bool on, ok = false;
+                ~Cap() { if (on && !(m.capture_end() && ok)) ck.drop_after(from); }
+            } cap{m, *S.ck, L, room != nullptr};
+            if (room) m.capture_state(tool_cut, room, host);
+            feed((int) L, N - 1);
+            cap.ok = true;
+        }
+        if (tool_cut && !tool_short && m.can_capture()) {
+            m.prepare_checkpoint();
+            S.ck->save(std::vector<int32_t>(T.begin(), T.end() - 1), st);
+        } else if (edit_checkpoint || sys_cut > (int) L)
             S.ck->prefill(T, (int) L, st, feed, [&] { m.prepare_checkpoint(); }, {}, sys_cut, edit_checkpoint);
         else if ((int) L < N - 1) {
             feed((int) L, N - 1);
@@ -3399,7 +3418,7 @@ int main(int argc, char ** argv) {
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
         tool_checkpoint = arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
-                          getenv("G9_TOOL_CHECKPOINT") && std::string(getenv("G9_TOOL_CHECKPOINT")) == "1";
+                          (!getenv("G9_TOOL_CHECKPOINT") || atoi(getenv("G9_TOOL_CHECKPOINT")) != 0);
         small_schema_room = arch == Arch::QWEN35 && !mc.qwen.moe && mc.qwen.n_embd == 2560 && mc.qwen.n_layer == 32;
         // A later image cannot retroactively checkpoint the first text turn. Require an explicit projector.
         vision_prefix = !mmproj.empty() && !sys_checkpoint && !getenv("G9_SYS_CHECKPOINT") && !edit_checkpoint &&

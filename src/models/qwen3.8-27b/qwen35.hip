@@ -1060,6 +1060,16 @@ __global__ void __launch_bounds__(256) k_gdn_pf_pre3(int nt, const block_q8_1 * 
     }
 }
 
+// the conv window after the first n of a chunk's tokens (k_gdn_pf_pre3's `last` block, at another token): capture_state
+__global__ void k_gdn_pf_win(int n, const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin, int KC, float * __restrict__ sout) {
+    const int ch = blockIdx.x * 256 + threadIdx.x;
+    if (ch >= conv_dim) return;
+    for (int i = 0; i < KC - 1; ++i) {
+        const int r = n - (KC - 1) + i;
+        sout[ch * (KC - 1) + i] = r < 0 ? sin[ch * (KC - 1) + KC - 1 + r] : qkv[(int64_t) r * conv_dim + ch];
+    }
+}
+
 // scan: the recurrence of k_gdn_head_n step 4 (same lanes, same order), the state in registers; reads S, writes it back
 template <int SV>
 __global__ void __launch_bounds__(512) k_gdn_pf_scan(int nt, float * __restrict__ S, const float * __restrict__ qs,
@@ -3884,11 +3894,22 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
         static const bool dpp = !getenv("G9_GDN_DPP") || atoi(getenv("G9_GDN_DPP")) != 0;   // 0: __shfl_xor sums
         static const bool sopt = !getenv("G9_GDN_SOPT") || atoi(getenv("G9_GDN_SOPT")) != 0;   // 0: scan_c with k / q in token order in LDS
         float * S0 = ssm_[il].as<float>();
+        // capture_state inside this chunk: the scan in two launches, the state copied out in between (the scan reads and writes S
+        // as floats and takes the tokens one by one, so the split changes no bit)
+        const int full = nt, cut = cap_dst_ && cap_pos_ > n_past_ && cap_pos_ < n_past_ + full ? cap_pos_ - n_past_ : 0;
+        for (int part = cut ? 0 : 1; part < 2; ++part) {
+        const int nt = !cut ? full : part ? full - cut : cut;
+        if (part && cut) {
+            cap_gdn(il, cut, cs + pin * half);
+            qs += (size_t) cut * KD; ks += (size_t) cut * KD; vs += (size_t) cut * HS; gs += (size_t) cut * H * 2; so += (size_t) cut * HS;
+        }
         if (stb == 512) k_gdn_pf_scan_c<128, 512, 16, true><<<dim3(H, 4), 512, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
         else if (stb == 256 && dpp && sopt) k_gdn_pf_scan_c<128, 256, 8, true, false, 0, true><<<dim3(H, 8), 256, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
         else if (stb == 256 && dpp) k_gdn_pf_scan_c<128, 256, 8, true><<<dim3(H, 8), 256, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
         else if (stb == 256) k_gdn_pf_scan_c<128, 256, 8, false><<<dim3(H, 8), 256, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
         else k_gdn_pf_scan<128><<<H, 512, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, isq);
+        }
+        so -= (size_t) cut * HS;
         k_gdn_pf_post<128><<<dim3(H, nt), 128, 0, st_>>>(so, z_.as<float>(), Vv(L(il, "ssm_norm.weight")), gn_.as<float>(),
             (block_q8_1 *) q8b_.p, H, c.eps);
     } else {
@@ -3901,6 +3922,29 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
     }
     if (pout == pin) G9_CK(hipMemcpyAsync(cs + pin * half, cs + (pin ^ 1) * half, half * 4, hipMemcpyDeviceToDevice, st_));
     out_gdn_f(il, nt);
+}
+
+// ---- capture_state: the recurrent state after pos tokens, taken while a longer range is read. The range is read in the same chunks
+// as without it, so no logit changes (a checkpoint made by ending a chunk at pos moves the last bits of what follows).
+bool Qwen35::can_capture() const { return !c_.qwen4 && !split_ && !ts_ && !comm_ && pm_ > 0 && !getenv("G9_GDN_PF_OLD"); }
+
+size_t Qwen35::cap_off(int il) const {   // layer il's bytes in state_regions()' order (il n_layer: hpend_)
+    size_t o = 0;
+    for (int i = 0; i < il; ++i) if (c_.is_recr[i]) o += ssm_[i].n + conv_[i].n;
+    return o;
+}
+
+void Qwen35::cap_copy(size_t off, const void * src, size_t bytes) {
+    G9_CK(hipMemcpyAsync(cap_dst_ + off, src, bytes, cap_host_ ? hipMemcpyDeviceToHost : hipMemcpyDeviceToDevice, st_));
+}
+
+// layer il after n of the chunk's tokens: S as the first part of the scan left it, and the conv window in the half those tokens select
+void Qwen35::cap_gdn(int il, int n, const float * sin) {
+    const size_t half = (size_t) c_.conv_dim() * (c_.ssm_conv - 1), off = cap_off(il);
+    cap_copy(off, ssm_[il].p, ssm_[il].n);
+    if (cap_win_.n < half * 4) cap_win_.alloc(half * 4);
+    k_gdn_pf_win<<<(c_.conv_dim() + 255) / 256, 256, 0, st_>>>(n, qkv_.as<float>(), c_.conv_dim(), sin, c_.ssm_conv, cap_win_.as<float>());
+    cap_copy(off + ssm_[il].n + (size_t) (cap_pos_ & 1) * half * 4, cap_win_.p, half * 4);
 }
 
 // prefill(): let g9-server run other slots' steps here. Between layers the chunk's live values are the residual, the FFN
@@ -3995,6 +4039,11 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
     for (int s = 0, ci = 0; s < n; s += P, ++ci) {
         if (ci) pf_yield(false);
         P = (n - s + nch - ci - 1) / (nch - ci);
+        if (cap_dst_ && cap_pos_ == n_past_) {   // capture_state on a chunk's edge: the state as it is
+            size_t o = 0;
+            for (const StateRegion & r : state_regions()) { cap_copy(o, r.dev, r.bytes); o += r.bytes; }
+            cap_done_ = true;
+        }
         go_far();
         gemm_->begin();   // weights of the next matmul dequantise while this one runs
         for (int i = 0; i < P; ++i) embed_row(f_, *emb_, toks[s + i], hrow_.data() + (size_t) i * E);
@@ -4028,6 +4077,10 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
             if (P > 1) G9_CK(hipMemcpyAsync(hcat_.as<float>() + E, hbuf_.p, (size_t) (P - 1) * E * 4, hipMemcpyDeviceToDevice, st_));
             G9_CK(hipMemcpyAsync(hpend_.p, hbuf_.as<float>() + (size_t) (P - 1) * E, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
             mtp_fill(hcat_.as<float>(), toks + s, P, n_past_);
+        }
+        if (cap_dst_ && cap_pos_ > n_past_ && cap_pos_ < n_past_ + P) {   // the layers took theirs; the hidden row the MTP head pairs next
+            cap_copy(cap_off(c.n_layer), hbuf_.as<float>() + (size_t) (cap_pos_ - n_past_ - 1) * E, (size_t) E * 4);
+            cap_done_ = true;
         }
         n_past_ += P;
         if (chunk_done) chunk_done();

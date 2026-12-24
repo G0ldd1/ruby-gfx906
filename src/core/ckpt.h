@@ -30,6 +30,10 @@ public:
     // through refresh, host spill and eviction. A checkpoint is the same one only if prefix and ident both match.
     void save(const std::vector<int32_t> & prefix, hipStream_t s, const std::string & ident = {}, bool before_tail = false);
 
+    // room for the state after `prefix`, which the caller writes itself (Qwen35::capture_state): its bytes in the regions' order, on
+    // the card or (host) in pinned RAM. Null: no room. The caller drops it (drop_after) if it could not write it.
+    void * reserve(const std::vector<int32_t> & prefix, hipStream_t s, bool & host);
+
     // --edit-checkpoint: feed tokens [from, size - 1) with a second checkpoint before the prompt's editable end, for clients
     // that edit the last message. The caller feeds the last token separately for the next logits. Checkpoints past `from`
     // are dropped first: the KV rows from there on are rewritten, and a snapshot taken over rows fed in other chunks would no
@@ -88,6 +92,7 @@ private:
     void say(int what, const char * text);   // a log line, once a store and reason (audit 12-16: these were silent)
     std::vector<void *> free_host_;          // G9_CKPT_KEEP_PINNED: pinned buffers of dropped checkpoints, kept for reuse
     unsigned said_ = 0;
+    bool hold_ = false;   // reserve(): save() without the copy
     void * take_host(const Item * older_than = nullptr);
     void copy_out(void * dst, hipMemcpyKind k, hipStream_t s);
     void copy_in(const void * src, hipMemcpyKind k, hipStream_t s);
