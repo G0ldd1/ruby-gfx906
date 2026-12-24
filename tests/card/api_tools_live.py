@@ -160,7 +160,7 @@ def cache_isolation(c):
     pad = " ".join("Item %d is stored on shelf %d." % (i, i * 7 % 31) for i in range(150))
     def turn(msgs):
         r = json.loads(c.ok("/v1/chat/completions", {"model": "ruby", "max_tokens": 40, "temperature": 0, "messages": msgs, "chat_template_kwargs": {"enable_thinking": False}}))
-        return r["choices"][0]["message"]["content"], (r["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+        return r["choices"][0]["message"]["content"], (r.get("timings") or {}).get("cache_n", 0)      # usage names them only with X-Ruby-Session
     words = ("heron", "walnut")
     def chat(word):
         m = [{"role": "user", "content": "%s The code word of this chat is %s. Reply with OK." % (pad, word)}]
@@ -185,12 +185,18 @@ def smoke_modules(c):
     if "ws" in names and not ws.is_file():
         names.remove("ws")
         skipped = ["ws (no %s)" % ws.name]
+    if "compact" in names and "G9_RESPONSES_COMPACT=1 has no effect" in c.s.text():
+        names.remove("compact")
+        skipped.append("compact (this build has no OpenSSL)")
+    bad = []
     for n in names:
         p = subprocess.run([sys.executable, "-B", str(c.tree / "tests/api81_smoke.py"), "--features", n, str(c.s.port)], env={**os.environ, "RUBY_API_KEY": c.key},
                            capture_output=True, text=True, timeout=300)
-        need(p.returncode == 0, "%s: %s" % (n, (p.stderr or p.stdout).strip()[-300:]))
+        if p.returncode:
+            bad.append("%s: %s" % (n, (p.stderr or p.stdout).strip()[-300:]))
+    need(not bad, "; ".join(bad))
     if skipped:
-        raise NotRun("smoke module " + skipped[0])
+        raise NotRun("smoke module " + ", ".join(skipped))
 
 
 @check
