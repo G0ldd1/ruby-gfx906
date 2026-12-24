@@ -1133,7 +1133,9 @@ static __device__ __forceinline__ float row16_sum(float v) {
 // columns y * TB / 16 .. + TB / 16 of head h with k_gdn_pf_scan's lanes and sum order. k, q, v, g come in chunks of TC
 // tokens through LDS, the next chunk loaded into registers while this one runs (the one-step register prefetch left
 // a global load's latency in every step of the serial loop)
-template <int SV, int TB, int TC, bool DPP, bool Verify = false, int Columns = 0>   // Verify: one chunk, no state write
+// Opt: a lane's RPL k / q values sit together in LDS (row stride KP = RPL + 4: two b128 reads, no bank conflicts) and
+// expf(g) is taken once a token by its staging thread. The same values and the same sums, so the same bits.
+template <int SV, int TB, int TC, bool DPP, bool Verify = false, int Columns = 0, bool Opt = false>   // Verify: one chunk, no state write
 __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict__ S, const float * __restrict__ qs,
         const float * __restrict__ ks, const float * __restrict__ vs, const float * __restrict__ gs, float * __restrict__ so,
         int Hk, int H, float scale, bool save = true) {   // save false: S stays (a draft check; k_gdn_commit advances it)
@@ -1148,7 +1150,10 @@ __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict
     using Idx = std::conditional_t<Verify, int, int64_t>;
     constexpr int LPC = 16, RPL = SV / LPC, CPP = TB / LPC, NKQ = TC * SV / TB;
     static_assert(TC * SV % TB == 0 && TC * CPP <= TB && 2 * TC <= TB && LPC == 16, "scan_c staging");
-    __shared__ float lk[TC][SV], lq[TC][SV], lv[TC][CPP], lg[TC][2];
+    static_assert(!Opt || !Verify, "scan_c Opt: the prompt path only");
+    constexpr int KP = Opt ? RPL + 4 : RPL, KW = Opt ? LPC * KP : SV;
+    __shared__ __attribute__((aligned(16))) float lk[TC][KW], lq[TC][KW];
+    __shared__ float lv[TC][CPP], lg[TC][2];
     const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, lc = t % LPC, cb = blockIdx.y * CPP, col = cb + t / LPC;
     float m[RPL];
     {
@@ -1172,17 +1177,20 @@ __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict
     for (int c0 = 0; c0 < (Verify ? TC : nt); c0 += TC) {
         if constexpr (!Verify) __syncthreads();   // the previous chunk's LDS reads are done
 #pragma unroll
-        for (int u = 0; u < NKQ; ++u) { const int i = t + TB * u; lk[i / SV][i % SV] = rk[u]; lq[i / SV][i % SV] = rq[u]; }
+        for (int u = 0; u < NKQ; ++u) {
+            const int i = t + TB * u, e = i % SV, pos = Opt ? (e % LPC) * KP + e / LPC : e;   // e = r LPC + lc
+            lk[i / SV][pos] = rk[u]; lq[i / SV][pos] = rq[u];
+        }
         if (t < rows * CPP) lv[t / CPP][t % CPP] = rv;
-        if (t < 2 * rows) lg[t / 2][t % 2] = rg;
+        if (t < 2 * rows) lg[t / 2][t % 2] = Opt && t % 2 == 0 ? expf(rg) : rg;
         __syncthreads();
         if (!Verify && c0 + TC < nt) fetch(c0 + TC);
         const int n = Verify ? nt : min(TC, nt - c0);
         for (int tt = 0; tt < n; ++tt) {
             float k[RPL], q[RPL];
 #pragma unroll
-            for (int r = 0; r < RPL; ++r) { k[r] = lk[tt][r * LPC + lc]; q[r] = lq[tt][r * LPC + lc]; }
-            const float v = lv[tt][t / LPC], eg = expf(lg[tt][0]), be = lg[tt][1];
+            for (int r = 0; r < RPL; ++r) { k[r] = lk[tt][Opt ? lc * KP + r : r * LPC + lc]; q[r] = lq[tt][Opt ? lc * KP + r : r * LPC + lc]; }
+            const float v = lv[tt][t / LPC], eg = Opt ? lg[tt][0] : expf(lg[tt][0]), be = lg[tt][1];
             float kv = 0.0f;
 #pragma unroll
             for (int r = 0; r < RPL; ++r) kv += m[r] * k[r];
@@ -3856,8 +3864,10 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
         static const int stb = getenv("G9_GDN_SCAN") ? atoi(getenv("G9_GDN_SCAN")) : 256;   // 0: one block a head
         const float isq = 1.0f / sqrtf((float) SV);
         static const bool dpp = !getenv("G9_GDN_DPP") || atoi(getenv("G9_GDN_DPP")) != 0;   // 0: __shfl_xor sums
+        static const bool sopt = !getenv("G9_GDN_SOPT") || atoi(getenv("G9_GDN_SOPT")) != 0;   // 0: scan_c with k / q in token order in LDS
         float * S0 = ssm_[il].as<float>();
         if (stb == 512) k_gdn_pf_scan_c<128, 512, 16, true><<<dim3(H, 4), 512, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
+        else if (stb == 256 && dpp && sopt) k_gdn_pf_scan_c<128, 256, 8, true, false, 0, true><<<dim3(H, 8), 256, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
         else if (stb == 256 && dpp) k_gdn_pf_scan_c<128, 256, 8, true><<<dim3(H, 8), 256, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
         else if (stb == 256) k_gdn_pf_scan_c<128, 256, 8, false><<<dim3(H, 8), 256, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
         else k_gdn_pf_scan<128><<<H, 512, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, isq);
