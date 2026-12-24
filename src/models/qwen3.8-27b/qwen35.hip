@@ -4456,17 +4456,15 @@ void Qwen35::ds_init() {
     fprintf(stderr, "qwen35: draft shortlist: signs of %d rows, %.0f MiB of VRAM\n", ds_.V, need / 1048576.0);
 }
 
-// the draft logits of x (its q8_1 in q8_) from the shortlist, into mtplog_: the vocabulary of mtp_vocab in runs of 256 ids, and the
-// runs with the special tokens past it. False: not on
+// the draft logits of x (its q8_1 in q8_) from the shortlist, into mtplog_: ids below 98304 and the special tokens' rows when mtp_vocab is
+// at most that, else the full vocabulary. False: not on
 bool Qwen35::ds_head(const DevMat & Wo, const float * x) {
     ds_n_ = 0;
     if (!ds_.tab.p || !mtp_short || Wo.d != ds_w_) return false;
-    constexpr int RUN = DraftShort::RUN;
-    const int G = ds_.groups(), cut = mtp_vocab > 0 ? std::min(G, (mtp_vocab + RUN - 1) / RUN) : G;
-    const DraftTail t = cut < G && draft_special_on() ? draft_tail(spg_, (int64_t) cut * RUN, ds_.V) : DraftTail();
-    const int t0 = t.r0 / RUN, tail = t.n ? (t.r0 + t.n - 1) / RUN - t0 + 1 : 0;
+    const bool cut = mtp_vocab > 0 && mtp_vocab <= DraftShort::CUT;
+    const DraftTail t = cut && draft_special_on() ? draft_tail(spg_, DraftShort::CUT, ds_.V) : DraftTail();
     dtail_ = DraftTail();
-    mtp_nlog_ = ds_n_ = draft_short(ds_, Wo, x, q8_.p, cut, t0, tail, mtplog_.as<float>(), st_);
+    mtp_nlog_ = ds_n_ = draft_short(ds_, Wo, x, q8_.p, cut, t.r0, t.n, mtplog_.as<float>(), st_);
     return true;
 }
 

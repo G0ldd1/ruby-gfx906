@@ -23,29 +23,29 @@
 using namespace g9;
 
 // draft_short.hip's selection on the host
-static std::vector<int> host_ids(const std::vector<uint32_t> & tab, int V, int K, const std::vector<float> & x, int cut, int t0, int tail) {
+static std::vector<int> host_ids(const std::vector<uint32_t> & tab, int V, int K, const std::vector<float> & x, int groups, int r0, int nr) {
     const int nw = K / 32;
     float m = 0, s = 0;
     for (float v : x) { m = std::max(m, std::fabs(v)); s += v * v; }
-    m = std::min(m, 5.0f * std::sqrt(s / (float) K));
+    m = std::min(m, 3.0f * std::sqrt(s / (float) K));
     std::vector<int> q((size_t) K);
     for (int i = 0; i < K; ++i) q[i] = std::clamp((int) std::rint(x[i] * (7.0f / m)), -8, 7);
     std::vector<int> ids;
-    for (int g = 0; g < cut + tail; ++g) {
-        const int r0 = (g < cut ? g : g - cut + t0) * DraftShort::RUN;
+    for (int g = 0; g < groups; ++g) {
         std::vector<std::pair<float, int>> v;
-        for (int r = r0; r < r0 + DraftShort::RUN; ++r) {
+        for (int r = g * DraftShort::GRP; r < (g + 1) * DraftShort::GRP; ++r) {
             int a = 0;
             for (int w = 0; w < nw; ++w) {
                 const uint32_t b = tab[(size_t) w * V + r];
                 for (int i = 0; i < 32; ++i) a += b >> i & 1 ? q[w * 32 + i] : -q[w * 32 + i];
             }
             float sc; memcpy(&sc, &tab[(size_t) nw * V + r], 4);
-            v.push_back({-sc * (float) a, r});
+            v.push_back({-sc * (float) a, DraftShort::id(V, g, r % DraftShort::GRP)});
         }
         std::partial_sort(v.begin(), v.begin() + DraftShort::KEEP, v.end());
         for (int k = 0; k < DraftShort::KEEP; ++k) ids.push_back(v[k].second);
     }
+    for (int i = 0; i < nr; ++i) ids.push_back(r0 + i);
     return ids;
 }
 
@@ -84,12 +84,12 @@ int main(int argc, char ** argv) {
     const auto to_float = ggml_get_type_traits(t.type)->to_float;
     const size_t rb = ggml_row_size(t.type, K);
     int bad = 0;
-    for (int cut : {V / DraftShort::RUN, std::min(V, 98304) / DraftShort::RUN}) {
-        const int G = V / DraftShort::RUN, tail = cut < G ? 2 : 0, t0 = G - 2;
+    for (bool cut : {false, true}) {
+        const int NV = cut ? DraftShort::CUT : V, nr = cut ? 128 : 0, r0 = V - 320;   // 248000 .. 248127 on Qwen: the special tokens
         double worst = 0; int64_t bits = 0, rows = 0; int lost1 = 0, lost2 = 0, wrong = 0, seen = 0, n = 0;
         for (int tr = 0; tr < trials; ++tr) {
             std::vector<float> x((size_t) K);
-            to_float(f.data(t) + (size_t) (rng() % (cut * DraftShort::RUN)) * rb, x.data(), K);
+            to_float(f.data(t) + (size_t) (rng() % NV) * rb, x.data(), K);
             double e = 0;
             for (float v : x) e += (double) v * v;
             const float r = (float) std::sqrt(e / K);
@@ -97,7 +97,7 @@ int main(int argc, char ** argv) {
             G9_CK(hipMemcpy(dx.p, x.data(), x.size() * 4, hipMemcpyHostToDevice));
             quantize_q8_1(dx.as<float>(), dq.p, K, 1, st);
             mv_q8(W, 0, dq.p, K / 32, df.as<float>(), V, 1, st);
-            n = draft_short(S, W, dx.as<float>(), dq.p, cut, t0, tail, ds.as<float>(), st);
+            n = draft_short(S, W, dx.as<float>(), dq.p, cut, r0, nr, ds.as<float>(), st);
             G9_CK(hipStreamSynchronize(st));
             std::vector<float> full((size_t) V), sh((size_t) n);
             std::vector<int> ids((size_t) n);
@@ -109,7 +109,7 @@ int main(int argc, char ** argv) {
             const double rms = std::sqrt(sq / V);
             int b1 = -1, b2 = -1;
             for (int i = 0; i < V; ++i) {
-                if (i >= cut * DraftShort::RUN && (!tail || i < t0 * DraftShort::RUN)) continue;
+                if (i >= NV && (i < r0 || i >= r0 + nr)) continue;
                 if (b1 < 0 || full[i] > full[b1]) { b2 = b1; b1 = i; } else if (b2 < 0 || full[i] > full[b2]) b2 = i;
             }
             bool h1 = false, h2 = false;
@@ -123,7 +123,7 @@ int main(int argc, char ** argv) {
             }
             lost1 += !h1; lost2 += !h2;
             if (tr < 4) {   // a host rounding of max |x| or the rms may differ in the last bit: count, and allow a few
-                const auto want = host_ids(tab, V, K, x, cut, t0, tail);
+                const auto want = host_ids(tab, V, K, x, NV / DraftShort::GRP, r0, nr);
                 for (int i = 0; i < n; ++i) wrong += want[i] != ids[i];
                 seen += n;
             }
@@ -144,12 +144,12 @@ int main(int argc, char ** argv) {
             return best;
         };
         DevMat C = W;   // the head cut to its first rows, as draft_head
-        C.L.N = (int64_t) cut * DraftShort::RUN; C.L.n_rg = C.L.N / 64; C.L.mat_bytes = L.row ? L.row_bytes * C.L.N : L.rg_bytes * C.L.n_rg; C.L.bytes = C.L.mat_bytes;
+        C.L.N = NV; C.L.n_rg = C.L.N / 64; C.L.mat_bytes = L.row ? L.row_bytes * C.L.N : L.rg_bytes * C.L.n_rg; C.L.bytes = C.L.mat_bytes;
         const double us = timeit([&] { mv_q8(C, 0, dq.p, K / 32, df.as<float>(), C.L.N, 1, st); });
-        const double uss = timeit([&] { (void) draft_short(S, W, dx.as<float>(), dq.p, cut, t0, tail, ds.as<float>(), st); });
+        const double uss = timeit([&] { (void) draft_short(S, W, dx.as<float>(), dq.p, cut, r0, nr, ds.as<float>(), st); });
         printf("%-4s ids %6d: %4d rows kept; exact: largest difference %.1e rms, %lld of %lld not the same bits; rows: %d of %d not the host's; "
                "best lost %d, second lost %d of %d; whole head %.1f us, shortlist %.1f us\n",
-               ok ? "ok" : "FAIL", cut * DraftShort::RUN, n, worst, (long long) bits, (long long) rows, wrong, seen, lost1, lost2, trials, us, uss);
+               ok ? "ok" : "FAIL", NV, n, worst, (long long) bits, (long long) rows, wrong, seen, lost1, lost2, trials, us, uss);
     }
     return bad ? 1 : 0;
 }
