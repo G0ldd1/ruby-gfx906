@@ -2752,7 +2752,10 @@ public:
         std::lock_guard<std::mutex> lk(mu_);   // one sequence at a time: the run holds the card until it ends
         if (dev_) G9_CK(hipSetDevice(dev_));   // an HTTP thread: its current card is 0
         GenOut out;
-        out.n_prompt = N;
+        // A client can leave while this request waits behind the run that holds the card. End it here, before the
+        // prompt is read, so a gone wait takes no card time at all - as the queue on the other paths drops a gone job.
+        if (r.gone && r.gone->load(std::memory_order_relaxed)) { out.finish = "cancelled"; return out; }
+        out.n_prompt = N;   // after that check: a request that read no prompt must publish no prompt tokens
         size_t maxstop = 0;
         for (auto & x : r.stop) maxstop = std::max(maxstop, x.size());
         out.finish = "length";
@@ -2765,6 +2768,10 @@ public:
         // Each token as the run decides to feed it: text and stops here, the same safe-prefix rule InkEngine streams
         // by (no half UTF-8 character, no split stop string), and false to end the loop instead of running the step.
         q.on_token = [&](int32_t y) {
+            // A client that left ends the run here, as Engine and InkEngine end theirs on j.gone(): a whole request's
+            // callback always returns true, so without this a timed-out client's run reads to the end and holds the
+            // one slot - the failure G9_WHOLE_PROBE was added for, which this path never picked up.
+            if (r.gone && r.gone->load(std::memory_order_relaxed)) { out.finish = "cancelled"; gone = true; return false; }
             out.text += tx->piece(y, true);   // the reply as the file's vocabulary writes it, control tokens included
             ++out.n_gen;
             for (auto & s : r.stop) {
