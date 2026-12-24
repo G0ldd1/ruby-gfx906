@@ -1664,6 +1664,7 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     if (c.l_cache != 4) throw std::runtime_error("inkling: short conv of 4 taps only");
     T_ = std::max(1, std::min(o.n_ubatch, o.n_ctx));
     G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
+    mv_set_mmq_k(true);   // K-quant / IQ3 experts through k_mmqk_items in prefill (G9_MMQ_K=0: items matvec)
     w_.load(f, inkling_is_mat,
         [&](const TensorInfo & t) { return t.name == "token_embd.weight"; });
     emb_ = &f.at("token_embd.weight");
