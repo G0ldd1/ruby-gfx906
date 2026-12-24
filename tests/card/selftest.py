@@ -27,6 +27,9 @@ CASES += [(L5(q), "", 0, "VERDICT PASS") for q in ("q4m", "q3xl", "iq4", "iq2")]
 L6 = ["split_cancel.py", "--tokens", "2000"]
 CASES += [(L6, "", 0, "VERDICT PASS"), (L6, "slow", 1, "idle only after"), (L6, "stale", 1, "differs from a fresh server's"), (L6, "log", 1, "the server log says"),
           ([*L6, "--only-old"], "", 0, "VERDICT PASS")]
+L6 = ["lookup_copy.py", "--quant", "q4"]
+CASES += [(L6, "", 0, "VERDICT PASS"), (L6, "text", 1, "the text differs from 2.2.2's lookup"), (L6, "slots", 1, "the text differs from alone"),
+          (L6, "nocopy", 1, "did not copy more tokens"), (L6, "log", 1, "the server log says"), (L6, "head", 1, "MTP head: wanted")]
 if len(sys.argv) > 1:       # the launch_args library, any file will do
     L = ["launch_args_safety.py", "--quant", "q4", "--lib", sys.argv[1], "--rounds", "8"]
     CASES += [(L, "", 0, "VERDICT PASS"), (L, "unused", 1, "1000 with arguments"), (L, "text", 1, "differs with the library")]

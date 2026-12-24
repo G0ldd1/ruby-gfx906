@@ -6,7 +6,7 @@ prog, args, E = sys.argv[1], sys.argv[2:], os.environ
 on = lambda k, v="1": E.get(k) == v
 WRONG = E.get("FAKE", "")
 fast = E.get("G9_FAST", "1") == "1" and not {"G9_MOE_FUSE", "G9_MOE_MMQ", "G9_MOE_LOOP"} & set(E)     # on by default, as in src/core/fast.h
-new = any(on(k) for k in ("G9_R27_HC", "G9_R25_ASM", "G9_Q6_EXACT", "G9_PEN_DRAFT", "G9_TSPLIT_CANCEL")) or "G9_LAUNCH_ARGS" in E or (fast and on("CARD_FAST_NEW"))   # the arm under test
+new = any(on(k) for k in ("G9_R27_HC", "G9_R25_ASM", "G9_Q6_EXACT", "G9_PEN_DRAFT", "G9_TSPLIT_CANCEL", "G9_LOOKUP_TRAIL")) or "G9_LAUNCH_ARGS" in E or (fast and on("CARD_FAST_NEW"))   # the arm under test
 bad = lambda what: WRONG == what and new
 arg = lambda k, d=None: args[args.index(k) + 1] if k in args else d
 q5 = "Q5_K" in args[0]
@@ -113,8 +113,12 @@ else:
             two = busy[0] > 1
             with lock: busy[0] -= 1
             pen = any(q.get(k) for k in ("presence_penalty", "frequency_penalty"))
-            text = answer(q["messages"][-1]["content"], q["max_tokens"]) + ("?" if two and bad("slots") or left[0] and bad("stale") else "")
+            said = q["messages"][-1]["content"]
+            text = answer(said if isinstance(said, str) else json.dumps(said), q["max_tokens"]) + ("?" if two and bad("slots") or left[0] and bad("stale") else "")
             t = {} if pen and (not on("G9_PEN_MTP") or WRONG == "nomtp") else {"draft_accepted_per_cycle": 1.5}
+            if "G9_LOOKUP_TRAIL" in E:
+                n = 900 if on("G9_LOOKUP_TRAIL") and not bad("nocopy") else 500
+                t.update(predicted_per_second=n / 3, draft={"lookup": {"cycles": n // 6, "drafted": n + 50, "accepted": n}})
             self.send({"choices": [{"message": {"content": text}, "finish_reason": "stop"}], "usage": {"completion_tokens": q["max_tokens"]}, "timings": t})
     kernels(range(1, 6))
     if "--mtp-file" not in args or "none" in args and "G9_TSPLIT" in E:
