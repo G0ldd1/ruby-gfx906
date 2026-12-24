@@ -143,6 +143,7 @@ struct GenOut {
     std::string text, finish = "stop";
     std::string stop_word;   // the request's stop string that ended the reply, if one did
     int n_prompt = 0, n_gen = 0, n_reused = 0, cycles = 0, accepted = 0;
+    struct Drafts { int cycles = 0, tokens = 0, kept = 0; } by[3];   // cycles / accepted by who drafted: MTP head, prompt lookup, DFlash2
     int img_rows = 0, img_rows_reused = 0, enc_hits = 0;   // image rows in the prompt / in the reused decoder prefix
     double t_prompt = 0, t_gen = 0;
 };
@@ -610,7 +611,7 @@ private:
         int32_t y = -1;                           // the last token emitted, not yet fed
         const float * ph = nullptr;               // MTP: the hidden state the next draft starts from
         std::vector<int32_t> pt;                  // MTP: tokens since ph (pair i: row i of ph, pt[i]); the last is y
-        DraftSwitch sw; bool in_sw = false;       // which drafter, per cycle
+        DraftSwitch sw; bool in_sw = false, dfl_now = false;   // which drafter, per cycle; settle: the drafts are DFlash2's
         DflCtl dc;                                // DFlash2: drafts to verify
         bool keep_pairs = false;                  // settle: append the cycle's pairs to hb
         bool lk_run = false;                      // the last cycle took a long lookup's drafts, all of them
@@ -1169,6 +1170,8 @@ private:
         S.keep_pairs = true;
         struct R { bool & b; ~R() { b = false; } } r{S.keep_pairs};
         const long acc0 = S.job->out.accepted;
+        R by{S.dfl_now};
+        S.dfl_now = true;
         settle(s, d, w, d0, ng, -1);
         const int a = (int) (S.job->out.accepted - acc0);
         auto ms = [](clk::time_point a, clk::time_point b) { return (float) std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -1229,6 +1232,8 @@ private:
         for (int k = 0; k < a; ++k) S.cur.push_back(d[k]);
         if (!S.keep_pairs) S.mtp_n = sched_ ? S.cur.size() - a : S.cur.size();
         ++out.cycles; out.accepted += acc;
+        GenOut::Drafts & by = out.by[ng > 0 ? 1 : S.dfl_now ? 2 : 0];
+        ++by.cycles; by.tokens += D; by.kept += acc;
         S.y = nxt;
         if (S.keep_pairs) {   // appended to the slot's own rows
             const size_t HW = m.h_width();
@@ -4085,10 +4090,17 @@ int main(int argc, char ** argv) {
             if (scoped) u["prompt_tokens_details"] = {{"cached_tokens", o.n_reused}};
             return u;
         };
-        auto timings = [](const GenOut & o) {
+        auto timings = [mtp_d](const GenOut & o) {
             json t = {{"prompt_n", o.n_prompt - o.n_reused}, {"cache_n", o.n_reused}, {"prompt_ms", o.t_prompt * 1e3},
                       {"predicted_n", o.n_gen}, {"predicted_ms", o.t_gen * 1e3}, {"predicted_per_second", o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0}};
-            if (o.cycles) t["draft_accepted_per_cycle"] = (double) o.accepted / o.cycles;
+            if (o.cycles) {
+                t["draft_accepted_per_cycle"] = (double) o.accepted / o.cycles;
+                json d = {{"max_depth", mtp_d}, {"gap", mtp_gap}, {"vocab", draft_vocab}};   // vocab 0: full, or chosen each cycle
+                static const char * const who[] = {"mtp", "lookup", "dflash"};
+                for (int k = 0; k < 3; ++k)
+                    if (o.by[k].cycles) d[who[k]] = {{"cycles", o.by[k].cycles}, {"drafted", o.by[k].tokens}, {"accepted", o.by[k].kept}};
+                t["draft"] = d;
+            }
             if (o.img_rows) { t["image_rows"] = o.img_rows; t["image_rows_reused"] = o.img_rows_reused; t["image_encoder_cache_hits"] = o.enc_hits; }
             return t;
         };

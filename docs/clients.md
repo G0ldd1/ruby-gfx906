@@ -162,4 +162,8 @@ start a Qwen model with `--sys-checkpoint` (Docker: `-e G9_SYS_CHECKPOINT=1`). T
 request reads only its own messages. It is off by default because Qwen4's replies can differ in a few tokens from a server
 without it. Text prompts only, and the shared part has to be at least 256 tokens ([env.md](env.md)).
 
-Each response also carries a `timings` object (prompt and decode speed, MTP drafts accepted a cycle).
+Each response also carries a `timings` object (prompt and decode speed, MTP drafts accepted a cycle). When a reply was
+drafted, `timings.draft` says how: `max_depth` (most drafts a cycle), `gap` (how sure the head must be to draft one more; 0:
+no limit) and `vocab` (token ids the draft head scores; 0: all, or chosen as the reply goes), then `cycles`, `drafted` and
+`accepted` for each drafter that was used: `mtp` (the MTP head), `lookup` (text repeated from the prompt or the reply) and
+`dflash`.
