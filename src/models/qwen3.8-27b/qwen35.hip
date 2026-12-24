@@ -3504,13 +3504,13 @@ void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const
     }
     mvm({{gn, fg_.as<float>()}, {un, fu_.as<float>()}}, xn_.as<float>(), E, nt);
     const int n = nt * F;
-    static const bool pack = !getenv("G9_DENSE_PACK") || atoi(getenv("G9_DENSE_PACK"));
-    if (pack && !c_.moe && nt > 1 && nt <= mv_cols_ && F % 32 == 0) {
+    static const int pack = getenv("G9_DENSE_PACK") ? atoi(getenv("G9_DENSE_PACK")) : 1;   // 2: one token too
+    if (pack && !c_.moe && nt > (pack == 2 ? 0 : 1) && nt <= mv_cols_ && F % 32 == 0) {
         const DevMat & Wd = M(dn);
         if (Wd.quant() && Wd.L.K == F) {
             const float4 *g = fg_.as<float4>(), *u = fu_.as<float4>();
             const int groups = n / 8, blocks = (groups + 127) / 128;
-            if (mv_q8_glu_ok(Wu, Wg))
+            if (nt > 1 && mv_q8_glu_ok(Wu, Wg))   // one token: k_silu_mul's formula, as below
                 k_ffn_pack8<true><<<blocks,128,0,st_>>>(g,u,(block_q8_1 *)q8_.p,groups);
             else k_ffn_pack8<false><<<blocks,128,0,st_>>>(g,u,(block_q8_1 *)q8_.p,groups);
             q8_src_ = nullptr;

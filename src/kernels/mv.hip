@@ -9,6 +9,7 @@
 #include "ink_group_options.h"
 #include "device.h"
 #include "r19.h"
+#include "mv_kq.h"
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -560,6 +561,7 @@ static bool mv_wide(const DevMat & W, int64_t m, const block_q8_1 * y, int64_t y
 
 void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s, int ks, int64_t ps) {
     const block_q8_1 * yb = (const block_q8_1 *) y;
+    if (!g_generic && !W.L.row && mv_kq(W, m, y, ys, out, os, nt, waves_for(W.L), ks, ps, s)) return;   // G9_MV_KQ=1
     if (nt == 5 && mv_wide<5>(W, m, yb, ys, out, os, s, ks, ps)) return;
     if (nt == 6 && mv_wide<6>(W, m, yb, ys, out, os, s, ks, ps)) return;
     if (nt >= 2 && nt <= 8 && mv_q4kn(W, m, yb, ys, out, os, nt, s, ks, ps)) return;
