@@ -31,6 +31,16 @@ cd ruby-gfx906
 docker build -t ruby .
 ```
 
+Without Docker, you need a ROCm whose rocBLAS includes gfx906, and CMake 3.21 or newer:
+
+```bash
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/rocm \
+  -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++
+ninja -C build g9-server
+build/bin/g9-server Qwen3.8-27B-UD-IQ3_XXS.gguf --mtp auto
+```
+
 ## 3. Download a model
 
 **Shortcut:** `mkdir -p ~/models && docker run --rm --user $(id -u):$(id -g) -v ~/models:/models ruby pull qwen3.8-27b`

@@ -16,6 +16,11 @@ All are switched on with an environment variable; with Docker, pass it with `-e`
 | Separate MTP head file (`--mtp-file`) | Yes | No (the built-in head works) |
 | Slots (`SLOTS`) | As on one card | At most 4 |
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/v2-gpus-dark.svg">
+  <img alt="Two GPUs, one model: Qwen4-35B-A3B prefill 2320 tok/s on two cards vs 1574 on one; one Qwen4 chat 144 vs 152; one Qwen3.8-27B chat 75 vs 56 with the tensor split." src="../assets/v2-gpus-light.svg" width="100%">
+</picture>
+
 ## Layer split
 
 ```
@@ -63,6 +68,7 @@ where it is expected to finish first: a chat stays on the card that still holds 
 enough that reading the prompt again on the other one is faster (`G9_CARDS_SHARE`).
 
 - The model and the context have to fit one card: for two 16 GB cards, or a model over 32 GB, use the layer split.
+- In 2.1.3 at 190 W, 8 Qwen4 chats wrote 567 tok/s in total.
 - One chat alone runs at one card's speed, and so does reading one long prompt (the layer split reads it faster).
 - Qwen3.8-27B and Qwen4-35B-A3B; only Qwen4 has been tested. Not together with `G9_SPLIT` or `G9_TSPLIT`.
 
@@ -80,6 +86,9 @@ straight there; otherwise it all goes through host memory (`G9_RS_P2P=0` forces 
 
 Two MI50 32 GB, 2.2.0, MTP 4: 181.6 tok/s on chat, 220.0 on code and 328.3 on edits ([test details](../bench/2.2.0.md)). It needs
 two 32 GB cards.
+
+Against one card, in 2.1.3 at 190 W: an 8K prompt was read about 21 % faster (1717 to 2073 tok/s), edits were written 28 % faster
+(305 to 390 tok/s) and chat 19 % faster (159 to 189 tok/s).
 
 - Qwen4-35B-A3B only; works with the separate MTP head file and with several slots.
 - Works with the DFlash2 drafter (`--dflash`) too.

@@ -39,7 +39,7 @@ Thanks to Bryan Smith (brabsmit). [Setup and limits](docs/muse-glimmer.md).
 - **Qwen4 row split, memory check.** Ruby checks both cards and counts only the KV rows and recurrent state each one holds. Six slots on two 32 GB cards were refused and now load (262,144 context, Q8 KV, MTP 2: 41.0 GB estimated per card before, 30.9 GB now). Thanks to iskyun for [#79](https://github.com/G0ldd1/ruby-gfx906/issues/79). [Test](tests/fit_row_cpu.py).
 - **Qwen4 row split, disconnects.** The `forward_n` prompt path checks for a client that has left, frees the slot and keeps the processed prefix for a retry. Thanks to iskyun for [#57](https://github.com/G0ldd1/ruby-gfx906/issues/57). [Test](tests/row_abort.py).
 - **Qwen3.5 4B and 9B, images.** With a vision projector and one slot, a long system prompt followed by a short first text message is saved, so adding an image next can reuse it. It applies with thinking set off and without tools. [Test](tests/image_prefix.py).
-- **ROCm 10.4 (ROCr 1.22).** Ruby asks for driver-backed host memory in the way the newer runtime expects. Without this, HIP reported out of memory at startup. ROCr 1.18 and values you set yourself are left alone. Thanks to aberthondeleo for [#74](https://github.com/G0ldd1/ruby-gfx906/pull/74).
+- **ROCm 10.4 (ROCr 1.22).** Ruby asks for driver-backed host memory in the way the newer runtime expects. Without this, HIP reported out of memory at startup. ROCr 1.18 and values you set yourself are left alone. I haven't run it on 10.4 myself. Thanks to aberthondeleo for [#74](https://github.com/G0ldd1/ruby-gfx906/pull/74).
 - **`G9_RS_HC` and `G9_RS_HC_FN`** are ignored outside a row split.
 
 ### Server and tools
