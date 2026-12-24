@@ -50,7 +50,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 
 ## Faster Qwen4 kernels
 
-`G9_FAST` is on by default since 2.2.2. It turns on a set of faster decode kernels for Qwen4-35B-A3B UD-Q4_K_XL and UD-Q5_K_XL on one card. Ruby recognises the two files by their metadata and tensors, not by name.
+`G9_FAST` is on by default since 2.2.2. It turns on a set of faster decode kernels for seven Qwen4-35B-A3B files on one card: UD-Q4_K_XL and UD-Q5_K_XL, and since the next release UD-Q4_K_M, UD-IQ4_XS, UD-Q3_K_XL, UD-IQ3_XXS and UD-IQ2_M. Ruby recognises them by their metadata and tensors, not by name.
 
 | `G9_FAST` | What happens |
 |---|---|

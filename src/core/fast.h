@@ -51,6 +51,7 @@ struct FastSwitch { const char * name, * value; };
 // Qwen4-35B-A3B Q4_K_XL and Q5_K_XL, one card. Six-task bench at 150 W with MTP 4, 21 and 22 Dec 2026, replies the same as without:
 //   Q5_K_XL 188.9 -> 200.7 tok/s with exactly these four. Q4_K_XL 223.1 -> 242.3 with these four and R5, R6.
 // R11 packs the experts, so R3 and R9 only run on layers it leaves alone. The R12 to R23 paths are aberthondeleo's PRs 58, 67, 68, 70, 71 and 72.
+// The five smaller UD files in fast_layout.h: same replies too; their speed is measured in the release's final comparison.
 // Left out: R5 and R6 (a Q5 rewrite stalled once with both on, cause unknown), G9_Q6_FUSE (changes replies), G9_Q6_STATIC_PAIR (needs an empty tune).
 inline std::vector<FastSwitch> fast_switches() {
     return {{"G9_R3_MOE", "3"}, {"G9_R8_FUSE", "1"}, {"G9_R9_VER", "1"}, {"G9_R11_PACK", "1"}, {"G9_R12_DOWN", "1"},
