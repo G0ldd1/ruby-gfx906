@@ -4,8 +4,10 @@
 Two servers, off (G9_TOOL_CHECKPOINT=0) and on, get the same chats: prompts of several lengths, so the saved point falls in different
 places of a chunk, a tool call, its result and a question. Wanted:
   first turn    every token and every top-20 log probability the same bits off and on (the state is saved while the prompt is read as usual)
-  second turn   off reads it all again; on reuses at least 95 % of the first prompt; the same first token, and the difference
-                between the two replies reported (a reused state was read in other chunks, as in every cached chat)
+  second turn   off reads it all again; on reuses at least 95 % of the first prompt; the same first token, and a mean KLD of at most
+                1e-4 between the two replies
+--control: how far 2.2.2's own cached tool step (no new question, so the prompt is reused with the switch off) is from the same
+prompt read cold. It judges nothing: a yardstick for the KLD above.
 One card, through gpuq. Exit 0 PASS, 1 FAIL, 3 INCOMPLETE."""
 import argparse, json, math, sys
 from pathlib import Path
@@ -29,6 +31,10 @@ def after(messages, n):
         {"role": "user", "content": "Which one is the largest, and why? Answer in three sentences."}]
 
 
+def step(messages, n):   # the tool's result and no new question: the empty thinking block stays, so the cache holds without the switch
+    return after(messages, n)[:-1]
+
+
 def probs(r):
     return r["choices"][0]["logprobs"]["content"]
 
@@ -48,6 +54,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", choices=sorted(DIR), required=True)
     ap.add_argument("--file", type=Path)
+    ap.add_argument("--control", action="store_true")
     card.add_args(ap)
     a = ap.parse_args()
     build = card.Build(a, ["g9-server"])
@@ -60,21 +67,34 @@ def main():
     if a.dry_run:
         return 0
     card.one_card(a)
-    out = card.new_out("tool-prefix-" + a.model)
+    out = card.new_out("tool-%s-%s" % ("control" if a.control else "prefix", a.model))
     bad, notes, runs = [], [], {}
     try:
-        for name, on in (("off", 0), ("on", 1)):
+        for name, on in (("cold", 0), ("cached", 0)) if a.control else (("off", 0), ("on", 1)):
             with card.Server(build, out, name, model, ["--ctx", 32768, "--slots", "1", "--mtp", "auto", "--alias", "card"],
                              {"G9_VRAM_LIMIT_GB": 16, "G9_TOOL_CHECKPOINT": on}, observe=False) as s:
                 rows = []
                 for n in LINES:
                     m = chat(n)
                     more = dict(tools=TOOLS, logprobs=True, top_logprobs=20)
+                    if a.control:
+                        if name == "cached":
+                            s.chat(m, 48, **more)
+                        rows.append(s.chat(step(m, n), 96, **more))
+                        continue
                     rows.append([s.chat(m, 48, **more), s.chat(after(m, n), 96, **more)])
                 runs[name] = rows
                 if x := card.BAD_LOG.search(s.text()):
                     bad.append("%s: the server log says %r" % (name, x[0]))
-        for i, n in enumerate(LINES):
+        for i, n in enumerate(LINES if a.control else ()):
+            g0, g1 = runs["cold"][i], runs["cached"][i]
+            t0, t1 = g0["timings"], g1["timings"]
+            if t0["cache_n"] > .1 * t0["prompt_n"] or t1["cache_n"] < .5 * t1["prompt_n"] + 1:
+                bad.append("not a cold and a cached read: %d and %d tokens reused" % (t0["cache_n"], t1["cache_n"]))
+            k, c = kld(probs(g0), probs(g1))
+            notes.append("%5d tokens: cached %d, reply %s, KLD %.2e over %d tokens" % (
+                t1["cache_n"] + t1["prompt_n"], t1["cache_n"], "the same" if card.said(g0) == card.said(g1) else "differs", k, c))
+        for i, n in enumerate(() if a.control else LINES):
             (f0, g0), (f1, g1) = runs["off"][i], runs["on"][i]
             total = f1["timings"]["cache_n"] + f1["timings"]["prompt_n"]
             if card.said(f0) != card.said(f1) or probs(f0) != probs(f1):
@@ -85,6 +105,8 @@ def main():
             if probs(g0)[0]["token"] != probs(g1)[0]["token"]:
                 bad.append("%d tokens: the second reply starts with another token" % total)
             k, c = kld(probs(g0), probs(g1))
+            if k > 1e-4:
+                bad.append("%d tokens: the second reply is KLD %.2e from a full read (limit 1e-4)" % (total, k))
             same = card.said(g0) == card.said(g1)
             notes.append("%5d tokens: reused %d (off: %d), read in %.0f ms (off: %.0f ms); second reply %s, KLD %.2e over %d tokens" % (
                 total, kept, g0["timings"]["cache_n"], g1["timings"]["prompt_ms"], g0["timings"]["prompt_ms"], "the same" if same else "differs", k, c))
