@@ -13,7 +13,9 @@
 #include <map>
 #include <vector>
 #include "config.h"
+#include "dgraph.h"
 #include "gguf_file.h"
+#include "ple_io.h"
 #include "model.h"
 #include "ckpt.h"
 #include "draft_tail.h"
@@ -34,6 +36,7 @@ struct QwenOptions {
     std::string mtp_path;   // a GGUF holding blk.<n_layer> (nextn), for files without one
     std::string dflash_path;   // Qwen4 on one card or the row split: a DFlash2 drafter GGUF (dflash2.h)
     bool kv_q8 = false;     // q8_0 KV cache (272-byte rows; G9_KV=q8_0 also turns it on)
+    int kv_type = 0;        // 0: f16, 1: q8_0, 2: tq4 (136-byte rotated 4-bit rows; G9_KV=tq4 also turns it on)
     bool kv_host = false;   // qwen4exp: K / V in pinned host RAM, a VRAM cache of the selected blocks (G9_KV_HOST=1 also)
     int prefill_chunk = 1024;  // batched GEMM prefill: tokens a chunk, halved until it fits in memory (0: off; G9_PCHUNK sets it exactly)
     int n_slots = 1;        // independent sequences, each with its own KV cache, GDN / conv state and MTP h (use_slot)
@@ -197,6 +200,7 @@ public:
     void take_back(int s, Qwen35 & r);
     size_t reader_bytes() const { return scratch_b_ + ((size_t) 128 << 20); }   // what a reader allocates (measured, Qwen4 after full chunks: 1.25 GB, scratch_b_ 1.1 to 1.2)
     void set_cus(int n);                   // the stream runs on the card's first n CUs (0: all); waits for the old stream
+    void ple_prefetch_tok(int32_t tok);    // async NVMe O_DIRECT hint for the next step's first token (overlaps MTP draft)
     bool hop_yield = false;                // layer split (g9-server G9_SPLIT_HOP): the in-chunk yield at the hand-off (pf_yield)
     bool card_shared = false;              // another stream runs kernels: no kernel that needs all its blocks resident at once
     // MTP verify for S slots in one pass (qwen4, one card): C tokens a slot (toks [S][C]), S * C <= VMAX columns. Column
@@ -367,6 +371,7 @@ private:
     DevBuf attn_part_;                     // split-K attention partials (k_attn_split)
     bool attn_old_ = false;                // G9_ATTN_OLD=1: the one-block-a-head kernel
     bool kvq8_ = false;                    // q8_0 KV rows (QwenOptions::kv_q8)
+    int kv_type_ = 0;                      // 0: f16, 1: q8_0, 2: tq4
     int64_t kv_rb_ = 0;                    // bytes a (position, kv head) KV row
     DevBuf gpf_;   // GDN prefill scratch
     DevBuf hbuf_, gsv_, qkvs_, cl_, mtpe_, cat_, mtph_, mtplog_, hpend_, hcat_;   // forward_n / commit / MTP
@@ -520,8 +525,12 @@ private:
     bool mtp_fill_ = false;   // inside mtp_fill()
     void mtp_fill_rank(const float * h, const int32_t * toks, int n, int pos0, const float * embd);
     void q4_embed(const float * rows, int nt);                   // host embedding rows -> hres_ (hc copies)
-    void q4_body(int nt, const int pos4[4], int pbase, int mode, int part_ = 0);   // part_ 1: up to the cards' hand-off, 2: from it
-    // the trunk on hres_ (mode 0 decode, 1 forward_n, 2 prefill):
+    bool q4_body(int nt, const int pos4[4], int pbase, int mode, int part_ = 0, bool run_lm = false); // returns true if lm_head ran inside graph
+    DGraphs dg_;                                                 // G9_Q4_GRAPH: captured trunk+lm_head decode/forward_n graphs
+    DevBuf d_gpos_;                                              // 4 ints on device [pbase, pos_off, 0, 0] for graph replay
+    const int * gpos_dev_ = nullptr;                             // non-null while capturing/running inside a Q4 graph
+    int gpos_nch_ = 0;                                           // fixed dense nch while capturing inside a Q4 graph
+    int gpos_nbm_ = 0;                                           // fixed QSA block grid while capturing inside a Q4 graph
                                                                  // h -> hbuf_, the final mixer's output -> xn_
     // mixer p ("blk.N.hc_attn_", "output_hc_", ..) on R -> xn_ (+ q8_), hinj_; bo (not null): first R += bo x 2 sigmoid(hinj_)
     // (the previous block's combine, fused into the mixer's norm on the decode path)
@@ -541,10 +550,26 @@ private:
     void ple_gather();                                           // host: hash + gather of ple_all_ -> pemb_ (overlaps layer 0)
     void ple_rows(const int64_t * all, int n, float * dst) const;   // host: the n-gram rows of n tokens (all: NP predecessors first)
     const float * ple_pre_ = nullptr;                            // G9_PLE_PIPE: this chunk's rows, gathered during the chunk before
-    struct PleAhead { std::thread t; std::atomic<int> at{0}; std::atomic<bool> stop{false}; std::vector<int64_t> all; ~PleAhead() { stop = true; if (t.joinable()) t.join(); } };
-    bool ple_ahead(const int32_t * toks, int n, PleAhead & a);   // prefill: a host thread asks for the pages of the whole prompt's rows; false: off
-    const PleAhead * pla_ = nullptr;                             // the running prefill call's (calls nest: a prompt read between two chunks of another)
+    struct PleAhead {
+        std::thread t;
+        std::atomic<int> at{0};
+        std::atomic<int> consumed{0};
+        std::atomic<bool> stop{false};
+        std::vector<int64_t> all;
+        std::vector<uint8_t> ring;
+        int ring_cap = 0;
+        size_t tok_bytes = 0;
+        bool direct = false;
+        ~PleAhead() { stop = true; if (t.joinable()) t.join(); }
+    };
+    bool ple_ahead(const int32_t * toks, int n, PleAhead & a);   // prefill: a host thread reads/asks for the whole prompt's rows; false: off
+    PleAhead * pla_ = nullptr;                                   // the running prefill call's (calls nest: a prompt read between two chunks of another)
     int pla_need_ = 0;                                           // the pending chunk's end in it: ple_gather waits for that
+    int pla_start_ = 0;                                          // the pending chunk's start in it (for direct ring)
+    std::shared_ptr<PleDirect> ple_io_;                          // G9_PLE_IO=direct: O_DIRECT + io_uring + shared hot RAM cache
+    std::unique_ptr<PleDirect::IoCtx> ple_ctx_;                  // per-instance async io_uring/pread context
+    bool ple_inflight_ = false;                                  // submit_rows() issued in ple_prep(), awaited in ple_gather()
+    bool ple_hint_inflight_ = false;                             // submit_rows() issued in ple_prefetch_tok(), drained in ple_prep()
     std::vector<int64_t> ple_all_;                               // ngram - 1 history tokens + the ple_n_ pending ones
     int ple_n_ = 0;
     void ple_apply(int nt, const int * slots = nullptr);         // pemb_ -> hres_ (gate, dilated causal conv); slots: decode_batch columns
@@ -593,7 +618,7 @@ private:
     int qsa_kb_ = 0, qsa_H_ = 0, qsa_W_ = 0, qsa_S_ = 0;         // blocks picked; host KV ring half / ring rows (n_ctx without host KV) / cache slots
     int64_t qsa_ldsc_ = 0;
     int qsa_ldsel_ = 0;
-    DevBuf qir_, qiq_, qsc_, qsel_, qpart_;                      // indexer q (raw, normed + rotated), scores, lists, attention partials
+    DevBuf qir_, qiq_, qsc_, qsel_, qpart_, qq8_;                // indexer q (raw, normed + rotated), scores, lists, attention partials, q8_0 Q scratch
     std::vector<uint8_t *> hk_, hv_, hik_, hkd_, hvd_;           // host KV: pinned K / V / raw indexer rows (n_ctx), device views
     std::vector<DevBuf> kmap_, krev_, kstamp_;                   // host KV per layer: block -> slot, slot -> block, slot's last step
     DevBuf kneed_, kst_, kmiss_;

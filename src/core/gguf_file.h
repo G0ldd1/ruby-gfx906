@@ -77,6 +77,7 @@ public:
     void replace(const std::string & name, ggml_type type, std::vector<uint8_t> && bytes);
     bool replaced() const { return !own_.empty(); }
     std::map<std::string, LowRank> low_rank;   // by the matrix's name; set by apply_adapter
+    const std::string & file_path(const TensorInfo & t) const { return t.file ? extra_[t.file - 1].path : path_; }
 
 private:
     std::string key_(const std::string & k) const;
@@ -90,6 +91,7 @@ private:
     int fd_ = -1;
     std::vector<TensorInfo> tensors_;
     struct Extra {   // a further file of a split model
+        std::string path;
         gguf_context * g = nullptr;
         ggml_context * meta = nullptr;
         const uint8_t * map = nullptr;
