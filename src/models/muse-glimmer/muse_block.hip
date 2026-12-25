@@ -11,6 +11,7 @@
 // do not move: this file reproduces them, it does not replace them.
 #include "muse_block.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -196,71 +197,505 @@ void MuseKvCache::init(int n_layers, int cap_rows, int kvd) {
     if (n_layers <= 0 || cap_rows <= 0 || kvd <= 0)
         throw std::runtime_error(std::string(muse_blk_gap_cache_init) + ": layers " + std::to_string(n_layers) +
                                  ", rows " + std::to_string(cap_rows) + ", kv width " + std::to_string(kvd));
+    // r3 reviewer point (4): vector bookkeeping must not be able to throw after an allocation exists.
+    // resize/assign throw BEFORE any hipMalloc runs, so the loop below only writes into storage that is
+    // already owned: each hipMalloc's output pointer goes directly into its vector slot, and the only code
+    // between "allocation succeeded" and "pointer owned" is the hardware itself. A failed hipMalloc leaves a
+    // nullptr the release() path already tolerates. This also makes a repeated init safe: release() above
+    // returns every vector to empty, so resize here cannot leave stale rows.
+    k.assign((size_t) n_layers, nullptr);
+    v.assign((size_t) n_layers, nullptr);
+    filled.assign((size_t) n_layers, 0);
+    in_flight.assign((size_t) n_layers, 0);
+    in_flight_rows.assign((size_t) n_layers, -1);
     const size_t bytes = (size_t) cap_rows * (size_t) kvd * sizeof(__half);
     for (int l = 0; l < n_layers; ++l) {
-        __half * kp = nullptr, * vp = nullptr;
-        hipError_t e = hipMalloc(&kp, bytes);
+        hipError_t e = hipMalloc(&k[(size_t) l], bytes);
         if (e == hipErrorOutOfMemory) out_of_vram(bytes);
         b_ck(e, "KV cache K allocation");
-        e = hipMalloc(&vp, bytes);
+        e = hipMalloc(&v[(size_t) l], bytes);
         if (e == hipErrorOutOfMemory) out_of_vram(bytes);
         b_ck(e, "KV cache V allocation");
-        b_ck(hipMemset(kp, 0, bytes), "zero KV cache K");
-        b_ck(hipMemset(vp, 0, bytes), "zero KV cache V");
-        k.push_back(kp);
-        v.push_back(vp);
-        filled.push_back(0);
+        b_ck(hipMemset(k[(size_t) l], 0, bytes), "zero KV cache K");
+        b_ck(hipMemset(v[(size_t) l], 0, bytes), "zero KV cache V");
     }
     layers = n_layers;
     capacity = cap_rows;
     kv_dim = kvd;
 }
 
+// BL-115 (r3). RETAINED storage and STAGING storage, sized and accounted separately.
+//
+// Retained: a windowed layer holds `min(window, cap_rows)` rows, so its retained cost is the file's own and
+// never a function of the prompt - which is the whole point of bounding it - and never more than control
+// either: r2 sized the ring at the window even when the run's bound was SMALLER, which cost rows no sequence
+// could reach (r2 verdict, point 3). When the bound reaches the window, exactly `window` is enough, and the
+// argument is one line: after a commit that ends at absolute position e the oldest resident row is e - window,
+// and the earliest key any later query can still read is (e + 1) - window, so the row a commit reuses is
+// always one the published rule has already dropped. When the ring sits at `cap` instead, the bound check
+// makes every batch end at or before cap, so no wrap is reachable and the linear ring IS the whole sequence.
+// A full-attention (NoPE) layer keeps all `cap_rows` rows - the rule never drops its history.
+//
+// Staging: one shared buffer is where attention reads after the first wrap; its depth can never exceed
+// what a staged batch could actually occupy - min(window - 1, cap - 1) prefix rows plus the EFFECTIVE
+// admission min(admit, ring). Batches bigger than that are refused rather than split: safe splitting is not
+// implemented, and guessing at one is how a window loses a row without saying so. The effective admission is
+// derived once from the actual bounds (r4 point 1), which is what keeps every commit destination within two
+// runs of the ring's wrap.
+//
+// Checked preallocation arithmetic: the geometry is costed against the device's free bytes BEFORE the first
+// hipMalloc, every product and sum overflow-checked, and the run is refused naming required-vs-free - or
+// naming a card that will not answer the question at all, because an unmeasured ask is not an admitted ask.
+// Bookkeeping then mirrors init(): vectors sized before any allocation, pointers allocated directly into
+// owned storage, so no window exists in which a live allocation is unowned (r2 verdict, point 4).
+void MuseKvCache::init_bounded(int n_layers, int cap_rows, int kvd, const std::vector<bool> & is_swa,
+                               int window, int admit) {
+    release();
+    if (n_layers <= 0 || cap_rows <= 0 || kvd <= 0 || window <= 0 || admit <= 0 ||
+        (size_t) n_layers != is_swa.size())
+        throw std::runtime_error(std::string(muse_blk_gap_cache_init) + ": bounded init wants layers, rows, kv width,"
+                                 " a positive window and admit and one pattern entry per layer; got layers " +
+                                 std::to_string(n_layers) + ", rows " + std::to_string(cap_rows) + ", kv width " +
+                                 std::to_string(kvd) + ", window " + std::to_string(window) + ", admit " +
+                                 std::to_string(admit) + ", pattern " + std::to_string(is_swa.size()));
+    ring_rows = window < cap_rows ? window : cap_rows;   // retained: the window, or the bound when that is smaller
+    // ONE effective admission derived from the actual bounds (r4 verdict point 1): r3 REFUSED admit > ring,
+    // which - with the generation route passing its fixed 512 - rejected valid short runs (T=5, 24 steps:
+    // ring = min(window, 29) = 29 < 512). A requested admit larger than the ring never named a capability the
+    // cache lacked: no batch can exceed the bound the ring already covers, so the request clamps instead of
+    // quarrelling. The route's estimator computes min(admit, ring) by the same formula from the same inputs.
+    admit_rows = admit < ring_rows ? admit : ring_rows;
+    const long long cap_prefix_max = (long long)cap_rows - 1 < (long long)window - 1
+                                         ? (long long)cap_rows - 1 : (long long)window - 1;
+    // ws_rows in long long, guarded BEFORE the room question (r4: check overflow before the int addition):
+    // with the admission clamped to the ring, ws <= 2*ring - 1, so the ring-arithmetic guard pre-empts at
+    // kvd >= 2 - but kvd 1 leaves room for the SUM to leave int while every product check passes, and an
+    // overflowed int here would silently shrink staging under a later copy. Deterministic named refusal.
+    const long long ws_ll = cap_prefix_max + (long long)admit_rows;
+    if (ws_ll > (long long)2147483647)
+        throw std::runtime_error(std::string(muse_blk_gap_cache_room) + ": this bounded geometry asks a staging "
+                                 "depth of " + std::to_string(ws_ll) + " rows, which does not fit the row "
+                                 "counts the buffer arithmetic uses; refused before any room question is asked");
+    ws_rows = (int)ws_ll;   // staging: never deeper than one stageable batch could occupy
+    k.assign((size_t) n_layers, nullptr);
+    v.assign((size_t) n_layers, nullptr);
+    filled.assign((size_t) n_layers, 0);
+    in_flight.assign((size_t) n_layers, 0);
+    in_flight_rows.assign((size_t) n_layers, -1);
+    swa.assign((size_t) n_layers, 0);
+    long long nswa = 0, nfull = 0;
+    for (size_t l = 0; l < is_swa.size(); ++l) { if (is_swa[l]) ++nswa; else ++nfull; }
+    for (int l = 0; l < n_layers; ++l) swa[(size_t) l] = is_swa[(size_t) l] ? 1 : 0;
+    // Checked arithmetic: a geometry that overflows int64 or exceeds free memory is a named refusal, never
+    // a silently sized cache. __builtin_*_overflow is the compiler's own overflow test, constant-folded here.
+    const long long row_bytes = 2LL * (long long) kvd * (long long) sizeof(__half);   // K and V, one row
+    long long rb_swa = 0, rb_full = 0, two_ws = 0, t1 = 0, t2 = 0, t3 = 0, need = 0;
+    if (__builtin_mul_overflow((long long) ring_rows, row_bytes, &rb_swa) ||
+        __builtin_mul_overflow(nswa, rb_swa, &t1) ||
+        __builtin_mul_overflow((long long) cap_rows, row_bytes, &rb_full) ||
+        __builtin_mul_overflow(nfull, rb_full, &t2) ||
+        __builtin_mul_overflow(2LL, (long long) ws_rows, &two_ws) ||
+        __builtin_mul_overflow(two_ws, (long long) kvd * (long long) sizeof(__half), &t3) ||
+        __builtin_add_overflow(t1, t2, &need) || __builtin_add_overflow(need, t3, &need))
+        throw std::runtime_error(std::string(muse_blk_gap_cache_room) + ": this bounded geometry (" +
+                                 std::to_string(nswa) + " windowed x " + std::to_string(ring_rows) + " + " +
+                                 std::to_string(nfull) + " full x " + std::to_string(cap_rows) + " + staging 2 x " +
+                                 std::to_string(ws_rows) + " rows) does not fit addressable arithmetic; refused");
+    size_t free_b = 0, total_b = 0;
+    const hipError_t room_e = hipMemGetInfo(&free_b, &total_b);
+    if (room_e != hipSuccess)
+        throw std::runtime_error(std::string(muse_blk_gap_cache_room) + ": the card would not answer the"
+                                 " free-memory question, and a bounded run whose sizing came from arithmetic"
+                                 " that could not be checked is refused before allocating");
+    if ((long long) free_b < need)
+        throw std::runtime_error(std::string(muse_blk_gap_cache_room) + ": retained " +
+                                 std::to_string(nswa) + " windowed layers x " + std::to_string(ring_rows) +
+                                 " rows + " + std::to_string(nfull) + " full-attention layers x " +
+                                 std::to_string(cap_rows) + " rows + staging 2 x " + std::to_string(ws_rows) +
+                                 " rows = " + std::to_string(need) + " bytes, device reports " +
+                                 std::to_string((long long) free_b) + " free of " + std::to_string((long long) total_b));
+    for (int l = 0; l < n_layers; ++l) {
+        const int rows = is_swa[(size_t) l] ? ring_rows : cap_rows;
+        const size_t bytes = (size_t) rows * (size_t) kvd * sizeof(__half);
+        hipError_t e = hipMalloc(&k[(size_t) l], bytes);
+        if (e == hipErrorOutOfMemory) out_of_vram(bytes);
+        b_ck(e, "bounded KV cache K allocation");
+        e = hipMalloc(&v[(size_t) l], bytes);
+        if (e == hipErrorOutOfMemory) out_of_vram(bytes);
+        b_ck(e, "bounded KV cache V allocation");
+        b_ck(hipMemset(k[(size_t) l], 0, bytes), "zero bounded KV cache K");
+        b_ck(hipMemset(v[(size_t) l], 0, bytes), "zero bounded KV cache V");
+    }
+    const size_t ws_bytes = (size_t) ws_rows * (size_t) kvd * sizeof(__half);
+    ws_k = nullptr;
+    hipError_t e = hipMalloc(&ws_k, ws_bytes);
+    if (e == hipErrorOutOfMemory) out_of_vram(ws_bytes);
+    b_ck(e, "bounded KV staging K allocation");
+    ws_v = nullptr;
+    e = hipMalloc(&ws_v, ws_bytes);
+    if (e == hipErrorOutOfMemory) out_of_vram(ws_bytes);
+    b_ck(e, "bounded KV staging V allocation");
+    b_ck(hipMemset(ws_k, 0, ws_bytes), "zero bounded KV staging K");
+    b_ck(hipMemset(ws_v, 0, ws_bytes), "zero bounded KV staging V");
+    bounded = true;
+    window_rows = window;   // admit_rows already holds the effective min(admit, ring_rows)
+    seq_bound = cap_rows;   // the bound every layer still refuses to write past, windowed or not
+    layers = n_layers;
+    capacity = cap_rows;
+    kv_dim = kvd;
+}
+
+void MuseKvCache::poison(const std::string & why) {
+    if (!poisoned) poison_reason = why;   // the first fault is the cause; later ones are its consequence
+    poisoned = true;
+}
+
 void MuseKvCache::release() {
     for (__half * p : k) if (p) (void) hipFree(p);
     for (__half * p : v) if (p) (void) hipFree(p);
+    if (ws_k) (void) hipFree(ws_k);
+    if (ws_v) (void) hipFree(ws_v);
+    ws_k = ws_v = nullptr;
     k.clear();
     v.clear();
     filled.clear();
+    swa.clear();
+    in_flight.clear();
+    in_flight_rows.clear();
     layers = 0;
     capacity = 0;
     kv_dim = 0;
+    bounded = false;
+    poisoned = false;
+    poison_reason.clear();
+    test_fault_commit = 0;
+    stage_rows_peak = stage_batch_peak = 0;
+    ws_owner = -1;
+    ws_staged_rows = 0;
+    phys_hw = 0;   // the media is gone, so the floor it carried is gone with it
+    window_rows = admit_rows = ring_rows = ws_rows = seq_bound = 0;
 }
 
 // The refusal here is the check that a cached step reads what it thinks it reads: the rows a layer HOLDS must be the
 // prefix the batch CLAIMS. A cache that was never written, written twice, or filled in a different layer order fails
 // on the first block that disagrees, naming the layer and both counts, instead of attending over zeros or over the
 // wrong tokens and producing a logit vector that looks exactly like an ordinary one.
-void MuseKvCache::slot(int layer, int pbase, int rows, MuseKvSlot * out) {
+void MuseKvCache::slot(int layer, int pbase, int rows, hipStream_t st, MuseKvSlot * out) {
     if (layers <= 0 || layer < 0 || layer >= layers || filled.size() != (size_t) layers)
         throw std::runtime_error(std::string(muse_blk_gap_cache_init) + ": block " + std::to_string(layer) +
                                  " of " + std::to_string(layers) + " layers");
+    // A poisoned bounded cache reads and writes nothing more, whatever else its state happens to look like:
+    // the refusal that names the cause is the honest one, so it comes before every other bounded check.
+    if (bounded && poisoned)
+        throw std::runtime_error(std::string(muse_blk_gap_cache_poison) + " (reason: " + poison_reason + ")");
+    // Pairing (r3 verdict, point 2): one batch per layer at a time. A second slot for a layer whose previous
+    // batch has not advanced is refused before any state is consulted beyond the poison check - an unsettled
+    // batch means rows may be mid-write, and a second claim on the same layer would make two writers of one
+    // region indistinguishable from ordinary traffic.
+    if (bounded && in_flight[(size_t) layer])
+        throw std::runtime_error(std::string(muse_blk_gap_cache_pair) + ": block " + std::to_string(layer) +
+                                 " already has a batch in flight for " + std::to_string(in_flight_rows[(size_t) layer]) +
+                                 " rows; advance() or reset() must settle it first");
     if (filled[(size_t) layer] != pbase)
         throw std::runtime_error(std::string(muse_blk_gap_cache_rows) + ": block " + std::to_string(layer) +
                                  " holds " + std::to_string(filled[(size_t) layer]) +
                                  " rows and this batch reads " + std::to_string(pbase) + " of them as its prefix");
-    if (pbase < 0 || rows <= 0 || (int64_t) pbase + (int64_t) rows > (int64_t) capacity)
+    if (pbase < 0 || rows <= 0)
+        throw std::runtime_error(std::string(muse_blk_gap_cache_cap) + ": block " + std::to_string(layer) +
+                                 " asked for pbase " + std::to_string(pbase) + " and " + std::to_string(rows) + " rows");
+    if (!bounded) {
+        // The control route, byte for byte what it always was: one linear buffer, attention from row 0,
+        // pack at row pbase. `st` is ignored because nothing is queued - every refusal above still happens first.
+        if ((int64_t) pbase + (int64_t) rows > (int64_t) capacity)
+            throw std::runtime_error(std::string(muse_blk_gap_cache_cap) + ": block " + std::to_string(layer) +
+                                     " would write rows " + std::to_string(pbase) + ".." +
+                                     std::to_string((int64_t) pbase + rows - 1) + " of capacity " +
+                                     std::to_string(capacity));
+        out->k_read = k[(size_t) layer];
+        out->v_read = v[(size_t) layer];
+        out->k_pack = k[(size_t) layer] + (int64_t) pbase * kv_dim;
+        out->v_pack = v[(size_t) layer] + (int64_t) pbase * kv_dim;
+        out->pbase_attn = pbase;
+        return;
+    }
+    // Bounded route. Admission first, before anything is staged or written: a batch larger than this cache's
+    // staging was sized for cannot be served without splitting, and splitting is not implemented, so it is
+    // refused - the refusal names the number the caller's planner must respect.
+    if (swa[(size_t) layer] && rows > admit_rows)
+        throw std::runtime_error(std::string(muse_blk_gap_cache_cap) + ": block " + std::to_string(layer) +
+                                 " (bounded windowed) would write " + std::to_string(rows) +
+                                 " rows but this cache admits at most " + std::to_string(admit_rows) +
+                                 "; oversized batches are refused, not split - safe chunking is not implemented" +
+                                 " (ring depth: " + std::to_string(ring_rows) + " rows)");
+    if ((int64_t) pbase + (int64_t) rows > (int64_t) seq_bound)
         throw std::runtime_error(std::string(muse_blk_gap_cache_cap) + ": block " + std::to_string(layer) +
                                  " would write rows " + std::to_string(pbase) + ".." +
-                                 std::to_string((int64_t) pbase + rows - 1) + " of capacity " +
-                                 std::to_string(capacity));
-    // Two addresses, deliberately both returned: the kernel that reads keys starts at key 0 and reads `pbase + rows` of
-    // them, and the kernel that writes this batch's rows starts at row `pbase`. See MuseKvSlot.
-    out->k_read = k[(size_t) layer];
-    out->v_read = v[(size_t) layer];
-    out->k_pack = k[(size_t) layer] + (int64_t) pbase * kv_dim;
-    out->v_pack = v[(size_t) layer] + (int64_t) pbase * kv_dim;
+                                 std::to_string((int64_t) pbase + rows - 1) + " past the declared bound " +
+                                 std::to_string(seq_bound) + (swa[(size_t) layer] ? " (bounded windowed layer)" :
+                                                                                       " (full-history layer)"));
+    if (!swa[(size_t) layer]) {
+        // Full-attention (NoPE) layer: full history, exactly the control route's geometry at the run's bound.
+        out->k_read = k[(size_t) layer];
+        out->v_read = v[(size_t) layer];
+        out->k_pack = k[(size_t) layer] + (int64_t) pbase * kv_dim;
+        out->v_pack = v[(size_t) layer] + (int64_t) pbase * kv_dim;
+        out->pbase_attn = pbase;
+        in_flight[(size_t) layer] = 1;
+        in_flight_rows[(size_t) layer] = rows;
+        return;
+    }
+    // Windowed layer. While nothing has wrapped (pbase + rows <= window) the ring IS a linear cache: attention
+    // reads it in place at the same addresses the control would, zero copies, and the batch's own rows are
+    // physically fresh rows no query has ever seen - nothing stale is reachable. Past that point everything
+    // this batch can read lives in STAGING: the up-to-window-1 visible prefix rows, copied from the ring in
+    // the one or two runs its wrap leaves them in, with this batch's rows packed right behind them and
+    // pbase_attn shifted to the staging prefix. A chunk that straddles the wrap therefore crosses the boundary
+    // row entirely inside staging - the ring learns about those rows only at advance(), after the block
+    // succeeded, so there is no intermediate commit at the wrap point. The published sliding rule evaluated
+    // from the shifted base selects, per query, exactly the keys - set, order and count - the full-history
+    // route would show; the softmax reduction's bounds differ, which is why the claim stops at identities.
+    const int prefix_vis = pbase < window_rows - 1 ? pbase : window_rows - 1;
+    if ((int64_t) pbase + (int64_t) rows <= (int64_t) ring_rows) {
+        out->k_read = k[(size_t) layer];
+        out->v_read = v[(size_t) layer];
+        out->k_pack = k[(size_t) layer] + (int64_t) pbase * kv_dim;
+        out->v_pack = v[(size_t) layer] + (int64_t) pbase * kv_dim;
+        out->pbase_attn = pbase;
+        in_flight[(size_t) layer] = 1;
+        in_flight_rows[(size_t) layer] = rows;
+        return;
+    }
+    // Staged batches share ONE buffer, so the reservation is the second half of the pairing rule: while a
+    // staged batch is unsettled, staging belongs to that batch - no other layer's staged slot runs over it,
+    // whatever else the cache looks like. (The same layer is already refused by the per-layer pairing check.)
+    if (ws_owner >= 0 && ws_owner != layer)
+        throw std::runtime_error(std::string(muse_blk_gap_cache_pair) + ": shared staging is reserved by block " +
+                                 std::to_string(ws_owner) + " for its unsettled " + std::to_string(ws_staged_rows) +
+                                 "-row batch; block " + std::to_string(layer) + " cannot stage over a live batch - "
+                                 "advance() or reset() must settle it first");
+    try {
+        const int64_t row_bytes = (int64_t) kv_dim * (int64_t) sizeof(__half);
+        const int64_t first = (int64_t) pbase - prefix_vis;   // absolute position of staging's first old row
+        for (int which = 0; which < 2; ++which) {
+            __half * ring = which ? v[(size_t) layer] : k[(size_t) layer];
+            __half * ws = which ? ws_v : ws_k;
+            int64_t done = 0;   // staging rows filled so far; the ring source wraps, the staging destination does not
+            while (done < prefix_vis) {
+                const int64_t src = (first + done) % ring_rows;   // the absolute positions are contiguous...
+                const int64_t run = std::min<int64_t>(prefix_vis - done, ring_rows - src);   // ...the rows may not be
+                b_ck(hipMemcpyAsync(ws + done * kv_dim, ring + src * kv_dim, (size_t) run * row_bytes,
+                                    hipMemcpyDeviceToDevice, st),
+                     "bounded KV window staging copy");
+                done += run;
+            }
+        }
+        if (prefix_vis + rows > stage_rows_peak) stage_rows_peak = prefix_vis + rows;
+        if (rows > stage_batch_peak) stage_batch_peak = rows;
+        out->k_read = ws_k;
+        out->v_read = ws_v;
+        out->k_pack = ws_k + (int64_t) prefix_vis * kv_dim;
+        out->v_pack = ws_v + (int64_t) prefix_vis * kv_dim;
+        out->pbase_attn = prefix_vis;
+        in_flight[(size_t) layer] = 1;
+        in_flight_rows[(size_t) layer] = rows;
+        ws_owner = layer;             // staging belongs to this batch until advance() or reset() settles it
+        ws_staged_rows = rows;
+    } catch (const std::exception & e) {
+        poison(std::string("slot(layer ") + std::to_string(layer) + ", pbase " + std::to_string(pbase) +
+               ", rows " + std::to_string(rows) + "): " + e.what());
+        throw;
+    }
 }
 
-void MuseKvCache::advance(int layer, int rows) {
+void MuseKvCache::advance(int layer, int rows, hipStream_t st) {
     if (layers <= 0 || layer < 0 || layer >= layers)
         throw std::runtime_error(std::string(muse_blk_gap_cache_init) + ": block " + std::to_string(layer) +
                                  " of " + std::to_string(layers) + " layers");
+    if (bounded && poisoned)
+        throw std::runtime_error(std::string(muse_blk_gap_cache_poison) + " (reason: " + poison_reason + ")");
+    // Pairing, the advance half (r3 verdict, point 2): this call must be the settle of a batch slot()
+    // actually handed out, with exactly the rows slot() handed out. Either mismatch poisons - an unpaired
+    // advance is a second writer nobody accounted for, and a row-count mismatch means the caller's picture
+    // of the rows and the cache's already disagree, so "publish" would be a lie either way.
+    if (bounded && (!in_flight[(size_t) layer] || in_flight_rows[(size_t) layer] != rows)) {
+        poison("advance(layer " + std::to_string(layer) + ", rows " + std::to_string(rows) +
+               ") does not pair: in flight is " +
+               std::string(in_flight[(size_t) layer] ? std::to_string(in_flight_rows[(size_t) layer]) : "none"));
+        throw std::runtime_error(std::string(muse_blk_gap_cache_pair) + " (reason: " + poison_reason + ")");
+    }
+    // Injection seam, used only by g9-kvtest, placed AFTER the pairing checks so it tests exactly what its
+    // name says. 1 = as if the commit copies failed at the device before enqueueing anything; 2 = as if the
+    // K rows committed and the V copies failed - the real partial commit, where the fixture can read a ring
+    // whose K half moved and whose V half did not. Production leaves 0.
+    if (bounded && test_fault_commit == 1) {
+        poison("injected mid-commit fault (before enqueue) at advance(layer " + std::to_string(layer) +
+               ", rows " + std::to_string(rows) + ")");
+        throw std::runtime_error(std::string(muse_blk_gap_cache_poison) + " (reason: " + poison_reason + ")");
+    }
+    const bool staged_commit = bounded && swa[(size_t) layer] &&
+                               (int64_t) filled[(size_t) layer] + (int64_t) rows > (int64_t) ring_rows;
+    if (staged_commit) {
+        // The block succeeded, so this batch's rows are at the staging tail. Same-stream ordering puts these
+        // copies after the pack that wrote them; the fast-path test is slot()'s own expression - one rule,
+        // two sites, nothing to disagree about. A fault poisons rather than half-publishes, and the count is
+        // deliberately NOT moved - the cache is unusable for anything but reset().
+        const int pbase = filled[(size_t) layer];
+        try {
+            const int prefix_vis = pbase < window_rows - 1 ? pbase : window_rows - 1;
+            const int64_t row_bytes = (int64_t) kv_dim * (int64_t) sizeof(__half);
+            for (int which = 0; which < 2; ++which) {
+                if (bounded && test_fault_commit == 2 && which == 1) {
+                    poison("injected commit fault after the K rows committed, before V, at advance(layer " +
+                           std::to_string(layer) + ", rows " + std::to_string(rows) + ")");
+                    throw std::runtime_error(std::string(muse_blk_gap_cache_poison) + " (reason: " + poison_reason + ")");
+                }
+                __half * ring = which ? v[(size_t) layer] : k[(size_t) layer];
+                const __half * src = (which ? ws_v : ws_k) + (int64_t) prefix_vis * kv_dim;
+                int64_t done = 0;   // the destination wraps; the source (staging tail) is contiguous
+                while (done < rows) {
+                    const int64_t dst = ((int64_t) pbase + done) % ring_rows;
+                    const int64_t run = std::min<int64_t>(rows - done, ring_rows - dst);
+                    b_ck(hipMemcpyAsync(ring + dst * kv_dim, src + done * kv_dim, (size_t) run * row_bytes,
+                                        hipMemcpyDeviceToDevice, st),
+                         "bounded KV ring completion copy");
+                    done += run;
+                }
+            }
+            // Publication follows COMPLETION, not queueing (r3 verdict, point 2): once `filled` moves, hosts
+            // downstream will size the next batch's staging copies and rewind's floor from it, so the commit
+            // it describes must be on the media, not merely in a queue. A fast-path batch enqueues nothing
+            // here and syncs nothing: its rows were written by the pack kernel on `st` and every later user
+            // is queued after that kernel on `st`, exactly as the control route has always ordered them.
+            b_ck(hipStreamSynchronize(st), "bounded KV ring completion sync");
+        } catch (const std::exception & e) {
+            poison(std::string("advance(layer ") + std::to_string(layer) + ", rows " +
+                   std::to_string(rows) + "): " + e.what());
+            throw;
+        }
+    }
     filled[(size_t) layer] += rows;
+    if (bounded) {
+        // The physical high-water is what the retained floor is derived from; it only ever moves forward with
+        // real commits, and reset/release are the only things that clear it. A rewind moves the LOGICAL
+        // counter and must never pull this back - the overwritten row stays overwritten.
+        if (filled[(size_t) layer] > phys_hw) phys_hw = filled[(size_t) layer];
+        in_flight[(size_t) layer] = 0;
+        in_flight_rows[(size_t) layer] = -1;
+        if (ws_owner == layer) { ws_owner = -1; ws_staged_rows = 0; }
+    }
+}
+
+void MuseKvCache::reset(hipStream_t st) {
+    if (layers <= 0 || filled.size() != (size_t) layers)
+        throw std::runtime_error(std::string(muse_blk_gap_cache_init) + ": reset on a cache with " +
+                                 std::to_string(layers) + " layers");
+    try {
+        for (int l = 0; l < layers; ++l) {
+            const int rows = bounded && swa[(size_t) l] ? ring_rows : capacity;
+            const size_t bytes = (size_t) rows * (size_t) kv_dim * sizeof(__half);
+            b_ck(hipMemsetAsync(k[(size_t) l], 0, bytes, st), "reset KV cache K");
+            b_ck(hipMemsetAsync(v[(size_t) l], 0, bytes, st), "reset KV cache V");
+        }
+        if (bounded && ws_k) {
+            const size_t bytes = (size_t) ws_rows * (size_t) kv_dim * sizeof(__half);
+            b_ck(hipMemsetAsync(ws_k, 0, bytes, st), "reset KV staging K");
+            b_ck(hipMemsetAsync(ws_v, 0, bytes, st), "reset KV staging V");
+        }
+        // r3 verdict, point 2: a clear that was only QUEUED has not cleared anything. The zeroing COMPLETES
+        // before any host state is relaxed; if the sync fails, the catch keeps the cache poisoned and the
+        // throw stands, so a reset nobody could prove never silently admits a fresh sequence.
+        b_ck(hipStreamSynchronize(st), "reset KV completion sync");
+    } catch (const std::exception & e) {
+        poison(std::string("reset: ") + e.what());
+        throw;
+    }
+    std::fill(filled.begin(), filled.end(), 0);
+    poisoned = false;   // reset is the only way out: rows, counts, poison, reservations and the floor - together
+    poison_reason.clear();
+    stage_rows_peak = stage_batch_peak = 0;
+    std::fill(in_flight.begin(), in_flight.end(), 0);
+    std::fill(in_flight_rows.begin(), in_flight_rows.end(), -1);
+    ws_owner = -1;
+    ws_staged_rows = 0;
+    phys_hw = 0;   // the media really is zeroed now, so the floor it carried is gone with it
+}
+
+bool MuseKvCache::rewind(int p0, std::string * why_not) {
+    auto no = [&why_not](const std::string & m) { if (why_not) *why_not = m; return false; };
+    // No count moves on any refusal path below, so a refused rewind leaves the cache exactly askable again.
+    if (layers <= 0 || filled.size() != (size_t) layers)
+        return no("the cache is not initialised, so there is no sequence to rewind");
+    if (!bounded)
+        return no("this is the full-history control cache: every position it wrote is still held, and rewind "
+                  "is not part of the route that uses it");
+    if (poisoned)
+        return no("the cache is poisoned after a failed device operation; only reset() may follow - rewinding "
+                  "would read rows whose committed state is unknown");
+    for (int l = 0; l < layers; ++l)
+        if (in_flight[(size_t) l])
+            return no("a batch is in flight for block " + std::to_string(l) +
+                      ": advance() or reset() must settle it before a rewind between passes");
+    int H = filled[0];
+    for (int l = 1; l < layers; ++l)
+        if (filled[(size_t) l] != H)
+            return no("the layers end at different positions (block 0 at " + std::to_string(H) + ", block " +
+                      std::to_string(l) + " at " + std::to_string(filled[(size_t) l]) +
+                      "): this is an interrupted pass, and without rollback proof the cache serves only reset()");
+    if (p0 < 0 || p0 > H)
+        return no("target " + std::to_string(p0) + " is outside the retained sequence [0, " + std::to_string(H) + "]");
+    // The retained floor belongs to the MEDIA, not the logical counter (r3 verdict, point 1): phys_hw is the
+    // highest position ever committed to the rings, and a rewind moves only the counts - the row that commit
+    // overwrote stays overwritten. Deriving the floor from H instead (r2) let rewind(2061) lower it and then
+    // wrongly admit rewind(2060), whose window starts at a position 2061 had already replaced.
+    const long long need_start = (long long) p0 - (window_rows - 1) > 0 ? (long long) p0 - (window_rows - 1) : 0;
+    const long long floor = phys_hw > (long long) ring_rows ? phys_hw - (long long) ring_rows : 0;
+    if (need_start < floor)
+        return no("the history a query at " + std::to_string(p0) + " needs starts at " + std::to_string(need_start) +
+                  ", but the retained floor is " + std::to_string(floor) + " (physical high-water " +
+                  std::to_string(phys_hw) + " - ring " + std::to_string(ring_rows) + "): that row was overwritten, "
+                  "and the floor is fixed by the physical high-water and the ring capacity - a rewind moves the "
+                  "logical counter, never the floor, and the floor survives every rewind");
+    for (int l = 0; l < layers; ++l) filled[(size_t) l] = p0;   // phys_hw deliberately untouched: rows keep living
+    return true;
 }
 
 long long MuseKvCache::bytes() const {
-    return (long long) layers * 2LL * (long long) capacity * (long long) kv_dim * (long long) sizeof(__half);
+    if (!bounded)
+        return (long long) layers * 2LL * (long long) capacity * (long long) kv_dim * (long long) sizeof(__half);
+    long long nfull = 0, nswa = 0;
+    for (char s : swa) { if (s) ++nswa; else ++nfull; }
+    const long long unit = 2LL * (long long) kv_dim * (long long) sizeof(__half);   // K and V, one row
+    return nfull * (long long) capacity * unit + nswa * (long long) ring_rows * unit +
+           (ws_k ? 2LL * (long long) ws_rows * (long long) kv_dim * (long long) sizeof(__half) : 0LL);
+}
+
+std::string MuseKvCache::bytes_note() const {
+    if (!bounded) return std::string();
+    long long nfull = 0, nswa = 0;
+    for (char s : swa) { if (s) ++nswa; else ++nfull; }
+    const long long unit = 2LL * (long long) kv_dim * (long long) sizeof(__half);
+    return ",bounded-kv=windowed-layers-" + std::to_string(nswa) + "-retained-" + std::to_string(ring_rows) +
+           "-rows(" + std::string(ring_rows < window_rows ? "bound-capped-" : "=file-window-") +
+           std::to_string(window_rows) + ";fixed-" +
+           std::to_string(nswa * ring_rows * unit) + "B)" +
+           ",full-layers-" + std::to_string(nfull) + "-" + std::to_string(capacity) +
+           "-rows;full-" + std::to_string(nfull * capacity * unit) + "B-growing)" +
+           ",transient-staging-2x" + std::to_string(ws_rows) + "-rows(window-" + std::to_string(window_rows) +
+           "-1+admit-" + std::to_string(admit_rows) + ";staging-" +
+           std::to_string(2LL * ws_rows * (long long) kv_dim * (long long) sizeof(__half)) + "B)";
+}
+
+std::string MuseKvCache::usage_note(int rows_used) const {
+    if (!bounded) return std::string();
+    long long nfull = 0, nswa = 0;
+    for (char s : swa) { if (s) ++nswa; else ++nfull; }
+    // Allocated vs used per class, and staging allocated vs the worst batch slot() actually staged - the
+    // numbers a sizing review needs, reported rather than derived from the formula a second time.
+    return ",bounded-usage: retained-rows-allocated windowed-" + std::to_string(nswa * ring_rows) +
+           "(used-" + std::to_string(rows_used < ring_rows ? rows_used : ring_rows) + " per windowed layer" +
+           (rows_used > ring_rows ? ", older evicted" : "") + ") full-" + std::to_string(nfull * capacity) +
+           "(used-" + std::to_string(rows_used) + " per full layer), staging-rows-" + std::to_string(ws_rows) +
+           "(peak-batch-" + std::to_string(stage_batch_peak) + ", peak-span-" + std::to_string(stage_rows_peak) + ")";
 }
 
 static std::string bn(int layer, const char * tail) { return "blk." + std::to_string(layer) + "." + tail; }
@@ -387,12 +822,30 @@ static float b_rope_base(const MuseConfig & c, int layer) {
 //
 // The window text follows the same rule: what must fit inside one window is the keys that were read, so the cached
 // route states the total rather than the batch length. Both are enforced by b_validate, not asserted here.
-static std::string b_mask_fact(const MuseConfig & c, int layer, int T, int pbase, bool cached, int seq_cap) {
+static std::string b_mask_fact(const MuseConfig & c, int layer, int T, int pbase, bool cached, int seq_cap,
+                               bool bounded_kv = false, int ring_rows = 0, int admit_rows = 0) {
     const bool swa = (size_t) layer < c.is_swa.size() && c.is_swa[layer];
     std::string s = "mask=causal";
     if (cached) {
-        s += ",cache=per-layer-retained-f16,cache_rows_in_front=" + std::to_string(pbase) +
-             ",cache_rows_read=" + std::to_string((int64_t) pbase + T);
+        // BL-115: a bounded windowed layer states what it REALLY read - the assembled window's numbers, the
+        // ring's depth, and the absolute first/last visible key - so a row from a bounded run cannot be
+        // mistaken for a row from the full-history control it is numerically equal to. Every other route's
+        // text is untouched (bounded_kv false keeps the accepted wording byte for byte).
+        if (bounded_kv && swa && c.n_swa > 0) {
+            const int64_t prefix_vis = pbase < c.n_swa - 1 ? pbase : c.n_swa - 1;
+            s += ",cache=per-layer-bounded-f16-ring,ring_rows=" + std::to_string(ring_rows) +
+                 ",admit_rows=" + std::to_string(admit_rows) +
+                 ",cache_rows_in_front_read=" + std::to_string(prefix_vis) +
+                 ",cache_rows_read=" + std::to_string(prefix_vis + T) +
+                 ",first_absolute_key_read=" + std::to_string((int64_t) pbase - prefix_vis) +
+                 ",last_absolute_key_read=" + std::to_string((int64_t) pbase + T - 1);
+        } else if (bounded_kv) {
+            s += ",cache=per-layer-retained-f16(bounded-route-full-history-layer),cache_rows_in_front=" +
+                 std::to_string(pbase) + ",cache_rows_read=" + std::to_string((int64_t) pbase + T);
+        } else {
+            s += ",cache=per-layer-retained-f16,cache_rows_in_front=" + std::to_string(pbase) +
+                 ",cache_rows_read=" + std::to_string((int64_t) pbase + T);
+        }
     } else {
         s += ",cache=per-call-scratch-no-retained-kv";
     }
@@ -504,7 +957,9 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     const bool rope_on = c.is_rope(bc.layer);
     const int nrot = rope_on ? (c.rope_dims > 0 ? c.rope_dims : c.head_dim) : 0;
     const std::string rope_fact = b_rope_fact(c, bc.layer, bc.rope_mode),
-                    mask_fact = b_mask_fact(c, bc.layer, T, bc.pbase, bc.kv != nullptr, bc.seq_cap);
+                    mask_fact = b_mask_fact(c, bc.layer, T, bc.pbase, bc.kv != nullptr, bc.seq_cap,
+                                            bc.kv ? bc.kv->bounded : false, bc.kv ? bc.kv->ring_rows : 0,
+                                            bc.kv ? bc.kv->admit_rows : 0);
     hipStream_t st = bc.st;
     // One block per 256 elements OF THE ARRAY BEING WALKED: an element-count-derived grid, never a
     // borrowed one, because the attention tail moves between QD-wide, E-wide and FF-wide arrays and a
@@ -588,14 +1043,16 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     // batch's rows in one pass. The pack offset and the read address are the only difference between the two routes,
     // and both come from one `slot` call, so a route cannot read the rows after its prefix in place of the prefix.
     __half * kc_p = nullptr, * vc_p = nullptr, * kc_r = nullptr, * vc_r = nullptr;
+    int attn_pbase = bc.pbase;   // what Gemm::attn is handed as its prefix length; the slot may shift it (BL-115)
     DevBuf kc_scratch, vc_scratch;
     if (bc.kv) {
         MuseKvSlot sl;
-        bc.kv->slot(bc.layer, bc.pbase, T, &sl);
+        bc.kv->slot(bc.layer, bc.pbase, T, st, &sl);
         kc_p = sl.k_pack;
         vc_p = sl.v_pack;
         kc_r = sl.k_read;
         vc_r = sl.v_read;
+        attn_pbase = sl.pbase_attn;
     } else {
         kc_scratch.alloc((size_t) T * KVD * 2);
         vc_scratch.alloc((size_t) T * KVD * 2);
@@ -628,7 +1085,7 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     // they always have. Every query inside its first window computes boundary 0 and takes exactly the loops the
     // accepted runs took, so those bytes do not move - see k_attn_softmax (gemm.hip) for the same statement.
     const bool swa_layer = (size_t) bc.layer < c.is_swa.size() && c.is_swa[bc.layer];
-    bc.gemm->attn(q_rope, kc_r, vc_r, gate.as<float>(), ao.as<float>(), T, bc.pbase, NH, NKV,
+    bc.gemm->attn(q_rope, kc_r, vc_r, gate.as<float>(), ao.as<float>(), T, attn_pbase, NH, NKV,
                   HD, 1.0f / sqrtf((float) HD), (swa_layer && c.n_swa > 0) ? c.n_swa : 0);
     b_wait(st, "attention", w);
     // The op token ATTENTION is a LOCAL diagnostic label, not a member of the accepted operation
@@ -735,7 +1192,7 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     // block. The K and V rows were written earlier and cannot be unwritten, but a block that throws in the output
     // projection, the FFN or this residual did not produce the hidden state those rows belong with, so its rows stay
     // out of the count and the next `slot` call refuses on the mismatch rather than reading them as a prefix.
-    if (bc.kv) bc.kv->advance(bc.layer, T);
+    if (bc.kv) bc.kv->advance(bc.layer, T, st);
 }
 
 } // namespace g9

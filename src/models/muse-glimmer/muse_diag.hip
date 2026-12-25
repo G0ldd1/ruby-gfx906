@@ -599,6 +599,83 @@ static void muse_check_room(const MuseConfig & c, long long kv_rows, long long h
                                  std::to_string(free_b) + " bytes free; refused before allocating");
 }
 
+// BL-115 r3 (r2 verdict, point 3): the bounded route's room question, with the bounded route's OWN terms -
+// retained windowed rings + retained full-attention rows + staging, each exactly as init_bounded will size
+// them, each product and sum overflow-checked - instead of the dense full-history estimate. It runs where
+// muse_check_room runs, BEFORE the request allocates anything: r2 checked admission only at the cache's own
+// line, after the run's buffers were already up. A card that will not answer the free-memory question is
+// refused here too: an arithmetic-chosen geometry nobody could check is not an admitted ask. Returns what
+// it charged so the run's note states the number the refusal WOULD have named (the note must not quietly
+// revert to the dense figure the bounded arm never paid or would never pay).
+// r7 F3: the bounded route's byte arithmetic, split out of the card query so g9-cptest pins the numbers a run
+// would be charged WITHOUT a card. The terms, the overflow chain and the refusal words are the ones
+// muse_check_room_bounded charged before the split; only who asks the card moved. This is a lower bound by
+// construction: retained rings + full histories + the ONE shared staging buffer + projected logits rows, plus
+// MUSE_ROOM_HEADROOM_B for the scratch no formula here models (gemm workspace, rope tables, chain buffers,
+// the embedding upload). Fields stay separate so an accounting case can name which term it is checking.
+MuseBoundedNeed muse_bounded_need(const MuseConfig & c, long long seq_rows, long long head_rows,
+                                  int admit, const char * who) {
+    MuseBoundedNeed n;
+    const long long window = (long long) c.n_swa;   // >0: muse_kv_bounded_requested refused a windowless file
+    n.ring_rows = window < seq_rows ? window : seq_rows;
+    // The SAME effective admission the cache computes (r4 verdict point 1): min(requested, ring). r3 threw here
+    // and in init_bounded on admit > ring while the route always passed 512, so a short valid run refused
+    // itself at both sites; one clamped formula over identical inputs cannot disagree between the two sites.
+    n.stage_rows = (long long) admit < n.ring_rows ? (long long) admit : n.ring_rows;
+    for (size_t l = 0; l < c.is_swa.size(); ++l) { if (c.is_swa[l]) ++n.nswa; else ++n.nfull; }
+    const long long cap_prefix = seq_rows - 1 < window - 1 ? seq_rows - 1 : window - 1;
+    n.ws_rows = cap_prefix + n.stage_rows;   // mirror of init_bounded, int-depth guard included
+    const long long row_bytes = 2LL * (long long) c.kv_dim() * (long long) sizeof(__half);
+    long long a = 0, b = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0, kv = 0, lg = 0, lower = 0, need = 0;
+    if (n.ws_rows > (long long)2147483647)   // the same guard init_bounded runs, before any cost is charged
+        throw std::runtime_error(std::string("muse-diag: ") + who + " sizes a staging depth of " +
+                                 std::to_string(n.ws_rows) + " rows, past what the row arithmetic holds;"
+                                 " refused before allocating");
+    if (__builtin_mul_overflow(n.ring_rows, row_bytes, &a) || __builtin_mul_overflow(n.nswa, a, &t1) ||
+        __builtin_mul_overflow(seq_rows, row_bytes, &b) || __builtin_mul_overflow(n.nfull, b, &t2) ||
+        __builtin_add_overflow(t1, t2, &kv) ||
+        __builtin_mul_overflow(2LL, n.ws_rows, &a) || __builtin_mul_overflow(a, (long long) c.kv_dim() *
+                                        (long long) sizeof(__half), &t3) ||
+        __builtin_add_overflow(kv, t3, &lower) ||
+        __builtin_mul_overflow(2LL * head_rows, (long long) c.n_vocab * 4LL, &lg) ||
+        __builtin_mul_overflow(1LL, lg, &t4) || __builtin_add_overflow(lower, t4, &lower) ||
+        __builtin_add_overflow(lower, MUSE_ROOM_HEADROOM_B, &need))
+        throw std::runtime_error(std::string("muse-diag: ") + who + " has a bounded geometry (" +
+                                 std::to_string(n.nswa) + " windowed x " + std::to_string(n.ring_rows) + " + " +
+                                 std::to_string(n.nfull) + " full x " + std::to_string(seq_rows) + " + staging 2 x " +
+                                 std::to_string(n.ws_rows) + " rows) that does not fit addressable arithmetic;"
+                                 " refused before allocating");
+    n.retained_b = kv;
+    n.staging_b = t3;
+    n.logits_b = lg;
+    n.headroom_b = MUSE_ROOM_HEADROOM_B;
+    n.lower_b = lower;
+    n.need_b = need;
+    return n;
+}
+
+static long long muse_check_room_bounded(const MuseConfig & c, long long seq_rows, long long head_rows,
+                                         int admit, const char * who) {
+    const MuseBoundedNeed n = muse_bounded_need(c, seq_rows, head_rows, admit, who);
+    size_t free_b = 0, total_b = 0;
+    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess)
+        throw std::runtime_error(std::string("muse-diag: ") + who + " is a bounded ask whose sizing came from"
+                                 " arithmetic, and the card would not answer the free-memory question; refused"
+                                 " before allocating");
+    if ((long long) free_b < n.need_b)
+        throw std::runtime_error(std::string("muse-diag: ") + who + " would size AT LEAST " + std::to_string(n.need_b) +
+                                 " bytes: a checked lower bound of " + std::to_string(n.lower_b) + " (retained " +
+                                 std::to_string(n.nswa) + " windowed rings x " + std::to_string(n.ring_rows) +
+                                 " rows + " +
+                                 std::to_string(n.nfull) + " full-attention layers x " + std::to_string(seq_rows) +
+                                 " rows + staging 2 x " + std::to_string(n.ws_rows) + " rows + " +
+                                 std::to_string(head_rows) + " projected logits rows) plus " +
+                                 std::to_string(MUSE_ROOM_HEADROOM_B) + " headroom for the unmodelled scratch; the"
+                                 " card reports " + std::to_string((long long) free_b) + " free of " +
+                                 std::to_string((long long) total_b) + "; refused before allocating");
+    return n.need_b;
+}
+
 // The one ceiling a declared bound may reach: the smaller of the built MUSE_SEQ_CAP_MAX and the file's own trained
 // context when that is stated and smaller. Exported so the MuseEngine startup line and the CLI Muse branches check
 // the SAME number the library enforces - CTX-2 asked for one rule, not three that happen to agree.
@@ -614,6 +691,104 @@ long long muse_seq_ceiling(const MuseConfig & c) {
 // default that keeps the run on the file's own window, which is every accepted comparison. It may not pass
 // muse_seq_ceiling (built ceiling vs the file's trained context, whichever is smaller), and it never sits below the
 // window it extends. Tools guard their own text earlier; the library is the ceiling, so a library caller gets it too.
+// BL-115's opt-in: G9_MUSE_KV_BOUNDED=1 asks the GENERATION routes to size windowed layers as bounded rings
+// (see MuseKvCache::init_bounded) instead of full-history rows. Read here, once per run request, nowhere else:
+// the diagnostic ladder and the teacher-forced scoring surface never call it, so the accepted routes and the
+// scoring defaults cannot be moved by an environment the way a scoring gate reads them. A file without a
+// sliding window has nothing to bound, and the ask is refused rather than quietly ignored.
+//
+// The staging admission this route asks for: a fixed number of rows per batch, decided here and never
+// derived from T, so a longer prompt changes what is REFUSED and never what is allocated (BL-115 r2). At
+// 512 rows the staging buffer is window - 1 + 512 rows per K and V; a step needs 1, a prefill needs T.
+static constexpr int MUSE_KV_STAGE_ROWS = 512;
+
+// BL-115 r6: the bounded route's prefill batch schedule - declared in muse_diag.h so g9-cptest pins THE SAME
+// function the route runs. Front-greedy batches of at most `stage_rows`; the documented properties (sum exactly
+// total, sizes in [1, stage_rows], forward order, no zero-length tail, exactly ceil(total/stage) batches) are
+// what every P1/P2 case and, downstream, every per-batch admission in MuseKvCache::slot then rest on. The route
+// calls this ONLY after muse_check_prompt refused the empty prompt and the past-int count, and only with the
+// effective admission it computed from the run's own bounds, so both arguments are positive ints here; the
+// planner still names a non-positive ask instead of computing nonsense from it.
+std::vector<int> muse_plan_chunks(int total_rows, int stage_rows) {
+    if (total_rows < 1 || stage_rows < 1)
+        throw std::runtime_error(std::string(muse_gen_gap_chunk_plan) + ": asked for " +
+                                 std::to_string(total_rows) + " rows at a stage of " +
+                                 std::to_string(stage_rows) + " rows");
+    std::vector<int> plan;
+    for (int left = total_rows; left > 0; ) {
+        const int take = left < stage_rows ? left : stage_rows;
+        plan.push_back(take);
+        left -= take;
+    }
+    return plan;
+}
+
+// r7 F1/F2: the per-batch decisions MuseModel::run makes, defined here and declared in muse_diag.h so the route
+// and g9-cptest share one implementation of each. The block-0 rule is the whole content of the F1 fix: the
+// batch's residual entry is the buffer handed in, selected by POSITION IN THE CHAIN, never by what a previous
+// batch left bound. For block > 0 the operand is the engine's current binding - which is the previous block's
+// output because the loop rebinds it after every block - never chain[flip], which at that moment names the
+// buffer the block is about to write.
+DevBuf & muse_chunk_head_residual(DevBuf * current, DevBuf * entry, int block) {
+    if (block == 0) {
+        if (!entry)
+            throw std::runtime_error("muse-gen: muse_chunk_head_residual was asked which buffer a batch's block"
+                                     " 0 reads with no entry buffer bound; a chain starting from nothing is a"
+                                     " planning error, refused by name");
+        return *entry;
+    }
+    if (!current)
+        throw std::runtime_error("muse-gen: muse_chunk_head_residual was asked for a later block's operand with"
+                                 " nothing bound by the preceding block; that is a planning error, refused by name");
+    return *current;
+}
+
+std::vector<int64_t> muse_chunk_positions(int chunk_first, int rows) {
+    if (chunk_first < 0 || rows < 1)
+        throw std::runtime_error("muse-gen: muse_chunk_positions takes a non-negative absolute first position and"
+                                 " a positive row count; a batch with no rows schedules nothing and is refused by"
+                                 " name: got start " + std::to_string(chunk_first) + ", rows " +
+                                 std::to_string(rows));
+    std::vector<int64_t> pos((size_t) rows);
+    for (int i = 0; i < rows; ++i) pos[(size_t) i] = (int64_t) chunk_first + (int64_t) i;
+    return pos;
+}
+
+int muse_chunk_head_row(int last_batch_rows) {
+    if (last_batch_rows < 1)
+        throw std::runtime_error("muse-gen: the prefill head projects the last row of a batch of at least one"
+                                 " row; a batch extent of " + std::to_string(last_batch_rows) +
+                                 " is a planning error, refused by name");
+    return last_batch_rows - 1;
+}
+
+int muse_chunk_head_base(int total_rows, const std::vector<int> & chunks) {
+    long long sum = 0;
+    for (int r : chunks) sum += r;
+    if (total_rows < 1 || chunks.empty() || sum != (long long) total_rows)
+        throw std::runtime_error(std::string(muse_gen_gap_chunk_plan) + " - the schedule handed to the head sums"
+                                 " to " + std::to_string(sum) + " rows, not the prompt's " +
+                                 std::to_string(total_rows) + "; no absolute base can be named from it");
+    return total_rows - chunks.back();
+}
+
+std::vector<long long> muse_gen_compare_positions(int total_rows, const std::vector<int> & chunks, int steps) {
+    const int head_base = muse_chunk_head_base(total_rows, chunks);   // checks the schedule before trusting it
+    std::vector<long long> p;
+    p.push_back((long long) head_base + (long long) muse_chunk_head_row(chunks.back()));
+    for (int s = 0; s < steps; ++s) p.push_back((long long) total_rows + (long long) s);
+    return p;
+}
+
+static bool muse_kv_bounded_requested(const MuseConfig & c) {
+    const char * e = getenv("G9_MUSE_KV_BOUNDED");
+    if (!e || strcmp(e, "1") != 0) return false;
+    if (c.n_swa <= 0)
+        throw std::runtime_error("muse: G9_MUSE_KV_BOUNDED=1 asks for a bounded windowed cache but this file"
+                                 " configures no sliding window - there is nothing to bound");
+    return true;
+}
+
 static void muse_check_bound(const MuseConfig & c, int seq_cap) {
     if (seq_cap < 0)
         throw std::runtime_error("muse-diag: a declared bound of " + std::to_string(seq_cap) +
@@ -1486,7 +1661,7 @@ struct QuietMuseReporter : MuseStageReporter {
 // past the window the file configures. muse_greedy asks once, while the ask and the file are still cheap to read - so
 // a bad ask is refused without a model being uploaded - and `run` asks again of its own request, so no caller reaches a
 // device with a prompt that should not have been run. Same facts, same words, one place.
-static void muse_check_prompt(const MuseConfig & c, const std::vector<int32_t> & prompt, int max_steps, int seq_cap) {
+void muse_check_prompt(const MuseConfig & c, const std::vector<int32_t> & prompt, int max_steps, int seq_cap) {
     if (prompt.empty()) throw std::runtime_error("muse-diag: no tokens to run");
     if (max_steps < 1)
         throw std::runtime_error("muse-diag: the generation count is " + std::to_string(max_steps) +
@@ -1773,116 +1948,228 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     // actually retained - and the logits term the peak of the head call below: ONE row when BL-113's projection is on
     // (the default) and T rows when G9_MUSE_FULL_HEAD=1 asks for the full head. `head_rows` is the same bool the head
     // call reads, so the estimate and the extent cannot disagree. Both before a byte of either is sized.
-    const long long gen_head_rows = I.head_full ? (long long) T : 1LL;
-    muse_check_room(c, (long long) T + (long long) max_steps, gen_head_rows, "this request");
-    // What that check charged, kept for the run's own note: the same function, the same two extents, so the number a
-    // reader sees is the number the refusal would have named. Nothing is allocated by this line.
-    const long long gen_room_lower = muse_seq_bytes(c, (long long) T + (long long) max_steps, gen_head_rows);
+    // BL-115 r3 and r6: the opt-in is read HERE, at the room question, so every bounded admission - the
+    // prefill's batch schedule and the exact bounded geometry - runs before this request allocates anything.
+    // r3 refused a prefill larger than one admitted batch and called that refusal temporary machinery; r6
+    // delivers what the machinery stood in for: muse_plan_chunks splits the prefill into admitted batches of at
+    // most the SAME effective admission, so the staging cap MUSE_KV_STAGE_ROWS never moves and a longer prompt
+    // changes how many batches run, never how large any batch or any retained buffer is. The bounded admission
+    // below feeds both this file's schedule and MuseKvCache::slot's admission from one formula over the run's
+    // actual bounds (r4 point 1), which is what makes every scheduled batch admissible by construction.
+    const bool bounded_kv = muse_kv_bounded_requested(c);
+    // The effective admission for THIS ask, from the actual bounds, by the same formula the cache uses
+    // (r4 point 1): a short run's ring is its sequence length, so its admission shrinks with it and a valid
+    // T=5 run is admitted; the schedule is that admission applied to T. Unbounded, the run is one batch of T
+    // rows - the exact batch every accepted route ran - and the chunk loop below runs once, at pbase 0.
+    const long long gen_seq = (long long) T + (long long) max_steps;
+    const long long gen_ring = (long long) c.n_swa < gen_seq ? (long long) c.n_swa : gen_seq;
+    const long long gen_stage = (long long) MUSE_KV_STAGE_ROWS < gen_ring ? (long long) MUSE_KV_STAGE_ROWS : gen_ring;
+    const std::vector<int> gen_chunks = bounded_kv ? muse_plan_chunks(T, (int) gen_stage)
+                                                   : std::vector<int>{T};
+    // The one unsupported pairing, stated rather than silently downgraded (BL-115 r6 P4): a full-row head projects
+    // EVERY prompt row, whose hidden rows a chunked prefill does not hold past its last batch - keeping them
+    // all would be exactly the whole-prompt allocation the bounded route exists to avoid. The last-row head
+    // (G9_MUSE_FULL_HEAD unset) is this arm's supported head, and a bounded run that fits in ONE batch keeps
+    // both heads working exactly as the accepted r4 behavior. Refused before allocating, naming both asks.
+    if (bounded_kv && I.head_full && gen_chunks.size() > 1)
+        throw std::runtime_error("muse: G9_MUSE_FULL_HEAD=1 and this " + std::to_string(T) + "-row prefill's"
+                                 " chunked bounded route (" + std::to_string(gen_chunks.size()) + " admitted"
+                                 " batches of at most " + std::to_string(gen_stage) + " rows) cannot run"
+                                 " together: a full-row head projects every row of the prompt, and a chunked"
+                                 " prefill holds only its last batch's hidden rows. The last-row head is the"
+                                 " supported arm here; refused before allocating");
+    // `gen_head_rows` stays the extent the head below actually projects: T for a full-head run (reachable only
+    // unchunked), one row otherwise - the room estimate and the head call read this same value, so an arm can
+    // never be charged for an extent it is not projecting.
+    const long long gen_head_rows = (I.head_full && (!bounded_kv || gen_chunks.size() == 1)) ? (long long) T : 1LL;
+    const long long gen_room_lower = bounded_kv
+        ? muse_check_room_bounded(c, (long long) T + (long long) max_steps, gen_head_rows, MUSE_KV_STAGE_ROWS,
+                                  "this bounded request")
+        : (muse_check_room(c, (long long) T + (long long) max_steps, gen_head_rows, "this request"),
+           muse_seq_bytes(c, (long long) T + (long long) max_steps, gen_head_rows));
 
+    // Chunked-prefill buffer extents (BL-115 r6): a bounded run sizes every batch-row buffer at ONE admitted
+    // batch and reuses them batch after batch, so no row buffer grows with the prompt; gen_batch_rows is the
+    // largest batch muse_plan_chunks can emit here. A short bounded run's extent is exactly what r4 sized (the
+    // whole prompt fits one batch), and an unbounded run keeps the accepted T-row extent untouched.
+    const int gen_batch_rows = bounded_kv && (int) gen_stage < T ? (int) gen_stage : T;
     DevBuf x, embd_norm, q, k, v, g;
-    x.alloc((size_t) T * E * 4);
-    embd_norm.alloc((size_t) T * E * 4);
-    q.alloc((size_t) T * QD * 4);
-    k.alloc((size_t) T * KVD * 4);
-    v.alloc((size_t) T * KVD * 4);
-    g.alloc((size_t) T * QD * 4);
+    x.alloc((size_t) gen_batch_rows * E * 4);
+    embd_norm.alloc((size_t) gen_batch_rows * E * 4);
+    q.alloc((size_t) gen_batch_rows * QD * 4);
+    k.alloc((size_t) gen_batch_rows * KVD * 4);
+    v.alloc((size_t) gen_batch_rows * KVD * 4);
+    g.alloc((size_t) gen_batch_rows * QD * 4);
+    DevBuf normed;
+    normed.alloc((size_t) gen_batch_rows * E * 4);
 
     const clk::time_point t_pre0 = clk::now();
-    std::vector<float> host((size_t) T * E);
-    for (int i = 0; i < T; ++i) embed_row(f, emb, prompt[i], host.data() + (size_t) i * E);
-    ck(hipMemcpyAsync(x.p, host.data(), (size_t) T * E * 4, hipMemcpyHostToDevice, st), "upload embedding rows");
-
-    k_m_rmsnorm_u<<<T, 256, 0, st>>>(x.as<float>(), embd_norm.as<float>(), E, c.eps);
-    ck(hipGetLastError(), "unweighted embedding norm launch");
-    ck(hipStreamSynchronize(st), "unweighted embedding norm");
-
-    const float * an = w.vec("blk.0.attn_norm.weight");
-    if (!an) throw std::runtime_error("muse-diag: blk.0.attn_norm.weight was not uploaded as an fp32 array");
-    DevBuf normed;
-    normed.alloc((size_t) T * E * 4);
-    k_m_rmsnorm<<<T, 256, 0, st>>>(embd_norm.as<float>(), an, normed.as<float>(), E, c.eps);
-    ck(hipGetLastError(), "block 0 attn_norm launch");
-    ck(hipStreamSynchronize(st), "block 0 attn_norm");
-
-    // A new chunk for this run: the same call the one-shot path made at the same point, on the handle's engine. The
-    // engine itself outlives the run, so a second request does not build the dequantising stream and scratch again.
-    gemm.begin();
-
-    // Block 0's four projections come from the same normed input through the same GEMM path the measured prefill's
-    // preamble used, in this file, under this file's compile options - the block-0 entry the accepted full-depth
-    // bytes were produced by, not the -ffp-contract=off block head that would re-round them.
-    struct { const char * stage, * weight; DevBuf * dst; int64_t n; } proj[] = {
-        { "Qcur", "blk.0.attn_q.weight",   &q, QD },
-        { "Kcur", "blk.0.attn_k.weight",   &k, KVD },
-        { "Vcur", "blk.0.attn_v.weight",   &v, KVD },
-        { "gate", "blk.0.attn_gate.weight", &g, QD },
-    };
-    for (auto & p : proj) {
-        gemm.run(w.mat(p.weight), normed.as<float>(), E, p.dst->as<float>(), p.n, T);
-        ck(hipStreamSynchronize(st), "projection");
-    }
-    ck(hipStreamSynchronize(st), "projections complete");
-
-    std::vector<int64_t> pos((size_t) T);
-    for (int i = 0; i < T; ++i) pos[(size_t) i] = i;
-
-    MuseKvCache kv;
-    // (CTX-6: the room question this line used to ask moved to the top of the request, before the first allocation.)
-    kv.init(n_blocks, (int) ((long long) T + (long long) max_steps), (int) KVD);
-
+    std::vector<float> host((size_t) gen_batch_rows * E);
+    // The chain's current-hidden binding. r7 F1: hid/hid_name are RE-BOUND at the top of every batch below -
+    // bound once here and carried (r6) made batch 2's block 0 read the previous batch's final block output as
+    // its input-and-residual operand. chain[] itself can live across batches: block 0 of a batch reads only
+    // the entry buffer (muse_chunk_head_residual), each flip side is written by that batch's preceding block
+    // before any read of it, and the last batch's output must outlive the loop for the finite scan and the
+    // head. The reset therefore covers exactly the bindings (hid, hid_name, flip), and nothing else carries.
     DevBuf * hid = &embd_norm;
     std::string hid_name = "embd_norm";
     DevBuf chain[2];
     int flip = 0;
-    for (int layer = 0; layer < n_blocks; ++layer) {
-        MuseBlockCtx bc{ &c, &w, &gemm, st, layer, T, 0, pos.data(), "consecutive-pairs" };
-        bc.suffix_stages = true;
-        bc.in_name = hid_name;
-        bc.kv = &kv;
-        bc.seq_cap = req.seq_cap;
-        // G9_MUSE_NOWAIT=1 applies here and in the cached-step loop below, and nowhere else: this loop's reporter is
-        // `quiet`, whose stage() throws the row away, so no read of the device is waiting on that row.
-        bc.stage_waits = I.stage_waits;
-        DevBuf * out = &chain[flip];
-        if (layer == 0) {
-            muse_block_tail(bc, q, k, v, g, *hid, *out, &quiet);
-        } else {
-            DevBuf nm, pq, pk, pv, pg;
-            muse_block_head(bc, *hid, nm, pq, pk, pv, pg, &quiet);
-            muse_block_tail(bc, pq, pk, pv, pg, *hid, *out, &quiet);
-        }
-        hid = out;
-        hid_name = "l_out-" + std::to_string(layer);
-        flip ^= 1;
-    }
-    ck(hipStreamSynchronize(st), "block chain complete");
+    MuseKvCache kv;
+    bool kv_sized = false;
+    int chunk_first = 0;
+    // The prompt pass, batch by batch (BL-115 r6). Unbounded, gen_chunks is {T}: ONE iteration at pbase 0 with
+    // every extent T - the accepted path's device statements in the accepted order. Bounded, each batch's
+    // MuseBlockCtx::pbase is the row count every earlier batch committed, which is exactly what
+    // MuseKvCache::slot checks per layer against what that layer HOLDS before handing out the read window: a
+    // batch starting while an earlier one had not committed its rows would be a named refusal, not a
+    // wrong-prefix read. Each batch finishes its 52-block chain under the stream sync below before the next is
+    // queued, so at every batch boundary all 52 counts equal chunk_first: the pass is contiguous by
+    // construction, and a caller that abandons the request at a boundary (a client that has gone, before the
+    // first decode step asks on_token) leaves no batch in flight, no partial rows, and a cache that dies with
+    // this request - there is no chunk-local state for a later request to read by mistake.
+    for (size_t ci = 0; ci < gen_chunks.size(); ++ci) {
+        const int p0 = chunk_first, rows_p = gen_chunks[ci];
+        // r7 F1 reset, before anything is queued for this batch: the chain enters at THIS batch's normalized
+        // embeddings and the flip is re-seeded. With these three bindings carried from the previous batch
+        // (r6), layer 0 here fed muse_block_tail the previous batch's last hidden - muse_block.hip:1126 adds
+        // that operand into every row - so at T=513 row 512's residual path carried row 0's state, a wrong
+        // value that is finite and passes every numeric check the run itself makes. g9-cptest pins the
+        // selection through muse_chunk_head_residual with distinct entry/chain sentinels on every batch of
+        // 513/600/1024/1025/2055; the mimic there shows those sentinels catch the r6 carryover.
+        hid = &embd_norm;
+        hid_name = "embd_norm";
+        flip = 0;
+        for (int i = 0; i < rows_p; ++i) embed_row(f, emb, prompt[p0 + i], host.data() + (size_t) i * E);
+        ck(hipMemcpyAsync(x.p, host.data(), (size_t) rows_p * E * 4, hipMemcpyHostToDevice, st), "upload embedding rows");
 
-    hbase.pos_first = 0;
-    hbase.pos_last = T - 1;
-    rep.base = hbase;
-    // BL-113 block B: this route reads one logits row and throws the rest away, so instead of copying T rows of
-    // vocabulary-sized logits to the host to look for a non-finite value, it asks the device the same question about
-    // the T x E hidden rows the head is about to consume and reads back one integer. Four bytes cross the bus, and a
-    // corrupted state is refused before anything is sampled, which is the property the all-row logit scan existed to
-    // give this route. The named position is a hidden row and element, not a vocabulary id - different evidence, and
-    // the message says which.
-    {
-        DevBuf first_bad;
-        first_bad.alloc(4);
-        ck(hipMemsetAsync(first_bad.p, 0xff, 4, st), "hidden-state finite scan init");
-        const long long n_hidden = (long long) T * E;
-        k_m_first_bad_hidden<<<(unsigned) ((n_hidden + 255) / 256), 256, 0, st>>>(
-            hid->as<float>(), n_hidden, first_bad.as<unsigned>());
-        ck(hipGetLastError(), "hidden-state finite scan launch");
-        unsigned bad = 0xffffffffu;
-        ck(hipMemcpyAsync(&bad, first_bad.p, sizeof bad, hipMemcpyDeviceToHost, st), "hidden-state finite scan read");
-        ck(hipStreamSynchronize(st), "hidden-state finite scan");
-        if (bad != 0xffffffffu)
-            throw std::runtime_error("muse-diag: the final hidden state is not finite at flat index " +
-                                     std::to_string(bad) + " (position " + std::to_string(bad / (unsigned) E) +
-                                     ", element " + std::to_string(bad % (unsigned) E) + "); the run refuses to"
-                                     " sample from it");
+        k_m_rmsnorm_u<<<rows_p, 256, 0, st>>>(x.as<float>(), embd_norm.as<float>(), E, c.eps);
+        ck(hipGetLastError(), "unweighted embedding norm launch");
+        ck(hipStreamSynchronize(st), "unweighted embedding norm");
+
+        const float * an = w.vec("blk.0.attn_norm.weight");
+        if (!an) throw std::runtime_error("muse-diag: blk.0.attn_norm.weight was not uploaded as an fp32 array");
+        k_m_rmsnorm<<<rows_p, 256, 0, st>>>(embd_norm.as<float>(), an, normed.as<float>(), E, c.eps);
+        ck(hipGetLastError(), "block 0 attn_norm launch");
+        ck(hipStreamSynchronize(st), "block 0 attn_norm");
+
+        // A new chunk for this run: the same call the one-shot path made at the same point, on the handle's engine. The
+        // engine itself outlives the run, so a second request does not build the dequantising stream and scratch again.
+        if (ci == 0) gemm.begin();
+
+        // Block 0's four projections come from the same normed input through the same GEMM path the measured prefill's
+        // preamble used, in this file, under this file's compile options - the block-0 entry the accepted full-depth
+        // bytes were produced by, not the -ffp-contract=off block head that would re-round them.
+        struct { const char * stage, * weight; DevBuf * dst; int64_t n; } proj[] = {
+            { "Qcur", "blk.0.attn_q.weight",   &q, QD },
+            { "Kcur", "blk.0.attn_k.weight",   &k, KVD },
+            { "Vcur", "blk.0.attn_v.weight",   &v, KVD },
+            { "gate", "blk.0.attn_gate.weight", &g, QD },
+        };
+        for (auto & p : proj) {
+            gemm.run(w.mat(p.weight), normed.as<float>(), E, p.dst->as<float>(), p.n, rows_p);
+            ck(hipStreamSynchronize(st), "projection");
+        }
+        ck(hipStreamSynchronize(st), "projections complete");
+
+        // Absolute positions for this batch, from the exported table builder g9-cptest pins: rope reads
+        // pos_host, never pbase, so a chunked pass angles every row at its true position and a chunk cannot
+        // restart the sequence locally.
+        const std::vector<int64_t> pos = muse_chunk_positions(p0, rows_p);
+
+        if (!kv_sized) {
+            // (CTX-6: the room question this line used to ask moved to the top of the request, before the first allocation.)
+            // BL-115 (r3): the decision was made and charged at the room question above - the batch schedule and the
+            // exact bounded geometry both ran before any allocation. This line only sizes what that check admitted;
+            // init_bounded re-runs its own pre-allocation arithmetic as the second pair of eyes it is. Sized once,
+            // before the first batch touches it: every later batch extends the same cache through slot/advance.
+            if (bounded_kv) {
+                kv.init_bounded(n_blocks, (int) ((long long) T + (long long) max_steps), (int) KVD, c.is_swa, c.n_swa,
+                                MUSE_KV_STAGE_ROWS);
+            } else {
+                kv.init(n_blocks, (int) ((long long) T + (long long) max_steps), (int) KVD);
+            }
+            kv_sized = true;
+        }
+
+        for (int layer = 0; layer < n_blocks; ++layer) {
+            MuseBlockCtx bc{ &c, &w, &gemm, st, layer, rows_p, p0, pos.data(), "consecutive-pairs" };
+            bc.suffix_stages = true;
+            bc.in_name = hid_name;
+            bc.kv = &kv;
+            bc.seq_cap = req.seq_cap;
+            // G9_MUSE_NOWAIT=1 applies here and in the cached-step loop below, and nowhere else: this loop's reporter is
+            // `quiet`, whose stage() throws the row away, so no read of the device is waiting on that row.
+            bc.stage_waits = I.stage_waits;
+            DevBuf * out = &chain[flip];
+            // The operand muse_block_head/muse_block_tail take as input-and-residual, chosen by the exported
+            // selector: layer 0 reads this batch's entry embeddings (re-bound above; and named to the selector
+            // directly, so the entry is correct by argument at layer 0 whatever `hid` carries), layers after 0
+            // read the current binding - the previous block's output - and never the buffer `out` names.
+            DevBuf & hin = muse_chunk_head_residual(hid, &embd_norm, layer);
+            // r8 C2: this guard runs BEFORE the block is invoked. In r7 it sat AFTER muse_block_tail/muse_block_head,
+            // so an aliased pair had already written through `out` (a mutation of `hin` when they were the same
+            // buffer) before the refusal fired - the chain could be corrupted and then refused. A refusal must
+            // mean nothing aliased ran. The S-case selector walk in g9-cptest is the discriminating control: it
+            // asserts &operand != &out at all 52 layers of every batch, so an inverted selector cannot pass.
+            if (&hin == out)   // structural guard: an aliased input/output pair would corrupt the chain in place
+                throw std::runtime_error("muse-diag: block " + std::to_string(layer) + " of a prefill batch was"
+                                         " handed its own output buffer as input; the chain is refused rather than"
+                                         " run aliased");
+            if (layer == 0) {
+                muse_block_tail(bc, q, k, v, g, hin, *out, &quiet);
+            } else {
+                DevBuf nm, pq, pk, pv, pg;
+                muse_block_head(bc, hin, nm, pq, pk, pv, pg, &quiet);
+                muse_block_tail(bc, pq, pk, pv, pg, hin, *out, &quiet);
+            }
+            hid = out;
+            hid_name = "l_out-" + std::to_string(layer);
+            flip ^= 1;
+        }
+        ck(hipStreamSynchronize(st), "block chain complete");
+
+        // BL-113 block B, per batch: this route reads one logits row and throws the rest away, so instead of
+        // copying vocabulary-sized logits to the host to look for a non-finite value, it asks the device the
+        // same question about the batch's hidden rows the head may consume and reads back one integer. Four
+        // bytes cross the bus, and a corrupted state is refused before anything is sampled - and before the
+        // NEXT batch overwrites these rows, which is the r6 addition: with a chunked pass, "the hidden state
+        // is finite" means every batch's last hidden rows, not just the last batch's. The named position is
+        // a hidden row and element (global position, chunk or not), not a vocabulary id - different evidence,
+        // and the message says which.
+        hbase.pos_first = p0;
+        hbase.pos_last = p0 + rows_p - 1;
+        rep.base = hbase;
+        {
+            DevBuf first_bad;
+            first_bad.alloc(4);
+            ck(hipMemsetAsync(first_bad.p, 0xff, 4, st), "hidden-state finite scan init");
+            const long long n_hidden = (long long) rows_p * E;
+            k_m_first_bad_hidden<<<(unsigned) ((n_hidden + 255) / 256), 256, 0, st>>>(
+                hid->as<float>(), n_hidden, first_bad.as<unsigned>());
+            ck(hipGetLastError(), "hidden-state finite scan launch");
+            unsigned bad = 0xffffffffu;
+            ck(hipMemcpyAsync(&bad, first_bad.p, sizeof bad, hipMemcpyDeviceToHost, st), "hidden-state finite scan read");
+            ck(hipStreamSynchronize(st), "hidden-state finite scan");
+            if (bad != 0xffffffffu)
+                throw std::runtime_error("muse-diag: the final hidden state is not finite at flat index " +
+                                         std::to_string(bad) + " (position " + std::to_string(p0 + bad / (unsigned) E) +
+                                         ", element " + std::to_string(bad % (unsigned) E) + "); the run refuses to"
+                                         " sample from it");
+        }
+        chunk_first += rows_p;
     }
+    // What reaches the head: the LAST batch's hidden rows and position range (hbase above already carries the
+    // last batch's rows, since the scan set it). One row was projected at the accepted extent; a chunked pass
+    // holds only this final batch's rows, which is exactly the pairing the G9_MUSE_FULL_HEAD refusal above
+    // guarantees - the projected row is global position T-1, the head's only read, wherever the batch fell.
+    // r7 F2: base and row go through the exported selectors g9-cptest pins; head_base re-checks that the
+    // schedule covers exactly T, so a partial schedule cannot reach a head at all. On a one-batch run both
+    // reduce to the accepted values 0 and T-1.
+    const int prefill_last_rows = gen_chunks.back();
+    const int prefill_first = muse_chunk_head_base(T, gen_chunks);
+    const int head_row = muse_chunk_head_row(prefill_last_rows);
+
     Gemm::PhaseGuard head_ph(gemm, Gemm::Phase::Head);   // this call's dispatch lands in the head bucket
     // BL-113: with the projection on (the default) only the last hidden row is projected; with G9_MUSE_FULL_HEAD=1
     // every row is, which is today's behavior and the control arm. Positions 0..T-2 keep their KV rows and their
@@ -1894,13 +2181,14 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     // cannot be reached here; it is also cheap to stop asserting and start checking, so the counter is read around the
     // call: a packed call in the head bucket of a PREFILL head would mean logits computed by a different kernel than
     // the accepted prefill path, and that is a refusal, not a note.
-    const long long row0 = I.head_full ? 0 : T - 1;
+    const long long row0 = I.head_full ? 0 : (long long) head_row;
     const unsigned long long mv_head_before = gemm.mv_calls(Gemm::Phase::Head);
     // What the card says free at the moment the head is about to size its logits scratch, so the run's own note can
     // state the extent it reached rather than leave a reader to re-derive it. A query, not a sync and not a timer.
     size_t free_at_head = 0, total_unused = 0;
     const hipError_t room_e = hipMemGetInfo(&free_at_head, &total_unused);
-    HeadOut pre = run_head(r, rep, gemm, w, f, c, *hid, T, 0, "l_out-" + std::to_string(n_blocks - 1), "",
+    HeadOut pre = run_head(r, rep, gemm, w, f, c, *hid, prefill_last_rows, prefill_first,
+                           "l_out-" + std::to_string(n_blocks - 1), "",
                            std::string(), std::string(), std::string(), st, row0);
     const std::string head_extents = pre.note;      // run_head's own sentence about the rows it projected
     const int32_t first_id = pre.last_top1;         // the id this run feeds at position T, and its margin: the
@@ -2019,7 +2307,8 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
         std::snprintf(fm, sizeof fm, "%.9g", first_margin);
         note += "; the first sampled id (id " + std::to_string(first_id) + ", margin " + fm + ") is position " +
                 std::to_string(T - 1) + "'s head row, which this run projected as " +
-                std::to_string(T - row0) + " of " + std::to_string(T) + " rows";
+                std::to_string((long long) prefill_last_rows - row0) + " of " +
+                std::to_string(prefill_last_rows) + " rows";
     }
     note += "; room charged for this ask before allocating: at least " + std::to_string(gen_room_lower) +
             " bytes (retained KV " + std::to_string(T + max_steps) + " rows + " + std::to_string(gen_head_rows) +
@@ -2029,8 +2318,24 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
                                   : std::string("not reported (") + hipGetErrorString(room_e) + ")");
     note += "; retained KV " + std::to_string(kv.layers) + " layers x K and V x " + std::to_string(kv.capacity) +
             " rows x " + std::to_string(kv.kv_dim) + " f16 = " + std::to_string(kv.bytes()) +
-            " bytes; every layer checked to hold " + std::to_string(T + steps) +
-            " rows, which are the rows attention read; nothing was written to disk";
+            " bytes" + kv.bytes_note() + kv.usage_note(T + steps) +
+            (kv.bounded
+                 ? "; bounded route: every layer advanced exactly " + std::to_string(T + steps) +
+                   " absolute positions; windowed layers hold the last ring rows of what they saw, full-attention" +
+                   " layers hold every row; nothing was written to disk"
+                 : "; every layer checked to hold " + std::to_string(T + steps) +
+                   " rows, which are the rows attention read; nothing was written to disk");
+    // The schedule the run actually fed (BL-115 r6): stated, not implied, so the run report answers P1's question
+    // - how many admitted batches, of what sizes - from the plan object that drove the loop. Empty when there
+    // was nothing to split: a single-batch run reads exactly as it did before r6.
+    if (kv.bounded && gen_chunks.size() > 1) {
+        note += "; bounded chunked prefill: " + std::to_string(gen_chunks.size()) +
+                " admitted batches of at most " + std::to_string(gen_stage) + " rows, sizes";
+        for (size_t ci = 0; ci < gen_chunks.size(); ++ci)
+            note += (ci ? " + " : " ") + std::to_string(gen_chunks[ci]);
+        note += " = " + std::to_string(T) + " prompt rows; every batch was admitted at or below the fixed"
+                " staging cap, and the retained geometry is a single-batch run's exactly";
+    }
     // Per-phase dispatch deltas (AB-1.2): the buckets are prefill (everything that is neither a decode step
     // nor a head call, this run's prefill included), decode (the cached step) and head (every run_head call).
     // BOTH arms print the same shape: an arm that took no packed call reads matvec 0. Relaxed counters, no

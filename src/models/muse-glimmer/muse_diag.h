@@ -67,6 +67,7 @@ const int MUSE_BLOCKS_FULL = 52;
 const int MUSE_SEQ_CAP_MAX = 4096;
 
 struct MuseConfig;   // config.h: the free ceiling helper below reads its trained-context field; no include here (pimpl header)
+struct DevBuf;       // core/device.h: the batch residual selector below takes it by reference; no include here
 
 // The one ceiling a declared bound may reach: min(MUSE_SEQ_CAP_MAX, the file's trained context when stated).
 // The library enforces it at both shared entry paths; every tool that refuses --ctx on its own asks THE SAME number.
@@ -320,5 +321,80 @@ private:
 // on any refusal or device error; a throw frees the stream and every buffer through the same guards.
 MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int32_t> & prompt,
                           int max_steps, const std::function<bool(int32_t)> & stop_at, int seq_cap = 0);
+
+// BL-115 r6: what the bounded generation route refuses when asked to schedule a prefill that is not a schedule.
+// MuseModel::run refuses an empty prompt, a count past int and an over-bound sequence in muse_check_prompt before
+// this is ever consulted, so a non-positive argument here is a caller that planned nothing; it is named, not
+// silently computed.
+const char * const muse_gen_gap_chunk_plan = "muse-gen: the prefill chunk planner takes a positive row count and a"
+                                             " positive batch bound; a prompt with no rows or a stage of no rows"
+                                             " schedules nothing and is refused by name";
+
+// The bounded generation route's prefill batch schedule (BL-115 r6): the rows of a `total_rows` prompt split into
+// batches of at most `stage_rows` rows each - the effective admission of the cache the run will build. ONE rule,
+// shared by every site that needs it: MuseModel::run feeds the prefill by this schedule and g9-cptest asserts
+// against this schedule, so the plan the fixture proves is the plan the route runs; a copied rule could drift.
+// Front-greedy: every batch takes `stage_rows` rows until fewer remain, and those remainder rows form the last
+// batch. The function therefore states, and g9-cptest pins, these properties: every size lies in
+// [1, stage_rows]; the sizes sum to exactly `total_rows` (every input row is scheduled once, no padding row);
+// the batches cover the rows in forward order from row 0 (contiguous absolute positions); and there is never a
+// zero-length tail - a multiple of `stage_rows` ends on one exactly-full batch - so the batch count is exactly
+// ceil(total_rows / stage_rows), at least one. It is host arithmetic on two ints: no device, no allocation, and
+// nothing here decides what the batches DO, only how many rows each carries.
+std::vector<int> muse_plan_chunks(int total_rows, int stage_rows);
+
+// ---- r7 F1/F2: the other per-batch decisions the bounded prefill loop makes ------------------------------------
+// Exported for the same reason as muse_plan_chunks: MuseModel::run CALLS these and g9-cptest pins them, so a
+// tested decision IS the running decision. All of them are host arithmetic or a reference selection: no device
+// call, no allocation, nothing read from the card.
+
+// (1) Which buffer's values feed block `block`'s input-and-residual operand. Block 0 of EVERY batch takes the
+// ENTRY buffer - the normalized prompt embeddings for that batch's rows - whatever `current` was bound to
+// when the batch began: a binding carried across the batch boundary makes batch 2's block 0 add the previous
+// batch's last-row hidden as this batch's row-0 residual (the operand muse_block_tail adds at
+// muse_block.hip:1126), which is numerically wrong while remaining finite. Blocks after 0 take `current`, the
+// previous block's output exactly as the accepted single-batch chain binds it - so the selector can never
+// hand back the buffer the block is about to WRITE (that would alias input over output). A null entry or
+// current is a planning error and throws; neither is ever fallen back from.
+DevBuf & muse_chunk_head_residual(DevBuf * current, DevBuf * entry, int block);
+
+// (2) The absolute positions of one batch's rows: chunk_first, +1 per row. RoPE reads THIS table, never pbase,
+// so a batch cannot restart the sequence locally; this is the only site a batch's positions come from.
+std::vector<int64_t> muse_chunk_positions(int chunk_first, int rows);
+
+// (3) The row of the last batch the prefill head projects: its last row, global position `total_rows - 1` on
+// every schedule, which on a one-batch run is the accepted single-batch row. A batch extent below one is a
+// planning error and throws.
+int muse_chunk_head_row(int last_batch_rows);
+
+// (4) The head's absolute position base: the first row of the last batch. The schedule is re-checked against
+// `total_rows` here - chunks that do not sum to exactly the prompt rows throw rather than reach a head.
+int muse_chunk_head_base(int total_rows, const std::vector<int> & chunks);
+
+// (5) The exact comparison positions of one generation run, for A/B work against the dense route: the head's
+// row (absolute `total_rows - 1`), then decode step k at absolute position `total_rows + k`, k = 0..steps-1.
+// Both arms key every emitted row by absolute position, so two schedules cannot compare different rows; the
+// P4 plan enumerates these and g9-cptest pins this table.
+std::vector<long long> muse_gen_compare_positions(int total_rows, const std::vector<int> & chunks, int steps);
+
+// The bounded route's room estimate, split out of the card query so the arithmetic is pinnable by tests.
+// MuseBoundedNeed holds exactly what muse_check_room_bounded charges: ring and effective-stage rows, the ONE
+// shared staging buffer's rows, per-class layer counts, and the byte terms - retained KV, staging, the
+// projected logits rows, the headroom added for unmodelled scratch, their checked sum, and the total the card
+// must have free. Only muse_check_room_bounded asks the card; g9-cptest compares these fields against
+// independent literals (r7 F3). A geometry that does not fit countable arithmetic throws with `who`'s words.
+struct MuseBoundedNeed {
+    long long ring_rows = 0, stage_rows = 0, ws_rows = 0, nswa = 0, nfull = 0;
+    long long retained_b = 0, staging_b = 0, logits_b = 0, headroom_b = 0, lower_b = 0, need_b = 0;
+};
+MuseBoundedNeed muse_bounded_need(const MuseConfig & c, long long seq_rows, long long head_rows,
+                                  int admit, const char * who);
+
+// The prompt gate muse_greedy and the handle's run both pass through BEFORE any device work: empty prompt, step
+// count below one, prompt length or prompt+steps sum past int, a token outside the vocabulary, a declared cap
+// out of range (sign, ceiling, never-shortens-the-window), and the rule that the LAST step's read fits this
+// run's bound - each refused by name at this one site. Exported so g9-cptest pins the published admit/refuse
+// pairs (r7: a 4088-token prompt with 8 steps at cap 4096; 4089 with 8 refuses) through THIS decision itself.
+void muse_check_prompt(const MuseConfig & c, const std::vector<int32_t> & prompt, int max_steps, int seq_cap);
 
 } // namespace g9
