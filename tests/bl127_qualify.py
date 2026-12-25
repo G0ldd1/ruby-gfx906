@@ -7,11 +7,12 @@ nothing. Every check prints PASS, FAIL or BLOCKED with a reason; BLOCKED never P
 
 Usage
 -----
-    python tests/bl127_qualify.py --check {identity,kld,decode,pp8192,inventory,all} \
+    python tests/bl127_qualify.py --check {identity,kld,decode,pp8192,inventory,results.csv,all} \
         --pair <variant> --draft <drafter-variant> \
         --manifest <TSV> --records <kld.records.json> --repo <repo root> \
         --trusted-pin <TSV> [--receipt <verification.json>] [--kld-obs <scores.json>] \
-        [--decode-obs <obs.json>] [--pp-obs <obs.json>]
+        [--decode-obs <obs.json>] [--pp-obs <obs.json>] \
+        [--results <bench/results.csv>] [--results-obs <observations.json>]
 
 Paths are ordinary filesystem paths and may contain spaces; the working directory is irrelevant.
 Only the Python standard library is imported. Exit status is 0 only when every selected check
@@ -31,6 +32,13 @@ Inputs
     and the model and base identity. Record metadata alone is not a receipt.
 --kld-obs                    {"kld-mean-kld": {"<row>": <mean>}}.
 --decode-obs / --pp-obs      per-variant observations; synthetic=true is always refused.
+--results                    bench/results.csv: the exact ten repository columns in order, one data
+    row per measured run. The model column holds the admitted GGUF filename STEM, the file name with
+    its .gguf extension removed, which is the convention the repository's own rows use. Each row
+    cites exactly one standalone run in notes as "run_id=<id>".
+--results-obs                JSON observations paired to those rows by run_id, carrying the target
+    and draft digests, the metric, prompt_tokens, the elapsed field for its lane, power_w and the
+    fresh/prefix state.
 
 Fail-closed contract
 --------------------
@@ -40,22 +48,36 @@ Zero duration, zero tokens, nonpositive, nonfinite or contradictory rates -> FAI
 identity/kld/decode/pp8192 qualify ONLY the named --pair/--draft; unrelated variants are never
 required. inventory is its own check and reports presence only, never qualification.
 
+results.csv grades the integrity of ONE submitted variant's result rows: run IDs paired in both
+directions, target and drafter roles, exact admitted identity on the row and its observation, metric
+agreement, real boolean state, separate fresh and prefix lanes, positive finite power, and a rate
+that agrees with the measured inputs. The trusted pin is required: if it does not load, the check
+FAILs and names the loader's reason rather than grading rows against the admitted table alone. Both
+roles are compared to the pin on file, byte count and digest together, so a pin that agrees on the
+digest but disagrees on name or size still fails. A PASS there means those rows are internally
+consistent and bound to this pair's admitted identity. It is NOT a release qualification and grants
+no release credit; the variant still needs the checks that remain BLOCKED.
+
 BLOCKED by design, not implemented here
 ---------------------------------------
-prefix, longctx, behavior, cliapi, rollback and results.csv carry the reason in BLOCKED_CHECKS.
---check all prints them and exits nonzero regardless of the four scored checks, so an aggregate
-PASS is unreachable while any of them is unimplemented.
+prefix, longctx, behavior, cliapi and rollback carry the reason in BLOCKED_CHECKS.
+--check all prints them and exits nonzero regardless of the scored checks, so an aggregate PASS is
+unreachable while any of them is unimplemented.
 
 Provenance
 ----------
-Derived from the accepted M176-R05 revision, SHA256
-0859C221B07713C6C308A066A926606229C0BCA9FF65A7739FF471E862E7104C, which carries the M176-R04
-identity correction on top of the v5 strict-gate baseline, SHA256
-ACD3AC84123DD5E727454C625BCCD1E416335D73AC02DEB9D9665A229AA98EC3. M176-R06 changes only loader
-file-handle hygiene, the unimplemented-check label and this docstring. No verdict, reason, exit
-status, pin, bound, variant, admission or release changed.
+Derived from the accepted M176-R06 revision, SHA256
+F16D3DD99B9EBAEC1260DFB09793BF28944534A6ACF54D519431A93B2E587CD2, which carries the M176-R05
+production safeguard on top of the M176-R04 identity correction, SHA256
+0859C221B07713C6C308A066A926606229C0BCA9FF65A7739FF471E862E7104C, itself on the v5 strict-gate
+baseline, SHA256
+ACD3AC84123DD5E727454C625BCCD1E416335D73AC02DEB9D9665A229AA98EC3. M176-R08 adds the results.csv
+row-integrity check, its two loaders and this docstring, reusing the existing tables and loaders.
+No verdict, reason, exit status, pin, bound, variant, admission or release changed for the checks
+that already existed.
 """
 import argparse
+import csv
 import json
 import math
 import os
@@ -102,13 +124,45 @@ BLOCKED_CHECKS = {
     "behavior": "languages-benchmark + structured suite need server runs; blocked",
     "cliapi": "shipped CLI/API acceptance needs BL-114 readiness; blocked",
     "rollback": "versioned package + rollback smoke need release commit; blocked",
-    "results.csv": "bench/results.csv Muse rows need measured decode/pp8192/KLD per variant; blocked (no Muse rows at base)",
 }
 
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 ROW_FOR = {"UD-IQ2_XXS": "muse-glimmer-ud-iq2xxs", "INT4-Q4_K": "muse-glimmer-int4-q4k",
            "GSQ-RCO-IQ3_XXS": "muse-glimmer-ista-gsq-rco-iq3xxs", "GSQ-RCO-IQ2_S": "muse-glimmer-gsqrco-iq2s",
            "GSQ-RCO-IQ2_XS": "muse-glimmer-gsqrco-iq2xs", "GSQ-RCO-IQ3_S": "muse-glimmer-gsqrco-iq3s"}
+
+# bench/results.csv schema: the exact ten columns, in the order the repository writes them.
+RESULTS_COLS = ["date", "commit", "model", "metric", "value", "fork_value", "kld_mean", "ctx",
+                "power_w", "notes"]
+RESULTS_FRESH = "pp8192"
+RESULTS_PREFIX_LANES = ("pp8192-prefix", "prefix")
+# The pp8192 family shares one prompt length. Grouping it as a family, rather than testing the bare
+# "pp8192" label, is what stops a differently worded lane label from escaping the 8192 guard.
+RESULTS_PP_FAMILY = (RESULTS_FRESH, "pp8192-prefix")
+RESULTS_SUPPORTED = {RESULTS_FRESH, "decode", "pp8192-prefix", "prefix"}
+# Lanes where ctx is the prompt length itself. decode is the exception: there ctx is prompt plus
+# accepted tokens, so it is graded separately. Deriving this from RESULTS_SUPPORTED rather than
+# listing lanes is what keeps a newly supported lane from escaping the context guard.
+RESULTS_CTX_PROMPT = tuple(m for m in sorted(RESULTS_SUPPORTED) if m != "decode")
+RESULTS_BOOL_KEYS = ("warmup_excluded", "prefix_reuse_excluded", "prefix_hits_merged", "synthetic")
+RESULTS_RUN_RE = re.compile(r"(?<![A-Za-z0-9_])run_id=([^\s;]+)")
+# The key alone, without the value. Counting keys rather than captures is what catches a blank cite:
+# "run_id=;" yields no capture, so a capture count alone would see one citation and accept it.
+RESULTS_RUN_KEY_RE = re.compile(r"(?<![A-Za-z0-9_])run_id=")
+RESULTS_GGUF = ".gguf"
+
+
+def results_token(filename):
+    """The bench/results.csv model column holds the admitted GGUF filename STEM: the file name with
+    its .gguf extension removed. Derived from the admitted file itself, so there is no alias table
+    to drift and no broad matching. A name without the extension is returned unchanged, which then
+    simply fails to match a stem-formatted column rather than being guessed at."""
+    return filename[:-len(RESULTS_GGUF)] if filename.endswith(RESULTS_GGUF) else filename
+
+
+# Projector stems, derived from EXCLUDED the same way, so a vision projector is refused in the
+# column's own convention instead of slipping past an extension-bearing lookup.
+RESULTS_EXCLUDED_TOKENS = frozenset(results_token(k) for k in EXCLUDED)
 
 
 def _read_json(path):
@@ -514,6 +568,317 @@ def check_pp8192_single(obs, pair, pins):
     return ("PASS", "pp8192: pair %s authoritative %.2f tok/s (%s %d-%d) fresh, target-bound%s" % (pair, derived, "within" if derived <= hi else "above-stretch", lo, hi, "" if rate_rep is None else ", reported %.2f consistent" % rate_rep))
 
 
+def _csv_num(v):
+    """A finite real number parsed from a CSV field, or None. CSV fields are always strings, so
+    this parses instead of type-checking; "True", "" and "fast" all fail to parse and are refused.
+    Observation-side numbers go through the existing _num, which already refuses booleans."""
+    if v is None:
+        return None
+    try:
+        f = float(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _csv_line_defect(line):
+    """Return a reason when a raw results.csv line carries malformed quoting, else None.
+
+    csv.reader is deliberately permissive: it accepts text after a closing quote and runs an
+    unterminated quote to the end of input, so a row can still yield exactly ten fields while its
+    notes field is not well formed. The defect is visible in the raw text, so this checks the raw
+    text and leaves csv.reader to do only the parsing of lines that are already well formed.
+    """
+    i, n, in_quotes, field_start = 0, len(line), False, True
+    while i < n:
+        ch = line[i]
+        if in_quotes:
+            if ch == '"':
+                if i + 1 < n and line[i + 1] == '"':
+                    i += 2
+                    continue
+                in_quotes = False
+                i += 1
+                if i < n and line[i] != ",":
+                    return "junk after closing quote"
+                field_start = True
+                continue
+            i += 1
+            continue
+        if ch == '"':
+            if not field_start:
+                return "quote not at field start"
+            in_quotes = True
+            field_start = False
+            i += 1
+            continue
+        if ch == ",":
+            field_start = True
+            i += 1
+            continue
+        field_start = False
+        i += 1
+    return "unterminated quoted field" if in_quotes else None
+
+
+def load_results(path):
+    """Strict bench/results.csv loader. The header must be the exact ten columns in the order the
+    repository writes them, and every data row must carry exactly ten fields with well-formed
+    quoting; a short, long or malformed row is refused with its line number, counted from 2 the way
+    the file counts it. Quoted commas are ordinary CSV and parse as one field. Header problems are
+    reported separately from row problems. Returns (rows, errors), rows keyed by RESULTS_COLS."""
+    if not path:
+        return None, ["results file not given (--results)"]
+    if not os.path.isfile(path):
+        return None, ["results missing: " + path]
+    try:
+        with open(path, newline="", encoding="utf-8") as f:
+            text = f.read()
+    except Exception as e:
+        return None, ["results unreadable: %s" % e]
+    # Split on \n only and drop a trailing \r, which is how CSV records are terminated. The
+    # str.splitlines() alternative would also break a line on Unicode separators such as \x0c or
+    # \u2028, and one inside a quoted notes field would look like an unterminated quote.
+    lines = [ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n")]
+    while lines and lines[-1] == "":
+        lines.pop()
+    if not lines:
+        return None, ["results has zero lines (empty input)"]
+    # Header quoting is checked before the column list. The default reader can yield the exact ten
+    # columns from a header whose final field opens a quote that never closes, so column equality
+    # alone would accept a malformed header. Reported separately from a wrong column list.
+    header_defect = _csv_line_defect(lines[0])
+    if header_defect:
+        return None, ["results: header malformed quoting: %s" % header_defect]
+    try:
+        header = next(csv.reader([lines[0]]), [])
+    except Exception as e:
+        return None, ["results unreadable: %s" % e]
+    if header != RESULTS_COLS:
+        return None, ["results: header %r != repo schema %r (exact ten columns, in order)"
+                      % (header, RESULTS_COLS)]
+    rows, errs = [], []
+    for ln, line in enumerate(lines[1:], 2):
+        defect = _csv_line_defect(line)
+        if defect:
+            errs.append("line %d: malformed quoting: %s" % (ln, defect))
+            continue
+        try:
+            row = next(csv.reader([line]), [])
+        except Exception as e:
+            errs.append("line %d: unreadable: %s" % (ln, e))
+            continue
+        if len(row) != len(RESULTS_COLS):
+            errs.append("line %d: %d columns != 10 (extra or missing columns rejected per row)"
+                        % (ln, len(row)))
+            continue
+        rows.append(dict(zip(RESULTS_COLS, row)))
+    if errs:
+        return None, errs
+    if not rows:
+        return None, ["results has zero data rows"]
+    return rows, []
+
+
+def load_results_observations(path):
+    """Observations bound to the results rows: a JSON object with a non-empty "rows" list, or a
+    bare non-empty list. Reuses load_json so descriptor handling and reason wording stay shared."""
+    obj, errs = load_json(path, "observations")
+    if errs:
+        return None, errs
+    rows = obj.get("rows") if isinstance(obj, dict) else obj
+    if not isinstance(rows, list) or not rows:
+        return None, ["observations must be a non-empty list of run objects"]
+    return rows, []
+
+
+def check_results_single(rows, obs, pair, draft, pins, r_err=(), o_err=(), p_err=()):
+    """Integrity of ONE submitted variant's result rows: run IDs paired in both directions, target
+    and drafter roles, exact admitted identity on the row and its observation, metric agreement,
+    real boolean state, separate fresh and prefix lanes, positive finite power, and a rate that
+    agrees with the measured inputs.
+
+    This is NOT a release qualification. A PASS says the submitted rows are internally consistent
+    and bound to the admitted digests for this pair. It does not say the variant may be released,
+    and --check all stays fail-closed on its own account. Roles and digests come from the existing
+    EXPECTED and ROW_FOR tables, so this check adds no second pin catalog.
+    Returns (verdict, reason)."""
+    if rows is None:
+        return ("FAIL", "results: results loader error: %s" % ("; ".join(r_err or ["results unreadable"])[:200]))
+    if obs is None:
+        return ("FAIL", "results: observations loader error: %s" % ("; ".join(o_err or ["observations unreadable"])[:200]))
+    if pair not in EXPECTED:
+        return ("FAIL", "results: unknown --pair %r" % (pair,))
+    if draft not in EXPECTED:
+        return ("FAIL", "results: unknown --draft %r" % (draft,))
+    if pair not in ROW_FOR:
+        return ("FAIL", "results: --pair %r is not a target role (drafts are not targets)" % (pair,))
+    if draft in ROW_FOR:
+        return ("FAIL", "results: --draft %r is not a drafter role (targets are not drafts)" % (draft,))
+    if EXPECTED[pair][2] is None:
+        return ("BLOCKED", "results: pair %s PENDING-BL50 (no admitted expected sha); refused before row grading" % pair)
+    if EXPECTED[draft][2] is None:
+        return ("BLOCKED", "results: draft %s PENDING-BL50 (no admitted expected sha); refused before row grading" % draft)
+    # The trusted pin is required, not optional. load_pin returns None for a missing, unreadable,
+    # malformed or duplicate pin file, and grading rows against EXPECTED alone would then pass on
+    # evidence nobody pinned. Name the loader's own reason so the failure is actionable.
+    if pins is None:
+        return ("FAIL", "results: trusted pin did not load; %s" % ("; ".join(p_err or ["no pin rows"])[:200]))
+    # Both roles must match the admitted file, byte count AND digest, the same three-way comparison
+    # check_identity_single makes. A pin that agrees on the digest but disagrees on name or size is
+    # still a disagreement, so all three are compared rather than the digest alone.
+    for v in (pair, draft):
+        efile, ebytes, esha, _ = EXPECTED[v]
+        if v not in pins:
+            return ("FAIL", "results: %s has no trusted-pin row (--trusted-pin)" % v)
+        pfile, pbytes, psha = pins[v]
+        if pfile != efile or pbytes != ebytes or psha != esha:
+            return ("FAIL", "results: %s admitted identity != trusted pin (file %r vs %r, bytes %r vs %r, digest %s... vs %s...)"
+                    % (v, pfile, efile, pbytes, ebytes, str(psha)[:12], esha[:12]))
+
+    ttoken = results_token(EXPECTED[pair][0])
+    tsha, dsha = EXPECTED[pair][2], EXPECTED[draft][2]
+
+    obs_by_run = {}
+    for o in obs:
+        if not isinstance(o, dict):
+            return ("FAIL", "results: observation is %s (want a JSON object)" % type(o).__name__)
+        rid = o.get("run_id")
+        if not isinstance(rid, str) or not rid.strip():
+            return ("FAIL", "results: observation missing run_id: %r" % (o,))
+        if rid in obs_by_run:
+            return ("FAIL", "results: duplicate run_id %s across observations" % rid)
+        obs_by_run[rid] = o
+
+    seen, probs = {}, []
+    for i, r in enumerate(rows, 2):
+        notes = r.get("notes") or ""
+        keys = RESULTS_RUN_KEY_RE.findall(notes)
+        cites = RESULTS_RUN_RE.findall(notes)
+        if not keys:
+            probs.append("line %d: %s" % (i, "notes carry run_id= only inside a longer key, not a standalone cite"
+                                          if "run_id=" in notes else "notes missing a run_id= cite"))
+            continue
+        if len(keys) != 1:
+            probs.append("line %d: %d run_id= cites in notes, want exactly one (blank, repeated or conflicting)"
+                         % (i, len(keys)))
+            continue
+        if not cites:
+            probs.append("line %d: run_id= cite is blank (want a nonblank run identifier)" % i)
+            continue
+        run = cites[0]
+        if run in seen:
+            probs.append("line %d: duplicate run_id %s (first at line %d)" % (i, run, seen[run]))
+        seen[run] = i
+        o = obs_by_run.get(run)
+        if o is None:
+            probs.append("line %d: unpaired CSV run_id %s (no observation)" % (i, run))
+            continue
+        metric = (r.get("metric") or "").strip()
+        if metric not in RESULTS_SUPPORTED:
+            probs.append("line %d: unsupported metric %r (lanes: pp8192/decode vs pp8192-prefix/prefix)" % (i, metric))
+            continue
+        # A non-string observation metric must fail on its own terms. Calling .strip() on a list or
+        # a number would raise AttributeError and turn a graded refusal into a traceback.
+        o_metric = o.get("metric")
+        if not isinstance(o_metric, str):
+            probs.append("line %d: observation metric %r is not a string (lane cannot be compared)" % (i, o_metric))
+            continue
+        if o_metric.strip() != metric:
+            probs.append("line %d: CSV metric %r != observation metric %r" % (i, metric, o_metric))
+        model = (r.get("model") or "").strip()
+        if model in RESULTS_EXCLUDED_TOKENS:
+            probs.append("line %d: model %r is a vision projector (mmproj), not a target" % (i, model))
+        if model != ttoken:
+            probs.append("line %d: model %r != admitted target token %r (bench convention: filename stem, no extension)"
+                         % (i, model, ttoken))
+        if o.get("target_model_sha256") != tsha:
+            probs.append("line %d: target digest %r != pinned %s... (exact digest)"
+                         % (i, str(o.get("target_model_sha256"))[:12], tsha[:12]))
+        if o.get("draft_model_sha256") != dsha:
+            probs.append("line %d: draft digest %r != pinned %s... (exact digest)"
+                         % (i, str(o.get("draft_model_sha256"))[:12], dsha[:12]))
+        for k in RESULTS_BOOL_KEYS:
+            if k in o and not isinstance(o.get(k), bool):
+                probs.append("line %d: observation %s %s must be an actual boolean, got %r (string \"true\" is not a state)" % (i, run, k, o.get(k)))
+        if o.get("synthetic") is True:
+            probs.append("line %d: refused: synthetic=true (synthetic arithmetic is not release evidence)" % i)
+        if o.get("assumed_multiplier") is not None:
+            probs.append("line %d: refused vacuous pass: assumed_multiplier present (no assumed multiplier)" % i)
+        reuse_excluded, hits_merged = o.get("prefix_reuse_excluded"), o.get("prefix_hits_merged")
+        if reuse_excluded is True and hits_merged is True:
+            probs.append("line %d: contradictory flags: prefix_reuse_excluded=true while prefix_hits_merged=true" % i)
+        if metric == RESULTS_FRESH:
+            if o.get("warmup_excluded") is not True:
+                probs.append("line %d: warmup_excluded must be true (warmup excluded, explicit fresh state)" % i)
+            if reuse_excluded is not True:
+                probs.append("line %d: prefix_reuse_excluded must be true for fresh credit (no prefix hits, no reuse)" % i)
+            if hits_merged is True:
+                probs.append("line %d: CACHED PROMPT credited as fresh (prefix_hits_merged with metric pp8192)" % i)
+        elif metric in RESULTS_PREFIX_LANES and hits_merged is not True:
+            probs.append("line %d: prefix lane %s lacks evidence of actual reuse (prefix_hits_merged)" % (i, metric))
+        pw_csv, pw_obs = _csv_num(r.get("power_w")), _num(o, "power_w", "float")
+        if pw_csv is None or pw_csv <= 0:
+            probs.append("line %d: CSV power_w %r missing/non-finite/non-positive" % (i, r.get("power_w")))
+        if pw_obs is None or pw_obs <= 0:
+            probs.append("line %d: observation power_w %r missing/non-finite/non-positive" % (i, o.get("power_w")))
+        if o.get("telemetry") is None:
+            probs.append("line %d: observation %s missing telemetry" % (i, run))
+        if not o.get("switch_states") or not o.get("score_provenance"):
+            probs.append("line %d: observation %s missing switch_states/score_provenance" % (i, run))
+        pt = _num(o, "prompt_tokens", "int")
+        if pt is None or pt <= 0:
+            probs.append("line %d: prompt_tokens %r must be a strict positive non-boolean integer" % (i, o.get("prompt_tokens")))
+        elif metric in RESULTS_PP_FAMILY and pt != 8192:
+            probs.append("line %d: prompt_tokens %r != 8192 (the pp8192 family requires exactly 8192 prompt tokens)" % (i, pt))
+        rctx = _csv_num(r.get("ctx"))
+        if rctx is None or rctx <= 0:
+            probs.append("line %d: ctx %r missing/non-positive (bench convention ctx = prompt+generated)" % (i, r.get("ctx")))
+        elif metric in RESULTS_CTX_PROMPT and pt is not None and rctx != pt:
+            probs.append("line %d: ctx %r != %d prompt tokens (context guard: ctx is the prompt length on every lane except decode)" % (i, rctx, pt))
+        elif metric == "decode" and pt is not None:
+            acc = _num(o, "accepted_tokens", "int")
+            if acc is not None and acc > 0 and rctx != pt + acc:
+                probs.append("line %d: ctx %r != prompt %d + accepted %d = %d (context guard)"
+                             % (i, rctx, pt, acc, pt + acc))
+        val = _csv_num(r.get("value"))
+        if val is None or val <= 0:
+            probs.append("line %d: value %r missing/non-finite/non-positive" % (i, r.get("value")))
+        el_key = "elapsed_incl_all_costs_s" if metric == "decode" else "elapsed_s"
+        el = _num(o, el_key, "float")
+        if el is None or el <= 0:
+            probs.append("line %d: %s %r missing/non-finite/non-positive" % (i, el_key, o.get(el_key)))
+        elif val is not None and val > 0:
+            if metric == "decode":
+                acc = _num(o, "accepted_tokens", "int")
+                bare = _num(o, "bare_tokens_per_s", "float")
+                if acc is None or acc <= 0:
+                    probs.append("line %d: decode needs accepted_tokens positive int, got %r (boolean counts refused)" % (i, o.get("accepted_tokens")))
+                elif abs(acc / el - val) > 0.005 * max(val, 1e-9):
+                    probs.append("line %d: decode rate contradictory: value %.2f vs accepted_tokens/%s %.2f" % (i, val, el_key, acc / el))
+                if bare is None or bare <= 0:
+                    probs.append("line %d: bare_tokens_per_s %r missing/non-positive (bare is separate and never credited as speculative)" % (i, o.get("bare_tokens_per_s")))
+            elif metric == RESULTS_FRESH:
+                if abs(8192 / el - val) > 0.005 * max(val, 1e-9):
+                    probs.append("line %d: pp8192 rate contradictory: value %.2f vs 8192/elapsed %.2f" % (i, val, 8192 / el))
+            else:
+                derived = pt / el if pt is not None else None
+                if derived is not None and abs(derived - val) > 0.005 * max(val, 1e-9):
+                    probs.append("line %d: rate contradictory: value %.2f vs prompt_tokens/elapsed %.2f" % (i, val, derived))
+    for rid in obs_by_run:
+        if rid not in seen:
+            probs.append("observation %s unpaired (no CSV row)" % rid)
+    prefix_rows = [i for i, r in enumerate(rows, 2) if (r.get("metric") or "").strip() in RESULTS_PREFIX_LANES]
+    fresh_rows = [r for r in rows if (r.get("metric") or "").strip() == RESULTS_FRESH]
+    if prefix_rows and not fresh_rows:
+        probs.append("fresh coverage explicitly missing: only prefix evidence present (fresh pp8192 lane is empty)")
+    if probs:
+        return ("FAIL", "results: " + "; ".join(probs[:5]))
+    lane = "fresh+prefix lanes separate (%d prefix rows)" % len(prefix_rows) if prefix_rows else "fresh lane only"
+    return ("PASS", "results: %d rows bind run IDs to pair %s; row integrity verified (exact digests, metric, booleans, lanes, power, rate); prefix lane %s; NOT a release qualification"
+            % (len(rows), pair, lane))
+
+
 def main():
     ap = argparse.ArgumentParser(description="BL-127 isolated qual harness v4 (single admitted pair)")
     ap.add_argument("--check", default="all", choices=["identity", "kld", "decode", "pp8192", "inventory", "all", "prefix", "longctx", "behavior", "cliapi", "rollback", "results.csv"])
@@ -527,6 +892,10 @@ def main():
     ap.add_argument("--decode-obs", default=None)
     ap.add_argument("--pp-obs", default=None)
     ap.add_argument("--kld-obs", default=None)
+    ap.add_argument("--results", default=None,
+                    help="bench/results.csv to grade; required for --check results.csv and --check all")
+    ap.add_argument("--results-obs", default=None,
+                    help="JSON observations paired to the results rows by run_id; required with --results")
     a = ap.parse_args()
 
     rows, m_err = load_tsv(a.manifest)
@@ -538,8 +907,10 @@ def main():
     p_obs, p_err2 = load_json(a.pp_obs, "pp-obs") if a.check in ("pp8192", "all") else (None, [])
     k_obs, k_err = load_json(a.kld_obs, "kld-obs") if a.check in ("kld", "all") else (None, [])
     k_scores = (k_obs or {}).get("kld-mean-kld") if isinstance(k_obs, dict) else None
+    res_rows, res_err = load_results(a.results) if a.check in ("results.csv", "all") else (None, [])
+    res_obs, res_oerr = load_results_observations(a.results_obs) if a.check in ("results.csv", "all") else (None, [])
 
-    sel = ["identity", "kld", "decode", "pp8192"] if a.check == "all" else [a.check]
+    sel = ["identity", "kld", "decode", "pp8192", "results.csv"] if a.check == "all" else [a.check]
     results, any_fail = {}, False
     for c in sel:
         if c == "identity":
@@ -555,6 +926,8 @@ def main():
             results[c] = check_decode_single(d_obs, a.pair, a.draft, pins) if d_obs is not None else ("FAIL", "decode: " + "; ".join(d_err))
         elif c == "pp8192":
             results[c] = check_pp8192_single(p_obs, a.pair, pins) if p_obs is not None else ("FAIL", "pp8192: " + "; ".join(p_err2))
+        elif c == "results.csv":
+            results[c] = check_results_single(res_rows, res_obs, a.pair, a.draft, pins, res_err, res_oerr, p_err)
         else:
             results[c] = ("BLOCKED", BLOCKED_CHECKS.get(
                 c, "no implementation in this harness; not a scored check"))
