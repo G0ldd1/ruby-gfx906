@@ -10,6 +10,7 @@
 #include "device.h"
 #include "r19.h"
 #include "mv_kq.h"
+#include "mv_share.h"
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -874,6 +875,7 @@ static void launch_mmqk(const DevMat & W, int nc, const int2 * it, int n, const 
         }
         return;
     }
+    if (mv_mmqk_share(L, W.d, nc, (const int *) it, n, y, ys, out, os, s)) return;   // G9_MMQK_SHARE
     for (int i0 = 0; i0 < n; i0 += 65535) {   // grid y <= 65535
         const dim3 grid((unsigned) L.n_rg, (unsigned) std::min(65535, n - i0));
 #define G9_MA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes, L.rem

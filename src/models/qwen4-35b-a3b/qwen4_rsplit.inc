@@ -722,7 +722,7 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     A.bar = rs_bar_.as<unsigned>(); A.card = r; A.two = 1;
     A.mine = C.rb[r][r]; A.other = C.rb[r][r ^ 1]; A.fm = C.rf[r][r]; A.fo = C.rf[r][r ^ 1]; A.err = C.derr[r]; A.lim = C.limit[r];
     A.scale = c.expert_weights_scale;
-    static const bool tag = getenv("G9_RS_TAG") && atoi(getenv("G9_RS_TAG"));   // both ranks run in this process: always the same form
+    static const bool tag = !getenv("G9_RS_TAG") || atoi(getenv("G9_RS_TAG"));   // both ranks run in this process: always the same form
     if (tag) A.two |= rs::RS_TAG;
     static const bool stamp = getenv("G9_RS_STAMP") && atoi(getenv("G9_RS_STAMP"));
     if (stamp) {
