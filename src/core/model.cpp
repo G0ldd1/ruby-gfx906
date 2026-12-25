@@ -146,7 +146,8 @@ const float * Weights::vec(const std::string & n) const {
     return v;
 }
 
-std::string matrix_kernel_gap(const TensorInfo & t) {
+std::string matrix_kernel_gap(const TensorInfo & t, bool (*prefill_ok)(ggml_type)) {
+    if (!prefill_ok) prefill_ok = dq_supported;
     const int64_t n_mat = t.ne[2] * t.ne[3];
     const std::string ty = ggml_type_name(t.type);
     if (!v4_supported(t.type)) return "no kernel for " + ty + " matrices";
@@ -154,7 +155,7 @@ std::string matrix_kernel_gap(const TensorInfo & t) {
     if (t.name == "output.weight" || t.name == "token_embd.weight") return "";
     if (gdn_ab_raw(t.type, t.name, t.ne[1], n_mat) != GGML_TYPE_COUNT) return "";
     if (t.type == GGML_TYPE_Q8_0 && t.ne[1] <= 64) return "";   // pick_layout: raw rows for the fused GDN kernel
-    return dq_supported(t.type) ? "" : "decode only: the prefill has no kernel for " + ty + " matrices";
+    return prefill_ok(t.type) ? "" : "decode only: the prefill has no kernel for " + ty + " matrices";
 }
 
 void embed_row(const GGUFFile & f, const TensorInfo & emb, int64_t token, float * out) {

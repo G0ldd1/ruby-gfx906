@@ -103,6 +103,7 @@ g9_tool(g9-checkpoint-test)
 g9_tool(g9-repack-test)
 g9_tool(g9-mvtest)
 g9_tool(g9-dqtest)
+g9_tool(g9-q2route)   # the Q2_0 prefill route, per tensor, compared in full (no model needed for --synthetic)
 g9_tool(g9-kld llama-common)
 g9_tool(g9-gen g9text)
 g9_tool(g9-muse-diag)   # the parity ladder on its own; the generation path's two opt-ins are g9-gen --muse-greedy and g9-server --experimental-muse

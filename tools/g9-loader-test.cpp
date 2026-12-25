@@ -10,6 +10,7 @@
 #include "model.h"
 #include "mtp_head.h"
 #include "qwen35.h"
+#include "gemm.h"                             // dq_supported / dq8_supported
 #include <functional>
 #include <algorithm>
 #include <cstdio>
@@ -248,7 +249,19 @@ int main(int argc, char ** argv) {
         check(matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_IQ2_S, 4096, 1)).empty(), "IQ2_S dense: kernels");
         check(matrix_kernel_gap(mk("blk.0.ffn_gate_exps.weight", GGML_TYPE_IQ1_M, 512, 256)).empty(), "IQ1_M experts: kernels");
         check(matrix_kernel_gap(mk("blk.0.ffn_gate_exps.weight", GGML_TYPE_Q2_0, 512, 256)).empty(), "Q2_0 experts: kernels");
-        check(!matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_Q2_0, 4096, 1)).empty(), "Q2_0 dense: no prefill kernel");
+        check(matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_Q2_0, 4096, 1)).empty(), "Q2_0 dense: the dequantiser exists");
+        check(dq_supported(GGML_TYPE_Q2_0), "Q2_0: dq_f16 / dq_group accept it");
+        check(!dq8_supported(GGML_TYPE_Q2_0), "Q2_0: the int8 gather route stays closed");
+        check(!matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_Q2_0, 4096, 1), qwen35_prefill_route).empty(),
+              "Q2_0 dense: Qwen's own route still refuses it at load");
+        check(matrix_kernel_gap(mk("blk.0.ffn_gate_exps.weight", GGML_TYPE_Q2_0, 512, 256), qwen35_prefill_route).empty(),
+              "Q2_0 experts: exempt under the Qwen table too");
+        check(matrix_kernel_gap(mk("output.weight", GGML_TYPE_Q2_0, 248320, 1), qwen35_prefill_route).empty(),
+              "Q2_0 output.weight: exempt under the Qwen table too");
+        check(matrix_kernel_gap(mk("token_embd.weight", GGML_TYPE_Q2_0, 248320, 1), qwen35_prefill_route).empty(),
+              "Q2_0 token_embd.weight: exempt under the Qwen table too");
+        check(matrix_kernel_gap(mk("blk.0.ssm_beta_alpha.weight", GGML_TYPE_Q4_K, 64, 1), qwen35_prefill_route).empty(),
+              "GDN alpha / beta: raw rows exempt under the Qwen table too");
         check(!matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_MXFP4, 4096, 1)).empty(), "MXFP4 dense: no prefill kernel");
         check(!matrix_kernel_gap(mk("blk.0.ffn_gate_exps.weight", GGML_TYPE_BF16, 512, 256)).empty(), "BF16 experts: no grouped kernel");
         check(!matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_Q8_K, 4096, 1)).empty(), "Q8_K: no kernel");
