@@ -3172,7 +3172,7 @@ void Qwen35::lora_load(const std::function<TensorSlice(const TensorInfo &)> & cu
     if (o_.share) lora_ = o_.share->lora_;
     int rmax = 0;
     for (auto & [name, l] : f_.low_rank) {
-        rmax = std::max(rmax, (int) l.r);
+        rmax = std::max(rmax, (int) (l.r + 3) / 4 * 4);
         if (o_.share) continue;
         if (rs_) throw std::runtime_error("adapter: not with the row split (G9_RSPLIT) on this model; use one card, --cards or G9_TSPLIT");
         const TensorInfo & t = f_.at(name);
@@ -3189,14 +3189,20 @@ void Qwen35::lora_load(const std::function<TensorSlice(const TensorInfo &)> & cu
                 }
             return o;
         };
-        const std::vector<uint16_t> A = half(l.A, l.K, c.dim == 0), B = half(l.B, l.N, c.dim == 1);
+        std::vector<uint16_t> A = half(l.A, l.K, c.dim == 0); const std::vector<uint16_t> B = half(l.B, l.N, c.dim == 1);
         auto m = std::make_shared<LoraMat>();
-        m->K = (int) (A.size() / l.r); m->N = (int) (B.size() / l.r); m->r = (int) l.r; m->s = l.s;
-        if (m->K % 2) throw std::runtime_error("adapter: odd row length in " + name);
+        // gemm.h's layout: r rounded up to a multiple of 4 with zero rows, B in groups of four rows
+        const int64_t r4 = (l.r + 3) / 4 * 4, K = (int64_t) A.size() / l.r, N = (int64_t) B.size() / l.r;
+        if (K % 4) throw std::runtime_error("adapter: row length not a multiple of 4 in " + name);
+        A.resize((size_t) (r4 * K), 0);
+        std::vector<uint16_t> B4((size_t) (r4 * N), 0);
+        for (int64_t i = 0; i < l.r; ++i)
+            for (int64_t n = 0; n < N; ++n) B4[(size_t) ((i / 4 * N + n) * 4 + i % 4)] = B[(size_t) (i * N + n)];
+        m->K = (int) K; m->N = (int) N; m->r = (int) r4; m->s = l.s;
         DevScope d(far(t) ? dev_far_ : -1);
-        m->A.alloc(A.size() * 2); m->B.alloc(B.size() * 2);
+        m->A.alloc(A.size() * 2); m->B.alloc(B4.size() * 2);
         G9_CK(hipMemcpy(m->A.p, A.data(), A.size() * 2, hipMemcpyHostToDevice));
-        G9_CK(hipMemcpy(m->B.p, B.data(), B.size() * 2, hipMemcpyHostToDevice));
+        G9_CK(hipMemcpy(m->B.p, B4.data(), B4.size() * 2, hipMemcpyHostToDevice));
         lora_[name] = std::move(m);
     }
     if (!rmax) return;
@@ -3573,36 +3579,6 @@ __global__ void k_ffn_pack8(const float4 *g, const float4 *u, block_q8_1 *dst, i
     q8_1_store8(v, dst, i);
 }
 
-// gate and up plus their LoRA (ax: A x of both), the SwiGLU, its fp32 (down's LoRA reads it) and its q8_1: one launch
-__global__ void k_lora_glu(LowRankMul m, const float * __restrict__ ax, float * __restrict__ h, block_q8_1 * __restrict__ q) {
-    const int t = blockIdx.y, N = m.N[0], n = blockIdx.x * 256 + threadIdx.x;
-    if (n >= N) return;   // N % 32 == 0: whole blocks
-    float v[2];
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int r = m.r0[j + 1] - m.r0[j];
-        const float * y = ax + (size_t) t * m.r0[2] + m.r0[j];
-        const __half * B = (const __half *) m.B[j] + n;
-        float a = 0;
-#pragma unroll 8
-        for (int i = 0; i < r; ++i) a += __half2float(B[(size_t) i * N]) * y[i];
-        v[j] = m.y[j][(size_t) t * N + n] + m.s[j] * a;
-    }
-    const float x = (v[0] / (1.0f + expf(-v[0]))) * v[1];
-    h[(size_t) t * N + n] = x;
-    float amax = fabsf(x);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
-    const float d = amax / 127.0f;
-    const int8_t c = amax == 0.0f ? 0 : roundf(x / d);
-    int sum = c;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
-    block_q8_1 * b = q + (size_t) t * (N / QK8) + n / QK8;
-    b->qs[n % QK8] = c;
-    if (n % QK8 == 0) b->ds = make_half2(d, d * sum);
-}
-
 void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const char * down, float * out) {
     if (rs_ && !c_.moe) { ffn_dense_rs(il, nt, gate, up, down, out); return; }
     const int E = c_.n_embd;
@@ -3611,11 +3587,10 @@ void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const
     const int F = (int) Wu.L.N;
     if (!lora_.empty() && (lora_.count(gn) || lora_.count(un) || lora_.count(dn))) {   // a LoRA beside them: the plain steps, one formula for any nt
         LowRankMul m;
-        if (nt <= mv_cols_ && nt <= NMAX && F % 32 == 0 && M(dn).quant() && lora_mul({{gn, fg_.as<float>()}, {un, fu_.as<float>()}}, E, m) && m.n == 2) {
+        if (nt <= mv_cols_ && nt <= NMAX && F % 32 == 0 && M(dn).quant() && Wg.L.N == F && lora_mul({{gn, fg_.as<float>()}, {un, fu_.as<float>()}}, E, m) && m.n == 2) {
             mv0(gn, xn_.as<float>(), E, fg_.as<float>(), nt);
             mv0(un, xn_.as<float>(), E, fu_.as<float>(), nt);
-            low_rank_ax(m, xn_.as<float>(), lora_ax_[far_].as<float>(), nt, st_);
-            k_lora_glu<<<dim3((F + 255) / 256, nt), 256, 0, st_>>>(m, lora_ax_[far_].as<float>(), fh_.as<float>(), (block_q8_1 *) q8_.p);
+            low_rank_glu(m, xn_.as<float>(), lora_ax_[far_].as<float>(), fh_.as<float>(), q8_.p, nt, st_);
             q8_src_ = fh_.as<float>();
             mv(dn, fh_.as<float>(), F, out, nt);
             return;

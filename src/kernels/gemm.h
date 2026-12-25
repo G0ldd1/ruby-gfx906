@@ -27,7 +27,8 @@ void h_trans(const void * src, void * dst, int rows, int cols, hipStream_t s);
 // share 4, and a stream behind another one's kernels in the same queue waits for them.
 hipStream_t stream_own_queue(int n);
 
-// out[j][nt][N[j]] += s[j] * B[j] (A[j] x), n <= 4 LoRA pairs on the same x[nt][K]: A [r][K], B [r][N] (transposed), fp16
+// out[j][nt][N[j]] += s[j] * B[j] (A[j] x), n <= 4 LoRA pairs on the same x[nt][K]: A [r][K], B [r / 4][N][4], fp16,
+// r and K multiples of 4
 struct LowRankMul {
     const void * A[4], * B[4];
     float * y[4];
@@ -37,6 +38,8 @@ struct LowRankMul {
 };
 // decode: up to a few columns, each with the same arithmetic whatever nt is; ax: nt * r0[n] floats of scratch
 void low_rank_ax(const LowRankMul & m, const float * x, float * ax, int nt, hipStream_t s);   // its first half
+// gate (pair 0) and up (pair 1), same N: SwiGLU of y + LoRA into h (fp32) and q8 (q8_1); y is only read
+void low_rank_glu(const LowRankMul & m, const float * x, float * ax, float * h, void * q8, int nt, hipStream_t s);
 void low_rank_mv(const LowRankMul & m, const float * x, float * ax, int nt, hipStream_t s);
 
 class Gemm {
