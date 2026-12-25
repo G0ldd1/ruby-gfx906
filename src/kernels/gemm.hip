@@ -1451,6 +1451,74 @@ void Gemm::run_multi_h(const DevMat * const * W, int nw, const void * x, void * 
 }
 
 
+// Two rows of A a group: the lanes' partial sums, then a tree of 16 x 16 (a fixed order).
+__global__ void k_lora_a(LowRankMul m, const float * __restrict__ x, float * __restrict__ ax) {
+    __shared__ float l[2][256];
+    const int tid = threadIdx.x, row = 2 * blockIdx.x, t = blockIdx.y, R = m.r0[m.n];
+    x += (size_t) t * m.K;
+    float a[2] = {0, 0};
+    for (int q = 0; q < 2; ++q) {
+        if (row + q >= R) break;
+        int j = 0;
+        while (row + q >= m.r0[j + 1]) ++j;
+        const __half2 * A = (const __half2 *) ((const __half *) m.A[j] + (size_t) (row + q - m.r0[j]) * m.K);
+        const float2 * x2 = (const float2 *) x;
+        for (int k = tid; k < m.K / 2; k += 256) {
+            const float2 w = __half22float2(A[k]), v = x2[k];
+            a[q] += w.x * v.x + w.y * v.y;
+        }
+    }
+    l[0][tid] = a[0]; l[1][tid] = a[1];
+    __syncthreads();
+    if (tid < 16)
+        for (int q = 0; q < 2; ++q) { float s = 0; for (int i = 0; i < 16; ++i) s += l[q][tid + 16 * i]; a[q] = s; }
+    __syncthreads();
+    if (tid < 16) { l[0][tid] = a[0]; l[1][tid] = a[1]; }
+    __syncthreads();
+    if (tid < 2 && row + tid < R) { float s = 0; for (int i = 0; i < 16; ++i) s += l[tid][i]; ax[(size_t) t * R + row + tid] = s; }
+}
+
+__global__ void k_lora_b(LowRankMul m, const float * __restrict__ ax) {
+    const int g = blockIdx.x, t = blockIdx.y;
+    int j = 0;
+    while (g >= m.g0[j + 1]) ++j;
+    const int N = m.N[j], n = (g - m.g0[j]) * 256 + threadIdx.x, r = m.r0[j + 1] - m.r0[j];
+    if (n >= N) return;
+    const float * v = ax + (size_t) t * m.r0[m.n] + m.r0[j];
+    const __half * B = (const __half *) m.B[j] + n;
+    float a = 0;
+#pragma unroll 8
+    for (int i = 0; i < r; ++i) a += __half2float(B[(size_t) i * N]) * v[i];
+    m.y[j][(size_t) t * N + n] += m.s[j] * a;
+}
+
+void low_rank_mv(const LowRankMul & m, const float * x, float * ax, int nt, hipStream_t s) {
+    k_lora_a<<<dim3((m.r0[m.n] + 1) / 2, nt), 256, 0, s>>>(m, x, ax);
+    k_lora_b<<<dim3(m.g0[m.n], nt), 256, 0, s>>>(m, ax);
+}
+
+void Gemm::low_rank(const LowRankMul & m, const float * x, int nt) {
+    rocblas_handle h = (rocblas_handle) h_;
+    const int R = m.r0[m.n], K = m.K;
+    size_t nb = 0;
+    for (int j = 0; j < m.n; ++j) nb = std::max(nb, (size_t) m.N[j] * (m.r0[j + 1] - m.r0[j]));
+    grow(lra_, (size_t) R * K * 4, st_);
+    grow(lrb_, nb * 4, st_);
+    grow(lry_, (size_t) nt * R * 4, st_);
+    for (int j = 0; j < m.n; ++j) {
+        const int64_t n = (int64_t) (m.r0[j + 1] - m.r0[j]) * K;
+        k_h2f<<<(unsigned) ((n + 255) / 256), 256, 0, st_>>>((const __half *) m.A[j], K, lra_.as<float>() + (size_t) m.r0[j] * K, K, n);
+    }
+    const float one = 1.0f, zero = 0.0f;
+    G9_RB(rocblas_sgemm(h, rocblas_operation_transpose, rocblas_operation_none, R, nt, K, &one, lra_.as<float>(), K, x, K, &zero, lry_.as<float>(), R));
+    for (int j = 0; j < m.n; ++j) {
+        const int r = m.r0[j + 1] - m.r0[j], N = m.N[j];
+        const int64_t n = (int64_t) r * N;
+        k_h2f<<<(unsigned) ((n + 255) / 256), 256, 0, st_>>>((const __half *) m.B[j], N, lrb_.as<float>(), N, n);
+        G9_RB(rocblas_sgemm(h, rocblas_operation_none, rocblas_operation_none, N, nt, r, &m.s[j], lrb_.as<float>(), N, lry_.as<float>() + m.r0[j], R, &one, m.y[j], N));
+    }
+}
+
 void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt) {
     const int64_t N = g.N(), K = g.w[0]->L.K;
     const size_t xqb = (size_t) nt * K, xdb = (size_t) nt * (K / 32) * 4, xsb = (size_t) nt * (K / 16) * 4;

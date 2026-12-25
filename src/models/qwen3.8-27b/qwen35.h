@@ -304,6 +304,13 @@ private:
     // several matrices on the same x; a prefill chunk runs them as one GEMM (G9_GEMM_NOFUSE=1: separately)
     void mvm(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt);
     void mvq(const DevMat & W, float * out);
+    // a LoRA beside the weights (GGUFFile::low_rank, adapter.h): mv and mvm add s B (A x) to a matrix that has one
+    struct LoraMat { DevBuf A, B; int K = 0, N = 0, r = 0; float s = 1; };
+    std::map<std::string, std::shared_ptr<const LoraMat>> lora_;
+    DevBuf lora_ax_[2];                    // A x of one step; [1]: the far card's
+    void lora_load(const std::function<TensorSlice(const TensorInfo &)> & cut, const std::function<bool(const TensorInfo &)> & far);
+    void lora_add(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt);
+    void mv0(const std::string & name, const float * x, int64_t K, float * out, int nt);   // mv without it
     int mv_split(const std::string & name, const float * x, int64_t K, float * out);   // split-K partials; returns their count
     void norm_q8(const float * add, const float * w, int nt = 1);                              // x += add; xn = rms(x) * w (+ q8)                                       // matvec on the current q8 buffer
 

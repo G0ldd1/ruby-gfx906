@@ -284,12 +284,32 @@ int main(int argc, char ** argv) {
                         want[k] = w[r * 256 + k] + 0.5 * 4.0 / 2.0 * ((double) B[r * 2] * A[k] + (double) B[r * 2 + 1] * A[256 + k]);
                         big = std::max(big, std::fabs(want[k]));
                     }
-                    const double tol = !strcmp(n, "blk.0.q.weight") ? 1e-5 * big + 1e-12 : big / 127 * 0.51 + 1e-12;   // half a Q8_0 step of the row's largest
+                    const double tol = !strcmp(n, "blk.0.q.weight") ? 1e-5 * big + 1e-12 : big / 127 * 0.5 + big / 2048 + 1e-6 * big + 1e-12;   // half a Q8_0 step, and the step's own rounding to fp16 (2^-11)
                     for (int k = 0; k < 256; ++k) ok &= std::fabs(g[r * 256 + k] - want[k]) <= tol;
                 }
                 check(ok, std::string("adapter: W + s B A in ") + n);
             }
         } catch (const std::exception & e) { check(false, std::string("adapter: ") + e.what()); }
+        try {   // the dense Qwen model: smaller types keep their bytes, B A runs beside them; s B A as in the file
+            write_gguf(tmp("mq.gguf"), "qwen35", {{"blk.0.ffn_up.weight", GGML_TYPE_Q4_K, 256, 4, 1}, {"blk.0.attn_q.weight", GGML_TYPE_Q8_0, 256, 4, 1}});
+            write_gguf(tmp("aq.gguf"), "qwen35", {{"blk.0.ffn_up.weight.lora_a", GGML_TYPE_F16, 256, 2, 1}, {"blk.0.ffn_up.weight.lora_b", GGML_TYPE_F16, 2, 4, 1},
+                                                  {"blk.0.attn_q.weight.lora_a", GGML_TYPE_F16, 256, 2, 1}, {"blk.0.attn_q.weight.lora_b", GGML_TYPE_F16, 2, 4, 1}}, lora);
+            GGUFFile f, a, g;
+            f.open(tmp("mq.gguf")); a.open(tmp("aq.gguf")); g.open(tmp("mq.gguf"));
+            const AdapterInfo in = apply_adapter(f, tmp("aq.gguf"));
+            check(in.matrices == 2 && in.beside == 1 && in.grown == 0 && f.low_rank.size() == 1, "adapter: one matrix changed, one beside");
+            check(f.at("blk.0.ffn_up.weight").type == GGML_TYPE_Q4_K && !f.at("blk.0.ffn_up.weight").own, "adapter: beside keeps the matrix");
+            const LowRank & l = f.low_rank.at("blk.0.ffn_up.weight");
+            const std::vector<float> A = f32(a, "blk.0.ffn_up.weight.lora_a"), B = f32(a, "blk.0.ffn_up.weight.lora_b");
+            bool ok = l.K == 256 && l.N == 4 && l.r == 2 && l.s == 2.0f;
+            for (int j = 0; ok && j < 2; ++j) {
+                for (int k = 0; k < 256; ++k) ok &= ggml_fp16_to_fp32(l.A[j * 256 + k]) == A[j * 256 + k];
+                for (int n = 0; n < 4; ++n) ok &= ggml_fp16_to_fp32(l.B[j * 4 + n]) == B[n * 2 + j];
+            }
+            check(ok, "adapter: the pair beside is the file's");
+            const AdapterInfo in0 = apply_adapter(g, tmp("aq.gguf"), 1, 1 << 20, 0);
+            check(in0.beside == 0 && g.low_rank.empty() && g.at("blk.0.ffn_up.weight").type == GGML_TYPE_Q8_0, "adapter: beside off");
+        } catch (const std::exception & e) { check(false, std::string("adapter beside: ") + e.what()); }
         auto refused = [&](const std::vector<T> & t, const char * arch, void (*kv)(gguf_context *), int64_t grow, const std::string & what) {
             write_gguf(tmp("bad.gguf"), arch, t, kv);
             GGUFFile f; f.open(tmp("m.gguf"));

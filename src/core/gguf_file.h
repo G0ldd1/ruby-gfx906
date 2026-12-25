@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
+#include <map>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -22,6 +23,14 @@ struct TensorInfo {
     const uint8_t * own = nullptr;   // bytes that replace the file's (GGUFFile::replace)
     int64_t     nrows() const { return ne[1] * ne[2] * ne[3]; }
     size_t      row_bytes() const { return ggml_row_size(type, ne[0]); }
+};
+
+// a LoRA pair the model multiplies beside a matrix W[N][K]: y += s * B (A x) (adapter.h). fp16
+struct LowRank {
+    int64_t K = 0, N = 0, r = 0;
+    float s = 1;
+    std::vector<uint16_t> A, B;      // [r][K], [r][N] (B transposed)
+    size_t bytes() const { return (A.size() + B.size()) * 2; }
 };
 
 class GGUFFile {
@@ -67,6 +76,7 @@ public:
     // other bytes, in another type if given, for one matrix or array of the same shape (LoRA adapters: adapter.h)
     void replace(const std::string & name, ggml_type type, std::vector<uint8_t> && bytes);
     bool replaced() const { return !own_.empty(); }
+    std::map<std::string, LowRank> low_rank;   // by the matrix's name; set by apply_adapter
 
 private:
     std::string key_(const std::string & k) const;

@@ -27,6 +27,17 @@ void h_trans(const void * src, void * dst, int rows, int cols, hipStream_t s);
 // share 4, and a stream behind another one's kernels in the same queue waits for them.
 hipStream_t stream_own_queue(int n);
 
+// out[j][nt][N[j]] += s[j] * B[j] (A[j] x), n <= 4 LoRA pairs on the same x[nt][K]: A [r][K], B [r][N] (transposed), fp16
+struct LowRankMul {
+    const void * A[4], * B[4];
+    float * y[4];
+    float s[4];
+    int N[4], r0[5], g0[5];          // r0: first row of pair j in the shared A x; g0: first group of 256 outputs
+    int n, K;
+};
+// decode: up to a few columns, each with the same arithmetic whatever nt is; ax: nt * r0[n] floats of scratch
+void low_rank_mv(const LowRankMul & m, const float * x, float * ax, int nt, hipStream_t s);
+
 class Gemm {
 public:
     explicit Gemm(hipStream_t s, bool own_queue = false);   // own_queue: the dequantising stream on a hardware queue of its own
@@ -48,6 +59,7 @@ public:
     std::function<void(const void * src, void * dst, int w, int n)> xjoin;   // n rows of w ints -> this half's places in n rows of 2 w
     int xj_kd = 0;
     static bool int8_path(const DevMat & W);
+    void low_rank(const LowRankMul & m, const float * x, int nt);   // a prefill chunk: fp32 GEMMs
     void set_stream(hipStream_t s);   // the old one must be idle
     // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over an f16 KV cache (key row stride
     // n_head_kv * hd halves): ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
@@ -75,6 +87,7 @@ private:
     DevBuf aq_, as_, ap_, ao_;
     DevBuf part_;                  // int8 path: split-K partials [ks][T][N] (k_mmq)
     DevBuf qx_;                    // int8 path: activations (int8, scales, 16-sums)     // attention: q fp16, scores fp32, probabilities fp16, output fp32
+    DevBuf lra_, lrb_, lry_;       // low_rank: A and B in fp32, A x
     DevBuf qh_;                    // xjoin: this card's half of qx_
     DevBuf slot_[2];               // fp16 weights: prefetched (slot i & 1 for matmul i), or dequantised in place (slot 0)
     Grp slot_mat_[2];
