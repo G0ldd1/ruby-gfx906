@@ -1265,12 +1265,12 @@ __global__ void __launch_bounds__(SV) k_gdn_pf_post(const float * __restrict__ s
 // step from the saved k / v / gates with k_gdn_head's math and lane order (so the state equals what a tokens of
 // decode() leave); conv state: shift in the saved qkv rows (read half pin, write half pout; one thread a channel).
 // So / convo: where the new state goes (S / conv themselves, or a second set: Qwen35::spec_far)
-struct GdnCommitL { float * S; float * conv; const float * qkv; const float * ks; const float * vs; const float * gs; float * So; float * convo; };
+struct GdnCommitRow { float * S; float * conv; const float * qkv; const float * ks; const float * vs; const float * gs; float * So; float * convo; };
 template <int SV>
-__global__ void __launch_bounds__(512) k_gdn_commit(const GdnCommitL * __restrict__ Ls, int a, int conv_dim, int KC, int key_dim,
+__global__ void __launch_bounds__(512) k_gdn_commit(const GdnCommitRow * __restrict__ Ls, int a, int conv_dim, int KC, int key_dim,
                                                     int64_t half, int pin, int pout, int Hk, int H, int64_t qst) {
     constexpr int LPC = 16, RPL = SV / LPC, CPP = 512 / LPC, NP = SV / CPP;
-    const GdnCommitL Lr = Ls[blockIdx.y];
+    const GdnCommitRow Lr = Ls[blockIdx.y];
     const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, lc = t % LPC;
 #pragma unroll
     for (int pp = 0; pp < NP; ++pp) {
@@ -1315,7 +1315,7 @@ __global__ void __launch_bounds__(512) k_gdn_commit(const GdnCommitL * __restric
 
 // Four independent 32-column blocks per head. The other blocks commit the conv and
 // PLE histories from disjoint buffers on this same stream. No cross-block handoff.
-__global__ void __launch_bounds__(512) k_q4_r17_commit(const GdnCommitL * __restrict__ Ls, int a, int Hk, int H,
+__global__ void __launch_bounds__(512) k_q4_r17_commit(const GdnCommitRow * __restrict__ Ls, int a, int Hk, int H,
         int C, int64_t qst, int pin, const float * hist, const float * pn, float * ho, int HW, int HN) {
     constexpr int SV = 128, LPC = 16, RPL = SV / LPC, CPP = 512 / LPC;
     const int b = blockIdx.x, t = threadIdx.x;
@@ -1327,7 +1327,7 @@ __global__ void __launch_bounds__(512) k_q4_r17_commit(const GdnCommitL * __rest
             }
         return;
     }
-    const GdnCommitL Lr = Ls[blockIdx.y];
+    const GdnCommitRow Lr = Ls[blockIdx.y];
     if (b >= 4 * H) {   // KC = 4: keep the last three rows of [old window, accepted qkv]
         const int ch = (b - 4 * H) * 512 + t;
         if (ch >= C) return;
@@ -2969,7 +2969,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
 int Qwen35::build_commit_table(const std::vector<DevBuf> & ssm, const std::vector<DevBuf> & conv, DevBuf & cl, int lo, int hi) {
     const QwenConfig & c = c_;
     const size_t SV = c.ssm_state, H = c.ssm_v_heads, Hk = c.ssm_k_heads, NM = std::max((int) NMAX, (int) VMAX);
-    std::vector<GdnCommitL> tab;
+    std::vector<GdnCommitRow> tab;
     int r = 0;
     for (int il = 0; il < c.n_layer; ++il) {
         if (!c.is_recr[il]) continue;
@@ -2979,8 +2979,8 @@ int Qwen35::build_commit_table(const std::vector<DevBuf> & ssm, const std::vecto
                            ssm[il].as<float>(), conv[il].as<float>()});
         ++r;
     }
-    if (const size_t n = tab.size() * sizeof(GdnCommitL) + 16; cl.n != n) cl.alloc(n);
-    if (!tab.empty()) G9_CK(hipMemcpy(cl.p, tab.data(), tab.size() * sizeof(GdnCommitL), hipMemcpyHostToDevice));
+    if (const size_t n = tab.size() * sizeof(GdnCommitRow) + 16; cl.n != n) cl.alloc(n);
+    if (!tab.empty()) G9_CK(hipMemcpy(cl.p, tab.data(), tab.size() * sizeof(GdnCommitRow), hipMemcpyHostToDevice));
     return (int) tab.size();
 }
 
@@ -4490,7 +4490,7 @@ void Qwen35::seq_restored(int n) {
 void Qwen35::commit_table_col(DevBuf & cl, int col, int lo, int hi) {
     const QwenConfig & c = c_;
     const size_t SV = c.ssm_state, Hv = c.ssm_v_heads, Hk = c.ssm_k_heads, NM = std::max((int) NMAX, (int) VMAX);
-    std::vector<GdnCommitL> tab;
+    std::vector<GdnCommitRow> tab;
     for (int il = 0, r = 0; il < c.n_layer; ++il) {
         if (!c.is_recr[il]) continue;
         float * g = gsv_.as<float>() + gsv_per_ * r;
@@ -4500,7 +4500,7 @@ void Qwen35::commit_table_col(DevBuf & cl, int col, int lo, int hi) {
                            ssm_[il].as<float>(), conv_[il].as<float>()});
         ++r;
     }
-    cl.alloc(tab.size() * sizeof(GdnCommitL));
+    cl.alloc(tab.size() * sizeof(GdnCommitRow));
     G9_CK(hipMemcpy(cl.p, tab.data(), cl.n, hipMemcpyHostToDevice));
 }
 
@@ -4511,7 +4511,7 @@ void Qwen35::commit_col(int s, int col, int a) {
     if (nr_home_ > 0) {   // layer split: the home card's layers
         DevBuf & cl = vcl_[{s, col}];
         if (!cl.p) commit_table_col(cl, col, split_, c.n_layer);
-        k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr_home_), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
+        k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr_home_), 512, 0, st_>>>((const GdnCommitRow *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
             (int64_t) c.conv_dim() * (c.ssm_conv - 1), n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_);
     }
     if (split_) pipe_commit_far(s, col, a);
@@ -4537,7 +4537,7 @@ void Qwen35::commit(int a, int nxt) {
             const int C = c.conv_dim(), HW = c.hcw(), HN = (c.ple_conv - 1) * c.ple_ngram;
             float * h = pconv_.as<float>();
             const int nb = 4 * c.ssm_v_heads + (C + 511) / 512 + 1;
-            k_q4_r17_commit<<<dim3(nb, nr), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.ssm_k_heads, c.ssm_v_heads,
+            k_q4_r17_commit<<<dim3(nb, nr), 512, 0, st_>>>((const GdnCommitRow *) cl.p, a, c.ssm_k_heads, c.ssm_v_heads,
                 C, qst_, n_past_ & 1, h + (size_t) pcp_ * HN * HW, pn_.as<float>(), h + (size_t) (pcp_ ^ 1) * HN * HW, HW, HN);
             G9_CK(hipGetLastError());
             static const int logged = fprintf(stderr, "qwen4: G9_R17_COMMIT=1 dispatched\n");
@@ -4546,7 +4546,7 @@ void Qwen35::commit(int a, int nxt) {
             return;
         }
         if (nr > 0)
-            k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
+            k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr), 512, 0, st_>>>((const GdnCommitRow *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
                 half, n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_ > 0 ? qst_ : (int64_t) c.conv_dim());
     };
     const bool hit = px_pend_ && a == last_n_ && nxt >= 0 && nxt == px_toks_[0];

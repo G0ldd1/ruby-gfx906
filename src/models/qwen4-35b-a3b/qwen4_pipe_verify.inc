@@ -69,7 +69,7 @@ void Qwen35::pipe_commit_far(int s, int col, int a) {
     if (nr_far_ > 0) {
         DevBuf & cl = pipe_cl_[{s, col + g * BMAX}];
         if (!cl.p) commit_table_col(cl, col, 0, split_);
-        k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr_far_), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
+        k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr_far_), 512, 0, st_>>>((const GdnCommitRow *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
             (int64_t) c.conv_dim() * (c.ssm_conv - 1), n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_);
     }
     if (c.ple_layer >= 0) ple_commit(vtoks_.data() + col, a, col);

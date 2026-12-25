@@ -814,12 +814,12 @@ bool Qwen35::rs_gdn_ver2(int il, int nt, const float * qkvs, int64_t qst, float 
 // of 32 columns at a time: latency, not bytes). Block (h P + pc, layer): columns pc SV / P .. of head h, the same
 // per-column math, lanes and sums (__shfl_xor butterfly); the conv window shift by the head's block 0, as v2's.
 template <int SV, int P, int AM>
-__global__ void __launch_bounds__(512) k_rsg_commit(const GdnCommitL * __restrict__ Ls, int a, int key_dim, int64_t half, int pin,
+__global__ void __launch_bounds__(512) k_rsg_commit(const GdnCommitRow * __restrict__ Ls, int a, int key_dim, int64_t half, int pin,
         int pout, int Hk, int H, int64_t qst) {
     constexpr int KC = 4, LPC = 16, RPL = SV / LPC, CPP = 512 / LPC, CPB = SV / P, NP = CPB / CPP;
     static_assert(CPB % CPP == 0, "k_rsg_commit shape");
     __shared__ float lk[AM][SV], lv[AM][CPB], lg[AM][2];
-    const GdnCommitL Lr = Ls[blockIdx.y];
+    const GdnCommitRow Lr = Ls[blockIdx.y];
     const int h = blockIdx.x / P, pc = blockIdx.x % P, t = threadIdx.x, hk = h % Hk, lc = t % LPC, cb = pc * CPB;
     float m[NP][RPL];
 #pragma unroll
@@ -884,7 +884,7 @@ bool Qwen35::rs_gdn_commit(const DevBuf & cl, int nr, int a) {
     static const int pe = getenv("G9_RS_GDN_CP") ? atoi(getenv("G9_RS_GDN_CP")) : 1;
     const int P = pe == 2 || pe == 4 ? pe : 1;
     auto * kern = P == 4 ? k_rsg_commit<128, 4, AM> : P == 2 ? k_rsg_commit<128, 2, AM> : k_rsg_commit<128, 1, AM>;
-    kern<<<dim3(c.ssm_v_heads * P, nr), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.key_dim(), (int64_t) c.conv_dim() * (c.ssm_conv - 1),
+    kern<<<dim3(c.ssm_v_heads * P, nr), 512, 0, st_>>>((const GdnCommitRow *) cl.p, a, c.key_dim(), (int64_t) c.conv_dim() * (c.ssm_conv - 1),
         n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_ > 0 ? qst_ : (int64_t) c.conv_dim());
     return true;
 }

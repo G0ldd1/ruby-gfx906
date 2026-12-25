@@ -555,7 +555,7 @@ const DevBuf & Qwen35::px_cl(bool to_other) {
     DevBuf & cl = px_cl_[{ssm_[f].p, (to_other ? px_.ssm : ssm_)[f].p, gsv_.p}];
     if (cl.p) return cl;
     const size_t SV = c.ssm_state, Hv = c.ssm_v_heads, Hk = c.ssm_k_heads, NM = std::max((int) NMAX, (int) VMAX);
-    std::vector<GdnCommitL> tab;
+    std::vector<GdnCommitRow> tab;
     for (int il = 0, r = 0; il < split_; ++il) {
         if (!c.is_recr[il]) continue;
         float * g = gsv_.as<float>() + gsv_per_ * r;
@@ -563,7 +563,7 @@ const DevBuf & Qwen35::px_cl(bool to_other) {
                        (to_other ? px_.ssm : ssm_)[il].as<float>(), (to_other ? px_.conv : conv_)[il].as<float>()});
         ++r;
     }
-    cl.alloc(tab.size() * sizeof(GdnCommitL));
+    cl.alloc(tab.size() * sizeof(GdnCommitRow));
     G9_CK(hipMemcpy(cl.p, tab.data(), cl.n, hipMemcpyHostToDevice));
     return cl;
 }
@@ -616,7 +616,7 @@ void Qwen35::spec_far(const int32_t * toks, int n) {
     const int a = last_n_;
     if (px_st_ != 1 || !a || n < 1 || n > NMAX || n_past_ + a + n > o_.n_ctx) return;
     go_far();
-    k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr_far_), 512, 0, st_>>>((const GdnCommitL *) px_cl(true).p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
+    k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr_far_), 512, 0, st_>>>((const GdnCommitRow *) px_cl(true).p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
         (int64_t) c.conv_dim() * (c.ssm_conv - 1), n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_ > 0 ? qst_ : (int64_t) c.conv_dim());
     {   // the PLE history after them: its conv half is the one a commit would write, so a commit after a wrong guess writes it again
         const std::vector<int32_t> pt = ptok_;
