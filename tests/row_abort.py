@@ -76,8 +76,9 @@ def check(port):
     print("Idle after", round(time.monotonic() - start, 2), "seconds", flush=True)
     if check_kept_prefix:
         # Run with G9_PREFILL_N=1 and the default G9_READ_KEEP=1. A shorter
-        # retry shares the cancelled prefix without reading the original tail.
-        result = call(route, prompt(prefix + para * 32, False), timeout=50)
+        # retry shares the cancelled prefix without reading the original tail. It is longer than the
+        # few hundred tokens read before the disconnect: a recurrent state cannot go back inside them.
+        result = call(route, prompt(prefix + para * 200, False), timeout=50)
         reused = result["timings"]["cache_n"]
         if reused <= 100 or result["usage"]["completion_tokens"] <= 0:
             raise RuntimeError(f"Cancelled prefix was not resumed: {reused} cached tokens")
