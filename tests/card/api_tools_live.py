@@ -171,6 +171,19 @@ def parallel_calls(c):
 
 
 @check
+def schema_with_tools(c):
+    """a schema for the answer beside tools: the model still calls the tool when asked to, and otherwise answers in the form"""
+    tools = [{"type": "function", "function": {"name": "forecast", "description": "Weather forecast for a city", "parameters": SCHEMA}}]
+    rf = {"type": "json_schema", "json_schema": {"name": "sum", "schema": {"type": "object", "properties": {"sum": {"type": "integer"}}, "required": ["sum"], "additionalProperties": False}}}
+    for ask, call in ((ASK, True), ("What is 17 + 25?", False)):
+        if c.testbed: raise NotRun("schema beside tools (tests/testbed/suite.py covers it)")
+        st, t = c.call("/v1/chat/completions", {"messages": [{"role": "user", "content": ask}], "tools": tools, "response_format": rf, "temperature": 0, "max_tokens": 200, "chat_template_kwargs": {"enable_thinking": False}})
+        need(st == 200, "HTTP %d %s" % (st, t[:200])); m = json.loads(t)["choices"][0]["message"]
+        if call: need([x["function"]["name"] for x in m.get("tool_calls") or []] == ["forecast"], "no call: %r" % m)
+        else: need(json.loads(m["content"]) == {"sum": 42}, "answer: %r" % m["content"])
+
+
+@check
 def draft_timings(c):
     r = json.loads(c.ok("/v1/chat/completions", shapes(COUNT, 200)["chat"][2]))
     d = r["timings"].get("draft")
@@ -257,15 +270,26 @@ def real_codex(c):
     home = c.out / "codex"
     (home / "work").mkdir(parents=True)
     c.tool("client", "codex", "--path", home / "config.toml", "--yes")
-    cmd = ["docker", "run", "--rm", "--pull=never", "--network=host", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "%d:%d" % (os.getuid(), os.getgid()),
-           "--tmpfs", "/tmp:exec,mode=1777", "-v", "/usr:/usr:ro", "-v", "%s:/clients:ro" % CODEX, "-v", "%s:/h" % home, "-w", "/h/work", "-e", "HOME=/h", "-e", "CODEX_HOME=/h",
-           "-e", "PATH=/usr/bin", "-e", "RUBY_API_KEY", "ubuntu:24.04", "/clients/" + str(exe.relative_to(CODEX)), "exec", "--skip-git-repo-check", "--json",
-           "--dangerously-bypass-approvals-and-sandbox", "Create a file named hello.txt that holds exactly the line: ruby works. Then read it back and stop."]
-    p = subprocess.run(cmd, env={**os.environ, "RUBY_API_KEY": c.key}, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=400)
+    def codex(*args):
+        cmd = ["docker", "run", "--rm", "--pull=never", "--network=host", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "%d:%d" % (os.getuid(), os.getgid()),
+               "--tmpfs", "/tmp:exec,mode=1777", "-v", "/usr:/usr:ro", "-v", "%s:/clients:ro" % CODEX, "-v", "%s:/h" % home, "-w", "/h/work", "-e", "HOME=/h", "-e", "CODEX_HOME=/h",
+               "-e", "PATH=/usr/bin", "-e", "RUBY_API_KEY", "ubuntu:24.04", "/clients/" + str(exe.relative_to(CODEX)), "exec", "--skip-git-repo-check", "--json",
+               "--dangerously-bypass-approvals-and-sandbox", *args]
+        return subprocess.run(cmd, env={**os.environ, "RUBY_API_KEY": c.key}, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=400)
+    p = codex("Create a file named hello.txt that holds exactly the line: ruby works. Then read it back and stop.")
     (c.out / "codex.jsonl").write_text(p.stdout)
     f = home / "work/hello.txt"
     need(p.returncode == 0 and f.is_file() and f.read_text().strip() == "ruby works", "exit %d, hello.txt %s; %s" % (
         p.returncode, repr(f.read_text()[:60]) if f.is_file() else "missing", p.stderr[-200:]))
+    # an answer in a fixed form (--output-schema): Codex still has to use its shell to know the number
+    (home / "work/notes.txt").write_text("alpha\nbeta\ngamma\ndelta\nepsilon\n")
+    (home / "schema.json").write_text(json.dumps({"type": "object", "properties": {"file": {"type": "string"}, "lines": {"type": "integer"}}, "required": ["file", "lines"], "additionalProperties": False}))
+    p = codex("--output-schema", "/h/schema.json", "-o", "/h/answer.json", "How many lines does notes.txt have? Run wc -l notes.txt to find out.")
+    (c.out / "codex-schema.jsonl").write_text(p.stdout)
+    text = (home / "answer.json").read_text() if (home / "answer.json").is_file() else ""
+    try: got = json.loads(text)
+    except ValueError: got = None
+    need(p.returncode == 0 and isinstance(got, dict) and sorted(got) == ["file", "lines"] and got["lines"] == 5 and "command_execution" in p.stdout, "--output-schema: exit %d, %r; %s" % (p.returncode, text[:120], p.stderr[-200:]))
 
 
 class Testbed:

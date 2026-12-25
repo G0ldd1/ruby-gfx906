@@ -103,7 +103,8 @@ use. `json_object` allows any JSON object. Ollama's `format` (`"json"` or a sche
   A schema that cannot be converted gets 400. A few schemas convert but give a grammar that does not load, for example
   `minLength` 3000: the reply is then not constrained, and the server log says `the response_format grammar did not parse`.
 - A reply cut off by `max_tokens` is incomplete JSON (`finish_reason: "length"`).
-- Not with `tools` in the same request (400). `codex exec --output-schema` always sends both, so it cannot be used.
+- With `tools` in the same request (as `codex exec --output-schema` sends), the reply is either tool calls or the JSON
+  answer, with no other text. `tool_choice: required` allows only the calls.
 - Inkling: its answer is a `<|content_text|>` block after its thinking blocks, so the grammar starts at that block
   and ends with it; the thinking blocks are free.
 
@@ -139,7 +140,7 @@ See [optional session history](responses-state.md) for authenticated storage, co
 | `tool_choice` (`auto`, `none`, `required`, or `{"type": "function", "name": ...}`), `parallel_tool_calls` | As on `/v1/chat/completions`. A `tool_choice` naming a skipped tool, or `allowed_tools`, gets 400. |
 | `max_output_tokens`, `temperature`, `top_p` | Yes. Without `max_output_tokens` a reply can use the rest of the context (Codex has no setting for it), not the 8192 tokens of `/v1/chat/completions`. |
 | `reasoning.effort` | The `reasoning_effort` of `/v1/chat/completions` (`none`: thinking off). `reasoning.summary` is ignored: there are no summaries. |
-| `text.format`: `text`, `json_object`, `json_schema` | The `response_format` of `/v1/chat/completions`, see [Structured output](#structured-output). Not with `tools` in the same request (400). |
+| `text.format`: `text`, `json_object`, `json_schema` | The `response_format` of `/v1/chat/completions`, see [Structured output](#structured-output). |
 | `stream` | SSE: `response.created`, `response.in_progress`, then for each output item `response.output_item.added`, `response.content_part.added`, the deltas (`response.output_text.delta`, `response.reasoning_text.delta`, `response.function_call_arguments.delta`), their `done` events and `response.output_item.done`, and last `response.completed`, `response.incomplete` or `response.failed`. Each Responses event has a `sequence_number`. Transport keepalives are unnumbered. While the stream waits (a long prompt being read) a `keepalive` event is sent, because Codex gives up on a stream that is silent for five minutes. |
 | `previous_response_id` | Requires [session history](responses-state.md). Disabled by default (400, GET and DELETE return 404). |
 | `conversation`, `prompt`, `background: true` | Unsupported (400). |

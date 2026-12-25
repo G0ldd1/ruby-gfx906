@@ -807,6 +807,24 @@ def chat__json_schema():
 
 
 @check
+def chat__json_schema_beside_tools():
+    schema = {"type": "object", "properties": {"path": {"type": "string"}, "n": {"type": "integer"}}, "required": ["path", "n"], "additionalProperties": False}
+    chat = {"response_format": {"type": "json_schema", "json_schema": {"name": "p", "schema": schema}}, "tools": [{"type": "function", "function": {"name": "read", "parameters": READ}}]}
+    resp = {"text": {"format": {"type": "json_schema", "name": "p", "schema": schema}}, "tools": [{"type": "function", "name": "read", "parameters": READ}]}
+    for text, ok in (('{"path": "a", "n": 4}', True), (call("read", path="a"), True), ('{"path": "a"}', False), ("Sure, I will look.", False), (call("read", n=3), False)):
+        for api, extra in ((APIS["chat"], chat), (APIS["responses"], resp)):
+            k = key(); E.say(k, text, think="hm")
+            ask(api, api.body([("user", k)], **extra))
+            r = E.log(k)[0]
+            eq(r["grammar"], True); eq(r["grammar_ok"] and r["grammar_end_ok"], ok, f"grammar beside tools on {text}")
+    for choice, text, ok in (("required", call("read", path="a"), True), ("required", '{"path": "a", "n": 4}', False), ("none", '{"path": "a", "n": 4}', True)):
+        k = key(); E.say(k, text)
+        ask(APIS["chat"], APIS["chat"].body([("user", k)], tool_choice=choice, **chat))
+        r = E.log(k)[0]
+        eq(r["grammar_ok"] and r["grammar_end_ok"], ok, f"tool_choice {choice} beside a schema on {text}")
+
+
+@check
 def chat__tool_choice():
     T = {"tools": [{"type": "function", "function": {"name": n, "parameters": READ}} for n in ("read", "look")]}
     c = APIS["chat"]

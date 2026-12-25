@@ -858,4 +858,31 @@ inline std::string grammar_calls_required(const std::string & g) {
     return g.substr(0, a) + line + g.substr(e);
 }
 
+// every rule of a GBNF grammar renamed to pre + name; quoted text, character classes, comments and {m,n} stay as they are
+inline std::string grammar_prefix(const std::string & g, const std::string & pre) {
+    std::string o;
+    auto word = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'; };
+    for (size_t i = 0; i < g.size();) {
+        const char c = g[i];
+        if (c == '"' || c == '[' || c == '{' || c == '#') {
+            const char end = c == '[' ? ']' : c == '{' ? '}' : c == '#' ? '\n' : '"';
+            size_t j = i + 1;
+            while (j < g.size() && g[j] != end) j += (c == '"' || c == '[') && g[j] == '\\' ? 2 : 1;
+            j = std::min(j + 1, g.size());
+            o.append(g, i, j - i); i = j;
+        } else if (word(c)) {
+            size_t j = i;
+            while (j < g.size() && word(g[j])) ++j;
+            o += pre; o.append(g, i, j - i); i = j;
+        } else { o += c; ++i; }
+    }
+    return o;
+}
+
+// a schema for the answer beside tools: the reply is tool calls or the JSON answer, nothing else. tools: a grammar whose
+// calls are mandatory (grammar_calls_required); answer: json_schema_to_grammar's. Both define rules like string and space.
+inline std::string grammar_calls_or_answer(const std::string & tools, const std::string & answer) {
+    return "root ::= calls-root | answer-root\n" + grammar_prefix(tools, "calls-") + "\n" + grammar_prefix(answer, "answer-");
+}
+
 } // namespace g9api

@@ -499,6 +499,9 @@ int main() {
         CHECK(g9api::grammar_calls_required("tool-call-root ::= tool-call*") == "tool-call-root ::= tool-call+", "required: tool-call* -> tool-call+ (first line, no newline)");
         CHECK(g9api::grammar_calls_required("root ::= x\n").empty(), "required: no tool-call-root rule -> empty");
         CHECK(g9api::grammar_calls_required("tool-call-root ::= tool-call+\n").empty(), "required: an already mandatory rule -> empty");
+        CHECK(g9api::grammar_prefix("a-1 ::= \"b \\\" c\" [d\\]e] f{1,2} | (g h)* # i\nh ::= [0-9]+", "x-") ==
+              "x-a-1 ::= \"b \\\" c\" [d\\]e] x-f{1,2} | (x-g x-h)* # i\nx-h ::= [0-9]+", "prefix: rule names only");
+        CHECK(g9api::grammar_calls_or_answer("root ::= c", "root ::= \"{\"") == "root ::= calls-root | answer-root\ncalls-root ::= calls-c\nanswer-root ::= \"{\"", "calls or answer");
     }
     {   // /metrics prompt-read gauges (g9-server-gauge.h): a state a slot, valid Prometheus text
         using g9gauge::Prefill;

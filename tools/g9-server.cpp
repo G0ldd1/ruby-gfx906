@@ -4102,11 +4102,19 @@ int main(int argc, char ** argv) {
             g.grammar = gp;
         } else if (!ink_chat && cp.grammar_lazy && !cp.grammar.empty() && !(getenv("G9_TOOL_GRAMMAR") && atoi(getenv("G9_TOOL_GRAMMAR")) == 0)) g.grammar = p.cp;
         if (!schema.is_null()) {   // response_format: the answer (after any thinking) is JSON matching the schema
-            if (!in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE)
-                throw std::invalid_argument("response_format json_object / json_schema cannot be combined with tools");
+            // beside tools the reply is a tool call or the JSON answer (codex exec --output-schema sends both); a required call wins
+            const bool beside = !in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
             auto gp = std::make_shared<common_chat_params>();
             gp->grammar = json_schema_to_grammar(common_json::parse(schema.dump()));
-            if (ink_chat) {
+            if (beside && need_call && !ink_chat) gp = nullptr;   // the grammar set above
+            else if (beside && !ink_chat) {
+                const std::string calls = g9api::grammar_calls_required(cp.grammar);
+                if (calls.empty()) throw std::invalid_argument("response_format json_object / json_schema cannot be combined with tools on this model");
+                gp->grammar = g9api::grammar_calls_or_answer(calls, gp->grammar);
+                gp->grammar_lazy = false;
+                gp->generation_prompt = cp.generation_prompt;
+                gp->preserved_tokens = cp.preserved_tokens;
+            } else if (ink_chat) {
                 // Inkling's answer is a block <|content_text|>...<|end_message|> after its thinking blocks: a lazy grammar
                 // from <|content_text|> (grammar literals match a control token's text) to <|end_message|>, then the end
                 std::string & gm = gp->grammar;
@@ -4123,7 +4131,7 @@ int main(int argc, char ** argv) {
                 gp->grammar_lazy = false;
                 gp->generation_prompt = cp.generation_prompt;   // the thinking the template opened stays free
             }
-            g.grammar = gp;
+            if (gp) g.grammar = gp;
         }
         if (ink_chat && need_call) {
             // Inkling, tool_choice required: no text block (<|content_text|> is never sampled), and its tool block

@@ -109,7 +109,7 @@ With only a provider set, Codex says "Model metadata not found" and offers no `a
 through the shell. To get the tool, copy an entry from `codex debug models --bundled` into a file `{"models": [...]}`, set its
 `slug` to `ruby` and its `apply_patch_tool_type` to `"freeform"`, and name the file in `model_catalog_json`.
 
-`codex exec --output-schema` does not work yet: it sends a schema for the answer beside its tools, which Ruby refuses
+`codex exec --output-schema` works on Qwen and Inkling: Codex can still call its tools, and the answer follows the schema
 ([Structured output](api.md#structured-output)).
 
 This profile uses SSE and does not require stored responses or a remote search provider.
