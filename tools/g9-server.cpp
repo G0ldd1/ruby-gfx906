@@ -313,6 +313,20 @@ public:
 static int draft_vocab = 0;
 static bool spec_on = true;   // MtpSettings::spec: off when the depth is a head file's
 static float mtp_gap = 0;
+// G9_PNXT_A=2 (layer split, one reply writing): the overlapped verifies of Qwen35::spec_far. While the far card runs verify k,
+// the idle home card drafts on past k's drafts; when the first of those (the guess at the token after k) leads by
+// G9_PNXT_A_GAP, verify k + 1 (it and at least one more draft, further ones while the last leads by G9_PNXT_C_GAP) starts on the
+// far card at once. It only picks drafts: the replies are the same.
+static const bool px_ov = getenv("G9_PNXT_A") && atoi(getenv("G9_PNXT_A")) == 2;
+static const double px_c_gap = getenv("G9_PNXT_C_GAP") ? atof(getenv("G9_PNXT_C_GAP")) : 2.0;
+static const double px_a_gap = getenv("G9_PNXT_A_GAP") ? atof(getenv("G9_PNXT_A_GAP")) : 2.0;
+// A launch pays when it hits often enough: the whole of verify k's drafts kept and the guess right. Its share of hits is followed
+// over the reply (running means, rate G9_PNXT_A_EMA, from 0.5; one for a last draft that leads by the draft gap, one for the rest),
+// also over the cycles that do not launch, whose guess is known all the same; no launch while it is under G9_PNXT_A_HIT (0: always).
+static const double px_a_need = getenv("G9_PNXT_A_HIT") ? atof(getenv("G9_PNXT_A_HIT")) : 0.25;
+static const double px_a_ema = getenv("G9_PNXT_A_EMA") ? atof(getenv("G9_PNXT_A_EMA")) : 0.1;
+struct PxAStat { long cycles = 0, nod = 0, err = 0, gated = 0, launch = 0, hit = 0, miss = 0, cold = 0, cold_hit = 0; };
+static PxAStat px_a_;
 // --dflash FILE (or G9_DFLASH), default off: a DFlash2 drafter GGUF for Qwen4-35B-A3B on one card (or --cards): up to 7 drafts
 // a pass beside the MTP head's; the verify is the same, so the text is too. Needs --mtp on.
 static std::string dflash_path;
@@ -605,6 +619,10 @@ private:
         DraftSwitch sw; bool in_sw = false, dfl_now = false;   // which drafter, per cycle; settle: the drafts are DFlash2's
         DflCtl dc;                                // DFlash2: drafts to verify
         bool keep_pairs = false;                  // settle: append the cycle's pairs to hb
+        std::vector<int32_t> px;                  // G9_PNXT_A=2: the next verify's tokens, its far half under way
+        bool px_sure = false;                     // S.px's last draft leads by the draft gap
+        double px_r[2] = {0.5, 0.5};              // share of right guesses in this reply (last draft unsure, sure)
+        int32_t px_g = -1; int px_k = 0;          // this cycle's guess (-1: none past the gap) and its px_r
         bool lk_run = false;                      // the last cycle took a long lookup's drafts, all of them
         SpecCtl ctl;                              // MTP: depth and lookup drafts (spec_ctl.h)
         LookupIndex ix;                           // cur's tokens, for the long lookups
@@ -690,6 +708,11 @@ private:
         j.out.t_gen = j.t_gen0 + std::chrono::duration<double>(clk::now() - S.t1).count();
         const GenOut & o = j.out;
         const double wait = std::max(0.0, std::chrono::duration<double>(S.t1 - j.t_in).count() - o.t_prompt - j.t_gen0);
+        if (px_ov) fprintf(stderr, "g9-server: px-a: slot %d cycles %ld nod %ld err %ld gated %ld launch %ld hit %ld miss %ld f %.3f r %.3f gap %.1f cold %ld cold_hit %ld need %.2f (totals since start)\n",
+                             s, px_a_.cycles, px_a_.nod, px_a_.err, px_a_.gated, px_a_.launch, px_a_.hit, px_a_.miss,
+                             px_a_.cycles ? (double) px_a_.launch / (double) px_a_.cycles : 0.0,
+                             px_a_.launch ? (double) px_a_.hit / (double) px_a_.launch : 0.0, px_a_gap,
+                             px_a_.cold, px_a_.cold_hit, px_a_need);
         fprintf(stderr, "g9-server: slot %d: waited %.2f s, read %.2f s, wrote %.2f s: prompt %d (%d reused), %d generated (%s), %.1f tok/s, %s%s",
                 s, wait, o.t_prompt, o.t_gen, o.n_prompt, o.n_reused, o.n_gen, o.finish.c_str(), o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0,
                 S.mode == 0 ? "plain" : S.mode == 1 ? "greedy" : "sampled", S.mode && !o.cycles ? " (MTP off: shared)" : "");
@@ -953,6 +976,8 @@ private:
         }
         S.bl_ok = mtp_d_ > 0;
         S.ctl = SpecCtl();
+        S.px.clear();
+        S.px_r[0] = S.px_r[1] = 0.5; S.px_g = -1;
         S.copy = CopyCtl::Reply();
         S.trail = LookupTrail();
         if (S.bl_ok && lookup_trail_on()) S.ix.sync(S.cur);
@@ -1068,6 +1093,66 @@ private:
         }
         return gap <= 0 || (bound && best - runner >= gap);
     }
+    // G9_PNXT_A=2: the head has read up to d[D - 2]; drafts past d[D - 1] into S.px, the tokens of the next verify (none: no launch)
+    // sure: d[D - 1] leads by the draft gap
+    void px_chain(Slot & S, const std::vector<int32_t> & d, int D, bool sure) {
+        Qwen35 & m = *m_;
+        S.px.clear();
+        S.px_g = -1;
+        ++px_a_.cycles;
+        float mg = 0;
+        auto step = [&](int32_t t, int k) {
+            const float * lx = m.mtp(m.mtp_h(), &t, 1, m.n_past() + D + k, true);
+            int32_t t2[2]; float v2[2];
+            m.topk_rows(lx, 0, 1, 2, t2, v2, m.mtp_nlog());
+            mg = v2[0] - v2[1];
+            return t2[0];
+        };
+        const int32_t g = step(d[D - 1], 0);
+        if (mg < px_a_gap) { ++px_a_.gated; return; }
+        S.px_g = g; S.px_k = sure;
+        if (S.px_r[S.px_k] < px_a_need) { ++px_a_.cold; return; }
+        static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
+        if (lk_on) {   // a long lookup would have drafts of its own there: leave that cycle to it
+            const size_t n0 = S.cur.size();
+            const int32_t y0 = S.y;
+            S.cur.push_back(y0); S.cur.insert(S.cur.end(), d.begin(), d.begin() + D); S.y = g;
+            int32_t o[Qwen35::NMAX]; int c = 0;
+            const int len = lk_find(S, (int) S.cur.size() + 1, o, Qwen35::NMAX - 1, c);
+            S.cur.resize(n0); S.y = y0;
+            if (len > 0 && c > 0) { ++px_a_.nod; return; }
+        }
+        S.px.push_back(g);
+        const int lim = std::max(1, std::min(mtp_d_, S.ctl.mtp_depth()));
+        for (int k = 1; k <= lim; ++k) {
+            S.px.push_back(step(S.px.back(), k));
+            if (mg < px_c_gap) break;
+        }
+        S.px_sure = mg >= mtp_gap;
+        ++px_a_.launch;
+    }
+    bool px_can(const Slot & S, int D) {
+        Qwen35 & m = *m_;
+        return px_ov && S.ctl.ngk == 0 && !S.keep_pairs && m.n_past() + D + mtp_d_ + 4 < n_ctx_ && m.px_start();
+    }
+    // verify y, d[0 .. D), start the far half of the one after it (S.px) and settle
+    void px_verify(int s, const std::vector<int32_t> & in, const std::vector<int32_t> & d, int D, int32_t md0, int ng) {
+        Slot & S = S_[s];
+        Qwen35 & m = *m_;
+        m.forward_n(in.data(), D + 1);
+        if (!S.px.empty()) m.spec_far(S.px.data(), (int) S.px.size());
+        const long acc0 = S.job->out.accepted;
+        settle(s, d, D, md0, ng, -1);
+        if (S.px_g >= 0 && !S.done) {
+            const bool ok = S.job->out.accepted - acc0 == D && S.y == S.px_g;
+            S.px_r[S.px_k] += px_a_ema * ((ok ? 1.0 : 0.0) - S.px_r[S.px_k]);
+            if (S.px.empty() && ok) ++px_a_.cold_hit;
+        }
+        S.px_g = -1;
+        if (S.px.empty()) return;
+        if (!S.done && m.far_ready(S.px.data(), (int) S.px.size())) ++px_a_.hit;
+        else { ++px_a_.miss; S.px.clear(); }
+    }
     // one MTP cycle for slot s (greedy: mode 1, sampled: mode 2), the only active slot
     void mtp_cycle(int s) {
         Slot & S = S_[s];
@@ -1120,6 +1205,24 @@ private:
             }
         }
         S.lk_run = false;
+        if (px_ov && !S.px.empty()) {   // the last cycle's guess was right: the far card is at this verify already
+            const std::vector<int32_t> v = std::move(S.px);
+            S.px.clear();
+            const int D = (int) v.size() - 1, np = (int) S.pt.size();
+            const bool sure = S.px_sure;
+            if (D >= 1 && v[0] == S.y && np <= NM && m.far_ready(v.data(), D + 1)) {
+                std::copy(v.begin() + 1, v.end(), d.begin());
+                if (px_can(S, D)) {   // the head reads the kept tokens' own h rows, then these drafts, and drafts on
+                    m.mtp_vocab = S.ctl.draft_vocab();
+                    m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, false);
+                    for (int k = 0; k + 1 < D; ++k) m.mtp(m.mtp_h(), &d[k], 1, m.n_past() + 1 + k, false);
+                    px_chain(S, d, D, sure);
+                } else m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, false);
+                const long acc0 = out.accepted;
+                px_verify(s, v, d, D, d[0], 0);
+                return;
+            }
+        }
         if ((int) S.pt.size() > NM) feed_pairs(s, NM);
         const int np = (int) S.pt.size();
         SpecCtl & ctl = S.ctl;
@@ -1172,9 +1275,15 @@ private:
         const auto lt1 = clk::now();
         in[0] = S.y;
         for (int k = 0; k < D; ++k) in[k + 1] = d[k];
-        m.forward_n(in.data(), D + 1);
         const long acc0 = out.accepted;
-        settle(s, d, D, md0, ng, -1);
+        const bool ov = ng == 0 && d0 && px_can(S, D);
+        if (ov) {   // the far half first, so the head can draft on meanwhile
+            m.forward_far(in.data(), D + 1);
+            px_chain(S, d, D, more);
+            in.resize(D + 1);
+            px_verify(s, in, d, D, md0, ng);
+        } else m.forward_n(in.data(), D + 1);
+        if (!ov) settle(s, d, D, md0, ng, -1);
         const double lms = std::chrono::duration<double, std::milli>(clk::now() - lt0).count();
         trace(S, ng, lb, D, std::chrono::duration<double, std::milli>(lt1 - lt0).count(), lms, (int) (out.accepted - acc0), ld);
         if (lb >= 0) lkc_.seen(lb, ng > 0, (int) (out.accepted - acc0) + 1, lms);   // dense: for the log only
@@ -1275,7 +1384,7 @@ private:
             if (!S.done) emit(S, nxt, L0 + (size_t) a * V);
         }
         if (deferred) *deferred = a + 1;
-        else if (col < 0) m.commit(a + 1);
+        else if (col < 0) m.commit(a + 1, S.done ? -1 : nxt);
         else m.commit_col(s, col, a + 1);
         ctl.seen(md0, md0 >= 0 && (a > 0 ? d[0] : nxt) == md0, ng, acc);
         for (int k = 0; k < a; ++k) ctl.tok(d[k]);

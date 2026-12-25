@@ -1264,7 +1264,8 @@ __global__ void __launch_bounds__(SV) k_gdn_pf_post(const float * __restrict__ s
 // commit (ruby): advance every recurrent layer's state by the first a tokens of the last forward_n, recomputing the
 // step from the saved k / v / gates with k_gdn_head's math and lane order (so the state equals what a tokens of
 // decode() leave); conv state: shift in the saved qkv rows (read half pin, write half pout; one thread a channel).
-struct GdnCommitL { float * S; float * conv; const float * qkv; const float * ks; const float * vs; const float * gs; };
+// So / convo: where the new state goes (S / conv themselves, or a second set: Qwen35::spec_far)
+struct GdnCommitL { float * S; float * conv; const float * qkv; const float * ks; const float * vs; const float * gs; float * So; float * convo; };
 template <int SV>
 __global__ void __launch_bounds__(512) k_gdn_commit(const GdnCommitL * __restrict__ Ls, int a, int conv_dim, int KC, int key_dim,
                                                     int64_t half, int pin, int pout, int Hk, int H, int64_t qst) {
@@ -1274,7 +1275,8 @@ __global__ void __launch_bounds__(512) k_gdn_commit(const GdnCommitL * __restric
 #pragma unroll
     for (int pp = 0; pp < NP; ++pp) {
         const int col = pp * CPP + t / LPC;
-        float * row = Lr.S + ((int64_t) h * SV + col) * SV;
+        const float * row = Lr.S + ((int64_t) h * SV + col) * SV;
+        float * rowo = Lr.So + ((int64_t) h * SV + col) * SV;
         float m[RPL];
 #pragma unroll
         for (int r = 0; r < RPL; ++r) m[r] = row[r * LPC + lc];
@@ -1294,7 +1296,7 @@ __global__ void __launch_bounds__(512) k_gdn_commit(const GdnCommitL * __restric
             for (int r = 0; r < RPL; ++r) m[r] = eg * m[r] + kr[r] * delta;
         }
 #pragma unroll
-        for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[r];
+        for (int r = 0; r < RPL; ++r) rowo[r * LPC + lc] = m[r];
     }
     if (t < 3 * SV) {
         const int part = t / SV, j = t % SV;
@@ -1306,7 +1308,7 @@ __global__ void __launch_bounds__(512) k_gdn_commit(const GdnCommitL * __restric
                 for (int i = 0; i + 1 < KC - 1; ++i) st[i] = st[i + 1];
                 st[KC - 2] = Lr.qkv[(int64_t) tk * qst + ch];
             }
-            for (int i = 0; i < KC - 1; ++i) Lr.conv[pout * half + ch * (KC - 1) + i] = st[i];
+            for (int i = 0; i < KC - 1; ++i) Lr.convo[pout * half + ch * (KC - 1) + i] = st[i];
         }
     }
 }
@@ -2493,7 +2495,7 @@ void Qwen35::set_pos_off(int o) {
 
 void Qwen35::set_n_past(int n) {
     if (ts_fan()) { ts_run([=](Qwen35 & r) { r.set_n_past(n); }); return; }
-    n_past_ = n; last_n_ = 0;
+    n_past_ = n; last_n_ = 0; px_pend_ = px_rdy_ = false;
     if (kvh_) kvh_rewind(n);
 }
 
@@ -2973,7 +2975,8 @@ int Qwen35::build_commit_table(const std::vector<DevBuf> & ssm, const std::vecto
         if (!c.is_recr[il]) continue;
         float * g = gsv_.as<float>() + gsv_per_ * r;   // forward_n scratch: shared by the slots
         if (il >= lo && il < hi)
-            tab.push_back({ssm[il].as<float>(), conv[il].as<float>(), qkvs_.as<float>() + qkvs_per_ * r, g, g + NM * Hk * SV, g + NM * (Hk * SV + H * SV)});
+            tab.push_back({ssm[il].as<float>(), conv[il].as<float>(), qkvs_.as<float>() + qkvs_per_ * r, g, g + NM * Hk * SV, g + NM * (Hk * SV + H * SV),
+                           ssm[il].as<float>(), conv[il].as<float>()});
         ++r;
     }
     if (const size_t n = tab.size() * sizeof(GdnCommitL) + 16; cl.n != n) cl.alloc(n);
@@ -2983,6 +2986,7 @@ int Qwen35::build_commit_table(const std::vector<DevBuf> & ssm, const std::vecto
 
 void Qwen35::swap_side() {
     far_ = !far_;
+    if (far_ && !px_hold_) px_rdy_ = false;   // another pass on the far card: the kept half is gone
     G9_CK(hipSetDevice(far_ ? dev_far_ : dev_home_));
     std::swap(st_, alt_st_);
     std::swap(gemm_, alt_gemm_);
@@ -3038,6 +3042,7 @@ void Qwen35::use_slot(int s) {
     if (s < 0 || s >= (int) park_.size()) throw std::runtime_error("qwen35: no slot " + std::to_string(s));
     if (s == slot_) return;
     if (last_n_) throw std::runtime_error("qwen35: use_slot between forward_n and commit");
+    px_canon(true);
     if (far_) std::swap(q4_pool_pos_, q4_pool_pos_alt_);   // park and fetch in the home card's order
     swap_state(park_[slot_]);   // park the current slot
     swap_state(park_[s]);       // bring s in
@@ -3126,6 +3131,8 @@ Qwen35::~Qwen35() {
         if (gin_[g]) (void) hipHostFree(gin_[g]);
         if (gev_[g]) (void) hipEventDestroy(gev_[g]);
     }
+    if (px_.pin) (void) hipHostFree(px_.pin);
+    if (px_.pin_ev) (void) hipEventDestroy(px_.pin_ev);
     if (pin_) (void) hipHostFree(pin_);
     if (pin_ev_) (void) hipEventDestroy(pin_ev_);
     qsa_free();
@@ -3134,6 +3141,7 @@ Qwen35::~Qwen35() {
 }
 
 void Qwen35::reset() {
+    px_canon(false);
     if (ts_fan()) { ts_run([](Qwen35 & r) { r.reset(); }); return; }
     if (split_) { G9_CK(hipStreamSynchronize(st_)); G9_CK(hipStreamSynchronize(alt_st_)); }
     zero_state(ssm_);
@@ -4442,6 +4450,7 @@ void Qwen35::bench_depth(int n) {
 }
 
 std::vector<StateRegion> Qwen35::state_regions() {
+    px_canon(true);
     std::vector<StateRegion> r;
     for (int il = 0; il < c_.n_layer; ++il)
         if (c_.is_recr[il]) {   // layer split: the far card's layers are copied on its stream (host checkpoints, no peer copy)
@@ -4487,7 +4496,8 @@ void Qwen35::commit_table_col(DevBuf & cl, int col, int lo, int hi) {
         float * g = gsv_.as<float>() + gsv_per_ * r;
         if (il >= lo && il < hi)
             tab.push_back({ssm_[il].as<float>(), conv_[il].as<float>(), qkvs_.as<float>() + qkvs_per_ * r + col * qst_, g + col * Hk * SV,
-                           g + NM * Hk * SV + col * Hv * SV, g + NM * (Hk * SV + Hv * SV) + (size_t) col * 2 * Hv});
+                           g + NM * Hk * SV + col * Hv * SV, g + NM * (Hk * SV + Hv * SV) + (size_t) col * 2 * Hv,
+                           ssm_[il].as<float>(), conv_[il].as<float>()});
         ++r;
     }
     cl.alloc(tab.size() * sizeof(GdnCommitL));
@@ -4511,7 +4521,7 @@ void Qwen35::commit_col(int s, int col, int a) {
     kvh_flush();
 }
 
-void Qwen35::commit(int a) {
+void Qwen35::commit(int a, int nxt) {
     if (ts_fan()) { ts_run([=](Qwen35 & r) { r.commit(a); }); return; }
     const QwenConfig & c = c_;
     if (a < 1 || a > last_n_) throw std::runtime_error("qwen35: commit count");
@@ -4539,7 +4549,18 @@ void Qwen35::commit(int a) {
             k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
                 half, n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_ > 0 ? qst_ : (int64_t) c.conv_dim());
     };
-    if (split_) { go_far(); run(alt_cl_, nr_far_); go_home(); }
+    const bool hit = px_pend_ && a == last_n_ && nxt >= 0 && nxt == px_toks_[0];
+    px_pend_ = false;
+    if (hit) {   // the far card has committed these tokens into its other set and is past them
+        run(cl_, nr_home_);
+        px_hold_ = true;
+        go_far(); px_flip(); px_odd_ = !px_odd_; go_home();   // n_past_ and the PLE history too
+        px_hold_ = false;
+        last_n_ = 0;
+        px_slot_ = slot_; px_rdy_ = true;
+        return;
+    }
+    if (split_) { go_far(); run(px_st_ == 1 ? px_cl(false) : alt_cl_, nr_far_); go_home(); }
     run(cl_, nr_home_);
     if (ple_done) ple_advance(fwd_toks_.data(), a);
     else if (c.qwen4 && c.ple_layer >= 0) ple_commit(fwd_toks_.data(), a);

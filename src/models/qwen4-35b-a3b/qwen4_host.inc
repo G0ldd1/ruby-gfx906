@@ -153,7 +153,9 @@ float * Qwen35::q4_stage(int which, int n) {
         G9_CK(hipEventRecord(pin_ev_, st_));
     }
     if (n > pin_cap_) return nullptr;
-    G9_CK(hipEventSynchronize(pin_ev_));
+    // px_far_pass: the pass's first call (which 0) has waited for the last pass's uploads, of both kinds; waiting here for its
+    // own embedding upload would hold the host until the far card is done with the verify before
+    if (!(px_pass_ && which == 1)) G9_CK(hipEventSynchronize(pin_ev_));
     return pin_ + (size_t) which * pin_cap_ * c_.n_embd;
 }
 
@@ -392,7 +394,7 @@ void Qwen35::qsa_index(int il, int nt, int pbase, bool defer) {
     // the selection itself: q4_attn (qwen4_qsa.inc)
 }
 
-void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
+void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, int part_) {
     const QwenConfig & c = c_;
     const int HW = c.hcw();
     const int lim = c.idx_pool > 0 ? c.idx_topk + c.idx_pool - 1 : o_.n_ctx;   // dense == upstream's selection up to here
@@ -402,12 +404,13 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
     // each block's combine (R += out 2 sigmoid(inject)) runs inside the next mixer's norm (hc_pre bo); PLE needs it first
     const float * pend = nullptr;
     part(-nt);
-    for (int il = 0; il < c.n_layer; ++il) {
+    for (int il = part_ == 2 ? split_ : 0; il < c.n_layer; ++il) {
         if (il && mode == 2) pf_yield(true);
         if (il == c.ple_layer) { if (pend) hc_post(nt); pend = nullptr; ple_apply(nt); }
         if (split_ && il == split_) {   // the combine first (as for PLE), then the hc residual crosses
             if (pend) hc_post(nt);
             pend = nullptr;
+            if (part_ == 1) return;
             hop(hres_, (size_t) nt * HW * 4);
             if (mode == 2) pf_yield(true, true);   // layer split + hop_yield: the other slots get their turn here (pf_yield)
             if (mode == 2 && gemm_) gemm_->begin();
@@ -504,21 +507,131 @@ void Qwen35::q4_forward_n(const int32_t * toks, int n) {
     const int E = c.n_embd;
     if (n < 1 || n > NMAX) throw std::runtime_error("qwen4: forward_n 1..NMAX tokens");
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen4: context full");
-    for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E);
+    const bool rdy = far_ready(toks, n);   // spec_far / forward_far: only the home card's half is left
+    px_pend_ = false;
+    if (!rdy) for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E);
     go_far();
-    q4_embed(hrow_.data(), n);
     fwd_toks_.assign(toks, toks + n);
-    if (c.ple_layer >= 0) ple_prep(toks, n);
+    if (!rdy) {
+        q4_embed(hrow_.data(), n);
+        if (c.ple_layer >= 0) ple_prep(toks, n);
+    }
     const int pp0 = n_past_ + pos_off_;
     int pos4[4] = {pp0, pp0, pp0, pp0};
     {
         HcCols hc(hcc_, q4_hc_cv());
-        q4_body(n, pos4, n_past_, 1);
+        q4_body(n, pos4, n_past_, 1, rdy ? 2 : 0);
     }
     if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
     if (clef_dst_) clef_append(n);
     else mv(q4_lm(f_), xn_.as<float>(), E, logits_.as<float>(), n);
     last_n_ = n;
+}
+
+bool Qwen35::px_start() {
+    const QwenConfig & c = c_;
+    if (!c.qwen4 || !split_ || ts_ || comm_ || kvh_ || dfl_ || c.ple_layer < 0 || c.ple_layer >= split_ || !nr_far_ || q4_pool_pos_.p) return false;
+    if (px_st_) return px_st_ == 1;
+    if (last_n_) return false;
+    go_far();
+    try {
+        px_.ssm.resize(ssm_.size()); px_.conv.resize(conv_.size());
+        for (int il = 0; il < split_; ++il) if (c.is_recr[il]) { px_.ssm[il].alloc(ssm_[il].n); px_.conv[il].alloc(conv_[il].n); }
+        px_.gsv.alloc(gsv_.n); px_.qkvs.alloc(qkvs_.n); px_.pn.alloc(pn_.n);
+        px_st_ = 1;
+    } catch (const std::exception & e) {
+        fprintf(stderr, "qwen4: overlapped verifies off: %s\n", e.what());
+        px_ = PxSide{};
+        px_st_ = -1;
+    }
+    go_home();
+    return px_st_ == 1;
+}
+
+const DevBuf & Qwen35::px_cl(bool to_other) {
+    const QwenConfig & c = c_;
+    int f = 0;
+    while (!c.is_recr[f]) ++f;
+    DevBuf & cl = px_cl_[{ssm_[f].p, (to_other ? px_.ssm : ssm_)[f].p, gsv_.p}];
+    if (cl.p) return cl;
+    const size_t SV = c.ssm_state, Hv = c.ssm_v_heads, Hk = c.ssm_k_heads, NM = std::max((int) NMAX, (int) VMAX);
+    std::vector<GdnCommitL> tab;
+    for (int il = 0, r = 0; il < split_; ++il) {
+        if (!c.is_recr[il]) continue;
+        float * g = gsv_.as<float>() + gsv_per_ * r;
+        tab.push_back({ssm_[il].as<float>(), conv_[il].as<float>(), qkvs_.as<float>() + qkvs_per_ * r, g, g + NM * Hk * SV, g + NM * (Hk * SV + Hv * SV),
+                       (to_other ? px_.ssm : ssm_)[il].as<float>(), (to_other ? px_.conv : conv_)[il].as<float>()});
+        ++r;
+    }
+    cl.alloc(tab.size() * sizeof(GdnCommitL));
+    G9_CK(hipMemcpy(cl.p, tab.data(), cl.n, hipMemcpyHostToDevice));
+    return cl;
+}
+
+void Qwen35::px_canon(bool copy) {
+    if (!px_odd_) return;
+    const bool home = !far_;
+    go_far();   // (also drops a far half that is ready)
+    for (int il = 0; il < split_; ++il) if (c_.is_recr[il]) {
+        if (copy) {
+            G9_CK(hipMemcpyAsync(px_.ssm[il].p, ssm_[il].p, ssm_[il].n, hipMemcpyDeviceToDevice, st_));
+            G9_CK(hipMemcpyAsync(px_.conv[il].p, conv_[il].p, conv_[il].n, hipMemcpyDeviceToDevice, st_));
+        }
+        std::swap(ssm_[il], px_.ssm[il]); std::swap(conv_[il], px_.conv[il]);
+    }
+    px_odd_ = false;
+    if (home) go_home();
+}
+
+void Qwen35::px_flip() {
+    for (int il = 0; il < split_; ++il) if (c_.is_recr[il]) { std::swap(ssm_[il], px_.ssm[il]); std::swap(conv_[il], px_.conv[il]); }
+    std::swap(gsv_, px_.gsv); std::swap(qkvs_, px_.qkvs); std::swap(pn_, px_.pn);
+    std::swap(pin_, px_.pin); std::swap(pin_ev_, px_.pin_ev);
+    std::swap(n_past_, px_.n_past); std::swap(pcp_, px_.pcp); std::swap(ptok_, px_.ptok);
+}
+
+// the far half of forward_n(toks, n) on the current members; far side active
+void Qwen35::px_far_pass(const int32_t * toks, int n) {
+    const int E = c_.n_embd, pp0 = n_past_ + pos_off_;
+    struct On { bool & b; On(bool & b_) : b(b_) { b = true; } ~On() { b = false; } } on(px_pass_);
+    for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E);
+    q4_embed(hrow_.data(), n);
+    ple_prep(toks, n);
+    const int pos4[4] = {pp0, pp0, pp0, pp0};
+    HcCols hc(hcc_, q4_hc_cv());
+    q4_body(n, pos4, n_past_, 1, 1);
+}
+
+void Qwen35::forward_far(const int32_t * toks, int n) {
+    if (px_st_ != 1 || last_n_ || n < 1 || n > NMAX || n_past_ + n > o_.n_ctx) return;
+    go_far();
+    try { px_far_pass(toks, n); } catch (...) { go_home(); throw; }
+    go_home();
+    px_toks_.assign(toks, toks + n); px_pos_ = n_past_; px_slot_ = slot_;
+    px_rdy_ = true;
+}
+
+void Qwen35::spec_far(const int32_t * toks, int n) {
+    const QwenConfig & c = c_;
+    const int a = last_n_;
+    if (px_st_ != 1 || !a || n < 1 || n > NMAX || n_past_ + a + n > o_.n_ctx) return;
+    go_far();
+    k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr_far_), 512, 0, st_>>>((const GdnCommitL *) px_cl(true).p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
+        (int64_t) c.conv_dim() * (c.ssm_conv - 1), n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_ > 0 ? qst_ : (int64_t) c.conv_dim());
+    {   // the PLE history after them: its conv half is the one a commit would write, so a commit after a wrong guess writes it again
+        const std::vector<int32_t> pt = ptok_;
+        const int pc = pcp_;
+        ple_commit(fwd_toks_.data(), a);
+        px_.ptok = ptok_; px_.pcp = pcp_;
+        ptok_ = pt; pcp_ = pc;
+    }
+    px_.n_past = n_past_ + a;
+    px_flip();
+    try { px_far_pass(toks, n); } catch (...) { px_flip(); go_home(); throw; }
+    px_flip();
+    go_home();
+    px_toks_.assign(toks, toks + n); px_pos_ = px_.n_past;
+    px_pend_ = true;
 }
 
 const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits) {

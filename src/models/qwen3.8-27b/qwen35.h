@@ -114,7 +114,8 @@ public:
     void commit_verify(const int * keep);
     void discard_verify() { verify_pending_ = {}; last_n_ = 0; }
     void forward_n(const int32_t * toks, int n);
-    void commit(int a);                             // keep the first a tokens of the last forward_n (GDN / conv, n_past)
+    // nxt: the token that follows them, if the reply goes on (spec_far below: a right guess keeps the far card's work)
+    void commit(int a, int nxt = -1);                             // keep the first a tokens of the last forward_n (GDN / conv, n_past)
     const float * logits_n(int i) const { return logits_.as<float>() + (size_t) i * c_.n_vocab; }
     const float * h_n(int i) const { return hbuf_.as<float>() + (size_t) i * h_width(); }
     int h_width() const { return c_.qwen4 ? c_.hcw() : c_.n_embd; }   // floats an MTP h row (qwen4exp: the hc-wide residual)
@@ -212,7 +213,7 @@ public:
     void pipe_far(int g, const int * slots, int S, const int32_t * toks, int C);
     void pipe_home(int g);
     void pipe_drop();                      // after an error: waits for both cards and forgets the passes
-    void drop_n() { last_n_ = 0; }         // after an error between forward_n and commit: forget the forward_n
+    void drop_n() { last_n_ = 0; px_pend_ = px_rdy_ = false; }         // after an error between forward_n and commit: forget the forward_n
     const float * prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits = nullptr);
     // an image: n = nx * ny embedding rows (host, n_embd floats each, row-major over the grid) at KV rows n_past ..
     // n_past + n - 1, M-RoPE positions (p, p + row, p + col, 0) with p = n_past + pos_off; then pos_off += max(nx, ny)
@@ -441,6 +442,37 @@ private:
     int owner(int il) const { return split_ && il < split_ ? dev_far_ : dev_home_; }
     void swap_side();
     void go_far() { if (split_ && !far_) swap_side(); }
+    // G9_PNXT_A=2: two verifies overlapped on a layer split. While the home card runs its half of verify k, the far
+    // card already runs its half of verify k + 1, on the guess that k keeps every draft and is followed by toks[0].
+    // The far card's part of the state exists twice (px_): the guess commits k into the other set and runs there, with its
+    // own forward_n scratch, so a wrong guess leaves k's state and scratch as they were and commit(a) goes on as usual;
+    // a right one swaps the two sets. KV and indexer rows of the guess lie past n_past and are written again, as rejected
+    // drafts' are. Between calls the members are always verify k's.
+public:
+    bool px_start();                                   // the second set (allocated once); false: not applicable here
+    void forward_far(const int32_t * toks, int n);     // forward_n's far half, queued; forward_n(the same toks) then runs the rest
+    void spec_far(const int32_t * toks, int n);        // after forward_n: the far half of the next verify, on the guess above
+    bool far_ready(const int32_t * toks, int n) const { // forward_n(toks, n) has its far half already
+        return px_rdy_ && slot_ == px_slot_ && n_past_ == px_pos_ && (int) px_toks_.size() == n && std::equal(toks, toks + n, px_toks_.begin());
+    }
+private:
+    struct PxSide {
+        std::vector<DevBuf> ssm, conv;
+        DevBuf gsv, qkvs, pn;
+        float * pin = nullptr; hipEvent_t pin_ev = nullptr;
+        int n_past = 0, pcp = 0;
+        std::vector<int32_t> ptok;
+    } px_;
+    int px_st_ = 0;                                    // 0 not tried, 1 on, -1 no memory for it
+    bool px_hold_ = false, px_rdy_ = false, px_pend_ = false, px_pass_ = false;   // px_rdy_: any other far pass clears it (swap_side)
+    int px_pos_ = 0, px_slot_ = 0;
+    std::vector<int32_t> px_toks_;
+    std::map<std::vector<const void *>, DevBuf> px_cl_;   // k_gdn_commit tables by (state read, state written, scratch)
+    const DevBuf & px_cl(bool to_other);               // far side active
+    void px_flip();                                    // the two sets change places; far side active
+    void px_far_pass(const int32_t * toks, int n);
+    bool px_odd_ = false;                              // the slot's S / conv are in the second set's buffers
+    void px_canon(bool copy);                          // back into its own (checkpoints name those), with their contents or without
     void go_home() { if (split_ && far_) swap_side(); }
     hipStream_t far_st() const { return far_ ? st_ : alt_st_; }
     hipStream_t lst(int il) const { return !split_ || (owner(il) == dev_far_) == far_ ? st_ : alt_st_; }   // layer il's card's stream
@@ -488,7 +520,8 @@ private:
     bool mtp_fill_ = false;   // inside mtp_fill()
     void mtp_fill_rank(const float * h, const int32_t * toks, int n, int pos0, const float * embd);
     void q4_embed(const float * rows, int nt);                   // host embedding rows -> hres_ (hc copies)
-    void q4_body(int nt, const int pos4[4], int pbase, int mode); // the trunk on hres_ (mode 0 decode, 1 forward_n, 2 prefill):
+    void q4_body(int nt, const int pos4[4], int pbase, int mode, int part_ = 0);   // part_ 1: up to the cards' hand-off, 2: from it
+    // the trunk on hres_ (mode 0 decode, 1 forward_n, 2 prefill):
                                                                  // h -> hbuf_, the final mixer's output -> xn_
     // mixer p ("blk.N.hc_attn_", "output_hc_", ..) on R -> xn_ (+ q8_), hinj_; bo (not null): first R += bo x 2 sigmoid(hinj_)
     // (the previous block's combine, fused into the mixer's norm on the decode path)
