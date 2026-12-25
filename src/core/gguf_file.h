@@ -63,6 +63,7 @@ public:
     const TensorInfo * find(const std::string & name) const;
     const TensorInfo & at(const std::string & name) const;              // throws if missing
     const uint8_t * data(const TensorInfo & t) const { return (t.file ? extra_[t.file - 1].map : map_) + t.offset; }
+    const std::string & file_path(const TensorInfo & t) const { return t.file ? extra_[t.file - 1].path : path_; }
 
 private:
     std::string key_(const std::string & k) const;
@@ -76,6 +77,7 @@ private:
     int fd_ = -1;
     std::vector<TensorInfo> tensors_;
     struct Extra {   // a further file of a split model
+        std::string path;
         gguf_context * g = nullptr;
         ggml_context * meta = nullptr;
         const uint8_t * map = nullptr;

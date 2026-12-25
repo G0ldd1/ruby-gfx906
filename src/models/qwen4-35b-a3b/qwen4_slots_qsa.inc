@@ -137,14 +137,14 @@ __global__ void __launch_bounds__(1024) k_qsa_topk_b(QsaBTab qt, const float * _
     }
 }
 
-template <int G, bool Q8>
+template <int G, int KV_MODE>
 __global__ void __launch_bounds__(256) k_attn_sel_b(const float * __restrict__ q, QsaBTab qt,
         const int * __restrict__ sel, int ldsel, int KB, int Wb,
         float * __restrict__ part, int n_head_kv, int rows, float scale, int n_head) {
     const uint8_t * __restrict__ K = qt.K[blockIdx.z], * __restrict__ V = qt.V[blockIdx.z];
     const int * __restrict__ map = qt.map[blockIdx.z];
     const int hcb = qt.hcb[blockIdx.z];
-    constexpr int HD = 256, RB = Q8 ? 16 + HD : 2 * HD;
+    constexpr int HD = 256, RB = KV_MODE == KV_TQ4 ? TQ4_RB : (KV_MODE == KV_Q8 ? 16 + HD : 2 * HD);
     __shared__ float qs[G][HD], sc[G][32], ml[G][2];
     __shared__ int prow[32];
     const int kvh = blockIdx.x, ch = blockIdx.y, qq = blockIdx.z, t = threadIdx.x, key = t >> 3, part8 = t & 7;
@@ -167,7 +167,7 @@ __global__ void __launch_bounds__(256) k_attn_sel_b(const float * __restrict__ q
 #pragma unroll
     for (int h = 0; h < G; ++h) s[h] = 0.0f;
     const uint8_t * kr = K + (int64_t) max(pr, 0) * rs + kvh * RB;   // masked keys: row 0, a valid row
-    if constexpr (!Q8) {
+    if constexpr (KV_MODE == KV_F16) {
         const uint4 * k4 = (const uint4 *) kr;
         uint4 kw[4];
 #pragma unroll
@@ -183,7 +183,7 @@ __global__ void __launch_bounds__(256) k_attn_sel_b(const float * __restrict__ q
                 for (int h = 0; h < G; ++h) s[h] += qs[h][i] * f.x + qs[h][i + 1] * f.y;
             }
         }
-    } else {
+    } else if constexpr (KV_MODE == KV_Q8) {
         const uint4 * kq = (const uint4 *) (kr + 16);
         uint4 kw[2];
         kw[0] = kq[part8]; kw[1] = kq[part8 + 8];
@@ -201,6 +201,36 @@ __global__ void __launch_bounds__(256) k_attn_sel_b(const float * __restrict__ q
                 const int i = 16 * (part8 + 8 * u) + e;
 #pragma unroll
                 for (int h = 0; h < G; ++h) ps[h] += qs[h][i] * f;
+            }
+#pragma unroll
+            for (int h = 0; h < G; ++h) s[h] += ps[h] * dd[u];
+        }
+    } else {
+        const uint2 * kq = (const uint2 *) (kr + 8);
+        const uint2 kw[2] = {kq[part8], kq[part8 + 8]};
+        const __half * ks = (const __half *) kr;
+        const float dd[2] = {__half2float(ks[part8 >> 2]), __half2float(ks[2 + (part8 >> 2)])};
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const uint32_t p0 = (uint32_t) tq4_lut4_i8(kw[u].x & 0x0F0F0F0Fu);
+            const uint32_t p1 = (uint32_t) tq4_lut4_i8((kw[u].x >> 4) & 0x0F0F0F0Fu);
+            const uint32_t p2 = (uint32_t) tq4_lut4_i8(kw[u].y & 0x0F0F0F0Fu);
+            const uint32_t p3 = (uint32_t) tq4_lut4_i8((kw[u].y >> 4) & 0x0F0F0F0Fu);
+            const uint32_t pw[4] = {p0, p1, p2, p3};
+            float ps[G];
+#pragma unroll
+            for (int h = 0; h < G; ++h) ps[h] = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t v = pw[w];
+                const float f0 = (float) (int8_t) (v & 0xFFu);
+                const float f1 = (float) (int8_t) ((v >> 8) & 0xFFu);
+                const float f2 = (float) (int8_t) ((v >> 16) & 0xFFu);
+                const float f3 = (float) (int8_t) (v >> 24);
+                const int i = 16 * (part8 + 8 * u) + 4 * w;
+#pragma unroll
+                for (int h = 0; h < G; ++h)
+                    ps[h] += qs[h][i] * f0 + qs[h][i + 1] * f1 + qs[h][i + 2] * f2 + qs[h][i + 3] * f3;
             }
 #pragma unroll
             for (int h = 0; h < G; ++h) s[h] += ps[h] * dd[u];
@@ -231,7 +261,7 @@ __global__ void __launch_bounds__(256) k_attn_sel_b(const float * __restrict__ q
     float acc[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
-    if constexpr (!Q8) {
+    if constexpr (KV_MODE == KV_F16) {
         __half vh[32];
 #pragma unroll
         for (int k = 0; k < 32; ++k) vh[k] = ((const __half *) (V + (int64_t) max(prow[k], 0) * rs + kvh * RB))[t];
@@ -241,7 +271,7 @@ __global__ void __launch_bounds__(256) k_attn_sel_b(const float * __restrict__ q
 #pragma unroll
             for (int h = 0; h < G; ++h) acc[h] += sc[h][k] * v;
         }
-    } else {
+    } else if constexpr (KV_MODE == KV_Q8) {
         int8_t vq[32]; __half vs[32];
 #pragma unroll
         for (int k = 0; k < 32; ++k) {
@@ -251,6 +281,19 @@ __global__ void __launch_bounds__(256) k_attn_sel_b(const float * __restrict__ q
 #pragma unroll
         for (int k = 0; k < 32; ++k) {
             const float v = __half2float(vs[k]) * (float) vq[k];
+#pragma unroll
+            for (int h = 0; h < G; ++h) acc[h] += sc[h][k] * v;
+        }
+    } else {
+        uint8_t vn[32]; __half vs[32];
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const uint8_t * vr = V + (int64_t) max(prow[k], 0) * rs + kvh * RB;
+            vn[k] = (uint8_t) tq4_get_nibble(vr + 8, t); vs[k] = ((const __half *) vr)[t >> 6];
+        }
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const float v = __half2float(vs[k]) * (float) tq4_nibble_i8(vn[k]);
 #pragma unroll
             for (int h = 0; h < G; ++h) acc[h] += sc[h][k] * v;
         }

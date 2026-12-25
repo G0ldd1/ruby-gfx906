@@ -25,6 +25,7 @@ const float * Qwen35::q4_prefill_image(const float * embd, int nx, int ny, bool 
     std::vector<int4> positions(n);
     for (int i = 0; i < n; ++i) positions[i] = make_int4(p, p + i / nx, p + i % nx, 0);
     if (idx_on_ && !q4_pool_pos_.p) {
+        dg_.invalidate();
         for (int side = 0; side < (split_ ? 2 : 1); ++side) {
             if (side) swap_side();
             q4_pool_pos_.alloc((size_t) ((o_.n_ctx + c_.idx_pool - 1) / c_.idx_pool) * sizeof(int4));

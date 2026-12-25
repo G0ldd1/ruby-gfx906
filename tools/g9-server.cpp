@@ -1,5 +1,5 @@
 // g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME] [--no-think]
-//                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]
+//                 [--kv q8_0|tq4] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]
 //                 [--video-fps F] [--video-max-frames N] [--video-dir DIR]
 // Listens on 127.0.0.1 unless --host says otherwise; with an API key every route but /health needs "Authorization: Bearer KEY".
 // OpenAI-compatible HTTP server on ruby: GET /health, GET /metrics, GET /v1/models, POST /v1/chat/completions (streaming SSE and
@@ -47,6 +47,7 @@
 #include "fit.h"
 #include "mtp_head.h"
 #include "spec_ctl.h"
+#include "suffix_ctl.h"
 #include "dfl_ctl.h"
 #include "../src/models/qwen4-35b-a3b/dflash2.h"
 #include <hip/hip_runtime.h>
@@ -60,6 +61,7 @@
 #include <thread>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <functional>
 #include <memory>
@@ -348,6 +350,11 @@ static bool ckpt_drop_past() { static const bool on = !getenv("G9_CKPT_DROP_PAST
 static bool ink_gone() { static const bool on = !getenv("G9_INK_GONE") || atoi(getenv("G9_INK_GONE")) != 0; return on; }
 struct ReadGone : std::runtime_error { ReadGone() : std::runtime_error("client gone") {} };
 static size_t vision_vram = 0;   // --mmproj: what the vision model will take of the card, loaded after the engine
+// G9_VISION_RESERVE_MB: what the reader gate subtracts above the projector file (default 512 MB).
+static size_t vision_reserve_extra() {
+    const char * e = getenv("G9_VISION_RESERVE_MB");
+    return e ? (size_t) std::max(0, atoi(e)) * ((size_t) 1 << 20) : ((size_t) 512 << 20);
+}
 static int chat_resume_min = 512;
 
 // Live per-slot telemetry for GET /slots (llama-server compatible, lock-free and per-Engine so --cards does not collide).
@@ -364,7 +371,7 @@ class Engine : public GenEngine {
 public:
     bool kv_host() const override { return m_->kv_host(); }
     void set_slot_base(int b) { pf_off_ = b; }   // --cards: the slot ids of this card's gauges start at b
-    Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax, int dev = 0, int replicas = 1)
+    Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, int kv_type, int n_slots, int bmax, int dev = 0, int replicas = 1)
         : mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev));   // the llama backend init leaves another card current when several are visible
@@ -372,7 +379,7 @@ public:
         mc_ = load_config(f_);
         if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: only qwen35 so far");
         if (n_slots < 1) n_slots = 1;
-        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8; o.n_slots = n_slots; o.dflash_path = dflash_path;
+        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_type == 1; o.kv_type = kv_type; o.n_slots = n_slots; o.dflash_path = dflash_path;
         o.fit_draft_vocab = draft_vocab;
         o.replicas = replicas;
         o.fit_checkpoints = std::max(1, 4 / n_slots);
@@ -397,7 +404,7 @@ public:
             need(n_slots >= 3 && n_slots <= VerifyBatch::max_slots, "it needs 3 or 4 slots");
             need(bmax_ >= n_slots, "--batch-max is below the slot count");
             need(mtp_d_ >= 2, "it needs MTP at depth 2 or more");
-            need(kv_q8, "it needs --kv q8_0");
+            need(kv_type != 0, "it needs --kv q8_0 or --kv tq4");
             need(!m_->kv_host(), "host KV");
             need(!m_->has_dflash(), "the DFlash2 drafter");
             need(!m_->split() && !m_->tsplit() && !m_->rsplit(), "a split over cards");
@@ -591,6 +598,7 @@ private:
         bool keep_pairs = false;                  // settle: append the cycle's pairs to hb
         bool lk_run = false;                      // the last cycle took a long lookup's drafts, all of them
         SpecCtl ctl;                              // MTP: depth and lookup drafts (spec_ctl.h)
+        mutable SuffixIndex sfx, alt_sfx;         // O(1) incremental suffix indices over cur and job->alt (suffix_ctl.h)
         CopyCtl::Reply copy;                      // dense models: this reply's copied stretches
         std::unique_ptr<Sampler> smp;
         int max_new = 0;
@@ -704,21 +712,35 @@ private:
         const int n = allowed_row(S, row, ki, kv);
         return n ? S.smp->sample_topk(ki.data(), kv.data(), n) : t;
     }
+    // G9_PEN_MTP (default 1): requests with penalties take MTP drafts, checked by the sampler's own draws (mode 2), and
+    // read the top logits of a row when they are enough (Sampler::sample_top). 0: plain decode on full rows, as before
+    static bool pen_mtp() { static const bool on = !getenv("G9_PEN_MTP") || atoi(getenv("G9_PEN_MTP")) != 0; return on; }
+    // what the sampler reads of rows L[0 .. rows) before it draws: each row's top K (0: the whole row), and the logits its
+    // penalties can raise (xi: the window's tokens and the drafts d before the last row)
+    struct Top { int K = 0; std::vector<int32_t> ki, xi; std::vector<float> kv; const float * xv = nullptr; };
+    Top top_rows(Slot & S, const float * L, int rows, const int32_t * d) {
+        Top t;
+        const int V = m_->n_vocab(), K = pen_mtp() ? S.smp->topk_try(rows) : S.smp->topk_needed();
+        if (!K || !S.smp->pen_ids(d, rows - 1, Qwen35::GATHER, t.xi)) return t;
+        t.ki.resize((size_t) rows * K); t.kv.resize((size_t) rows * K);   // before the gather, which reads its ids later
+        if (!t.xi.empty() && !(t.xv = m_->gather_rows(L, V, rows, t.xi.data(), (int) t.xi.size()))) return t;
+        m_->topk_rows(L, V, rows, K, t.ki.data(), t.kv.data());
+        t.K = K;
+        return t;
+    }
+    int32_t draw(Slot & S, const Top & t, int r, const float * row) {   // the sampler's token for row r
+        const size_t K = t.K, n = t.xi.size();
+        int32_t tok;
+        if (K && S.smp->sample_top(&t.ki[r * K], &t.kv[r * K], t.K, t.xi.data(), t.xv + r * n, (int) n, tok)) return tok;
+        std::vector<float> lg(m_->n_vocab());
+        m_->row_to_host(row, lg.data());
+        return S.smp->sample(lg.data());
+    }
     // the next token from logits row `row` (device) for a slot decoding plainly
     int32_t pick(Slot & S, const float * row) {
         Qwen35 & m = *m_;
         if (S.mode == 1) { int32_t y; float v; m.topk_rows(row, 0, 1, 1, &y, &v); y = constrain(S, y, row); S.smp->accept(y); return y; }   // greedy, as the MTP verify
-        const int K = S.smp->topk_needed();
-        int32_t t;
-        if (K) {
-            std::vector<int32_t> ki(K); std::vector<float> kv(K);
-            m.topk_rows(row, 0, 1, K, ki.data(), kv.data());
-            t = S.smp->sample_topk(ki.data(), kv.data(), K);
-        } else {
-            std::vector<float> lg(m.n_vocab());
-            m.row_to_host(row, lg.data());
-            t = S.smp->sample(lg.data());
-        }
+        int32_t t = draw(S, top_rows(S, row, 1, nullptr), 0, row);
         t = constrain(S, t, row);
         S.smp->accept(t);
         return t;
@@ -891,8 +913,9 @@ private:
         const std::vector<int32_t> & T = j.T;
         Qwen35 & m = *m_;
         m.use_slot(s);
-        // penalties: plain sampling (the MTP paths pick from the logits without the sampler chain)
-        S.mode = j.r.sp.penalties() ? 0 : mtp_d_ > 0 && j.r.sp.temp <= 0.f ? 1 : mtp_d_ > 0 && !getenv("G9_NO_SMTP") ? 2 : 0;
+        // mode 1 takes the largest logit without the sampler, so a greedy request with penalties goes through mode 2
+        const bool pen = j.r.sp.penalties();
+        S.mode = mtp_d_ <= 0 || (pen && !pen_mtp()) ? 0 : j.r.sp.temp <= 0.f && !pen ? 1 : !getenv("G9_NO_SMTP") ? 2 : 0;
         if (j.resume_sampler) S.smp = std::move(j.resume_sampler);
         else {
             S.smp = std::make_unique<Sampler>(j.r.sp, m.n_vocab());
@@ -944,20 +967,77 @@ private:
                 std::chrono::duration<double, std::milli>(clk::now() - ta).count(), arch_->entries(), arch_->bytes_used() / 1048576.0);
     }
 
-    // the long lookup (LookupCtl) of slot S's tokens then y (nh of them): the match in those tokens, or the one in the
-    // request's numbered lines without their numbers (Job::alt, lookup_strip) when that is longer
-    int lk_find(const Slot & S, int nh, int32_t * out, int nmax, int & c) const {
+    // the long lookup (LookupCtl / SuffixIndex) of slot S's tokens then y (nh of them): O(1) trigram-chained suffix
+    // index by default (G9_SUFFIX=0: legacy linear scan), over S.cur and Job::alt (numbered lines stripped)
+    int lk_find(const Slot & S, int nh, int32_t * out, int nmax, int & c, SuffixIndex::Match * meta = nullptr) const {
+        static const bool use_sfx = !getenv("G9_SUFFIX") || atoi(getenv("G9_SUFFIX")) != 0;
         auto h = [&](int i) { return i < nh - 1 ? S.cur[i] : S.y; };
-        const int len = LookupCtl::find(h, nh, out, nmax, c);
+        if (!use_sfx) {
+            const int len = LookupCtl::find(h, nh, out, nmax, c);
+            const std::vector<int32_t> & a = S.job->alt;
+            if (a.empty() || len >= LookupCtl::CAP) return len;
+            int32_t o2[Qwen35::NMAX];
+            int c2 = 0;
+            const int l2 = LookupCtl::find_in(a, h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), c2);
+            if (l2 <= len) return len;
+            std::copy(o2, o2 + c2, out);
+            c = c2;
+            return l2;
+        }
+        static const int smin = getenv("G9_SUFFIX_MIN") ? std::max(3, atoi(getenv("G9_SUFFIX_MIN"))) : 4;
+        const bool img_stop = lookup_img_stop();
+        S.sfx.sync(S.cur.data(), S.cur.size());
+        SuffixIndex::Match m = S.sfx.find(S.cur.data(), S.cur.size(), h, nh, out, nmax, smin, img_stop, true);
         const std::vector<int32_t> & a = S.job->alt;
-        if (a.empty() || len >= LookupCtl::CAP) return len;
-        int32_t o2[Qwen35::NMAX];
-        int c2 = 0;
-        const int l2 = LookupCtl::find_in(a, h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), c2);
-        if (l2 <= len) return len;
-        std::copy(o2, o2 + c2, out);
-        c = c2;
-        return l2;
+        if (!a.empty() && m.len < SuffixIndex::CAP) {
+            S.alt_sfx.sync(a.data(), a.size());
+            int32_t o2[Qwen35::NMAX];
+            SuffixIndex::Match m2 = S.alt_sfx.find(a.data(), a.size(), h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), smin, img_stop, false);
+            if (m2.len > m.len || (m2.len == m.len && m2.top_votes > m.top_votes)) {
+                std::copy(o2, o2 + m2.c, out);
+                m = m2;
+            }
+        }
+        if (m.len > 0 && m.len < LookupCtl::MIN) {
+            if (m.hits < 2 || m.top_votes * 4 < m.hits * 3) m = {};
+            else m.c = std::min(m.c, m.len);
+        }
+        c = m.c;
+        if (meta) *meta = m;
+        return m.len;
+    }
+    // G9_PEN_DRAFT (default 1): with penalties, a draft is the better of the head's two best tokens once penalised by the reply
+    // and the cycle's drafts before it. It only picks drafts: the reply is the same. 0: the head's best token
+    static bool pen_drafts(const Slot & S) {
+        if (S.mode != 2 || !S.job->r.sp.penalties() || !S.job->r.sp.pen_last_n) return false;
+        static const bool on = !getenv("G9_PEN_DRAFT") || atoi(getenv("G9_PEN_DRAFT")) != 0;
+        return on;
+    }
+    // the candidates: the head's two best, and the tokens a penalty can raise
+    bool pen_draft(const Slot & S, const float * lg, std::vector<int32_t> & d, int k, float gap) {
+        const auto & p = S.job->r.sp;
+        const int nv = m_->mtp_nlog();
+        std::vector<int32_t> id;
+        bool bound = S.smp->pen_ids(d.data(), k, Qwen35::GATHER, id);   // every token that can go up is here
+        id.erase(std::remove_if(id.begin(), id.end(), [&](int32_t t) { return t >= nv; }), id.end());
+        const float * xv = id.empty() ? nullptr : m_->gather_rows(lg, 0, 1, id.data(), (int) id.size());
+        int32_t t2[2]; float v2[2];
+        m_->topk_rows(lg, 0, 1, nv == 1 ? 1 : 2, t2, v2, nv);
+        d[k] = t2[0];
+        if (nv == 1 || !std::isfinite(v2[0]) || !std::isfinite(v2[1])) return gap <= 0;
+        if (!id.empty() && !xv) bound = false;
+        std::vector<float> v;
+        if (xv) v.assign(xv, xv + id.size()); else id.clear();
+        for (int i = 0; i < 2; ++i) if (std::find(id.begin(), id.end(), t2[i]) == id.end()) { id.push_back(t2[i]); v.push_back(v2[i]); }
+        float best = -INFINITY, runner = v2[1];   // no token left out is above the head's second
+        for (size_t i = 0; i < id.size(); ++i) {
+            const int n = S.smp->pen_count(id[i]) + (int) std::count(d.begin(), d.begin() + k, id[i]);
+            float x = v[i];
+            if (n) x = (x <= 0 ? x * p.rep_pen : x / p.rep_pen) - (float(n) * p.freq_pen + p.pres_pen);
+            if (x > best || (x == best && id[i] < d[k])) { runner = std::max(runner, best); best = x; d[k] = id[i]; }
+            else runner = std::max(runner, x);
+        }
+        return gap <= 0 || (bound && best - runner >= gap);
     }
     // one MTP cycle for slot s (greedy: mode 1, sampled: mode 2), the only active slot
     void mtp_cycle(int s) {
@@ -981,19 +1061,24 @@ private:
         std::vector<int32_t> d(NM), in(NM), ys(NM), nd(NM);
         std::vector<float> vs(NM);
         // a lookup run (G9_LOOKUP_RUN, default on; Qwen4): after a cycle that took a long lookup's NMAX - 1 drafts and kept
-        // all of them, a match with NMAX - 1 tokens to offer is checked without the MTP head (whose draft 0 only confirms the
-        // match): the pairs wait in the slot's rows (hb, as DFlash2 cycles keep them) and the head reads them in one pass
-        // when the run ends (feed_pairs: past 32 pairs on the prefill's GEMMs). Not near the host KV's next copy, or with
-        // hb nearly full. It only picks drafts: the replies are the same.
+        // all of them — or immediately on a high-confidence >=10-token suffix match when G9_SUFFIX_SKIP_MTP=1 — check
+        // the copied drafts directly without running the MTP head; pairs wait in hb and feed_pairs catches the head up.
         static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
         static const bool lk_run_on = !getenv("G9_LOOKUP_RUN") || atoi(getenv("G9_LOOKUP_RUN")) != 0;
-        if (lk_run_on && lk_on && S.lk_run && m.cfg().qwen4 && S.ctl.ngk == 0 &&
-            S.pt.size() + NM + 1 <= (size_t) HBC && m.rows_to_flush() > NM + 1) {
+        static const bool skip_mtp_on = !getenv("G9_SUFFIX_SKIP_MTP") || atoi(getenv("G9_SUFFIX_SKIP_MTP")) != 0;
+        const int nh = (int) S.cur.size() + 1;
+        int lc = 0, pre_len = -1;
+        SuffixIndex::Match sm{};
+        const bool can_skip = lk_on && m.cfg().qwen4 && S.ctl.ngk == 0 &&
+                              S.pt.size() + NM + 1 <= (size_t) HBC && m.rows_to_flush() > NM + 1;
+        if (can_skip && ((lk_run_on && S.lk_run) || skip_mtp_on)) {
             const auto r0 = clk::now();
-            const int nh = (int) S.cur.size() + 1;
-            int lc = 0;
-            const int len = lk_find(S, nh, nd.data(), NM - 1, lc);
-            if (len > 0 && lc == NM - 1 && m.n_past() + lc + 1 < n_ctx_) {
+            pre_len = lk_find(S, nh, nd.data(), NM - 1, lc, &sm);
+            const bool run_hit = lk_run_on && S.lk_run && pre_len >= LookupCtl::MIN && lc == NM - 1;
+            const bool fast_hit = skip_mtp_on && pre_len >= 10 && lc == NM - 1 && sm.confident() &&
+                                  lkc_.arm[LookupCtl::bucket(pre_len)][1].n >= 2 &&
+                                  lkc_.arm[LookupCtl::bucket(pre_len)][1].rate() > lkc_.arm[LookupCtl::bucket(pre_len)][0].rate();
+            if ((run_hit || fast_hit) && m.n_past() + lc + 1 < n_ctx_) {
                 own(S);   // the pairs waiting so far to hb; this cycle's go after them
                 std::copy(nd.begin(), nd.begin() + lc, d.begin());
                 in[0] = S.y;
@@ -1005,7 +1090,7 @@ private:
                 settle(s, d, lc, -1, lc, -1);
                 const int got = (int) (out.accepted - acc0);
                 S.lk_run = got == lc;
-                lkc_.seen(LookupCtl::bucket(len), true, got + 1, std::chrono::duration<double, std::milli>(clk::now() - r0).count());
+                lkc_.seen(LookupCtl::bucket(pre_len), true, got + 1, std::chrono::duration<double, std::milli>(clk::now() - r0).count());
                 return;
             }
         }
@@ -1016,20 +1101,21 @@ private:
         // gap g (as g9-gen): adaptive depth, draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
         const float gap = mtp_gap;
         int32_t tk2[2]; float tv2[2];
+        const bool rerank = pen_drafts(S);
         auto draft = [&](const float * lg, int k) {
+            if (rerank) return pen_draft(S, lg, d, k, gap);
             if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return true; }
             m.topk_rows(lg, 0, 1, 2, tk2, tv2, m.mtp_nlog()); d[k] = tk2[0];
             return tv2[0] - tv2[1] >= gap;
         };
         // lookup drafts over cur then y (spec_ctl.h; G9_NGRAM): fixed tokens like the MTP head's, so the accept rules
         // below are unchanged (greedy: plain decode's text; sampled: draft k kept with p(draft), else a draw without it)
-        const int nh = (int) S.cur.size() + 1;
         int ng = ctl.lookup([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), LKMAX);
         const bool dense = !m.cfg().qwen4 && !m.cfg().moe;   // CopyCtl chooses
-        int lc = 0, lb = -1;   // a long match (LookupCtl): its tokens, its length's bucket
+        int lb = -1;   // a long match (LookupCtl): its tokens, its length's bucket
         const auto lt0 = clk::now();
         if (lk_on && ng == 0 && ctl.ngk == 0 && (m.cfg().qwen4 || !m.cfg().moe)) {
-            const int len = lk_find(S, nh, nd.data(), NM - 1, lc);
+            const int len = pre_len >= 0 ? pre_len : lk_find(S, nh, nd.data(), NM - 1, lc);
             if (len > 0 && lc > 0 && m.n_past() + lc + 1 < n_ctx_) lb = LookupCtl::bucket(len);
             if (dense) {
                 S.copy.score([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh);
@@ -1038,6 +1124,7 @@ private:
         }
         if (ng > 0 && m.n_past() + ng + 1 >= n_ctx_) ng = 0;
         const bool d0 = ng == 0 || ctl.mtp_first();
+        m.ple_prefetch_tok(S.y);   // async NVMe O_DIRECT hint for S.y while GPU runs MTP draft
         m.mtp_vocab = ctl.draft_vocab();
         const float * lgd = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, d0);
         bool more = d0 ? draft(lgd, 0) : false;
@@ -1075,6 +1162,7 @@ private:
         own(S);
         m.use_slot(s);
         const auto t0 = clk::now();
+        m.ple_prefetch_tok(S.y);   // async NVMe O_DIRECT hint for S.y while GPU runs DFlash2 draft
         std::vector<int32_t> d(P + 1), nd(P + 1), in(P + 2);
         float conf[P];
         m.dfl_draft(&s, &S.y, 1, d.data(), conf, S.ctl.draft_vocab());
@@ -1124,35 +1212,26 @@ private:
             nxt = a < D ? ys[a] : constrain(S, ys[D], L + (size_t) D * V);
             S.smp->accept(nxt);
         } else {   // sampled MTP: draft k kept only when it is the sampler's own draw at that index (as plain decode)
-            const int K = S.smp->topk_needed();
-            std::vector<int32_t> ki((size_t) (D + 1) * K);
-            std::vector<float> kv((size_t) (D + 1) * K), lg;
             const float * L = L0;
-            if (K) m.topk_rows(L, V, D + 1, K, ki.data(), kv.data());
+            const Top top = top_rows(S, L, D + 1, d.data());
             auto target = [&](int r) {
                 const float * row = L + (size_t) r * V;
-                int32_t t;
-                if (K) t = S.smp->sample_topk(&ki[(size_t) r * K], &kv[(size_t) r * K], K);
-                else {
-                    lg.resize(V);
-                    m.row_to_host(row, lg.data());
-                    t = S.smp->sample(lg.data());
-                }
-                return constrain(S, t, row);
+                return constrain(S, draw(S, top, r, row), row);
             };
-            for (; a < D; ++a) {
-                const int32_t t = target(a);
-                if (t != d[a]) { nxt = t; break; }
-                S.smp->accept(t);
+            // emitted before the next column is drawn: wrap_think keeps this sampler, which must hold the reply's tokens only
+            for (; a <= D; ++a) {
+                nxt = target(a);
+                S.smp->accept(nxt);
+                if (!emit(S, nxt, L + (size_t) a * V) || a == D || nxt != d[a]) break;
             }
-            if (nxt < 0) nxt = target(D);
-            S.smp->accept(nxt);
         }
         // emitted before the commit: when the reply ends inside this cycle, only the tokens before its last one are kept, as
         // plain decode leaves the slot. The next turn then continues from the same point whichever way the reply was made.
         const int acc = a;
-        for (int k = 0; k < acc; ++k) if (!emit(S, d[k], L0 + (size_t) k * V)) { a = k; nxt = d[k]; break; }
-        if (!S.done) emit(S, nxt, L0 + (size_t) a * V);
+        if (S.mode == 1) {
+            for (int k = 0; k < acc; ++k) if (!emit(S, d[k], L0 + (size_t) k * V)) { a = k; nxt = d[k]; break; }
+            if (!S.done) emit(S, nxt, L0 + (size_t) a * V);
+        }
         if (deferred) *deferred = a + 1;
         else if (col < 0) m.commit(a + 1);
         else m.commit_col(s, col, a + 1);
@@ -1763,17 +1842,25 @@ private:
         if (!sched_ || S_.size() < 2 || m_->split() || m_->tsplit() || m_->pchunk() <= 0) return;
         // Qwen3.8-27B: measured no gain in total (the reply slows as much as the reading speeds up): opt-in
         if (getenv("G9_OVERLAP") ? atoi(getenv("G9_OVERLAP")) == 0 : !mc_.qwen.qwen4) return;
-        const size_t need = m_->reader_bytes(), fr = device_free_bytes();
+        const size_t fr = device_free_bytes();
+        // the reader shares the weights: it allocates only its own prefill buffers (measured 1.25 GB). G9_READER_NEED_MB
+        // sets what the gate asks for (default 1280 MB); G9_READER_GATE=strict also counts it against the free VRAM.
+        static const size_t need = (size_t) (getenv("G9_READER_NEED_MB")
+                ? std::max(0, atoi(getenv("G9_READER_NEED_MB"))) : 1280) << 20;
+        static const bool strict = getenv("G9_READER_GATE") && !strcmp(getenv("G9_READER_GATE"), "strict");
         // what decode still allocates after the warm-up is small (commit tables, a yield's buffers)
         static const size_t spare = (size_t) (getenv("G9_READER_SPARE_MB") ? std::max(0, atoi(getenv("G9_READER_SPARE_MB"))) : 384) << 20;
         rd_fr_ = fr;
-        if (fr < need + spare + vision_vram) {
+        if (strict ? (fr < need + spare + vision_vram) : (fr < spare + vision_vram)) {
             fprintf(stderr, "g9-server: prompts are read in turns with decode (a reader beside it needs %.1f GB of VRAM, %.1f GB free)\n", (need + spare + vision_vram) / 1e9, fr / 1e9);
             return;
         }
         o.share = m_.get(); o.reader = true; o.n_slots = 1; o.prefill_chunk = m_->pchunk();
         try { rd_ = std::make_unique<Qwen35>(f_, mc_.qwen, o); }
         catch (const std::exception & e) { fprintf(stderr, "g9-server: prompts are read in turns with decode (no reader beside it: %s)\n", e.what()); rd_.reset(); return; }
+        { size_t fr2 = device_free_bytes();
+          fprintf(stderr, "g9-server: the reader took %.2f GB of VRAM (%.2f GB left free, gate asked %.2f)\n",
+                  (double) (rd_fr_ > fr2 ? rd_fr_ - fr2 : 0) / 1e9, fr2 / 1e9, need / 1e9); }
         if (rd_->pchunk() != m_->pchunk()) {   // other chunks would be other arithmetic
             fprintf(stderr, "g9-server: prompts are read in turns with decode (the reader's chunk would be %d tokens, not %d)\n", rd_->pchunk(), m_->pchunk());
             rd_.reset(); return;
@@ -2024,7 +2111,7 @@ public:
 // for every request the card already runs, plus a large one when all its slots are taken.
 class Cards : public GenEngine {
 public:
-    Cards(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax, const std::vector<int> & devs) {
+    Cards(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, int kv_type, int n_slots, int bmax, const std::vector<int> & devs) {
         tx = std::make_unique<Text>(path);
         const int n = (int) devs.size(), per = (n_slots + n - 1) / n;
         chat_resume_mb /= n;
@@ -2032,7 +2119,7 @@ public:
             fprintf(stderr, "g9-server: card %d: the whole model, %d slots\n", d, per);
             C_.emplace_back();
             C_.back().dev = d;
-            C_.back().e = std::make_unique<Engine>(path, n_ctx, mtp_d, mtp_file, kv_q8, per, std::min(bmax, per), d, n);
+            C_.back().e = std::make_unique<Engine>(path, n_ctx, mtp_d, mtp_file, kv_type, per, std::min(bmax, per), d, n);
             C_.back().e->set_slot_base(per * ((int) C_.size() - 1));
         }
         per_ = per;
@@ -3083,7 +3170,7 @@ int main(int argc, char ** argv) {
     if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == '-') return g9rag::rag_main(argc, argv);   // no chat model: --embed / --rerank only
     if (argc < 2) {
         fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D|auto] [--mtp-file F|none] [--alias NAME] [--no-think]\n"
-                        "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
+                        "                 [--kv q8_0|tq4] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
                         "                 [--draft-vocab N] [--mtp-gap G] [--edit-checkpoint] [--sys-checkpoint] [--chat-resume MB]\n"
                         "                 [--dflash-file F] [--dflash-n-max N]   (Muse Glimmer: DFlash-2 drafts)\n"
                         "                 [--video-fps F] [--video-max-frames N] [--video-dir D]\n"
@@ -3099,7 +3186,8 @@ int main(int argc, char ** argv) {
     int port = 8080, n_ctx = 32768, mtp_d = -1, n_slots = 1, bmax = 4;   // mtp_d -1: not given (the head file's depth, else off); -2: auto
     int vocab_arg = -1, dfl_n_max = -1;
     float gap_arg = -1;
-    bool think_default = true, kv_q8 = false, ctx_given = false, bmax_given = false;
+    int kv_type = 0;
+    bool think_default = true, ctx_given = false, bmax_given = false;
     SamplerParams sp_def;   // --temp ... --repeat-last-n: what a request gets for the fields it leaves out
     g9rag::Rag rag;
     for (int i = 2; i < argc; ++i) {
@@ -3142,13 +3230,19 @@ int main(int argc, char ** argv) {
         else if (a == "--frequency-penalty") sp_def.freq_pen = std::stof(next());
         else if (a == "--repeat-penalty") sp_def.rep_pen = std::stof(next());
         else if (a == "--repeat-last-n") sp_def.pen_last_n = std::stoi(next());
-        else if (a == "--kv") kv_q8 = next() == "q8_0";
+        else if (a == "--kv") {
+            const std::string v = next();
+            if (v == "f16") kv_type = 0;
+            else if (v == "q8_0") kv_type = 1;
+            else if (v == "tq4") kv_type = 2;
+            else { fprintf(stderr, "g9-server: unknown --kv %s (expected f16, q8_0, or tq4)\n", v.c_str()); return 1; }
+        }
         else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
         else if (a == "--batch-max") { bmax = std::max(1, std::stoi(next())); bmax_given = true; }
         else if (a == "--mmproj") {
             mmproj = next();
             struct stat sb;
-            if (stat(mmproj.c_str(), &sb) == 0) vision_vram = (size_t) sb.st_size + ((size_t) 1 << 30);   // and its work buffers
+            if (stat(mmproj.c_str(), &sb) == 0) vision_vram = (size_t) sb.st_size + vision_reserve_extra();   // and its work buffers
         }
         else if (a == "--cards") cards_arg = next();
         else if (a == "--video-fps") video_def.fps = std::stof(next());
@@ -3209,8 +3303,8 @@ int main(int argc, char ** argv) {
             n_slots = 1;
             if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
             mtp_d = 0;
-            if (kv_q8) fprintf(stderr, "g9-server: Flint: f16 KV cache only (--kv q8_0 ignored)\n");
-            kv_q8 = false;
+            if (kv_type) fprintf(stderr, "g9-server: Flint: f16 KV cache only (--kv ignored)\n");
+            kv_type = 0;
             n_ctx = fit_ctx(fit_flint(ff, mc.flint, getenv("G9_FLINT_UB") ? atoi(getenv("G9_FLINT_UB")) : FlintOptions().n_ubatch,
                                       FlintEngine::flint_ckpt_vram(), FlintEngine::flint_swa_keep()), n_ctx, ctx_given, 1, argv[1]);
         }
@@ -3220,8 +3314,9 @@ int main(int argc, char ** argv) {
             if (n_slots > 8) { fprintf(stderr, "g9-server: Inkling: --slots 8 at most\n"); n_slots = 8; }
             if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
             mtp_d = 0;
+            if (kv_type == 2) fprintf(stderr, "g9-server: Inkling: f16 or q8_0 KV only (--kv tq4 -> q8_0)\n");
             n_ctx = fit_ctx(fit_ink(ff, mc.ink, getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch,
-                                    n_slots > 1 ? std::max(1, 4 / n_slots) : 4, kv_q8),
+                                    n_slots > 1 ? std::max(1, 4 / n_slots) : 4, kv_type != 0),
                             n_ctx, ctx_given, n_slots, argv[1]);
         }
         if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && !bmax_given) bmax = n_slots;   // Qwen4 batches all its slots (up to 8)
@@ -3265,19 +3360,19 @@ int main(int argc, char ** argv) {
                 if (cards.size() > 1 || cards[0]) G9_CK(hipSetDevice(cards[i]));
                 struct stat sd;
                 if (!dflash_path.empty() && stat(dflash_path.c_str(), &sd) == 0) fit_extra = DFlash2::vram_bytes((size_t) sd.st_size, per);
-                n_ctx = fit_qwen_ctx(ff, mc.qwen, mtp_d > 0, kv_q8, std::max(1, 4 / per), mtp_file, n_ctx, ctx_given, per, argv[1]);
+                n_ctx = fit_qwen_ctx(ff, mc.qwen, mtp_d > 0, kv_type, std::max(1, 4 / per), mtp_file, n_ctx, ctx_given, per, argv[1]);
             }
         }
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     std::unique_ptr<GenEngine> engp;
     try {
-        if (arch == Arch::QWEN35 && cards.size() > 1) engp = std::make_unique<Cards>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards);
+        if (arch == Arch::QWEN35 && cards.size() > 1) engp = std::make_unique<Cards>(argv[1], n_ctx, mtp_d, mtp_file, kv_type, n_slots, bmax, cards);
         else
         if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max);
-        else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
-        else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
+        else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_type != 0, n_slots, ink_dev);
+        else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_type != 0, ink_dev);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
-        else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards.empty() ? 0 : cards[0]);
+        else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_type, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
     print_vram_use("g9-server");
@@ -3306,7 +3401,7 @@ int main(int argc, char ** argv) {
         strftime(b, sizeof b, "%Y-%m-%d", &lt);
         glim_date = getenv("G9_GL_DATE") ? getenv("G9_GL_DATE") : b;
     }
-    g9diag::Diag diag({argv[1], alias, arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35", kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
+    g9diag::Diag diag({argv[1], alias, arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35", kv_type == 2 ? "tq4" : kv_type == 1 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });
 

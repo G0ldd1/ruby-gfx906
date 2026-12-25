@@ -4,7 +4,7 @@
 #   CTX      context; unset = 32768, lowered to what fits the card
 #   MTP      MTP draft depth, 0 = off. Default auto: the depth a head file recommends (an mtp-*.gguf next to the
 #            model is picked up; ARGS="--mtp-file none" turns that off), else 1; files without an MTP head turn it off
-#   KV       f16 (default) or q8_0
+#   KV       f16 (default), q8_0, or tq4
 #   SLOTS    requests decoded at once (default 1; Qwen4 and Inkling up to 8, Qwen3.8-27B up to 4)
 #   PORT     default 8080
 #   API_KEY  require "Authorization: Bearer <key>" (recommended if the port is reachable from other machines)
@@ -71,8 +71,11 @@ fi
 
 set -- "$M" --host 0.0.0.0 --port "${PORT:-8080}" --mtp "${MTP:-auto}"
 [ -n "$CTX" ] && set -- "$@" --ctx "$CTX"
-[ "$KV" = "q8_0" ] && set -- "$@" --kv q8_0
-case "${KV:-f16}" in f16|q8_0) ;; *) echo "ruby: KV=$KV is not f16 or q8_0; using f16" >&2 ;; esac
+case "${KV:-f16}" in
+    f16) ;;
+    q8_0|tq4) set -- "$@" --kv "$KV" ;;
+    *) echo "ruby: KV=$KV is not f16, q8_0 or tq4; using f16" >&2 ;;
+esac
 [ -n "$SLOTS" ] && set -- "$@" --slots "$SLOTS"
 [ -n "$ALIAS" ] && set -- "$@" --alias "$ALIAS"
 if [ -n "$MMPROJ" ]; then

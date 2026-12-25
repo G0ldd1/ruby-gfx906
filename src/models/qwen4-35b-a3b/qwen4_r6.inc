@@ -27,7 +27,7 @@ __global__ void __launch_bounds__(256, 2) k_q4_r6_hc(const uint8_t * __restrict_
         const uint8_t * __restrict__ Wu, size_t rgu_bytes, float * __restrict__ R, const float * __restrict__ bo,
         const float * __restrict__ inj, float * __restrict__ inj_new, const float * __restrict__ w,
         float * __restrict__ part, float * __restrict__ scb, float eps, float * __restrict__ xo, block_q8_1 * __restrict__ qo) {
-    static_assert(NT >= 1 && NT <= 3 && Q4_E == 2048 && Q4_HC == 4 && Q4_RK == 256, "R6 HC layout");
+    static_assert(NT >= 1 && NT <= 5 && Q4_E == 2048 && Q4_HC == 4 && Q4_RK == 256, "R6 HC layout");
     constexpr int D = INJECT ? 52 : 48, NL = INJECT ? 260 : 256, PS = NT * NL;
     const int tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid / 64), lane = tid % 64, b = blockIdx.x;
     Q4R6Epoch & epoch = q4_r6_epoch[INJECT ? 1 : 0];
@@ -166,15 +166,16 @@ __global__ void __launch_bounds__(256, 2) k_q4_r6_hc(const uint8_t * __restrict_
         gs[t][wave][lane] = xn[t] * (1.0f / (1.0f + expf(-g)));
     }
     __syncthreads();
-    if (wave < NT) {
+#pragma unroll
+    for (int t = wave; t < NT; t += 4) {
         float a = 0.0f;
 #pragma unroll
-        for (int k = 0; k < Q4_HC; ++k) a += gs[wave][k][lane];
+        for (int k = 0; k < Q4_HC; ++k) a += gs[t][k][lane];
         a *= 1.0f / (float) Q4_HC;
-        xo[wave * Q4_E + c] = a;
-        q8_1_store_f(a, qo + wave * (Q4_E / 32), c);
-    } else if (INJECT && wave == 3 && tile < NT && lane < Q4_HC) {
-        // The idle fourth wave of tile t handles t's inject off the gate path.
+        xo[t * Q4_E + c] = a;
+        q8_1_store_f(a, qo + t * (Q4_E / 32), c);
+    }
+    if (INJECT && wave == 0 && tile < NT && lane < Q4_HC) {
         inj_new[tile * Q4_HC + lane] = q4_r6_lo(part + tile * NL + Q4_RK + lane, PS);
     }
 }
@@ -189,6 +190,8 @@ static void q4_r6_hc(int nt, const uint8_t * Wd, size_t rg_bytes, const uint8_t 
     if (!inj_new) { Q4_R6_LAUNCH(1, false); }
     else if (nt == 1) { Q4_R6_LAUNCH(1, true); }
     else if (nt == 2) { Q4_R6_LAUNCH(2, true); }
-    else { Q4_R6_LAUNCH(3, true); }
+    else if (nt == 3) { Q4_R6_LAUNCH(3, true); }
+    else if (nt == 4) { Q4_R6_LAUNCH(4, true); }
+    else { Q4_R6_LAUNCH(5, true); }
 #undef Q4_R6_LAUNCH
 }
