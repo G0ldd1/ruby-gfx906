@@ -49,9 +49,9 @@ static bool q4_opt(const char * name) {
     return v && !strcmp(v, "1");
 }
 // Read at first use, not at program start: G9_FAST (fast.h) fills these in when the model is known.
-// G9_FAST_SPLIT=1: a layer split runs 2.2.2's fast kernels too, but for the fused commit (its two states are on two cards)
+// G9_FAST_SPLIT (default 1): a layer split runs 2.2.2's fast kernels too, but for the fused commit (its two states are on two cards)
 // and the copied draft head. None of them waits between blocks.
-static bool fast_split() { static const bool on = q4_opt("G9_FAST_SPLIT"); return on; }
+static bool fast_split() { static const bool on = !getenv("G9_FAST_SPLIT") || atoi(getenv("G9_FAST_SPLIT")) != 0; return on; }
 static bool q4_r17_commit() { static const bool on = q4_opt("G9_R17_COMMIT"); return on; }
 static bool q4_r17_attn() { static const bool on = q4_opt("G9_R17_ATTN"); return on; }
 static bool q4_r17_kv() { static const bool on = q4_opt("G9_R17_KV"); return on; }

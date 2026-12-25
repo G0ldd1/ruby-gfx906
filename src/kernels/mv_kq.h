@@ -1,4 +1,4 @@
-// Dense v4 Q4_K / Q5_K matvecs (mv_kq.hip), G9_MV_KQ=1. Off by default.
+// Dense v4 Q4_K / Q5_K matvecs (mv_kq.hip), G9_MV_KQ (default 1).
 #pragma once
 #include "mv.h"
 

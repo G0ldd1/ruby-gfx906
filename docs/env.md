@@ -113,7 +113,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_ATTN_COLS` | 1 | Qwen4, 2 to 8 columns: a draft check's attention (short contexts, f16 KV in VRAM) runs all columns in one launch (same numbers). `0`: two launches a column. | A/B only. | default |
 | `G9_GDN_COLS` | 2 | Qwen4 and Qwen3.8-27B draft checks of this many columns or more: the GDN head runs as a prompt chunk's three launches over many blocks, not one block a head (same numbers). `0`: off. | A/B only. | default |
 | `G9_MV_WIDE` | 1 | 5 to 8 columns of a matrix in one launch where that measured faster, and the 2-bit types at 8 columns as 4 + 4 (same numbers). `0`: split as before. | A/B only. | default |
-| `G9_MV_KQ` | 0 | `1`: dense Q4_K / Q5_K matrices in the v4 layout (27B: `ffn_down`, `attn_gate`) use their own readers, 1 to 4 columns a launch (same numbers). | Not measured yet. | experimental |
+| `G9_MV_KQ` | 1 | Dense Q4_K and Q5_K matrices (Qwen3.8-27B Q4_K_M: `ffn_down`, `attn_gate`) use their own readers, 1 to 4 columns a launch. Same bits. One run each on one MI50: 32.7 to 33.8 tok/s, with MTP 48.8 to 54.7. | `0`: as in 2.2.2. | default |
 | `G9_MV_KQ_NC` | 4 | Most columns a launch of those readers, 1 to 4. | A/B only. | debug |
 | `G9_MV_Q4KN` | 1 | Q4_K in the v4 layout: two columns a launch with one decode of the weights (same numbers). `0`: off. | A/B only. | default |
 | `G9_HC_FN` | 3 | Qwen4 draft checks of 2 up to this many columns: the hyper-connection mixer in one launch that reads each weight once (same numbers). `0`: off (norm, down and up launches). Above 3 columns the launches are faster. | A/B only. | default |
@@ -258,7 +258,7 @@ See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
 
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
-| `G9_FAST_SPLIT` | unset | `1`: a Qwen4 layer split (`G9_SPLIT`) uses the faster kernels of `G9_FAST` too, except the fused commit and the copied draft head. | Two cards, several chats. | experimental |
+| `G9_FAST_SPLIT` | 1 | A Qwen4 layer split (`G9_SPLIT`) uses the faster kernels of `G9_FAST` too, except the fused commit and the copied draft head. Same replies. One run each on two MI50s: Q4 writing 101.7 to 111.7 tok/s, with MTP 163.3 to 185.3; Q5 100 to 104. | `0`: as in 2.2.2. | default |
 | `G9_SPLIT` | unset | Layer split: `far,home` or `far,home:K`. Card `far` holds layers 0 to K-1, card `home` the rest and the output head; without `K` Ruby picks it from the free memory of both cards. Replies are identical to one card. Qwen3.8 and Qwen4. | Two cards: a model or context that does not fit one, long prompts, several chats at once. Two 16 GB cards. | opt-in |
 | `G9_TSPLIT` | unset | Set `a,b` to split tensors over two cards for Qwen3.8-27B or [Muse Glimmer](muse-glimmer.md). Qwen4 refuses tensor split. Qwen3.8-27B supports up to four slots and no separate MTP head file. Excludes `G9_SPLIT` and `G9_RSPLIT`. | Faster single-chat decode on Qwen3.8-27B with two cards. | opt-in |
 | `G9_TSPLIT_CANCEL` | 1 | g9-server, Qwen3.8-27B with `G9_TSPLIT`: a prompt whose client left stops being read at the start of its next chunk, on both cards, and what was read is kept (`G9_READ_KEEP`). Same replies. `0`: it is read to its end, as in 2.2.2. | Clients that give up on long prompts. | default |
