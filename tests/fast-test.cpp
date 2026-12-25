@@ -127,7 +127,7 @@ int main(int argc, char ** argv) {
         clear(); fast_apply();
         ok(env("G9_R3_MOE") == "3" && env("G9_R8_FUSE") == "1" && env("G9_R9_VER") == "1" && env("G9_R11_PACK") == "1", "the four measured switches");
         for (auto v : ALL) {
-            const bool off = !strcmp(v, "G9_R5_ROUTER") || !strcmp(v, "G9_R6_HC") || !strcmp(v, "G9_R17_HC") || !strncmp(v, "G9_Q6_", 6);
+            const bool off = !strcmp(v, "G9_R5_ROUTER") || !strcmp(v, "G9_R6_HC") || !strcmp(v, "G9_R17_HC") || !strcmp(v, "G9_Q6_FUSE") || !strcmp(v, "G9_Q6_STATIC_PAIR");
             ok(off ? env(v) == "-" : env(v) == (strcmp(v, "G9_R3_MOE") ? "1" : "3"), v);
         }
         ok(fast_apply().empty(), "a second engine changes nothing");
