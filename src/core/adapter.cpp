@@ -73,6 +73,7 @@ AdapterInfo apply_adapter(GGUFFile & f, const std::string & path, float scale, i
         const auto * tr = ggml_get_type_traits(W.type);
         if (W.type != GGML_TYPE_F32 && !tr->to_float) throw std::runtime_error("adapter: cannot read " + name);
         const uint8_t * src = f.data(W);
+        const ggml_type ty = p.type;   // OpenMP cannot capture p
         const size_t rb = W.row_bytes(), ob = ggml_row_size(p.type, K);
         std::vector<uint8_t> out(p.bytes);
         ggml_quantize_init(p.type);
@@ -91,7 +92,7 @@ AdapterInfo apply_adapter(GGUFFile & f, const std::string & path, float scale, i
                 dd += (double) d[(size_t) k] * d[(size_t) k];
                 w[(size_t) k] += d[(size_t) k];
             }
-            ggml_quantize_chunk(p.type, w.data(), out.data() + (size_t) n * ob, 0, 1, K, nullptr);
+            ggml_quantize_chunk(ty, w.data(), out.data() + (size_t) n * ob, 0, 1, K, nullptr);
         }
         if (!std::isfinite(dd)) throw std::runtime_error("adapter: " + name + " has a value that is not finite");
         d2 += dd, w2 += ww;
