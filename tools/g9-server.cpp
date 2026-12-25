@@ -4082,6 +4082,18 @@ int main(int argc, char ** argv) {
         // Qwen: the template's required grammar lets text come before the call (and then the model cannot stop);
         // instead its tool-call grammar (tool_choice auto) applies from the first answer token, not lazily
         if (need_call && !ink_chat) in.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+        if (!schema.is_null() && !in.tools.empty() && !need_call && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+            // the grammar below takes a call or the JSON answer and no other text. A model that is not told so finds its
+            // answer blocked and calls a tool again, without end (codex exec --output-schema)
+            const std::string say = "When you are done with the tools, or need none, give your final answer as JSON only, with no other text. It must match this JSON schema:\n" + schema.dump();
+            if (in.messages.empty() || (in.messages[0].role != "system" && in.messages[0].role != "developer")) {
+                common_chat_msg m; m.role = "system"; m.content = say;
+                in.messages.insert(in.messages.begin(), m);
+            } else if (!in.messages[0].content_parts.empty()) {
+                common_chat_msg_content_part t; t.type = "text"; t.text = "\n\n" + say;
+                in.messages[0].content_parts.push_back(t);
+            } else in.messages[0].content += "\n\n" + say;
+        }
         common_chat_params & cp = *p.cp;
         cp = common_chat_templates_apply(tx.templates(), in);
         auto pp = std::make_shared<common_chat_parser_params>(cp);

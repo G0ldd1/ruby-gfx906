@@ -817,11 +817,16 @@ def chat__json_schema_beside_tools():
             ask(api, api.body([("user", k)], **extra))
             r = E.log(k)[0]
             eq(r["grammar"], True); eq(r["grammar_ok"] and r["grammar_end_ok"], ok, f"grammar beside tools on {text}")
+            eq(r["prompt"].count("It must match this JSON schema"), 1, "the model is told the form of the answer")
     for choice, text, ok in (("required", call("read", path="a"), True), ("required", '{"path": "a", "n": 4}', False), ("none", '{"path": "a", "n": 4}', True)):
         k = key(); E.say(k, text)
         ask(APIS["chat"], APIS["chat"].body([("user", k)], tool_choice=choice, **chat))
         r = E.log(k)[0]
         eq(r["grammar_ok"] and r["grammar_end_ok"], ok, f"tool_choice {choice} beside a schema on {text}")
+        eq("It must match this JSON schema" in r["prompt"], False, f"tool_choice {choice}: no such line")
+    k = key(); E.say(k, '{"path": "a", "n": 4}')   # a system prompt of the client's own stays first
+    ask(APIS["chat"], APIS["chat"].body([("system", "Be brief."), ("user", k)], **chat))
+    p = E.log(k)[0]["prompt"]; eq(0 <= p.find("Be brief.") < p.find("It must match this JSON schema") < p.find(k), True, "the order in the prompt")
 
 
 @check
