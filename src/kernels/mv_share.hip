@@ -241,7 +241,7 @@ static bool pick(int nc, const V4Layout & L, const void * W, const int2 * it, in
 } // namespace share
 
 bool mv_mmqk_share(const V4Layout & L, const void * W, int nc, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
-    static const bool on = [] { const char * v = getenv("G9_MMQK_SHARE"); return v && atoi(v) != 0; }();
+    static const bool on = [] { const char * v = getenv("G9_MMQK_SHARE"); return !v || atoi(v) != 0; }();
     if (!on || n < 1 || L.row || L.r4 || L.rem || L.nsb_full < 1) return false;
     const int2 * it = (const int2 *) items;
     const block_q8_1 * yb = (const block_q8_1 *) y;

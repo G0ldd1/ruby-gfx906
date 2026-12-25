@@ -415,10 +415,10 @@ public:
                                  VerifyBatch::max_rows, mtp_d_);
             else fprintf(stderr, "g9-server: writer budget requested (G9_MTP_BUDGET=1) but off: %s\n", why.c_str());
         }
-        if (const char * v = getenv("G9_PIPE_MTP"); v && atoi(v) == 1) {
+        if (const char * v = getenv("G9_PIPE_MTP"); !v || !*v || atoi(v) != 0) {   // on by default where it applies
             const bool piped = !getenv("G9_SPLIT_PIPE") || atoi(getenv("G9_SPLIT_PIPE")) != 0;
             pipe_mtp_ = sched_ && piped && mtp_d_ > 0 && n_slots >= 2 && m_->enable_pipe_verify();
-            fprintf(stderr, pipe_mtp_ ? "g9-server: MTP with two groups in flight on (G9_PIPE_MTP=1): 2 to 8 writers\n"
+            if (pipe_mtp_ || (v && *v)) fprintf(stderr, pipe_mtp_ ? "g9-server: MTP with two groups in flight on (G9_PIPE_MTP): 2 to 8 writers\n"
                                       : "g9-server: G9_PIPE_MTP=1 but off: it needs Qwen4 on a layer split, MTP, 2 or more slots, device KV and the slot scheduler\n");
         }
         const int nv = std::max(1, 4 / n_slots);   // checkpoints a slot kept in VRAM (~160 MB each); the rest go to host RAM
