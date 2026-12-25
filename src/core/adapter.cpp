@@ -90,7 +90,7 @@ AdapterInfo apply_adapter(GGUFFile & f, const std::string & path, float scale, i
             std::vector<float> bt(B.size());
             for (int64_t n = 0; n < N; ++n)
                 for (int64_t j = 0; j < r; ++j) bt[(size_t) (j * N + n)] = B[(size_t) (n * r + j)];
-            for (const auto * v : {&A, &bt})
+            for (const std::vector<float> * v : {&A, static_cast<const std::vector<float> *>(&bt)})
                 for (const float x : *v)
                     if (!(std::fabs(x) < 65504.0f)) throw std::runtime_error("adapter: " + name + " has a value fp16 cannot hold");
             l.A.resize(A.size()); l.B.resize(bt.size());
