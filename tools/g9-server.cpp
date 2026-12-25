@@ -3536,6 +3536,7 @@ int main(int argc, char ** argv) {
         try {
             default_tmpl_kwargs = json::parse(tmpl_kwargs_arg);
             if (!default_tmpl_kwargs.is_object()) throw std::invalid_argument("must be a JSON object");
+            if (default_tmpl_kwargs.contains("enable_thinking") && !default_tmpl_kwargs["enable_thinking"].is_boolean()) throw std::invalid_argument("enable_thinking must be true or false");
         } catch (const std::exception & e) {
             fprintf(stderr, "g9-server: invalid --chat-template-kwargs / G9_CHAT_TEMPLATE_KWARGS: %s\n", e.what());
             return 1;
@@ -4077,6 +4078,7 @@ int main(int argc, char ** argv) {
         in.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
         // Apply server default chat_template_kwargs, then per-request chat_template_kwargs (e.g. terse, preserve_thinking,
         // escape_special_tokens, suppress_tool_instructions). enable_thinking and reasoning_effort are handled below.
+        if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_null()) body.erase("chat_template_kwargs");   // null: not given
         if (body.contains("chat_template_kwargs") && !body["chat_template_kwargs"].is_object())
             throw std::invalid_argument("chat_template_kwargs must be a JSON object");
         for (auto & [k, v] : default_tmpl_kwargs.items()) {
@@ -4093,7 +4095,8 @@ int main(int argc, char ** argv) {
         if (body.contains("enable_thinking")) { think = body["enable_thinking"].get<bool>(); think_set = true; }
         in.enable_thinking = think;
         json re;
-        if (default_tmpl_kwargs.contains("reasoning_effort")) re = default_tmpl_kwargs["reasoning_effort"];
+        // the server's own effort gives way to a request that turns thinking on or off
+        if (default_tmpl_kwargs.contains("reasoning_effort") && !think_set) re = default_tmpl_kwargs["reasoning_effort"];
         if (body.contains("reasoning_effort")) re = body["reasoning_effort"];
         if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("reasoning_effort")) re = body["chat_template_kwargs"]["reasoning_effort"];
         if (ink_chat) {   // the Inkling template reads reasoning_effort (none .. max or 0 .. 0.99), not enable_thinking
