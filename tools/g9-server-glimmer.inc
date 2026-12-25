@@ -8,9 +8,10 @@
 // Speculative decoding, lossless: every token is drawn from the target's own logits of the accepted prefix (greedy: the
 // device argmax; sampled: the sampler on that row, its counter draw as a plain decode would make it) and a draft is kept
 // only while it equals that token, so the reply is plain decoding's whatever the drafts. Drafts, in this order:
-//   1. a long prompt lookup (LookupCtl::find_ix, 6+ tokens matched, up to G9_GL_LOOKUP_N = 23 drafts; past GlLookGate when
-//      DFlash-2 could draft instead): over the state's own
-//      tokens, then over lookup_strip's copy of the prompt without line numbers (G9_LOOKUP_STRIP; Claude Code Read -> Write);
+//   1. a long prompt lookup (LookupCtl::find, 6+ tokens matched, up to G9_GL_LOOKUP_N = 15 drafts: with the pending token
+//      the 16 columns k_gl_w4 takes in one read of the weights; past GlLookGate when DFlash-2 could draft instead): the
+//      longest match among the state's own tokens and lookup_strip's copy of the prompt without line numbers, the copy's of
+//      two equal ones (G9_LOOKUP_STRIP; Claude Code Read -> Write: the numbered lines' match breaks at every line's end);
 //   2. else DFlash-2 (--dflash-file, or an --mtp-file whose architecture is "dflash"): up to --dflash-n-max (15) drafts from
 //      the target's own hidden states (taps of layers 2/14/26/38/50, ingested after every pass);
 //   3. else one plain step.
@@ -32,15 +33,21 @@
 
 static bool glimmer_end(int32_t t) { return t == g9::glimmer::tok::kEot || t == g9::glimmer::tok::kEos; }
 
+// lookup drafts a pass at most (G9_GL_LOOKUP_N): GLW4_NT - 1 (15) fits pend + drafts in one k_gl_w4 weight read
+static int gl_lookup_n() {
+    static const int n = std::max(1, std::min(Glimmer::NMAX - 1, getenv("G9_GL_LOOKUP_N") ? atoi(getenv("G9_GL_LOOKUP_N")) : GLW4_NT - 1));
+    return n;
+}
+
 // lookup vs DFlash-2, per cycle in which both have drafts. It only picks drafts: the reply is plain decoding's either way.
 //   - a match shorter than min_len (G9_GL_LK_MIN, 8) leaves the cycle to DFlash-2
-//   - a lookup pass that keeps fewer than min(poor, its drafts) tokens (G9_GL_LK_POOR, 4) starts a back-off: the next 2, 4,
+//   - a lookup pass that keeps fewer than min(poor, its drafts) tokens (G9_GL_LK_POOR, a quarter of G9_GL_LOOKUP_N) starts a back-off: the next 2, 4,
 //     8 .. 64 offers go to DFlash-2 (doubling while the weak passes go on, reset by a good one); a reply starts afresh
 //   - past those, LookupCtl's rate test: both are timed (tokens a ms, the pass's draft + verify) by match length, the faster
 //     one goes, the other every 16th offer (kept for the process, as Qwen4's lookup vs MTP)
 struct GlLookGate {
     bool on = true;
-    int min_len = 8, poor = 4, cool = 0, streak = 0;
+    int min_len = 8, poor = std::max(2, gl_lookup_n() / 4), cool = 0, streak = 0;
     long n_short = 0, n_cool = 0, n_rate = 0;
     LookupCtl ctl;   // arms [bucket][0 DFlash-2, 1 lookup]
     GlLookGate() {
@@ -274,7 +281,7 @@ public:
             std::vector<float> kv(tkK > 1 ? (size_t) Glimmer::NMAX * tkK : 0);
             std::vector<int32_t> in(Glimmer::NMAX), ids(Glimmer::NMAX);
             int32_t d[Glimmer::NMAX], lkd[Glimmer::NMAX];
-            static const int lk_n = std::max(1, std::min(Glimmer::NMAX - 1, getenv("G9_GL_LOOKUP_N") ? atoi(getenv("G9_GL_LOOKUP_N")) : Glimmer::NMAX - 1));
+            const int lk_n = gl_lookup_n();
             // the token row i of the last pass gives: full-logit fallback when tkK == 0
             auto draw = [&](int i) {
                 if ((int) lg.size() < V) lg.resize(V);
@@ -322,11 +329,16 @@ public:
                 const bool dfl_ok = spec >= 2 && dft_ && room > 0 && dctx_.hi == m.n_past();
                 int lk_len = 0, lk_c = 0;   // the lookup's match on offer this cycle (0: none) and its drafts (in lkd)
                 if (spec >= 1 && room > 0 && lk_on) {
-                    const int nh = (int) cur_.size() + 1;
+                    const int nh = (int) cur_.size() + 1, nmax = std::min(room, lk_n);
                     auto h = [&](int i) { return i < nh - 1 ? cur_[i] : pend; };
                     int c = 0;
-                    int len = LookupCtl::find(h, nh, d, std::min(room, lk_n), c);
-                    if (len == 0 && !alt.empty()) len = LookupCtl::find_in(alt, h, nh, d, std::min(room, lk_n), c);
+                    int len = LookupCtl::find(h, nh, d, nmax, c);
+                    if (!alt.empty()) {   // the lines without their numbers: a match as long goes on past the line's end
+                        int32_t d2[Glimmer::NMAX];
+                        int c2 = 0;
+                        const int l2 = LookupCtl::find_in(alt, h, nh, d2, nmax, c2);
+                        if (l2 > 0 && l2 >= len) { len = l2; c = c2; std::copy(d2, d2 + c2, d); }
+                    }
                     if (len > 0 && c > 0) {
                         lk_len = len;
                         if (!dfl_ok || gate_.take(len)) { nd = c; src = 1; }
