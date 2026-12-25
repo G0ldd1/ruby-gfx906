@@ -36,6 +36,7 @@ struct LowRankMul {
     int n, K;
 };
 // decode: up to a few columns, each with the same arithmetic whatever nt is; ax: nt * r0[n] floats of scratch
+void low_rank_ax(const LowRankMul & m, const float * x, float * ax, int nt, hipStream_t s);   // its first half
 void low_rank_mv(const LowRankMul & m, const float * x, float * ax, int nt, hipStream_t s);
 
 class Gemm {

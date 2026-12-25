@@ -1492,8 +1492,12 @@ __global__ void k_lora_b(LowRankMul m, const float * __restrict__ ax) {
     m.y[j][(size_t) t * N + n] += m.s[j] * a;
 }
 
-void low_rank_mv(const LowRankMul & m, const float * x, float * ax, int nt, hipStream_t s) {
+void low_rank_ax(const LowRankMul & m, const float * x, float * ax, int nt, hipStream_t s) {
     k_lora_a<<<dim3((m.r0[m.n] + 1) / 2, nt), 256, 0, s>>>(m, x, ax);
+}
+
+void low_rank_mv(const LowRankMul & m, const float * x, float * ax, int nt, hipStream_t s) {
+    low_rank_ax(m, x, ax, nt, s);
     k_lora_b<<<dim3(m.g0[m.n], nt), 256, 0, s>>>(m, ax);
 }
 

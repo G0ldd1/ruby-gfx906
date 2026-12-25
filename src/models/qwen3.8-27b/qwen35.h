@@ -43,6 +43,7 @@ struct QwenOptions {
 };
 
 class Gemm;
+struct LowRankMul;
 
 bool qwen35_is_mat(const TensorInfo & t, bool qwen4);   // the tensors Qwen35 uploads as matrices (Weights::load is_mat)
 struct TsGroup;
@@ -309,6 +310,7 @@ private:
     std::map<std::string, std::shared_ptr<const LoraMat>> lora_;
     DevBuf lora_ax_[2];                    // A x of one step; [1]: the far card's
     void lora_load(const std::function<TensorSlice(const TensorInfo &)> & cut, const std::function<bool(const TensorInfo &)> & far);
+    bool lora_mul(std::initializer_list<std::pair<std::string, float *>> mo, int64_t K, LowRankMul & m) const;   // false: none has one
     void lora_add(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt);
     void mv0(const std::string & name, const float * x, int64_t K, float * out, int nt);   // mv without it
     int mv_split(const std::string & name, const float * x, int64_t K, float * out);   // split-K partials; returns their count

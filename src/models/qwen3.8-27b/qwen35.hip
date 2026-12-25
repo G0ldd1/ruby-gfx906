@@ -3204,9 +3204,9 @@ void Qwen35::lora_load(const std::function<TensorSlice(const TensorInfo &)> & cu
     if (split_) { DevScope d(dev_far_); lora_ax_[1].alloc((size_t) NMAX * 4 * rmax * 4); }
 }
 
-void Qwen35::lora_add(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt) {
-    if (lora_.empty()) return;
-    LowRankMul m{};
+bool Qwen35::lora_mul(std::initializer_list<std::pair<std::string, float *>> mo, int64_t K, LowRankMul & m) const {
+    m = {};
+    if (lora_.empty()) return false;
     m.K = (int) K;
     for (auto & p : mo) {
         const auto it = lora_.find(p.first);
@@ -3218,7 +3218,12 @@ void Qwen35::lora_add(std::initializer_list<std::pair<std::string, float *>> mo,
         m.r0[j + 1] = m.r0[j] + l.r;
         m.g0[j + 1] = m.g0[j] + (l.N + 255) / 256;
     }
-    if (!m.n) return;
+    return m.n > 0;
+}
+
+void Qwen35::lora_add(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt) {
+    LowRankMul m;
+    if (!lora_mul(mo, K, m)) return;
     if (nt > mv_cols_ && gemm_) { gemm_->low_rank(m, x, nt); return; }
     for (int t = 0; t < nt; t += NMAX) {
         LowRankMul c = m;
@@ -3568,6 +3573,36 @@ __global__ void k_ffn_pack8(const float4 *g, const float4 *u, block_q8_1 *dst, i
     q8_1_store8(v, dst, i);
 }
 
+// gate and up plus their LoRA (ax: A x of both), the SwiGLU, its fp32 (down's LoRA reads it) and its q8_1: one launch
+__global__ void k_lora_glu(LowRankMul m, const float * __restrict__ ax, float * __restrict__ h, block_q8_1 * __restrict__ q) {
+    const int t = blockIdx.y, N = m.N[0], n = blockIdx.x * 256 + threadIdx.x;
+    if (n >= N) return;   // N % 32 == 0: whole blocks
+    float v[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int r = m.r0[j + 1] - m.r0[j];
+        const float * y = ax + (size_t) t * m.r0[2] + m.r0[j];
+        const __half * B = (const __half *) m.B[j] + n;
+        float a = 0;
+#pragma unroll 8
+        for (int i = 0; i < r; ++i) a += __half2float(B[(size_t) i * N]) * y[i];
+        v[j] = m.y[j][(size_t) t * N + n] + m.s[j] * a;
+    }
+    const float x = (v[0] / (1.0f + expf(-v[0]))) * v[1];
+    h[(size_t) t * N + n] = x;
+    float amax = fabsf(x);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+    const float d = amax / 127.0f;
+    const int8_t c = amax == 0.0f ? 0 : roundf(x / d);
+    int sum = c;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+    block_q8_1 * b = q + (size_t) t * (N / QK8) + n / QK8;
+    b->qs[n % QK8] = c;
+    if (n % QK8 == 0) b->ds = make_half2(d, d * sum);
+}
+
 void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const char * down, float * out) {
     if (rs_ && !c_.moe) { ffn_dense_rs(il, nt, gate, up, down, out); return; }
     const int E = c_.n_embd;
@@ -3575,6 +3610,16 @@ void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const
     const DevMat & Wg = M(gn), & Wu = M(un);
     const int F = (int) Wu.L.N;
     if (!lora_.empty() && (lora_.count(gn) || lora_.count(un) || lora_.count(dn))) {   // a LoRA beside them: the plain steps, one formula for any nt
+        LowRankMul m;
+        if (nt <= mv_cols_ && nt <= NMAX && F % 32 == 0 && M(dn).quant() && lora_mul({{gn, fg_.as<float>()}, {un, fu_.as<float>()}}, E, m) && m.n == 2) {
+            mv0(gn, xn_.as<float>(), E, fg_.as<float>(), nt);
+            mv0(un, xn_.as<float>(), E, fu_.as<float>(), nt);
+            low_rank_ax(m, xn_.as<float>(), lora_ax_[far_].as<float>(), nt, st_);
+            k_lora_glu<<<dim3((F + 255) / 256, nt), 256, 0, st_>>>(m, lora_ax_[far_].as<float>(), fh_.as<float>(), (block_q8_1 *) q8_.p);
+            q8_src_ = fh_.as<float>();
+            mv(dn, fh_.as<float>(), F, out, nt);
+            return;
+        }
         mvm({{gn, fg_.as<float>()}, {un, fu_.as<float>()}}, xn_.as<float>(), E, nt);
         k_silu_mul<<<(nt * F + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fh_.as<float>(), nt * F);
         mv(dn, fh_.as<float>(), F, out, nt);
