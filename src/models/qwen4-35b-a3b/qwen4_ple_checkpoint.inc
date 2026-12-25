@@ -2,6 +2,7 @@
 // doesn't also need to save the host ping-pong selector.
 void Qwen35::prepare_checkpoint() {
     if (ts_fan()) { ts_run([](Qwen35 & r) { r.prepare_checkpoint(); }); return; }
+    px_canon(true);
     if (!pconv_.p || pcp_ == 0) return;
     const size_t bytes = pconv_.n / 2;
     hipStream_t s = split_ && c_.ple_layer < split_ ? far_st() : st_;   // layer split: pconv_ lives on the far card
@@ -13,6 +14,7 @@ void Qwen35::prepare_checkpoint() {
 // negative cache ID for each image row, while PLE hashes the model's image ID.
 void Qwen35::restore_checkpoint_prefix(const int32_t * tokens, int n) {
     if (ts_fan()) { ts_run([=](Qwen35 & r) { r.restore_checkpoint_prefix(tokens, n); }); return; }
+    px_canon(false);   // the checkpoint went (or goes) into the slot's own buffers
     if (!pconv_.p) return;
     pcp_ = 0;
     const int history = (int) ptok_.size();
