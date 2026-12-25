@@ -66,7 +66,7 @@ It stays off:
 
 The log prints `faster Qwen4 kernels on` with the settings it added. If the file matches but the MTP head or the free VRAM doesn't, it prints `faster Qwen4 kernels off` and why. In the other cases it prints neither.
 
-A setting you give yourself always wins, so `G9_R22_SEG=0` turns off only that one. `G9_FAST` sets `G9_R3_MOE=3`, `G9_R8_FUSE`, `G9_R9_VER`, `G9_R11_PACK` and `G9_R12_DOWN`, the three [R17 paths](#qwen4-r17-decode-paths) and all the [other decode paths](#qwen4-decode-paths) (R13, R19, R20, R22, R23). It leaves out `G9_R5_ROUTER`, `G9_R6_HC`, `G9_Q6_FUSE` and `G9_Q6_STATIC_PAIR`.
+A setting you give yourself always wins, so `G9_R22_SEG=0` turns off only that one. `G9_FAST` sets `G9_R3_MOE=3`, `G9_R8_FUSE`, `G9_R9_VER`, `G9_R11_PACK` and `G9_R12_DOWN`, the three [R17 paths](#qwen4-r17-decode-paths) and all the [other decode paths](#qwen4-decode-paths) (R13, R19, R20, R22, R23, R25), and on one card `G9_R27_HC` and `G9_Q6_EXACT`. It leaves out `G9_R5_ROUTER`, `G9_R6_HC`, `G9_Q6_FUSE` and `G9_Q6_STATIC_PAIR`.
 
 The settings below come from [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53) and [#58](https://github.com/G0ldd1/ruby-gfx906/pull/58). For every other model and layout they are off unless you set them. If you test one, restart the server and compare the reply hashes from [bench6.py](../bench/bench6.py) as well as the speed. The benchmark uses the second pass over six prompts and leaves out prompt processing.
 
@@ -79,8 +79,8 @@ The settings below come from [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53
 | `G9_R9_VER=1` | Changes the gate/up layout for 2–5 verification columns. |
 | `G9_R11_PACK=1` | Repacks supported K-quant experts at load. Packed experts take precedence over R3 and R9. |
 | `G9_R12_DOWN=1` | With `G9_R11_PACK=1`, stages the packed expert down projection for 2–5 columns. Other widths keep the existing path. |
-| `G9_R27_HC=1` | Opt-in stream-ordered inject mixer for 1 to 3 columns. |
-| `G9_Q6_EXACT=1` | With `G9_R11_PACK=1` on one card: fuses the experts of the all-Q6_K layers (32 to 39 of UD-Q5_K_XL) with the stock sum order and rounding, so the output does not change. |
+| `G9_R27_HC=1` | Stream-ordered inject mixer for 1 to 3 columns. On with `G9_FAST` on one card. |
+| `G9_Q6_EXACT=1` | With `G9_R11_PACK=1` on one card: fuses the experts of the all-Q6_K layers (32 to 39 of UD-Q5_K_XL) with the stock sum order and rounding, so the output does not change. On with `G9_FAST` on one card. |
 
 Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The older Q6_K fusion changed greedy output and remains disabled even with `G9_Q6_FUSE=1`. The [fixed-layout HIP launch](#q6_k-gate-and-up-projections) is a separate experiment.
 
@@ -266,7 +266,7 @@ See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
 
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
-| `G9_FAST_SPLIT` | 1 | A Qwen4 layer split (`G9_SPLIT`) uses the faster kernels of `G9_FAST` too, except the fused commit and the copied draft head. Same replies. One run each on two MI50s: Q4 writing 101.7 to 111.7 tok/s, with MTP 163.3 to 185.3; Q5 100 to 104. | `0`: as in 2.2.2. | default |
+| `G9_FAST_SPLIT` | 1 | A Qwen4 layer split (`G9_SPLIT`) uses the faster kernels of `G9_FAST` too, except the fused commit, the copied draft head, `G9_R25_ASM`, `G9_R27_HC` and `G9_Q6_EXACT`. Same replies. One run each on two MI50s: Q4 writing 101.7 to 111.7 tok/s, with MTP 163.3 to 185.3; Q5 100 to 104. | `0`: as in 2.2.2. | default |
 | `G9_SPLIT` | unset | Layer split: `far,home` or `far,home:K`. Card `far` holds layers 0 to K-1, card `home` the rest and the output head; without `K` Ruby picks it from the free memory of both cards. Replies are identical to one card. Qwen3.8 and Qwen4. | Two cards: a model or context that does not fit one, long prompts, several chats at once. Two 16 GB cards. | opt-in |
 | `G9_TSPLIT` | unset | Set `a,b` to split tensors over two cards for Qwen3.8-27B or [Muse Glimmer](muse-glimmer.md). Qwen4 refuses tensor split. Qwen3.8-27B supports up to four slots and no separate MTP head file. Excludes `G9_SPLIT` and `G9_RSPLIT`. | Faster single-chat decode on Qwen3.8-27B with two cards. | opt-in |
 | `G9_TSPLIT_CANCEL` | 1 | g9-server, Qwen3.8-27B with `G9_TSPLIT`: a prompt whose client left stops being read at the start of its next chunk, on both cards, and what was read is kept (`G9_READ_KEEP`). Same replies. `0`: it is read to its end, as in 2.2.2. | Clients that give up on long prompts. | default |

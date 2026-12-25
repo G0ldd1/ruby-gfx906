@@ -26,7 +26,7 @@ static int bad = 0, n = 0;
 static void ok(bool v, const char * what) { ++n; if (!v) { ++bad; printf("FAIL %s\n", what); } }
 static const char * const ALL[] = {"G9_R3_MOE", "G9_R5_ROUTER", "G9_R6_HC", "G9_R8_FUSE", "G9_R9_VER", "G9_R11_PACK",
     "G9_R12_DOWN", "G9_R13_ATTN", "G9_R13_GDN", "G9_R17_COMMIT", "G9_R17_KV", "G9_R17_ATTN", "G9_R17_HC", "G9_R19_CAP", "G9_R19_IC", "G9_R19_HEAD",
-    "G9_R20_ATTN", "G9_R20_GDN", "G9_R22_SEG", "G9_R23_QGRID", "G9_R23_TAIL4", "G9_MOE_DEV", "G9_Q6_FUSE", "G9_Q6_STATIC_PAIR"};
+    "G9_R20_ATTN", "G9_R20_GDN", "G9_R22_SEG", "G9_R23_QGRID", "G9_R23_TAIL4", "G9_R25_ASM", "G9_R27_HC", "G9_Q6_EXACT", "G9_MOE_DEV", "G9_Q6_FUSE", "G9_Q6_STATIC_PAIR"};
 static void clear() { for (auto v : ALL) unsetenv(v); }
 static std::string env(const char * v) { const char * x = getenv(v); return x ? x : "-"; }
 int main(int argc, char ** argv) {

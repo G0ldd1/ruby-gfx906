@@ -69,18 +69,22 @@ inline std::vector<FastSwitch> fast_switches() {
             {"G9_R13_ATTN", "1"}, {"G9_R13_GDN", "1"}, {"G9_R17_COMMIT", "1"}, {"G9_R17_KV", "1"}, {"G9_R17_ATTN", "1"},
             {"G9_R19_CAP", "1"}, {"G9_R19_IC", "1"}, {"G9_R19_HEAD", "1"}, {"G9_R20_ATTN", "1"}, {"G9_R20_GDN", "1"},
             {"G9_R22_SEG", "1"}, {"G9_R23_QGRID", "1"}, {"G9_R23_TAIL4", "1"},
+            // aberthondeleo's PRs 66, 69 and 76, one card, 25 Dec, same text: Q5 without drafts 118.2 -> 135.8 tok/s, Q4 138.4 -> 142.1, Q4 with drafts 196.0 -> 205.8
+            {"G9_R27_HC", "1"}, {"G9_R25_ASM", "1"}, {"G9_Q6_EXACT", "1"},
             {"G9_MOE_DEV", "1"}};   // prompts: expert rows grouped on the card, 24K tokens in one run each: Q5 1261 -> 1546, Q4 1292 -> 1488 tok/s, same text
 }
 
 // Call before the first kernel and before the weights are loaded: the switches are read once. Returns what was turned on.
 // Replicated engines are excluded before any environment change.
 inline std::string fast_apply(bool split = false) {   // split: G9_FAST_SPLIT
-    // left out there: the commit fuses states that are on two cards, the draft head is a second copy in VRAM
+    // left out there: the commit fuses states that are on two cards, the draft head is a second copy in VRAM; R25, R27 and Q6_EXACT were only checked on one card
     if (!fast_on()) return {};
     static std::string done;
     std::string on, kept;
     for (const FastSwitch & s : fast_switches()) {
-        if (split && (!strcmp(s.name, "G9_R17_COMMIT") || !strcmp(s.name, "G9_R19_HEAD"))) continue;
+        bool skip = false;
+        for (auto name : {"G9_R17_COMMIT", "G9_R19_HEAD", "G9_R25_ASM", "G9_R27_HC", "G9_Q6_EXACT"}) skip |= !strcmp(s.name, name);
+        if (split && skip) continue;
         if (!getenv(s.name)) { if (setenv(s.name, s.value, 0)) continue; on += std::string(" ") + s.name; done += std::string(" ") + s.name + " "; }
         else if (done.find(std::string(" ") + s.name + " ") == std::string::npos) kept += std::string(" ") + s.name + "=" + getenv(s.name);
     }
