@@ -30,4 +30,5 @@ inline hipError_t hipHostMalloc(void ** p, size_t, unsigned = 0) { *p = nullptr;
 inline hipError_t hipHostFree(void *) { return hipSuccess; }
 inline hipError_t hipMemcpyAsync(void *, const void *, size_t, hipMemcpyKind, hipStream_t = nullptr) { return hipErrorNotSupported; }
 inline hipError_t hipMemcpy(void *, const void *, size_t, hipMemcpyKind) { return hipErrorNotSupported; }
+inline hipError_t hipMemcpyWithStream(void *, const void *, size_t, hipMemcpyKind, hipStream_t) { return hipErrorNotSupported; }
 inline hipError_t hipStreamSynchronize(hipStream_t) { return hipErrorNotSupported; }
