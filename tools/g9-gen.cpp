@@ -308,6 +308,16 @@ int main(int argc, char ** argv) {
         else if (a == "--min-p") sp.min_p = std::stof(next());
         else if (a == "--seed") sp.seed = (uint32_t) std::stoul(next());
         else if (a == "--lookup") lookup = true;   // Glimmer, greedy: prompt-lookup drafts verified by forward_n (up to 24 columns)
+        else if (a == "--chat-template-file") {
+            const std::string p = next();
+            setenv("G9_CHAT_TEMPLATE_FILE", p.c_str(), 1);
+            unsetenv("G9_CHAT_TEMPLATE");
+        }
+        else if (a == "--chat-template") {
+            const std::string v = next();
+            setenv("G9_CHAT_TEMPLATE", v.c_str(), 1);
+            unsetenv("G9_CHAT_TEMPLATE_FILE");
+        }
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
     Text tx(argv[1]);

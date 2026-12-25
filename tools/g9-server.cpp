@@ -3086,6 +3086,7 @@ int main(int argc, char ** argv) {
                         "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
                         "                 [--draft-vocab N] [--mtp-gap G] [--edit-checkpoint] [--sys-checkpoint] [--chat-resume MB]\n"
                         "                 [--dflash-file F] [--dflash-n-max N]   (Muse Glimmer: DFlash-2 drafts)\n"
+                        "                 [--chat-template NAME|JINJA | --chat-template-file F] [--chat-template-kwargs JSON]\n"
                         "                 [--video-fps F] [--video-max-frames N] [--video-dir D]\n"
                         "                 [--embed EMB.gguf] [--rerank RERANK.gguf] [--embed-ctx N]\n"
                         "                 [--temp T] [--top-p P] [--top-k K] [--min-p P] [--presence-penalty P]\n"
@@ -3095,6 +3096,8 @@ int main(int argc, char ** argv) {
     }
     if (const char * e = getenv("G9_DFLASH")) dflash_path = e;
     std::string host = "127.0.0.1", alias, mtp_file, api_key, mmproj, video_dir;
+    std::string tmpl_kwargs_arg = getenv("G9_CHAT_TEMPLATE_KWARGS") ? getenv("G9_CHAT_TEMPLATE_KWARGS") : "";
+    json default_tmpl_kwargs = json::object();
     VideoOpts video_def;
     int port = 8080, n_ctx = 32768, mtp_d = -1, n_slots = 1, bmax = 4;   // mtp_d -1: not given (the head file's depth, else off); -2: auto
     int vocab_arg = -1, dfl_n_max = -1;
@@ -3154,8 +3157,30 @@ int main(int argc, char ** argv) {
         else if (a == "--video-fps") video_def.fps = std::stof(next());
         else if (a == "--video-max-frames") video_def.max_frames = std::max(1, std::stoi(next()));
         else if (a == "--video-dir") video_dir = next();
+        else if (a == "--chat-template-file") {
+            const std::string p = next();
+            try { (void) Text::resolve_chat_template(p, true); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
+            setenv("G9_CHAT_TEMPLATE_FILE", p.c_str(), 1);
+            unsetenv("G9_CHAT_TEMPLATE");
+        }
+        else if (a == "--chat-template") {
+            const std::string v = next();
+            try { (void) Text::resolve_chat_template(v, false); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
+            setenv("G9_CHAT_TEMPLATE", v.c_str(), 1);
+            unsetenv("G9_CHAT_TEMPLATE_FILE");
+        }
+        else if (a == "--chat-template-kwargs") tmpl_kwargs_arg = next();
         else if (rag.arg(a, next)) {}
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
+    }
+    if (!tmpl_kwargs_arg.empty()) {
+        try {
+            default_tmpl_kwargs = json::parse(tmpl_kwargs_arg);
+            if (!default_tmpl_kwargs.is_object()) throw std::invalid_argument("must be a JSON object");
+        } catch (const std::exception & e) {
+            fprintf(stderr, "g9-server: invalid --chat-template-kwargs / G9_CHAT_TEMPLATE_KWARGS: %s\n", e.what());
+            return 1;
+        }
     }
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
     // embedding / reranker models first: the chat model's fit check then sees the VRAM they hold
@@ -3632,11 +3657,25 @@ int main(int argc, char ** argv) {
         in.add_generation_prompt = true;
         in.use_jinja = true;
         in.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        // Apply server default chat_template_kwargs, then per-request chat_template_kwargs (e.g. terse, preserve_thinking,
+        // escape_special_tokens, suppress_tool_instructions). enable_thinking and reasoning_effort are handled below.
+        if (body.contains("chat_template_kwargs") && !body["chat_template_kwargs"].is_object())
+            throw std::invalid_argument("chat_template_kwargs must be a JSON object");
+        for (auto & [k, v] : default_tmpl_kwargs.items()) {
+            if (k != "enable_thinking" && k != "reasoning_effort") in.chat_template_kwargs[k] = v.dump();
+        }
+        if (body.contains("chat_template_kwargs")) {
+            for (auto & [k, v] : body["chat_template_kwargs"].items()) {
+                if (k != "enable_thinking" && k != "reasoning_effort") in.chat_template_kwargs[k] = v.dump();
+            }
+        }
         bool think = think_default, think_set = false;   // think_set: the request said (not the server default)
+        if (default_tmpl_kwargs.contains("enable_thinking")) think = default_tmpl_kwargs["enable_thinking"].get<bool>();
         if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("enable_thinking")) { think = body["chat_template_kwargs"]["enable_thinking"].get<bool>(); think_set = true; }
         if (body.contains("enable_thinking")) { think = body["enable_thinking"].get<bool>(); think_set = true; }
         in.enable_thinking = think;
         json re;
+        if (default_tmpl_kwargs.contains("reasoning_effort")) re = default_tmpl_kwargs["reasoning_effort"];
         if (body.contains("reasoning_effort")) re = body["reasoning_effort"];
         if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("reasoning_effort")) re = body["chat_template_kwargs"]["reasoning_effort"];
         if (ink_chat) {   // the Inkling template reads reasoning_effort (none .. max or 0 .. 0.99), not enable_thinking
