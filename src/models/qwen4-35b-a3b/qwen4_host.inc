@@ -609,6 +609,7 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
         else { Wr.L.N = std::min<int64_t>((mtp_vocab + 63) / 64 * 64, Wo.L.N); Wr.L.n_rg = (Wr.L.N + 63) / 64; }
         if (split_ || comm_ || o_.share || !r19_draft(Wr, q8_.p, mtplog_.as<float>(), r19_jmajor_, r19_source_, st_))
             mvq(Wr, mtplog_.as<float>());   // q8_ holds xn_ row 0 (k_hc_mix)
+        lora_add(q4_lm(f_), xn_.as<float>(), E, mtplog_.as<float>(), Wr.L.N, 1, (int) Wr.L.N);
         mtp_nlog_ = (int) Wr.L.N;
     } else mv(q4_lm(f_), xn_.as<float>(), E, mtplog_.as<float>(), 1);
     return mtplog_.as<float>();
@@ -621,7 +622,7 @@ bool Qwen35::q4_moe(int il, int nt) {
     static const bool on = !getenv("G9_MOE_FUSE") || atoi(getenv("G9_MOE_FUSE")) != 0;
     const QwenConfig & c = c_;
     const int E = c.n_embd, F = c.expert_ff, K = c.n_expert_used, NE = c.n_expert;
-    if (!on || c.gate_up_merged || K != 8 || F != 512 || E != Q4_E || nt > mv_cols_) return false;
+    if (!on || c.gate_up_merged || K != 8 || F != 512 || E != Q4_E || nt > mv_cols_ || lora_has_shexp(il)) return false;
     const DevMat & Wg = M(L(il, "ffn_gate_exps.weight")), & Wu = M(L(il, "ffn_up_exps.weight")), & Wd = M(L(il, "ffn_down_exps.weight"));
     const DevMat & Sg = M(L(il, "ffn_gate_shexp.weight")), & Su = M(L(il, "ffn_up_shexp.weight")), & Sd = M(L(il, "ffn_down_shexp.weight"));
     const ggml_type tg = Wg.L.type, td = Wd.L.type;
@@ -812,5 +813,7 @@ float * Qwen35::q4_qkvz(int il) {
     const float * x = xn_.as<float>();
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, c.n_embd, 1, st_); q8_src_ = x; }
     mvq(*Wm, qkv_.as<float>());
+    lora_add(L(il, "attn_qkv.weight"), x, c.n_embd, qkv_.as<float>(), Wm->L.N, 1);
+    lora_add(L(il, "attn_gate.weight"), x, c.n_embd, qkv_.as<float>() + C, Wm->L.N, 1);
     return qkv_.as<float>() + C;
 }

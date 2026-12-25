@@ -15,6 +15,7 @@
 #include "config.h"
 #include "gguf_file.h"
 #include "model.h"
+#include "lora.h"
 #include "ckpt.h"
 #include "verify_batch.h"
 
@@ -38,6 +39,7 @@ struct QwenOptions {
     const class Qwen35 * share = nullptr;   // another Qwen35 of the same file on the same card: its weights, no second copy
     bool reader = false;    // with share: prefills slots lent to it (lend); no KV cache or host rows of its own
     std::string ple_path;   // qwen4exp: the GGUF holding per_layer_token_embd (default: G9_PLE, else the model's split siblings)
+    std::vector<LoraSpec> loras;   // optional runtime LoRA adapters (PEFT .safetensors or GGUF LoRA)
 };
 
 class Gemm;
@@ -279,6 +281,9 @@ private:
 
     const DevMat & M(const std::string & n) const;     // trunk weights, else the drafter file's
     const float * Vv(const std::string & n) const;
+    void lora_add(const std::string & name, const float * x, int64_t ldx, float * y, int64_t ldy, int nt, int n_limit = 0);
+    bool lora_has(const std::string & name) const { return lora_ && lora_->find(name) != nullptr; }
+    bool lora_has_shexp(int il) const { return lora_ && lora_->has_shexp(il); }
 
     const GGUFFile & f_;
     std::unique_ptr<GGUFFile> mf_;         // drafter file (QwenOptions::mtp_path)
@@ -286,6 +291,8 @@ private:
     QwenConfig c_;
     QwenOptions o_;
     Weights w_;
+    std::shared_ptr<LoraSet> lora_;        // shared read-only GPU LoRA weights (with OVERLAP reader)
+    std::unique_ptr<LoraScratch> lora_sc_; // per-instance LoRA scratch (on st_)
     const TensorInfo * emb_ = nullptr;
     float * clef_dst_ = nullptr;
     int clef_left_ = 0;

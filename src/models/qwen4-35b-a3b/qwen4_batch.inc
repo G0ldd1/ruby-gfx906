@@ -164,6 +164,8 @@ void Qwen35::q4_gdn_b(int il, const int * slots, int B) {
         const float * x = xn_.as<float>();
         if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, B, st_); q8_src_ = x; }
         mv_q8(*Wm, 0, q8_.p, E / QK8, qkv, Wm->L.N, B, st_);
+        lora_add(L(il, "attn_qkv.weight"), x, E, qkv, Wm->L.N, B);
+        lora_add(L(il, "attn_gate.weight"), x, E, qkv + C, Wm->L.N, B);
         qs = zs = Wm->L.N; zb = qkv + C;
     } else {
         mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkv, B);
