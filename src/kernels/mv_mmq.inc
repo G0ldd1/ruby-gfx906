@@ -255,11 +255,13 @@ template <> struct Mmqk<GGML_TYPE_Q6_K> {
 // IQ4_XS (136 bytes): d (half) @0, scales_h (u16) @2, scales_l[4] @4, qs[128] @8. Sub-block j (32 weights): qs bytes
 // 16j .. 16j + 15, low nibbles = weights 0 .. 15, high = 16 .. 31, each an index into kvalues_iq4nl; scale d (ls_j - 32),
 // ls_j = 4 bits of scales_l[j / 2] | 2 bits of scales_h << 4. Chunk c = sub-blocks 2c, 2c + 1. No mins.
-static __device__ __forceinline__ int iq4nl_lut(uint32_t ix) {   // 4 nibble indices (one a byte) -> 4 int8 values
-    const uint32_t s = ix & 0x07070707u, m = ((ix >> 3) & 0x01010101u) * 0xFFu;
-    const uint32_t lo = __builtin_amdgcn_perm(0xF6EADDCFu, 0xBFAD9881u, s);   // -127 -104 -83 -65 | -49 -35 -22 -10
-    const uint32_t hi = __builtin_amdgcn_perm(0x71594535u, 0x26190D01u, s);   //    1   13  25  38 |  53  69  89 113
-    return (int) ((lo & ~m) | (hi & m));
+// 3-perm hardware lookup (v_perm_b32): ignores high nibbles, no integer multiply.
+static __device__ __forceinline__ int iq4nl_lut(uint32_t q) {
+    const uint32_t sel = q & 0x07070707u;
+    const uint32_t lo = __builtin_amdgcn_perm(0xF6EADDCFu, 0xBFAD9881u, sel);   // -127 -104 -83 -65 | -49 -35 -22 -10
+    const uint32_t hi = __builtin_amdgcn_perm(0x71594535u, 0x26190D01u, sel);   //    1   13  25  38 |  53  69  89 113
+    const uint32_t fs = ((q >> 1) & 0x04040404u) | 0x03020100u;
+    return (int) __builtin_amdgcn_perm(hi, lo, fs);
 }
 template <> struct Mmqk<GGML_TYPE_IQ4_XS> {
     static constexpr bool ok = true;
@@ -273,10 +275,10 @@ template <> struct Mmqk<GGML_TYPE_IQ4_XS> {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t v = rd32_(w, B0 + 8 + 16 * j + 4 * i);
-                q[8 * k + i] = iq4nl_lut(v & 0x0F0F0F0Fu);
-                q[8 * k + 4 + i] = iq4nl_lut((v >> 4) & 0x0F0F0F0Fu);
+                q[8 * k + i] = iq4nl_lut(v);
+                q[8 * k + 4 + i] = iq4nl_lut(v >> 4);
             }
-            const int ls = (int) ((sl >> (8 * (j / 2) + 4 * (j % 2))) & 0xFu) | (int) (((sh >> (2 * j)) & 3u) << 4);
+            const int ls = (int) ((sl >> (4 * j)) & 0xFu) | (int) (((sh >> (2 * j)) & 3u) << 4);
             s[k] = d * (float) (ls - 32);
         }
         s[2] = s[3] = 0.0f;
@@ -288,6 +290,88 @@ template <> struct Mmqk<GGML_TYPE_IQ4_XS> {
 #pragma unroll
             for (int i = 0; i < 8; ++i) t = __builtin_amdgcn_sdot4(q[8 * ib + i], MQ(ib, i), t, false);
             acc = fmaf(s[ib] * (float) t, MD(ib), acc);
+        }
+    }
+};
+
+// Q3_K (110 bytes, G = 2): hmask[32] @0, qs[64] @32, scales[12] @96, d (half) @108. Signed weights q - 4 in int8 (-4..3),
+// 16 signed scales (sc - 32) per 16 weights: dot matches Q6_K (two 16-weight halves per q8_1 block, no min term).
+template <> struct Mmqk<GGML_TYPE_Q3_K> {
+    static constexpr bool ok = true;
+    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[4]) {
+        const float d = h2f_bits(rd16_(w, B0 + 108));
+        const uint32_t s0 = rd32_(w, B0 + 96), s1 = rd32_(w, B0 + 100), s2 = rd32_(w, B0 + 104);
+        const uint32_t km1 = 0x03030303u, km2 = 0x0F0F0F0Fu;
+        uint32_t aux[4];
+        aux[0] = (s0 & km2) | (((s2 >> 0) & km1) << 4);
+        aux[1] = (s1 & km2) | (((s2 >> 2) & km1) << 4);
+        aux[2] = ((s0 >> 4) & km2) | (((s2 >> 4) & km1) << 4);
+        aux[3] = ((s1 >> 4) & km2) | (((s2 >> 6) & km1) << 4);
+        const int n = c >> 1;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int ib = 2 * c + k, j4 = ib & 3, sh = 2 * j4;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t qsw = rd32_(w, B0 + 32 + 32 * n + 4 * i);
+                const uint32_t hmw = rd32_(w, B0 + 4 * i);
+                const uint32_t qu = ((qsw >> sh) & 0x03030303u) | (((hmw >> ib) & 0x01010101u) << 2);
+                q[8 * k + i] = (int) (((qu | 0x80808080u) - 0x04040404u) ^ 0x80808080u);
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int idx = 2 * ib + h;
+                const int sc = (int) ((aux[idx >> 2] >> (8 * (idx & 3))) & 0xFFu) - 32;
+                s[2 * k + h] = d * (float) sc;
+            }
+        }
+    }
+    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], YP yq, float & acc) {
+        Mmqk<GGML_TYPE_Q6_K>::dot(q, s, yq, acc);
+    }
+};
+
+// Q2_K (84 bytes, G = 1): scales[16] @0 (lo4 scale, hi4 min per 16 weights), qs[64] @16, dm (d, dmin) @80.
+// Per-16-weight mins need two 16-weight activation sums per q8_1 block (computed via sdot4 with 0x01010101).
+template <> struct Mmqk<GGML_TYPE_Q2_K> {
+    static constexpr bool ok = true;
+    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[8]) {
+        const uint32_t dm = rd32_(w, B0 + 80);
+        const float d = h2f_bits(dm & 0xFFFFu), dmin = h2f_bits(dm >> 16);
+        const int n = c >> 1;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int ib = 2 * c + k, j4 = ib & 3, sh = 2 * j4;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                q[8 * k + i] = (int) ((rd32_(w, B0 + 16 + 32 * n + 4 * i) >> sh) & 0x03030303u);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint32_t sc = rd8_(w, B0 + 2 * ib + h);
+                s[2 * k + h] = d * (float) (sc & 0xFu);
+                s[4 + 2 * k + h] = dmin * (float) (sc >> 4);
+            }
+        }
+    }
+    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[8], YP yq, float & acc) {
+#pragma unroll
+        for (int ib = 0; ib < 2; ++ib) {
+            int ta = 0, tb = 0, sa = 0, sb = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int yv = MQ(ib, i);
+                ta = __builtin_amdgcn_sdot4(q[8 * ib + i], yv, ta, false);
+                sa = __builtin_amdgcn_sdot4(0x01010101, yv, sa, false);
+            }
+#pragma unroll
+            for (int i = 4; i < 8; ++i) {
+                const int yv = MQ(ib, i);
+                tb = __builtin_amdgcn_sdot4(q[8 * ib + i], yv, tb, false);
+                sb = __builtin_amdgcn_sdot4(0x01010101, yv, sb, false);
+            }
+            const float v = fmaf(s[2 * ib + 1], (float) tb, s[2 * ib] * (float) ta)
+                          - fmaf(s[4 + 2 * ib + 1], (float) sb, s[4 + 2 * ib] * (float) sa);
+            acc = fmaf(v, MD(ib), acc);
         }
     }
 };
@@ -386,6 +470,8 @@ static __device__ __forceinline__ void mmqk_load(const uint8_t * sb, int lane, u
 #undef G9_R11_MMQ
 
 // block b of a v4 superblock: decode its 4 chunks, dot each against the nr columns
+template <ggml_type T> constexpr int mmqk_ns = (T == GGML_TYPE_Q2_K ? 8 : 4);
+
 template <ggml_type T, int NC, int b, int TB = 1, bool R11 = false>
 static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, const CAS int * yb, int64_t yc, int nr, float (&acc)[NC],
         const uint32_t * lds) {
@@ -397,7 +483,7 @@ static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, 
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
         int q[16];
-        float s[4];
+        float s[mmqk_ns<T>];
         if constexpr (R11) q4_r11_mmq_decode<T, b>(wv, c, q, s);
         else if constexpr (mmqk_lds<T> > 0) Mmqk<T>::decode(wv, b * BS - 4 * A, c, q, s, lds);
         else Mmqk<T>::decode(wv, b * BS - 4 * A, c, q, s);
@@ -422,6 +508,104 @@ static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, 
                 }
             }
     }
+}
+
+// Streamed IQ4_XS MMQ kernel: loads only 2 quads (8 words) per 64-weight chunk instead of all 34 words up front,
+// pipelining the next chunk's global loads across the current chunk's sdot4 loop. Cuts VGPRs below 64 (NC<=16) /
+// 84 (NC=32) for higher wave occupancy on gfx906 with zero spills. Bit-identical to k_mmqk_items<IQ4_XS>.
+template <int NC, int TB = 4, int WPE = (NC <= 16 ? 3 : 2)>
+__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(WPE))) k_mmqk_iq4xs(const uint8_t * __restrict__ W0,
+        size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
+        int N, int nsb, size_t rg_bytes) {
+    const int2 it = items[blockIdx.y];
+    const int e = it.x & 0xFFFF, nr = it.x >> 16, r0 = it.y;
+    if (nr == 0) return;
+    const int lane = threadIdx.x;
+    const uint8_t * base = W0 + (size_t) e * mat_bytes + (size_t) blockIdx.x * rg_bytes;
+    const CAS int * y0 = (const CAS int *) (y + (int64_t) r0 * ys);
+    const int64_t yc = ys * 9;
+    float acc[NC];
+#pragma unroll
+    for (int t = 0; t < NC; ++t) acc[t] = 0.0f;
+    // Prefetch first superblock's header quad + chunk 0 quads
+    u32x4 nq0 = ((const GAS u32x4 *) (base + 0 * 1024))[lane];
+    u32x4 nq1 = ((const GAS u32x4 *) (base + 1 * 1024))[lane];
+    u32x4 nq2 = ((const GAS u32x4 *) (base + 2 * 1024))[lane];
+    for (int j = 0; j < nsb; ++j) {
+        const uint8_t * sb = base + (size_t) j * 34 * 256;
+        const CAS int * yb = y0 + (int64_t) j * 8 * 9;
+        const float d = h2f_bits(nq0.x & 0xFFFFu);
+        const uint32_t sh = nq0.x >> 16, sl = nq0.y;
+        uint32_t c0 = nq0.z, c1 = nq0.w;
+        u32x4 curA = nq1, curB = nq2;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const uint32_t cw[8] = {c0, c1, curA.x, curA.y, curA.z, curA.w, curB.x, curB.y};
+            c0 = curB.z; c1 = curB.w;
+            // Issue next chunk's loads BEFORE decoding & dotting current chunk so memory latency hides behind sdot4
+            u32x4 nxA{}, nxB{};
+            if (c == 0) {
+                nxA = ((const GAS u32x4 *) (sb + 3 * 1024))[lane];
+                nxB = ((const GAS u32x4 *) (sb + 4 * 1024))[lane];
+            } else if (c == 1) {
+                nxA = ((const GAS u32x4 *) (sb + 5 * 1024))[lane];
+                nxB = ((const GAS u32x4 *) (sb + 6 * 1024))[lane];
+            } else if (c == 2) {
+                nxA = ((const GAS u32x4 *) (sb + 7 * 1024))[lane];
+                nxB.x = ((const GAS uint32_t *) (sb + 8 * 1024))[lane];
+                nxB.y = ((const GAS uint32_t *) (sb + 8 * 1024 + 256))[lane];
+            } else if (j + 1 < nsb) {
+                const uint8_t * nsb_p = base + (size_t) (j + 1) * 34 * 256;
+                nq0 = ((const GAS u32x4 *) (nsb_p + 0 * 1024))[lane];
+                nq1 = ((const GAS u32x4 *) (nsb_p + 1 * 1024))[lane];
+                nq2 = ((const GAS u32x4 *) (nsb_p + 2 * 1024))[lane];
+            }
+            int q[16];
+            float s[4];
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int jj = 2 * c + k;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t v = cw[4 * k + i];
+                    q[8 * k + i] = iq4nl_lut(v);
+                    q[8 * k + 4 + i] = iq4nl_lut(v >> 4);
+                }
+                const int ls = (int) ((sl >> (4 * jj)) & 0xFu) | (int) (((sh >> (2 * jj)) & 3u) << 4);
+                s[k] = d * (float) (ls - 32);
+            }
+            s[2] = s[3] = 0.0f;
+            const CAS int * yj = yb + 2 * c * 9;
+#pragma unroll
+            for (int cc = 0; cc < NC / 8; ++cc)
+                if (cc * 8 < nr) {
+                    if constexpr (TB == 1) {
+#pragma unroll
+                        for (int t = 0; t < 8; ++t) Mmqk<GGML_TYPE_IQ4_XS>::dot(q, s, yj + (int64_t) (cc * 8 + t) * yc, acc[cc * 8 + t]);
+                    } else {
+#pragma unroll
+                        for (int t0 = 0; t0 < 8; t0 += TB) {
+                            int yv[TB][18];
+#pragma unroll
+                            for (int u = 0; u < TB; ++u)
+#pragma unroll
+                                for (int i = 0; i < 18; ++i) yv[u][i] = yj[(int64_t) (cc * 8 + t0 + u) * yc + i];
+#pragma unroll
+                            for (int u = 0; u < TB; ++u) Mmqk<GGML_TYPE_IQ4_XS>::dot(q, s, (const int *) yv[u], acc[cc * 8 + t0 + u]);
+                        }
+                    }
+                }
+            curA = nxA; curB = nxB;
+        }
+    }
+    const int row = blockIdx.x * 64 + lane;
+    if (row >= N) return;
+    float * o = out + (int64_t) r0 * os + row;
+#pragma unroll
+    for (int c = 0; c < NC / 8; ++c)
+        if (c * 8 < nr)
+#pragma unroll
+            for (int t = 0; t < 8; ++t) o[(int64_t) (c * 8 + t) * os] = acc[c * 8 + t];
 }
 
 // items[blockIdx.y] = (e | nr << 16, r0); out row r0 + t (os floats apart), weight row blockIdx.x * 64 + lane

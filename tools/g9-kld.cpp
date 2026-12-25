@@ -22,10 +22,20 @@
 using namespace g9;
 
 int main(int argc, char ** argv) {
-    if (argc < 3) { fprintf(stderr, "usage: g9-kld MODEL.gguf BASE.kldbase [--chunks N]\n"); return 1; }
-    int max_chunks = 1 << 30;
+    if (argc < 3) { fprintf(stderr, "usage: g9-kld MODEL.gguf BASE.kldbase [--chunks N] [--prefill] [--kv f16|q8_0|tq4]\n"); return 1; }
+    int max_chunks = 1 << 30, kv_type = 0;
     bool pf = false;   // --prefill: every chunk through Qwen35::prefill (GEMM), all logits from it
-    for (int i = 3; i < argc; ++i) { if (!strcmp(argv[i], "--chunks")) max_chunks = atoi(argv[++i]); else if (!strcmp(argv[i], "--prefill")) pf = true; }
+    for (int i = 3; i < argc; ++i) {
+        if (!strcmp(argv[i], "--chunks")) max_chunks = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--prefill")) pf = true;
+        else if (!strcmp(argv[i], "--kv") && i + 1 < argc) {
+            const char * v = argv[++i];
+            if (!strcmp(v, "q8_0")) kv_type = 1;
+            else if (!strcmp(v, "tq4")) kv_type = 2;
+            else if (!strcmp(v, "f16")) kv_type = 0;
+            else { fprintf(stderr, "g9-kld: unknown --kv %s\n", v); return 1; }
+        }
+    }
     std::ifstream in(argv[2], std::ios::binary);
     char magic[9] = {0};
     in.read(magic, 8);
@@ -54,7 +64,7 @@ int main(int argc, char ** argv) {
         if (getenv("G9_FLINT_UB")) o.n_ubatch = atoi(getenv("G9_FLINT_UB"));
         fm.reset(new Flint(f, mc.flint, o));
     } else if (mc.arch == Arch::QWEN35) {
-        QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0;
+        QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0; o.kv_q8 = kv_type == 1; o.kv_type = kv_type;
         qm.reset(new Qwen35(f, mc.qwen, o));
     } else {
         InkOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true;   // --prefill: chunks of G9_INK_UB (1024) tokens through Inkling::forward

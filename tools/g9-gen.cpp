@@ -15,6 +15,7 @@
 #include "fit.h"
 #include "mtp_head.h"
 #include "spec_ctl.h"
+#include "suffix_ctl.h"
 #include "dfl_ctl.h"
 #include "vision.h"
 #include "chat.h"
@@ -268,7 +269,8 @@ int main(int argc, char ** argv) {
     std::string mtp_file, image, mmproj, dflash;
     int depth = 0, pp = 0, batch = 0;
     bool pipe = false;
-    bool kv_q8 = false, kv_host = false, pfile = false, lookup = false;
+    int kv_type = 0;
+    bool kv_host = false, pfile = false, lookup = false;
     int dfl_n_max = 15;
     SamplerParams sp;
     for (int i = 2; i < argc; ++i) {
@@ -292,7 +294,13 @@ int main(int argc, char ** argv) {
         else if (a == "--check-pf") check_pf_ = true;   // decode vs batched prefill logits (KLD), every prompt position
         else if (a == "--depth") depth = std::stoi(next());
         else if (a == "--pp") pp = std::stoi(next());   // bench: prefill of pp random tokens (warm-up + 2 timed runs), then exit
-        else if (a == "--kv") kv_q8 = next() == "q8_0";            // KV cache type: f16 (default) or q8_0   // bench: start at KV depth N (zero rows), tg at depth
+        else if (a == "--kv") {
+            const std::string v = next();
+            if (v == "f16") kv_type = 0;
+            else if (v == "q8_0") kv_type = 1;
+            else if (v == "tq4") kv_type = 2;
+            else { fprintf(stderr, "g9-gen: unknown --kv %s (expected f16, q8_0, or tq4)\n", v.c_str()); return 1; }
+        }            // KV cache type: f16 (default), q8_0, or tq4
         else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF; "none": no auto-pickup (mtp_head.h)            // forward_n / commit vs decode(), logits bit for bit
         else if (a == "--dflash") dflash = next();   // Qwen4, greedy: drafts from a DFlash2 GGUF (Muse Glimmer: as --dflash-file)
         else if (a == "--dflash-file") dflash = next();   // Muse Glimmer, greedy: DFlash-2 drafts (dflash-Muse-Glimmer-1.5-*.gguf)
@@ -481,7 +489,8 @@ int main(int argc, char ** argv) {
             return 1;
         }
         if ((int) toks.size() + n_gen > n_ctx) { fprintf(stderr, "prompt + n exceeds ctx %d\n", n_ctx); return 1; }
-        InkOptions io; io.n_ctx = n_ctx; io.kv_q8 = kv_q8;   // the prompt in chunks of G9_INK_UB (1024) tokens; 1: token by token
+        if (kv_type == 2) { fprintf(stderr, "g9-gen: Inkling supports f16 or q8_0 KV only (--kv tq4 -> q8_0)\n"); }
+        InkOptions io; io.n_ctx = n_ctx; io.kv_q8 = kv_type != 0;   // the prompt in chunks of G9_INK_UB (1024) tokens; 1: token by token
         if (getenv("G9_INK_UB")) io.n_ubatch = atoi(getenv("G9_INK_UB"));
         if (check_pf_) io.all_logits = true;
         try {
@@ -581,9 +590,9 @@ int main(int argc, char ** argv) {
                 if (const char * x = getenv(v); x && *x) throw std::runtime_error(std::string("G9_LAYERS and ") + v + " exclude each other");
         }
         if (!sl || !*sl)   // a slice is smaller than the whole model fit_qwen sizes
-            fit_qwen_ctx(f, mc.qwen, mtp_d > 0, kv_q8, 0, mtp_file, n_ctx, true, batch > 0 ? batch : 1, argv[1]);
+            fit_qwen_ctx(f, mc.qwen, mtp_d > 0, kv_type, 0, mtp_file, n_ctx, true, batch > 0 ? batch : 1, argv[1]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
-    QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8;
+    QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_type == 1; o.kv_type = kv_type;
     o.fit_draft_vocab = ms.vocab;
     if (batch > 0) o.n_slots = batch;
     o.dflash_path = dflash;
@@ -716,6 +725,7 @@ int main(int argc, char ** argv) {
         std::vector<float> row(V), all((size_t) toks.size() * V);
         for (int32_t t : toks) { m.decode(t); m.logits_to_host(row.data()); la.push_back(row); }
         m.reset();
+        if (depth > 0) m.bench_depth(depth);
         m.prefill(toks.data(), (int) toks.size(), false, all.data());
         return check_pf(la, all, V);
     }
@@ -730,6 +740,7 @@ int main(int argc, char ** argv) {
             printf("decode logits: %zu rows, hash %016llx\n", la.size(), (unsigned long long) h);
         }
         m.reset();
+        if (depth > 0) m.bench_depth(depth);
         size_t s = 0; int it = 0, bad = 0, cols = 0; double md = 0;
         while (s < toks.size()) {
             const int n = (int) std::min<size_t>(NM - it % (NM - 1), toks.size() - s);   // 8, 7, .. 2, 8, ..
@@ -847,7 +858,12 @@ int main(int argc, char ** argv) {
         ctl.init(mtp_d, mc.qwen.qwen4 && ms.spec, ms.vocab);
         ctl.toks(toks.begin(), toks.end()); ctl.tok(y);
         std::vector<int32_t> hs;   // prompt + output, the pending token last (the lookup's history)
-        if (ctl.ngk > 0) { hs.assign(toks.begin(), toks.end()); hs.push_back(y); }
+        const bool sfx_on = (!getenv("G9_SUFFIX") || atoi(getenv("G9_SUFFIX")) != 0) && ctl.ngk == 0 && mc.qwen.qwen4;
+        const int sfx_min = getenv("G9_SUFFIX_MIN") ? std::max(3, atoi(getenv("G9_SUFFIX_MIN"))) : 4;
+        SuffixIndex sfx;
+        LookupCtl lkc;
+        long n_sfx = 0, n_sfx_dr = 0, n_sfx_acc = 0;
+        if (ctl.ngk > 0 || sfx_on) { hs.assign(toks.begin(), toks.end()); hs.push_back(y); }
         // G9_MTP_PROF=1: GPU time a cycle by phase (events; every phase ends in its top-k's stream sync):
         // draft body, draft lm_head, draft top-k, verify body, verify lm_head, verify top-k, commit + host
         const bool prof = getenv("G9_MTP_PROF") != nullptr;
@@ -884,9 +900,26 @@ int main(int argc, char ** argv) {
             if (m.n_past() + mtp_d + 1 > n_ctx) break;
             const int np = (int) pt.size();
             int ng = ctl.lookup([&](int i) { return hs[i]; }, (int) hs.size(), nd.data(), NL);
+            int sfx_lb = -1, sfx_c = 0;
+            const auto st0 = clk::now();
+            if (sfx_on && ng == 0 && hs.size() > 3) {
+                const size_t cur_n = hs.size() - 1;
+                sfx.sync(hs.data(), cur_n);
+                auto hfn = [&](int i) { return hs[i]; };
+                SuffixIndex::Match sm = sfx.find(hs.data(), cur_n, hfn, (int) hs.size(), nd.data(), NM - 1, sfx_min, lookup_img_stop(), true);
+                if (sm.len > 0 && sm.len < LookupCtl::MIN) {
+                    if (sm.hits < 2 || sm.top_votes * 4 < sm.hits * 3) sm = {};
+                    else sm.c = std::min(sm.c, sm.len);
+                }
+                if (sm.len > 0 && sm.c > 0 && m.n_past() + sm.c + 1 <= n_ctx) {
+                    sfx_lb = LookupCtl::bucket(sm.len);
+                    sfx_c = sm.c;
+                }
+            }
             if (ng > 0 && m.n_past() + ng + 1 > n_ctx) ng = 0;
             const bool d0 = ng == 0 || ctl.mtp_first();   // the MTP head drafts token 0 (else it only takes the pairs)
             m.mtp_vocab = ctl.draft_vocab();
+            m.ple_prefetch_tok(y);
             pbeg();
             const float * lgd = m.mtp(ph, pt.data(), np, m.n_past() - np + 1, d0);
             pmid();
@@ -894,6 +927,9 @@ int main(int argc, char ** argv) {
             pend(0);
             const int32_t md0 = d0 ? d[0] : -1;
             ng = ctl.take(ng, nd.data(), md0);
+            bool took_sfx = false;
+            if (ng == 0 && sfx_lb >= 0 && nd[0] == md0 && lkc.pick(sfx_lb)) { ng = sfx_c; took_sfx = true; }
+            else if (sfx_lb >= 0 && nd[0] != md0) sfx_lb = -1;
             if (ng > 0) std::copy(nd.begin(), nd.begin() + ng, d.begin());
             int dd = ng > 0 ? ng : 1;   // drafts this cycle
             for (int k = 1; ng == 0 && k < ctl.mtp_depth() && more; ++k) {
@@ -946,12 +982,16 @@ int main(int argc, char ** argv) {
                 if (a < dd) ++partial; else ++full;
             }
             m.commit(a + 1);
-            ctl.seen(md0, md0 >= 0 && md0 == ys[0], ng, a);
+            ctl.seen(md0, md0 >= 0 && md0 == ys[0], took_sfx ? 0 : ng, a);
+            if (sfx_lb >= 0) {
+                lkc.seen(sfx_lb, took_sfx, a + 1, std::chrono::duration<double, std::milli>(clk::now() - st0).count());
+                if (took_sfx) { ++n_sfx; n_sfx_dr += ng; n_sfx_acc += a; }
+            }
             ++cycles; acc_tot += a; ++hist[std::min(a, NM - 1)];
             for (int k = 0; k < a && !done; ++k) emit(d[k]);
             y = ys[a];
             if (!done) emit(y);
-            if (ctl.ngk > 0) { for (int k = 0; k < a; ++k) hs.push_back(d[k]); hs.push_back(y); }
+            if (ctl.ngk > 0 || sfx_on) { for (int k = 0; k < a; ++k) hs.push_back(d[k]); hs.push_back(y); }
             for (int k = 0; k < a; ++k) ctl.tok(d[k]);
             ctl.tok(y);
             ph = m.h_n(0);
@@ -968,6 +1008,9 @@ int main(int argc, char ** argv) {
         if (ctl.adapt || ctl.ngk > 0)
             fprintf(stderr, "spec: depth 2 in %ld of %ld cycles (adapt %d), draft vocab %d in %ld; lookup (k >= %d) %ld cycles, %ld drafts, %ld accepted (%.1f %%)\n",
                     ctl.n_d2, ctl.n_cyc, (int) ctl.adapt, ctl.vfix > 0 ? ctl.vfix : ctl.vcut, ctl.n_vcut, ctl.ngk, ctl.n_ng, ctl.n_ng_dr, ctl.n_ng_acc, 100.0 * ctl.n_ng_acc / std::max(1L, ctl.n_ng_dr));
+        if (n_sfx > 0)
+            fprintf(stderr, "suffix (min %d): %ld cycles, %ld drafts, %ld accepted (%.1f %%)\n",
+                    sfx_min, n_sfx, n_sfx_dr, n_sfx_acc, 100.0 * n_sfx_acc / std::max(1L, n_sfx_dr));
         if (gap > 0) fprintf(stderr, "adaptive depth (gap %.2f): %.2f drafts a cycle\n", gap, (double) dsum / std::max(1, cycles));
         if (hash_verify)
             fprintf(stderr, "mtp verification: cycles=%d rows=%d width=%d cancelled=%d partial=%d full=%d hash=%016llx\n",

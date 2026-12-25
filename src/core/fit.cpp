@@ -41,13 +41,13 @@ static size_t mat_bytes(const TensorInfo & t) {
     return ((b + 255) & ~(size_t) 255) + 256;
 }
 
-FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path) {
-    return fit_qwen_part(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path, 0, c.n_layer, true, -1);
+FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv_type, int ckpt_per_slot, const std::string & mtp_path) {
+    return fit_qwen_part(f, c, load_mtp, kv_type, ckpt_per_slot, mtp_path, 0, c.n_layer, true, -1);
 }
 
-FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
+FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv_type, int ckpt_per_slot, const std::string & mtp_path,
                       int lo, int hi, bool head, int dev) {
-    FitPlan p = fit_qwen_est(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path, lo, hi, head);
+    FitPlan p = fit_qwen_est(f, c, load_mtp, kv_type, ckpt_per_slot, mtp_path, lo, hi, head);
     int prev = -1;
     if (dev >= 0) { G9_CK(hipGetDevice(&prev)); G9_CK(hipSetDevice(dev)); }
     p.free = device_free_bytes();
@@ -56,7 +56,7 @@ FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, b
     return p;
 }
 
-FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
+FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv_type, int ckpt_per_slot, const std::string & mtp_path,
                      int lo, int hi, bool head, const GGUFFile * opened_head) {
     FitPlan p;
     // weights: the same tensors and layouts as Weights::load in the Qwen35 constructor (layer split: blk.<lo..hi-1> here,
@@ -82,7 +82,14 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bo
         for (auto & t : m.tensors()) if (t.name.rfind(pre, 0) == 0) p.weights += mat_bytes(t);
         n_attn += 1;
     }
-    const size_t rb = kv_q8 ? 16 + c.head_dim : 2 * c.head_dim;
+    if (kv_type == 0) {
+        if (const char * ke = getenv("G9_KV"); ke) {
+            if (!strcmp(ke, "tq4")) kv_type = 2;
+            else if (!strcmp(ke, "q8_0")) kv_type = 1;
+        }
+    }
+    const bool kv_quant = kv_type != 0;
+    const size_t rb = kv_type == 2 ? (size_t) (8 + c.head_dim / 2) : (kv_type == 1 ? (size_t) (16 + c.head_dim) : (size_t) (2 * c.head_dim));
     p.per_token = (size_t) n_attn * 2 * c.n_head_kv * rb;
     p.per_token_all = (size_t) c.n_head * 4;
     size_t host_slot = 0;
@@ -93,7 +100,10 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bo
         const size_t QG = getenv("G9_QSA_QG") ? std::max(5, atoi(getenv("G9_QSA_QG"))) : 64;
         const size_t S = getenv("G9_KV_SLOTS") ? std::max(4096, atoi(getenv("G9_KV_SLOTS"))) : 8192;
         p.per_token += (size_t) n_attn * DI * 2 / P + QG * 4 / P + (host ? 8 / P : (size_t) n_attn * DI * 2);
-        p.fixed += std::max((size_t) 65 * QG * c.n_head * (c.head_dim + 2) * 4, (size_t) (kv_q8 || host ? 0 : 512) * c.n_head * 2310 * 4);   // attention partials / the prompt kernels (qwen4_qsread.inc)
+        const size_t rd_q8 = (!getenv("G9_QSA_RD_Q8") || atoi(getenv("G9_QSA_RD_Q8")) != 0) ? (getenv("G9_QSA_RD") ? (size_t) std::max(0, atoi(getenv("G9_QSA_RD"))) : 256) : 0;
+        const size_t AG = host ? (kv_quant ? (rd_q8 ? QG : 0) : QG) : (kv_quant ? (rd_q8 ? std::max(rd_q8, QG) : 0) : (getenv("G9_QSA_RD") ? (size_t) std::max(0, atoi(getenv("G9_QSA_RD"))) : 512));
+        p.fixed += std::max((size_t) 65 * QG * c.n_head * (c.head_dim + 2) * 4, AG * c.n_head * 2310 * 4);   // attention partials / the prompt kernels (qwen4_qsread.inc)
+        if (kv_quant && AG > 0) p.fixed += AG * c.n_head * 288;   // qq8_ scratch for k_qs_e2_{q8,tq4} (sdot4)
         if (host) {
             p.per_token -= (size_t) n_attn * 2 * c.n_head_kv * rb;   // K / V rows in host RAM
             host_slot = (size_t) n_attn * ((2 * H + P * S) * 2 * c.n_head_kv * rb + 2 * H * DI * 2);   // ring + cache, raw-key ring (a slot)
@@ -119,7 +129,7 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bo
 }
 
 size_t fit_extra = 0;
-int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
+int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv_type, int ckpt_per_slot, const std::string & mtp_path,
                  int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {
     const char * sp = getenv("G9_SPLIT");
     const char * ts = getenv("G9_TSPLIT");
@@ -132,7 +142,7 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
 
         // Both ranks hold every slot. Use the loader's head counts for KV, GDN and scratch.
         // The QSA indexer keys and scores depend on idx_dim/pool, not the KV head count.
-        auto p = fit_qwen_est(f, rs_config(c), load_mtp, kv_q8, ckpt_per_slot, mtp_path, 0, c.n_layer, true);
+        auto p = fit_qwen_est(f, rs_config(c), load_mtp, kv_type, ckpt_per_slot, mtp_path, 0, c.n_layer, true);
         p.weights += fit_extra;
         // Retain conservative whole weights except for known cuts. Never deduct an unloaded head.
         for (const auto & t : f.tensors()) {
@@ -160,7 +170,7 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
         return fit_ctx(p, n_ctx, ctx_given, n_slots, model_path);
     }
     if (!sp || !*sp || (ts && *ts)) {
-        auto p = fit_qwen(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path);
+        auto p = fit_qwen(f, c, load_mtp, kv_type, ckpt_per_slot, mtp_path);
         p.weights += fit_extra;
         return fit_ctx(p, n_ctx, ctx_given, n_slots, model_path);
     }
@@ -177,8 +187,8 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
         throw std::runtime_error("--dflash (the DFlash2 drafter) runs on one card or with the row split G9_RSPLIT, not with the layer split G9_SPLIT");
     const int k_lo = std::max(1, c.qwen4 ? c.ple_layer + 1 : 1), k_hi = c.n_layer - 1;
     auto plans = [&](int kk) {
-        return std::make_pair(fit_qwen_part(f, c, load_mtp, kv_q8, 0, mtp_path, 0, kk, false, a),
-                              fit_qwen_part(f, c, load_mtp, kv_q8, 0, mtp_path, kk, c.n_layer, true, b));
+        return std::make_pair(fit_qwen_part(f, c, load_mtp, kv_type, 0, mtp_path, 0, kk, false, a),
+                              fit_qwen_part(f, c, load_mtp, kv_type, 0, mtp_path, kk, c.n_layer, true, b));
     };
     if (n < 3) {
         int best = -1, best_ctx = -1;

@@ -103,6 +103,7 @@ void GGUFFile::open(const std::string & path) {
         p.replace(at, 5, std::to_string(100000 + k).substr(1));
         if (parts && access(p.c_str(), F_OK) != 0) { gone.push_back(p); continue; }
         Extra e;
+        e.path = p;
         gguf_init_params ip2 = {/*no_alloc*/ true, &e.meta};
         e.g = gguf_init_from_file(p.c_str(), ip2);
         if (!e.g) throw std::runtime_error("gguf: cannot read " + p + " (file " + std::to_string(k) + " of " + std::to_string(ns) + ")");
