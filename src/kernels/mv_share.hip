@@ -233,10 +233,9 @@ static void launch(const V4Layout & L, const void * W, const int2 * it, int n, c
 
 template <ggml_type T, bool R11>
 static bool pick(int nc, const V4Layout & L, const void * W, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
-    if (nc == 8) launch<T, 8, R11>(L, W, it, n, y, ys, out, os, s);
-    else if (nc == 16) launch<T, 16, R11>(L, W, it, n, y, ys, out, os, s);
-    else return false;
-    return true;
+    if (nc == 16) { launch<T, 16, R11>(L, W, it, n, y, ys, out, os, s); return true; }
+    if constexpr (T != GGML_TYPE_Q6_K) if (nc == 8) { launch<T, 8, R11>(L, W, it, n, y, ys, out, os, s); return true; }   // Q6_K at 8 rows: no faster
+    return false;
 }
 
 } // namespace share

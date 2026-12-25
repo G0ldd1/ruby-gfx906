@@ -84,8 +84,10 @@ k_r23_tail4(const uint8_t * __restrict__ W, const int2 * __restrict__ items,
 
 template <ggml_type T, int K>
 static void launch(const uint8_t * W, const int * items, int n, const void * y, float * out, hipStream_t stream) {
-    static const V4Layout L = [] { V4Layout l = v4_layout(T, K, rows<K>); l.r11 = true; return l; }();   // match() checked it
-    if (mv_mmqk_share(L, W, 16, items, n, y, K / 32, out, rows<K>, stream)) return;   // G9_MMQK_SHARE
+    if constexpr (T == GGML_TYPE_Q4_K || (T == GGML_TYPE_Q6_K && K == 2048)) {   // G9_MMQK_SHARE: Q5_K and the 512-column Q6_K measured no faster there
+        static const V4Layout L = [] { V4Layout l = v4_layout(T, K, rows<K>); l.r11 = true; return l; }();   // match() checked it
+        if (mv_mmqk_share(L, W, 16, items, n, y, K / 32, out, rows<K>, stream)) return;
+    }
     for (int i = 0; i < n; i += 65535) {
         const dim3 grid(rows<K> / 64, (unsigned) std::min(65535, n - i));
         k_r23_tail4<T, K><<<grid, 64, 0, stream>>>(W, (const int2 *) items + i, (const int *) y, out);
