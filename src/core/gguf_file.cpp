@@ -255,6 +255,18 @@ const TensorInfo * GGUFFile::find(const std::string & name) const {
     return it == idx_.end() ? nullptr : &tensors_[it->second];
 }
 
+void GGUFFile::replace(const std::string & name, ggml_type type, std::vector<uint8_t> && bytes) {
+    auto it = idx_.find(name);
+    if (it == idx_.end()) throw std::runtime_error("gguf: no tensor " + name);
+    TensorInfo & t = tensors_[it->second];
+    if (bytes.size() != ggml_row_size(type, t.ne[0]) * (size_t) t.nrows()) throw std::runtime_error("gguf: wrong size for " + name);
+    std::vector<uint8_t> & v = own_[name];
+    v = std::move(bytes);
+    t.type = type;
+    t.nbytes = v.size();
+    t.own = v.data();
+}
+
 const TensorInfo & GGUFFile::at(const std::string & name) const {
     const TensorInfo * t = find(name);
     if (!t) {

@@ -1,0 +1,121 @@
+#include "adapter.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <stdexcept>
+#include <vector>
+
+namespace g9 {
+
+static std::vector<float> to_f32(const GGUFFile & f, const TensorInfo & t) {
+    const int64_t n = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
+    std::vector<float> v((size_t) n);
+    if (t.type == GGML_TYPE_F32) memcpy(v.data(), f.data(t), (size_t) n * 4);
+    else {
+        const auto * tr = ggml_get_type_traits(t.type);
+        if (!tr->to_float) throw std::runtime_error("adapter: cannot read " + t.name);
+        tr->to_float(f.data(t), v.data(), n);
+    }
+    return v;
+}
+
+AdapterInfo apply_adapter(GGUFFile & f, const std::string & path, float scale, int64_t max_grow) {
+    GGUFFile a;
+    a.open(path);
+    if (a.get_str("general.type") != "adapter" || a.get_str("adapter.type") != "lora")
+        throw std::runtime_error("adapter: " + path + " is not a LoRA adapter");
+    if (a.arch() != f.arch()) throw std::runtime_error("adapter: " + path + " is for " + a.arch() + ", the model is " + f.arch());
+    if (!std::isfinite(scale)) throw std::runtime_error("adapter: bad scale");
+    AdapterInfo in;
+    in.path = path;
+    in.name = a.get_str("general.name", path);
+    const double alpha = a.get_f("adapter.lora.alpha", 0);
+
+    struct Pair { const TensorInfo * A = nullptr, * B = nullptr, * W = nullptr; ggml_type type; size_t bytes; };
+    std::map<std::string, Pair> ps;
+    for (auto & t : a.tensors()) {
+        const size_t n = t.name.size();
+        const std::string end = n > 7 ? t.name.substr(n - 7) : "";
+        if (end == ".lora_a") ps[t.name.substr(0, n - 7)].A = &t;
+        else if (end == ".lora_b") ps[t.name.substr(0, n - 7)].B = &t;
+        else throw std::runtime_error("adapter: " + t.name + " is neither lora_a nor lora_b");
+    }
+    if (ps.empty()) throw std::runtime_error("adapter: " + path + " has no matrices");
+    for (auto & [name, p] : ps) {   // all checks before the first change
+        if (!p.A || !p.B) throw std::runtime_error("adapter: half of " + name + " is missing");
+        p.W = f.find(name);
+        if (!p.W) throw std::runtime_error("adapter: the model has no " + name);
+        const TensorInfo & W = *p.W;
+        const int64_t r = p.A->ne[1];
+        if (W.ne[2] * W.ne[3] != 1 || p.A->ne[0] != W.ne[0] || p.B->ne[1] != W.ne[1] || p.B->ne[0] != r || r < 1 ||
+            p.A->ne[2] * p.A->ne[3] != 1 || p.B->ne[2] * p.B->ne[3] != 1)
+            throw std::runtime_error("adapter: " + name + " has another shape than the model's");
+        const bool keep = W.type == GGML_TYPE_Q8_0 || W.type == GGML_TYPE_F16 || W.type == GGML_TYPE_BF16 || W.type == GGML_TYPE_F32;
+        if (!keep && W.ne[0] % 32) throw std::runtime_error("adapter: " + name + " cannot be stored as Q8_0");
+        p.type = keep ? W.type : GGML_TYPE_Q8_0;
+        p.bytes = ggml_row_size(p.type, W.ne[0]) * (size_t) W.ne[1];
+        in.grown += (int64_t) p.bytes - (int64_t) W.nbytes;
+        in.rank = std::max(in.rank, (int) r);
+    }
+    if (in.grown > max_grow)
+        throw std::runtime_error("adapter: " + path + " would make the model " + std::to_string(in.grown / 1000000) + " MB larger: use a model file with the adapter merged in");
+
+    double d2 = 0, w2 = 0;
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> done;
+    for (auto & [name, p] : ps) {
+        const std::vector<float> A = to_f32(a, *p.A), B = to_f32(a, *p.B);
+        const TensorInfo & W = *p.W;
+        const int64_t K = W.ne[0], N = W.ne[1], r = p.A->ne[1];
+        const float s = scale * (alpha != 0 ? (float) (alpha / (double) r) : 1.0f);
+        const auto * tr = ggml_get_type_traits(W.type);
+        if (W.type != GGML_TYPE_F32 && !tr->to_float) throw std::runtime_error("adapter: cannot read " + name);
+        const uint8_t * src = f.data(W);
+        const size_t rb = W.row_bytes(), ob = ggml_row_size(p.type, K);
+        std::vector<uint8_t> out(p.bytes);
+        ggml_quantize_init(p.type);
+        double dd = 0, ww = 0;
+#pragma omp parallel for reduction(+ : dd, ww) schedule(static)
+        for (int64_t n = 0; n < N; ++n) {
+            std::vector<float> w((size_t) K), d((size_t) K, 0.0f);
+            if (W.type == GGML_TYPE_F32) memcpy(w.data(), src + (size_t) n * rb, (size_t) K * 4);
+            else tr->to_float(src + (size_t) n * rb, w.data(), K);
+            for (int64_t j = 0; j < r; ++j) {
+                const float b = s * B[(size_t) (n * r + j)], * aj = A.data() + j * K;
+                for (int64_t k = 0; k < K; ++k) d[(size_t) k] += b * aj[k];
+            }
+            for (int64_t k = 0; k < K; ++k) {
+                ww += (double) w[(size_t) k] * w[(size_t) k];
+                dd += (double) d[(size_t) k] * d[(size_t) k];
+                w[(size_t) k] += d[(size_t) k];
+            }
+            ggml_quantize_chunk(p.type, w.data(), out.data() + (size_t) n * ob, 0, 1, K, nullptr);
+        }
+        if (!std::isfinite(dd)) throw std::runtime_error("adapter: " + name + " has a value that is not finite");
+        d2 += dd, w2 += ww;
+        done.emplace_back(name, std::move(out));
+    }
+    for (auto & [name, v] : done) f.replace(name, ps[name].type, std::move(v));
+    in.matrices = (int) done.size();
+    in.rel = w2 > 0 ? std::sqrt(d2 / w2) : 0;
+    return in;
+}
+
+bool adapter_from_env(GGUFFile & f) {
+    const char * p = getenv("G9_ADAPTER"), * s = getenv("G9_ADAPTER_SCALE");
+    if (!p || !*p || !strcmp(p, "off")) return false;
+    float scale = 1;
+    if (s && *s) {
+        char * end = nullptr;
+        scale = strtof(s, &end);
+        if (end == s || *end) throw std::runtime_error("adapter: bad G9_ADAPTER_SCALE");
+    }
+    const AdapterInfo a = apply_adapter(f, p, scale);
+    fprintf(stderr, "adapter: %s (%s): %d matrices, rank %d, changes them by %.2f %%%s\n", a.name.c_str(), p, a.matrices, a.rank, 100 * a.rel,
+            a.grown > 0 ? (", " + std::to_string(a.grown / 1000000) + " MB more weights").c_str() : "");
+    return true;
+}
+
+} // namespace g9

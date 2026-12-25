@@ -5,6 +5,7 @@
 // We run the same chunks (state reset per chunk, BOS rule as perplexity) one token at a time and report llama.cpp's
 // statistics: mean KLD (+- err), median/p99/max, same-top-p, PPL of both, RMS of delta p.
 #include "gguf_file.h"
+#include "adapter.h"
 #include "config.h"
 #include "qwen35.h"
 #include "inkling.h"
@@ -44,6 +45,7 @@ int main(int argc, char ** argv) {
 
     GGUFFile f;
     f.open(argv[1]);
+    adapter_from_env(f);
     ModelConfig mc = load_config(f);
     const bool add_bos = f.get_int("tokenizer.ggml.add_bos_token", 0) != 0;
     const int bos = (int) f.get_int("tokenizer.ggml.bos_token_id", -1);

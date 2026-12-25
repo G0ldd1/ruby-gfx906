@@ -5,6 +5,7 @@
 // With a Qwen4 file 1 (its n-gram table not beside it is fine): it opens, its config loads, every matrix has kernels;
 // HEAD must pass the MTP head check and WRONG_HEAD must fail it. Last line: "loader: N checks, all passed" or FAILs.
 #include "gguf_file.h"
+#include "adapter.h"
 #include "gguf.h"
 #include "config.h"
 #include "model.h"
@@ -12,6 +13,7 @@
 #include "qwen35.h"
 #include <functional>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -246,6 +248,63 @@ int main(int argc, char ** argv) {
     }
 
     // ---- a real Qwen4 file 1 (CPU: header, config, kernels, MTP head match)
+    // ---- LoRA adapters (adapter.h): W + alpha / r * B * A on a Q8_0, an fp32 and a Q4_K matrix; refusals change nothing
+    {
+        const std::vector<T> m = {{"blk.0.q.weight", GGML_TYPE_F32, 256, 6, 1}, {"blk.0.k.weight", GGML_TYPE_Q8_0, 256, 4, 1},
+                                  {"blk.0.v.weight", GGML_TYPE_Q4_K, 256, 4, 1}, {"blk.1.q.weight", GGML_TYPE_Q8_0, 256, 4, 1}};
+        auto lora = [](gguf_context * g) {
+            gguf_set_val_str(g, "general.type", "adapter"); gguf_set_val_str(g, "adapter.type", "lora"); gguf_set_val_f32(g, "adapter.lora.alpha", 4.0f);
+        };
+        write_gguf(tmp("m.gguf"), "test", m);
+        const std::vector<T> ab = {{"blk.0.q.weight.lora_a", GGML_TYPE_F16, 256, 2, 1}, {"blk.0.q.weight.lora_b", GGML_TYPE_F16, 2, 6, 1},
+                                   {"blk.0.k.weight.lora_a", GGML_TYPE_F16, 256, 2, 1}, {"blk.0.k.weight.lora_b", GGML_TYPE_F16, 2, 4, 1},
+                                   {"blk.0.v.weight.lora_a", GGML_TYPE_F16, 256, 2, 1}, {"blk.0.v.weight.lora_b", GGML_TYPE_F16, 2, 4, 1}};
+        write_gguf(tmp("a.gguf"), "test", ab, lora);
+        auto f32 = [](const GGUFFile & f, const std::string & n) {
+            const TensorInfo & t = f.at(n);
+            std::vector<float> v((size_t) (t.ne[0] * t.ne[1]));
+            if (t.type == GGML_TYPE_F32) memcpy(v.data(), f.data(t), v.size() * 4); else ggml_get_type_traits(t.type)->to_float(f.data(t), v.data(), (int64_t) v.size());
+            return v;
+        };
+        try {
+            GGUFFile o, f, a;
+            o.open(tmp("m.gguf")); f.open(tmp("m.gguf")); a.open(tmp("a.gguf"));
+            const AdapterInfo in = apply_adapter(f, tmp("a.gguf"), 0.5f);
+            check(in.matrices == 3 && in.rank == 2, "adapter: three matrices of rank 2");
+            check(f.at("blk.0.v.weight").type == GGML_TYPE_Q8_0 && in.grown == 4 * (272 - 144), "adapter: a Q4_K matrix becomes Q8_0");
+            const TensorInfo & u = f.at("blk.1.q.weight");
+            check(!memcmp(f.data(u), o.data(o.at("blk.1.q.weight")), u.nbytes), "adapter: other matrices keep their bytes");
+            for (const char * n : {"blk.0.q.weight", "blk.0.k.weight", "blk.0.v.weight"}) {
+                const std::vector<float> w = f32(o, n), g = f32(f, n), A = f32(a, std::string(n) + ".lora_a"), B = f32(a, std::string(n) + ".lora_b");
+                bool ok = true;
+                for (int64_t r = 0; r < o.at(n).ne[1]; ++r) {
+                    std::vector<double> want(256);
+                    double big = 0;
+                    for (int k = 0; k < 256; ++k) {
+                        want[k] = w[r * 256 + k] + 0.5 * 4.0 / 2.0 * ((double) B[r * 2] * A[k] + (double) B[r * 2 + 1] * A[256 + k]);
+                        big = std::max(big, std::fabs(want[k]));
+                    }
+                    const double tol = !strcmp(n, "blk.0.q.weight") ? 1e-5 * big + 1e-12 : big / 127 * 0.51 + 1e-12;   // half a Q8_0 step of the row's largest
+                    for (int k = 0; k < 256; ++k) ok &= std::fabs(g[r * 256 + k] - want[k]) <= tol;
+                }
+                check(ok, std::string("adapter: W + s B A in ") + n);
+            }
+        } catch (const std::exception & e) { check(false, std::string("adapter: ") + e.what()); }
+        auto refused = [&](const std::vector<T> & t, const char * arch, void (*kv)(gguf_context *), int64_t grow, const std::string & what) {
+            write_gguf(tmp("bad.gguf"), arch, t, kv);
+            GGUFFile f; f.open(tmp("m.gguf"));
+            bool threw = false;
+            try { apply_adapter(f, tmp("bad.gguf"), 1, grow); } catch (const std::exception &) { threw = true; }
+            check(threw && !f.replaced(), "adapter: refused, " + what);
+        };
+        refused(ab, "other", lora, 1 << 20, "another architecture");
+        refused(ab, "test", nullptr, 1 << 20, "not an adapter");
+        refused(ab, "test", lora, 100, "too much growth");
+        refused({ab[0]}, "test", lora, 1 << 20, "half a pair");
+        refused({ab[0], ab[1], {"blk.9.q.weight.lora_a", GGML_TYPE_F16, 256, 2, 1}, {"blk.9.q.weight.lora_b", GGML_TYPE_F16, 2, 6, 1}}, "test", lora, 1 << 20, "a matrix the model lacks");
+        refused({{"blk.0.q.weight.lora_a", GGML_TYPE_F16, 128, 2, 1}, ab[1]}, "test", lora, 1 << 20, "another shape");
+    }
+
     if (argc > 1) {
         const std::string mp = argv[1];
         try {

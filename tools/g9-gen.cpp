@@ -2,6 +2,7 @@
 // Generate text with our engine (plain decode graph). --chat wraps PROMPT as a user turn with the model's template.
 // Prints prefill and decode speed (prefill is token-at-a-time until the prefill GEMM lands).
 #include "gguf_file.h"
+#include "adapter.h"
 #include "config.h"
 #include "qwen35.h"
 #include "inkling.h"
@@ -328,6 +329,7 @@ int main(int argc, char ** argv) {
 
     GGUFFile f;
     f.open(argv[1]);
+    adapter_from_env(f);
     ModelConfig mc = load_config(f);
     if (mc.arch == Arch::FLINT) {   // Flint: plain decode, the prompt in chunks of G9_FLINT_UB tokens
         if (mtp_d < 0) mtp_d = 0;

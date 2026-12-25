@@ -33,6 +33,7 @@
 #include "responses-compact-codec.h"
 #include "common.h"
 #include "gguf_file.h"
+#include "adapter.h"
 #include "config.h"
 #include "qwen35.h"
 #include "inkling.h"
@@ -374,6 +375,7 @@ public:
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev));   // the llama backend init leaves another card current when several are visible
         f_.open(path);
+        adapter_from_env(f_);
         mc_ = load_config(f_);
         if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: only qwen35 so far");
         if (n_slots < 1) n_slots = 1;
@@ -3371,6 +3373,8 @@ int main(int argc, char ** argv) {
         else if (a == "--mtp-gap") gap_arg = std::stof(next());
         else if (a == "--mtp-file") mtp_file = next();
         else if (a == "--dflash") dflash_path = next();
+        else if (a == "--adapter") setenv("G9_ADAPTER", next().c_str(), 1);   // a LoRA GGUF, or off (adapter.h)
+        else if (a == "--adapter-scale") setenv("G9_ADAPTER_SCALE", next().c_str(), 1);
         else if (a == "--dflash-file") dflash_path = next();   // Muse Glimmer: the DFlash-2 drafter (Qwen4: as --dflash)
         else if (a == "--dflash-n-max") dfl_n_max = std::stoi(next());   // Muse Glimmer: drafts a DFlash-2 cycle at most (1 .. 15)
         else if (a == "--draft-vocab") vocab_arg = std::max(0, std::stoi(next()));
@@ -3425,6 +3429,8 @@ int main(int argc, char ** argv) {
                         n_slots == 1 && dflash_path.empty() && arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                         mc.qwen.n_layer == 32 && (mc.qwen.n_embd == 2560 || mc.qwen.n_embd == 4096);
         if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::FLINT && arch != Arch::GLIMMER) throw std::runtime_error("unsupported architecture");
+        if (const char * ad = getenv("G9_ADAPTER"); ad && *ad && strcmp(ad, "off") && arch != Arch::QWEN35)
+            throw std::runtime_error("--adapter: Qwen models only");
         if (arch == Arch::GLIMMER) {
             if (n_slots > 1) fprintf(stderr, "g9-server: Muse Glimmer runs one sequence: --slots %d is not used (requests queue)\n", n_slots);
             n_slots = 1;

@@ -19,6 +19,7 @@ struct TensorInfo {
     size_t      offset = 0;   // from the start of its file
     int         file = 0;     // split GGUFs: 0 the first file, k the (k + 1)-th
     size_t      nbytes = 0;
+    const uint8_t * own = nullptr;   // bytes that replace the file's (GGUFFile::replace)
     int64_t     nrows() const { return ne[1] * ne[2] * ne[3]; }
     size_t      row_bytes() const { return ggml_row_size(type, ne[0]); }
 };
@@ -62,7 +63,10 @@ public:
     const std::vector<TensorInfo> & tensors() const { return tensors_; }
     const TensorInfo * find(const std::string & name) const;
     const TensorInfo & at(const std::string & name) const;              // throws if missing
-    const uint8_t * data(const TensorInfo & t) const { return (t.file ? extra_[t.file - 1].map : map_) + t.offset; }
+    const uint8_t * data(const TensorInfo & t) const { return t.own ? t.own : (t.file ? extra_[t.file - 1].map : map_) + t.offset; }
+    // other bytes, in another type if given, for one matrix or array of the same shape (LoRA adapters: adapter.h)
+    void replace(const std::string & name, ggml_type type, std::vector<uint8_t> && bytes);
+    bool replaced() const { return !own_.empty(); }
 
 private:
     std::string key_(const std::string & k) const;
@@ -86,6 +90,7 @@ private:
     size_t extra_size_ = 0;
     void add_tensors(gguf_context * g, ggml_context * meta, size_t size, int file, const std::string & path);
     std::unordered_map<std::string, size_t> idx_;
+    std::unordered_map<std::string, std::vector<uint8_t>> own_;
     std::vector<std::string> missing_;
     int64_t n_missing_ = 0;
 };
