@@ -129,6 +129,12 @@ public:
     // restored rows are the slot's previous conversation's until they are written again here.
     void seq_restored(int n);
     void prepare_checkpoint();
+    // the next prefill() calls also write the state after pos tokens (state_regions()' bytes, in order) to dst, without reading the
+    // prompt in other chunks: the same bits as without it. pos lies inside the range they read. Dense Qwen on one card (can_capture).
+    bool can_capture() const;
+    void capture_state(int pos, void * dst, bool host) { cap_pos_ = pos; cap_dst_ = (uint8_t *) dst; cap_host_ = host; cap_done_ = false; }
+    bool capture_end() { cap_dst_ = nullptr; return cap_done_; }   // whether it was written (queued on the stream)
+    int prefill_min() const { return pf_min_; }                    // shorter ranges run as decode steps do: cutting one changes nothing
     void restore_checkpoint_prefix(const int32_t * tokens, int n);
     void set_n_past(int n);   // host KV: rows past n come from the ring again
     void bench_depth(int n);                        // bench only: n zero KV rows before the prompt (attention cost of depth n)   // after restoring a checkpoint taken at n tokens
@@ -429,6 +435,13 @@ private:
     void go_home() { if (split_ && far_) swap_side(); }
     hipStream_t far_st() const { return far_ ? st_ : alt_st_; }
     hipStream_t lst(int il) const { return !split_ || (owner(il) == dev_far_) == far_ ? st_ : alt_st_; }   // layer il's card's stream
+    int cap_pos_ = -1;             // capture_state
+    uint8_t * cap_dst_ = nullptr;
+    bool cap_host_ = false, cap_done_ = false;
+    DevBuf cap_win_;
+    size_t cap_off(int il) const;
+    void cap_copy(size_t off, const void * src, size_t bytes);
+    void cap_gdn(int il, int n, const float * sin);
     void sync_both() { G9_CK(hipStreamSynchronize(st_)); if (split_) G9_CK(hipStreamSynchronize(alt_st_)); }   // the far card's stream, whichever side is active
     void hop(DevBuf & b, size_t bytes);    // on the far side: b's first bytes to home's b, home becomes current
     void hop_out(DevBuf & b, size_t bytes), hop_in(DevBuf & b, size_t bytes);   // its two halves: far's copy out, home's copy in
