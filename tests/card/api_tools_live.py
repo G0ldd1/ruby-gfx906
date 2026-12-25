@@ -141,6 +141,43 @@ def tool_calls(c):
 
 
 @check
+def strict_tools(c):
+    st = dict(SCHEMA, additionalProperties=False)
+    for name, (path, spath, body, _t, _e, calls) in shapes(ASK, 200, tool=True).items():
+        if name not in ("chat", "responses"):
+            continue
+        t = body["tools"][0]
+        t = {**t, "function": {**t["function"], "strict": True, "parameters": st}} if name == "chat" else {**t, "strict": True, "parameters": st}
+        got = calls(json.loads(c.ok(path, dict(body, tools=[t]))))
+        need(got == [("forecast", {"city": "Oslo", "days": 3})], "%s: %r" % (name, got))
+    need("strict is not enforced" not in c.s.text(), "the server did not enforce strict")
+
+
+@check
+def parallel_calls(c):
+    """two calls in one reply when allowed, both together with G9_TOOL_BATCH; one when parallel_tool_calls is false"""
+    ask = "Call the forecast tool twice in this reply, both calls at once: Oslo for 3 days and Bergen for 2 days."
+    both = [("forecast", {"city": "Oslo", "days": 3}), ("forecast", {"city": "Bergen", "days": 2})]
+    for name, (path, spath, body, _t, _e, calls) in shapes(ask, 400, tool=True).items():
+        if name not in ("chat", "responses"):
+            continue
+        got = calls(json.loads(c.ok(path, dict(body, parallel_tool_calls=True))))
+        need(got == both, "%s, allowed: %r" % (name, got))
+        got = calls(json.loads(c.ok(path, dict(body, parallel_tool_calls=False))))
+        need(got == both[:1], "%s, not allowed: %r" % (name, got))
+        if name == "chat":
+            seen = [t["index"] for e in stream(c, spath, dict(body, parallel_tool_calls=True)) for t in ((e.get("choices") or [{}])[0].get("delta") or {}).get("tool_calls") or []]
+            need(sorted(set(seen)) == [0, 1], "streamed: %r" % seen)
+
+
+@check
+def draft_timings(c):
+    r = json.loads(c.ok("/v1/chat/completions", shapes(COUNT, 200)["chat"][2]))
+    d = r["timings"].get("draft")
+    need(d and any(isinstance(v, dict) and v.get("accepted", 0) > 0 for v in d.values()), "timings.draft: %r" % d)
+
+
+@check
 def cancelling(c):
     for name, (_p, spath, body, _t, event, _c) in shapes(COUNT, 1500).items():
         with ThreadPoolExecutor(1) as pool:         # the other slot must not notice
