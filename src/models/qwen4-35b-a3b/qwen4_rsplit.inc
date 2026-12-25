@@ -10,14 +10,14 @@
 
 namespace rs {
 constexpr int BT = 512, NE = 256, KX = 8, FF = 512, FS = TS_FS;
+enum { RS_TAG = 2 };
 struct FfnArgs {
     const float * Wr, * ws; const uint8_t * Wg, * Wu, * Wd, * Sg, * Su, * Sd;
     size_t gm, gr, dm, dr, sgr, sdr;        // matrix and row-group bytes: gate / up, down, shared gate, shared down
     const float * x; const block_q8_1 * y; float * lg; int * ids; float * wts, * sg; block_q8_1 * hq, * shq; float * out;
-    unsigned * bar; int card, two;          // two: rows split over 2 cards
+    unsigned * bar; int card, two;          // two: rows split over 2 cards; bit 1 (RS_TAG): xswap's data carries the exchange number
     int * mine; const int * other; int * fm; const int * fo; int * err; unsigned long long lim; float scale;
     unsigned long long * st;                // G9_RS_STAMP: block 0's clock at each phase end (host memory), else null
-    int tag;                                // G9_RS_TAG: xswap's data carries the exchange number (no flag)
 };
 // G9_RS_STAMP=1: block 0 of k_ffn writes wall_clock64() at the end of each phase; printed at exit, by card and columns
 #define RS_ST(i) do { if (A.st && tid == 0) { if (b == 0) A.st[i] = wall_clock64(); if (i == 0 || i == 9) A.st[16 + 2 * b + (i == 9)] = wall_clock64(); } } while (0)
@@ -36,12 +36,12 @@ __device__ __forceinline__ void gbar(const FfnArgs & A, unsigned gen) {
     __builtin_amdgcn_buffer_wbinvl1();
 }
 // this block's n ints at src (LDS) to the other card's block with the same index, and its ints back into src
-// A.tag: three ints and seq in one 16-byte store, so the data is its own flag: the reader takes a group once its fourth int
+// RS_TAG (G9_RS_TAG, a bit of A.two, so the kernels' arguments stay as they were): three ints and seq in one 16-byte store, so the data is its own flag: the reader takes a group once its fourth int
 // is seq. One trip over the bus an exchange, not two (the flag, then the data). A group left from an earlier exchange has an
 // older number, so nothing is cleared. The slots are 1024 ints a block in both phases: 12 items of 64 values are 256 groups.
 typedef int xs_i4 __attribute__((ext_vector_type(4)));
 __device__ __forceinline__ void xswap(const FfnArgs & A, int * src, int n, int cap, int seq) {
-    if (A.tag) {
+    if (A.two & RS_TAG) {
         const int base = (seq & 1) * (1 << 17) + blockIdx.x * 1024, g = threadIdx.x, ng = (n + 2) / 3;
         if (g < ng) {   // n <= 768: a group a thread
             xs_i4 v = {src[3 * g], 3 * g + 1 < n ? src[3 * g + 1] : 0, 3 * g + 2 < n ? src[3 * g + 2] : 0, seq};
@@ -723,7 +723,7 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     A.mine = C.rb[r][r]; A.other = C.rb[r][r ^ 1]; A.fm = C.rf[r][r]; A.fo = C.rf[r][r ^ 1]; A.err = C.derr[r]; A.lim = C.limit[r];
     A.scale = c.expert_weights_scale;
     static const bool tag = getenv("G9_RS_TAG") && atoi(getenv("G9_RS_TAG"));   // both ranks run in this process: always the same form
-    A.tag = tag;
+    if (tag) A.two |= rs::RS_TAG;
     static const bool stamp = getenv("G9_RS_STAMP") && atoi(getenv("G9_RS_STAMP"));
     if (stamp) {
         static thread_local rs::Stamps S;   // one a rank: each rank runs on its own host thread
