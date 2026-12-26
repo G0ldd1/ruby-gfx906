@@ -64,6 +64,7 @@ static int check_pf(const std::vector<std::vector<float>> & la, const std::vecto
 }
 
 static int g_check_multi = 0;   // --check-multi S: Glimmer's forward_multi over S sequences vs decode() of each alone
+static bool g_check_copy = false;   // --check-copy: Glimmer's copy_seq, a prefix from another sequence, vs that sequence
 
 // the tokens after the latest earlier occurrence of the last k (4 .. 2) tokens of h, at most nmax (prompt lookup)
 static int glimmer_lookup(const std::vector<int32_t> & h, int32_t * out, int nmax) {
@@ -83,7 +84,8 @@ static int glimmer_lookup(const std::vector<int32_t> & h, int32_t * out, int nma
 // Muse Glimmer: plain decode (sampler), --lookup and / or --dflash-file F (greedy: prompt-lookup drafts, else DFlash-2's,
 // verified by forward_n; the text is plain greedy decoding's), --check-n (forward_n columns vs decode, bit for bit),
 // --check-pf (decode vs batched prefill, KLD), --check-multi S (forward_multi's columns vs decode of each of S sequences
-// alone, bit for bit), --pp N (prefill bench).
+// alone, bit for bit), --check-copy (a prefix copied from another sequence: its rows and the logits behind it, bit for bit),
+// --pp N (prefill bench).
 static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const std::vector<int32_t> & toks, const std::string & prompt,
                        const char * path, bool chat, bool pfile, int n_gen, int n_ctx, SamplerParams sp, bool check_n, bool check_pf_, int pp,
                        bool lookup, const std::string & dflash, int dfl_n_max, bool unsupported) {
@@ -99,6 +101,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
             fit_extra = (size_t) sd.st_size + DFlash2Drafter::scratch_bytes(gc.n_vocab) + DFlash2Ctx::bytes() + ((size_t) 64 << 20);
         }
         if (g_check_multi > 0) { go.n_slots = std::max(1, std::min(8, g_check_multi)); go.n_batch = Glimmer::BMAX; }
+        if (g_check_copy) go.n_slots = 2;
         go.n_ctx = fit_glimmer_ctx(f, gc, go.prefill_chunk, dflash.empty() ? 0 : dfl2::NTAP, go.n_ctx, true, path, go.n_slots);
         Glimmer m(f, gc, go);
         G9_CK(hipSetDevice(m.home_device()));
@@ -212,6 +215,61 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                 if (m.n_past_of(sl) != base[sl] + off[sl]) { ++bad; fprintf(stderr, "sequence %d: n_past %d, expected %d\n", sl, m.n_past_of(sl), base[sl] + off[sl]); }
             fprintf(stderr, "check-multi: %d sequences, %d passes, %d of %d columns differ from decode() (max |diff| %.3g) -> %s\n",
                     S, passes, bad, cols, md, bad ? "FAIL" : "PASS");
+            return bad ? 2 : 0;
+        }
+        if (g_check_copy) {
+            // Sequence 0 reads the prompt up to a cut and goes on by decode() over its last K tokens: the reference rows.
+            // Sequence 1 then takes the prefix from it (copy_seq; sequence 0 is K tokens further by then, so its rings are taken
+            // as they are and wound back) and decodes the same K tokens. The global layers' rows [0, cut) must be sequence 0's
+            // bytes on every card, and every logit row behind them too.
+            const int N = (int) toks.size(), K = std::max(2, std::min({16, n_gen, N / 2}));
+            if (N < 8) { fprintf(stderr, "g9-gen: --check-copy needs a prompt of 8+ tokens\n"); return 1; }
+            const int cut = N - K;
+            std::vector<float> row(V);
+            std::vector<std::vector<float>> ref;
+            m.select(0);
+            m.prefill(toks.data(), cut);
+            for (int i = cut; i < N; ++i) { m.decode(toks[i]); m.logits_to_host(row.data()); ref.push_back(row); }
+            if (cut < m.min_rewind()) { fprintf(stderr, "check-copy: the sliding-window rings cannot go back %d tokens here: use a smaller -n\n", K); return 1; }
+            auto rows_of = [&](int sl) {   // rows [0, cut) of the global layers, card by card
+                std::vector<uint8_t> h;
+                m.select(sl);
+                for (int k = 0; k < 2; ++k) {
+                    const hipStream_t st = k ? m.peer_stream() : m.stream();
+                    size_t at = h.size(), all = 0;
+                    const auto rg = m.seq_regions(k, cut);
+                    for (auto & r : rg) all += r.bytes;
+                    h.resize(at + all);
+                    for (auto & r : rg) { G9_CK(hipMemcpyAsync(h.data() + at, r.dev, r.bytes, hipMemcpyDeviceToHost, st)); at += r.bytes; }
+                    if (all) G9_CK(hipStreamSynchronize(st));
+                }
+                return h;
+            };
+            m.select(1);
+            const auto t0 = clk::now();
+            m.copy_seq(0, cut);
+            const double ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+            int bad = 0;
+            double md = 0;
+            if (m.n_past() != cut || m.n_past_of(0) != N) { ++bad; fprintf(stderr, "check-copy: n_past %d and %d, expected %d and %d\n", m.n_past(), m.n_past_of(0), cut, N); }
+            const std::vector<uint8_t> r0 = rows_of(0), r1 = rows_of(1);   // select(1) last: sequence 1 goes on
+            size_t rows_bad = 0;
+            for (size_t i = 0; i < r0.size(); ++i) rows_bad += r0[i] != r1[i];
+            if (r0.empty() || r0.size() != r1.size() || rows_bad) { ++bad; fprintf(stderr, "check-copy: %zu of %zu bytes of the copied rows DIFFER\n", rows_bad, r0.size()); }
+            for (int i = cut; i < N; ++i) {
+                m.decode(toks[i]);
+                m.logits_to_host(row.data());
+                const std::vector<float> & rf = ref[(size_t) (i - cut)];
+                if (memcmp(row.data(), rf.data(), (size_t) V * 4)) {
+                    ++bad;
+                    double d = 0;
+                    for (int v = 0; v < V; ++v) d = std::max(d, (double) fabsf(row[v] - rf[v]));
+                    md = std::max(md, d);
+                    fprintf(stderr, "check-copy: token %d: logits DIFFER (max |diff| %.3g)\n", i, d);
+                }
+            }
+            fprintf(stderr, "check-copy: %d tokens copied in %.1f ms (%.0f MB of rows), then %d decoded: %zu row bytes and %d logit rows compared, max |diff| %.3g -> %s\n",
+                    cut, ms, r0.size() / 1048576.0, K, r0.size(), K, md, bad ? "FAIL" : "PASS");
             return bad ? 2 : 0;
         }
         if (check_pf_) {
@@ -375,6 +433,7 @@ int main(int argc, char ** argv) {
         else if (a == "--draft-vocab") draft_vocab = std::stoi(next());   // the draft lm_head scores ids 0 .. N - 1 (as G9_MTP_VOCAB)
         else if (a == "--check-n") check_n = true;
         else if (a == "--check-multi") g_check_multi = std::stoi(next());   // Glimmer: forward_multi over N sequences vs decode()
+        else if (a == "--check-copy") g_check_copy = true;   // Glimmer: a prefix copied from another sequence vs that sequence
         else if (a == "--check-pf") check_pf_ = true;   // decode vs batched prefill logits (KLD), every prompt position
         else if (a == "--depth") depth = std::stoi(next());
         else if (a == "--pp") pp = std::stoi(next());   // bench: prefill of pp random tokens (warm-up + 2 timed runs), then exit

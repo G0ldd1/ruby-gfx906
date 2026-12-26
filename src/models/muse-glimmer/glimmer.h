@@ -142,6 +142,13 @@ public:
     bool multi_exact() const { return mv_exact(); }
     int n_past_of(int slot) const { return slot == sel_ ? n_past_ : seqs_[(size_t) slot].n_past; }
     int min_rewind_of(int slot) const { const int sb = slot == sel_ ? sbase_ : seqs_[(size_t) slot].sbase; return sb > 0 ? sb + c_.n_swa - 1 : 0; }
+    // ---- a prefix from another sequence (g9-server: a new chat that starts as the chat in another slot does). The current
+    // sequence becomes sequence `from` as that one would be after set_n_past(n): rows [0, n) of its global layers and its
+    // sliding-window rings with their base, copied on each card on its own stream, so behind every pass already queued.
+    // `from` itself is not changed. rings = false: the global layers' rows only, n_past() and the rings stay (the caller
+    // then restores a checkpoint of the rings at n: set_restored). Throws when n is past from's length, or below what its
+    // rings can still go back to (min_rewind_of). The rows are the same bytes as from's (g9-gen --check-copy).
+    void copy_seq(int from, int n, bool rings = true);
 
     // ---- prefill: n tokens at n_past .., committed, in chunks of pchunk() (fewer than G9_PF_MIN (25) tokens: forward_n's
     // matvecs). all_logits (host, n x n_vocab floats, optional): every token's logits. Returns the last token's device logits.
