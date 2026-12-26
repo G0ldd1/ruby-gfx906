@@ -29,6 +29,7 @@
 // more than it gains (an edit task: lookup 42 of 1012 drafts kept over 44 passes, DFlash-2 660 of 660).
 // Stops on <|eot|> (200008) and <|end_of_text|> (200001), never on <|eom|> (200007): the turn goes on after a message.
 
+#include "read_cuts.h"
 #include "glimmer.h"
 #include "glimmer_chat.h"
 #include "glimmer_vision.h"
@@ -210,6 +211,14 @@ public:
         const bool resumed = arch_[0] && !scope_ && r.imgs.empty() && resume(T, L);
         if (!resumed && (L != cur_.size() || m.n_past() != (int) cur_.size())) {
             int f = m.n_past() == (int) cur_.size() ? m.rewind_floor((int) L) : 0;
+            // G9_GL_PASS_REWIND (default 1): inside a pass of the old prompt, back to where that pass started, so the prompt is read
+            // in a fresh read's passes and its logits are a fresh read's, bit for bit (read_cuts.h). 0: at the shared prefix's end
+            static const bool to_pass = !getenv("G9_GL_PASS_REWIND") || atoi(getenv("G9_GL_PASS_REWIND")) != 0;
+            if (to_pass && f > 0 && f == (int) L) {
+                cuts_.sync(cur_.size());
+                f = (int) cuts_.back(L, (size_t) m.min_rewind(), (size_t) m.pchunk());
+                L = (size_t) f;
+            }
             if (f < (int) L) {
                 const size_t want = L;
                 const int base = m.swa_base(), lowest = m.min_rewind();
@@ -227,8 +236,10 @@ public:
             else m.set_n_past(f);
             L = (size_t) f;
             cur_.assign(T.begin(), T.begin() + L);
+            cuts_.sync(L);
             if (dft_) DFlash2Drafter::trim(dctx_, (int) L);
         }
+        cuts_.sync(cur_.size());   // a reply's tokens, when the prompt goes on from them
         // the rows past L are about to be rewritten: no checkpoint past it can come back (whatever G9_CKPT_DROP_PAST says, as
         // restore() counts on it)
         if (ck_) ck_->drop_after(L);
@@ -285,6 +296,7 @@ public:
                         m.prefill_embd(rows.data(), n);
                     } else m.prefill(&T[a], n);
                     cur_.insert(cur_.end(), T.begin() + a, T.begin() + a + n);
+                    cuts_.pass(cur_.size());
                     a += n;
                     live_.n_prompt_processed.store(std::max(0, a - (int) L), std::memory_order_relaxed);
                     g_pf.mark(0, a);
@@ -470,7 +482,7 @@ public:
 private:
     void reset_state() {
         try { m_->reset(); } catch (...) {}
-        cur_.clear(); cur_imgs_.clear();
+        cur_.clear(); cur_imgs_.clear(); cuts_.clear();
         if (dft_) dctx_.reset();
         if (ck_) ck_->clear();   // the global layers' rows may be anything
     }
@@ -566,6 +578,8 @@ private:
             if (arch_[k]) arch_[k]->load(ref[k], m.seq_regions(k, (int) n), part_[k], part_stream(k));
         got_state((int) n);
         cur_.assign(T.begin(), T.begin() + n);
+        cuts_.clear();
+        cuts_.pass(n);   // its passes were not kept
         cur_imgs_.clear();
         ck_->clear();   // taken over the rows just replaced
         ck_->save(cur_, m.stream());
@@ -580,6 +594,7 @@ private:
     std::unique_ptr<DFlash2Drafter> dft_;
     DFlash2Ctx dctx_;
     std::vector<int32_t> cur_;      // the tokens the state holds
+    g9::ReadCuts cuts_;             // where the passes that read them ended
     g9cache::Scope scope_;          // the session the state belongs to (X-Ruby-Session), or none
     std::vector<ImgKey> cur_imgs_;  // its image spans by identity
     GlLookGate gate_;               // lookup vs DFlash-2
