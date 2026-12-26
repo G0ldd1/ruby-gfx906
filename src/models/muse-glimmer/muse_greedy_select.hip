@@ -73,6 +73,8 @@ __host__ __device__ static inline bool sel_bad(float x) {
 }
 
 __global__ static void k_sel_scan(const float * __restrict__ row, const int v, SelScratch * __restrict__ sc) {
+    row += (size_t) blockIdx.y * v;
+    sc += blockIdx.y;
     __shared__ float sv1[MUSE_SEL_BLOCK_THREADS], sv2[MUSE_SEL_BLOCK_THREADS];
     __shared__ int si1[MUSE_SEL_BLOCK_THREADS], si2[MUSE_SEL_BLOCK_THREADS];
     __shared__ unsigned long long sb[MUSE_SEL_BLOCK_THREADS];   // non-finite count
@@ -117,7 +119,9 @@ __global__ static void k_sel_scan(const float * __restrict__ row, const int v, S
 }
 
 __global__ static void k_sel_combine(SelScratch * __restrict__ sc, struct MuseSelResult * __restrict__ out) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (threadIdx.x != 0) return;
+    sc += blockIdx.x;
+    out += blockIdx.x;
     const unsigned int n = sc->count;
     float v1 = 0.0f, v2 = 0.0f; int i1 = -1, i2 = -1;
     unsigned long long cc = 0, cf = ~(unsigned long long) 0;
@@ -214,8 +218,8 @@ static hipError_t sel_hook(int stage) {
     throw std::runtime_error(msg);
 }
 
-void muse_greedy_select(struct MuseGreedySel * sel, const float * row, int v, hipStream_t st,
-                        struct MuseSelResult * out) {
+void muse_greedy_select_rows(MuseGreedySel * sel, const float * row, int v, int rows,
+                             hipStream_t st, MuseSelResult * out) {
     if (sel == nullptr)
         throw std::runtime_error("muse-greedy-select: the selection needs a workspace; a null workspace pointer"
                                  " is refused before any launch");
@@ -235,7 +239,12 @@ void muse_greedy_select(struct MuseGreedySel * sel, const float * row, int v, hi
                                  std::to_string(MUSE_SEL_MAX_VOCAB) + "], the row this scan can select; nothing"
                                  " launched");
     }
-    const size_t need = muse_sel_scratch_bytes(v);
+    if (rows < 1 || rows > 16 || rows > sel->result_rows) {
+        ++sel->failures;
+        throw std::runtime_error("muse-greedy-select: batch exceeds allocated rows");
+    }
+    const size_t bytes = rows * sizeof(MuseSelResult);
+    const size_t need = rows * muse_sel_scratch_bytes(v);
     if (sel->scratch_bytes < need) {
         ++sel->failures;
         throw std::runtime_error("muse-greedy-select: the workspace holds " + std::to_string(sel->scratch_bytes) +
@@ -267,7 +276,6 @@ void muse_greedy_select(struct MuseGreedySel * sel, const float * row, int v, hi
     }
     SelScratch * sc = (SelScratch *) sel->scratch;
     const unsigned int grid = (unsigned int) ((v + MUSE_SEL_BLOCK_THREADS - 1) / MUSE_SEL_BLOCK_THREADS);
-    struct MuseSelResult r;
     hipError_t e;
 
     // r4: the readback's landing pad is workspace-owned HEAP memory, created here - BEFORE the first launch -
@@ -276,7 +284,7 @@ void muse_greedy_select(struct MuseGreedySel * sel, const float * row, int v, hi
     // only ever free on proven completion or leak, never free under an outstanding copy - not stack memory,
     // and not object-embedded memory that would die with the workspace object.
     if (sel->result_host == nullptr) {
-        sel->result_host = (unsigned char *) std::malloc(sizeof(struct MuseSelResult) + 32);
+        sel->result_host = (unsigned char *) std::malloc(sel->result_rows * sizeof(MuseSelResult) + 32);
         if (sel->result_host == nullptr) {
             ++sel->failures;
             throw std::runtime_error("muse-greedy-select: the workspace readback pad could not be allocated;"
@@ -286,19 +294,19 @@ void muse_greedy_select(struct MuseGreedySel * sel, const float * row, int v, hi
 
     // From the first launch on, every failure routes through sel_fail: one drain attempt decides reuse vs
     // quarantine. The stage names below are what a refusal quotes.
-    k_sel_scan<<<grid, MUSE_SEL_BLOCK_THREADS, 0, st>>>(row, v, sc);
+    k_sel_scan<<<dim3(grid, rows), MUSE_SEL_BLOCK_THREADS, 0, st>>>(row, v, sc);
     e = hipGetLastError();
     { const hipError_t hk = sel_hook(MUSE_SEL_STAGE_SCAN_LAUNCH); if (hk != hipSuccess) e = hk; }
     if (e != hipSuccess) sel_fail(sel, true, "greedy selection scan launch", e, st);
 
-    k_sel_combine<<<1, 1, 0, st>>>(sc, sel->result);
+    k_sel_combine<<<rows, 1, 0, st>>>(sc, sel->result);
     e = hipGetLastError();
     { const hipError_t hk = sel_hook(MUSE_SEL_STAGE_COMBINE_LAUNCH); if (hk != hipSuccess) e = hk; }
     if (e != hipSuccess) sel_fail(sel, true, "greedy selection combine launch", e, st);
 
     // The copy lands in the workspace's own host buffer, never in caller memory: a copy left unproven can
     // only ever touch the workspace itself, which quarantine and teardown are built to handle.
-    e = hipMemcpyAsync(sel->result_host, (const void *) sel->result, sizeof(struct MuseSelResult),
+    e = hipMemcpyAsync(sel->result_host, (const void *) sel->result, bytes,
                        hipMemcpyDeviceToHost, st);
     { const hipError_t hk = sel_hook(MUSE_SEL_STAGE_READBACK_COPY); if (hk != hipSuccess) e = hk; }
     if (e != hipSuccess) sel_fail(sel, true, "greedy selection readback copy", e, st);
@@ -310,20 +318,25 @@ void muse_greedy_select(struct MuseGreedySel * sel, const float * row, int v, hi
     // Completion proven by the sequence's own sync. Decode into a local and validate BEFORE anything the
     // caller can see; a defect refusal here therefore still leaves out untouched (and needs no quarantine -
     // everything on the stream is done).
-    std::memcpy(&r, sel->result_host, sizeof r);
-    // A fully finite row of V >= 2 values always yields a valid, distinct pair: every value is a candidate
-    // and top-two over >= 2 distinct indices holds both. Anything else is a defect, and refusing beats
-    // feeding an id the host rule could not have produced.
-    if (r.nonfinite == 0 && (r.best < 0 || r.second < 0 || r.best == r.second)) {
-        ++sel->failures;
-        throw std::runtime_error("muse-greedy-select: the combine returned best " + std::to_string(r.best) +
-                                 " second " + std::to_string(r.second) + " on a finite row; refusing the"
-                                 " step rather than feeding from an unusable pair; completion was proven by"
-                                 " the stream synchronize, the workspace stays usable, and the caller's"
-                                 " output record was not written");
+    MuseSelResult results[16];
+    std::memcpy(results, sel->result_host, bytes);
+    for (int i = 0; i < rows; ++i) {
+        const auto & r = results[i];
+        if (r.nonfinite == 0 && (r.best < 0 || r.second < 0 || r.best >= v || r.second >= v || r.best == r.second)) {
+            ++sel->failures;
+            throw std::runtime_error("muse-greedy-select: the combine returned best " + std::to_string(r.best) +
+                                     " second " + std::to_string(r.second) + " on a finite row; refusing the"
+                                     " step rather than feeding from an unusable pair; completion was proven by"
+                                     " the stream synchronize, the workspace stays usable, and the caller's"
+                                     " output record was not written");
+        }
     }
-    *out = r;
-    sel->d2h_bytes += sizeof(struct MuseSelResult);
+    std::memcpy(out, results, bytes);
+    sel->d2h_bytes += bytes;
+}
+
+void muse_greedy_select(MuseGreedySel * sel, const float * row, int v, hipStream_t st, MuseSelResult * out) {
+    muse_greedy_select_rows(sel, row, v, 1, st, out);
 }
 
 // ---- r3 teardown: the one release transition, shared by ~MuseModel and the fixture ----------------------

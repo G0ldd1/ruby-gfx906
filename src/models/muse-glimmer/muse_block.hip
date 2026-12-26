@@ -1599,7 +1599,9 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
                                      " a route that is not quantized");
         const int64_t n = (int64_t) T * KVD;
         k_b_kv_pack<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(k_rope, v.as<float>(), kc_p, vc_p, n);
-        b_launch_sync(st, "kv pack launch");
+        // A speculative linear-cache pass publishes decisions only after
+        // its stream barrier. Attention reads these bytes on this stream.
+        b_launch_sync(st, "kv pack launch", !bc.deferred_linear_pack || w || !bc.kv || bc.kv->bounded);
     }
 
     // --- Attention with the gate. Gemm::attn (gemm.hip:1493-1523) is two rocblas GEMMs over an f16

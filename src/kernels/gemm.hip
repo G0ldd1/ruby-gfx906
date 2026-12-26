@@ -1337,28 +1337,65 @@ static bool packed_width(const V4Layout & L, int nt) {
     return false;
 }
 
-void Gemm::prepare_packed(const float * x, int64_t K, int nt) {
+// Both ROW and v4 matvec dispatchers implement these sidecar and target
+// quant formats. The speculative opt-in can use them even when the ordinary
+// prefill path has no int8 slot decoder (for example Q2_0).
+static bool speculative_packed_type(const V4Layout & L) {
+    if (L.K <= 0 || L.N <= 0 || L.K % 256 != 0) return false;
+    switch (L.type) {
+        case GGML_TYPE_Q2_0: case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q8_0: case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ4_XS: return true;
+        case GGML_TYPE_IQ1_M: return !L.row;
+        default: return false;
+    }
+}
+
+void Gemm::prepare_packed(const float * x, int64_t K, int nt, int padded) {
     if (!off_) {
         off_ = true;
         G9_CK(hipStreamSynchronize(sdq_));
         slot_pos_[0] = slot_pos_[1] = -1;
     }
-    grow(q8_, nt * q8_bytes(K) + 64, st_);
+    const size_t row = q8_bytes(K);
+    grow(q8_, std::max(nt, padded) * row + 64, st_);
     quantize_q8_1(x, q8_.p, K, nt, st_);
+    if (padded > nt)
+        G9_CK(hipMemsetAsync(q8_.as<uint8_t>() + nt * row, 0, (padded - nt) * row, st_));
 }
 
 bool Gemm::try_packed(const DevMat * const * W, int nw, const float * x, int64_t ldx,
                       float * const * out, int nt) {
     if (nw < 1 || nw > 4 || nt < 1 || nt > 16 || xjoin) return false;
-    if (nt == 1 ? !decode_mv_ : !packed_generation_) return false;
+    if (speculative_packed_ ? !gemm_i8on() : (nt == 1 ? !decode_mv_ : !packed_generation_)) return false;
     const int64_t K = W[0]->L.K;
     if (ldx != K) return false;
     static const bool f32out = getenv("G9_GEMM_OUT") && !strcmp(getenv("G9_GEMM_OUT"), "f32");
     if (f32out && nw > 1) return false;
     for (int j = 0; j < nw; ++j) {
-        if (W[j]->L.K != K || !int8_path(*W[j]) || (nt > 1 && !packed_width(W[j]->L, nt))) return false;
+        if (W[j]->L.K != K) return false;
+        if (speculative_packed_) {
+            if (!speculative_packed_type(W[j]->L)) return false;
+        } else if (!int8_path(*W[j]) || (nt > 1 && !packed_width(W[j]->L, nt))) return false;
     }
-    prepare_packed(x, K, nt);
+    const char * pad_env = speculative_packed_ ? getenv("G9_MUSE_SPEC_PAD_WIDE") : nullptr;
+    const bool pad_wide = pad_env && !strcmp(pad_env, "1");
+    const auto wide_row = [pad_wide](const V4Layout & L) {
+        return pad_wide && L.row && L.K <= 8192 &&
+               (L.r4 == 1 || L.r4 == 2 || L.type == GGML_TYPE_IQ4_XS ||
+                (L.type == GGML_TYPE_IQ2_XXS && !L.r4));
+    };
+    const int tail = nt > 8 ? nt - 8 : nt;
+    const bool pad_tail = tail == 6 || tail == 7;
+    int padded = nt;
+    if (pad_tail) {
+        for (int j = 0; j < nw; ++j) {
+            if (wide_row(W[j]->L)) padded = nt + 8 - tail;
+        }
+    }
+    prepare_packed(x, K, nt, padded);
     if (packed_generation_ && nw > 1) ++packed_groups_;
     const void * ys[] = {q8_.p, q8_.p, q8_.p, q8_.p};
     if (packed_generation_ && nw == 4 && nt <= 8 && mv_q8_quad(W, ys, out, st_, nullptr, nt)) {
@@ -1383,7 +1420,21 @@ bool Gemm::try_packed(const DevMat * const * W, int nw, const float * x, int64_t
             const auto & mat = *W[j];
             const int64_t N = mat.L.N;
             const int ks = nt == 1 && split && !strcmp(split, "1") && N <= 1024 ? mv_splits(mat) : 1;
-            if (ks <= 1) {
+            if (ks == 1 && wide_row(mat.L) && (pad_tail || nt > 8)) {
+                const int prefix = nt > 8 ? 8 : 0;
+                const int64_t ys = K / QK8;
+                if (prefix) mv_q8(mat, 0, q8_.p, ys, out[j], N, prefix, st_);
+                const auto * input = q8_.as<uint8_t>() + prefix * q8_bytes(K);
+                float * dst = out[j] + prefix * N;
+                if (pad_tail) {
+                    grow(packed_tail_out_, (size_t) 8 * N * sizeof(float), st_);
+                    mv_q8(mat, 0, input, ys, packed_tail_out_.as<float>(), N, 8, st_);
+                    G9_CK(hipMemcpyAsync(dst, packed_tail_out_.p, (size_t) tail * N * sizeof(float),
+                                          hipMemcpyDeviceToDevice, st_));
+                } else {
+                    mv_q8(mat, 0, input, ys, dst, N, tail, st_);
+                }
+            } else if (ks <= 1) {
                 mv_q8(mat, 0, q8_.p, K / QK8, out[j], N, nt, st_);
             } else {
                 ++packed_splits_;

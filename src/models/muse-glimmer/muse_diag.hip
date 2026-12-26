@@ -294,7 +294,12 @@ static bool grid_saves(const std::string & name, int layer, int n_blocks) {
 // hold a prefill pass (`logits`) and a cached step (`logits-dec`) with no row name claimed twice and no stage file
 // overwritten by the second pass. `last_file` empty means "do not copy the final row out separately", which is the
 // right answer when the run IS one row: a second file of the same 202048 floats would be a duplicate, not evidence.
+struct SpecHeadBuffers {
+    DevBuf norm, precap, capped;
+};
+
 struct HeadOut {
+    std::vector<MuseSelResult> selected;    // each verified row when device selection is active
     std::vector<float> lg;                // the capped logits, host, [T][n_vocab] row-major by position
     long long floats = 0, bytes = 0;
     int32_t last_top1 = -1;               // this head's own greedy choice at the last position, same rule as the rows
@@ -315,7 +320,7 @@ static HeadOut run_head(DiagReport & R, DiagStageReporter & rep, Gemm & gemm, We
                         const MuseConfig & c, const DevBuf & hidden, int T, int pos_base,
                         const std::string & trunk_name, const std::string & sfx, const std::string & precap_file,
                         const std::string & cap_file, const std::string & last_file, hipStream_t st,
-                        int row0 = 0, struct MuseGreedySel * sel = nullptr) {
+                        int row0 = 0, struct MuseGreedySel * sel = nullptr, SpecHeadBuffers * spec = nullptr) {
     HeadOut ho;
     const int E = c.n_embd, V = c.n_vocab;
     // BL-113: which of this hidden block's T rows the head projects. 0 projects every row, which is what the
@@ -333,6 +338,10 @@ static HeadOut run_head(DiagReport & R, DiagStageReporter & rep, Gemm & gemm, We
         throw std::runtime_error("muse-diag: head row projection asks for row " + std::to_string(row0) +
                                  " of " + std::to_string(T) + " hidden rows");
     const int Tr = T - row0;
+    const bool select_rows = spec && sel && sel->enabled && sel->scratch && sel->result &&
+                             Tr <= sel->result_rows && muse_sel_selectable(V) &&
+                             precap_file.empty() && cap_file.empty() && last_file.empty();
+    const auto ensure = [](DevBuf & b, size_t n) { if (b.n < n) b.alloc(n); };
     const float * hin = hidden.as<float>() + (size_t) row0 * (size_t) E;
     const long long lfloats = (long long) Tr * (long long) V;
     const long long lbytes = lfloats * (long long) sizeof(float);
@@ -360,11 +369,14 @@ static HeadOut run_head(DiagReport & R, DiagStageReporter & rep, Gemm & gemm, We
     if (!onorm)
         throw std::runtime_error("muse-diag: output_norm.weight was selected for upload but is not present as an"
                                  " fp32 array; the final norm is weighted and refuses to run as an unweighted one");
-    DevBuf rnorm;
-    rnorm.alloc((size_t) Tr * E * 4);
+    DevBuf local_norm, local_precap, local_capped;
+    DevBuf & rnorm = select_rows ? spec->norm : local_norm;
+    DevBuf & precap = select_rows ? spec->precap : local_precap;
+    DevBuf & capped = select_rows ? spec->capped : local_capped;
+    ensure(rnorm, (size_t) Tr * E * sizeof(float));
     k_m_rmsnorm<<<Tr, 256, 0, st>>>(hin, onorm, rnorm.as<float>(), E, c.eps);
     ck(hipGetLastError(), "result_norm launch");
-    ck(hipStreamSynchronize(st), "result_norm");
+    if (!select_rows) ck(hipStreamSynchronize(st), "result_norm");
     rep.stage("result_norm" + sfx, "RMS_NORM", -1, { E, Tr, 1, 1 },
               trunk_name + ",output_norm.weight,eps=" + std::to_string(c.eps) +
                   ",weighted,reference-cb-name=result_norm(muse-glimmer.cpp:168-169)" +
@@ -375,10 +387,40 @@ static HeadOut run_head(DiagReport & R, DiagStageReporter & rep, Gemm & gemm, We
 
     const DevMat * head = w.find_mat("output.weight");
     if (!head) throw std::runtime_error("muse-diag: output.weight was selected for upload but is not on the card");
-    DevBuf precap, capped;
-    precap.alloc((size_t) lbytes);
-    capped.alloc((size_t) lbytes);
+    ensure(precap, (size_t) lbytes);
+    ensure(capped, (size_t) lbytes);
     gemm.run(*head, rnorm.as<float>(), E, precap.as<float>(), V, Tr);
+    if (select_rows) {
+        const float cap = c.softcap;
+        const unsigned grid = (unsigned) ((lfloats + 255) / 256);
+        k_m_logit_scale_cap<<<grid, 256, 0, st>>>(precap.as<float>(), capped.as<float>(), lfloats, c.logit_scale,
+                                                 cap != 0.0f ? 1.0f / cap : 0.0f, cap);
+        ho.selected.resize(Tr);
+        try {
+            muse_greedy_select_rows(sel, capped.as<float>(), V, Tr, st, ho.selected.data());
+        } catch (...) {
+            if (sel->quarantined) {
+                muse_sel_retain_buf(sel, rnorm.p, rnorm.n);
+                muse_sel_retain_buf(sel, precap.p, precap.n);
+                muse_sel_retain_buf(sel, capped.p, capped.n);
+            }
+            throw;
+        }
+        for (int r = 0; r < Tr; ++r) {
+            if (ho.selected[r].nonfinite)
+                throw std::runtime_error("muse-diag: non-finite verified logit at row " +
+                                         std::to_string(r) + ", vocabulary id " +
+                                         std::to_string(ho.selected[r].first_bad));
+        }
+        const auto & last = ho.selected.back();
+        float best, second;
+        std::memcpy(&best, &last.score_word, sizeof best);
+        std::memcpy(&second, &last.second_word, sizeof second);
+        ho.last_top1 = last.best;
+        ho.last_top2 = last.second;
+        ho.last_margin = double(best) - double(second);
+        return ho;
+    }
     ck(hipStreamSynchronize(st), "lm_head multiply");
 
     // One bounded host buffer serves both the pre-cap and post-cap reads, so the tail's host footprint is the size of
@@ -2153,7 +2195,9 @@ MuseModel::MuseModel(const std::string & model_path) : impl_(new Impl) {
                                      " unset the variable to use the accepted host scan");
         }
         I.sel.enabled = true;
-        I.sel.scratch_bytes = muse_sel_scratch_bytes(MUSE_SEL_MAX_VOCAB);
+        const char * spec_fast = getenv("G9_MUSE_SPEC_FAST");
+        I.sel.result_rows = spec_fast && !strcmp(spec_fast, "1") ? 16 : 1;
+        I.sel.scratch_bytes = I.sel.result_rows * muse_sel_scratch_bytes(MUSE_SEL_MAX_VOCAB);
         // Exception-safe construction: a failed construction NEVER reaches ~MuseModel, so an allocation that
         // throws after one already succeeded would leak it. Allocate into locals; if the second hipMalloc
         // fails, free the first before the exception escapes (a free during unwinding is best effort: its
@@ -2168,7 +2212,7 @@ MuseModel::MuseModel(const std::string & model_path) : impl_(new Impl) {
             throw;
         }
         try {
-            ck(hipMalloc((void **) &sel_slot, sizeof(struct MuseSelResult)), "device-select result slot allocation");
+            ck(hipMalloc((void **) &sel_slot, I.sel.result_rows * sizeof(struct MuseSelResult)), "device-select result slot allocation");
         } catch (...) {
             const hipError_t freed = hipFree(sel_scratch);
             if (freed != hipSuccess)
@@ -2333,11 +2377,13 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     const int T = (int) prompt.size(), E = c.n_embd;
     const int64_t QD = c.q_dim(), KVD = c.kv_dim();
     const int n_blocks = MUSE_BLOCKS_FULL;
+    const char * spec_env = getenv("G9_MUSE_SPEC_FAST");
+    const bool spec_fast = !req.dflash.empty() && spec_env && !strcmp(spec_env, "1");
     std::unique_ptr<MuseDraft> draft;
     if (!req.dflash.empty()) {
         if (req.draft_k < 4 || req.draft_k > 15 || E != 6656 || c.n_vocab != 202048)
             throw std::invalid_argument("Muse DFlash-2 needs K=4..15 and the Muse 30B geometry");
-        draft.reset(new MuseDraft(req.dflash, st));
+        draft.reset(new MuseDraft(req.dflash, st, spec_fast));
     }
 
     QuietMuseReporter quiet;
@@ -2668,6 +2714,16 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     int steps = 0;
     G.stop = "requested-count";
     MuseDecodePhase<> dec_phase(gemm, I.mv_opt);   // decode bucket + the opt-in's column, restored on every exit, a throw included
+    SpecHeadBuffers spec_head;
+    DevBuf undo_shadow;
+    struct SpecPackedScope {
+        Gemm & gemm;
+        SpecPackedScope(Gemm & g, bool on) : gemm(g) { gemm.set_speculative_packed(on); }
+        ~SpecPackedScope() { gemm.set_speculative_packed(false); }
+    };
+    const bool profile_spec = draft && getenv("G9_MUSE_SPEC_PROFILE");
+    int spec_profile_tokens = 0;
+    double spec_propose_s = 0, spec_blocks_s = 0, spec_head_s = 0, spec_undo_s = 0, spec_feed_s = 0;
     while (steps < max_steps) {
         if (stop_at(fed)) {
             // The loop's candidate is the run's own next prediction; refusing to feed it ends the completion with
@@ -2685,6 +2741,15 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
         const int dp = T + steps;
         const int count = draft ? std::min(req.draft_k, max_steps - steps - 1) : 0;
         const int rows = 1 + count;
+        SpecPackedScope spec_dispatch(gemm, spec_fast && count > 0);
+        const bool timed = profile_spec && count > 0;
+        auto mark = timed ? clk::now() : clk::time_point{};
+        const auto account = [&](double & seconds) {
+            if (!timed) return;
+            const auto now = clk::now();
+            seconds += std::chrono::duration<double>(now - mark).count();
+            mark = now;
+        };
         std::vector<int32_t> batch{fed};
         std::unique_ptr<MuseUndo> undo;
         if (count) {
@@ -2692,7 +2757,9 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
             batch.insert(batch.end(), proposed.begin(), proposed.end());
             G.proposals += count;
             ++G.cycles;
-            undo.reset(new MuseUndo(kv, st, dp, rows));
+            account(spec_propose_s);
+            undo.reset(new MuseUndo(kv, st, dp, rows, spec_fast ? &undo_shadow : nullptr));
+            account(spec_undo_s);
         }
         int64_t positions[16];
         if (demb.n < (size_t) rows * E * 4) demb.alloc((size_t) rows * E * 4);
@@ -2732,6 +2799,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
                 bc.graph = &graph;
             } else {
                 bc.scratch = &graph;
+                bc.deferred_linear_pack = spec_fast && count > 0;
             }
             DevBuf * out = &dchain[dflip];
             muse_block_head(bc, *dhid, graph.norm, graph.q, graph.k, graph.v, graph.gate, &quiet);
@@ -2744,11 +2812,13 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
         if (capture) graph.check(hipStreamSynchronize(st));
         else ck(hipStreamSynchronize(st), "cached step complete");
 
+        account(spec_blocks_s);
         hbase.pos_first = dp;
         hbase.pos_last = dp + count;
         rep.base = hbase;
         HeadOut ho = run_head(r, rep, gemm, w, f, c, *dhid, rows, dp, dhid_name, "",
-                              std::string(), std::string(), std::string(), st, 0, count > 0 ? nullptr : &I.sel);
+                              std::string(), std::string(), std::string(), st, 0, count > 0 && !spec_fast ? nullptr : &I.sel,
+                              count > 0 && spec_fast ? &spec_head : nullptr);
         // The anchor was selected by the preceding target head. Each subsequent
         // token needs its own preceding row. Never publish a rejected token.
         G.ids.push_back(fed);
@@ -2760,14 +2830,23 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
                 if (req.collect_margins) G.decode_margins.push_back(pending_margin);
                 break;
             }
-            auto row = ho.lg.data() + (size_t) i * c.n_vocab;
-            int best = 0, second = -1;
-            for (int j = 1; j < c.n_vocab; ++j) {
-                if (row[j] > row[best]) { second = best; best = j; }
-                else if (second < 0 || row[j] > row[second]) second = j;
+            if (!ho.selected.empty()) {
+                const auto & selected = ho.selected[i];
+                float best, second;
+                std::memcpy(&best, &selected.score_word, sizeof best);
+                std::memcpy(&second, &selected.second_word, sizeof second);
+                fed = selected.best;
+                pending_margin = double(best) - double(second);
+            } else {
+                const auto * row = ho.lg.data() + (size_t) i * c.n_vocab;
+                int best = 0, second = -1;
+                for (int j = 1; j < c.n_vocab; ++j) {
+                    if (row[j] > row[best]) { second = best; best = j; }
+                    else if (second < 0 || row[j] > row[second]) second = j;
+                }
+                fed = best;
+                pending_margin = double(row[best]) - row[second];
             }
-            fed = best;
-            pending_margin = double(row[best]) - row[second];
             if (req.collect_margins) G.decode_margins.push_back(pending_margin);
             if (fed != batch[i + 1]) break;
             if (stop_at(fed)) { G.stop = "end-of-text"; break; }
@@ -2776,13 +2855,25 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
             ++G.accepted;
             ++keep;
         }
+        account(spec_head_s);
         if (undo) undo->commit(keep);
+        account(spec_undo_s);
         if (draft) {
             draft->muse_rewind(dp + keep);
             draft->feed(dp);
         }
+        account(spec_feed_s);
+        if (timed) spec_profile_tokens += keep;
         steps += keep;
         if (G.stop != "requested-count") break;
+    }
+    if (profile_spec && G.cycles) {
+        const double per = 1000.0 / G.cycles;
+        const double cycle = spec_propose_s + spec_blocks_s + spec_head_s + spec_undo_s + spec_feed_s;
+        fprintf(stderr, "Muse speculative phases K=%d cycles=%d committed=%d propose_ms=%.3f target_blocks_ms=%.3f "
+                        "target_head_ms=%.3f undo_ms=%.3f feed_ms=%.3f cycle_ms=%.3f\n",
+                req.draft_k, G.cycles, spec_profile_tokens, spec_propose_s * per, spec_blocks_s * per,
+                spec_head_s * per, spec_undo_s * per, spec_feed_s * per, cycle * per);
     }
     G.graph_captures = graph.captures;
     G.graph_replays = graph.replays;

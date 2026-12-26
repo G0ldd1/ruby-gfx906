@@ -482,6 +482,7 @@ struct MuseBlockCtx {
     // attention GEMMs read the packed rows.
     bool stage_waits = true;
     struct MuseGraph * graph = nullptr;
+    bool deferred_linear_pack = false;  // verified at the request stream barrier
     struct MuseGraph * scratch = nullptr; // reusable non-graph scratch (zero per-layer hipMalloc)
     float * fused_workspace = nullptr;   // request-owned, stream ordered
 };

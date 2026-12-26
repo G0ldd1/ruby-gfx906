@@ -16,10 +16,12 @@ class MuseDraft {
     DevBuf taps, x, norm, inter, dyn, q, k, v, o, gate, up, logits;
     MuseState state;
     int staged = 0, captured = 0;
+    bool compact = false;
     void project(const std::string &, float *, float *, int);
+    void project_group(const DevMat * const *, float * const *, int, float *, int);
 
   public:
-    MuseDraft(const std::string &, hipStream_t);
+    MuseDraft(const std::string &, hipStream_t, bool fast = false);
     void capture(int layer, const float *hidden, int rows);
     void muse_rewind(int pos);
     void feed(int pos);
@@ -33,11 +35,12 @@ class MuseUndo {
     MuseKvCache &cache;
     hipStream_t st;
     int start, rows;
-    DevBuf shadow;
+    DevBuf local_shadow;
+    DevBuf &shadow;
     void transfer(bool restore, int keep);
 
   public:
-    MuseUndo(MuseKvCache &, hipStream_t, int pos, int n);
+    MuseUndo(MuseKvCache &, hipStream_t, int pos, int n, DevBuf * reusable = nullptr);
     void commit(int keep);
 };
 } // namespace g9

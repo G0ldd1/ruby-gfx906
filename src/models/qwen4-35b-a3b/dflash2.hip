@@ -262,9 +262,11 @@ __global__ void __launch_bounds__(32) k_dm_feed(float * __restrict__ ring, const
         reinterpret_cast<const float4 *>(kv + (size_t) g * DflashMuse::HD)[lane];     // HD / 4 = 32 lanes of float4
 }
 
+template <bool CompactRows = false>
 __global__ void __launch_bounds__(32) k_dm_attn(const float * __restrict__ q, const float * __restrict__ kb,
                                                 const float * __restrict__ vb, const float * __restrict__ ring,
-                                                float * __restrict__ out, int lo, int hi, int pos, int layer) {
+                                                float * __restrict__ out, int lo, int hi, int pos, int layer,
+                                                int block_rows = DflashMuse::T) {
     // grid (T*NH): one warp per (block row r, query head h); the KV head is the GQA group's
     const int r = blockIdx.x / DflashMuse::NH, h = blockIdx.x % DflashMuse::NH, lane = threadIdx.x;
     const int kv = h / (DflashMuse::NH / DflashMuse::NKV), qp = pos + r;              // this row's ABSOLUTE position
@@ -277,7 +279,7 @@ __global__ void __launch_bounds__(32) k_dm_attn(const float * __restrict__ q, co
     // int range, so keeping them 64-bit means the strict test cannot wrap whatever the caller passes (Review 168
     // DRAFT-8.3). The entries also bound pos by DflashMuse::MAX_POS, so qp itself stays well inside an int.
     const long long lo_e = (long long) qp - DflashMuse::WIN, hi_e = (long long) qp + DflashMuse::WIN;
-    for (int i = 0; i < nh + DflashMuse::T; ++i) {                                    // history rows first, then the block
+    for (int i = 0; i < nh + (CompactRows ? block_rows : DflashMuse::T); ++i) {                                    // history rows first, then the block
         const bool hist = i < nh;
         const int kp = hist ? lo + i : pos + (i - nh);                                // the key's absolute position
         if (!(lo_e < kp && kp < hi_e)) continue;                                       // STRICT per-query window
@@ -836,7 +838,7 @@ void DflashMuse::muse_attn(MuseState & s, int layer, int pos, const float * q, c
     // bytes that are freed underneath it is the same use-after-free as one writing them.
     s.ring_busy = true;
     dm_quarantine_staging("muse_attn has an attention kernel in flight whose completion is not yet proven");
-    k_dm_attn<<<DflashMuse::T * DflashMuse::NH, 32>>>((const float *) mq_.p, (const float *) mkb_.p, (const float *) mvb_.p,
+    k_dm_attn<><<<DflashMuse::T * DflashMuse::NH, 32>>>((const float *) mq_.p, (const float *) mkb_.p, (const float *) mvb_.p,
                                                       (const float *) s.ring.p, (float *) mout_.p, s.lo, s.hi, pos, layer);
     // The kernel is ISSUED from here. This entry never writes the ring, so the slot and its counters stay untouched
     // and the slot is deliberately NOT poisoned - but the shared staging buffers ARE held, because a kernel may

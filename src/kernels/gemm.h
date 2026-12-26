@@ -57,6 +57,7 @@ public:
     void set_skinny(bool on, bool force = false) { skinny_ = on; skinny_force_ = on && force; }
     // Scoped by the Muse generation caller. A rejected packed group launches nothing.
     void set_packed_generation(bool on) { packed_generation_ = on; }
+    void set_speculative_packed(bool on) { speculative_packed_ = on; }
     bool packed_generation() const { return packed_generation_; }
     bool try_packed(const DevMat * const * W, int nw, const float * x, int64_t ldx,
                     float * const * out, int nt);
@@ -86,7 +87,7 @@ private:
         int64_t N() const { int64_t s = 0; for (int j = 0; j < n; ++j) s += w[j]->L.N; return s; }
         bool operator==(const Grp & o) const { if (n != o.n) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
     };
-    void prepare_packed(const float * x, int64_t K, int nt);
+    void prepare_packed(const float * x, int64_t K, int nt, int padded = 0);
     void prefetch(int i);
     void run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt);
     void dq_group(const Grp & g, void * dst, bool trans, hipStream_t s);
@@ -101,6 +102,8 @@ private:
     bool skinny_force_ = false;
     unsigned long long skinny_dispatches_ = 0;
     bool skinny_ = false;          // gfx906 fused float GEMV/GEMM, G9_GEMM_SKINNY=1
+    DevBuf packed_tail_out_;
+    bool speculative_packed_ = false;
     bool packed_generation_ = false;
     unsigned long long packed_groups_ = 0, packed_glus_ = 0, packed_fusions_ = 0, packed_splits_ = 0;
     bool decode_mv_ = false;       // the decode column's flag: moved only by a MuseDecodePhase (off)

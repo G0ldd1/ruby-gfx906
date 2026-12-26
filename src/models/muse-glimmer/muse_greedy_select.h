@@ -168,6 +168,7 @@ struct MuseSelResult {
 struct MuseGreedySel {
     void * scratch = nullptr;
     size_t scratch_bytes = 0;
+    int result_rows = 1;   // allocated result slots and maximum batch size
     struct MuseSelResult * result = nullptr;
     unsigned long long d2h_bytes = 0;
     // enabled is the CALLER's switch: production sets it from the per-handle opt-in after checking the
@@ -235,6 +236,9 @@ bool muse_sel_selectable(int v);
 // is refused. `out` is NEVER written by a failing call - no stale result, id or counter. A finite row whose
 // returned pair is not valid and distinct also throws rather than returning a selection the host rule could
 // not have made (completion is proven by then, so no quarantine).
+// Select each contiguous vocabulary row and transfer only the typed results.
+void muse_greedy_select_rows(MuseGreedySel * sel, const float * logits, int vocab, int rows,
+                             hipStream_t st, MuseSelResult * out);
 void muse_greedy_select(struct MuseGreedySel * sel, const float * row, int v, hipStream_t st,
                         struct MuseSelResult * out);
 

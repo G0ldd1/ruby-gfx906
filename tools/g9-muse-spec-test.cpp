@@ -1,11 +1,48 @@
 // g9-muse-spec-test TARGET DFLASH [K ...]  (one GPU)
 #include "muse_spec.h"
+#include "muse_greedy_select.h"
+#include <cstring>
+#include <limits>
 #include "text.h"
 #include <cstdio>
 using namespace g9;
 static void check(bool ok, const char *why) {
     if (!ok)
         throw std::runtime_error(why);
+}
+
+static void select_verified_rows() {
+    constexpr int vocab = 517, rows = 3;
+    std::vector<float> scores(rows * vocab, -1.0f);
+    scores[2] = scores[514] = 4.0f;
+    scores[vocab + 260] = 6.0f;
+    scores[vocab + 259] = scores[vocab + 516] = 5.0f;
+    scores[2 * vocab + 4] = std::numeric_limits<float>::quiet_NaN();
+    scores[2 * vocab + 516] = std::numeric_limits<float>::infinity();
+    DevBuf logits(scores.size() * sizeof(float));
+    DevBuf bins(rows * muse_sel_scratch_bytes(vocab)), output(rows * sizeof(MuseSelResult));
+    G9_CK(hipMemcpy(logits.p, scores.data(), logits.n, hipMemcpyHostToDevice));
+    struct Workspace {
+        MuseGreedySel sel;
+        ~Workspace() { (void) muse_sel_workspace_teardown(&sel, nullptr); }
+    } scratch;
+    scratch.sel.scratch = bins.p;
+    scratch.sel.scratch_bytes = bins.n;
+    scratch.sel.result = output.as<MuseSelResult>();
+    scratch.sel.result_rows = rows;
+    bins.p = output.p = nullptr;
+    MuseSelResult selected[rows];
+    try {
+        muse_greedy_select_rows(&scratch.sel, logits.as<float>(), vocab, rows, nullptr, selected);
+    } catch (...) {
+        if (scratch.sel.quarantined) muse_sel_retain_buf(&scratch.sel, logits.p, logits.n);
+        throw;
+    }
+    check(selected[0].best == 2 && selected[0].second == 514 && !selected[0].nonfinite, "cross-block tied row");
+    check(selected[1].best == 260 && selected[1].second == 259 && !selected[1].nonfinite, "cross-block runner-up");
+    check(selected[2].nonfinite == 2 && selected[2].first_bad == 4, "bad values stay in their own row");
+    check(scratch.sel.d2h_bytes == sizeof selected, "batched readback size");
+    puts("batched verification selection PASS");
 }
 
 // Compare every allocated byte against an independent cache that never
@@ -52,13 +89,14 @@ static void rollback(int mode) {
     MuseKvCache a, b;
     init(a);
     init(b);
+    DevBuf snapshot;
     for (int keep = 1; keep <= 16; keep++) {
         for (auto c : {&a, &b}) {
             c->reset(nullptr);
             append(*c, 0, 16);
             append(*c, 16, 14);
         }
-        MuseUndo undo(a, nullptr, 30, 16);
+        MuseUndo undo(a, nullptr, 30, 16, &snapshot);
         append(a, 30, 16);
         undo.commit(keep);
         append(b, 30, keep);
@@ -79,7 +117,8 @@ namespace g9 {
 // locations in every plane with feeding just the committed rows.
 struct MuseDraftFixture {
     static void run(const char *path) {
-        MuseDraft d(path, nullptr);
+        const char * fast = getenv("G9_MUSE_SPEC_FAST");
+        MuseDraft d(path, nullptr, fast && !strcmp(fast, "1"));
         constexpr int E = 6656, pos = 2047;
         DevBuf hidden(16 * E * 4);
         std::vector<float> host(16 * E);
@@ -116,6 +155,7 @@ int main(int argc, char **argv) try {
     if (argc < 3)
         return 2;
     setbuf(stdout, nullptr);
+    select_verified_rows();
     for (int i = 0; i < 4; i++)
         rollback(i);
     MuseDraftFixture::run(argv[2]);

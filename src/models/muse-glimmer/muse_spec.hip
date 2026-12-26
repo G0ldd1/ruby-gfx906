@@ -48,7 +48,11 @@ __global__ void glu(float *x, const float *y) {
     x[i] = a / (1 + expf(-a)) * y[i];
 }
 } // namespace muse_spec
-MuseDraft::MuseDraft(const std::string &path, hipStream_t stream) : st(stream), mm(st) {
+MuseDraft::MuseDraft(const std::string &path, hipStream_t stream, bool fast) : st(stream), mm(st) {
+    mm.set_speculative_packed(fast);
+    mm.set_packed_generation(fast);
+    const char * compact_env = getenv("G9_MUSE_SPEC_COMPACT_DRAFT");
+    compact = fast && compact_env && !strcmp(compact_env, "1");
     file.open(path);
     auto &f = file;
     auto check = [](bool ok) {
@@ -112,6 +116,14 @@ void MuseDraft::project(const std::string &name, float *in, float *out, int rows
     auto &m = weights.mat(name);
     mm.run(m, in, m.L.K, out, m.L.N, rows);
 }
+void MuseDraft::project_group(const DevMat * const * matrices, float * const * outputs, int n,
+                              float * input, int rows) {
+    if (mm.packed_generation() && mm.try_packed(matrices, n, input, matrices[0]->L.K, outputs, rows))
+        return;
+    for (int i = 0; i < n; ++i)
+        mm.run(*matrices[i], input, matrices[i]->L.K, outputs[i], matrices[i]->L.N, rows);
+}
+
 void MuseDraft::capture(int layer, const float *hidden, int rows) {
     if (layer < 2 || (layer - 2) % 12 || layer > 50)
         return;
@@ -160,8 +172,9 @@ void MuseDraft::feed(int pos) {
     muse_spec::rms<<<n, 64, 0, st>>>(x.as<float>(), weights.vec("enc.output_norm.weight"), norm.as<float>());
     state.ring_busy = true;
     for (int l = 0; l < 5; l++) {
-        project(B(l, "attn_k.weight"), norm.as<float>(), k.as<float>(), n);
-        project(B(l, "attn_v.weight"), norm.as<float>(), v.as<float>(), n);
+        const DevMat * kv[] = {&weights.mat(B(l, "attn_k.weight")), &weights.mat(B(l, "attn_v.weight"))};
+        float * kv_out[] = {k.as<float>(), v.as<float>()};
+        project_group(kv, kv_out, 2, norm.as<float>(), n);
         muse_spec::rotate<<<dim3(8, n), 64, 0, st>>>(k.as<float>(), weights.vec(B(l, "attn_k_norm.weight")), first,
                                                      1);
         muse_spec::store<<<dim3(8, n), 128, 0, st>>>(state.ring.as<float>(), k.as<float>(), v.as<float>(), l,
@@ -178,44 +191,50 @@ std::vector<int32_t> MuseDraft::propose(int anchor, int pos, int count, const GG
                                         const TensorInfo &emb, const DevMat &head) {
     if (pos != state.hi || staged || pos < 1 || count < 1 || count >= T || anchor < 0 || anchor >= V)
         throw std::logic_error("Muse draft position or width");
-    std::vector<float> input(T * E);
+    const int active = compact ? count + 1 : T;
+    std::vector<float> input(active * E);
     embed_row(target, emb, anchor, input.data());
     embed_row(target, emb, 201818, input.data() + E);
-    for (int i = 2; i < T; i++)
+    for (int i = 2; i < active; i++)
         std::copy_n(input.data() + E, E, input.data() + i * E);
     auto X = x.as<float>(), N = norm.as<float>(), A = inter.as<float>(), D = dyn.as<float>(), O = o.as<float>(),
          Q = q.as<float>(), K = k.as<float>(), L = v.as<float>();
-    G9_CK(hipMemcpyAsync(X, input.data(), T * E * 4, hipMemcpyHostToDevice, st));
+    G9_CK(hipMemcpyAsync(X, input.data(), active * E * 4, hipMemcpyHostToDevice, st));
     mm.begin();
     state.ring_busy = true;
     for (int l = 0; l < 5; l++) {
         auto mix = [&](const char *name, int side) {
             auto p = B(l, name);
             if (!side) {
-                muse_spec::rms<<<T, 64, 0, st>>>(X, weights.vec(p + "_norm.weight"), N);
-                project(p + "_conv_proj.weight", N, D, T);
+                muse_spec::rms<<<active, 64, 0, st>>>(X, weights.vec(p + "_norm.weight"), N);
+                project(p + "_conv_proj.weight", N, D, active);
             }
-            muse_spec::convolve<<<T, 256, 0, st>>>(side ? O : N, D, weights.vec(p + "_conv_base"), side ? X : A,
+            muse_spec::convolve<<<active, 256, 0, st>>>(side ? O : N, D, weights.vec(p + "_conv_base"), side ? X : A,
                                                    side);
         };
         mix("attn", 0);
-        project(B(l, "attn_q.weight"), A, Q, T);
-        project(B(l, "attn_k.weight"), A, K, T);
-        project(B(l, "attn_v.weight"), A, L, T);
-        muse_spec::rotate<<<dim3(32, T), 64, 0, st>>>(Q, weights.vec(B(l, "attn_q_norm.weight")), pos,
+        const DevMat * qkv[] = {&weights.mat(B(l, "attn_q.weight")), &weights.mat(B(l, "attn_k.weight")),
+                               &weights.mat(B(l, "attn_v.weight"))};
+        float * qkv_out[] = {Q, K, L};
+        project_group(qkv, qkv_out, 3, A, active);
+        muse_spec::rotate<<<dim3(32, active), 64, 0, st>>>(Q, weights.vec(B(l, "attn_q_norm.weight")), pos,
                                                       1.f / sqrtf(128.f));
-        muse_spec::rotate<<<dim3(8, T), 64, 0, st>>>(K, weights.vec(B(l, "attn_k_norm.weight")), pos, 1);
-        k_dm_attn<<<T * 32, 32, 0, st>>>(Q, K, L, state.ring.as<float>(), N, state.lo, state.hi, pos, l);
-        project(B(l, "attn_output.weight"), N, O, T);
+        muse_spec::rotate<<<dim3(8, active), 64, 0, st>>>(K, weights.vec(B(l, "attn_k_norm.weight")), pos, 1);
+        if (compact)
+            k_dm_attn<true><<<active * 32, 32, 0, st>>>(Q, K, L, state.ring.as<float>(), N, state.lo, state.hi, pos, l, active);
+        else
+            k_dm_attn<><<<T * 32, 32, 0, st>>>(Q, K, L, state.ring.as<float>(), N, state.lo, state.hi, pos, l);
+        project(B(l, "attn_output.weight"), N, O, active);
         mix("attn", 1);
         mix("ffn", 0);
-        project(B(l, "ffn_gate.weight"), A, gate.as<float>(), T);
-        project(B(l, "ffn_up.weight"), A, up.as<float>(), T);
-        muse_spec::glu<<<T * F / 256, 256, 0, st>>>(gate.as<float>(), up.as<float>());
-        project(B(l, "ffn_down.weight"), gate.as<float>(), O, T);
+        const DevMat * ff[] = {&weights.mat(B(l, "ffn_gate.weight")), &weights.mat(B(l, "ffn_up.weight"))};
+        float * ff_out[] = {gate.as<float>(), up.as<float>()};
+        project_group(ff, ff_out, 2, A, active);
+        muse_spec::glu<<<active * F / 256, 256, 0, st>>>(gate.as<float>(), up.as<float>());
+        project(B(l, "ffn_down.weight"), gate.as<float>(), O, active);
         mix("ffn", 1);
     }
-    muse_spec::rms<<<T, 64, 0, st>>>(X, weights.vec("output_norm.weight"), N);
+    muse_spec::rms<<<active, 64, 0, st>>>(X, weights.vec("output_norm.weight"), N);
     // Row zero is the anchor. The selector walks the top-16 candidates
     // for each mask row, conditioned on the preceding selected token.
     project("selector_hidden.weight", N + E, D, count);
@@ -261,15 +280,16 @@ std::vector<int32_t> MuseDraft::propose(int anchor, int pos, int count, const GG
     return result;
 }
 
-MuseUndo::MuseUndo(MuseKvCache &c, hipStream_t stream, int pos, int n)
-    : cache(c), st(stream), start(pos), rows(n) {
+MuseUndo::MuseUndo(MuseKvCache &c, hipStream_t stream, int pos, int n, DevBuf * reusable)
+    : cache(c), st(stream), start(pos), rows(n), shadow(reusable ? *reusable : local_shadow) {
     if (n < 1 || n > 16 || pos < 0 || pos > c.capacity - n || c.poisoned || c.phys_hw > pos ||
         !std::all_of(c.filled.begin(), c.filled.end(), [&](int h) { return h == pos; }))
         throw std::logic_error("Muse verification frontier");
     {
         if (c.bounded && n > c.ring_rows)
             throw std::logic_error("Muse verification exceeds ring");
-        shadow.alloc(size_t(n) * c.layers * (c.k_row_bytes + c.v_row_bytes));
+        const size_t bytes = size_t(n) * c.layers * (c.k_row_bytes + c.v_row_bytes);
+        if (shadow.n < bytes) shadow.alloc(bytes);
         transfer(false, 0);
     }
 }
