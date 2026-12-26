@@ -105,6 +105,35 @@ DECODE_OK = {"accepted_tokens": 1000, "elapsed_incl_all_costs_s": 10.0, "accepta
 PP_OK = {"prompt_tokens": 8192, "warmup_excluded": True, "prefix_reuse_excluded": True,
          "elapsed_s": 16.0, "tokens_per_s": 512.0}
 
+# BL-127.2 observation fixtures: valid for the admitted primary in every respect except the fault
+# under test. All synthetic; none of them is release evidence. fresh 20.0 s vs cached 4.0 s is a
+# derived speedup of 5.0, which is what the contradictory-speedups refusal is graded against.
+PREFIX_OK = {"variant": ISTA, "synthetic": False, "target_sha256": ISTA_SHA,
+             "fresh_prefill_s": 20.0, "cached_prefill_s": 4.0,
+             "prefix_tokens": 4096, "suffix_tokens": 4096,
+             "parity_exact": True, "kv_bytes_saved": 8388608, "reused_tokens": 4096}
+LONGCTX_OK = {"variant": ISTA, "synthetic": False, "target_sha256": ISTA_SHA,
+              "ctx_ceiling": 131072, "prompt_tokens": 131072,
+              "negative_over_ceiling_refused": True, "needle_recalled": True,
+              "kv_modes_tested": ["f16", "k=f16,v=q8_0", "q8_0"], "kv_parity_match": True,
+              "prefill_s": 240.0, "decode_tok_s": 41.0}
+BEHAVIOR_CASE = {"name": "structured-list", "passed": True, "tokens_generated": 220,
+                 "eos_clean": True, "no_repetition_loop": True, "spec_greedy_bit_identical": True}
+BEHAVIOR_OK = {"variant": ISTA, "synthetic": False, "target_sha256": ISTA_SHA,
+               "draft_sha256": DRAFT_SHA, "chat_template_clean": True,
+               "cases": [BEHAVIOR_CASE,
+                         {"name": "en-fr-translate", "passed": True, "tokens_generated": 96,
+                          "eos_clean": False, "no_repetition_loop": True,
+                          "spec_greedy_bit_identical": True}]}
+CLIAPI_OK = {"variant": ISTA, "synthetic": False, "target_sha256": ISTA_SHA,
+             "g9_gen_exit": 0, "g9_server_health_ok": True, "chat_completions_ok": True,
+             "stream_sse_ok": True, "invalid_flag_refused": True, "default_route_isolated": True}
+ROLLBACK_OK = {"variant": ISTA, "synthetic": False, "target_sha256": ISTA_SHA,
+               "draft_sha256": DRAFT_SHA, "block_size": 16,
+               "rejection_lengths_tested": list(range(16)),
+               "target_kv_byte_exact": True, "drafter_ring_byte_exact": True,
+               "post_rollback_ids_identical": True, "reject_rate_cases_passed": True}
+
 Q = None
 
 
@@ -1593,6 +1622,395 @@ class TestS8ResultsRowIntegrity(QualCase):
         for claim in ("tok/s", "tokens per second", "throughput", "faster", "performance gain"):
             self.assertNotIn(claim, lowered,
                              "CLI help claims %s; synthetic tests measure nothing about speed" % claim)
+
+
+class TestS9BL1272EvidenceChecks(QualCase):
+    """Scenario 9 (BL-127.2): the five evidence-file checks prefix, longctx, behavior, cliapi and
+    rollback. Each grades one --*-obs JSON document against the admitted pins, fail-closed: missing
+    or malformed evidence FAILs with the specific reason, an absent --*-obs flag BLOCKS on --check
+    all, and a pair or drafter with no admitted digest BLOCKs before grading. Every PASS here is on
+    synthetic evidence and is not a release qualification.
+    """
+
+    def pins(self, ev):
+        return ev.load()["pins"]
+
+    def obs_file(self, name, obj):
+        path = os.path.join(self.root, name)
+        _write_json(path, obj)
+        return path
+
+    # -- shared preflight: identity, synthetic, variant, blocking -----------------
+
+    def test_missing_or_malformed_evidence_fails_never_crashes(self):
+        """A check pointed at an absent or malformed file FAILs with its loader's reason; the check
+        function given None FAILs as unreadable. Neither raises, and neither passes."""
+        ev = self.tree()
+        bad = os.path.join(self.root, "bad-obs.json")
+        _write(bad, "{not json")
+        absent = os.path.join(self.root, "absent-obs.json")
+        for check, extra in (("prefix", "prefix_obs"), ("longctx", "longctx_obs"),
+                             ("behavior", "behavior_obs"), ("cliapi", "cliapi_obs"),
+                             ("rollback", "rollback_obs")):
+            with self.subTest(check=check):
+                for label, path in (("absent", absent), ("malformed", bad)):
+                    proc = ev.run(check, cwd=self.elsewhere(), **{extra: path})
+                    self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+                    self.assertIn("FAIL " + check, proc.stdout)
+                    self.assertIn("unreadable" if label == "malformed" else "missing", proc.stdout)
+                    self.assertNotIn("PASS " + check, proc.stdout)
+
+    def test_absent_flag_blocks_on_check_all_and_never_silently_passes(self):
+        """On --check all a check whose evidence flag was not given reports BLOCKED naming the flag
+        it wanted, and the aggregate exits 1 even with every other input valid."""
+        ev = self.tree()
+        proc = ev.run("all", cwd=self.elsewhere(), results=ev.results, results_obs=ev.results_obs)
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        for check, flag in (("prefix", "--prefix-obs"), ("longctx", "--longctx-obs"),
+                            ("behavior", "--behavior-obs"), ("cliapi", "--cliapi-obs"),
+                            ("rollback", "--rollback-obs")):
+            self.assertIn("BLOCKED " + check, proc.stdout)
+            self.assertIn(flag + " not given", proc.stdout)
+            self.assertNotIn("PASS " + check, proc.stdout)
+
+    def test_unreadable_synthetic_wrong_variant_or_digest_is_refused_for_every_check(self):
+        """The shared contract holds for all five checks: synthetic must be an explicit false,
+        variant must name the admitted pair, and the pinned digests are required. A wrong-but-valid
+        digest is refused exactly as decode refuses one; the historical spelling is accepted only
+        when the modern key is absent, and both present must agree."""
+        ev = self.tree()
+        pins = self.pins(ev)
+        cases = [("check_prefix_single", dict(PREFIX_OK), (ISTA, pins)),
+                 ("check_longctx_single", dict(LONGCTX_OK), (ISTA, pins)),
+                 ("check_behavior_single", dict(BEHAVIOR_OK), (ISTA, DRAFT, pins)),
+                 ("check_cliapi_single", dict(CLIAPI_OK), (ISTA, pins)),
+                 ("check_rollback_single", dict(ROLLBACK_OK), (ISTA, DRAFT, pins))]
+        for fname, ok, args in cases:
+            fn = getattr(Q, fname)
+            with self.subTest(check=fname):
+                self.assertEqual("PASS", fn(dict(ok), *args)[0])
+                self.assertEqual("FAIL", fn(None, *args)[0])
+                for label, over in (("synthetic=true", {"synthetic": True}),
+                                    ("synthetic absent", {"synthetic": None}),
+                                    ("synthetic as 0", {"synthetic": 0})):
+                    doc = dict(ok)
+                    if label == "synthetic absent":
+                        doc.pop("synthetic")
+                    else:
+                        doc.update(over)
+                    verdict, reason = fn(doc, *args)
+                    self.assertEqual("FAIL", verdict, label)
+                    self.assertIn("synthetic", reason)
+                verdict, reason = fn(dict(ok, variant=UD), *args)
+                self.assertEqual("FAIL", verdict)
+                self.assertIn("!= admitted pair", reason)
+                wrong = dict(ok, target_sha256=UD_SHA)
+                verdict, reason = fn(wrong, *args)
+                self.assertEqual("FAIL", verdict)
+                self.assertIn("wrong-but-valid digest refused", reason)
+                missing = dict(ok)
+                missing.pop("target_sha256")
+                self.assertEqual("FAIL", fn(missing, *args)[0])
+                legacy = dict(ok)
+                legacy["target_model_sha256"] = legacy.pop("target_sha256")
+                self.assertEqual("PASS", fn(legacy, *args)[0],
+                                 "the historical target_model_sha256 spelling must still bind")
+                both = dict(legacy, target_sha256=ISTA_SHA, target_model_sha256=UD_SHA)
+                verdict, reason = fn(both, *args)
+                self.assertEqual("FAIL", verdict)
+                self.assertIn("disagree", reason)
+
+    def test_unpinned_pair_or_draft_blocks_before_grading(self):
+        """A pair or drafter with no admitted digest is never graded: the verdict is BLOCKED naming
+        PENDING-BL50, whatever the document otherwise says."""
+        ev = self.tree()
+        pins = self.pins(ev)
+        for variant in UNPINNED:
+            with self.subTest(pair=variant):
+                verdict, reason = Q.check_prefix_single(dict(PREFIX_OK), variant, pins)
+                self.assertEqual("BLOCKED", verdict)
+                self.assertIn("PENDING-BL50", reason)
+                verdict2, _ = Q.check_rollback_single(dict(ROLLBACK_OK), variant, DRAFT, pins)
+                self.assertEqual("BLOCKED", verdict2)
+        verdict, reason = Q.check_behavior_single(dict(BEHAVIOR_OK), ISTA, PENDING_DRAFT, pins)
+        self.assertEqual("BLOCKED", verdict)
+        self.assertIn(PENDING_DRAFT, reason)
+        verdict2, _ = Q.check_rollback_single(dict(ROLLBACK_OK), ISTA, PENDING_DRAFT, pins)
+        self.assertEqual("BLOCKED", verdict2)
+
+    # -- prefix --------------------------------------------------------------------
+
+    def test_prefix_valid_evidence_passes_on_function_and_command_line(self):
+        ev = self.tree()
+        verdict, reason = Q.check_prefix_single(dict(PREFIX_OK), ISTA, self.pins(ev))
+        self.assertEqual("PASS", verdict, reason)
+        self.assertIn(ISTA, reason)
+        path = self.obs_file("prefix-obs.json", PREFIX_OK)
+        proc = ev.run("prefix", cwd=self.elsewhere(), prefix_obs=path)
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("PASS prefix", proc.stdout)
+
+    def test_prefix_refuses_defective_timings_and_accounting(self):
+        ev = self.tree()
+        pins = self.pins(ev)
+        faults = {
+            "missing durations": ({"fresh_prefill_s": None, "cached_prefill_s": None}, "fresh_prefill_s"),
+            "zero fresh": ({"fresh_prefill_s": 0.0}, "fresh_prefill_s"),
+            "negative cached": ({"cached_prefill_s": -1.0}, "cached_prefill_s"),
+            "boolean duration": ({"fresh_prefill_s": True}, "fresh_prefill_s"),
+            "cached not faster": ({"cached_prefill_s": 20.0}, "not a prefix hit"),
+            "nonpositive prefix_tokens": ({"prefix_tokens": 0}, "prefix_tokens"),
+            "boolean suffix_tokens": ({"suffix_tokens": True}, "suffix_tokens"),
+            "parity missing": ({"parity_exact": None}, "parity_exact"),
+            "parity as string": ({"parity_exact": "true"}, "parity_exact"),
+            "no reuse accounting": ({"kv_bytes_saved": None, "reused_tokens": 1}, "no reuse accounting"),
+            "negative bytes saved": ({"kv_bytes_saved": -1, "reused_tokens": 1}, "no reuse accounting"),
+            "contradictory speedup": ({"speedup": 3.0}, "contradictory speedups"),
+            "boolean speedup": ({"speedup": True}, "speedup invalid"),
+        }
+        for label, (over, needle) in faults.items():
+            with self.subTest(fault=label):
+                doc = dict(PREFIX_OK)
+                doc.update(over)
+                verdict, reason = Q.check_prefix_single(doc, ISTA, pins)
+                self.assertEqual("FAIL", verdict, "accepted a %s fault" % label)
+                self.assertIn(needle, reason)
+
+        # Reuse may be accounted either way, and a within-tolerance speedup is consistent.
+        alt = dict(PREFIX_OK)
+        alt.pop("kv_bytes_saved")
+        self.assertEqual("PASS", Q.check_prefix_single(alt, ISTA, pins)[0])
+        both_zero_saved = dict(PREFIX_OK, kv_bytes_saved=0, reused_tokens=4096)
+        self.assertEqual("PASS", Q.check_prefix_single(both_zero_saved, ISTA, pins)[0])
+        for speed in (5.0, 5.0 * 1.004):
+            self.assertEqual("PASS", Q.check_prefix_single(dict(PREFIX_OK, speedup=speed), ISTA, pins)[0],
+                             "speedup %.4f is within the 0.5%% agreement band of 5.0" % speed)
+
+    # -- longctx -------------------------------------------------------------------
+
+    def test_longctx_valid_evidence_passes_on_function_and_command_line(self):
+        ev = self.tree()
+        verdict, reason = Q.check_longctx_single(dict(LONGCTX_OK), ISTA, self.pins(ev))
+        self.assertEqual("PASS", verdict, reason)
+        self.assertIn("131072", reason)
+        path = self.obs_file("longctx-obs.json", LONGCTX_OK)
+        proc = ev.run("longctx", cwd=self.elsewhere(), longctx_obs=path)
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("PASS longctx", proc.stdout)
+
+    def test_longctx_refuses_weak_ceiling_unrun_negative_and_mode_claims(self):
+        ev = self.tree()
+        pins = self.pins(ev)
+        faults = {
+            "ceiling below milestone": ({"ctx_ceiling": 4096}, "power of two"),
+            "ceiling not a power of two": ({"ctx_ceiling": 100000}, "power of two"),
+            "boolean ceiling": ({"ctx_ceiling": True}, "power of two"),
+            "prompt past its own ceiling": ({"prompt_tokens": 131073}, "exceeds the claimed ctx_ceiling"),
+            "zero prompt tokens": ({"prompt_tokens": 0}, "prompt_tokens"),
+            "over-ceiling not refused": ({"negative_over_ceiling_refused": False}, "negative_over_ceiling_refused"),
+            "needle not recalled": ({"needle_recalled": False}, "needle_recalled"),
+            "no kv modes": ({"kv_modes_tested": []}, "non-empty list"),
+            "kv modes not a list": ({"kv_modes_tested": "f16"}, "non-empty list"),
+            "unknown kv mode": ({"kv_modes_tested": ["f16", "q4_0"]}, "not an admitted KV mode"),
+            "repeated kv mode": ({"kv_modes_tested": ["f16", "f16"]}, "repeats a mode"),
+            "kv parity false": ({"kv_parity_match": False}, "kv_parity_match"),
+            "zero prefill": ({"prefill_s": 0.0}, "prefill_s"),
+            "boolean decode rate": ({"decode_tok_s": True}, "decode_tok_s"),
+        }
+        for label, (over, needle) in faults.items():
+            with self.subTest(fault=label):
+                verdict, reason = Q.check_longctx_single(dict(LONGCTX_OK, **over), ISTA, pins)
+                self.assertEqual("FAIL", verdict, "accepted a %s fault" % label)
+                self.assertIn(needle, reason)
+
+        # A milestone ceiling exactly 8192 with the prompt at the ceiling is the minimum pass.
+        ok8192 = dict(LONGCTX_OK, ctx_ceiling=8192, prompt_tokens=8192)
+        self.assertEqual("PASS", Q.check_longctx_single(ok8192, ISTA, pins)[0])
+
+    # -- behavior --------------------------------------------------------------------
+
+    def test_behavior_valid_evidence_passes_on_function_and_command_line(self):
+        ev = self.tree()
+        verdict, reason = Q.check_behavior_single(dict(BEHAVIOR_OK), ISTA, DRAFT, self.pins(ev))
+        self.assertEqual("PASS", verdict, reason)
+        path = self.obs_file("behavior-obs.json", BEHAVIOR_OK)
+        proc = ev.run("behavior", cwd=self.elsewhere(), behavior_obs=path)
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("PASS behavior", proc.stdout)
+
+    def test_behavior_failed_case_is_named_and_every_case_field_is_graded(self):
+        ev = self.tree()
+        pins = self.pins(ev)
+        failed = dict(BEHAVIOR_CASE, name="json-extract", passed=False)
+        doc = dict(BEHAVIOR_OK, cases=[dict(BEHAVIOR_CASE), failed])
+        verdict, reason = Q.check_behavior_single(doc, ISTA, DRAFT, pins)
+        self.assertEqual("FAIL", verdict)
+        self.assertIn("json-extract", reason)
+
+        faults = {
+            "chat template not clean": ({"chat_template_clean": False}, "chat_template_clean"),
+            "chat template string": ({"chat_template_clean": "yes"}, "chat_template_clean"),
+            "no cases": ({"cases": []}, "non-empty list"),
+            "cases not a list": ({"cases": "structured-list"}, "non-empty list"),
+            "case not an object": ({"cases": ["structured-list"]}, "cases[0] is str"),
+            "blank case name": ({"cases": [dict(BEHAVIOR_CASE, name="  ")]}, "non-blank name"),
+            "zero tokens generated": ({"cases": [dict(BEHAVIOR_CASE, tokens_generated=0)]}, "tokens_generated"),
+            "boolean tokens generated": ({"cases": [dict(BEHAVIOR_CASE, tokens_generated=True)]}, "tokens_generated"),
+            "eos_clean absent": ({"cases": [dict(BEHAVIOR_CASE, eos_clean=None)]}, "eos_clean"),
+            "eos_clean as string": ({"cases": [dict(BEHAVIOR_CASE, eos_clean="yes")]}, "eos_clean"),
+            "repetition loop": ({"cases": [dict(BEHAVIOR_CASE, no_repetition_loop=False)]}, "no_repetition_loop"),
+            "spec not identical": ({"cases": [dict(BEHAVIOR_CASE, spec_greedy_bit_identical=False)]}, "spec_greedy_bit_identical"),
+            "spec claim absent": ({"cases": [{k: v for k, v in BEHAVIOR_CASE.items() if k != "spec_greedy_bit_identical"}]}, "spec_greedy_bit_identical"),
+        }
+        for label, (over, needle) in faults.items():
+            with self.subTest(fault=label):
+                doc = dict(BEHAVIOR_OK)
+                doc.update(over)
+                verdict, reason = Q.check_behavior_single(doc, ISTA, DRAFT, pins)
+                self.assertEqual("FAIL", verdict, "accepted a %s fault" % label)
+                self.assertIn(needle, reason)
+
+        # eos_clean=False is a legitimate overran run, not a defect: only its absence or type is.
+        overran = dict(BEHAVIOR_OK, cases=[dict(BEHAVIOR_CASE, eos_clean=False)])
+        self.assertEqual("PASS", Q.check_behavior_single(overran, ISTA, DRAFT, pins)[0])
+        # The draft digest binds too.
+        verdict, reason = Q.check_behavior_single(dict(BEHAVIOR_OK, draft_sha256=UD_SHA), ISTA, DRAFT, pins)
+        self.assertEqual("FAIL", verdict)
+        self.assertIn("wrong-but-valid digest refused", reason)
+
+    # -- cliapi ----------------------------------------------------------------------
+
+    def test_cliapi_valid_evidence_passes_on_function_and_command_line(self):
+        ev = self.tree()
+        verdict, reason = Q.check_cliapi_single(dict(CLIAPI_OK), ISTA, self.pins(ev))
+        self.assertEqual("PASS", verdict, reason)
+        path = self.obs_file("cliapi-obs.json", CLIAPI_OK)
+        proc = ev.run("cliapi", cwd=self.elsewhere(), cliapi_obs=path)
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("PASS cliapi", proc.stdout)
+
+    def test_cliapi_refuses_failing_exit_and_every_unmet_acceptance(self):
+        ev = self.tree()
+        pins = self.pins(ev)
+        for label, over in (("exit 1", {"g9_gen_exit": 1}),
+                            ("exit absent", {"g9_gen_exit": None}),
+                            ("exit as bool", {"g9_gen_exit": True}),
+                            ("exit as string", {"g9_gen_exit": "0"})):
+            with self.subTest(fault=label):
+                doc = dict(CLIAPI_OK)
+                if over["g9_gen_exit"] is None:
+                    doc.pop("g9_gen_exit")
+                else:
+                    doc.update(over)
+                verdict, reason = Q.check_cliapi_single(doc, ISTA, pins)
+                self.assertEqual("FAIL", verdict)
+                self.assertIn("g9_gen_exit", reason)
+        for key in ("g9_server_health_ok", "chat_completions_ok", "stream_sse_ok",
+                    "invalid_flag_refused", "default_route_isolated"):
+            for label, value in (("false", False), ("string", "true"), ("absent", None)):
+                with self.subTest(acceptance=key, fault=label):
+                    doc = dict(CLIAPI_OK)
+                    if value is None:
+                        doc.pop(key)
+                    else:
+                        doc[key] = value
+                    verdict, reason = Q.check_cliapi_single(doc, ISTA, pins)
+                    self.assertEqual("FAIL", verdict)
+                    self.assertIn(key, reason)
+
+    # -- rollback ----------------------------------------------------------------------
+
+    def test_rollback_valid_evidence_passes_on_function_and_command_line(self):
+        ev = self.tree()
+        verdict, reason = Q.check_rollback_single(dict(ROLLBACK_OK), ISTA, DRAFT, self.pins(ev))
+        self.assertEqual("PASS", verdict, reason)
+        self.assertIn("16", reason)
+        path = self.obs_file("rollback-obs.json", ROLLBACK_OK)
+        proc = ev.run("rollback", cwd=self.elsewhere(), rollback_obs=path)
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("PASS rollback", proc.stdout)
+
+    def test_rollback_refuses_missing_rejection_length_or_byte_claim(self):
+        ev = self.tree()
+        pins = self.pins(ev)
+        small = dict(ROLLBACK_OK, block_size=4, rejection_lengths_tested=[0, 1, 2])
+        verdict, reason = Q.check_rollback_single(small, ISTA, DRAFT, pins)
+        self.assertEqual("FAIL", verdict)
+        self.assertIn("first missing: 3", reason)
+        complete_small = dict(small, rejection_lengths_tested=[0, 1, 2, 3])
+        self.assertEqual("PASS", Q.check_rollback_single(complete_small, ISTA, DRAFT, pins)[0])
+
+        faults = {
+            "tiny block size": ({"block_size": 3}, "block_size"),
+            "boolean block size": ({"block_size": True}, "block_size"),
+            "empty lengths": ({"rejection_lengths_tested": []}, "non-empty list"),
+            "lengths not a list": ({"rejection_lengths_tested": "0,1,2,3"}, "non-empty list"),
+            "negative length": ({"block_size": 4, "rejection_lengths_tested": [-1, 0, 1, 2, 3]}, "nonnegative"),
+            "boolean length entry": ({"block_size": 4, "rejection_lengths_tested": [0, 1, 2, True]}, "nonnegative"),
+            "duplicate length": ({"block_size": 4, "rejection_lengths_tested": [0, 1, 2, 2]}, "repeats a length"),
+            "kv bytes not exact": ({"target_kv_byte_exact": False}, "target_kv_byte_exact"),
+            "rings not exact": ({"drafter_ring_byte_exact": "yes"}, "drafter_ring_byte_exact"),
+            "post-rollback ids differ": ({"post_rollback_ids_identical": None}, "post_rollback_ids_identical"),
+            "reject-rate cases failed": ({"reject_rate_cases_passed": 0}, "reject_rate_cases_passed"),
+        }
+        for label, (over, needle) in faults.items():
+            with self.subTest(fault=label):
+                doc = dict(ROLLBACK_OK)
+                doc.update(over)
+                verdict, reason = Q.check_rollback_single(doc, ISTA, DRAFT, pins)
+                self.assertEqual("FAIL", verdict, "accepted a %s fault" % label)
+                self.assertIn(needle, reason)
+
+    # -- the ten-check aggregate -------------------------------------------------------
+
+    def test_check_all_with_every_evidence_passes_all_ten_checks(self):
+        """The full-admission shape of --check all: with every evidence file present and valid, all
+        ten checks PASS and the exit status is 0. Every input is synthetic, so this proves the
+        plumbing, not any release."""
+        ev = self.tree()
+        decode = dict(DECODE_OK, variant=ISTA, synthetic=False, target_model_sha256=ISTA_SHA,
+                      draft_model_sha256=DRAFT_SHA)
+        pp = dict(PP_OK, variant=ISTA, target_model_sha256=ISTA_SHA)
+        proc = ev.run("all", cwd=self.elsewhere(),
+                      decode_obs=self.obs_file("decode-obs.json", decode),
+                      pp_obs=self.obs_file("pp-obs.json", pp),
+                      results=ev.results, results_obs=ev.results_obs,
+                      prefix_obs=self.obs_file("prefix-obs.json", PREFIX_OK),
+                      longctx_obs=self.obs_file("longctx-obs.json", LONGCTX_OK),
+                      behavior_obs=self.obs_file("behavior-obs.json", BEHAVIOR_OK),
+                      cliapi_obs=self.obs_file("cliapi-obs.json", CLIAPI_OK),
+                      rollback_obs=self.obs_file("rollback-obs.json", ROLLBACK_OK))
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        lines = self.verdicts(proc.stdout)
+        self.assertEqual([], [l for l in lines if not l.startswith("PASS ")])
+        for check in ("identity", "kld", "decode", "pp8192", "results.csv",
+                      "prefix", "longctx", "behavior", "cliapi", "rollback"):
+            self.assertIn("PASS " + check, proc.stdout)
+
+    def test_check_all_stays_blocked_or_fail_when_any_new_evidence_is_missing_or_defective(self):
+        """One missing evidence file leaves exactly that check BLOCKED; one defective file FAILs it.
+        Either way the aggregate exits 1."""
+        ev = self.tree()
+        good = {"prefix": PREFIX_OK, "longctx": LONGCTX_OK, "behavior": BEHAVIOR_OK,
+                "cliapi": CLIAPI_OK, "rollback": ROLLBACK_OK}
+        all_args = {"results": ev.results, "results_obs": ev.results_obs}
+        for check, obj in good.items():
+            args = dict(all_args)
+            args[check + "_obs"] = self.obs_file(check + "-obs.json", obj)
+            with self.subTest(missing=check):
+                rest = {k: v for k, v in args.items() if k != check + "_obs"}
+                proc = ev.run("all", cwd=self.elsewhere(), **rest)
+                self.assertEqual(1, proc.returncode)
+                self.assertIn("BLOCKED " + check, proc.stdout)
+                self.assertNotIn("PASS " + check, proc.stdout)
+            with self.subTest(defective=check):
+                args2 = dict(args)
+                args2[check + "_obs"] = self.obs_file(check + "-bad.json", "not-an-object")
+                proc = ev.run("all", cwd=self.elsewhere(), **args2)
+                self.assertEqual(1, proc.returncode)
+                self.assertTrue(any(l.startswith("FAIL " + check) for l in self.verdicts(proc.stdout)),
+                                proc.stdout)
+                self.assertNotIn("PASS " + check, proc.stdout)
 
 
 if __name__ == "__main__":

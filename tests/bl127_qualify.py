@@ -7,12 +7,14 @@ nothing. Every check prints PASS, FAIL or BLOCKED with a reason; BLOCKED never P
 
 Usage
 -----
-    python tests/bl127_qualify.py --check {identity,kld,decode,pp8192,inventory,results.csv,all} \
+    python tests/bl127_qualify.py --check {identity,kld,decode,pp8192,inventory,results.csv,prefix,longctx,behavior,cliapi,rollback,all} \
         --pair <variant> --draft <drafter-variant> \
         --manifest <TSV> --records <kld.records.json> --repo <repo root> \
         --trusted-pin <TSV> [--receipt <verification.json>] [--kld-obs <scores.json>] \
         [--decode-obs <obs.json>] [--pp-obs <obs.json>] \
-        [--results <bench/results.csv>] [--results-obs <observations.json>]
+        [--results <bench/results.csv>] [--results-obs <observations.json>] \
+        [--prefix-obs <obs.json>] [--longctx-obs <obs.json>] [--behavior-obs <obs.json>] \
+        [--cliapi-obs <obs.json>] [--rollback-obs <obs.json>]
 
 Paths are ordinary filesystem paths and may contain spaces; the working directory is irrelevant.
 Only the Python standard library is imported. Exit status is 0 only when every selected check
@@ -39,6 +41,17 @@ Inputs
 --results-obs                JSON observations paired to those rows by run_id, carrying the target
     and draft digests, the metric, prompt_tokens, the elapsed field for its lane, power_w and the
     fresh/prefix state.
+--prefix-obs / --longctx-obs / --behavior-obs / --cliapi-obs / --rollback-obs
+     One JSON observation document per check (BL-127.2). Each must carry variant equal to
+     --pair, an explicit synthetic=false, and target_sha256 equal to the trusted-pin digest
+     of --pair; behavior and rollback additionally require draft_sha256 equal to the
+     trusted-pin digest of --draft. target_sha256 accepts the historical target_model_sha256
+     spelling when the modern key is absent (draft_sha256 likewise), so one evidence file can
+     serve both generations; when both spellings are present both must agree with the pin.
+     Numbers go through the same strict _num rule as decode/pp8192: non-boolean int or finite
+     float only, and zero durations or counts FAIL before division. The per-check fields are
+     graded by check_prefix_single, check_longctx_single, check_behavior_single,
+     check_cliapi_single and check_rollback_single.
 
 Fail-closed contract
 --------------------
@@ -58,11 +71,12 @@ digest but disagrees on name or size still fails. A PASS there means those rows 
 consistent and bound to this pair's admitted identity. It is NOT a release qualification and grants
 no release credit; the variant still needs the checks that remain BLOCKED.
 
-BLOCKED by design, not implemented here
----------------------------------------
-prefix, longctx, behavior, cliapi and rollback carry the reason in BLOCKED_CHECKS.
---check all prints them and exits nonzero regardless of the scored checks, so an aggregate PASS is
-unreachable while any of them is unimplemented.
+BLOCKED before grading, not FAIL
+--------------------------------
+prefix, longctx, behavior, cliapi and rollback grade --*-obs evidence files (BL-127.2). On
+--check all, a check whose evidence file was not given reports BLOCKED with its BLOCKED_CHECKS
+reason: missing evidence blocks, it never silently passes, and a check given a missing, unreadable
+or defective file FAILs with the specific reason.
 
 Provenance
 ----------
@@ -74,7 +88,10 @@ baseline, SHA256
 ACD3AC84123DD5E727454C625BCCD1E416335D73AC02DEB9D9665A229AA98EC3. M176-R08 adds the results.csv
 row-integrity check, its two loaders and this docstring, reusing the existing tables and loaders.
 No verdict, reason, exit status, pin, bound, variant, admission or release changed for the checks
-that already existed.
+that already existed. BL-127.2 implements the five checks that were BLOCKED placeholders: prefix,
+longctx, behavior, cliapi and rollback grade --prefix-obs/--longctx-obs/--behavior-obs/--cliapi-obs/
+--rollback-obs files against this module's own pin table, reusing _num and SHA_RE; EXPECTED, TARGETS,
+ROW_FOR and every verdict of the checks that already existed are unchanged.
 """
 import argparse
 import csv
@@ -119,14 +136,17 @@ RETAINED = [
     "Review 155 M2: 92/96 is smoke only; independent parity still required per file",
 ]
 BLOCKED_CHECKS = {
-    "prefix": "prefix-hit separation needs pp8192/prefix split runs; blocked until BL-125 prefix sharing is wired",
-    "longctx": ">=32K/512K acceptance needs fit + one-card load/gen; blocked (g9-info --fit exits 2)",
-    "behavior": "languages-benchmark + structured suite need server runs; blocked",
-    "cliapi": "shipped CLI/API acceptance needs BL-114 readiness; blocked",
-    "rollback": "versioned package + rollback smoke need release commit; blocked",
+    "prefix": "prefix: --prefix-obs not given (prefix-hit split-run evidence missing on --check all)",
+    "longctx": "longctx: --longctx-obs not given (>=8192 ceiling + needle + KV-mode parity evidence missing on --check all)",
+    "behavior": "behavior: --behavior-obs not given (behavior case suite + spec-vs-bare greedy parity evidence missing on --check all)",
+    "cliapi": "cliapi: --cliapi-obs not given (shipped CLI/API acceptance evidence missing on --check all)",
+    "rollback": "rollback: --rollback-obs not given (rejection-length + byte-exact rollback evidence missing on --check all)",
 }
 
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+# The KV modes a longctx observation may claim to have exercised: the runtime's admitted planes.
+# An unknown string is evidence about something else, so it is refused rather than counted.
+LONGCTX_KV_MODES = frozenset({"f16", "k=f16,v=q8_0", "q8_0"})
 ROW_FOR = {"UD-IQ2_XXS": "muse-glimmer-ud-iq2xxs", "INT4-Q4_K": "muse-glimmer-int4-q4k",
            "GSQ-RCO-IQ3_XXS": "muse-glimmer-ista-gsq-rco-iq3xxs", "GSQ-RCO-IQ2_S": "muse-glimmer-gsqrco-iq2s",
            "GSQ-RCO-IQ2_XS": "muse-glimmer-gsqrco-iq2xs", "GSQ-RCO-IQ3_S": "muse-glimmer-gsqrco-iq3s"}
@@ -568,6 +588,250 @@ def check_pp8192_single(obs, pair, pins):
     return ("PASS", "pp8192: pair %s authoritative %.2f tok/s (%s %d-%d) fresh, target-bound%s" % (pair, derived, "within" if derived <= hi else "above-stretch", lo, hi, "" if rate_rep is None else ", reported %.2f consistent" % rate_rep))
 
 
+def _is_true(v):
+    """True only for an actual JSON true. 1 and "true" are not states, mirroring the strict
+    boolean rule the results rows already apply."""
+    return v is True
+
+
+def _digest(obs, modern, legacy):
+    """The digest value an observation records under the modern key, falling back to the
+    historical key only when the modern one is absent. Returns (value, key_checked); the
+    cross-spelling agreement rule is enforced by the caller comparing against the pin."""
+    if modern in obs:
+        return obs.get(modern), modern
+    if legacy in obs:
+        return obs.get(legacy), legacy
+    return None, modern
+
+
+def _identity_blocked(pair, draft, pins, name, needs_draft):
+    """BLOCKED before grading when an admitted digest is absent, mirroring the decode/pp8192
+    contract: a PENDING-BL50 variant, or a --pair/--draft with no admitted trusted-pin row, is
+    never graded and no comparison against the absent digest is attempted."""
+    if EXPECTED.get(pair, ("", 0, None))[2] is None:
+        return ("BLOCKED", "%s: pair %s PENDING-BL50; GSQ admission pending, no checks skipped" % (name, pair))
+    if pins is None:
+        return ("BLOCKED", "%s: pair %s has no admitted digest in the trusted pin (it did not load); refused before grading" % (name, pair))
+    if pair not in pins:
+        return ("BLOCKED", "%s: pair %s has no admitted digest in the trusted pin; refused before grading" % (name, pair))
+    if needs_draft:
+        if EXPECTED.get(draft, ("", 0, None))[2] is None:
+            return ("BLOCKED", "%s: draft %s PENDING-BL50; GSQ admission pending, no checks skipped" % (name, draft))
+        if draft not in pins:
+            return ("BLOCKED", "%s: draft %s has no admitted digest in the trusted pin; refused before grading" % (name, draft))
+    return None
+
+
+def _identity_graded(obs, pair, draft, pins, name, needs_draft):
+    """The FAIL side of the identity contract: the observation must carry this pair's admitted
+    target digest, and for drafter-involving checks this pair's admitted drafter digest. A
+    wrong-but-valid digest is refused exactly as check_decode_single refuses one, and when the
+    modern and historical spellings are both present they must agree with each other too. The pin
+    itself is also compared to the admitted EXPECTED digest: a trusted pin that disagrees with the
+    admission table is a disagreement inside the gate and is refused, never silently preferred."""
+    if pins[pair][2] != EXPECTED[pair][2]:
+        return ("FAIL", "%s: pair %s trusted pin %s... != admitted EXPECTED %s... (one gate, two pins)"
+                % (name, pair, pins[pair][2][:12], EXPECTED[pair][2][:12]))
+    v, key = _digest(obs, "target_sha256", "target_model_sha256")
+    if not isinstance(v, str) or not SHA_RE.match(v):
+        return ("FAIL", "%s: %s missing/invalid (want the 64-hex pinned digest)" % (name, key))
+    if v != pins[pair][2]:
+        return ("FAIL", "%s: %s %s... != pinned %s... (wrong-but-valid digest refused)" % (name, key, v[:12], pins[pair][2][:12]))
+    if key == "target_sha256" and "target_model_sha256" in obs and obs.get("target_model_sha256") != v:
+        return ("FAIL", "%s: target_sha256 and target_model_sha256 disagree (one document, two digests)" % name)
+    if needs_draft:
+        if pins[draft][2] != EXPECTED[draft][2]:
+            return ("FAIL", "%s: draft %s trusted pin %s... != admitted EXPECTED %s... (one gate, two pins)"
+                    % (name, draft, pins[draft][2][:12], EXPECTED[draft][2][:12]))
+        d, dkey = _digest(obs, "draft_sha256", "draft_model_sha256")
+        if not isinstance(d, str) or not SHA_RE.match(d):
+            return ("FAIL", "%s: %s missing/invalid (want the 64-hex pinned digest)" % (name, dkey))
+        if d != pins[draft][2]:
+            return ("FAIL", "%s: %s %s... != pinned %s... (wrong-but-valid digest refused)" % (name, dkey, d[:12], pins[draft][2][:12]))
+        if dkey == "draft_sha256" and "draft_model_sha256" in obs and obs.get("draft_model_sha256") != d:
+            return ("FAIL", "%s: draft_sha256 and draft_model_sha256 disagree (one document, two digests)" % name)
+    return None
+
+
+def _obs_preflight(obs, pair, draft, pins, name, needs_draft):
+    """Shared opening for the five BL-127.2 checks: unreadable evidence FAILs, a missing admitted
+    digest BLOCKs, and the document must name this pair, carry an explicit synthetic=false, and
+    bind the pinned digests. Returns a (verdict, reason) tuple to return, or None to grade on."""
+    if obs is None:
+        return ("FAIL", "%s: observations unreadable" % name)
+    if not isinstance(obs, dict):
+        return ("FAIL", "%s: observation document is %s (want a single JSON object)" % (name, type(obs).__name__))
+    blocked = _identity_blocked(pair, draft, pins, name, needs_draft)
+    if blocked:
+        return blocked
+    if obs.get("synthetic") is not False:
+        return ("FAIL", "%s: synthetic must be an explicit false (got %r); synthetic=true is not release evidence" % (name, obs.get("synthetic")))
+    if obs.get("variant") != pair:
+        return ("FAIL", "%s: variant %r != admitted pair %r" % (name, obs.get("variant"), pair))
+    return _identity_graded(obs, pair, draft, pins, name, needs_draft)
+
+
+def check_prefix_single(obs, pair, pins):
+    """Prefix-hit separation: one fresh and one cached prefill of the same prompt on the pinned
+    target, greedy tokens bit-identical after the cached prefix, and the reuse actually
+    accounted. synthetic is refused, an unpinned pair blocks, and a cached run that is not
+    strictly faster is not a prefix hit."""
+    stop = _obs_preflight(obs, pair, None, pins, "prefix", False)
+    if stop:
+        return stop
+    fr = _num(obs, "fresh_prefill_s", "float")
+    ca = _num(obs, "cached_prefill_s", "float")
+    if fr is None or fr <= 0:
+        return ("FAIL", "prefix: fresh_prefill_s %r must be a positive finite number (zero duration refused before division)" % (obs.get("fresh_prefill_s"),))
+    if ca is None or ca <= 0:
+        return ("FAIL", "prefix: cached_prefill_s %r must be a positive finite number (zero duration refused before division)" % (obs.get("cached_prefill_s"),))
+    for k in ("prefix_tokens", "suffix_tokens"):
+        n = _num(obs, k, "int")
+        if n is None or n <= 0:
+            return ("FAIL", "prefix: %s %r must be a positive non-boolean integer" % (k, obs.get(k)))
+    if ca >= fr:
+        return ("FAIL", "prefix: cached_prefill_s %.6f is not below fresh_prefill_s %.6f (a cached pass that is not faster is not a prefix hit)" % (ca, fr))
+    try:
+        derived = fr / ca
+    except (OverflowError, ZeroDivisionError):
+        return ("FAIL", "prefix: derived speedup nonfinite from fresh_prefill_s=%r cached_prefill_s=%r (refused before scoring)" % (obs.get("fresh_prefill_s"), obs.get("cached_prefill_s")))
+    if not math.isfinite(derived):
+        return ("FAIL", "prefix: derived speedup nonfinite (fresh/cached overflows); refused before scoring")
+    if "speedup" in obs:
+        sp = _num(obs, "speedup", "float")
+        if sp is None or sp <= 0:
+            return ("FAIL", "prefix: explicitly supplied speedup invalid (want positive finite number, got %r)" % (obs.get("speedup"),))
+        if abs(derived - sp) > 0.005 * max(sp, 1e-9):
+            return ("FAIL", "prefix: contradictory speedups: reported %.4f vs fresh_prefill_s/cached_prefill_s %.4f" % (sp, derived))
+    if not _is_true(obs.get("parity_exact")):
+        return ("FAIL", "prefix: parity_exact must be an actual boolean true (got %r); greedy token ids after the cached prefix must match the fresh prefill bit-for-bit" % (obs.get("parity_exact"),))
+    saved = _num(obs, "kv_bytes_saved", "int")
+    reused = _num(obs, "reused_tokens", "int")
+    if not (saved is not None and saved >= 0) and not (reused is not None and reused == _num(obs, "prefix_tokens", "int")):
+        return ("FAIL", "prefix: no reuse accounting: kv_bytes_saved %r is not a nonnegative integer and reused_tokens %r != prefix_tokens %r"
+                % (obs.get("kv_bytes_saved"), obs.get("reused_tokens"), obs.get("prefix_tokens")))
+    return ("PASS", "prefix: pair %s fresh %.3f s vs cached %.3f s over %d prefix + %d suffix tokens, parity exact, reuse accounted (kv_bytes_saved %r / reused_tokens %r)"
+            % (pair, fr, ca, _num(obs, "prefix_tokens", "int"), _num(obs, "suffix_tokens", "int"), obs.get("kv_bytes_saved"), obs.get("reused_tokens")))
+
+
+def check_longctx_single(obs, pair, pins):
+    """Long-context acceptance on the pinned target: a power-of-two milestone ceiling of at
+    least 8192 actually reached, a prompt beyond it refused, a needle recalled at depth, and
+    greedy parity across the admitted KV modes."""
+    stop = _obs_preflight(obs, pair, None, pins, "longctx", False)
+    if stop:
+        return stop
+    ceil = _num(obs, "ctx_ceiling", "int")
+    if ceil is None or ceil < 8192 or ceil & (ceil - 1) != 0:
+        return ("FAIL", "longctx: ctx_ceiling %r must be an integer power of two at least 8192 (milestone ceilings 8192/32768/131072/524288)" % (obs.get("ctx_ceiling"),))
+    pt = _num(obs, "prompt_tokens", "int")
+    if pt is None or pt <= 0:
+        return ("FAIL", "longctx: prompt_tokens %r must be a positive non-boolean integer" % (obs.get("prompt_tokens"),))
+    if pt > ceil:
+        return ("FAIL", "longctx: prompt_tokens %d exceeds the claimed ctx_ceiling %d (evidence cannot run past the ceiling it claims)" % (pt, ceil))
+    if not _is_true(obs.get("negative_over_ceiling_refused")):
+        return ("FAIL", "longctx: negative_over_ceiling_refused must be an actual boolean true (got %r); a prompt of ceiling+1 must be refused with a nonzero exit" % (obs.get("negative_over_ceiling_refused"),))
+    if not _is_true(obs.get("needle_recalled")):
+        return ("FAIL", "longctx: needle_recalled must be an actual boolean true (got %r)" % (obs.get("needle_recalled"),))
+    modes = obs.get("kv_modes_tested")
+    if not isinstance(modes, list) or not modes:
+        return ("FAIL", "longctx: kv_modes_tested %r must be a non-empty list of admitted KV modes" % (modes,))
+    for m in modes:
+        if not isinstance(m, str) or m not in LONGCTX_KV_MODES:
+            return ("FAIL", "longctx: kv_modes_tested entry %r is not an admitted KV mode %s" % (m, sorted(LONGCTX_KV_MODES)))
+    if len(set(modes)) != len(modes):
+        return ("FAIL", "longctx: kv_modes_tested %r repeats a mode (each mode is credited once)" % (modes,))
+    if not _is_true(obs.get("kv_parity_match")):
+        return ("FAIL", "longctx: kv_parity_match must be an actual boolean true (got %r); greedy output must match across the tested KV modes" % (obs.get("kv_parity_match"),))
+    pre = _num(obs, "prefill_s", "float")
+    dec = _num(obs, "decode_tok_s", "float")
+    if pre is None or pre <= 0:
+        return ("FAIL", "longctx: prefill_s %r must be a positive finite number (zero duration refused before division)" % (obs.get("prefill_s"),))
+    if dec is None or dec <= 0:
+        return ("FAIL", "longctx: decode_tok_s %r must be a positive finite number (zero rate refused before scoring)" % (obs.get("decode_tok_s"),))
+    return ("PASS", "longctx: pair %s prompt %d tokens at ceiling %d, over-ceiling refused, needle recalled, parity across %d KV modes (%s), prefill %.3f s, decode %.2f tok/s"
+            % (pair, pt, ceil, len(modes), ",".join(modes), pre, dec))
+
+
+def check_behavior_single(obs, pair, draft, pins):
+    """Behavior acceptance on the pinned pair: every named case passed, produced tokens, never
+    looped, and its speculative output is bit-identical to bare greedy. eos_clean is recorded as a
+    real boolean but not graded for value: running to the token budget is a legitimate outcome,
+    faking the state is not."""
+    stop = _obs_preflight(obs, pair, draft, pins, "behavior", True)
+    if stop:
+        return stop
+    if not _is_true(obs.get("chat_template_clean")):
+        return ("FAIL", "behavior: chat_template_clean must be an actual boolean true (got %r)" % (obs.get("chat_template_clean"),))
+    cases = obs.get("cases")
+    if not isinstance(cases, list) or not cases:
+        return ("FAIL", "behavior: cases %r must be a non-empty list of case objects" % (cases,))
+    for i, case in enumerate(cases):
+        if not isinstance(case, dict):
+            return ("FAIL", "behavior: cases[%d] is %s (want a JSON object)" % (i, type(case).__name__))
+        nm = case.get("name")
+        if not isinstance(nm, str) or not nm.strip():
+            return ("FAIL", "behavior: cases[%d] has no non-blank name (a failed case must be nameable)" % i)
+        if not _is_true(case.get("passed")):
+            return ("FAIL", "behavior: case %s failed (passed=%r); every case must pass" % (nm, case.get("passed")))
+        tg = _num(case, "tokens_generated", "int")
+        if tg is None or tg <= 0:
+            return ("FAIL", "behavior: case %s tokens_generated %r must be a positive non-boolean integer" % (nm, case.get("tokens_generated")))
+        if not isinstance(case.get("eos_clean"), bool):
+            return ("FAIL", "behavior: case %s eos_clean %r must be an actual boolean (a stop at EOS is true, an overran run is false; neither may be faked)" % (nm, case.get("eos_clean")))
+        if not _is_true(case.get("no_repetition_loop")):
+            return ("FAIL", "behavior: case %s no_repetition_loop must be an actual boolean true (got %r)" % (nm, case.get("no_repetition_loop")))
+        if not _is_true(case.get("spec_greedy_bit_identical")):
+            return ("FAIL", "behavior: case %s spec_greedy_bit_identical must be an actual boolean true (got %r); speculative output must be bit-identical to bare greedy" % (nm, case.get("spec_greedy_bit_identical")))
+    return ("PASS", "behavior: pair %s + draft %s: %d cases all passed with tokens produced, no repetition loops, chat template clean, speculative output bit-identical to bare greedy"
+            % (pair, draft, len(cases)))
+
+
+def check_cliapi_single(obs, pair, pins):
+    """Shipped CLI/API acceptance on the pinned target: g9-gen exits 0, the server answers
+    /health and /v1/chat/completions, SSE streaming works, an invalid flag is refused with a
+    nonzero exit, and the default route is isolated from this pair's opt-ins."""
+    stop = _obs_preflight(obs, pair, None, pins, "cliapi", False)
+    if stop:
+        return stop
+    ge = _num(obs, "g9_gen_exit", "int")
+    if ge != 0:
+        return ("FAIL", "cliapi: g9_gen_exit %r must be the exact non-boolean integer 0" % (obs.get("g9_gen_exit"),))
+    for k in ("g9_server_health_ok", "chat_completions_ok", "stream_sse_ok", "invalid_flag_refused", "default_route_isolated"):
+        if not _is_true(obs.get(k)):
+            return ("FAIL", "cliapi: %s must be an actual boolean true (got %r)" % (k, obs.get(k)))
+    return ("PASS", "cliapi: pair %s g9-gen exit 0, health/chat-completions/SSE ok, invalid flag refused, default route isolated" % pair)
+
+
+def check_rollback_single(obs, pair, draft, pins):
+    """Rollback acceptance on the pinned pair: every rejection length 0..block_size-1 exercised,
+    target KV bytes exact (linear and bounded, every admitted KV mode), drafter row rings exact,
+    post-rollback token ids identical to bare greedy, and the reject-rate cases passed."""
+    stop = _obs_preflight(obs, pair, draft, pins, "rollback", True)
+    if stop:
+        return stop
+    bs = _num(obs, "block_size", "int")
+    if bs is None or bs < 4:
+        return ("FAIL", "rollback: block_size %r must be a non-boolean integer >= 4 (DFlash-2 publishes 16)" % (obs.get("block_size"),))
+    rl = obs.get("rejection_lengths_tested")
+    if not isinstance(rl, list) or not rl:
+        return ("FAIL", "rollback: rejection_lengths_tested %r must be a non-empty list of rejection lengths" % (rl,))
+    for x in rl:
+        if isinstance(x, bool) or not isinstance(x, int) or x < 0:
+            return ("FAIL", "rollback: rejection_lengths_tested entry %r must be a nonnegative non-boolean integer" % (x,))
+    if len(set(rl)) != len(rl):
+        return ("FAIL", "rollback: rejection_lengths_tested %r repeats a length (each is credited once)" % (rl,))
+    missing = next((k for k in range(bs) if k not in set(rl)), None)
+    if missing is not None:
+        return ("FAIL", "rollback: rejection_lengths_tested does not cover every rejection length 0..block_size-1 (first missing: %d)" % missing)
+    for k in ("target_kv_byte_exact", "drafter_ring_byte_exact", "post_rollback_ids_identical", "reject_rate_cases_passed"):
+        if not _is_true(obs.get(k)):
+            return ("FAIL", "rollback: %s must be an actual boolean true (got %r)" % (k, obs.get(k)))
+    return ("PASS", "rollback: pair %s + draft %s: all %d rejection lengths 0..%d exercised, target KV and drafter rings byte-exact, post-rollback ids identical, reject-rate cases passed"
+            % (pair, draft, bs, bs - 1))
+
+
 def _csv_num(v):
     """A finite real number parsed from a CSV field, or None. CSV fields are always strings, so
     this parses instead of type-checking; "True", "" and "fast" all fail to parse and are refused.
@@ -896,6 +1160,16 @@ def main():
                     help="bench/results.csv to grade; required for --check results.csv and --check all")
     ap.add_argument("--results-obs", default=None,
                     help="JSON observations paired to the results rows by run_id; required with --results")
+    ap.add_argument("--prefix-obs", default=None,
+                    help="JSON prefix-hit split-run observation; required for a scored prefix check")
+    ap.add_argument("--longctx-obs", default=None,
+                    help="JSON long-context ceiling, needle and KV-parity observation; required for a scored longctx check")
+    ap.add_argument("--behavior-obs", default=None,
+                    help="JSON behavior case-suite observation; required for a scored behavior check")
+    ap.add_argument("--cliapi-obs", default=None,
+                    help="JSON shipped CLI/API acceptance observation; required for a scored cliapi check")
+    ap.add_argument("--rollback-obs", default=None,
+                    help="JSON rejection-length and byte-exact rollback observation; required for a scored rollback check")
     a = ap.parse_args()
 
     rows, m_err = load_tsv(a.manifest)
@@ -909,8 +1183,14 @@ def main():
     k_scores = (k_obs or {}).get("kld-mean-kld") if isinstance(k_obs, dict) else None
     res_rows, res_err = load_results(a.results) if a.check in ("results.csv", "all") else (None, [])
     res_obs, res_oerr = load_results_observations(a.results_obs) if a.check in ("results.csv", "all") else (None, [])
+    pfx_obs, pfx_err = load_json(a.prefix_obs, "prefix-obs") if a.check in ("prefix", "all") else (None, [])
+    lng_obs, lng_err = load_json(a.longctx_obs, "longctx-obs") if a.check in ("longctx", "all") else (None, [])
+    bhv_obs, bhv_err = load_json(a.behavior_obs, "behavior-obs") if a.check in ("behavior", "all") else (None, [])
+    cli_obs, cli_err = load_json(a.cliapi_obs, "cliapi-obs") if a.check in ("cliapi", "all") else (None, [])
+    rbk_obs, rbk_err = load_json(a.rollback_obs, "rollback-obs") if a.check in ("rollback", "all") else (None, [])
 
-    sel = ["identity", "kld", "decode", "pp8192", "results.csv"] if a.check == "all" else [a.check]
+    sel = ["identity", "kld", "decode", "pp8192", "results.csv",
+           "prefix", "longctx", "behavior", "cliapi", "rollback"] if a.check == "all" else [a.check]
     results, any_fail = {}, False
     for c in sel:
         if c == "identity":
@@ -928,15 +1208,46 @@ def main():
             results[c] = check_pp8192_single(p_obs, a.pair, pins) if p_obs is not None else ("FAIL", "pp8192: " + "; ".join(p_err2))
         elif c == "results.csv":
             results[c] = check_results_single(res_rows, res_obs, a.pair, a.draft, pins, res_err, res_oerr, p_err)
+        elif c == "prefix":
+            if a.prefix_obs is None:
+                results[c] = ("BLOCKED", BLOCKED_CHECKS["prefix"])
+            elif pfx_obs is not None:
+                results[c] = check_prefix_single(pfx_obs, a.pair, pins)
+            else:
+                results[c] = ("FAIL", "prefix: " + "; ".join(pfx_err))
+        elif c == "longctx":
+            if a.longctx_obs is None:
+                results[c] = ("BLOCKED", BLOCKED_CHECKS["longctx"])
+            elif lng_obs is not None:
+                results[c] = check_longctx_single(lng_obs, a.pair, pins)
+            else:
+                results[c] = ("FAIL", "longctx: " + "; ".join(lng_err))
+        elif c == "behavior":
+            if a.behavior_obs is None:
+                results[c] = ("BLOCKED", BLOCKED_CHECKS["behavior"])
+            elif bhv_obs is not None:
+                results[c] = check_behavior_single(bhv_obs, a.pair, a.draft, pins)
+            else:
+                results[c] = ("FAIL", "behavior: " + "; ".join(bhv_err))
+        elif c == "cliapi":
+            if a.cliapi_obs is None:
+                results[c] = ("BLOCKED", BLOCKED_CHECKS["cliapi"])
+            elif cli_obs is not None:
+                results[c] = check_cliapi_single(cli_obs, a.pair, pins)
+            else:
+                results[c] = ("FAIL", "cliapi: " + "; ".join(cli_err))
+        elif c == "rollback":
+            if a.rollback_obs is None:
+                results[c] = ("BLOCKED", BLOCKED_CHECKS["rollback"])
+            elif rbk_obs is not None:
+                results[c] = check_rollback_single(rbk_obs, a.pair, a.draft, pins)
+            else:
+                results[c] = ("FAIL", "rollback: " + "; ".join(rbk_err))
         else:
             results[c] = ("BLOCKED", BLOCKED_CHECKS.get(
                 c, "no implementation in this harness; not a scored check"))
         print("%s %s: %s" % (results[c][0], c, results[c][1]))
         any_fail = any_fail or results[c][0] != "PASS"
-    if a.check == "all":
-        for name, why in BLOCKED_CHECKS.items():
-            print("BLOCKED %s: %s" % (name, why))
-            any_fail = True
     print("retained (not scored): " + " | ".join(RETAINED))
     return 1 if any_fail else 0
 
