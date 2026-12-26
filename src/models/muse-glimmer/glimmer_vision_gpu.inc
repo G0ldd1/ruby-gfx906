@@ -1,14 +1,14 @@
 // The Muse Glimmer 1.5 vision tower on a card (included by glimmer.hip; reached through src/text/glimmer_vision.h's
 // GlimmerVisionGpu, G9_VISION_GPU=1). The CPU encoder (glimmer_vision.cpp) is the reference and stays the one that patchifies,
 // adds the position table and orders the windows; from the pre-LN on this file does the same graph in fp32: the matmuls'
-// inputs rounded to bf16 as there, sgemm with the fp16 weights expanded matrix by matrix (0.1 ms each), attention as
+// inputs rounded to bf16 as there, sgemm with the BF16 weights expanded matrix by matrix (0.1 ms each), attention as
 // softmax(Q K^T) V per head by two sgemms.
 //   Why not fp16: the last layers amplify rounding (residual activations grow from 1e2 to 1e5). fp16 sums ended at an average
 //   cosine of 0.92 - 0.97 against the CPU and rocBLAS's fp16-in fp32-sum kernels, which lose 2e-3 a feed-forward product on
 //   gfx900 (sgemm: 6e-5), at 0.998; and neither was much faster (bench/verification/w12-track2.txt).
 // Every buffer is row-major [token][dim]: the transposed forms that rocBLAS's fp16 kernels like cost 2x here, as a
 // 4096-token image makes their strides 16 KB.
-// Weights: bf16 in the mmap'd file -> fp16 [K][N] by a kernel. Resident when the card has the room (3.9 GB + G9_VISION_SPARE_MB),
+// Weights: transpose BF16 words unchanged; expand to FP32 only at GEMM. Resident when the card has the room (3.9 GB + G9_VISION_SPARE_MB),
 // else streamed for every image: two layer slots in VRAM, the next layer copied while this one runs (G9_VISION_RESIDENT=0/1 forces it).
 
 namespace {
@@ -24,13 +24,11 @@ template <bool R> __device__ __forceinline__ float glv_act(float v) {
     return v;
 }
 
-// bf16 [N][K] -> fp16 dst[k][n0 + n], ld ldn; 16 x 16 tiles
-__global__ __launch_bounds__(256) void k_glv_w(const uint16_t * __restrict__ s, __half * __restrict__ d, int N, int K, int n0, int ldn) {
+// BF16 [N][K] -> BF16 dst[k][n0 + n], ld ldn; 16 x 16 tiles
+__global__ __launch_bounds__(256) void k_glv_w(const uint16_t * __restrict__ s, uint16_t * __restrict__ d, int N, int K, int n0, int ldn) {
     const int n = blockIdx.x * 16 + (threadIdx.x & 15), k = blockIdx.y * 16 + (threadIdx.x >> 4);
     if (n >= N || k >= K) return;
-    union { uint32_t u; float f; } v;
-    v.u = (uint32_t) s[(int64_t) n * K + k] << 16;
-    d[(int64_t) k * ldn + n0 + n] = __float2half(v.f);
+    d[(int64_t) k * ldn + n0 + n] = s[(int64_t) n * K + k];
 }
 
 // one row a block: x (+= h + hb when h); LN(x) * w + b into y[t][d], or into x itself when y is null
@@ -126,8 +124,12 @@ __global__ void k_glv_act(float * a, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < n; i += (int64_t) gridDim.x * 256) a[i] = glv_act<true>(a[i]);
 }
 
-__global__ void k_glv_h2f(const __half * __restrict__ a, float * __restrict__ b, int64_t n) {
-    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < n; i += (int64_t) gridDim.x * 256) b[i] = __half2float(a[i]);
+__global__ void k_glv_bf16_to_f32(const uint16_t * __restrict__ a, float * __restrict__ b, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < n; i += (int64_t) gridDim.x * 256) {
+        union { uint32_t u; float f; } v;
+        v.u = (uint32_t) a[i] << 16;
+        b[i] = v.f;
+    }
 }
 
 // the pixel shuffle: st[o][c * 4 + s] = the mean of x[src[o][s][j]][c] over j < np (video pooling: 4, else 1)
@@ -175,7 +177,7 @@ public:
         pre_w_ = vec_.as<float>() + pre; pre_b_ = vec_.as<float>() + preb; post_w_ = vec_.as<float>() + post; post_b_ = vec_.as<float>() + postb;
         for (auto & b : buf_sizes(d_)) scratch_.emplace_back(b);
         if (res_) {
-            for (size_t i = 0; i < units_.size(); ++i) { w_.emplace_back(units_[i].bytes); upload((int) i, w_.back().as<__half>()); }
+            for (size_t i = 0; i < units_.size(); ++i) { w_.emplace_back(units_[i].bytes); upload((int) i, w_.back().as<uint16_t>()); }
             G9_CK(hipStreamSynchronize(su_));
         } else for (int i = 0; i < 2; ++i) w_.emplace_back(ub);
     }
@@ -190,7 +192,7 @@ public:
     }
     int max_patches() const override { return d_.max_patches; }
     std::string info() const override {
-        return "card " + std::to_string(dev_) + (res_ ? ", weights resident" : ", weights streamed");
+        return "card " + std::to_string(dev_) + (res_ ? ", weights resident" : ", weights streamed") + ", BF16 weight storage";
     }
     // VRAM of either form
     static size_t need(const Desc & d, bool resident) {
@@ -232,7 +234,7 @@ private:
     }
     float * F(int i) { return scratch_[i].as<float>(); }
 
-    void upload(int u, __half * dst) {   // file -> pinned -> card -> fp16 [K][N], on su_
+    void upload(int u, uint16_t * dst) {   // file -> pinned -> card -> BF16 [K][N], on su_
         const int s = n_up_++ & 1;
         G9_CK(hipEventSynchronize(ev_stage_[s]));
         const Unit & U_ = units_[u];
@@ -263,14 +265,14 @@ private:
             }
         }
     }
-    const __half * begin_unit(int u) {
-        if (res_) return w_[u].as<__half>();
+    const uint16_t * begin_unit(int u) {
+        if (res_) return w_[u].as<uint16_t>();
         const int s = u & 1;
         G9_CK(hipStreamWaitEvent(su_, ev_use_[s], 0));   // unit u - 2 is done with the slot
-        upload(u, w_[s].as<__half>());
+        upload(u, w_[s].as<uint16_t>());
         G9_CK(hipEventRecord(ev_w_[s], su_));
         G9_CK(hipStreamWaitEvent(st_, ev_w_[s], 0));
-        return w_[s].as<__half>();
+        return w_[s].as<uint16_t>();
     }
     void end_unit(int u) { if (!res_) G9_CK(hipEventRecord(ev_use_[u & 1], st_)); }
 
@@ -290,9 +292,9 @@ private:
     std::chrono::steady_clock::time_point tp_;
 
     // out[t][N] = x[t][K] . w[K][N]
-    void mm(const __half * w, int N, int K_, const float * x, int T, float * out) {
+    void mm(const uint16_t * w, int N, int K_, const float * x, int T, float * out) {
         const float one = 1, zero = 0;
-        k_glv_h2f<<<4096, 256, 0, st_>>>(w, F(W), (int64_t) N * K_);
+        k_glv_bf16_to_f32<<<4096, 256, 0, st_>>>(w, F(W), (int64_t) N * K_);
         GL_RB(rocblas_sgemm(h_, rocblas_operation_none, rocblas_operation_none, N, T, K_, &one, F(W), N, x, K_, &zero, out, N));
         mark(P_MM);
     }
@@ -351,7 +353,7 @@ private:
         const float * hb = nullptr;   // the ffn_down bias of the layer before
         for (int il = 0; il < NL; ++il) {
             const auto & v = lv_[il];
-            const __half * w = begin_unit(il);
+            const uint16_t * w = begin_unit(il);
             const Unit & un = units_[il];
             auto M = [&](int g) { return w + un.off[g] / 2; };
             mark(P_WAIT);
@@ -376,7 +378,7 @@ private:
         ln(h, hb, post_w_, post_b_, nullptr);
         const int n = j.n_out, N1 = d_.mm0.N, N2 = d_.mm1.N, N3 = d_.mm2.N;
         k_glv_shuffle<R><<<dim3(n, 4), 256, 0, st_>>>(x, scratch_[SRC].as<int>(), y, 4, j.n_pool, D);
-        const __half * w = begin_unit(NL);
+        const uint16_t * w = begin_unit(NL);
         mm(w + units_[NL].off[0] / 2, N1, 4 * D, y, n, u);
         gelu(nullptr, n, N1);
         mm(w + units_[NL].off[1] / 2, N2, N1, u, n, y);

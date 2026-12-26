@@ -60,7 +60,21 @@ static void cool() {
     static const int lim = getenv("G9_TEST_COOL") ? atoi(getenv("G9_TEST_COOL")) : 66;
     auto hottest = [] {
         int m = 0;
-        for (int c = 0; c < 8; ++c)
+
+        // The queue assigns a single ROCR GPU UUID. Never wait for the other worker.
+        const char *vis = getenv("ROCR_VISIBLE_DEVICES");
+        int only = -1;
+        if (vis && std::string(vis).rfind("GPU-",0)==0 && std::string(vis).find(",")==std::string::npos) {
+            for(int d=0;d<8;++d) {
+                std::string path="/sys/class/drm/card"+std::to_string(d)+"/device/unique_id";
+                if(FILE *f=fopen(path.c_str(),"r")) {
+                    char id[64]={};
+                    if(fscanf(f,"%63s",id)==1 && std::string(id)==vis+4) only=d;
+                    fclose(f);
+                }
+            }
+        }
+        for (int c = 0; c < 8; ++c) if(only<0 || c==only)
             for (int h = 0; h < 16; ++h)
                 for (int t = 2; t <= 3; ++t) {
                     const std::string p = "/sys/class/drm/card" + std::to_string(c) + "/device/hwmon/hwmon" + std::to_string(h) + "/temp" + std::to_string(t) + "_input";
@@ -220,8 +234,12 @@ int main(int argc, char ** argv) {
             cool(); const auto g2 = run(ge);
             double avg = 0, mn = 0, rel = 0;
             int below = 0;
-            CHECK(g0.gpu && g1.gpu && g1.n_tokens == c.n_tokens, "%s: encoded on the card, %d rows", name.c_str(), g1.n_tokens);
-            if (g1.n_tokens != c.n_tokens) return;
+            const auto device_shape = [&](const g9::GlimmerVisionOutput & g) {
+                return g.gpu && g.n_tokens == c.n_tokens && g.n_embd == c.n_embd && g.embd.size() == c.embd.size();
+            };
+            const bool dispatched = device_shape(g0) && device_shape(g1) && device_shape(g2);
+            CHECK(dispatched, "%s: encoded on the card, %d rows in all three runs", name.c_str(), g1.n_tokens);
+            if (!dispatched) return;
             cosines(c, g1, avg, mn, below, rel);
             printf("  %s: CPU %.0f ms, card %.0f / %.0f / %.0f ms (first / then); cosine avg %.6f min %.6f, rows < 0.99: %d of %d, rel L2 %.4g\n",
                    name.c_str(), c.encode_ms, g0.encode_ms, g1.encode_ms, g2.encode_ms, avg, mn, below, c.n_tokens, rel);
