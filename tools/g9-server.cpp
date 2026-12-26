@@ -34,6 +34,7 @@
 #include "config.h"
 #include "qwen35.h"
 #include "inkling.h"
+#include "nemochonk.h"
 #include "muse_diag.h"   // the muse-glimmer generation path (--experimental-muse): MuseModel
 #include "text.h"
 #include "ckpt.h"
@@ -2029,6 +2030,94 @@ private:
     std::vector<Card> C_;
 };
 
+class NemoChonkEngine final : public GenEngine {
+    GGUFFile file_;
+    std::unique_ptr<NemoChonk> model_;
+    int ctx_, dev_, width_;
+    std::mutex mutex_;
+    std::vector<int32_t> prefix_;
+public:
+    NemoChonkEngine(const std::string & path, int ctx, int dev, const std::string & draft)
+        : ctx_(ctx), dev_(dev) {
+        tx = std::make_unique<Text>(path);
+        G9_CK(hipSetDevice(dev_));
+        file_.open(path);
+        width_ = load_nemochonk_config(file_).width;
+        model_ = std::make_unique<NemoChonk>(file_, ctx_, draft);
+    }
+    int n_slots() const override { return 1; }
+    int n_embd() const override { return width_; }
+
+    GenOut generate(const std::vector<int32_t> & ids, const GenReq & r,
+                    const std::function<bool(const std::string &, bool)> & send) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        G9_CK(hipSetDevice(dev_));
+        if (!r.imgs.empty() || ids.empty() || ids.size() >= size_t(ctx_))
+            throw std::runtime_error("NemoChonk requires a text prompt with room for a reply");
+        GenOut out;
+        out.n_prompt = int(ids.size());
+        const auto start = clk::now();
+        Sampler sampler(r.sp, tx->n_vocab());
+        for (int32_t t : ids) sampler.accept(t);
+        sampler.begin_reply();
+        if (r.grammar) sampler.set_tool_grammar(*tx, *r.grammar);
+        // Reuse only a complete committed prefix. GDP cannot rewind a divergent suffix.
+        if (!prefix_.empty() && prefix_.size() <= ids.size() &&
+            std::equal(prefix_.begin(), prefix_.end(), ids.begin()))
+            out.n_reused = int(prefix_.size());
+        prefix_.clear();
+        if (!out.n_reused) model_->reset();
+        auto gone = [&] { return r.gone && r.gone->load(); };
+        const std::vector<float> * row = out.n_reused ? &model_->restore_prompt() : nullptr;
+        for (int i = out.n_reused; i < out.n_prompt; i += 16) {
+            if (gone()) { out.finish = "cancelled"; return out; }
+            row = &model_->prefill({ids.begin() + i, ids.begin() + std::min(i + 16, out.n_prompt)});
+        }
+        if (out.n_reused != out.n_prompt) model_->save_prompt();
+        const auto ready = clk::now();
+        out.t_prompt = std::chrono::duration<double>(ready - start).count();
+        size_t hold = 0;
+        for (const auto & stop : r.stop) if (!stop.empty()) hold = std::max(hold, stop.size() - 1);
+        const int limit = std::min(r.max_tokens, ctx_ - out.n_prompt);
+        out.finish = "length";
+        while (out.n_gen < limit) {
+            if (gone()) { out.finish = "cancelled"; break; }
+            if (std::any_of(row->begin(), row->end(), [](float v) { return !std::isfinite(v); }))
+                throw std::runtime_error("NemoChonk non-finite logits");
+            int32_t y = sampler.sample(row->data());
+            if (!sampler.allowed(y) && !sampler.release_if_cut(y)) {
+                int32_t choices[64]; float values[64];
+                const int count = sampler.topk_allowed(row->data(), 64, choices, values);
+                if (!count) throw std::runtime_error("NemoChonk grammar has no legal token");
+                y = sampler.sample_topk(choices, values, count);
+            }
+            y = model_->verify(y);
+            if (tx->is_eog(y)) { out.finish = "stop"; break; }
+            sampler.accept(y);
+            if (r.logprobs >= 0) out.lps.push_back(token_logprob(row->data(), int(row->size()), y, r.logprobs));
+            const size_t old = out.text.size();
+            out.text += tx->piece(y, std::binary_search(r.keep.begin(), r.keep.end(), y));
+            ++out.n_gen;
+            size_t first = std::string::npos;
+            for (const auto & stop : r.stop) {
+                if (stop.empty()) continue;
+                const size_t at = out.text.find(stop, old - std::min(old, stop.size() - 1));
+                if (at < first) { first = at; out.stop_word = stop; }
+            }
+            if (first != std::string::npos) { out.text.resize(first); out.finish = "stop"; break; }
+            if (out.n_gen == limit) break;
+            const auto part = out.text.substr(0, out.text.size() - std::min(hold, out.text.size()));
+            if (!send(part.substr(0, utf8_ok(part)), false)) { out.finish = "cancelled"; break; }
+            row = &model_->decode(y);
+        }
+        prefix_ = ids;
+        out.t_gen = std::chrono::duration<double>(clk::now() - ready).count();
+        out.text.resize(utf8_ok(out.text));
+        send(out.text, true);
+        return out;
+    }
+};
+
 class InkEngine : public GenEngine {
 public:
     InkEngine(const std::string & path, int n_ctx, bool kv_q8, int dev = 0) : n_ctx_(n_ctx), dev_(dev) {
@@ -3101,7 +3190,7 @@ static int run(int argc, char ** argv) {
         if (arch == Arch::MUSE && !muse_opt_in)
             throw std::runtime_error(ff.arch() + " cannot be served by this build (metadata parsed, no runtime wired:"
                                      " --experimental-muse asks for the experimental greedy path, one sequence at a time)");
-        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::MUSE)
+        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::MUSE && arch != Arch::NEMOCHONK)
             throw std::runtime_error(ff.arch() + " cannot be served by this build (architecture not supported)");
         if (arch == Arch::MUSE) {
             // What this path leaves unused, said once at startup rather than found out per request: one card, one
@@ -3220,6 +3309,21 @@ static int run(int argc, char ** argv) {
                         n_ctx, win, n_ctx);
             }
         }
+        if (arch == Arch::NEMOCHONK) {
+            if (n_slots != 1 || bmax_given) throw std::runtime_error("NemoChonk requires --slots 1 and no --batch-max");
+            if (kv_seen > 1 || (kv_seen && kv_arg != "f16") || (getenv("G9_KV_HOST") && atoi(getenv("G9_KV_HOST"))))
+                throw std::runtime_error("NemoChonk requires device --kv f16");
+            if (cards_arg.find_first_not_of("0123456789") != std::string::npos ||
+                getenv("G9_SPLIT") || getenv("G9_TSPLIT") || getenv("G9_RSPLIT"))
+                throw std::runtime_error("NemoChonk requires one --cards device and no split");
+            ink_dev = cards_arg.empty() ? 0 : std::stoi(cards_arg);
+            if (!mmproj.empty() || edit_checkpoint || sys_checkpoint || chat_resume_mb)
+                throw std::runtime_error("NemoChonk is text only and does not support checkpoint options");
+            if (!dflash_path.empty() || gap_arg != -1 || vocab_arg != -1 ||
+                (mtp_d != -1 && mtp_d != int(!mtp_file.empty())))
+                throw std::runtime_error("NemoChonk supports --mtp-file PATH with depth 1 only");
+            mtp_d = int(!mtp_file.empty());
+        }
         if (arch == Arch::INKLING) {
             ink_dev = ink_card(cards_arg);
             if (ink_dev) G9_CK(hipSetDevice(ink_dev));   // the fit reads this card's free VRAM
@@ -3281,6 +3385,7 @@ static int run(int argc, char ** argv) {
         else
         if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
+        else if (arch == Arch::NEMOCHONK) engp = std::make_unique<NemoChonkEngine>(argv[1], n_ctx, ink_dev, mtp_file);
         else if (arch == Arch::MUSE) engp = std::make_unique<MuseEngine>(argv[1], n_ctx, ink_dev, muse_kv);   // --experimental-muse
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
@@ -3294,7 +3399,7 @@ static int run(int argc, char ** argv) {
     if (!mmproj.empty()) vis = std::make_unique<Vision>(mmproj, tx);
     // The name each API reports for this model: the file's own architecture word for muse-glimmer, since that is what
     // its metadata says it is (/api/show's model_info keys are built from it).
-    const std::string arch_label = arch == Arch::INKLING ? "inkling" : arch == Arch::MUSE ? "muse-glimmer" : "qwen35";
+    const std::string arch_label = arch == Arch::NEMOCHONK ? "nemochonk" : arch == Arch::INKLING ? "inkling" : arch == Arch::MUSE ? "muse-glimmer" : "qwen35";
     // The KV word the diagnostics report is the one the engine actually holds. muse-glimmer's comes from --muse-kv, and
     // another architecture's from --kv; `--kv` is refused for muse-glimmer at startup above, so the two cannot drift.
     // BL-116: what this server's KV holds, as an operator sees it in /metrics. For muse-glimmer this is the --muse-kv

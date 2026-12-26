@@ -108,6 +108,20 @@ int main(int argc, char ** argv) {
             ModelConfig lm = load_config(f);
             // Muse's tensors are not classified because the generation path loads the ones it names by name, not through
             // this classifier; that is a different fact from Nemotron's, which has no path at all.
+            if (lm.arch == Arch::NEMOCHONK) {
+                printf("# arch nemochonk tied 0 n_expert_used %d\n", lm.nemo.active_experts);
+                for (const auto & w : plan_nemochonk_weights(f, lm.nemo)) {
+                    const auto & t = *w.tensor;
+                    const auto & mat = w.layout;
+                    if (!mat.blck) continue;  // scalar parameters use a direct F32 read
+                    const int b = block_of(t.name);
+                    const char * role = b < 0 ? "head" : b >= lm.nemo.layers ? "mtp" : "trunk";
+                    printf("M\t%s\t%d\t%s\t%lld\t%lld\t%lld\t%d\t1\t%s\tv4\t%d\t0\n",
+                           t.name.c_str(), int(t.type), type_name(t.type), (long long) mat.K, (long long) mat.N,
+                           (long long) mat.n_mat, mat.n_mat > 1 ? lm.nemo.active_experts : 1, role, int(mat.type));
+                }
+                return 0;
+            }
             if (lm.arch == Arch::NEMOTRON || lm.arch == Arch::MUSE) {
                 printf("%s: tensor layouts are not classified (%s)\n", f.arch().c_str(), lm.arch == Arch::MUSE ?
                          "the greedy path loads the tensors it names: g9-gen --muse-greedy, g9-server --experimental-muse" :
@@ -149,7 +163,12 @@ int main(int argc, char ** argv) {
         printf("  matrices without a decode or prefill kernel: %.3f GB%s\n", gap / 1e9, gap ? " (Qwen: the load stops, G9_LOAD_CHECK; else the first prompt fails)" : "");
         if (fit) {
             if (qwen || mc.arch == Arch::NEMOTRON) fit_report(argv[1], f, mc.qwen, fit_gb);
-            else if (mc.arch == Arch::MUSE) {
+            else if (mc.arch == Arch::NEMOCHONK) {
+                const auto p = fit_nemochonk(f, mc.nemo);
+                printf("  fit: weights %zu B, recurrent state %zu B, scratch %zu B, cache and scores %zu B/token, reserve %zu B, max ctx %d\n",
+                       p.weights, p.state, p.scratch, p.cache_per_token, p.reserve,
+                       p.max_ctx(size_t(fit_gb * 1e9), mc.nemo.max_ctx));
+            } else if (mc.arch == Arch::MUSE) {
                 // an explicit request gets an explicit answer: the estimate would need the hybrid cache's real cost
                 // model, which does not exist yet, so no number is printed and the status is distinct from success.
                 fprintf(stderr, "g9-info: muse-glimmer: no fit estimate is available for this architecture yet"

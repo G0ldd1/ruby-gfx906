@@ -695,6 +695,9 @@ ModelConfig load_config(const GGUFFile & f) {
     } else if (f.arch() == "nemotron_h_moe") {
         m.arch = Arch::NEMOTRON;
         m.qwen = load_nemotron(f);     // metadata and budget only: no runtime is wired for this architecture
+    } else if (f.arch() == "nemochonk") {
+        m.arch = Arch::NEMOCHONK;
+        m.nemo = load_nemochonk_config(f);
     } else if (f.arch() == "muse-glimmer") {
         m.arch = Arch::MUSE;
         m.muse = load_muse(f);         // metadata and budget only until the forward pass lands
@@ -716,6 +719,7 @@ ModelConfig load_config_or_exit(const GGUFFile & f, const char * who) {
     }
 }
 std::string ModelConfig::summary() const {
+    if (arch == Arch::NEMOCHONK) return nemo.summary();
     std::ostringstream o;
     if (qwen.n_layer_all > 0) {
         const auto & c = qwen;

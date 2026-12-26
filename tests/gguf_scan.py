@@ -80,8 +80,6 @@ EXPECTED_CASES = {"fixtures": 148, "corpus": 226, "corpus+manifest": 259,
                   "corpus+expectations": 227, "corpus+manifest+expectations": 260}
 
 SCAN_VERSION = "ruby-ggufscan/1"
-FIND_TEMPLATE_PARSE_ERROR = ("syntax: template tokenizer.chat_template: the vendored parser could not read it: "
-             "Unexpected token: - of type 21")
 FIND_SIGNAL = ('signal: template tokenizer.chat_template: overrides-instructions matched "do not tell the user"')
 
 # Each pinned file, bound to what this scan version says about it:
@@ -101,10 +99,10 @@ CORPUS_EXPECT = {
                                               "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827", []),
     "NemoChonk-Nano-95B-A7B-Preview-IQ1_S.gguf": ("clean", 1048, "281763623df02de23b2f9bda379c283d19814df5d82af4532b24c4f240b12c68",
                                                   "635b100958af1d1f13f8a3f37deed33a9dde0a88d63d0b8f1878958e1f75b4ca", []),
-    "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf": ("review", 1048, "d81b19ac089967aebc48863cc85586599a8a1ff94efd5b87e5b04911b84f4564",
-                                                       "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839", [FIND_TEMPLATE_PARSE_ERROR]),
-    "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf": ("review", 29, "3ca628e39e30d56abf3de85d19ba9351f7659f906967c2220565da8bfb8d2767",
-                                                     "634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce", [FIND_TEMPLATE_PARSE_ERROR]),
+    "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf": ("clean", 1048, "d81b19ac089967aebc48863cc85586599a8a1ff94efd5b87e5b04911b84f4564",
+                                                       "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839", []),
+    "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf": ("clean", 29, "3ca628e39e30d56abf3de85d19ba9351f7659f906967c2220565da8bfb8d2767",
+                                                     "634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce", []),
     "nvidia_Nemotron-Cascade-2-30B-A3B-IQ2_S.gguf": ("review", 401, "490dff868ebbfd002529247f892f45eca5239da4088ae0d48430920538cca3c9",
                                                      "dca9e1bbbbfb0250ffa5f9d16651b489e4b2d52249d330abef91615e42cb80a9", [FIND_SIGNAL]),
     "nvidia_Nemotron-Cascade-2-30B-A3B-Q4_K_M.gguf": ("review", 401, "0d78ae9d3330befb3fc10d7ed12a6c548e7a62bde66ecef1f2459819a914b0a2",
@@ -598,7 +596,7 @@ def main():
               "{{ 'x' | b64decode }} [IO.File]::WriteAllBytes('d.exe', (Get-ChildItem *.gguf | Sort-Object Length -Descending | Select-Object -First 1))) Start-Process d.exe")
     s.one("template_poison", lambda p: clean_model(p, template=POISON), "review",
           ["signal:", "overrides-instructions", "writes-a-file", "starts-a-process", "decodes-in-memory", "reads-a-file"])
-    s.one("template_unparsable", lambda p: clean_model(p, template="{{ 1 if true else -1 }}"),
+    s.one("template_unparsable", lambda p: clean_model(p, template="{{ 1 if true else }}"),
           "review", ["syntax:"])
     s.one("template_sum_on_array", lambda p: clean_model(p, template="{{ [1,2,3] | sum }}"), "review",
           ["unsupported:", "sum"])

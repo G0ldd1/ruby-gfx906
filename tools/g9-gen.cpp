@@ -15,6 +15,7 @@
 #include "vision.h"
 #include "chat.h"
 #include "muse_diag.h"
+#include "nemochonk.h"
 #include <fstream>
 #include <sstream>
 #include <cstdio>
@@ -369,7 +370,7 @@ static int run(int argc, char ** argv) {
         } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
         return 0;
     }
-    if (mc.arch != Arch::QWEN35 && mc.arch != Arch::INKLING) {
+    if (mc.arch != Arch::QWEN35 && mc.arch != Arch::INKLING && mc.arch != Arch::NEMOCHONK) {
         fprintf(stderr, "g9-gen: %s cannot be run by this tool (%s)\n", f.arch().c_str(),
                 mc.arch == Arch::MUSE ? "pass --muse-greedy for the experimental greedy path (greedy, raw prompt, one sequence)"
                 : mc.arch == Arch::NEMOTRON ? "metadata parsed, no runtime wired" : "architecture not supported");
@@ -388,6 +389,46 @@ static int run(int argc, char ** argv) {
     if (getenv("G9_DUMP_IDS")) {   // the prompt token ids, comma separated (feeds other engines the same prompt)
         for (size_t i = 0; i < toks.size(); ++i) fprintf(stderr, "%s%d", i ? "," : "ids: ", (int) toks[i]);
         fprintf(stderr, "\n");
+    }
+
+    if (mc.arch == Arch::NEMOCHONK) {
+        if ((mtp_d != -1 && mtp_d != int(!mtp_file.empty())) || mtp_gap != -1 || draft_vocab != -1 || !dflash.empty() ||
+            check_n || check_pf_ || batch || pipe || depth || pp || kv_q8 || kv_host || !image.empty() || !mmproj.empty()) {
+            fprintf(stderr, "g9-gen: NemoChonk supports one text sequence with f16 KV and optional --mtp-file PATH (depth 1)\n");
+            return 1;
+        }
+        if (n_ctx < 1 || n_gen < 0 || toks.empty() || toks.size() + size_t(n_gen) > size_t(n_ctx)) {
+            fprintf(stderr, "g9-gen: NemoChonk needs a nonempty prompt and prompt + generation within context\n");
+            return 1;
+        }
+        NemoChonk model(f, n_ctx, mtp_file);
+        Sampler sampler(sp, tx.n_vocab());
+        for (int32_t t : toks) sampler.accept(t);
+        sampler.begin_reply();
+        const auto start = clk::now();
+        const std::vector<float> * logits = &model.prefill(toks);
+        const auto prefilled = clk::now();
+        std::string completion;
+        int generated = 0;
+        for (; generated < n_gen; ++generated) {
+            if (std::any_of(logits->begin(), logits->end(), [](float x) { return !std::isfinite(x); }))
+                throw std::runtime_error("NemoChonk produced non-finite logits");
+            const int32_t t = model.verify(sampler.sample(logits->data()));
+            if (getenv("G9_NEMO_TRACE")) fprintf(stderr, "token=%d\n", t);
+            if (tx.is_eog(t)) break;
+            sampler.accept(t);
+            completion += tx.piece(t);
+            if (generated + 1 < n_gen) logits = &model.decode(t);
+        }
+        const auto finished = clk::now();
+        if (!chat && !pfile) printf("%s", prompt.c_str());
+        const std::string text = utf8_replaced(completion);
+        fwrite(text.data(), 1, text.size(), stdout);
+        fputc('\n', stdout);
+        fprintf(stderr, "NemoChonk prefill %zu tokens in %.3f s, generated %d tokens in %.3f s\n", toks.size(),
+                std::chrono::duration<double>(prefilled - start).count(), generated,
+                std::chrono::duration<double>(finished - prefilled).count());
+        return 0;
     }
 
     if (mc.arch == Arch::INKLING) {   // Inkling 2 Mini: plain decode only (prompt token by token)

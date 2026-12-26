@@ -4,13 +4,14 @@
 #include <vector>
 #include <cstdint>
 #include "gguf_file.h"
+#include "nemochonk_config.h"
 
 namespace g9 {
 
-enum class Arch { QWEN35, INKLING, NEMOTRON, MUSE };   // NEMOTRON: metadata parsed and reported, no runtime wired yet
+enum class Arch { QWEN35, INKLING, NEMOTRON, MUSE, NEMOCHONK };   // NEMOTRON: metadata parsed and reported, no runtime wired yet
 
 // What a block's mixer is. FfnOnly: the block has no mixer, its feed-forward (routed experts or dense) is the
-// block itself - the shape Nemotron-Cascade and NemoChonk use for their mixer-as-MoE layers.
+// block itself, as in Nemotron-Cascade. NemoChonk has a separate mixer and FFN within a block.
 enum class LayerRole { Recurrent, Attention, FfnOnly };
 
 // The recurrent difference equation a Recurrent block runs. Only GDN requires head_v_dim == ssm_state
@@ -151,6 +152,7 @@ struct ModelConfig {
     QwenConfig qwen;
     InklingConfig ink;
     MuseConfig muse;
+    NemoChonkConfig nemo;
     std::string summary() const;
 };
 

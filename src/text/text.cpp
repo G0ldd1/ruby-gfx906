@@ -20,18 +20,21 @@ Text::Text(const std::string & path) {
     if (!inited) { llama_backend_init(); llama_log_set([](ggml_log_level l, const char * t, void *) { if (l >= GGML_LOG_LEVEL_WARN) fputs(t, stderr); }, nullptr); inited = true; }
     llama_model_params mp = llama_model_default_params();
     mp.vocab_only = true;
-    // the vendored llama.cpp knows inkling2 but not its looped variant; the vocabulary and template are the same
-    // (tokenizer.* keys, no arch prefix), and a vocab-only load reads nothing arch-specific, so load it as inkling2
+    // The vocabulary and template use tokenizer.* keys. A vocab-only load
+    // skips architecture-specific hyperparameters and tensors.
     std::vector<llama_model_kv_override> ov;
     {
         gguf_init_params gp = {true, nullptr};
         if (gguf_context * g = gguf_init_from_file(path.c_str(), gp)) {
             const int64_t k = gguf_find_key(g, "general.architecture");
-            if (k >= 0 && std::string(gguf_get_val_str(g, k)) == "inkling2_loop") {
+            const std::string arch = k >= 0 ? gguf_get_val_str(g, k) : "";
+            const char * vocab_arch = arch == "inkling2_loop" ? "inkling2" :
+                                      arch == "nemochonk" ? "nemotron_h_moe" : nullptr;
+            if (vocab_arch) {
                 llama_model_kv_override o{};
                 o.tag = LLAMA_KV_OVERRIDE_TYPE_STR;
                 snprintf(o.key, sizeof(o.key), "general.architecture");
-                snprintf(o.val_str, sizeof(o.val_str), "inkling2");
+                snprintf(o.val_str, sizeof(o.val_str), "%s", vocab_arch);
                 ov.push_back(o);
                 ov.push_back(llama_model_kv_override{});   // terminator: empty key
             }
