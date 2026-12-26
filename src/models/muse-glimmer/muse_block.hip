@@ -1,3 +1,4 @@
+#include "muse_graph.h"
 // One Muse Glimmer transformer block on Ruby's own g9core/HIP path. See muse_block.h for why the
 // block is split into a head and a tail, and for the rule that an unsupported operation throws a
 // named gap instead of computing something else.
@@ -1398,30 +1399,34 @@ void muse_block_head(const MuseBlockCtx & bc, const DevBuf & block_in, DevBuf & 
     const int QD = c.q_dim(), KVD = c.kv_dim();
     hipStream_t st = bc.st;
 
-    // attn_norm: weighted, metadata epsilon (muse-glimmer.cpp:86)
-    const float * an = need_vec(*bc.w, bc.layer, "attn_norm.weight");
-    normed.alloc((size_t) T * E * 4);
-    k_b_rmsnorm_w<<<T, 256, 0, st>>>(block_in.as<float>(), an, normed.as<float>(), E, c.eps);
-    b_launch_sync(st, "attn_norm launch", w);
-    rep->stage(muse_blk_stage_name(bc, "attn_norm"), "RMS_NORM", bc.layer, { E, T, 1, 1 },
-               b_block_in(bc) + "," + bn(bc.layer, "attn_norm.weight") + ",eps=" + b_num(c.eps) + ",weighted=once",
-               normed.as<float>(), (long long) T * E);
+    auto project = [&]() {
+        // attn_norm: weighted, metadata epsilon (muse-glimmer.cpp:86)
+        const float * an = need_vec(*bc.w, bc.layer, "attn_norm.weight");
+        if (!bc.graph || !normed.p) normed.alloc((size_t) T * E * 4);
+        k_b_rmsnorm_w<<<T, 256, 0, st>>>(block_in.as<float>(), an, normed.as<float>(), E, c.eps);
+        b_launch_sync(st, "attn_norm launch", w);
+        rep->stage(muse_blk_stage_name(bc, "attn_norm"), "RMS_NORM", bc.layer, { E, T, 1, 1 },
+                   b_block_in(bc) + "," + bn(bc.layer, "attn_norm.weight") + ",eps=" + b_num(c.eps) + ",weighted=once",
+                   normed.as<float>(), (long long) T * E);
 
-    // q, k, v and the gate from that same normed input (muse-glimmer.cpp:93 build_qkv and :97
-    // build_lora_mm(wqkv_gate, attn_inp), where attn_inp is the norm saved before build_qkv).
-    struct { const char * stage, * tail; DevBuf * dst; int n; } proj[] = {
-        { "Qcur", "attn_q.weight", &q, QD },
-        { "Kcur", "attn_k.weight", &k, KVD },
-        { "Vcur", "attn_v.weight", &v, KVD },
-        { "gate", "attn_gate.weight", &gate, QD },
+        // q, k, v and the gate from that same normed input (muse-glimmer.cpp:93 build_qkv and :97
+        // build_lora_mm(wqkv_gate, attn_inp), where attn_inp is the norm saved before build_qkv).
+        struct { const char * stage, * tail; DevBuf * dst; int n; } proj[] = {
+            { "Qcur", "attn_q.weight", &q, QD },
+            { "Kcur", "attn_k.weight", &k, KVD },
+            { "Vcur", "attn_v.weight", &v, KVD },
+            { "gate", "attn_gate.weight", &gate, QD },
+        };
+        for (auto & p : proj) {
+            if (!bc.graph || !p.dst->p) p.dst->alloc((size_t) T * p.n * 4);
+            bc.gemm->run(need_mat(*bc.w, bc.layer, p.tail), normed.as<float>(), E, p.dst->as<float>(), p.n, T);
+            b_wait(st, "projection", w);
+            rep->stage(muse_blk_stage_name(bc, p.stage), "MULMAT", bc.layer, { p.n, T, 1, 1 },
+                       b_in(bc, "attn_norm") + "," + bn(bc.layer, p.tail), p.dst->as<float>(), (long long) T * p.n);
+        }
     };
-    for (auto & p : proj) {
-        p.dst->alloc((size_t) T * p.n * 4);
-        bc.gemm->run(need_mat(*bc.w, bc.layer, p.tail), normed.as<float>(), E, p.dst->as<float>(), p.n, T);
-        b_wait(st, "projection", w);
-        rep->stage(muse_blk_stage_name(bc, p.stage), "MULMAT", bc.layer, { p.n, T, 1, 1 },
-                   b_in(bc, "attn_norm") + "," + bn(bc.layer, p.tail), p.dst->as<float>(), (long long) T * p.n);
-    }
+    if (bc.graph) bc.graph->submit(2 * bc.layer, st, project);
+    else project();
 }
 
 void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k, const DevBuf & v,
@@ -1450,9 +1455,12 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     // The eps is the layer epsilon, not the post-sublayer one: this is build_norm(..., il).
     const float * qnw = need_vec(*bc.w, bc.layer, "attn_q_norm.weight");
     const float * knw = need_vec(*bc.w, bc.layer, "attn_k_norm.weight");
-    DevBuf qn, kn;
-    qn.alloc((size_t) T * QD * 4);
-    kn.alloc((size_t) T * KVD * 4);
+    MuseGraph local;
+    auto & buf = bc.graph ? *bc.graph : local;
+    auto & qn = buf.qn;
+    auto & kn = buf.kn;
+    if (!bc.graph || !qn.p) qn.alloc((size_t) T * QD * 4);
+    if (!bc.graph || !kn.p) kn.alloc((size_t) T * KVD * 4);
     if (muse_qk_norm_launch(q.as<float>(), qnw, qn.as<float>(), T * NH, c.eps, st) != 0)
         throw std::runtime_error("muse-block: the QK-norm kernel refused to launch for Q");
     b_wait(st, "Qcur_normed", w);
@@ -1471,7 +1479,8 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     // --- Rotary on Q and K only (never V), and only where the pattern says so. A NoPE block launches
     // nothing here and emits no ROPE row at all, which is what BL-53 requires so a missing flag can
     // never be read as a pass.
-    DevBuf qr, kr;
+    auto & qr = buf.qr;
+    auto & kr = buf.kr;
     const float * q_rope = qn.as<float>();
     const float * k_rope = kn.as<float>();
     if (rope_on) {
@@ -1485,17 +1494,19 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
         // The values are the ABSOLUTE position of each token, taken from the caller's vector rather than
         // derived from the row index: the ladder's batches are contiguous from zero today, and BL-34
         // requires the row identity to come from the submitted position even when that is the case.
-        DevBuf posd;
-        posd.alloc((size_t) T * sizeof(int64_t));
-        b_ck(hipMemcpyAsync(posd.p, bc.pos_host, (size_t) T * sizeof(int64_t), hipMemcpyHostToDevice, st),
-             "upload absolute positions");
-        b_ck(hipStreamSynchronize(st), "upload absolute positions");
+        auto & posd = buf.pos;
+        if (!bc.graph) {
+            posd.alloc((size_t) T * sizeof(int64_t));
+            b_ck(hipMemcpyAsync(posd.p, bc.pos_host, (size_t) T * sizeof(int64_t), hipMemcpyHostToDevice, st),
+                 "upload absolute positions");
+            b_ck(hipStreamSynchronize(st), "upload absolute positions");
+        }
 
         const float base = b_rope_base(c, bc.layer);
         const int halves = bc.rope_mode == "halves" ? 1 : 0;
         const int64_t * pos_dev = posd.as<const int64_t>();
-        qr.alloc((size_t) T * QD * 4);
-        kr.alloc((size_t) T * KVD * 4);
+        if (!bc.graph || !qr.p) qr.alloc((size_t) T * QD * 4);
+        if (!bc.graph || !kr.p) kr.alloc((size_t) T * KVD * 4);
         const int64_t qp = (int64_t) T * NH * (nrot / 2);
         k_b_rope<<<(unsigned) ((qp + 255) / 256), 256, 0, st>>>(qn.as<float>(), qr.as<float>(), pos_dev, NH, HD,
                                                                nrot, base, halves, qp);
@@ -1543,8 +1554,8 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
             kv_packed = true;
         }
     } else {
-        kc_scratch.alloc((size_t) T * KVD * 2);
-        vc_scratch.alloc((size_t) T * KVD * 2);
+        if (!bc.graph || !kc_scratch.p) kc_scratch.alloc((size_t) T * KVD * 2);
+        if (!bc.graph || !vc_scratch.p) vc_scratch.alloc((size_t) T * KVD * 2);
         kc_p = kc_scratch.as<__half>();
         vc_p = vc_scratch.as<__half>();
         // With no cache there is no prefix, so the batch's rows start at key 0 and the read address and the pack
@@ -1570,8 +1581,8 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     // scale is the reference's kq_scale = 1/sqrtf(head_dim) (muse-glimmer.cpp:77, passed at :116);
     // the qk_scale_factor this model folds into attn_q_norm at conversion rides on the norm weight
     // (:100-101), so applying any other scale here would be a second, invented factor.
-    DevBuf ao;
-    ao.alloc((size_t) T * QD * 4);
+    auto & ao = buf.ao;
+    if (!bc.graph || !ao.p) ao.alloc((size_t) T * QD * 4);
     // The window argument carries CTX-1's clamp: windowed blocks hand the kernel the file's window, so a query at
     // position q reads keys max(0, q - window + 1) .. q; full-attention blocks hand 0 and read the whole prefix, as
     // they always have. Every query inside its first window computes boundary 0 and takes exactly the loops the
@@ -1599,89 +1610,100 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
                ao.as<float>(), (long long) T * QD);
 
     // --- output projection, then the post-attention norm at post_eps and its weight, then residual.
-    DevBuf cur, pan, ffn_inp;
-    cur.alloc((size_t) T * E * 4);
-    bc.gemm->run(need_mat(*bc.w, bc.layer, "attn_output.weight"), ao.as<float>(), QD, cur.as<float>(), E, T);
-    b_wait(st, "attn_output", w);
-    rep->stage(muse_blk_stage_name(bc, "attn_o_proj"), "MULMAT", bc.layer, { E, T, 1, 1 },
-               b_in(bc, "attn_gated") + "," + bn(bc.layer, "attn_output.weight"), cur.as<float>(), (long long) T * E);
+    auto finish = [&]() {
+        auto & cur = buf.cur;
+        auto & pan = buf.pan;
+        auto & ffn_inp = buf.ffn_inp;
+        if (!bc.graph || !cur.p) cur.alloc((size_t) T * E * 4);
+        bc.gemm->run(need_mat(*bc.w, bc.layer, "attn_output.weight"), ao.as<float>(), QD, cur.as<float>(), E, T);
+        b_wait(st, "attn_output", w);
+        rep->stage(muse_blk_stage_name(bc, "attn_o_proj"), "MULMAT", bc.layer, { E, T, 1, 1 },
+                   b_in(bc, "attn_gated") + "," + bn(bc.layer, "attn_output.weight"), cur.as<float>(), (long long) T * E);
 
-    // The norm writes its own buffer, not the projection's: see the no-alias contract on k_b_rmsnorm_w.
-    // eps here is the reference's post_norm_eps, not a metadata value (muse-glimmer.cpp:63-64, applied at
-    // :128-129), which the row states because the file carries no key for it.
-    const float * apn = need_vec(*bc.w, bc.layer, "post_attention_norm.weight");
-    pan.alloc((size_t) T * E * 4);
-    k_b_rmsnorm_w<<<T, 256, 0, st>>>(cur.as<float>(), apn, pan.as<float>(), E, c.post_eps);
-    b_launch_sync(st, "post_attention_norm launch", w);
-    rep->stage(muse_blk_stage_name(bc, "attn_post_norm"), "RMS_NORM", bc.layer, { E, T, 1, 1 },
-               b_in(bc, "attn_o_proj") + "," + bn(bc.layer, "post_attention_norm.weight") + ",eps=" + b_num(c.post_eps) +
-                   ",eps-is-reference-constant-not-metadata=yes,weighted=once",
-               pan.as<float>(), (long long) T * E);
+        // The norm writes its own buffer, not the projection's: see the no-alias contract on k_b_rmsnorm_w.
+        // eps here is the reference's post_norm_eps, not a metadata value (muse-glimmer.cpp:63-64, applied at
+        // :128-129), which the row states because the file carries no key for it.
+        const float * apn = need_vec(*bc.w, bc.layer, "post_attention_norm.weight");
+        if (!bc.graph || !pan.p) pan.alloc((size_t) T * E * 4);
+        k_b_rmsnorm_w<<<T, 256, 0, st>>>(cur.as<float>(), apn, pan.as<float>(), E, c.post_eps);
+        b_launch_sync(st, "post_attention_norm launch", w);
+        rep->stage(muse_blk_stage_name(bc, "attn_post_norm"), "RMS_NORM", bc.layer, { E, T, 1, 1 },
+                   b_in(bc, "attn_o_proj") + "," + bn(bc.layer, "post_attention_norm.weight") + ",eps=" + b_num(c.post_eps) +
+                       ",eps-is-reference-constant-not-metadata=yes,weighted=once",
+                   pan.as<float>(), (long long) T * E);
 
-    ffn_inp.alloc((size_t) T * E * 4);
-    k_b_add<<<b_grid((int64_t) T * E), 256, 0, st>>>(pan.as<float>(), residual_in.as<float>(), ffn_inp.as<float>(),
-                                                     (int64_t) T * E);
-    b_launch_sync(st, "ffn_inp launch", w);
-    rep->stage(muse_blk_stage_name(bc, "ffn_inp"), "ADD", bc.layer, { E, T, 1, 1 }, b_in(bc, "attn_post_norm") + "," + b_block_in(bc), ffn_inp.as<float>(),
-               (long long) T * E);
+        if (!bc.graph || !ffn_inp.p) ffn_inp.alloc((size_t) T * E * 4);
+        k_b_add<<<b_grid((int64_t) T * E), 256, 0, st>>>(pan.as<float>(), residual_in.as<float>(), ffn_inp.as<float>(),
+                                                         (int64_t) T * E);
+        b_launch_sync(st, "ffn_inp launch", w);
+        rep->stage(muse_blk_stage_name(bc, "ffn_inp"), "ADD", bc.layer, { E, T, 1, 1 }, b_in(bc, "attn_post_norm") + "," + b_block_in(bc), ffn_inp.as<float>(),
+                   (long long) T * E);
 
-    // --- FFN: norm, up and gate from the same normed input, silu(gate)*up, down.
-    DevBuf fn, fu, fg, fsw, pfn;
-    fn.alloc((size_t) T * E * 4);
-    k_b_rmsnorm_w<<<T, 256, 0, st>>>(ffn_inp.as<float>(), need_vec(*bc.w, bc.layer, "ffn_norm.weight"),
-                                     fn.as<float>(), E, c.eps);
-    b_launch_sync(st, "ffn_norm launch", w);
-    rep->stage(muse_blk_stage_name(bc, "ffn_norm"), "RMS_NORM", bc.layer, { E, T, 1, 1 },
-               b_in(bc, "ffn_inp") + "," + bn(bc.layer, "ffn_norm.weight") + ",eps=" + b_num(c.eps) + ",weighted=once",
-               fn.as<float>(), (long long) T * E);
+        // --- FFN: norm, up and gate from the same normed input, silu(gate)*up, down.
+        auto & fn = buf.fn;
+        auto & fu = buf.fu;
+        auto & fg = buf.fg;
+        auto & fsw = buf.fsw;
+        auto & pfn = buf.pfn;
+        if (!bc.graph || !fn.p) fn.alloc((size_t) T * E * 4);
+        k_b_rmsnorm_w<<<T, 256, 0, st>>>(ffn_inp.as<float>(), need_vec(*bc.w, bc.layer, "ffn_norm.weight"),
+                                         fn.as<float>(), E, c.eps);
+        b_launch_sync(st, "ffn_norm launch", w);
+        rep->stage(muse_blk_stage_name(bc, "ffn_norm"), "RMS_NORM", bc.layer, { E, T, 1, 1 },
+                   b_in(bc, "ffn_inp") + "," + bn(bc.layer, "ffn_norm.weight") + ",eps=" + b_num(c.eps) + ",weighted=once",
+                   fn.as<float>(), (long long) T * E);
 
-    fu.alloc((size_t) T * FF * 4);
-    bc.gemm->run(need_mat(*bc.w, bc.layer, "ffn_up.weight"), fn.as<float>(), E, fu.as<float>(), FF, T);
-    b_wait(st, "ffn_up", w);
-    rep->stage(muse_blk_stage_name(bc, "ffn_up"), "MULMAT", bc.layer, { FF, T, 1, 1 }, b_in(bc, "ffn_norm") + "," + bn(bc.layer, "ffn_up.weight"),
-               fu.as<float>(), (long long) T * FF);
+        if (!bc.graph || !fu.p) fu.alloc((size_t) T * FF * 4);
+        bc.gemm->run(need_mat(*bc.w, bc.layer, "ffn_up.weight"), fn.as<float>(), E, fu.as<float>(), FF, T);
+        b_wait(st, "ffn_up", w);
+        rep->stage(muse_blk_stage_name(bc, "ffn_up"), "MULMAT", bc.layer, { FF, T, 1, 1 }, b_in(bc, "ffn_norm") + "," + bn(bc.layer, "ffn_up.weight"),
+                   fu.as<float>(), (long long) T * FF);
 
-    fg.alloc((size_t) T * FF * 4);
-    bc.gemm->run(need_mat(*bc.w, bc.layer, "ffn_gate.weight"), fn.as<float>(), E, fg.as<float>(), FF, T);
-    b_wait(st, "ffn_gate", w);
-    rep->stage(muse_blk_stage_name(bc, "ffn_gate"), "MULMAT", bc.layer, { FF, T, 1, 1 }, b_in(bc, "ffn_norm") + "," + bn(bc.layer, "ffn_gate.weight"),
-               fg.as<float>(), (long long) T * FF);
+        if (!bc.graph || !fg.p) fg.alloc((size_t) T * FF * 4);
+        bc.gemm->run(need_mat(*bc.w, bc.layer, "ffn_gate.weight"), fn.as<float>(), E, fg.as<float>(), FF, T);
+        b_wait(st, "ffn_gate", w);
+        rep->stage(muse_blk_stage_name(bc, "ffn_gate"), "MULMAT", bc.layer, { FF, T, 1, 1 }, b_in(bc, "ffn_norm") + "," + bn(bc.layer, "ffn_gate.weight"),
+                   fg.as<float>(), (long long) T * FF);
 
-    fsw.alloc((size_t) T * FF * 4);
-    k_b_silu_mul<<<b_grid((int64_t) T * FF), 256, 0, st>>>(fg.as<float>(), fu.as<float>(), fsw.as<float>(),
-                                                           (int64_t) T * FF);
-    b_launch_sync(st, "ffn_swiglu launch", w);
-    rep->stage(muse_blk_stage_name(bc, "ffn_swiglu"), "SWIGLU", bc.layer, { FF, T, 1, 1 },
-               b_in(bc, "ffn_gate") + "," + b_in(bc, "ffn_up") +
-                   ",form=silu(gate)*up,silu=x/(1+exp(-x))(vec.h:1090),operand=gate-activated"
-                   "(vec.cpp:538),clamp=none-not-configured-for-this-model,llama-graph.cpp:2676=yes",
-               fsw.as<float>(), (long long) T * FF);
+        if (!bc.graph || !fsw.p) fsw.alloc((size_t) T * FF * 4);
+        k_b_silu_mul<<<b_grid((int64_t) T * FF), 256, 0, st>>>(fg.as<float>(), fu.as<float>(), fsw.as<float>(),
+                                                               (int64_t) T * FF);
+        b_launch_sync(st, "ffn_swiglu launch", w);
+        rep->stage(muse_blk_stage_name(bc, "ffn_swiglu"), "SWIGLU", bc.layer, { FF, T, 1, 1 },
+                   b_in(bc, "ffn_gate") + "," + b_in(bc, "ffn_up") +
+                       ",form=silu(gate)*up,silu=x/(1+exp(-x))(vec.h:1090),operand=gate-activated"
+                       "(vec.cpp:538),clamp=none-not-configured-for-this-model,llama-graph.cpp:2676=yes",
+                   fsw.as<float>(), (long long) T * FF);
 
-    cur.alloc((size_t) T * E * 4);
-    bc.gemm->run(need_mat(*bc.w, bc.layer, "ffn_down.weight"), fsw.as<float>(), FF, cur.as<float>(), E, T);
-    b_wait(st, "ffn_down", w);
-    // The reference names this tensor ffn_out at the cb() site (muse-glimmer.cpp:151) because build_ffn
-    // returns the down-projection result; the row keeps the weight-derived name this ladder uses for
-    // MULMAT rows and states the reference's name in the free-text column so the join needs no guessing.
-    rep->stage(muse_blk_stage_name(bc, "ffn_down"), "MULMAT", bc.layer, { E, T, 1, 1 },
-               b_in(bc, "ffn_swiglu") + "," + bn(bc.layer, "ffn_down.weight") + ",reference-cb-name=ffn_out", cur.as<float>(),
-               (long long) T * E);
+        if (!bc.graph || !cur.p) cur.alloc((size_t) T * E * 4);
+        bc.gemm->run(need_mat(*bc.w, bc.layer, "ffn_down.weight"), fsw.as<float>(), FF, cur.as<float>(), E, T);
+        b_wait(st, "ffn_down", w);
+        // The reference names this tensor ffn_out at the cb() site (muse-glimmer.cpp:151) because build_ffn
+        // returns the down-projection result; the row keeps the weight-derived name this ladder uses for
+        // MULMAT rows and states the reference's name in the free-text column so the join needs no guessing.
+        rep->stage(muse_blk_stage_name(bc, "ffn_down"), "MULMAT", bc.layer, { E, T, 1, 1 },
+                   b_in(bc, "ffn_swiglu") + "," + bn(bc.layer, "ffn_down.weight") + ",reference-cb-name=ffn_out", cur.as<float>(),
+                   (long long) T * E);
 
-    const float * fpn = need_vec(*bc.w, bc.layer, "post_ffw_norm.weight");
-    pfn.alloc((size_t) T * E * 4);
-    k_b_rmsnorm_w<<<T, 256, 0, st>>>(cur.as<float>(), fpn, pfn.as<float>(), E, c.post_eps);
-    b_launch_sync(st, "post_ffw_norm launch", w);
-    rep->stage(muse_blk_stage_name(bc, "ffn_post_norm"), "RMS_NORM", bc.layer, { E, T, 1, 1 },
-               b_in(bc, "ffn_down") + "," + bn(bc.layer, "post_ffw_norm.weight") + ",eps=" + b_num(c.post_eps) +
-                   ",eps-is-reference-constant-not-metadata=yes,weighted=once",
-               pfn.as<float>(), (long long) T * E);
+        const float * fpn = need_vec(*bc.w, bc.layer, "post_ffw_norm.weight");
+        if (!bc.graph || !pfn.p) pfn.alloc((size_t) T * E * 4);
+        k_b_rmsnorm_w<<<T, 256, 0, st>>>(cur.as<float>(), fpn, pfn.as<float>(), E, c.post_eps);
+        b_launch_sync(st, "post_ffw_norm launch", w);
+        rep->stage(muse_blk_stage_name(bc, "ffn_post_norm"), "RMS_NORM", bc.layer, { E, T, 1, 1 },
+                   b_in(bc, "ffn_down") + "," + bn(bc.layer, "post_ffw_norm.weight") + ",eps=" + b_num(c.post_eps) +
+                       ",eps-is-reference-constant-not-metadata=yes,weighted=once",
+                   pfn.as<float>(), (long long) T * E);
 
-    l_out.alloc((size_t) T * E * 4);
-    k_b_add<<<b_grid((int64_t) T * E), 256, 0, st>>>(pfn.as<float>(), ffn_inp.as<float>(), l_out.as<float>(),
-                                                     (int64_t) T * E);
-    b_launch_sync(st, "l_out launch", w);
-    rep->stage(muse_blk_stage_name(bc, "l_out"), "ADD", bc.layer, { E, T, 1, 1 }, b_in(bc, "ffn_post_norm") + "," + b_in(bc, "ffn_inp"), l_out.as<float>(),
-               (long long) T * E);
+        if (!bc.graph || !l_out.p) l_out.alloc((size_t) T * E * 4);
+        k_b_add<<<b_grid((int64_t) T * E), 256, 0, st>>>(pfn.as<float>(), ffn_inp.as<float>(), l_out.as<float>(),
+                                                         (int64_t) T * E);
+        b_launch_sync(st, "l_out launch", w);
+        rep->stage(muse_blk_stage_name(bc, "l_out"), "ADD", bc.layer, { E, T, 1, 1 }, b_in(bc, "ffn_post_norm") + "," + b_in(bc, "ffn_inp"), l_out.as<float>(),
+                   (long long) T * E);
+
+    };
+    if (bc.graph) bc.graph->submit(2 * bc.layer + 1, st, finish);
+    else finish();
 
     // Last statement in the block, after the final residual is computed AND reported, because `filled` is what the
     // next batch is told this layer holds: a count that stands for block completion has to be moved by a completed

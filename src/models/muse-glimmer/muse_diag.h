@@ -275,12 +275,16 @@ struct MuseRunReq {
     MuseKvPlanes kv;
     std::function<bool(int32_t)> stop_at;
     std::function<bool(int32_t)> on_token;
+    bool collect_margins = false;   // parity tests only
 };
 
 // What one run of the handle leaves behind: the ids it FED, in order, which is the completion; `stop` as to which
 // bound ended it; the unfed final prediction and its margin; the two timings; and the note. The prompt's state is
 // gone by the time this is returned, so the next run starts from nothing but the weights.
 struct MuseRun {
+    int graph_captures = 0, graph_replays = 0;
+    unsigned long long decode_selection_bytes = 0;
+    std::vector<double> decode_margins;
     std::vector<int32_t> ids;
     std::string stop;              // "requested-count", "end-of-text" or "cancelled" (on_token answered false)
     int32_t pending = -1;          // the unfed final prediction; -1 only when no step ran

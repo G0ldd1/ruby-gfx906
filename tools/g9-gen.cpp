@@ -207,7 +207,7 @@ static std::string utf8_replaced(const std::string & s) {
 static int run(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] ...\n"
-                        "       g9-gen MODEL.gguf --muse-greedy [-p PROMPT | -f FILE] [-n 1..%d] [--ctx N] [--muse-kv S]\n"
+                        "       g9-gen MODEL.gguf --muse-greedy [--muse-graph] [-p PROMPT | -f FILE] [-n 1..%d] [--ctx N] [--muse-kv S]\n"
                         "         experimental muse-glimmer generation: the prompt is raw text (no chat template), the\n"
                         "         run is greedy over the retained KV cache, text comes from the vocabulary alone, the\n"
                         "         completion goes to stdout and every statement to stderr, and no file is written.\n"
@@ -274,6 +274,7 @@ static int run(int argc, char ** argv) {
         else if (a == "--mmproj") mmproj = next();
         else if (a == "--batch") batch = std::stoi(next());
         else if (a == "--pipe") pipe = true;   // with --batch: the batched run as two groups in flight (decode_batch_begin / _end)   // test: B prompts in B slots, decode_batch vs each alone (greedy)
+        else if (a == "--muse-graph") setenv("G9_MUSE_GRAPH", "1", 1);
         else if (a == "--muse-greedy") muse_gen = true;   // experimental Muse path: raw prompt, greedy, bounded (see the usage text)
         // BL-116: consumed here and honoured above. muse_scan has already read this text once, refused anything that
         // is not a plane type this runtime serves, and left the result in mr.kv - so there is no second parse here

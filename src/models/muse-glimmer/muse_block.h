@@ -481,6 +481,7 @@ struct MuseBlockCtx {
     // buffer (same-stream ordering does not cover a host source), and the K/V pack is the last checkpoint before the
     // attention GEMMs read the packed rows.
     bool stage_waits = true;
+    struct MuseGraph * graph = nullptr;
 };
 
 // The one place a block's stage row names itself: `name`, plus `-<layer>` when the batch is part of a chain, plus

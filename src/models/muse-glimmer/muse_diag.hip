@@ -1,3 +1,4 @@
+#include "muse_graph.h"
 #include "muse_diag.h"
 
 #include <cmath>
@@ -1970,6 +1971,7 @@ struct MuseModel::Impl {
     std::unique_ptr<Gemm> gemm;
     const TensorInfo * emb = nullptr;   // token_embd.weight, which embed_row reads one row at a time
     std::string pattern, device_line;
+    bool graph = false, graph_poisoned = false;
     bool mv_opt = false;               // G9_MUSE_MV=1 read per handle: this handle's decode phases may take mv.h's matvecs
     bool head_full = false;            // G9_MUSE_FULL_HEAD=1 read per handle: a generation run's prefill head projects every row
     bool stage_waits = true;           // G9_MUSE_NOWAIT=1 read per handle: false asks the generation route to skip stage waits
@@ -2069,7 +2071,9 @@ MuseModel::MuseModel(const std::string & model_path) : impl_(new Impl) {
     // an unselectable vocabulary is refused at handle construction - before a block runs - rather than at the
     // first step that would have needed it.
     const char * sel_env = getenv("G9_MUSE_DEV_SELECT");
-    if (sel_env && !strcmp(sel_env, "1")) {
+    const char * graph_env = getenv("G9_MUSE_GRAPH");
+    I.graph = graph_env && !strcmp(graph_env, "1");
+    if (I.graph || (sel_env && !strcmp(sel_env, "1"))) {
         const int v_sel = I.mc.muse.n_vocab;
         if (!muse_sel_selectable(v_sel)) {
             throw std::runtime_error("muse: G9_MUSE_DEV_SELECT=1 asks for device greedy selection but this file's"
@@ -2225,7 +2229,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     const auto stop_at = [&](int32_t t) { return req.stop_at && req.stop_at(t); };
     GGUFFile & f = I.f;
     Weights & w = I.w;
-    Gemm & gemm = *I.gemm;
+    if (I.graph_poisoned) throw std::runtime_error("muse: graph failure, retire this handle");
     const hipStream_t st = I.stream.s;
     const MuseConfig & c = I.mc.muse;
     const TensorInfo & emb = *I.emb;
@@ -2243,6 +2247,10 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
                                      " this handle. Only a proven drain (muse_sel_try_recover) or teardown"
                                      " releases the workspace");
     }
+    // Never capture a copied prefetch schedule. A fresh engine starts
+    // without a prior request's dequantisation events or alternate slots.
+    if (I.graph) I.gemm = std::make_unique<Gemm>(st);
+    Gemm & gemm = *I.gemm;
     const int T = (int) prompt.size(), E = c.n_embd;
     const int64_t QD = c.q_dim(), KVD = c.kv_dim();
     const int n_blocks = MUSE_BLOCKS_FULL;
@@ -2537,6 +2545,11 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     // each step's own top-1. The run ends either by exhausting max_steps or by stop_at refusing the candidate; in
     // both cases whatever `fed` holds at the end is the final prediction this run reported and did NOT feed.
     int32_t fed = pre.last_top1;
+    MuseGraph graph;
+    graph.poisoned = &I.graph_poisoned;
+    const bool capture = I.graph && !kv.quantized() && !kv.bounded && !getenv("G9_GEMM_PROF");
+    if (capture) graph.pos.alloc(sizeof(int64_t));
+    const auto bytes_before = I.sel.d2h_bytes;
     double pending_margin = pre.last_margin;
     int steps = 0;
     G.stop = "requested-count";
@@ -2561,7 +2574,11 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
         const int64_t dpos_one = (int64_t) dp;
 
         demb.alloc((size_t) E * 4);
-        demb_norm.alloc((size_t) E * 4);
+        if (!capture || !demb_norm.p) demb_norm.alloc((size_t) E * 4);
+        graph.warm = step == 1;
+        if (capture)
+            ck(hipMemcpyAsync(graph.pos.p, &dpos_one, sizeof(dpos_one), hipMemcpyHostToDevice, st),
+               "upload graph position");
         {
             std::vector<float> hrow((size_t) E);
             embed_row(f, emb, dtok, hrow.data());
@@ -2583,14 +2600,24 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
             bc.seq_cap = req.seq_cap;
             bc.stage_waits = I.stage_waits;   // same route, same discarded rows: see the prefill loop's note
             DevBuf dn, dq, dk, dv, dg;
+            if (capture) {
+                bc.stage_waits = false;
+                bc.graph = &graph;
+            }
             DevBuf * out = &dchain[dflip];
-            muse_block_head(bc, *dhid, dn, dq, dk, dv, dg, &quiet);
-            muse_block_tail(bc, dq, dk, dv, dg, *dhid, *out, &quiet);
+            if (capture) {
+                muse_block_head(bc, *dhid, graph.norm, graph.q, graph.k, graph.v, graph.gate, &quiet);
+                muse_block_tail(bc, graph.q, graph.k, graph.v, graph.gate, *dhid, *out, &quiet);
+            } else {
+                muse_block_head(bc, *dhid, dn, dq, dk, dv, dg, &quiet);
+                muse_block_tail(bc, dq, dk, dv, dg, *dhid, *out, &quiet);
+            }
             dhid = out;
             dhid_name = "l_out-" + std::to_string(layer);
             dflip ^= 1;
         }
-        ck(hipStreamSynchronize(st), "cached step complete");
+        if (capture) graph.check(hipStreamSynchronize(st));
+        else ck(hipStreamSynchronize(st), "cached step complete");
 
         hbase.pos_first = dp;
         hbase.pos_last = dp;
@@ -2599,8 +2626,12 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
                               std::string(), std::string(), std::string(), st, 0, &I.sel);
         fed = ho.last_top1;
         pending_margin = ho.last_margin;
+        if (req.collect_margins) G.decode_margins.push_back(pending_margin);
         steps = step;
     }
+    G.graph_captures = graph.captures;
+    G.graph_replays = graph.replays;
+    G.decode_selection_bytes = I.sel.d2h_bytes - bytes_before;
     G.decode_s = std::chrono::duration<double>(clk::now() - dec_phase.t0).count();   // read before the guard's destructor restores
 
     // The same per-layer claim the measured pass checks before it reports: every layer holds exactly the prompt rows
@@ -2686,6 +2717,11 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
                     " int8 slot " + std::to_string(gemm.i8_calls(Gemm::Phase(p)));
         note += std::string("; dispatches counted (G9_MUSE_MV=") + (I.mv_opt ? "1" : "0") + "), no timing taken";
     }
+    if (I.graph)
+        note += "; Muse graph segments captured " + std::to_string(G.graph_captures) +
+                ", reused " + std::to_string(G.graph_replays) +
+                " (dispatch counters exclude reuse), decode selection D2H bytes " +
+                std::to_string(G.decode_selection_bytes);
     G.note = note;
     return G;
 }
@@ -2712,6 +2748,7 @@ void MuseModel::score_chunk(const int32_t * ids, int n, int first, bool prefill,
     const MuseConfig & c = I.mc.muse;
     const int V = c.n_vocab, E = c.n_embd, n_blocks = MUSE_BLOCKS_FULL;
     const hipStream_t st = I.stream.s;
+    if (I.graph_poisoned) throw std::runtime_error("muse: graph failure, retire this handle");
     Gemm & gemm = *I.gemm;
     if (!ids || !scored_logits) throw std::runtime_error("muse-score: ids and scored_logits must both be set");
     if (n < 2) throw std::runtime_error("muse-score: a scored chunk needs at least two ids, got " + std::to_string(n));
