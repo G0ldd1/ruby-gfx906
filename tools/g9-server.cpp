@@ -35,6 +35,7 @@
 #include "qwen35.h"
 #include "inkling.h"
 #include "nemochonk.h"
+#include "../src/models/nemotron-cascade3/cascade.h" 
 #include "muse_diag.h"   // the muse-glimmer generation path (--experimental-muse): MuseModel
 #include "text.h"
 #include "ckpt.h"
@@ -2118,6 +2119,74 @@ public:
     }
 };
 
+class CascadeEngine final : public GenEngine {
+    std::mutex mu;
+    std::unique_ptr<Cascade> model;
+    int ctx, dev;
+public:
+    CascadeEngine(const std::string &path, int n, int card) : ctx(n), dev(card) {
+        G9_CK(hipSetDevice(dev));
+        tx = std::make_unique<Text>(path);
+        GGUFFile f;
+        f.open(path);
+        model = std::make_unique<Cascade>(f, ctx);
+    }
+    int n_slots() const override { return 1; }
+    int n_embd() const override { return 2688; }
+    GenOut generate(const std::vector<int32_t> &T, const GenReq &r,
+                    const std::function<bool(const std::string &, bool)> &on_text) override {
+        std::lock_guard<std::mutex> lk(mu);
+        G9_CK(hipSetDevice(dev));
+        if (!r.imgs.empty() || T.empty() || T.size() >= size_t(ctx))
+            throw std::runtime_error("Cascade needs a text prompt shorter than context");
+        GenOut out;
+        out.n_prompt = T.size();
+        out.finish = "length";
+        auto start = clk::now();
+        model->reset();
+        if (!model->prefill(T, [&] { return r.gone && r.gone->load(std::memory_order_relaxed); })) {
+            out.finish = "cancelled";
+            return out;
+        }
+        std::vector<float> lg(model->n_vocab());
+        model->logits_to_host(lg.data());
+        Sampler smp(r.sp, model->n_vocab());
+        for (auto id : T) smp.accept(id);
+        smp.begin_reply();
+        if (r.grammar) smp.set_tool_grammar(*tx, *r.grammar);
+        auto ready = clk::now();
+        out.t_prompt = std::chrono::duration<double>(ready - start).count();
+        size_t hold = 0;
+        for (auto &s : r.stop) if (!s.empty()) hold = std::max(hold, s.size()-1);
+        while (out.n_gen < std::min(r.max_tokens, ctx - out.n_prompt)) {
+            int id = smp.sample(lg.data());
+            smp.accept(id);
+            if (tx->is_eog(id)) { out.finish = "stop"; break; }
+            if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), lg.size(), id, r.logprobs));
+            ++out.n_gen;
+            out.text += tx->piece(id, true);
+            for (auto &s : r.stop) {
+                auto i = out.text.find(s);
+                if (!s.empty() && i != std::string::npos) {
+                    out.text.resize(i);
+                    out.stop_word = s;
+                    out.finish = "stop";
+                    break;
+                }
+            }
+            if (out.finish == "stop") break;
+            auto safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), hold)));
+            if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; break; }
+            if (out.n_gen == std::min(r.max_tokens, ctx - out.n_prompt)) break;
+            model->decode(id);
+            model->logits_to_host(lg.data());
+        }
+        out.t_gen = std::chrono::duration<double>(clk::now() - ready).count();
+        if (out.finish != "cancelled") on_text(out.text, true);
+        return out;
+    }
+};
+
 class InkEngine : public GenEngine {
 public:
     InkEngine(const std::string & path, int n_ctx, bool kv_q8, int dev = 0) : n_ctx_(n_ctx), dev_(dev) {
@@ -3167,6 +3236,7 @@ static int run(int argc, char ** argv) {
     if (ctx_given) n_ctx = std::stoi(ctx_text);   // the accepted parse for every route, one place now
     // embedding / reranker models first: the chat model's fit check then sees the VRAM they hold
     try { rag.load(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
+    bool cascade = false;
     Arch arch = Arch::QWEN35;
     std::vector<int> cards;
     int ink_dev = 0;   // Inkling's card (ink_card)
@@ -3176,6 +3246,7 @@ static int run(int argc, char ** argv) {
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
+        cascade = Cascade::matches(mc);
         // The opt-in works in both directions: a muse-glimmer file is served only by it, and on any other file it is
         // refused rather than left sitting there unused (the rule --muse-greedy follows on the command line).
         if (muse_opt_in && arch != Arch::MUSE)
@@ -3190,7 +3261,7 @@ static int run(int argc, char ** argv) {
         if (arch == Arch::MUSE && !muse_opt_in)
             throw std::runtime_error(ff.arch() + " cannot be served by this build (metadata parsed, no runtime wired:"
                                      " --experimental-muse asks for the experimental greedy path, one sequence at a time)");
-        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::MUSE && arch != Arch::NEMOCHONK)
+        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::MUSE && arch != Arch::NEMOCHONK && !cascade)
             throw std::runtime_error(ff.arch() + " cannot be served by this build (architecture not supported)");
         if (arch == Arch::MUSE) {
             // What this path leaves unused, said once at startup rather than found out per request: one card, one
@@ -3324,6 +3395,12 @@ static int run(int argc, char ** argv) {
                 throw std::runtime_error("NemoChonk supports --mtp-file PATH with depth 1 only");
             mtp_d = int(!mtp_file.empty());
         }
+        if (cascade) {
+            ink_dev = ink_card(cards_arg);
+            if (n_slots != 1 || kv_q8 || mtp_d > 0 || !mmproj.empty() || !dflash_path.empty())
+                throw std::runtime_error("Cascade supports one text slot, F16 KV, no speculation");
+            mtp_d = 0;
+        }
         if (arch == Arch::INKLING) {
             ink_dev = ink_card(cards_arg);
             if (ink_dev) G9_CK(hipSetDevice(ink_dev));   // the fit reads this card's free VRAM
@@ -3386,6 +3463,7 @@ static int run(int argc, char ** argv) {
         if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
         else if (arch == Arch::NEMOCHONK) engp = std::make_unique<NemoChonkEngine>(argv[1], n_ctx, ink_dev, mtp_file);
+        else if (cascade) engp = std::make_unique<CascadeEngine>(argv[1], n_ctx, ink_dev);
         else if (arch == Arch::MUSE) engp = std::make_unique<MuseEngine>(argv[1], n_ctx, ink_dev, muse_kv);   // --experimental-muse
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
@@ -3399,7 +3477,7 @@ static int run(int argc, char ** argv) {
     if (!mmproj.empty()) vis = std::make_unique<Vision>(mmproj, tx);
     // The name each API reports for this model: the file's own architecture word for muse-glimmer, since that is what
     // its metadata says it is (/api/show's model_info keys are built from it).
-    const std::string arch_label = arch == Arch::NEMOCHONK ? "nemochonk" : arch == Arch::INKLING ? "inkling" : arch == Arch::MUSE ? "muse-glimmer" : "qwen35";
+    const std::string arch_label = arch == Arch::NEMOCHONK ? "nemochonk" : cascade ? "nemotron_h_moe" : arch == Arch::INKLING ? "inkling" : arch == Arch::MUSE ? "muse-glimmer" : "qwen35";
     // The KV word the diagnostics report is the one the engine actually holds. muse-glimmer's comes from --muse-kv, and
     // another architecture's from --kv; `--kv` is refused for muse-glimmer at startup above, so the two cannot drift.
     // BL-116: what this server's KV holds, as an operator sees it in /metrics. For muse-glimmer this is the --muse-kv

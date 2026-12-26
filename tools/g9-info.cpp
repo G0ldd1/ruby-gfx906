@@ -14,6 +14,8 @@
 // No GPU needed.
 #include "gguf_file.h"
 #include "config.h"
+#include "../src/models/nemotron-cascade3/cascade.h"
+#include "planner.h"
 #include "repack.h"
 #include "model.h"
 #include "mv.h"
@@ -107,7 +109,7 @@ int main(int argc, char ** argv) {
         if (lays) {
             ModelConfig lm = load_config(f);
             // Muse's tensors are not classified because the generation path loads the ones it names by name, not through
-            // this classifier; that is a different fact from Nemotron's, which has no path at all.
+            // this classifier; that is a different fact from Nemotron's, which uses native GGUF rows.
             if (lm.arch == Arch::NEMOCHONK) {
                 printf("# arch nemochonk tied 0 n_expert_used %d\n", lm.nemo.active_experts);
                 for (const auto & w : plan_nemochonk_weights(f, lm.nemo)) {
@@ -125,7 +127,7 @@ int main(int argc, char ** argv) {
             if (lm.arch == Arch::NEMOTRON || lm.arch == Arch::MUSE) {
                 printf("%s: tensor layouts are not classified (%s)\n", f.arch().c_str(), lm.arch == Arch::MUSE ?
                          "the greedy path loads the tensors it names: g9-gen --muse-greedy, g9-server --experimental-muse" :
-                         "metadata only, no runtime wired");
+                         (Cascade::matches(lm) ? "Cascade-3 uses native GGUF rows" : "unknown Nemotron geometry"));
                 return 0;
             }
             layouts(f, lm); return 0;
@@ -162,7 +164,12 @@ int main(int argc, char ** argv) {
         printf("\n  matrices without a v4 layout: %.3f GB\n", unsup / 1e9);
         printf("  matrices without a decode or prefill kernel: %.3f GB%s\n", gap / 1e9, gap ? " (Qwen: the load stops, G9_LOAD_CHECK; else the first prompt fails)" : "");
         if (fit) {
-            if (qwen || mc.arch == Arch::NEMOTRON) fit_report(argv[1], f, mc.qwen, fit_gb);
+            if (Cascade::matches(mc)) {
+                std::vector<const TensorInfo *> tensors;
+                auto bytes = Cascade::validate(f, mc, tensors);
+                auto plan = plan_memory(mc, bytes, size_t(fit_gb * 1e9), 0, 1, KvType::F16, 0);
+                printf("  %s\n", plan.summary().c_str());
+            } else if (qwen || mc.arch == Arch::NEMOTRON) fit_report(argv[1], f, mc.qwen, fit_gb);
             else if (mc.arch == Arch::NEMOCHONK) {
                 const auto p = fit_nemochonk(f, mc.nemo);
                 printf("  fit: weights %zu B, recurrent state %zu B, scratch %zu B, cache and scores %zu B/token, reserve %zu B, max ctx %d\n",

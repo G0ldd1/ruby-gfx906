@@ -8,7 +8,7 @@
 
 namespace g9 {
 
-enum class Arch { QWEN35, INKLING, NEMOTRON, MUSE, NEMOCHONK };   // NEMOTRON: metadata parsed and reported, no runtime wired yet
+enum class Arch { QWEN35, INKLING, NEMOTRON, MUSE, NEMOCHONK };   // NEMOTRON: Cascade-3 runtime checks the supported tensor contract
 
 // What a block's mixer is. FfnOnly: the block has no mixer, its feed-forward (routed experts or dense) is the
 // block itself, as in Nemotron-Cascade. NemoChonk has a separate mixer and FFN within a block.

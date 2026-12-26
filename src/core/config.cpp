@@ -338,9 +338,8 @@ size_t MuseConfig::ring_bytes() const {
     return (size_t) 2 * n_swa_layers() * n_swa * kv_dim() * 2;   // one window per windowed block, fixed depth
 }
 
-// nemotron_h_moe: metadata only, so g9-info can report the layer census and the fit budget. No runtime is wired -
-// g9-gen, g9-server, g9-lab and g9-kld reject this architecture explicitly. The published files carry no
-// hybrid_override_pattern key: the mixer of a block is decided by what its tensors are, then cross-checked against
+// Nemotron-H metadata also covers files outside the Cascade runtime contract. Without a
+// hybrid_override_pattern key, the mixer of a block is decided by what its tensors are, then cross-checked against
 // the per-block head arrays, before any zero count is used.
 static QwenConfig load_nemotron(const GGUFFile & f) {
     QwenConfig c;
@@ -391,6 +390,7 @@ static QwenConfig load_nemotron(const GGUFFile & f) {
     need2(rdims >= 2 && rdims <= (1 << 20) && rdims <= (int64_t) c.head_dim && rdims % 2 == 0,
           "rope.dimension_count: 2 <= value <= attention.key_length, even, checked before narrowing");
     c.rope_dims = (int) rdims;
+    c.attn_scale = 1.0f / std::sqrt(float(c.head_dim));
     need2(c.n_shexp >= 0 && c.n_shexp <= 64, "expert_shared_count");
     std::vector<int> ffl = block_ints(f, ".feed_forward_length", (size_t) c.n_layer_all, "feed_forward_length", 0, (1 << 20));
     c.n_ff = *std::max_element(ffl.begin(), ffl.end());
@@ -459,7 +459,7 @@ static QwenConfig load_nemotron(const GGUFFile & f) {
         need2(e->ne[1] >= c.n_vocab, "token_embd rows vs vocab_size");
     else
         need2(false, "token_embd.weight missing");
-    c.kind_label = "nemotron_h_moe (metadata only: no runtime wired)";
+    c.kind_label = "nemotron_h_moe";
     return c;
 }
 
@@ -694,7 +694,7 @@ ModelConfig load_config(const GGUFFile & f) {
         m.ink = load_inkling(f);
     } else if (f.arch() == "nemotron_h_moe") {
         m.arch = Arch::NEMOTRON;
-        m.qwen = load_nemotron(f);     // metadata and budget only: no runtime is wired for this architecture
+        m.qwen = load_nemotron(f);
     } else if (f.arch() == "nemochonk") {
         m.arch = Arch::NEMOCHONK;
         m.nemo = load_nemochonk_config(f);
@@ -726,7 +726,7 @@ std::string ModelConfig::summary() const {
         o << (c.kind_label.empty() ? (c.qwen4 ? "qwen4exp: " : c.moe ? "qwen35moe: " : "qwen35: ") : c.kind_label + ": ") << c.n_layer << " layers (+" << c.n_nextn << " nextn, mtp " << (c.has_mtp ? "present" : "absent") << ")"
           << ", embd " << c.n_embd << ", ff " << c.n_ff << ", vocab " << c.n_vocab << ", ctx " << c.n_ctx_train << "\n"
           << "  attention: " << c.n_attn_layers() << " layers, " << c.n_head << " q / " << c.n_head_kv << " kv heads x " << c.head_dim
-          << ", rope " << c.rope_dims << " dims base " << c.rope_base << " sections [" << c.rope_sections[0] << "," << c.rope_sections[1]
+          << (arch == Arch::NEMOTRON ? ", no RoPE applied, GGUF rope " : ", rope ") << c.rope_dims << " dims base " << c.rope_base << " sections [" << c.rope_sections[0] << "," << c.rope_sections[1]
           << "," << c.rope_sections[2] << "," << c.rope_sections[3] << "], scale " << c.attn_scale << "\n"
           << "  " << (c.recr_form == RecurrentForm::Gdn ? "gdn" : c.recr_form == RecurrentForm::Mamba2 ? "mamba2" : "gdp")
           << ": " << c.recr_text() << ", conv " << c.ssm_conv << " x " << c.conv_dim() << "\n"
@@ -739,7 +739,7 @@ std::string ModelConfig::summary() const {
                           std::to_string(c.exp_weights_scale) + ", router bias on " + std::to_string(c.n_router_bias) +
                           " of " + std::to_string(c.n_ffn_only_layers()) + " FFN blocks, " +
                           std::to_string(c.n_expert) + " wide each" +
-                          " (the file states no gating function)\n"
+                          " (the file states no gating function, Cascade uses sigmoid and squared ReLU)\n"
                         : "  moe: " + std::to_string(c.n_expert) + " experts, top " + std::to_string(c.n_expert_used) +
                           " (softmax, renormalised), expert ff " + std::to_string(c.expert_ff) +
                           ", shared expert ff " + std::to_string(c.shexp_ff) + " (sigmoid gate)\n")

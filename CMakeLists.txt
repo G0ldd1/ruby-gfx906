@@ -49,7 +49,7 @@ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 # ---- our library ----
 set(G9_SOURCES src/core/gguf_file.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp
     src/models/nemochonk/nemochonk_config.cpp)
-foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/mv.hip src/kernels/gemm.hip src/kernels/muse_attn_fused.hip src/core/model.cpp
+foreach(f src/models/nemotron-cascade3/cascade.hip src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/mv.hip src/kernels/gemm.hip src/kernels/muse_attn_fused.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/muse-glimmer/muse_spec.hip src/models/inkling-2-mini/inkling.hip
           src/models/qwen3-embed/embed.hip src/models/muse-glimmer/muse_diag.hip
            src/models/muse-glimmer/muse_qknorm.hip src/models/muse-glimmer/muse_block.hip
@@ -122,6 +122,7 @@ g9_tool(g9-muse-attn-num)   # numerical parity for the Muse attention component 
 g9_tool(g9-muse-dflash-bind)   # sidecar binding check and VRAM charge of one drafter-target pair (metadata only, no card)
 g9_tool(g9-kld llama-common)
 g9_tool(g9-gen g9text)
+g9_tool(g9-cascade3-test g9text)
 g9_tool(g9-muse-diag)   # the parity ladder on its own; the generation path's two opt-ins are g9-gen --muse-greedy and g9-server --experimental-muse
 g9_tool(g9-muse-graph-test)
 g9_tool(g9-muse-fused-attn-test)
