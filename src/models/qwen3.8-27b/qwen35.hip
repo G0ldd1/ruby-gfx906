@@ -15,6 +15,7 @@
 #include "fast.h"
 #include "fast_layout.h"
 #include "fit.h"
+#include "split_plan.h"
 #include "r19.h"
 #include "tsplit_cut.h"
 #include "r23_qgrid.h"
@@ -3269,14 +3270,21 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     g_ac_mul = rs_ ? 2 : 1;
     const QwenConfig & c = c_;
     if (const char * sp = getenv("G9_SPLIT"); sp && *sp && !comm_) {
-        int a = -1, b = -1, k = 0, nd = 0;
+        int nd = 0;
         G9_CK(hipGetDeviceCount(&nd));
-        if (sscanf(sp, "%d,%d:%d", &a, &b, &k) != 3 || a == b || a < 0 || b < 0 || a >= nd || b >= nd || k < 1 || k >= c.n_layer)
-            throw std::runtime_error("G9_SPLIT=far,home:K (two cards, the first layer on home: 1 .. n_layer - 1)");
-        if (c.qwen4 && c.ple_layer >= k) throw std::runtime_error("split: K must be past the PLE layer " + std::to_string(c.ple_layer));
-        split_ = k; dev_far_ = a; dev_home_ = b;
-        G9_CK(hipSetDevice(b));
-        fprintf(stderr, "g9: layer split: layers 0-%d on card %d, %d-%d and the head on card %d\n", k - 1, a, k, c.n_layer - 1, b);
+        const SplitPlan pl = split_parse(sp, nd);   // split_plan.h: 2 to 4 cards in layer order, the last one is home
+        split_check(pl, c.n_layer, c.qwen4 ? c.ple_layer : -1, sp);   // the cuts: given, or written back by the fit check
+        nst_ = pl.n; split_ = pl.cut[0];
+        for (int s = 0; s < nst_; ++s) { dev_[s] = pl.dev[s]; cut_[s + 1] = pl.hi(s, c.n_layer); }
+        side_ = home();
+        G9_CK(hipSetDevice(dev_[home()]));
+        if (nst_ == 2) fprintf(stderr, "g9: layer split: layers 0-%d on card %d, %d-%d and the head on card %d\n", split_ - 1, dev_[0], split_, c.n_layer - 1, dev_[1]);
+        else {
+            std::string v;
+            for (int s = 0; s < nst_; ++s)
+                v += (s ? ", " : "") + std::to_string(cut_[s]) + "-" + std::to_string(cut_[s + 1] - 1) + (s == home() ? " and the head" : "") + " on card " + std::to_string(dev_[s]);
+            fprintf(stderr, "g9: layer split: layers %s\n", v.c_str());
+        }
     }
     if (o.reader) st_ = stream_own_queue(0);
     else {
@@ -3287,7 +3295,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         } else G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
     }
     wait_arm();   // a deadline for the kernels whose blocks wait for each other (wait_limit.h)
-    if (split_) { DevScope ds(dev_far_); wait_arm(); }
+    for (int s = 0; s < home(); ++s) { DevScope ds(dev_[s]); wait_arm(); }
     fuse_ = getenv("G9_NO_FUSE") == nullptr;
     emb_ = &f.at("token_embd.weight");
     const bool tied = f.find("output.weight") == nullptr;
@@ -3327,7 +3335,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         }
     }
     auto is_mat = [&](const TensorInfo & t) { return qwen35_is_mat(t, c.qwen4); };
-    auto far_layer = [&](const TensorInfo & t) { return split_ && t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) < split_; };
+    auto card_of = [&](const TensorInfo & t) { return t.name.rfind("blk.", 0) == 0 ? stage(std::stoi(t.name.substr(4))) : home(); };   // layer split: the card that loads t
+    auto far_layer = [&](const TensorInfo & t) { return card_of(t) != home(); };
     std::function<TensorSlice(const TensorInfo &)> cut;
     if (comm_) cut = [&](const TensorInfo & t) { return rs_ ? rs_slice(c0, t) : ts_slice(c0, t); };
     // G9_LOAD_CHECK: a matrix of a type with no decode or prefill kernel is an error now, not at the first prompt
@@ -3364,21 +3373,20 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             }
             return far_layer(t);
         }, true, cut, ts_rank_, (split_ && !fast_split()) || comm_ ? std::set<std::string>{} : q4_r11_names(f, c));
-    if (split_) {
-        DevScope d(dev_far_);
-        wf_.load(f, is_mat, [&](const TensorInfo & t) { return !far_layer(t); }, true, {}, 0, fast_split() ? q4_r11_names(f, c) : std::set<std::string>{});
+    for (int s = 0; s < home(); ++s) {
+        DevScope d(dev_[s]);
+        wf_[s].load(f, is_mat, [&](const TensorInfo & t) { return card_of(t) != s; }, true, {}, 0, fast_split() ? q4_r11_names(f, c) : std::set<std::string>{});
     }
-    lora_load(cut, far_layer);
-    for (int d : {dev_far_, -1}) {
-        if (d >= 0 && !split_) continue;
-        DevScope ds(d);
+    lora_load(cut, [&](const TensorInfo & t) { const int s = card_of(t); return s < home() ? dev_[s] : -1; });
+    for (int s = 0; s < nst_; ++s) {
+        DevScope ds(s < home() ? dev_[s] : -1);
         const int sig = c.qwen4 ? 1 : 0;
         G9_CK(hipMemcpyToSymbol(HIP_SYMBOL(g9_gdn_sig), &sig, sizeof(int)));
     }
     if (c.qwen4) {
         for (int il = 0; il < c.n_layer; ++il) {   // merged GDN tensors -> the names layer_gdn* read (row views, no copy)
             if (!c.is_recr(il)) continue;
-            Weights & W = split_ && il < split_ ? wf_ : w_;
+            Weights & W = wl(il);
             W.add_row_view(L(il, "attn_qkv_gate.weight"), L(il, "attn_qkv.weight"), 0, c.conv_dim());
             W.add_row_view(L(il, "attn_qkv_gate.weight"), L(il, "attn_gate.weight"), c.conv_dim(), c.ssm_inner);
             W.add_row_view(L(il, "ssm_beta_alpha.weight"), L(il, "ssm_beta.weight"), 0, c.ssm_v_heads);
@@ -3543,7 +3551,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         gsv_per_ = NM * (Hk * SV + H * SV + 2 * H); qkvs_per_ = NM * (c.conv_dim() + (c.qwen4 ? c.ssm_inner : 0));
         for (int il = 0; il < c.n_layer; ++il) n_recr_ += c.is_recr(il) ? 1 : 0;
         gsv_.alloc(gsv_per_ * n_recr_ * 4); qkvs_.alloc(qkvs_per_ * n_recr_ * 4);
-        nr_home_ = build_commit_table(ssm_, conv_, cl_, split_, c.n_layer);
+        nr_home_ = build_commit_table(ssm_, conv_, cl_, cut_[home()], c.n_layer);
     }
     mtp_on_ = (o.load_mtp && c.has_mtp) || drafter;
     if (mtp_on_) fprintf(stderr, "qwen35: MTP head: %s%s\n", drafter ? o.mtp_path.c_str() : "built-in",
@@ -3583,52 +3591,61 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                 &gate_, &ao_, &rsj_, &fg_, &fu_, &fh_, &scores_, &q8b_, &attn_part_, &gpf_, &gsv_, &qkvs_, &posb_,
                 &mlog_, &msel_, &myq_, &mg_, &mu_, &mhq_, &mdn_, &msh_, &mrow_,
                 &hres_, &hxn_, &hli_, &hlo2_, &hgate_, &hinj_, &kidx_, &qir_, &qiq_, &qsc_, &qsel_, &qpart_, &kneed_, &kst_, &kmiss_};
-        {
-            DevScope ds(dev_far_);
-            alt_.resize(reg_.size());
-            for (size_t i = 0; i < reg_.size(); ++i) if (reg_[i]->n) alt_[i].alloc(reg_[i]->n);
-            G9_CK(hipStreamCreateWithFlags(&alt_st_, hipStreamNonBlocking));
-            if (pm_ > 0) alt_gemm_ = std::make_unique<Gemm>(alt_st_);
-            G9_CK(hipEventCreateWithFlags(&ev_far_, hipEventDisableTiming));
+        for (int s = 0; s < home(); ++s) {
+            DevScope ds(dev_[s]);
+            alt_[s].resize(reg_.size());
+            for (size_t i = 0; i < reg_.size(); ++i) if (reg_[i]->n) alt_[s][i].alloc(reg_[i]->n);
+            G9_CK(hipStreamCreateWithFlags(&alt_st_[s], hipStreamNonBlocking));
+            if (pm_ > 0) alt_gemm_[s] = std::make_unique<Gemm>(alt_st_[s]);
+            G9_CK(hipEventCreateWithFlags(&ev_far_[s], hipEventDisableTiming));
         }
-        G9_CK(hipEventCreateWithFlags(&ev_home_, hipEventDisableTiming));
-        G9_CK(hipHostMalloc((void **) &xfer_, NB * HW * 4, hipHostMallocDefault));
+        alt_[home()].resize(reg_.size());   // home's place while a far card is current
+        for (int s = 0; s < home(); ++s) {   // the cut between cards s and s + 1: the receiving card's event, the pinned rows
+            { DevScope ds(s + 1 < home() ? dev_[s + 1] : -1); G9_CK(hipEventCreateWithFlags(&ev_home_[s], hipEventDisableTiming)); }
+            G9_CK(hipHostMalloc((void **) &xfer_[s], NB * HW * 4, hipHostMallocDefault));
+        }
         // G9_SPLIT_P2P=1 (experimental): the hop as one hipMemcpyPeerAsync instead of a D2H + H2D through xfer_ (one
         // pass over the link, no host stop; a token saves two small copies, a prefill chunk one). The tensor split
         // keeps its all-reduce on host memory either way: peer copies segfaulted on a 16 GB BAR one-side box there,
         // and the layer-split hop has never tried them -- a box with that BAR may crash at the probe below. The stock
         // pair stays the fallback: peer access refused or the probe failed here, a failed copy at run time (hop_in
-        // takes the stock route from that hop on), or the switch at 0.
+        // takes the stock route from that hop on), or the switch at 0. Each cut has its own probe and its own fallback.
         static const bool want_p2p = getenv("G9_SPLIT_P2P") && atoi(getenv("G9_SPLIT_P2P")) != 0;
-        if (want_p2p) {
-            int can_f = 0, can_h = 0;
-            if (hipDeviceCanAccessPeer(&can_f, dev_far_, dev_home_) != hipSuccess) { (void) hipGetLastError(); can_f = 0; }
-            if (hipDeviceCanAccessPeer(&can_h, dev_home_, dev_far_) != hipSuccess) { (void) hipGetLastError(); can_h = 0; }
-            if (can_f && can_h) {
-                hipError_t ef = hipSuccess, eh = hipSuccess;
-                { DevScope ds(dev_far_); ef = hipDeviceEnablePeerAccess(dev_home_, 0); }
-                { DevScope ds(dev_home_); eh = hipDeviceEnablePeerAccess(dev_far_, 0); }
-                if (ef != hipSuccess && ef != hipErrorPeerAccessAlreadyEnabled) { (void) hipGetLastError(); can_f = 0; }
-                if (eh != hipSuccess && eh != hipErrorPeerAccessAlreadyEnabled) { (void) hipGetLastError(); can_h = 0; }
+        for (int s = 0; want_p2p && s < home(); ++s) {   // home's buffers are the members here, every other card's are in alt_
+            const int a = dev_[s], b = dev_[s + 1];
+            int can_a = 0, can_b = 0;
+            if (hipDeviceCanAccessPeer(&can_a, a, b) != hipSuccess) { (void) hipGetLastError(); can_a = 0; }
+            if (hipDeviceCanAccessPeer(&can_b, b, a) != hipSuccess) { (void) hipGetLastError(); can_b = 0; }
+            if (can_a && can_b) {
+                hipError_t ea = hipSuccess, eb = hipSuccess;
+                { DevScope ds(a); ea = hipDeviceEnablePeerAccess(b, 0); }
+                { DevScope ds(b); eb = hipDeviceEnablePeerAccess(a, 0); }
+                if (ea != hipSuccess && ea != hipErrorPeerAccessAlreadyEnabled) { (void) hipGetLastError(); can_a = 0; }
+                if (eb != hipSuccess && eb != hipErrorPeerAccessAlreadyEnabled) { (void) hipGetLastError(); can_b = 0; }
             }
-            p2p_ = can_f && can_h;
-            if (p2p_) {   // one 16-byte probe copy, synced: a pair that only errors learns it here, not at the first hop
+            p2p_[s] = can_a && can_b;
+            if (p2p_[s]) {   // one 16-byte probe copy, synced: a pair that only errors learns it here, not at the first hop
                 hipError_t pe = hipErrorInvalidValue;
-                { DevScope ds(dev_far_); pe = hipMemcpyPeerAsync(reg_[0]->p, dev_home_, alt_[0].p, dev_far_, 16, alt_st_); }   // xres_[0]'s two copies
-                if (pe == hipSuccess) pe = hipStreamSynchronize(alt_st_);
-                if (pe != hipSuccess) { (void) hipGetLastError(); p2p_ = false; }
+                { DevScope ds(a); pe = hipMemcpyPeerAsync(s + 1 == home() ? reg_[0]->p : alt_[s + 1][0].p, b, alt_[s][0].p, a, 16, alt_st_[s]); }   // xres_[0]'s copies
+                if (pe == hipSuccess) pe = hipStreamSynchronize(alt_st_[s]);
+                if (pe != hipSuccess) { (void) hipGetLastError(); p2p_[s] = false; }
             }
             fprintf(stderr, "g9: split: hop %s (G9_SPLIT_P2P, can-access-peer %d->%d %d, %d->%d %d)\n",
-                    p2p_ ? "over a peer copy" : "through host memory", dev_far_, dev_home_, can_f, dev_home_, dev_far_, can_h);
+                    p2p_[s] ? "over a peer copy" : "through host memory", a, b, can_a, b, a, can_b);
         }
-        go_far();
-        nr_far_ = build_commit_table(ssm_, conv_, alt_cl_, 0, split_);   // the far card's gsv_ / qkvs_ are swapped in
+        for (int s = 0; s < home(); ++s) {
+            go(s);
+            nr_far_[s] = build_commit_table(ssm_, conv_, alt_cl_[s], cut_[s], cut_[s + 1]);   // the far card's gsv_ / qkvs_ are swapped in
+        }
         go_home();
-        size_t fa = 0, fb = 0, t = 0;
-        { DevScope ds(dev_far_); G9_CK(hipMemGetInfo(&fa, &t)); }
-        G9_CK(hipMemGetInfo(&fb, &t));
-        fprintf(stderr, "g9: split: weights %.2f GB on card %d, %.2f GB on card %d; free %.2f / %.2f GB\n",
-                wf_.bytes() / 1e9, dev_far_, w_.bytes() / 1e9, dev_home_, fa / 1e9, fb / 1e9);
+        size_t fr[4] = {0, 0, 0, 0}, t = 0;
+        for (int s = 0; s < nst_; ++s) { DevScope ds(s < home() ? dev_[s] : -1); G9_CK(hipMemGetInfo(&fr[s], &t)); }
+        if (nst_ == 2)
+            fprintf(stderr, "g9: split: weights %.2f GB on card %d, %.2f GB on card %d; free %.2f / %.2f GB\n",
+                    wf_[0].bytes() / 1e9, dev_[0], w_.bytes() / 1e9, dev_[1], fr[0] / 1e9, fr[1] / 1e9);
+        else
+            for (int s = 0; s < nst_; ++s)
+                fprintf(stderr, "g9: split: weights %.2f GB on card %d, free %.2f GB\n", (s < home() ? wf_[s] : w_).bytes() / 1e9, dev_[s], fr[s] / 1e9);
     }
     { size_t fr = 0; G9_CK(hipMemGetInfo(&fr, &tot0)); scratch_b_ = free0 > fr ? free0 - fr : 0; }
     park_.resize(std::max(1, o.n_slots));
@@ -3649,8 +3666,9 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         }
         if (kvh_) { kvh_swap(S); (void) kvh_alloc(o.n_ctx); kvh_swap(S); }   // host KV: each slot its own rows and cache tables
         if (split_) {   // each card's layers in its own table, with that card's scratch
-            build_commit_table(S.ssm, S.conv, S.cl, split_, c.n_layer);
-            go_far(); build_commit_table(S.ssm, S.conv, S.alt_cl, 0, split_); go_home();
+            build_commit_table(S.ssm, S.conv, S.cl, cut_[home()], c.n_layer);
+            for (int k = 0; k < home(); ++k) { go(k); build_commit_table(S.ssm, S.conv, S.alt_cl[k], cut_[k], cut_[k + 1]); }
+            go_home();
         } else build_commit_table(S.ssm, S.conv, S.cl);
     }
     if (kvh_ && !o.reader) kvh_report();
@@ -3691,63 +3709,69 @@ int Qwen35::build_commit_table(const std::vector<DevBuf> & ssm, const std::vecto
     return (int) tab.size();
 }
 
-void Qwen35::swap_side() {
-    far_ = !far_;
-    if (far_ && !px_hold_) px_rdy_ = false;   // another pass on the far card: the kept half is gone
-    G9_CK(hipSetDevice(far_ ? dev_far_ : dev_home_));
-    std::swap(st_, alt_st_);
-    std::swap(gemm_, alt_gemm_);
-    std::swap(q4_pool_pos_, q4_pool_pos_alt_);
-    for (size_t i = 0; i < reg_.size(); ++i) std::swap(*reg_[i], alt_[i]);
+void Qwen35::swap_side(int s) {
+    std::swap(st_, alt_st_[s]);
+    std::swap(gemm_, alt_gemm_[s]);
+    std::swap(q4_pool_pos_, q4_pool_pos_alt_[s]);
+    for (size_t i = 0; i < reg_.size(); ++i) std::swap(*reg_[i], alt_[s][i]);
+}
+
+void Qwen35::go(int s) {
+    if (s == side_) return;
+    if (!s && !px_hold_) px_rdy_ = false;   // another pass on the first card: the kept half is gone
+    swap_side(side_);   // the current card's buffers to their place, card s's in
+    swap_side(s);
+    side_ = s;
+    G9_CK(hipSetDevice(dev_[s]));
     q8_src_ = nullptr;
     if (img_pos_) img_pos_ = (const int *) posb_.p;   // an image chunk: this card's copy of its positions
 }
 
-// an image chunk's per-row positions (4 ints a row) into posb_; on a layer split into both cards' posb_ (swap_side
+// an image chunk's per-row positions (4 ints a row) into posb_; on a layer split into every card's posb_ (go()
 // re-points img_pos_ at the active card's copy)
 void Qwen35::set_img_pos(const void * host, size_t bytes) {
-    for (int side = 0; side < (split_ ? 2 : 1); ++side) {
-        if (side) swap_side();
+    const int at = side_;
+    for (int i = 0; i < nst_; ++i) {   // this card first, then the others
+        go((at + i) % nst_);
         if (!posb_.p) posb_.alloc((size_t) 16 * std::max(NMAX, pm_));
         G9_CK(hipMemcpyAsync(posb_.p, host, bytes, hipMemcpyHostToDevice, st_));
-        if (side) swap_side();
     }
+    go(at);
     img_pos_ = (const int *) posb_.p;
 }
 
+// the cut between this card and the next one: its own pinned rows and events
 void Qwen35::hop_out(DevBuf & b, size_t bytes) {
-    if (p2p_) { hop_src_ = b.p; G9_CK(hipEventRecord(ev_far_, st_)); return; }   // the copy runs in hop_in, on the reading card's stream (its order guards the write after the reads)
-    G9_CK(hipStreamWaitEvent(st_, ev_home_, 0));   // the last hop's upload has read xfer_
-    G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
-    G9_CK(hipEventRecord(ev_far_, st_));
+    const int s = side_;
+    if (p2p_[s]) { hop_src_[s] = b.p; G9_CK(hipEventRecord(ev_far_[s], st_)); return; }   // the copy runs in hop_in, on the reading card's stream (its order guards the write after the reads)
+    G9_CK(hipStreamWaitEvent(st_, ev_home_[s], 0));   // the last hop's upload has read xfer_
+    G9_CK(hipMemcpyAsync(xfer_[s], b.p, bytes, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipEventRecord(ev_far_[s], st_));
 }
 
 void Qwen35::hop_in(DevBuf & b, size_t bytes) {
-    if (p2p_) {
-        G9_CK(hipStreamWaitEvent(st_, ev_far_, 0));
-        const hipError_t e = hipMemcpyPeerAsync(b.p, dev_home_, hop_src_, dev_far_, bytes, st_);
-        if (e == hipSuccess) { G9_CK(hipEventRecord(ev_home_, st_)); return; }
-        // a copy that stopped working mid-run: the stock pair from this hop on. alt_st_ is the far card's stream here
-        // (swap_side traded the names) and its card's context for the copy out
+    const int s = side_ - 1;   // the card before this one sent them
+    if (p2p_[s]) {
+        G9_CK(hipStreamWaitEvent(st_, ev_far_[s], 0));
+        const hipError_t e = hipMemcpyPeerAsync(b.p, dev_[s + 1], hop_src_[s], dev_[s], bytes, st_);
+        if (e == hipSuccess) { G9_CK(hipEventRecord(ev_home_[s], st_)); return; }
+        // a copy that stopped working mid-run: the stock pair from this hop on (the sending card's stream and context for
+        // the copy out)
         (void) hipGetLastError();
-        p2p_ = false;
+        p2p_[s] = false;
         fprintf(stderr, "g9: split: peer copy failed (%s), hops through host memory again\n", hipGetErrorString(e));
-        { DevScope ds(dev_far_); G9_CK(hipMemcpyAsync(xfer_, hop_src_, bytes, hipMemcpyDeviceToHost, alt_st_)); }
-        G9_CK(hipEventRecord(ev_far_, alt_st_));
-        G9_CK(hipStreamWaitEvent(st_, ev_far_, 0));
-        G9_CK(hipMemcpyAsync(b.p, xfer_, bytes, hipMemcpyHostToDevice, st_));
-        G9_CK(hipEventRecord(ev_home_, st_));
-        return;
+        { DevScope ds(dev_[s]); G9_CK(hipMemcpyAsync(xfer_[s], hop_src_[s], bytes, hipMemcpyDeviceToHost, sst(s))); }
+        G9_CK(hipEventRecord(ev_far_[s], sst(s)));
     }
-    G9_CK(hipStreamWaitEvent(st_, ev_far_, 0));
-    G9_CK(hipMemcpyAsync(b.p, xfer_, bytes, hipMemcpyHostToDevice, st_));
-    G9_CK(hipEventRecord(ev_home_, st_));
+    G9_CK(hipStreamWaitEvent(st_, ev_far_[s], 0));
+    G9_CK(hipMemcpyAsync(b.p, xfer_[s], bytes, hipMemcpyHostToDevice, st_));
+    G9_CK(hipEventRecord(ev_home_[s], st_));
 }
 
-void Qwen35::hop(DevBuf & b, size_t bytes) { hop_out(b, bytes); swap_side(); hop_in(b, bytes); }
+void Qwen35::hop(DevBuf & b, size_t bytes) { hop_out(b, bytes); go(side_ + 1); hop_in(b, bytes); }
 
 void Qwen35::hop_x(const float * pend, int nt) {
-    if (pend) norm_q8(pend, Vv(L(split_ - 1, "post_attention_norm.weight")), nt);   // only its add is kept (x += pend)
+    if (pend) norm_q8(pend, Vv(L(cut_[side_ + 1] - 1, "post_attention_norm.weight")), nt);   // only its add is kept (x += pend)
     hop(xres_[cur_], (size_t) nt * c_.n_embd * 4);
 }
 
@@ -3767,19 +3791,20 @@ void Qwen35::use_slot(int s) {
     if (s == slot_) return;
     if (last_n_) throw std::runtime_error("qwen35: use_slot between forward_n and commit");
     px_canon(true);
-    if (far_) std::swap(q4_pool_pos_, q4_pool_pos_alt_);   // park and fetch in the home card's order
+    go_pool(side_, home());   // park and fetch in the home card's order
     swap_state(park_[slot_]);   // park the current slot
     swap_state(park_[s]);       // bring s in
-    if (far_) std::swap(q4_pool_pos_, q4_pool_pos_alt_);
+    go_pool(home(), side_);
     slot_ = s;
 }
 
 void Qwen35::swap_state(SlotState & S) {
         std::swap(kv_k_, S.kv_k); std::swap(kv_v_, S.kv_v); std::swap(ssm_, S.ssm); std::swap(conv_, S.conv);
         std::swap(hpend_, S.hpend); std::swap(cl_, S.cl); std::swap(n_past_, S.n_past); std::swap(pos_off_, S.pos_off);
-        std::swap(alt_cl_, S.alt_cl);
+        for (int k = 0; k < 3; ++k) std::swap(alt_cl_[k], S.alt_cl[k]);
         std::swap(pconv_, S.pconv); std::swap(pcp_, S.pcp); std::swap(ptok_, S.ptok); std::swap(ik_, S.ik); std::swap(ip_, S.ip);
-        std::swap(q4_pool_pos_, S.pool_pos); std::swap(q4_pool_pos_alt_, S.pool_pos_alt);
+        std::swap(q4_pool_pos_, S.pool_pos);
+        for (int k = 0; k < 4; ++k) std::swap(q4_pool_pos_alt_[k], S.pool_pos_alt[k]);
         if (kvh_) kvh_swap(S);
         std::swap(dst_, S.dst);
 }
@@ -3821,13 +3846,13 @@ void Qwen35::set_cus(int n) {
 
 const DevMat & Qwen35::M(const std::string & n) const {
     if (const DevMat * p = w_.find_mat(n)) return *p;
-    if (split_) if (const DevMat * p = wf_.find_mat(n)) return *p;
+    for (int s = 0; s < home(); ++s) if (const DevMat * p = wf_[s].find_mat(n)) return *p;
     if (mf_) if (const DevMat * p = mw_.find_mat(n)) return *p;
     return w_.mat(n);
 }
 const float * Qwen35::Vv(const std::string & n) const {
     if (const float * p = w_.find_vec(n)) return p;
-    if (split_) if (const float * p = wf_.find_vec(n)) return p;
+    for (int s = 0; s < home(); ++s) if (const float * p = wf_[s].find_vec(n)) return p;
     if (mf_) if (const float * p = mw_.find_vec(n)) return p;
     return w_.vec(n);
 }
@@ -3845,16 +3870,20 @@ Qwen35::~Qwen35() {
     } else if (comm_) G9_CK(hipSetDevice(ts_dev_));
     if (split_) {
         go_home();
-        if (alt_st_) { (void) hipStreamSynchronize(alt_st_); }
-        { DevScope ds(dev_far_); alt_gemm_.reset(); if (alt_st_) (void) hipStreamDestroy(alt_st_); if (ev_far_) (void) hipEventDestroy(ev_far_); }
-        if (ev_home_) (void) hipEventDestroy(ev_home_);
-        if (xfer_) (void) hipHostFree(xfer_);
+        for (int s = 0; s < home(); ++s) if (alt_st_[s]) { (void) hipStreamSynchronize(alt_st_[s]); }
+        for (int s = 0; s < home(); ++s) {
+            { DevScope ds(dev_[s]); alt_gemm_[s].reset(); if (alt_st_[s]) (void) hipStreamDestroy(alt_st_[s]); if (ev_far_[s]) (void) hipEventDestroy(ev_far_[s]); }
+            { DevScope ds(s + 1 < home() ? dev_[s + 1] : -1); if (ev_home_[s]) (void) hipEventDestroy(ev_home_[s]); }
+            if (xfer_[s]) (void) hipHostFree(xfer_[s]);
+        }
     }
     if (tk_host_) (void) hipHostFree(tk_host_);
     if (ga_host_) (void) hipHostFree(ga_host_);
-    for (int g = 0; g < 2; ++g) {
+    for (int g = 0; g < 4; ++g) {
         if (mpin_[g]) (void) hipHostFree(mpin_[g]);
         if (mpev_[g]) (void) hipEventDestroy(mpev_[g]);
+    }
+    for (int g = 0; g < 2; ++g) {
         if (epin_[g]) (void) hipHostFree(epin_[g]);
         if (epev_[g]) (void) hipEventDestroy(epev_[g]);
         if (gtk_[g]) (void) hipHostFree(gtk_[g]);
@@ -3873,7 +3902,7 @@ Qwen35::~Qwen35() {
 void Qwen35::reset() {
     px_canon(false);
     if (ts_fan()) { ts_run([](Qwen35 & r) { r.reset(); }); return; }
-    if (split_) { G9_CK(hipStreamSynchronize(st_)); G9_CK(hipStreamSynchronize(alt_st_)); }
+    if (split_) sync_both();
     zero_state(ssm_);
     zero_state(conv_);
     if (hpend_.p) G9_CK(hipMemsetAsync(hpend_.p, 0, hpend_.n, st_));
@@ -3906,7 +3935,7 @@ void Qwen35::mvq(const DevMat & W, float * out) {
     mv_q8(W, 0, q8_.p, W.L.K / QK8, out, W.L.N, 1, st_);
 }
 
-void Qwen35::lora_load(const std::function<TensorSlice(const TensorInfo &)> & cut, const std::function<bool(const TensorInfo &)> & far) {
+void Qwen35::lora_load(const std::function<TensorSlice(const TensorInfo &)> & cut, const std::function<int(const TensorInfo &)> & dev) {
     if (o_.share) lora_ = o_.share->lora_;
     int rmax = 0;
     for (auto & [name, slices] : f_.low_rank) for (const auto & l : slices) {
@@ -3938,15 +3967,15 @@ void Qwen35::lora_load(const std::function<TensorSlice(const TensorInfo &)> & cu
         for (int64_t i = 0; i < l.r; ++i)
             for (int64_t n = 0; n < N; ++n) B4[(size_t) ((i / 4 * N + n) * 4 + i % 4)] = B[(size_t) (i * N + n)];
         m->K = (int) K; m->N = (int) N; m->r = (int) r4; m->s = l.s;
-        DevScope d(far(t) ? dev_far_ : -1);
+        DevScope d(dev(t));
         m->A.alloc(A.size() * 2); m->B.alloc(B4.size() * 2);
         G9_CK(hipMemcpy(m->A.p, A.data(), A.size() * 2, hipMemcpyHostToDevice));
         G9_CK(hipMemcpy(m->B.p, B4.data(), B4.size() * 2, hipMemcpyHostToDevice));
         lora_[name].push_back(std::move(m));
     }
     if (!rmax) return;
-    lora_ax_[0].alloc((size_t) NMAX * 4 * rmax * 4);
-    if (split_) { DevScope d(dev_far_); lora_ax_[1].alloc((size_t) NMAX * 4 * rmax * 4); }
+    lora_ax_[home()].alloc((size_t) NMAX * 4 * rmax * 4);
+    for (int s = 0; s < home(); ++s) { DevScope d(dev_[s]); lora_ax_[s].alloc((size_t) NMAX * 4 * rmax * 4); }
 }
 
 bool Qwen35::lora_mul(std::initializer_list<std::pair<std::string, float *>> mo, int64_t K, LowRankMul & m, size_t pass) const {
@@ -3974,7 +4003,7 @@ void Qwen35::lora_add(std::initializer_list<std::pair<std::string, float *>> mo,
         for (int t = 0; t < nt; t += NMAX) {
             LowRankMul c = m;
             for (int j = 0; j < m.n; ++j) c.y[j] += (size_t) t * m.N[j];
-            low_rank_mv(c, x + (size_t) t * K, lora_ax_[far_].as<float>(), std::min(NMAX, nt - t), st_);
+            low_rank_mv(c, x + (size_t) t * K, lora_ax_[side_].as<float>(), std::min(NMAX, nt - t), st_);
         }
     }
 }
@@ -4086,7 +4115,7 @@ void Qwen35::part(int kind, bool end) {
     if (!parts_) parts_ = std::make_shared<PartProf>(ts_rank_);
     PartProf & P = *parts_;
     auto rec = [&](int k) {
-        int d; G9_CK(hipGetDevice(&d));   // the card the pass is on now: a layer split's swap_side trades it mid-pass
+        int d; G9_CK(hipGetDevice(&d));   // the card the pass is on now: a layer split's go() trades it mid-pass
         if (P.n == P.ev.size()) { hipEvent_t e; G9_CK(hipEventCreate(&e)); P.ev.push_back(e); P.kind.push_back(0); P.dev.push_back(d); }
         else if (P.dev[P.n] != d) { G9_CK(hipEventDestroy(P.ev[P.n])); G9_CK(hipEventCreate(&P.ev[P.n])); P.dev[P.n] = d; }   // an event is timed on the card that created it
         P.kind[P.n] = k; G9_CK(hipEventRecord(P.ev[P.n++], st_));
@@ -4231,7 +4260,7 @@ static bool pf_pipe_on() {
 }
 
 // G9_WARM=N (layer split): each card waits while the other one works, and its first layers after the wait run slow. A small
-// random-read kernel (one block, 16 threads, N iterations) on a stream of its own keeps both cards reading memory. About 12 ms
+// random-read kernel (one block, 16 threads, N iterations) on a stream of its own keeps the cards reading memory. About 12 ms
 // of it stays queued. It touches only its own buffers, so the output does not change.
 __global__ void k_warm(const unsigned * __restrict__ buf, unsigned mask, unsigned * __restrict__ out, int iters) {
     unsigned x = threadIdx.x + 1u;
@@ -4239,7 +4268,7 @@ __global__ void k_warm(const unsigned * __restrict__ buf, unsigned mask, unsigne
     out[threadIdx.x] = x;   // keeps the reads from being optimized away
 }
 
-static void warm_tick(int far, int home) {
+static void warm_tick(const int * devs, int nc) {   // a layer split's cards
     static const int iters = getenv("G9_WARM") ? atoi(getenv("G9_WARM")) : 0;
     if (iters <= 0) return;
     constexpr int THREADS = 16;
@@ -4247,7 +4276,7 @@ static void warm_tick(int far, int home) {
     constexpr int64_t HORIZON_US = 12000, TICK_US = 1000;
     constexpr int QMAX = 64;
     struct Card { hipStream_t st = nullptr; unsigned * buf = nullptr, * out = nullptr; hipEvent_t ev[QMAX] = {}; int depth = 0, head = 0, n = 0; };
-    static Card cards[2];
+    static Card cards[SplitPlan::MAXC];
     static int64_t last = 0;
     auto now_us = [] {
         return (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -4255,8 +4284,8 @@ static void warm_tick(int far, int home) {
     const int64_t now = now_us();
     if (now - last < TICK_US) return;
     last = now;
-    for (int i = 0; i < 2; ++i) {
-        const int dev = i ? home : far;
+    for (int i = 0; i < nc; ++i) {
+        const int dev = devs[i];
         DevScope ds(dev);
         Card & w = cards[i];
         auto launch = [&] { k_warm<<<1, THREADS, 0, w.st>>>(w.buf, WORDS - 1, w.out, iters); };
@@ -4285,7 +4314,7 @@ static void warm_tick(int far, int home) {
 }
 
 void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
-    if (split_) warm_tick(dev_far_, dev_home_);
+    if (split_) warm_tick(dev_, nst_);
     const QwenConfig & c = c_;
     const int E = c.n_embd, hd = c.head_dim;
     const bool r8 = c.qwen4 && q4_r8_on() && nt >= 1 && nt <= 5 && nt <= mv_cols_ && !attn_old_ &&
@@ -4462,7 +4491,7 @@ void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const
         if (nt <= mv_cols_ && nt <= NMAX && F % 32 == 0 && M(dn).quant() && Wg.L.N == F && lora_passes_ == 1 && lora_mul({{gn, fg_.as<float>()}, {un, fu_.as<float>()}}, E, m) && m.n == 2) {
             mv0(gn, xn_.as<float>(), E, fg_.as<float>(), nt);
             mv0(un, xn_.as<float>(), E, fu_.as<float>(), nt);
-            low_rank_glu(m, xn_.as<float>(), lora_ax_[far_].as<float>(), fh_.as<float>(), q8_.p, nt, st_);
+            low_rank_glu(m, xn_.as<float>(), lora_ax_[side_].as<float>(), fh_.as<float>(), q8_.p, nt, st_);
             q8_src_ = fh_.as<float>();
             mv(dn, fh_.as<float>(), F, out, nt);
             return;
@@ -4967,7 +4996,7 @@ void Qwen35::pf_yield(bool in_chunk, bool at_hop) {
     }
     if (!yield_fn) return;
     if (!in_chunk) { yield_fn(false); return; }
-    if (split_ && (!at_hop || !hop_yield || far_ || dfl_)) return;
+    if (split_ && (!at_hop || !hop_yield || side_ != home() || dfl_)) return;   // three and four cards: at the last hand-off only
     if (img_pos_ || !yield_want || !yield_want()) return;
     const size_t R = std::max<int>(NMAX, BMAX), E = c_.n_embd, HW = h_width();
     DevBuf * live[5] = {&t_, c_.qwen4 ? &hres_ : &xres_[0], c_.qwen4 ? &hinj_ : &xres_[1], c_.qwen4 && pn_.n ? &pn_ : nullptr, dfl_ ? &dtap_ : nullptr};
@@ -4983,7 +5012,7 @@ void Qwen35::pf_yield(bool in_chunk, bool at_hop) {
         ~Aside() { swap(); m.cur_ = cur; m.hinj_p_ = inj; m.ple_n_ = pn; m.ple_B_ = pb; m.pla_need_ = pw; m.ple_pre_ = pre; m.ple_all_ = ple; m.q8_src_ = nullptr; }
     } aside(*this, live, ple);
     yield_fn(true);
-    if (split_ && far_) swap_side();   // the set-aside rows go back on the home card
+    go_home();   // the set-aside rows go back on the home card
 }
 
 const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits) {
@@ -5051,11 +5080,11 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
         const float * pend = nullptr;
         for (int il = 0; il < c.n_layer; ++il) {
             if (il) pf_yield(true);
-            if (split_ && il == split_) {
+            if (at_cut(il)) {
                 hop_x(pend, P);
                 pend = nullptr;
                 gemm_->begin();
-                if (pipe && ci == 0 && apf_runs(kv_type_, n_past_, n)) gemm_->attn_reserve(pm_, n_past_ + n, c.n_head, c.n_head_kv, c.head_dim, kv_type_);   // the home card's Gemm now
+                if (pipe && ci == 0 && apf_runs(kv_type_, n_past_, n)) gemm_->attn_reserve(pm_, n_past_ + n, c.n_head, c.n_head_kv, c.head_dim, kv_type_);   // this card's Gemm now
             }
             part(POTHER);   // the tail of the last layer (ts_sum, the hop) lands here
             norm_q8(pend, Vv(L(il, "attn_norm.weight")), P);
@@ -5128,8 +5157,7 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
                 } catch (...) {
                     img_pos_ = nullptr;
                     pos_off_ = po;
-                    (void) hipStreamSynchronize(st_);
-                    if (split_) (void) hipStreamSynchronize(alt_st_);
+                    sync_quiet();
                     go_home();
                     throw;
                 }
@@ -5157,7 +5185,7 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
         int pos4[4] = {0, 0, 0, 0};   // unused: img_pos_ gives every row's positions
         const float * pend = nullptr;
         for (int il = 0; il < c.n_layer; ++il) {
-            if (split_ && il == split_) { hop_x(pend, P); pend = nullptr; gemm_->begin(); }
+            if (at_cut(il)) { hop_x(pend, P); pend = nullptr; gemm_->begin(); }
             norm_q8(pend, Vv(L(il, "attn_norm.weight")), P);
             if (c.is_recr(il)) layer_gdn_pf(il, P); else layer_attn(il, pos4, P, n_past_);
             ts_sum(t_.as<float>(), (size_t) P * E);
@@ -5206,7 +5234,7 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
     auto body = [&]() {
     const float * pend = nullptr;   // residual not yet added (the last FFN output): fused into the next norm
     for (int il = 0; il < c.n_layer; ++il) {
-        if (split_ && il == split_) { hop_x(pend, 1); pend = nullptr; }
+        if (at_cut(il)) { hop_x(pend, 1); pend = nullptr; }
         norm_q8(pend, Vv(L(il, "attn_norm.weight")));
         if (c.is_recr(il)) layer_gdn(il); else layer_attn(il, pos4, 1, n_past_);
         ts_sum(t_.as<float>(), E);
@@ -5242,7 +5270,7 @@ const float * Qwen35::decode_batch(const int * slots, const int32_t * toks, int 
     struct Cols { int & m; int v; Cols(int & m_, int nv) : m(m_), v(m_) { m = nv; } ~Cols() { m = v; } } cols(mv_cols_, BMAX);
     const float * pend = nullptr;
     for (int il = 0; il < c.n_layer; ++il) {
-        if (split_ && il == split_) { hop_x(pend, B); pend = nullptr; }
+        if (at_cut(il)) { hop_x(pend, B); pend = nullptr; }
         norm_q8(pend, Vv(L(il, "attn_norm.weight")), B);
         if (c.is_recr(il)) layer_gdn_b(il, slots, B); else layer_attn_b(il, slots, B);
         ts_sum(t_.as<float>(), (size_t) B * E);
@@ -5332,7 +5360,7 @@ void Qwen35::forward_n(const int32_t * toks, int n) {
     int pos4[4] = {pp0, pp0, pp0, pp0};
     const float * pend = nullptr;
     for (int il = 0; il < c.n_layer; ++il) {
-        if (split_ && il == split_) { hop_x(pend, n); pend = nullptr; }
+        if (at_cut(il)) { hop_x(pend, n); pend = nullptr; }
         norm_q8(pend, Vv(L(il, "attn_norm.weight")), n);
         if (c.is_recr(il)) layer_gdn_n(il, n); else layer_attn(il, pos4, n, n_past_);
         ts_sum(t_.as<float>(), (size_t) n * E);
@@ -5364,11 +5392,11 @@ std::vector<StateRegion> Qwen35::state_regions() {
     std::vector<StateRegion> r;
     for (int il = 0; il < c_.n_layer; ++il)
         if (c_.is_recr(il)) {   // layer split: the far card's layers are copied on its stream (host checkpoints, no peer copy)
-            hipStream_t s = split_ && il < split_ ? far_st() : nullptr;
+            hipStream_t s = rst(il);
             r.push_back({ssm_[il].p, ssm_[il].n, s}); r.push_back({conv_[il].p, conv_[il].n, s});
         }
     r.push_back({hpend_.p, hpend_.n});
-    if (pconv_.p) r.push_back({pconv_.p, pconv_.n, split_ && c_.ple_layer < split_ ? far_st() : nullptr});   // prepare_checkpoint() canonicalizes the active half
+    if (pconv_.p) r.push_back({pconv_.p, pconv_.n, rst(c_.ple_layer)});   // prepare_checkpoint() canonicalizes the active half
     if (ts_)
         for (StateRegion x : ts_->peer->state_regions()) { x.s = ts_->peer->st_; r.push_back(x); }
     return r;
@@ -5378,7 +5406,7 @@ std::vector<StateRegion> Qwen35::state_regions() {
 std::vector<StateRegion> Qwen35::seq_regions(int n) {
     std::vector<StateRegion> r;
     if (kvh_ || ts_ || n < 0 || n > o_.n_ctx) return r;
-    auto sv = [&](size_t il) -> hipStream_t { return split_ && (int) il < split_ ? far_st() : nullptr; };
+    auto sv = [&](size_t il) -> hipStream_t { return rst((int) il); };
     const size_t kb = (size_t) n * c_.n_head_kv * kv_rb_;
     for (size_t il = 0; il < kv_k_.size(); ++il)
         if (kv_k_[il].p) { r.push_back({kv_k_[il].p, kb, sv(il)}); r.push_back({kv_v_[il].p, kb, sv(il)}); }
@@ -5463,6 +5491,8 @@ void Qwen35::commit(int a, int nxt) {
     const bool hit = px_pend_ && a == last_n_ && nxt >= 0 && nxt == px_toks_[0];
     px_pend_ = false;
     if (hit) {   // the far card has committed these tokens into its other set and is past them
+        for (int s = 1; s < home(); ++s) { go(s); run(alt_cl_[s], nr_far_[s]); }   // three and four cards: the cards between
+        go_home();
         run(cl_, nr_home_);
         px_hold_ = true;
         go_far(); px_flip(); px_odd_ = !px_odd_; go_home();   // n_past_ and the PLE history too
@@ -5471,7 +5501,8 @@ void Qwen35::commit(int a, int nxt) {
         px_slot_ = slot_; px_rdy_ = true;
         return;
     }
-    if (split_) { go_far(); run(px_st_ == 1 ? px_cl(false) : alt_cl_, nr_far_); go_home(); }
+    for (int s = 0; s < home(); ++s) { go(s); run(!s && px_st_ == 1 ? px_cl(false) : alt_cl_[s], nr_far_[s]); }   // layer split: each far card's layers
+    go_home();
     run(cl_, nr_home_);
     if (ple_done) ple_advance(fwd_toks_.data(), a);
     else if (c.qwen4 && c.ple_layer >= 0) ple_commit(fwd_toks_.data(), a);
@@ -6092,10 +6123,23 @@ void Qwen35::mtp_upload(const float * rows, int n) {
         return;
     }
     if (!mpin_[0] && mpi_ >= 0) {
-        if (pin_upload_pair(mpin_, (size_t) std::max(NMAX, pm_) * c_.n_embd * 4)) {
-            for (auto & ev : mpev_) {
-                G9_CK(hipEventCreateWithFlags(&ev, hipEventDisableTiming));
-                G9_CK(hipEventRecord(ev, st_));
+        const size_t pb = (size_t) std::max(NMAX, pm_) * c_.n_embd * 4;
+        float * pair[2] = {nullptr, nullptr};
+        if (pin_upload_pair(pair, pb)) {
+            mpin_[0] = pair[0]; mpin_[1] = pair[1];
+            // Layer split over three or four cards: a buffer a card. Home uploads chunk i's rows behind that chunk's trunk
+            // while the first card is n - 1 chunks ahead; with two buffers the host would wait here for chunk i before it
+            // could queue chunk i + 3, and the first card would idle. No memory for the extra ones: the ring stays shorter.
+            for (mpd_ = 2; mpd_ < nst_; ++mpd_) {
+                void * p = nullptr;
+                const hipError_t rc = hipHostMalloc(&p, pb, hipHostMallocDefault);
+                if (rc == hipErrorOutOfMemory) { (void) hipGetLastError(); break; }
+                G9_CK(rc);
+                mpin_[mpd_] = (float *) p;
+            }
+            for (int i = 0; i < mpd_; ++i) {
+                G9_CK(hipEventCreateWithFlags(&mpev_[i], hipEventDisableTiming));
+                G9_CK(hipEventRecord(mpev_[i], st_));
             }
         } else {
             fprintf(stderr, "MTP upload: pinned staging unavailable, using small pageable copies\n");
@@ -6103,8 +6147,8 @@ void Qwen35::mtp_upload(const float * rows, int n) {
         }
     }
     if (mpi_ < 0) return upload_pageable(mtpe_.p, rows, bytes, st_);
-    mpi_ ^= 1;
-    G9_CK(hipEventSynchronize(mpev_[mpi_]));   // its upload two prefill chunks ago
+    mpi_ = (mpi_ + 1) % mpd_;
+    G9_CK(hipEventSynchronize(mpev_[mpi_]));   // its upload two prefill chunks ago (mpd_ chunks: a layer split over more cards)
     memcpy(mpin_[mpi_], rows, bytes);
     G9_CK(hipMemcpyAsync(mtpe_.p, mpin_[mpi_], bytes, hipMemcpyHostToDevice, st_));
     G9_CK(hipEventRecord(mpev_[mpi_], st_));
