@@ -75,6 +75,38 @@ int greedy(const std::vector<float> & logits) {
     return int(std::max_element(logits.begin(), logits.end()) - logits.begin());
 }
 
+// Exercise a pair straddling the dense/sparse boundary, followed by sparse
+// graph replays. Score the same continuation with sequential target calls.
+void sparse_mtp(const char * path, const char * sidecar) {
+    GGUFFile file;
+    file.open(path);
+    const auto cfg = load_nemochonk_config(file);
+    const int prefix = cfg.index_top - 1;
+    require(prefix > 0 && prefix + 32 <= cfg.max_ctx, "insufficient sparse test context");
+    NemoChonk model(file, prefix + 32, sidecar);
+    int next = 0;
+    for (int i = 0; i < prefix; ++i)
+        next = greedy(model.decode((1000 + 37*i) % cfg.vocab));
+    model.save_prompt();
+    std::vector<int> reference;
+    for (int i = 0; i < 24; ++i) {
+        reference.push_back(next);
+        next = greedy(model.decode(next));
+    }
+    for (int trial = 0; trial < 2; ++trial) {
+        NemoGreedy pair;
+        int token = greedy(model.restore_prompt());
+        for (int expected : reference) {
+            require(token == expected, "sparse MTP differs from sequential decode");
+            pair.advance(model, token);
+            token = pair.next;
+        }
+        require(token == next, "sparse MTP final token differs");
+        pair.stats.report();
+    }
+    printf("PASS sparse MTP boundary at %d and two checkpoint replays\n", cfg.index_top);
+}
+
 void generate(const char * path, int ctx, int count, const std::string & prompt) {
     GGUFFile file;
     file.open(path);
@@ -138,11 +170,14 @@ int main(int argc, char ** argv) {
             if (!kernels_match_device(reason)) throw std::runtime_error(reason);
             printf("%s\n", device_caps_line().c_str());
             test_nemochonk_gpu_math();
+        } else if (argc == 4 && std::string(argv[1]) == "--gpu-mtp-sparse") {
+            require(device_visible_count() == 1, "expected exactly one visible HIP device");
+            sparse_mtp(argv[2], argv[3]);
         } else if (argc == 6 && std::string(argv[1]) == "--gpu") {
             require(device_visible_count() == 1, "expected exactly one visible HIP device");
             generate(argv[2], std::stoi(argv[3]), std::stoi(argv[4]), argv[5]);
         } else {
-            fprintf(stderr, "usage: g9-nemochonk-test --cpu [MODEL...] | --gpu-math | --gpu MODEL CTX N PROMPT\n");
+            fprintf(stderr, "usage: g9-nemochonk-test --cpu [MODEL...] | --gpu-math | --gpu-mtp-sparse MODEL SIDECAR | --gpu MODEL CTX N PROMPT\n");
             return 2;
         }
     } catch (const std::exception & e) {

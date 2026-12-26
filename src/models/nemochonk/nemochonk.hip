@@ -7,6 +7,7 @@
 #include <hip/hip_fp16.h>
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -17,6 +18,8 @@ namespace g9 {
 namespace {
 
 constexpr int block = 256;
+__global__ void mtp_embedding(const uint8_t *, float *, int, bool);
+__global__ void mtp_argmax(const float *, int, int *);
 int grid(int n) { return (n + block - 1) / block; }
 
 template<int N>
@@ -94,7 +97,7 @@ __global__ void convolve(const float * input, const float * weights, float * his
 
 __global__ void gdp(float * state, const float * mixed, const float * alpha, const float * beta,
                     const float * rate, const float * dt_bias, float decay_min, const float * gate,
-                    float * out, int heads, int rows = 1) {
+                    float * out, int heads, int rows = 1, float * checkpoint = nullptr) {
     constexpr int d = NemoChonkConfig::state_width, v = NemoChonkConfig::value_width;
     constexpr int steps = NemoChonkConfig::gdp_steps;
     __shared__ float scratch[d];
@@ -121,6 +124,7 @@ __global__ void gdp(float * state, const float * mixed, const float * alpha, con
         const float qscale = rsqrtf(sum_block<d>(q * q, scratch) + 1e-6f) * rsqrtf(float(d));
         const float result = sum_block<d>(value * q * qscale, scratch);
         if (i == 0) out[head * v + col] = result * silu(gate[head * v + col]);
+        if (checkpoint && t == 0) checkpoint[cell - state] = value;
         mixed += heads * ((1 + steps) * d + steps * v);
         alpha += heads;
         beta += steps * heads;
@@ -290,7 +294,7 @@ __global__ void combine(float * x, const float * y, int n) {
 }
 
 __global__ void convolve_rows(const float * q, const float * k, const float * v, int nq, int nk, int nv,
-                             const float * weights, float * history, float * y, int rows) {
+                             const float * weights, float * history, float * y, int rows, float * checkpoint = nullptr) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x, n = nq + nk + nv;
     if (i >= n) return;
     const float * input = i < nq ? q + i : i < nq + nk ? k + i - nq : v + i - nq - nk;
@@ -303,6 +307,11 @@ __global__ void convolve_rows(const float * q, const float * k, const float * v,
         a = b;
         b = c;
         c = x;
+        if (checkpoint && t == 0) {
+            checkpoint[i] = a;
+            checkpoint[n+i] = b;
+            checkpoint[2*n+i] = c;
+        }
     }
     history[i] = a;
     history[n+i] = b;
@@ -463,18 +472,11 @@ public:
             c.experts != cfg.experts || c.latent != cfg.latent)
             throw std::runtime_error("incompatible NemoChonk --mtp-file");
         draft = std::make_unique<Impl>(*side_file, context, true);
+        prepare_pair();
     }
 
-    // Only committed inputs advance either cache. A mismatch discards the candidate
-    // before any GDP history or indexed KV row is written for it.
-    int32_t verify(int32_t target) {
-        if (candidate < 0) return target;
-        const auto proposed = candidate;
-        candidate = -1;
-        if (getenv("G9_NEMO_TRACE"))
-            fprintf(stderr, "draft=%d target=%d accepted=%d\n", proposed, target, proposed == target);
-        return proposed == target ? proposed : target;
-    }
+    bool has_draft() const { return bool(draft); }
+    NemoMtpResult verify_pair(int32_t committed, NemoMtpStats & stats);
 
     void save_prompt() {
         if (!pos) throw std::logic_error("empty NemoChonk checkpoint");
@@ -486,7 +488,6 @@ public:
             G9_CK(hipMemcpy(saved_hidden.data(), work[0], cfg.width * sizeof(float), hipMemcpyDeviceToHost));
         }
         saved_logits = logits;
-        saved_candidate = candidate;
         saved_pos = pos;
     }
 
@@ -500,7 +501,6 @@ public:
             draft->pos = saved_pos - 1;
         }
         pos = saved_pos;
-        candidate = saved_candidate;
         logits = saved_logits;
         return logits;
     }
@@ -508,7 +508,6 @@ public:
     void reset() {
         saved_pos = 0;
         if (draft) draft->reset();
-        candidate = -1;
         if (state_bytes) G9_CK(hipMemsetAsync(memory.p, 0, state_bytes, s()));
         G9_CK(hipStreamSynchronize(s()));
         pos = 0;
@@ -603,16 +602,17 @@ private:
 
     std::unique_ptr<GGUFFile> side_file;
     std::unique_ptr<Impl> draft;
-    int32_t candidate = -1;
     const GGUFFile & file;
     const NemoChonkConfig cfg;
     const int context;
     int pos = 0, saved_pos = 0;
-    int32_t saved_candidate = -1;
     std::vector<uint8_t> saved_state;
     std::vector<float> saved_hidden, saved_logits;
     std::unique_ptr<Stream> stream;
     DevBuf weights, memory;
+    DevBuf pair_memory, device_embedding;
+    void prepare_pair();
+    void pair_layers(bool sparse0, bool sparse1, int limit);
     std::unordered_map<std::string, DevMat> tensors;
     std::vector<LayerMemory> layers;
     template <typename T>
@@ -639,6 +639,7 @@ private:
     };
     std::unique_ptr<Batch> batch;
     PinnedBuffer<float> pinned_tokens;
+    PinnedBuffer<int> winners;
     DevBuf index_nonfinite_dev;
     PinnedBuffer<int> index_nonfinite_host;
     std::vector<float> logits;
@@ -925,6 +926,12 @@ private:
     }
 
     void embedding(int32_t id) {
+        if (device_embedding.p) {
+            mtp_embedding<<<grid(cfg.width), block, 0, s()>>>(
+                device_embedding.as<uint8_t>() + size_t(id) * embedding_table->row_bytes(),
+                work[0], cfg.width, embedding_table->type == GGML_TYPE_Q8_0);
+            return;
+        }
         embedding_row(id, pinned_tokens.data);
         G9_CK(hipMemcpyAsync(work[0], pinned_tokens.data, cfg.width * sizeof(float), hipMemcpyHostToDevice, s()));
     }
@@ -1141,28 +1148,36 @@ private:
             norm<<<1, block, 0, s()>>>(v, weight, nullptr, cfg.rms_eps, e);
         };
         copy(x + e, hidden);
-        rms(x, w.nextn_enorm);
-        rms(x + e, w.nextn_hnorm);
-        mv(w.nextn_eh_proj, x, residual);
-        copy(x, residual);
-        rms(x, w.attn_norm);
         const bool sparse = pos >= cfg.index_top;
         if (sparse) G9_CK(hipMemsetAsync(index_nonfinite_dev.p, 0, sizeof(int), s()));
         step_params.set(s(), 0, id, pos);
-        attend(w, layers.back(), sparse, std::min(cfg.index_top, pos + 1));
-        if (score) {
-            copy(work[1], residual);
-            combine<false><<<grid(e), block, 0, s()>>>(residual, x, e);
+        const int limit = std::min(cfg.index_top, pos < 32 ? 32 : pos < 128 ? 128 : pos < 512 ? 512 : cfg.index_top);
+        // Dynamic hidden input was copied above. Only fixed device addresses are captured.
+        auto run = [&] {
+            rms(x, w.nextn_enorm);
+            rms(x + e, w.nextn_hnorm);
+            mv(w.nextn_eh_proj, x, residual);
             copy(x, residual);
-            rms(x, w.ffn_norm);
-            if (w.ffn_pre_exp_norm) rms(work[1], w.ffn_pre_exp_norm);
-            else copy(work[1], x);
-            ffn(w, cfg.layers);
-            combine<false><<<grid(e), block, 0, s()>>>(x, residual, e);
-            rms(x, w.nextn_shared_head_norm);
-            mv(head, x, output);
-            G9_CK(hipMemcpyAsync(logits.data(), output, logits.size() * sizeof(float), hipMemcpyDeviceToHost, s()));
-        }
+            rms(x, w.attn_norm);
+            attend(w, layers.back(), sparse, limit);
+            if (score) {
+                copy(work[1], residual);
+                combine<false><<<grid(e), block, 0, s()>>>(residual, x, e);
+                copy(x, residual);
+                rms(x, w.ffn_norm);
+                if (w.ffn_pre_exp_norm) rms(work[1], w.ffn_pre_exp_norm);
+                else copy(work[1], x);
+                ffn(w, cfg.layers);
+                combine<false><<<grid(e), block, 0, s()>>>(x, residual, e);
+                rms(x, w.nextn_shared_head_norm);
+                mv(head, x, output);
+                mtp_argmax<<<1, block, 0, s()>>>(output, cfg.vocab, route_ids);
+            }
+        };
+        if (DGraphs::enabled())
+            graphs.launch(DGraphs::key(1, (limit << 2) | (int(sparse) << 1) | int(score)), s(), run);
+        else run();
+        if (score) G9_CK(hipMemcpyAsync(winners.data, route_ids, sizeof(int), hipMemcpyDeviceToHost, s()));
         if (sparse)
             G9_CK(hipMemcpyAsync(index_nonfinite_host.data, index_nonfinite_dev.p, sizeof(int), hipMemcpyDeviceToHost, s()));
         G9_CK(hipGetLastError());
@@ -1170,15 +1185,13 @@ private:
         if (sparse && *index_nonfinite_host.data)
             throw std::runtime_error("NemoChonk indexer produced a non-finite score");
         ++pos;
-        if (!score) return -1;
-        if (std::any_of(logits.begin(), logits.end(), [](float v) { return !std::isfinite(v); }))
-            throw std::runtime_error("NemoChonk draft produced non-finite logits");
-        return int32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        if (score && winners.data[0] < 0) throw std::runtime_error("NemoChonk draft produced non-finite logits");
+        return score ? winners.data[0] : -1;
     }
 
     void step(int32_t id, bool want_logits) {
         const int e = cfg.width;
-        if (draft && pos) candidate = draft->predict(id, work[0], want_logits);
+        if (draft && pos) draft->predict(id, work[0], false);
         embedding(id);
         const bool sparse = pos >= cfg.index_top;
         if (sparse) G9_CK(hipMemsetAsync(index_nonfinite_dev.p, 0, sizeof(int), s()));
@@ -1219,9 +1232,10 @@ private:
     }
 };
 
+#include "nemochonk_mtp.hip"
+
 NemoChonk::NemoChonk(const GGUFFile & file, int context, const std::string & draft)
     : impl_(std::make_unique<Impl>(file, context)) { impl_->attach(draft); }
-int32_t NemoChonk::verify(int32_t target) { return impl_->verify(target); }
 NemoChonk::~NemoChonk() = default;
 void NemoChonk::save_prompt() { impl_->save_prompt(); }
 const std::vector<float> & NemoChonk::restore_prompt() { return impl_->restore_prompt(); }

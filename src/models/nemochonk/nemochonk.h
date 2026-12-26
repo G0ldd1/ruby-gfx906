@@ -1,6 +1,7 @@
 #pragma once
 #include "nemochonk_config.h"
 #include <memory>
+#include "nemochonk_mtp.h"
 
 namespace g9 {
 
@@ -8,7 +9,8 @@ namespace g9 {
 class NemoChonk {
 public:
     NemoChonk(const GGUFFile & file, int context, const std::string & draft = {});
-    int32_t verify(int32_t target);
+    bool has_draft() const;
+    NemoMtpResult verify_pair(int32_t committed, NemoMtpStats & stats);
     ~NemoChonk();
     NemoChonk(const NemoChonk &) = delete;
     NemoChonk & operator=(const NemoChonk &) = delete;

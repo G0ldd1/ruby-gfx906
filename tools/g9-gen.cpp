@@ -410,18 +410,24 @@ static int run(int argc, char ** argv) {
         const std::vector<float> * logits = &model.prefill(toks);
         const auto prefilled = clk::now();
         std::string completion;
+        const bool paired = model.has_draft() && sp.temp <= 0 && sampler.topk_needed() == 1 && n_gen > 2;
+        NemoGreedy greedy;
         int generated = 0;
         for (; generated < n_gen; ++generated) {
-            if (std::any_of(logits->begin(), logits->end(), [](float x) { return !std::isfinite(x); }))
+            if (greedy.next < 0 && std::any_of(logits->begin(), logits->end(), [](float x) { return !std::isfinite(x); }))
                 throw std::runtime_error("NemoChonk produced non-finite logits");
-            const int32_t t = model.verify(sampler.sample(logits->data()));
+            const int32_t t = greedy.next >= 0 ? greedy.next : sampler.sample(logits->data());
             if (getenv("G9_NEMO_TRACE")) fprintf(stderr, "token=%d\n", t);
             if (tx.is_eog(t)) break;
             sampler.accept(t);
             completion += tx.piece(t);
-            if (generated + 1 < n_gen) logits = &model.decode(t);
+            if (generated + 1 < n_gen) {
+                if (paired) greedy.advance(model, t);
+                else logits = &model.decode(t);
+            }
         }
         const auto finished = clk::now();
+        greedy.stats.report();
         if (!chat && !pfile) printf("%s", prompt.c_str());
         const std::string text = utf8_replaced(completion);
         fwrite(text.data(), 1, text.size(), stdout);

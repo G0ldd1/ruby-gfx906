@@ -2080,19 +2080,21 @@ public:
         size_t hold = 0;
         for (const auto & stop : r.stop) if (!stop.empty()) hold = std::max(hold, stop.size() - 1);
         const int limit = std::min(r.max_tokens, ctx_ - out.n_prompt);
+        const bool paired = model_->has_draft() && limit > 2 && r.sp.temp <= 0 &&
+                            sampler.topk_needed() == 1 && !r.grammar && r.logprobs < 0;
+        NemoGreedy greedy;
         out.finish = "length";
         while (out.n_gen < limit) {
             if (gone()) { out.finish = "cancelled"; break; }
-            if (std::any_of(row->begin(), row->end(), [](float v) { return !std::isfinite(v); }))
+            if (greedy.next < 0 && std::any_of(row->begin(), row->end(), [](float v) { return !std::isfinite(v); }))
                 throw std::runtime_error("NemoChonk non-finite logits");
-            int32_t y = sampler.sample(row->data());
+            int32_t y = greedy.next >= 0 ? greedy.next : sampler.sample(row->data());
             if (!sampler.allowed(y) && !sampler.release_if_cut(y)) {
                 int32_t choices[64]; float values[64];
                 const int count = sampler.topk_allowed(row->data(), 64, choices, values);
                 if (!count) throw std::runtime_error("NemoChonk grammar has no legal token");
                 y = sampler.sample_topk(choices, values, count);
             }
-            y = model_->verify(y);
             if (tx->is_eog(y)) { out.finish = "stop"; break; }
             sampler.accept(y);
             if (r.logprobs >= 0) out.lps.push_back(token_logprob(row->data(), int(row->size()), y, r.logprobs));
@@ -2109,8 +2111,12 @@ public:
             if (out.n_gen == limit) break;
             const auto part = out.text.substr(0, out.text.size() - std::min(hold, out.text.size()));
             if (!send(part.substr(0, utf8_ok(part)), false)) { out.finish = "cancelled"; break; }
-            row = &model_->decode(y);
+            if (paired) greedy.advance(*model_, y);
+            else row = &model_->decode(y);
         }
+        out.cycles = greedy.stats.cycles;
+        out.accepted = greedy.stats.accepted;
+        greedy.stats.report();
         prefix_ = ids;
         out.t_gen = std::chrono::duration<double>(clk::now() - ready).count();
         out.text.resize(utf8_ok(out.text));
