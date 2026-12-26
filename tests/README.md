@@ -9,7 +9,7 @@ non-zero if anything failed. No tag without a green SUMMARY in the release notes
 
 | Layer | What |
 |---|---|
-| A | the CPU test programs (`g9-*-test`, `g9-q4fuzz`), built from this tree; `harness_unit.py` (Ruby-Harness, built as a `.pyz`, against stub servers: every `/v1/models` shape, Ollama-like and Anthropic servers, modules and hooks, config and trust, redaction of `/issue` reports) |
+| A | the CPU test programs listed in `tests/lib.sh` as `UNIT` (`g9-*-test`, `g9-q4fuzz`), built from this tree; `harness_unit.py` (Ruby-Harness, built as a `.pyz`, against stub servers: every `/v1/models` shape, Ollama-like and Anthropic servers, modules and hooks, config and trust, redaction of `/issue` reports) |
 | B | what is in the image: binaries, every `tune/*.tune` of the tree, entrypoint, `ruby-harness` and `chat`, labels |
 | C | per model (`tests/models.conf`): golden replies at temperature 0, streamed = non-streamed, no special tokens or tool markup, finish reason, usage, thinking on, `/`, `/health`, `/v1/models`, `/metrics`, error format, keep-alive, a client hanging up mid-stream; `api.py`: the Ollama and Anthropic APIs (reply equal to the OpenAI one, streamed = non-streamed, a tool round trip, their error formats), `response_format` JSON schema (the reply must validate), `stop`, `tool_choice` by name, `/tokenize` + `/detokenize`; `sampler.py`: penalties change a repeating greedy reply and neutral ones do not, bad values are a 400, `reasoning_effort` maps every OpenAI level on the Qwen templates (conflicts and unknown values a 400) |
 | R | embeddings and reranking: an `EMBED` + `RERANK` server (Qwen3-Embedding / Qwen3-Reranker 0.6B Q8_0 under `rag/models`) against llama-server on the same GGUFs (`tests/golden/rag-*.json`, `rag_check.py bless`): cosine >= min(0.999, llama.cpp CPU-vs-GPU noise), rerank order and scores, request formats; and in C, each chat server answers `/v1/embeddings` and `/v1/rerank` with 501 "not enabled" |
@@ -26,6 +26,11 @@ non-zero if anything failed. No tag without a green SUMMARY in the release notes
 `--quick` runs A, B, C, F and M without its GPU part (about 25 min). The full gate needs `--prev` and runs everything (a few hours). D and I
 need node and the OpenAI and Anthropic JS SDKs (`G9_TEST_NODE`, `G9_TEST_OPENAI`, `G9_TEST_ANTHROPIC`).
 
+Two files decide which models the gate serves. `tests/models.conf` lists them: six today (qwen38, qwen4, inkling, qwen35-9b, qwen35-4b,
+flint). `tests/gate.conf` gives each one its projector, KLD base and bound — and carries one entry that `models.conf` does not,
+`muse-glimmer-ud-iq2xxs`, whose bound of 0.002657 is blessed but which no layer serves. Add the model to `models.conf` for that to change.
+`tests/models.local` and `tests/gate.local` replace either file without being committed.
+
 Rules:
 
 1. **Exact, not "contains".** Golden replies (`tests/golden/<model>.json`) are compared byte for byte. When an engine
@@ -34,6 +39,30 @@ Rules:
 3. **Can't run = FAIL.** A missing model, a server that does not come up, a request that errors: all FAIL.
 4. **Clean GPU in and out.** Before and after every server: no test containers, VRAM under 1 GB.
 5. **Known failures go in `tests/waivers.txt`** with a reason and an expiry; they show as WAIVED.
+
+## Checks outside the gate
+
+Some engines have checks that build or run here but are not in `UNIT`, so layer A does not run them. None of the programs below is skipped by
+a waiver: they are simply not wired into `release.sh` yet.
+
+| Program | Runs where | What it checks |
+|---|---|---|
+| `test_glimmer_chat` | CPU, no model file | Muse Glimmer chat rendering against the GGUF's own template as jinja2 renders it, prompt-cache stability across deferred tools, the reply parser (reasoning, commentary, parallel ATEM tool calls, partial tags and JSON), effort mapping |
+| `test_glimmer_api` | CPU, no model file | `g9-server`'s Glimmer request path: `/v1/messages` bodies through the Anthropic-to-OpenAI conversion and `glimmer::render` the way `prepare()` does, prefix reuse across turns, how much generated text the next prompt keeps |
+| `test_glimmer_vision` | CPU, takes the projector | the ViT-G/14 encoder binds completely, preprocessing sizes match mtmd's, an image encodes to finite rows twice bit-identically; `--dump` / `--ref` for a parity run against llama.cpp mtmd |
+| `test_dflash2` | CPU, takes the drafter GGUF | the DFlash-2 file against its manifest (81 tensors), the BF16 tensors, and `tq1.h`'s dequantiser and the TQ1R repack against ggml's, bit for bit |
+| `g9-cascade3-test` | a card, takes a model | Nemotron-Labs-Cascade-3: greedy decode, state equal after a rewind, mean KLD and top-1 against a llama.cpp CPU reference |
+| `g9-nemochonk-test` | a card, takes a model | the same contract for NemoChonk |
+
+`test_dflash2` includes `src/models/muse-glimmer/dflash2.h` by its path on purpose: a bare `dflash2.h` would pick up Qwen4's, which `g9core`
+finds first (`CMakeLists.txt`). The four `test_glimmer_*` / `test_dflash2` programs build by default; `G9_GLIMMER_TESTS=OFF` leaves them out.
+
+For the two Nemotron families, [`models_qualify.py`](models_qualify.py) is the fail-closed qualification — one admitted variant per family,
+against that family's bound (Cascade-3 0.02, NemoChonk 0.05) and its own checks. [`models_qualify_test.py`](models_qualify_test.py) tests the
+qualifier itself on CPU, generating every input it needs under a temporary directory: `python -m unittest -v models_qualify_test`.
+[`nemochonk_mtp.py`](nemochonk_mtp.py) needs a card: it compares `g9-gen` greedy ids and generation times for the depth-1 MTP verifier.
+[`glimmer_server.py`](glimmer_server.py) drives a running Muse Glimmer server (with `--mmproj`) through chat, tool calls, queued requests and
+images.
 
 ## Proven on
 
@@ -44,7 +73,8 @@ Rules:
 | 1.1.6 | same, plus Inkling leaks `<\|end_message\|>` | FAIL: the two above + 12 Inkling golden/no-markers checks |
 | 1.1.5 | same as 1.1.6 | FAIL: same 14 checks |
 
-Run 2026-12-08 with `tests/out-proof.sh` (quick gate, all three models).
+Run 2026-12-08 with `tests/out-proof.sh` (quick gate, over the three models `models.conf` listed then: qwen38, qwen4 and inkling; it lists six
+today, with qwen35-9b, qwen35-4b and flint added).
 
 ## Both GPUs at once
 

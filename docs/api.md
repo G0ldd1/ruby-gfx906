@@ -5,7 +5,7 @@ down the same path inside the server: the model's chat template, tool calls cons
 thinking, images, and prefix reuse. A request gives the same reply whichever API it comes in through (the gate checks
 this at temperature 0).
 
-[Muse Glimmer](muse-glimmer.md) queues requests and processes one sequence at a time. It accepts still images with a CPU projector. Its tool selection and JSON output rely on the prompt. Validate the reply before using it.
+[Muse Glimmer](muse-glimmer.md) is detected from the GGUF and needs no special flag. It queues requests and processes one sequence at a time. It accepts still images with a CPU `--mmproj` projector and an optional DFlash-2 drafter through `--dflash-file`, and its KV cache takes `--kv f16|f16-q8_0|q8_0`. Its tool selection and JSON output rely on the prompt. Validate the reply before using it.
 
 Base URLs (default port 8080):
 
@@ -150,96 +150,3 @@ Not supported (501 with `{"error": ...}`): `/api/pull`, `/api/push`, `/api/creat
   comes back as text. Streamed, the reply ends with an error (OpenAI: an `error` chunk; Ollama: an `{"error"}` line;
   Anthropic: an `error` event).
 - Images need `--mmproj` and arrive as base64. Remote URLs are not fetched.
-
-## muse-glimmer: `--experimental-muse`
-
-One architecture has a native path of its own: `muse-glimmer` (30B, 52 blocks, a 2048-token window). It is opt-in both
-ways: a `muse-glimmer` file is refused by a server not started with `--experimental-muse`, and that flag on a file of any
-other architecture is refused too. What it runs is this repository's greedy decode of that model, reached through the chat
-endpoint. The word "experimental" is the whole claim. Anything it cannot do is answered with a 400 naming the option, or
-said at startup where the reason can still be given; nothing is approximated, and nothing is dropped without a word.
-
-```bash
-build/bin/g9-server Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf --experimental-muse --host 127.0.0.1 --port 8099
-
-curl -s http://127.0.0.1:8099/v1/chat/completions -d '{
-  "model": "model.gguf",
-  "messages": [{"role": "user", "content": "Name three primary colours, separated by commas."}],
-  "max_tokens": 768
-}'
-```
-
-The reasoning and the answer come back apart, the way the file's template writes them:
-
-```json
-{"choices": [{"message": {"role": "assistant", "content": "Red, Blue, Green",
-                          "reasoning_content": "The user wants three primary colours..."},
-              "finish_reason": "stop"}]}
-```
-
-| | what this path does |
-|---|---|
-| Sequences at once | one. `--slots N` above 1 prints `--slots N is not used` and continues with one; further requests queue behind it. |
-| Sampling | greedy at temperature 0. `--temp 0` and no `--temp` stand; any other value, `--top-p`, `--top-k`, `--min-p`, `--repeat-penalty`, `--presence-penalty`, `--frequency-penalty` and `--repeat-last-n` are refused at startup. Same rule for a request: temperature other than 0, `top_p`, `top_k`, `min_p`, `seed`, the penalties and `logprobs` are refused, so "it was accepted but changed nothing" never happens. |
-| Context | default one window, the file's own: 2048 tokens for prompt and reply together; a prompt the window cannot hold is a 400. `--ctx` above it opts into the bounded long-context route (see below): a whole positive decimal, at most the smaller of 4096 and the file's trained context; malformed text or a value past the ceiling is refused at startup, by name. |
-| KV cache | f16. `--kv q8_0` is refused, and `GET /v1/diag` reports `f16` because that is the only cache this path holds. |
-| MTP, images, video | none. `--mmproj` is refused at startup; a content part with an image or a video is refused in the request. |
-| Prefix reuse, checkpoints | none. A request is computed from the weights alone, so the same prompt answers the same again in the same process. |
-| `tools`, `response_format`, a forced tool block, `enable_thinking` | refused (400). `/api/show` lists `completion` and `thinking` for this model and not `tools`; a `tools` request then matches what the listing says. |
-| `--no-think`, `enable_thinking`, `reasoning_effort` | `--no-think` prints that it is not used: the file's template has no thinking switch, so a request sending `enable_thinking` (any value) is refused. `reasoning_effort` passes through only when the file's own template names that value; any other value is a 400 naming it, never a silent default. |
-
-### The window is shared with the thinking
-
-This file's template asks the model to reason before it answers, and it does. Measured on one MI50 at 2.6 tokens/second:
-a one-line ask renders to 160 prompt tokens; the reply to "Reply with the name of a colour." spent about 250 tokens
-reasoning before its first answer token, and ended on its own at 257; a second one-line ask ran 720 tokens and still ended
-on its own inside the window. Those are measurements of this file at its template's own default effort, not a bound: how
-long the reasoning runs is the model's choice, and a harder prompt spends more of the shared window on it.
-
-So leave room in `max_tokens`. A reply the limit cuts before the answer begins comes back `finish_reason: "length"`, with
-the reasoning up to the cut in `reasoning_content` and an **empty `content`**: that is not a failure and nothing was
-withheld from `content`, the answer had simply not started. A cut that lands inside the file's own block markup sends that
-markup to nobody: it is where one block ends and the next begins, and no part of it is an answer. Ask for what the answer
-needs (768 above) or send no limit and let the reply end on its own.
-
-### `--ctx 4096`: the bounded long-context route (opt-in)
-
-`--ctx` above the window does not stretch the window: 2048 stays the file's number. It raises only the bound on how
-far attention may read. A sliding-window block then keeps its causal left edge per query - a token at position q
-sees keys `max(0, q - 2047) .. q` - while the full-attention blocks read the whole prefix, positions absolute and
-never re-based, every generated row retained. A run whose prompt + reply still fits 2048 takes the same path with
-the same bytes as before: the clamp cannot bite inside the first window. Quality past the file's own window is not
-what the file was measured for: nothing here rewrites how it reads the past, it only decides which of its keys each
-block may look at.
-
-What the option accepts, exactly: an un-given `--ctx` leaves the default route, the file's window. A typed `--ctx`
-must be a whole positive decimal - digits only; a sign, a suffix, whitespace or an overflowing digit string is
-refused by name before the model opens, on both the server and `g9-gen --muse-greedy`. Its value must sit above the
-file's window and at or below the route's ceiling: the smaller of 4096 and the file's own trained context (1,048,576
-on the pinned file, so 4096 there). `--ctx 4097` is refused by name, and a library caller that skips the tools meets
-the same refusal from the engine, which re-reads the file's own numbers on the way in. Zero and negatives are not
-bounds. A run whose prompt + reply exceeds the declared bound ends on `finish_reason: "length"` like any other.
-
-What it costs, stated before it is paid (the pinned 30B file: 52 layers, 2 KV heads at 128 wide = 512 bytes of f16
-per layer per key, vocab 202,048, and both fp32 logits buffers per prefill row):
-
-| Ask | retained KV (device) | prefill logits (device, full-T head) | checked before allocation as |
-|---|---|---|---|
-| bound 2,050, prompt 2,048 + 2 steps | 109,158,400 B ≈ 104 MiB | 3,310,354,688 B ≈ 3.08 GiB | KV + logits + 8 GiB headroom |
-| bound 4,096, full 4,096-row prompt | 218,103,808 B ≈ 208 MiB | 6,620,709,376 B ≈ 6.16 GiB | KV + logits + 8 GiB headroom |
-
-KV and logits are a LOWER bound - the live attention scratch, hidden and per-block chain buffers, FFN scratch and
-GEMM workspace are not in that sum - so the check adds a fixed 8 GiB headroom: an ESTIMATE, not a measured margin.
-Its one sample: the pinned Q4_K route showed a device footprint of 19,046,084,608 bytes during a short generation
-- neither a 2,048-row prefill measurement nor a measured peak, which is exactly why the headroom is fixed and
-stated as an estimate.
-An ask past the window is also refused outright if the card will not answer the free-memory question at all; an ask
-inside the window proceeds exactly as it did before the check existed.
-
-Host RAM and disk are separate bills and neither is in that table: the diagnostic route copies every prefill logit
-row back once (≈ 3.08 GiB host at a 4,096-row prompt) and writes `logits.f32.bin` plus `logits_precap.f32.bin`
-(≈ 3.08 GiB each), so a full 4,096 diagnostic wants several GiB of free disk and room for the readback; the
-generation path keeps its KV on the device and writes no files, but its long prompt pays the same full-prefill
-readback until the last-row projection lands. The head producing every prefill row when
-generation needs only the last row is the next scaling task before this route is pushed past 32K rows - it changes
-where a non-finite logit aborts a run, so it is a decision to take, not a detail to slip in.

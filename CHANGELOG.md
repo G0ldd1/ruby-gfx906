@@ -1,5 +1,49 @@
 # Changelog
 
+## Unreleased (fork)
+
+Work on this branch since [2.2.2](#222). Speeds are one MI50 (GPU-2) in tokens a second, measured by the runs recorded in
+[`bench/results.csv`](bench/results.csv).
+
+### One Glimmer engine (`b89fff6`)
+
+Muse Glimmer 1.5 30B now runs on the upstream `Glimmer` path alone. The legacy `MuseModel` / `MuseEngine` path is gone — 36 files and about
+22,000 lines, with the `Gemm` hooks it left behind, the `g9-muse-*`, `g9-kv*test`, `g9-cptest` and `g9-greedsel-test` programs, the `--muse-*`
+flags and `--experimental-muse`, and every `G9_MUSE_*` setting. The three optimizations written against that path were ported into `Glimmer`,
+so none of them is lost:
+
+- **Quantized KV cache.** `--kv f16|f16-q8_0|q8_0`, or `G9_KV`, where the old path took f16 only. The memory fit check in
+  `src/core/fit.cpp` plans with whichever one you chose.
+- **HIP-graph decode with speculative verify.** One graph replay per step, and `forward_n` checking several draft columns at once
+  (`G9_GL_GRAPH` and `G9_GL_GWARM` here, and the shared `G9_GRAPH` switch in `src/core/dgraph.h`). All default on; set one to 0 to run that
+  step's kernels one by one.
+- **Wider verify, cheaper drafts.** IQ2 and IQ3 weights are checked over several columns at a time (`G9_GL_IQ2_ROW`, `G9_GL_IQ3_LM_V4`), the
+  DFlash-2 draft body and head are compact (`G9_DFL_COMPACT`, on by default, about 6.4 ms a draft), and draft depth adapts between 3 and 15
+  from how many drafts the last cycle accepted (`Dfl2Adapt`, `G9_DFL_ADAPT`). `--dflash-n-max N` fixes the depth at N instead.
+
+`INT4-Q4_K` (14.92 GB) runs 38.7 bare on `f16` KV and 38.9–39.2 on `q8_0` KV, 53.1 prose and 66.6 code with adaptive DFlash-2 on `f16` KV,
+and 314.9 at pp512 and 283.8 at pp8192. `UD-IQ2_XXS` (11.25 GB) runs 38.7 bare, 39.6 prose and 44.1 code with DFlash-2, and 354.5 at pp512
+and 319.2 at pp8192. `g9-gen --check-n` finds no difference between the `forward_n` columns and `decode`.
+[Settings](docs/env.md) · [Model notes](models/README.md) · [Source](src/models/muse-glimmer)
+
+### New runtimes: Nemotron Cascade-3 and NemoChonk (`8a9d40c`, `251e236`, `f95844f`, `67def43`)
+
+- **Nemotron-Labs-Cascade-3-30B-A3B** (`src/models/nemotron-cascade3/`): packed DP4A decode, HIP-graph replay and grouped MoE prefill.
+  150.1 decode and 600.5 pp2048 on `IQ4_NL`, with 18.3 GB of a 32 GB card in use. `g9-server` refuses more than one slot, a quantized KV
+  cache, MTP, a drafter or a projector.
+- **NemoChonk-Nano-95B-A7B** (`src/models/nemochonk/`): optimal layouts, a shared `q8_1` path, the indexer on the GPU, HIP graphs and batched
+  prefill, then batched M=2 depth-1 MTP verification with GDP snapshot rollback. 73.2 bare and 93.1 with MTP on `UD-IQ2_XXS`, with 26.7 GB of
+  a 32 GB card in use. `g9-server` refuses more than one slot, anything but `--kv f16`, a second card or a split, a projector or checkpoint
+  options, and `--mtp-file` at any depth but 1.
+
+`tests/models_qualify.py` and `tests/nemochonk_mtp.py` are the fail-closed qualification checks for the two families, at the KLD bounds in
+[the model notes](models/README.md#quality). Both engines are built into `g9-server`; neither is in `models/manifest.json`, so their files are
+not `ruby pull` targets yet — download them into your model folder and pass the path.
+
+### Upstream
+
+- `56a6d5a` merged `G0ldd1/ruby-gfx906` `main` at `f1cfe90`, which brought in 2.2.2 and the notes below.
+
 ## 2.2.2
 
 [Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.2) · [Before and after, with settings](bench/2.2.2.md)

@@ -73,8 +73,9 @@ quant types Ruby supports. `g9-info MODEL.gguf` checks both. Fine-tunes measured
 [fine-tunes](fine-tunes.md), for example Caveling 2 Mini.
 
 Qwen4-35B-A3B needs a 32 GB card or two 16 GB cards; 7 of its UD quants are tested (see its page). [Qwen3.5 9B and
-4B](../models/qwen3.5/README.md) work too. [Muse Glimmer 1.5 30B](muse-glimmer.md) supports text and still images on one or two cards. [Flint 40B](../models/flint/README.md) and
-[Clef-2](../models/clef-2/README.md) are experimental. Other architectures are not supported.
+4B](../models/qwen3.5/README.md) work too. [Muse Glimmer 1.5 30B](muse-glimmer.md) supports text and still images on one or two cards. [Flint 40B](../models/flint/README.md),
+[Clef-2](../models/clef-2/README.md), Cascade-3 and NemoChonk are experimental local-GGUF models (see
+[models](models.md#experimental-models-from-local-files)). Other architectures are not supported.
 
 ## Docker or native?
 
@@ -124,7 +125,7 @@ before it ships, so the output should match llama.cpp's closely. The speed-ups a
 the [README](../README.md#speed-on-the-mi50).
 
 Use llama.cpp for other models, other GPUs, more than two GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Qwen3.8-27B,
-Qwen3.5 9B and 4B, Muse Glimmer or Inkling 2 Mini on gfx906 cards.
+Qwen3.5 9B and 4B, Muse Glimmer or Inkling 2 Mini on gfx906 cards, plus the experimental Cascade-3 and NemoChonk.
 
 ## How does it compare with other engines?
 
@@ -145,6 +146,12 @@ The figures with MTP are against llama.cpp without speculative decoding. Users h
 Radeon Pro VII, Ruby 114-120 tok/s against llama.cpp's 57-58 ([#22](https://github.com/G0ldd1/ruby-gfx906/issues/22));
 on one MI50 with a GSQ-RCO IQ3_XXS file, Ruby 128.5 against 71.0, but there llama.cpp's prefill was faster
 ([#23](https://github.com/G0ldd1/ruby-gfx906/discussions/23)). llama.cpp is also faster on a first image request while Ruby's vision encoder runs on the CPU (its default).
+
+The Glimmer row above is the `Q4_K_M` file against upstream llama.cpp, and it has not been re-measured since the
+unified Glimmer path landed. The newer GPU-2 figures for the current build are the `b89fff6` rows in
+[`bench/results.csv`](../bench/results.csv): `INT4-Q4_K` decodes 38.7 tok/s bare and 53.1 with DFlash-2 (66.6 on
+code), `UD-IQ2_XXS` 38.7 bare and 39.6 with DFlash-2 (44.1 on code). Those are Ruby-only numbers on one card, not a
+comparison against another engine.
 
 Not measured yet on the same card and file: Strata, the vLLM forks for gfx906, other llama.cpp builds for gfx906
 (such as iacopPBK's fork and sixvolts' furnace) and reinstinct. Some of them publish Qwen4-35B-A3B figures from their

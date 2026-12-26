@@ -85,7 +85,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
-| `G9_KV` | f16 | `q8_0` stores the KV cache as q8_0 (half the memory; needs head_dim 256 and GQA ≤ 8). Same as the `kv_q8` option. | Very long contexts (262K fits either way on 32 GB, but q8_0 leaves room). | opt-in |
+| `G9_KV` | f16 | KV cache format. Muse Glimmer takes `f16`, `f16-q8_0` or `q8_0`, the same choice as `--kv` in `g9-gen` and `g9-server`. Qwen takes `q8_0`, which needs head_dim 256 and GQA ≤ 8. | Very long contexts (262K fits either way on 32 GB, but q8_0 leaves room). | opt-in |
 | `G9_ATTNQ_Q8` | unset | With a q8_0 KV cache: MTP verify runs the query tokens through one multi-query attention launch instead of one launch a token. With k_attn_split2 it is slower: UD MTP 1 at 131K 28.5 -> 27.6, at 258K 21.8 -> 20.5 tok/s (same output). | Comparing the two verify paths. | debug |
 | `G9_ATTN2` | 2 | Qwen attention (gqa 6): `2` k_attn_split2: V read 4 dims a lane, K . q by dot2 (f16 KV) / dot4 with int8 q (q8_0 KV); decode, MTP verify, --check-n, prefill groups and parallel slots share its per-row math (bit-identical). `0`: the old kernels. UD at 258K: f16 15.0 -> 18.8, q8_0 11.9 -> 20.6 tok/s; MTP 1 on q8_0 11.6 -> 21.8. | Comparing against the old kernels. | debug |
 | `G9_ATTN_NCH` | 256 | Qwen attention: the most KV chunks one head is split into (1..1024; chunk length is a multiple of 32). UD at 258K tg64 (before the combine rework): 128 chunks 19.0 / 20.8, 256 18.9 / 20.6, 512 17.6 / 19.1, 1024 15.4 / 16.4 tok/s (f16 / q8_0 KV); other values change the summation order, so the text can differ from the default. | Tuning the split. | debug |
@@ -150,7 +150,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_INK_CHECK` | unset | On the first token of a sequence, runs each selected expert alone (`mv_q8`, one launch each) next to the grouped launch (`mv_q8_ids`) and prints the max difference of the gate_up and down outputs for every layer and slot. Syncs the host. | Checking the grouped expert kernels on a new file or type. Expected 0 except where `G9_IDS_RULE` changes the wave count (GSQ IQ gate_up): there small float differences from the other sum order (`G9_IDS_RULE=0` for 0). | debug |
 | `G9_INK_UB` | 1024 | The most tokens an Inkling forward takes: the prompt chunk in g9-gen and g9-server and the --prefill chunk in g9-kld. Larger chunks fill the MoE items (rows of an expert) and the attention grid; every chunk size gives the same logits (UD 4ch prefill KLD identical at 128 .. 2048). UD prefill 1.5K / 6.2K tok/s (3 rounds, before k_attn_pf): 128 424 / 440, 256 500 / 522, 512 533 / 558, 1024 565 / 577, 2048 587 / 594; g9-gen VRAM 18.3 / 18.6 / 19.2 / 20.4 / 23.0 GB (logits then a row a token). 1 = the prompt token by token through the decode path. | Prefill speed against VRAM (2048: +3-4 %, +2.6 GB); comparing prefill with decode (1: close but not identical logits, other kernels and sum orders). | debug |
 | `G9_INK_MOE_LOOP` | unset | Inkling prefill: the experts one launch each (mv_q8 multi-column) instead of the grouped item launch. | Checking mv_q8_items on a new file or type (the KLD must not change). | debug |
-| `G9_GRAPH` | 1 | Decode steps as captured hipGraphs, replayed each token (src/core/dgraph.h; one graph a batch size and kernel variant; per-token values in a device step struct). All engines that use it (Inkling so far). `0`: plain launches. | A/B, debugging. See docs/dev/decode-graphs.md. | default |
+| `G9_GRAPH` | 1 | Decode steps as captured hipGraphs, replayed each token (src/core/dgraph.h; one graph a batch size and kernel variant; per-token values in a device step struct). All engines that use it: Inkling, Muse Glimmer, Cascade-3 and NemoChonk. `0`: plain launches. | A/B, debugging. See docs/dev/decode-graphs.md. | default |
 | `G9_INK_GRAPH` | 1 | Inkling only: as `G9_GRAPH` (either at 0 turns Inkling decode graphs off). `G9_INK_CHECK` turns it off. | A/B. | default |
 | `G9_INK_MVMULTI` | 1 | Inkling decode: the fp32 matvecs that share an input in one launch (k_mv_f32_multi). `0`: a launch each. | A/B. | default |
 | `G9_INK_SMALL` | 1 | Inkling decode: k_ctl_out16 (16 outputs a 64-thread block) for the loop controls. `0`: k_ctl_out (same results). | A/B. | default |
@@ -173,6 +173,21 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_INK_DA` | 1 | Inkling decode attention (f16 cache, 3 q heads a kv head) past `G9_INK_DA_MIN` keys: k_attn_dec, a block a (kv head, key split), each thread issuing all its K / V rows of a 64-key chunk at once (one memory round trip a chunk; k_attn waits one a 64-key step), splits 1 / 2 / 4 / 8 / 15 by key count chosen on the device (one decode graph), the last block merging them. UD tg128 (3 rounds): 786-token prompt 75.8 -> 78.9, 1.5K 74.4 -> 78.5, 6.2K 72.3 -> 76.9 tok/s, 12.4K 69.3 -> 75.3 (the build with a graph a split level). q rounded to f16 (fdot2): KLD-gated. `0`: k_attn. | A/B. | default |
 | `G9_INK_DA_MIN` | 384 | Decode steps with at most this many keys run k_attn (as fast or faster there in the engine: short prompt 84.4 vs 83.3, 319-token prompt 81.1 vs 81.0 tok/s). | Tuning. | default |
 | `G9_INK_MMQ_CHECK` | unset | Each MMQ launch again through the items kernel; prints the max difference a launch (syncs). | Checking MMQ on a new file or type (expected: rounding only, ~1e-6 relative). | debug |
+
+## Muse Glimmer
+
+| Variable | Default | What it does | When to use it | Status |
+|---|---|---|---|---|
+| `G9_GL_GRAPH` | 1 | Decode and speculative verify as captured hipGraphs. `G9_GRAPH=0` turns them off for every engine. | A/B, debugging. See docs/dev/decode-graphs.md. | default |
+| `G9_GL_GWARM` | 1 | Graph warmup steps run before capture. | Tuning capture. | default |
+| `G9_GL_IQ2_ROW` | 1 | ROW layout for the medium IQ2_S and IQ2_XS matrices, where it beats v4 at both nt=1 and nt=5. | A/B. | default |
+| `G9_GL_IQ3_LM_V4` | 1 | v4 layout for the large IQ3_S lm_head, where it beats ROW and saves VRAM. | A/B. | default |
+| `G9_DFL_COMPACT` | 1 | Compact DFlash-2 body and head, packing only the drafted rows. | A/B. | default |
+| `G9_DFL_ADAPT` | 1 | Adaptive DFlash-2 depth between 3 and 15. `0` fixes it at 15; `--dflash-n-max N` fixes it at `N`. | Comparing against a fixed depth. | default |
+| `G9_GL_SPEC` | 2 | Drafting: `0` none, `1` prompt lookup only, `2` lookup and DFlash-2. | Turning drafting off or down. | default |
+
+`G9_KV` is under [Attention and KV cache](#attention-and-kv-cache). The image and system-prompt settings are in
+[docs/muse-glimmer.md](muse-glimmer.md).
 
 ## Generation tools (g9-gen, g9-server)
 

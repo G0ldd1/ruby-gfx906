@@ -24,8 +24,9 @@
   <a href="https://ko-fi.com/g0ldd1"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/Ko--fi-support%20Ruby-ff5e5b?logo=ko-fi&logoColor=white"></a>
 </p>
 
-**Ruby** is an inference engine for the AMD Instinct MI50 and MI60, Radeon VII and Radeon Pro VII (gfx906). It runs Qwen, Muse Glimmer and
-Inkling GGUF files with its own GPU kernels, and ships as a Docker image that speaks the OpenAI, Ollama and Anthropic APIs.
+**Ruby** is an inference engine for the AMD Instinct MI50 and MI60, Radeon VII and Radeon Pro VII (gfx906). It runs Qwen, Muse Glimmer,
+Inkling, Nemotron-Labs-Cascade-3 and NemoChonk GGUF files with its own GPU kernels, plus the experimental Flint 40B and Clef-2 ports, and
+ships as a Docker image that speaks the OpenAI, Ollama and Anthropic APIs.
 
 <p>
 <picture>
@@ -38,6 +39,9 @@ UD-Q4_K_XL, one chat on an MI50 32 GB. Ruby 2.2.2 ran at 150 W with its [MTP hea
 [Settings and all six tasks](bench/2.2.2.md)
 
 **New in 2.2.2:** faster Qwen4 by default, Muse Glimmer 1.5 30B, and fixes. [What changed](CHANGELOG.md#222)
+
+**This branch carries more than 2.2.2:** one Glimmer engine instead of two, with quantized KV, HIP-graph decode and adaptive DFlash-2, and
+the new Nemotron-Labs-Cascade-3-30B-A3B and NemoChonk-Nano-95B-A7B runtimes. [Unreleased changes](CHANGELOG.md#unreleased-fork)
 
 ## Models
 
@@ -85,13 +89,29 @@ Ruby 2.2.2, one MI50 at 150 W. Flint missed the quality target and can repeat to
 </details>
 
 <details>
-<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/64c115d1f661ace7c4022432/EbzfQisFJBEcKWDWLyV5O.png" alt="Meta" width="20" height="20" align="absmiddle">&nbsp;<b>Muse Glimmer 1.5 30B</b> · 31.6 tok/s · 1.3× llama.cpp · text, images</summary>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/64c115d1f661ace7c4022432/EbzfQisFJBEcKWDWLyV5O.png" alt="Meta" width="20" height="20" align="absmiddle">&nbsp;<b>Muse Glimmer 1.5 30B</b> · 31.6–39.2 tok/s · up to 69.4 with DFlash-2 · text, images</summary>
 
-| Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with DFlash-2 <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
-|---|--:|--:|--:|--:|--:|
-| **Q4_K_M** | 19.25 GB | **31.6 (1.3×)** | 29.2 (1.2×) ¹ | **309 (1.1×)** | 0.000675 |
+| Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | DFlash-2 prose <img width="1000" height="0"> | DFlash-2 code <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
+|---|--:|--:|--:|--:|--:|--:|
+| ggml-org Q4_K_M ¹ | 19.25 GB | **31.6 (1.3×)** | – ¹ | – ¹ | **309 (1.1×)** | 0.000675 |
+| **INT4-Q4_K** ² | 14.92 GB | 38.7 / 38.9–39.2 | 53.1 | 66.6 | 314.9 / 317.2 | – |
+| **UD-IQ2_XXS** ² | 11.25 GB | 38.7 / 38.8 | 39.6 | 44.1 | 354.5 / 354.0 | 0.002340 |
 
-Ruby 2.2.2, one MI50 at 150 W. ¹ The optional DFlash-2 drafter (1.88 GB), average of six tasks of up to 400 tokens. It helps when text repeats: rewriting a file ran at 122 tok/s, but prose fell to 15, so leave it off for normal chat. On two cards, set `G9_TSPLIT=0,1`.
+Ruby 2.2.2 (one MI50 at 150 W) for ¹ and `b89fff6` (one MI50, GPU-2; power not sampled) for ², tokens a second. ¹ The upstream ggml-org file, and the only one of the three with a
+llama.cpp comparison here: 31.6 against 24.6 when decoding, 309 against 273 on a prompt. With the drafter (1.88 GB) that file ran 29.2 (1.2×),
+but as the average of six tasks of up to 400 tokens — rewriting a file reached 122 while prose fell to 15 — so it is neither a prose figure nor
+a code one, and it fills neither DFlash-2 column. This is a different file from `INT4-Q4_K` below, so the rows are not comparable.
+² `--temp 0`, legs of 128 tokens, on this branch's unified Glimmer engine. Each Decode and Prefill pair is `f16` KV then `q8_0` KV; prefill at
+8192 runs 283.8 / 285.7 on `INT4-Q4_K` and 319.2 / 318.3 on `UD-IQ2_XXS`. The DFlash-2 columns are adaptive depth on `f16` KV: `INT4-Q4_K`
+reaches 58.1 prose and 67.5 code on `q8_0` KV, and 69.4 code with `--dflash-n-max 4`; `UD-IQ2_XXS` reaches 36.5 prose and 43.5 code on `q8_0`
+KV, and 47.0 code with `--dflash-n-max 4`. Neither file has a llama.cpp baseline yet.
+
+DFlash-2 now pays off on prose as well as on code. On `INT4-Q4_K` it lifts prose from 38.7 to 53.1, where a fixed draft depth used to leave
+prose slower than plain decode; the compact draft body and head (about 6.4 ms a draft) and a depth that adapts between 3 and 15 drafts a cycle
+to how many the last cycle accepted are what changed. Pass `--dflash-n-max N` to fix the depth at N, or `G9_DFL_ADAPT=0` to pin it at 15. The
+one case worth leaving the drafter off is `UD-IQ2_XXS` prose on `q8_0` KV, which runs 36.5 against 38.8 bare. The engine also takes a quantized
+KV cache (`--kv f16|f16-q8_0|q8_0`, or `G9_KV`), decodes through HIP graphs with the speculative verify in `forward_n`, and reads IQ2 and IQ3
+weights over several columns at a time. On two cards, set `G9_TSPLIT=0,1`.
 Still images need the 3.85 GB BF16 projector, which runs on the CPU. [Docker example and limits](docs/muse-glimmer.md)
 
 Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the engine, DFlash-2, ATEM chat and vision contributions (#60–63).

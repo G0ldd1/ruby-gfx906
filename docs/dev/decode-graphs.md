@@ -6,11 +6,11 @@ step. The driver then dispatches the kernels back to back.
 
 `dgraph.h` does this for any engine:
 
-- **`DGraphs`** captures one step per key and replays it. The key is (batch size, variant).
+- **`DGraphs`** captures one step per key and replays it. The key is (batch size, variant), and **every runtime-variable branch inside the captured lambda must be encoded in the key**: a branch the key does not know about replays the wrong kernel set, silently. NemoChonk packs several into one integer — `key(1, (limit << 2) | (int(sparse) << 1) | int(score))` for a single row, `key(2, (limit << 2) | (int(sparse1) << 1) | int(sparse0))` for a paired verify — so the two row counts cannot collide.
 - **`DStep` / `DStepBuf`** is a small device struct that holds every per-token value the step reads.
 - **`G9_GRAPH=0`** turns graphs off for every engine (A/B and debugging).
 
-Inkling 2 Mini is the first user and the reference port (`src/models/inkling-2-mini/inkling.hip`, `launch_decode`).
+Inkling 2 Mini is the first user and the reference port (`src/models/inkling-2-mini/inkling.hip`, `launch_decode`). Muse Glimmer (`G9_GL_GRAPH`, on by default), Cascade-3 and NemoChonk use `DGraphs` as well.
 
 ## What it buys, measured on gfx906 (MI50, ROCm 7)
 
