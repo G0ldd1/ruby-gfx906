@@ -206,6 +206,47 @@ struct MuseGenResult {
     std::string note;              // bound, retained-KV and per-layer row-count statements
 };
 
+// ---- BL-116: what element type the retained KV planes hold ------------------------------------------------------
+// A run selects the retained K plane and the retained V plane separately, and the selection is a REALIZED property of
+// the run, reported back with the bytes it cost: `q8_0` buys a smaller retained plane and nothing else - the attention
+// read still consumes f16 rows, produced per block from the stored codes and scales. The point type names the accepted
+// BL-116 codec's layout exactly: 32 fp32 values per block, one f16 scale per block at `amax / 127`, one i8 code per
+// value, codes and scales in separate regions of the plane (codes first, then the plane's whole scale region), so a
+// plane of `rows` rows at width `kv_dim` costs `rows * (kv_dim + (kv_dim / 32) * 2)` bytes against f16's
+// `rows * kv_dim * 2`. Nothing here rounds, truncates or re-derives that: the codec itself is the accepted
+// `muse_kv_q8.h` / `muse_kv_q8_hip.h` pair, vendored unedited, and the runtime's pack path is compared against it by
+// g9-kvq8test rather than claimed to match.
+//
+// Exactly three pairings exist, and the fourth is refused by name rather than served: f16 K with a `q8_0` V plane is
+// supported (the K plane is what the read path is most sensitive to), a `q8_0` K plane with an f16 V plane is not - it
+// is not a pairing the accepted codec's own two-plane pack ever had a mode for, and a runtime that quietly swapped the
+// planes to serve it would have to call its output something other than what the caller asked for. An unset selection
+// is f16/f16, which is every accepted BL-115 route, byte for byte.
+enum class MuseKvKind : int { f16 = 0, q8_0 = 1 };
+
+struct MuseKvPlanes {
+    MuseKvKind k = MuseKvKind::f16, v = MuseKvKind::f16;
+    bool quantized() const { return k == MuseKvKind::q8_0 || v == MuseKvKind::q8_0; }
+};
+
+// The names this surface accepts, and the only parser for them: `f16` and `q8_0`, exactly, nothing else. A near-miss
+// ("fp8", "q8", "Q8_0", an empty string) is a refusal that names what was accepted, never a default to f16 - silently
+// serving the default is the failure mode this whole type exists to prevent.
+const char * muse_kv_kind_name(MuseKvKind kind);
+bool muse_kv_kind_parse(const std::string & text, MuseKvKind * out);
+// One selection string from a CLI flag or an API field: either one kind for both planes (`q8_0`) or both named
+// explicitly (`k=f16,v=q8_0`). Unknown keys, a missing half, a repeated half, an empty side and an unparsable kind all
+// refuse with the text that caused it, and none of them leave `*out` partly written.
+bool muse_kv_planes_parse(const std::string & spec, MuseKvPlanes * out, std::string * why_not);
+// Which pairings this runtime serves, at this `kv_dim`: the three above, and `q8_0` only at a width that splits into
+// whole 32-value blocks. On refusal `*why_not` says which plane, which value, and why - this is the check that runs
+// before a byte is allocated, so a bad selection never becomes a half-sized cache.
+bool muse_kv_planes_supported(const MuseKvPlanes & p, int kv_dim, std::string * why_not);
+// The bytes one row of one plane costs at this width: `kv_dim * 2` for f16, `kv_dim + (kv_dim / 32) * 2` for `q8_0`.
+// Returns -1 with a reason for a `q8_0` plane whose width is not a whole number of blocks. Checked: no caller may
+// multiply a row count by this without its own overflow test (muse_bounded_need and MuseKvCache::init_bounded both do).
+long long muse_kv_plane_row_bytes(MuseKvKind kind, int kv_dim, std::string * why_not);
+
 // ---- the persistent handle: the model loaded once, so a request pays for its state and not for the weights --------
 // One run's ask: the prompt's ids, how many cached greedy steps it may take at most, and the two questions the run
 // asks its caller while it goes. `stop_at` is the question muse_greedy already asked - is this candidate the id to
@@ -224,6 +265,13 @@ struct MuseRunReq {
     // sliding blocks then read each query's last window keys while the full-attention blocks read the whole prefix.
     // The window itself is never raised: it is the file's number, and this bound only lets reads pass it masked.
     int seq_cap = 0;
+    // BL-116: the retained planes' element types for THIS request (default f16/f16 = every route accepted before it).
+    // It sits with the run-shape asks and every caller here fills the struct by named field, so no existing
+    // construction of it gains a quantized plane by accident. A `q8_0` ask is served on the bounded route, which such
+    // an ask selects; nothing answers it with f16 planes or the reverse - the run refuses instead. This is the run's
+    // own ask: the cache it describes belongs to this run and is released when the run ends, so no two runs share a
+    // plane type, and no server or CLI option has to be re-read by the cache itself.
+    MuseKvPlanes kv;
     std::function<bool(int32_t)> stop_at;
     std::function<bool(int32_t)> on_token;
 };
@@ -320,7 +368,8 @@ private:
 // the prompt rows plus the steps run, the same claim the diagnostic checks. Throws with the diagnostic's messages
 // on any refusal or device error; a throw frees the stream and every buffer through the same guards.
 MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int32_t> & prompt,
-                          int max_steps, const std::function<bool(int32_t)> & stop_at, int seq_cap = 0);
+                          int max_steps, const std::function<bool(int32_t)> & stop_at, int seq_cap = 0,
+                          const MuseKvPlanes & kv = MuseKvPlanes{});
 
 // BL-115 r6: what the bounded generation route refuses when asked to schedule a prefill that is not a schedule.
 // MuseModel::run refuses an empty prompt, a count past int and an over-bound sequence in muse_check_prompt before
@@ -386,9 +435,16 @@ std::vector<long long> muse_gen_compare_positions(int total_rows, const std::vec
 struct MuseBoundedNeed {
     long long ring_rows = 0, stage_rows = 0, ws_rows = 0, nswa = 0, nfull = 0;
     long long retained_b = 0, staging_b = 0, logits_b = 0, headroom_b = 0, lower_b = 0, need_b = 0;
+    // BL-116: the same two terms split by plane, so a `q8_0` plane's cost - codes region plus scale region - is a
+    // number a reader can check against `rows * (kv_dim + (kv_dim / 32) * 2)` instead of having to trust a total.
+    // `retained_b` / `staging_b` remain the sums of the two, so every BL-115 expectation of them stands.
+    // `decode_b` is charged ONLY when a plane is `q8_0`: the per-block f16 rows the attention read is served from,
+    // two planes x `decode_rows` rows x `kv_dim` x 2 bytes, reused by every layer and never retained between blocks.
+    long long k_row_bytes = 0, v_row_bytes = 0, retained_k_b = 0, retained_v_b = 0;
+    long long staging_k_b = 0, staging_v_b = 0, decode_rows = 0, decode_b = 0;
 };
 MuseBoundedNeed muse_bounded_need(const MuseConfig & c, long long seq_rows, long long head_rows,
-                                  int admit, const char * who);
+                                  int admit, const char * who, const MuseKvPlanes & kv = MuseKvPlanes{});
 
 // The prompt gate muse_greedy and the handle's run both pass through BEFORE any device work: empty prompt, step
 // count below one, prompt length or prompt+steps sum past int, a token outside the vocabulary, a declared cap

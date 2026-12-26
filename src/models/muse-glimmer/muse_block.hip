@@ -22,6 +22,13 @@
 // directly rather than relying on a translation unit that happens to have pulled them in already.
 #include <hip/hip_fp16.h>
 
+// The accepted BL-116 q8_0 codec, vendored byte-for-byte (SHA-256 in the BL-116 evidence note: muse_kv_q8_hip.h
+// 29b38538e405e1da..., muse_kv_q8.h b4a40c19e306951b...). It is NOT edited here and NOT called to do the runtime's
+// packing - its per-row launches are the right shape for a fixture and the wrong shape for a 52-layer block chain.
+// What this file takes from it is the codec's own bit casts, which the quantized kernels below call, and which
+// g9-kvq8test uses as the oracle these kernels' bytes are compared against.
+#include "kvq8/muse_kv_q8_hip.h"
+
 // muse_qknorm.hip defines this launcher at global scope and no header declares it. Named here so the
 // block calls the reviewed 128-wide weighted Q/K norm instead of a second implementation of it.
 int muse_qk_norm_launch(const float * x, const float * w, float * y, int rows, float eps, hipStream_t st);
@@ -104,6 +111,159 @@ __global__ void k_b_kv_pack(const float * __restrict__ k, const float * __restri
         vc[i] = __float2half_rn(v[i]);
     }
 }
+
+// ---- BL-116: the quantized (`q8_0`) plane kernels ---------------------------------------------------------------
+// These exist because `Gemm::attn` is two rocBLAS GEMMs over f16 rows and this increment does not touch it, so a
+// quantized retained plane has to be (a) written by kernels that produce EXACTLY the accepted BL-116 codec's bytes and
+// (b) decoded back to f16 for the rows a block reads. Both are here, and neither is a fresh definition of the codec:
+// every operation below is the accepted `kvq8/muse_kv_q8_hip.h` kernel's own operation sequence, with `row` replaced
+// by `first_row + blockIdx.x` so a whole batch is packed in one launch instead of one launch per row. The bit casts
+// are that header's `dev_f32_to_half_bits` / `dev_half_bits_to_f32`, called rather than re-typed, and g9-kvq8test
+// compares these kernels' bytes against the accepted per-row kernels over the codec's own case classes rather than
+// leaving the match as a claim in a comment.
+//
+// Layout, per plane, exactly as the accepted layout defines it: all codes (one i8 per value, row stride `kv_dim`),
+// then that plane's whole scale region (one f16 per 32-value block, row stride `kv_dim / 32`, little-endian). Hence
+// every scale address below is made from `plane_rows`, the number of rows the PLANE holds.
+//
+// One block per batch row (validate and pack) or per row-and-block (decode), 256 threads. The block-parallel form is
+// the accepted per-row kernel's thread structure unchanged: within a 32-value block, thread 0 writes the scale pair
+// and the lanes stride the 32 codes, with the same `__syncthreads()` between blocks that the accepted kernel has.
+//
+// Rounding and clamping are the accepted ones, stated here because a reader must be able to check them:
+//   amax = max over the block of fabsf(x)              (a comparison chain, so a NaN never becomes the max)
+//   d    = amax / 127.0f ; scale = f16_bits(d)          (round-to-nearest-even, the vendored converter)
+//   id   = d ? 1.0f / d : 0.0f                          (a zero-scale block codes to zeros, as the accepted one does)
+//   code = clamp((int)roundf(x * id), -127, +127) stored as one two's-complement byte
+// and the read decodes `(float)(int8_t)code * f32_from_f16_bits(scale)`, rounded to f16 ONCE because that is what
+// the GEMM operand type is: the stored value is the decoded product, not a second quantization of it.
+__global__ void k_b_kv_val_q8(const float * __restrict__ src, int kv_dim, int * __restrict__ flag, int64_t n_rows) {
+    const int64_t r = blockIdx.x;
+    if (r >= n_rows) return;
+    const float * x = src + r * (int64_t) kv_dim;
+    __shared__ int bad[1];
+    if (threadIdx.x == 0) bad[0] = 0;
+    __syncthreads();
+    const int blocks = kv_dim / 32;
+    for (int b = 0; b < blocks; ++b) {
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            const float a = fabsf(x[b * 32 + i]);
+            if (a > amax) amax = a;
+        }
+        const float d = amax / 127.0f;
+        const uint16_t sc = musekvhip::dev_f32_to_half_bits(d);
+        const bool fin = ((sc >> 10) & 0x1fu) != 31u;
+        const bool zero = (sc & 0x7fffu) == 0u;
+        int local = 0;
+        if (amax != 0.0f && !fin) local = 1;      // a block whose scale would be inf or nan is not representable
+        if (amax != 0.0f && zero) local = 1;      // ...nor one whose non-zero amax rounds to a zero scale
+        const float id = d ? 1.0f / d : 0.0f;
+        for (int i = (int) threadIdx.x; i < 32; i += (int) blockDim.x)
+            if (!isfinite(x[b * 32 + i] * id)) local = 1;
+        if (local) atomicMax(bad, 1);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0 && bad[0]) atomicMax(flag, 1);
+}
+
+__global__ void k_b_kv_val_f16(const float * __restrict__ src, int kv_dim, int * __restrict__ flag, int64_t n_rows) {
+    const int64_t r = blockIdx.x;
+    if (r >= n_rows) return;
+    const float * x = src + r * (int64_t) kv_dim;
+    __shared__ int bad[1];
+    if (threadIdx.x == 0) bad[0] = 0;
+    __syncthreads();
+    int local = 0;
+    for (int d = threadIdx.x; d < kv_dim; d += blockDim.x) {
+        const float v = x[d];
+        if (!isfinite(v)) local = 1;
+        const uint16_t h = musekvhip::dev_f32_to_half_bits(v);
+        if (v != 0.0f && ((h >> 10) & 0x1fu) == 31u) local = 1;   // a finite f32 whose f16 image is inf/nan
+    }
+    if (local) atomicMax(bad, 1);
+    __syncthreads();
+    if (threadIdx.x == 0 && bad[0]) atomicMax(flag, 1);
+}
+
+__global__ void k_b_kv_pack_q8(const float * __restrict__ src, uint8_t * __restrict__ codes,
+                               uint8_t * __restrict__ scales, int kv_dim, int blocks, int64_t n_rows) {
+    const int64_t r = blockIdx.x;
+    if (r >= n_rows) return;
+    const float * x = src + r * (int64_t) kv_dim;
+    const int64_t code_off = r * kv_dim;          // `codes`/`scales` already point at THIS batch's first row
+    const int64_t scale_off = r * blocks * 2;
+    for (int b = 0; b < blocks; ++b) {
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            const float a = fabsf(x[b * 32 + i]);
+            if (a > amax) amax = a;
+        }
+        const float d = amax / 127.0f;
+        const uint16_t sc = musekvhip::dev_f32_to_half_bits(d);
+        if (threadIdx.x == 0) {
+            scales[scale_off + b * 2] = (uint8_t) (sc & 0xffu);
+            scales[scale_off + b * 2 + 1] = (uint8_t) ((sc >> 8) & 0xffu);
+        }
+        const float id = d ? 1.0f / d : 0.0f;
+        for (int i = (int) threadIdx.x; i < 32; i += (int) blockDim.x) {
+            int code = (int) roundf(x[b * 32 + i] * id);
+            if (code > 127) code = 127;
+            if (code < -127) code = -127;
+            codes[code_off + b * 32 + i] = (uint8_t) code;
+        }
+        __syncthreads();
+    }
+}
+
+// The f16 plane's pack, element-for-element the accepted `k_b_kv_pack` conversion (`__float2half_rn`), with the
+// accepted launch shape (one element per thread, 256-thread blocks over the batch's value count).
+__global__ void k_b_kv_pack_f16(const float * __restrict__ src, __half * __restrict__ dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i < n) dst[i] = __float2half_rn(src[i]);
+}
+
+__global__ void k_b_kv_decode_q8(const uint8_t * __restrict__ codes, const uint8_t * __restrict__ scales,
+                                 __half * __restrict__ dst, int kv_dim, int blocks) {
+    const int64_t r = blockIdx.y;
+    const int b = (int) blockIdx.x;
+    const uint16_t sc = (uint16_t) (scales[r * blocks * 2 + b * 2] |
+                                    ((uint16_t) scales[r * blocks * 2 + b * 2 + 1] << 8));
+    const float d = musekvhip::dev_half_bits_to_f32(sc);
+    for (int i = threadIdx.x; i < 32; i += blockDim.x)
+        dst[r * (int64_t) kv_dim + b * 32 + i] = __float2half_rn((float) (int8_t) codes[r * kv_dim + b * 32 + i] * d);
+}
+
+// One f16 status word per pack, device-resident and reused: the cache owns it (`pack_flag`), so two caches - a test's
+// and a run's, or two tests' - cannot read each other's verdict. The accepted protocol reads the flag back BEFORE any
+// write and the runtime does the same.
+static void b_ck(hipError_t e, const char * what);   // defined with the cache helpers below
+
+// Copy `rows` rows of ONE plane between two buffers that may be held at different depths. An f16 plane is one
+// contiguous run per row range. A `q8_0` plane is TWO: its codes region and its scale region, each with its own row
+// stride, and the scale region of each side begins after THAT side's whole codes region - which is why the two
+// `plane_rows` arguments are separate and why no single "row bytes" multiply can serve a wrapped staging copy.
+// The caller still splits the range into wrap runs; nothing about the ring's row arithmetic changed here.
+static void b_plane_copy(uint8_t * dst, long long dst_plane_rows, const uint8_t * src, long long src_plane_rows,
+                         MuseKvKind kind, int kv_dim, long long dst_row0, long long src_row0, long long rows,
+                         hipStream_t st, const char * what) {
+    if (rows <= 0) return;
+    if (kind == MuseKvKind::q8_0) {
+        const long long nb = (long long) kv_dim / 32LL * 2LL;
+        b_ck(hipMemcpyAsync(dst + dst_row0 * kv_dim, src + src_row0 * kv_dim, (size_t) rows * kv_dim,
+                            hipMemcpyDeviceToDevice, st), what);
+        b_ck(hipMemcpyAsync(dst + dst_plane_rows * kv_dim + dst_row0 * nb,
+                            src + src_plane_rows * kv_dim + src_row0 * nb, (size_t) rows * nb,
+                            hipMemcpyDeviceToDevice, st), what);
+    } else {
+        const long long rb = (long long) kv_dim * 2LL;
+        b_ck(hipMemcpyAsync(dst + dst_row0 * rb, src + src_row0 * rb, (size_t) rows * rb,
+                            hipMemcpyDeviceToDevice, st), what);
+    }
+}
+
+// A plane's own byte extent for `rows` rows. `row_bytes` is the cache's realized per-row cost for that plane.
+static size_t b_plane_bytes(long long rows, long long row_bytes) { return (size_t) (rows * row_bytes); }
 
 // Rotary, one thread per rotated pair, writing a copy rather than rotating in place so a block can be
 // replayed from its recorded projections and produce the same bytes.
@@ -222,6 +382,11 @@ void MuseKvCache::init(int n_layers, int cap_rows, int kvd) {
     layers = n_layers;
     capacity = cap_rows;
     kv_dim = kvd;
+    // BL-116: the control route's planes are f16 and only f16 - `init` has no kind argument to give them - but its
+    // realized row cost is still recorded, because reset() and the notes read those fields rather than re-deriving a
+    // second f16 formula that could disagree with the one the allocation above used.
+    kinds = MuseKvPlanes{};
+    k_row_bytes = v_row_bytes = (long long) kvd * 2LL;
 }
 
 // BL-115 (r3). RETAINED storage and STAGING storage, sized and accounted separately.
@@ -249,7 +414,7 @@ void MuseKvCache::init(int n_layers, int cap_rows, int kvd) {
 // Bookkeeping then mirrors init(): vectors sized before any allocation, pointers allocated directly into
 // owned storage, so no window exists in which a live allocation is unowned (r2 verdict, point 4).
 void MuseKvCache::init_bounded(int n_layers, int cap_rows, int kvd, const std::vector<bool> & is_swa,
-                               int window, int admit) {
+                               int window, int admit, const MuseKvPlanes & kv) {
     release();
     if (n_layers <= 0 || cap_rows <= 0 || kvd <= 0 || window <= 0 || admit <= 0 ||
         (size_t) n_layers != is_swa.size())
@@ -288,19 +453,54 @@ void MuseKvCache::init_bounded(int n_layers, int cap_rows, int kvd, const std::v
     for (int l = 0; l < n_layers; ++l) swa[(size_t) l] = is_swa[(size_t) l] ? 1 : 0;
     // Checked arithmetic: a geometry that overflows int64 or exceeds free memory is a named refusal, never
     // a silently sized cache. __builtin_*_overflow is the compiler's own overflow test, constant-folded here.
-    const long long row_bytes = 2LL * (long long) kvd * (long long) sizeof(__half);   // K and V, one row
-    long long rb_swa = 0, rb_full = 0, two_ws = 0, t1 = 0, t2 = 0, t3 = 0, need = 0;
-    if (__builtin_mul_overflow((long long) ring_rows, row_bytes, &rb_swa) ||
+    //
+    // BL-116: PER PLANE, because a quantized K plane and an f16 V plane cost different amounts and both numbers are
+    // realized properties of the run. For f16/f16 `k_row_bytes + v_row_bytes` multiplies out to exactly the
+    // `2 * kv_dim * sizeof(half)` row the accepted route charged, so every accepted bounded literal still holds.
+    // The quantized route adds its own read-decode scratch to the ask - `decode_rows` rows of f16 per quantized
+    // plane, where decode_rows is the deepest read any layer of this geometry can be asked for, ring or staging -
+    // so a card that cannot hold the read path is refused here, not at the first block.
+    std::string kind_why;
+    if (!muse_kv_planes_supported(kv, kvd, &kind_why))
+        throw std::runtime_error(std::string(muse_blk_gap_cache_kind) + ": " + kind_why);
+    k_row_bytes = muse_kv_plane_row_bytes(kv.k, kvd, &kind_why);
+    v_row_bytes = muse_kv_plane_row_bytes(kv.v, kvd, &kind_why);
+    if (k_row_bytes <= 0 || v_row_bytes <= 0)
+        throw std::runtime_error(std::string(muse_blk_gap_cache_kind) + ": " + kind_why);
+    kinds = kv;
+    q8_blocks = kinds.quantized() ? kvd / 32 : 0;
+    decode_rows = kinds.quantized() ? ((long long) cap_rows > (long long) ws_rows ? (long long) cap_rows
+                                                                                  : (long long) ws_rows)
+                                    : 0LL;
+    const long long row_bytes = k_row_bytes + v_row_bytes;   // one row of both planes, whatever their types
+    long long rb_swa = 0, rb_full = 0, t1 = 0, t2 = 0, need = 0, dq1 = 0, dq_b = 0;
+    const long long dq_plane = (long long) kvd * 2LL;        // one decoded f16 row
+    if (__builtin_mul_overflow((long long) ring_rows, k_row_bytes, &rb_swa) ||
         __builtin_mul_overflow(nswa, rb_swa, &t1) ||
-        __builtin_mul_overflow((long long) cap_rows, row_bytes, &rb_full) ||
-        __builtin_mul_overflow(nfull, rb_full, &t2) ||
-        __builtin_mul_overflow(2LL, (long long) ws_rows, &two_ws) ||
-        __builtin_mul_overflow(two_ws, (long long) kvd * (long long) sizeof(__half), &t3) ||
-        __builtin_add_overflow(t1, t2, &need) || __builtin_add_overflow(need, t3, &need))
+        __builtin_mul_overflow((long long) cap_rows, k_row_bytes, &rb_full) ||
+        __builtin_mul_overflow(nfull, rb_full, &dq1) ||
+        __builtin_add_overflow(t1, dq1, &t1) ||
+        __builtin_mul_overflow((long long) ring_rows, v_row_bytes, &rb_swa) ||
+        __builtin_mul_overflow(nswa, rb_swa, &dq1) ||
+        __builtin_add_overflow(t1, dq1, &t1) ||
+        __builtin_mul_overflow((long long) cap_rows, v_row_bytes, &rb_full) ||
+        __builtin_mul_overflow(nfull, rb_full, &dq1) ||
+        __builtin_add_overflow(t1, dq1, &t1) ||
+        __builtin_mul_overflow((long long) ws_rows, k_row_bytes, &rb_swa) ||
+        __builtin_mul_overflow((long long) ws_rows, v_row_bytes, &rb_full) ||
+        __builtin_add_overflow(rb_swa, rb_full, &t2) ||
+        (kinds.k == MuseKvKind::q8_0 && (__builtin_mul_overflow(decode_rows, dq_plane, &dq1) ||
+                                         __builtin_add_overflow(dq_b, dq1, &dq_b))) ||
+        (kinds.v == MuseKvKind::q8_0 && (__builtin_mul_overflow(decode_rows, dq_plane, &dq1) ||
+                                         __builtin_add_overflow(dq_b, dq1, &dq_b))) ||
+        __builtin_add_overflow(t1, t2, &need) || __builtin_add_overflow(need, dq_b, &need))
         throw std::runtime_error(std::string(muse_blk_gap_cache_room) + ": this bounded geometry (" +
                                  std::to_string(nswa) + " windowed x " + std::to_string(ring_rows) + " + " +
                                  std::to_string(nfull) + " full x " + std::to_string(cap_rows) + " + staging 2 x " +
-                                 std::to_string(ws_rows) + " rows) does not fit addressable arithmetic; refused");
+                                 std::to_string(ws_rows) + " rows" +
+                                 (dq_b > 0 ? " + q8 read-decode scratch " + std::to_string((kinds.k == MuseKvKind::q8_0 ? 1 : 0) + (kinds.v == MuseKvKind::q8_0 ? 1 : 0)) + " x " + std::to_string(decode_rows) +
+                                             " rows of f16" : "") +
+                                 ") does not fit addressable arithmetic; refused");
     size_t free_b = 0, total_b = 0;
     const hipError_t room_e = hipMemGetInfo(&free_b, &total_b);
     if (room_e != hipSuccess)
@@ -312,31 +512,66 @@ void MuseKvCache::init_bounded(int n_layers, int cap_rows, int kvd, const std::v
                                  std::to_string(nswa) + " windowed layers x " + std::to_string(ring_rows) +
                                  " rows + " + std::to_string(nfull) + " full-attention layers x " +
                                  std::to_string(cap_rows) + " rows + staging 2 x " + std::to_string(ws_rows) +
-                                 " rows = " + std::to_string(need) + " bytes, device reports " +
+                                 " rows, planes K=" + std::string(muse_kv_kind_name(kv.k)) + " (" +
+                                 std::to_string(k_row_bytes) + " B/row) V=" +
+                                 std::string(muse_kv_kind_name(kv.v)) + " (" + std::to_string(v_row_bytes) +
+                                 " B/row)" +
+                                 (dq_b > 0 ? " + q8 read-decode scratch " + std::to_string(dq_b) + " bytes" : "") +
+                                 " = " + std::to_string(need) + " bytes, device reports " +
                                  std::to_string((long long) free_b) + " free of " + std::to_string((long long) total_b));
+    // Per-plane allocation, each plane sized by its OWN row cost, and zeroed: an f16 plane of zeros reads as zero
+    // keys, and a q8_0 plane of zeros reads as zero codes against a zero scale, which the accepted decode turns into
+    // exactly 0.0f. Either way a row that was never written gives a reader a zero to question rather than another
+    // tensor's bytes to believe - the same reason the f16 route has always zeroed its rings.
     for (int l = 0; l < n_layers; ++l) {
         const int rows = is_swa[(size_t) l] ? ring_rows : cap_rows;
-        const size_t bytes = (size_t) rows * (size_t) kvd * sizeof(__half);
-        hipError_t e = hipMalloc(&k[(size_t) l], bytes);
-        if (e == hipErrorOutOfMemory) out_of_vram(bytes);
+        const size_t kb = b_plane_bytes(rows, k_row_bytes), vb = b_plane_bytes(rows, v_row_bytes);
+        hipError_t e = hipMalloc(&k[(size_t) l], kb);
+        if (e == hipErrorOutOfMemory) out_of_vram(kb);
         b_ck(e, "bounded KV cache K allocation");
-        e = hipMalloc(&v[(size_t) l], bytes);
-        if (e == hipErrorOutOfMemory) out_of_vram(bytes);
+        e = hipMalloc(&v[(size_t) l], vb);
+        if (e == hipErrorOutOfMemory) out_of_vram(vb);
         b_ck(e, "bounded KV cache V allocation");
-        b_ck(hipMemset(k[(size_t) l], 0, bytes), "zero bounded KV cache K");
-        b_ck(hipMemset(v[(size_t) l], 0, bytes), "zero bounded KV cache V");
+        b_ck(hipMemset(k[(size_t) l], 0, kb), "zero bounded KV cache K");
+        b_ck(hipMemset(v[(size_t) l], 0, vb), "zero bounded KV cache V");
     }
-    const size_t ws_bytes = (size_t) ws_rows * (size_t) kvd * sizeof(__half);
+    const size_t ws_kb = b_plane_bytes(ws_rows, k_row_bytes), ws_vb = b_plane_bytes(ws_rows, v_row_bytes);
     ws_k = nullptr;
-    hipError_t e = hipMalloc(&ws_k, ws_bytes);
-    if (e == hipErrorOutOfMemory) out_of_vram(ws_bytes);
+    hipError_t e = hipMalloc(&ws_k, ws_kb);
+    if (e == hipErrorOutOfMemory) out_of_vram(ws_kb);
     b_ck(e, "bounded KV staging K allocation");
     ws_v = nullptr;
-    e = hipMalloc(&ws_v, ws_bytes);
-    if (e == hipErrorOutOfMemory) out_of_vram(ws_bytes);
+    e = hipMalloc(&ws_v, ws_vb);
+    if (e == hipErrorOutOfMemory) out_of_vram(ws_vb);
     b_ck(e, "bounded KV staging V allocation");
-    b_ck(hipMemset(ws_k, 0, ws_bytes), "zero bounded KV staging K");
-    b_ck(hipMemset(ws_v, 0, ws_bytes), "zero bounded KV staging V");
+    b_ck(hipMemset(ws_k, 0, ws_kb), "zero bounded KV staging K");
+    b_ck(hipMemset(ws_v, 0, ws_vb), "zero bounded KV staging V");
+    // The quantized read path's scratch, and only for the planes that need it: a plane that stays f16 is read in
+    // place and gets no scratch, so an f16-K / q8-V run pays for one plane's decode buffer, not two. Sized once at
+    // the deepest read this geometry can ask for and reused by every layer, so nothing here grows with the number of
+    // layers and nothing survives the block that used it.
+    const size_t dq_bytes = (size_t) (decode_rows * (long long) kvd * 2LL);
+    if (kv.k == MuseKvKind::q8_0) {
+        dq_k = nullptr;
+        e = hipMalloc(&dq_k, dq_bytes);
+        if (e == hipErrorOutOfMemory) out_of_vram(dq_bytes);
+        b_ck(e, "bounded KV q8 read-decode scratch K allocation");
+        b_ck(hipMemset(dq_k, 0, dq_bytes), "zero bounded KV q8 read-decode scratch K");
+    }
+    if (kv.v == MuseKvKind::q8_0) {
+        dq_v = nullptr;
+        e = hipMalloc(&dq_v, dq_bytes);
+        if (e == hipErrorOutOfMemory) out_of_vram(dq_bytes);
+        b_ck(e, "bounded KV q8 read-decode scratch V allocation");
+        b_ck(hipMemset(dq_v, 0, dq_bytes), "zero bounded KV q8 read-decode scratch V");
+    }
+    if (kinds.quantized()) {
+        pack_flag = nullptr;
+        e = hipMalloc(&pack_flag, sizeof(int));
+        if (e == hipErrorOutOfMemory) out_of_vram(sizeof(int));
+        b_ck(e, "bounded KV pack flag allocation");
+        b_ck(hipMemset(pack_flag, 0, sizeof(int)), "zero bounded KV pack flag");
+    }
     bounded = true;
     window_rows = window;   // admit_rows already holds the effective min(admit, ring_rows)
     seq_bound = cap_rows;   // the bound every layer still refuses to write past, windowed or not
@@ -356,6 +591,17 @@ void MuseKvCache::release() {
     if (ws_k) (void) hipFree(ws_k);
     if (ws_v) (void) hipFree(ws_v);
     ws_k = ws_v = nullptr;
+    if (dq_k) (void) hipFree(dq_k);
+    if (dq_v) (void) hipFree(dq_v);
+    dq_k = dq_v = nullptr;
+    if (pack_flag) (void) hipFree(pack_flag);
+    pack_flag = nullptr;
+    kinds = MuseKvPlanes{};   // an un-built cache has no quantized plane to report
+    k_row_bytes = v_row_bytes = 0;
+    q8_blocks = 0;
+    decode_rows = 0;
+    decode_peak_rows = 0;
+    test_fault_pack = 0;
     k.clear();
     v.clear();
     filled.clear();
@@ -370,10 +616,35 @@ void MuseKvCache::release() {
     poison_reason.clear();
     test_fault_commit = 0;
     stage_rows_peak = stage_batch_peak = 0;
+    decode_peak_rows = 0;
     ws_owner = -1;
     ws_staged_rows = 0;
     phys_hw = 0;   // the media is gone, so the floor it carried is gone with it
     window_rows = admit_rows = ring_rows = ws_rows = seq_bound = 0;
+}
+
+// One plane's read and pack addresses, decided in one place so the four slot() routes below cannot each invent their
+// own arithmetic. An f16 plane's two addresses are exactly the two MuseKvSlot has always handed out. A `q8_0` plane
+// has no f16 rows to point at (its f16 fields are left null, so a caller that used them would fault rather than read
+// codes as halves), and its scale addresses are made from `plane_rows` - the depth of the buffer this plane lives in,
+// ring, full-history or staging - because the scale region begins after that buffer's whole codes region. A staged
+// row therefore cannot borrow the ring's scale offset, which is the one quantized mistake this could make silently.
+static void b_slot_plane(__half ** read16, __half ** pack16, MuseKvSlot::Q8Plane * q8, void * base, MuseKvKind kind,
+                         long long plane_rows, int kv_dim, int blocks, long long pack_row) {
+    if (kind == MuseKvKind::q8_0) {
+        uint8_t * const b = (uint8_t *) base;
+        const long long scale_stride = (long long) blocks * 2LL;
+        *read16 = nullptr;
+        *pack16 = nullptr;
+        q8->read_codes = b;
+        q8->read_scales = b + plane_rows * (long long) kv_dim;
+        q8->pack_codes = b + pack_row * (long long) kv_dim;
+        q8->pack_scales = b + plane_rows * (long long) kv_dim + pack_row * scale_stride;
+        q8->plane_rows = plane_rows;
+    } else {
+        *read16 = (__half *) base;
+        *pack16 = (__half *) base + pack_row * (long long) kv_dim;
+    }
 }
 
 // The refusal here is the check that a cached step reads what it thinks it reads: the rows a layer HOLDS must be the
@@ -411,11 +682,12 @@ void MuseKvCache::slot(int layer, int pbase, int rows, hipStream_t st, MuseKvSlo
                                      " would write rows " + std::to_string(pbase) + ".." +
                                      std::to_string((int64_t) pbase + rows - 1) + " of capacity " +
                                      std::to_string(capacity));
-        out->k_read = k[(size_t) layer];
-        out->v_read = v[(size_t) layer];
-        out->k_pack = k[(size_t) layer] + (int64_t) pbase * kv_dim;
-        out->v_pack = v[(size_t) layer] + (int64_t) pbase * kv_dim;
+        b_slot_plane(&out->k_read, &out->k_pack, &out->k8, k[(size_t) layer], kinds.k, capacity, kv_dim, q8_blocks,
+                     pbase);
+        b_slot_plane(&out->v_read, &out->v_pack, &out->v8, v[(size_t) layer], kinds.v, capacity, kv_dim, q8_blocks,
+                     pbase);
         out->pbase_attn = pbase;
+        out->read_rows = pbase + rows;   // what Gemm::attn is about to read: key 0 through key pbase + rows - 1
         return;
     }
     // Bounded route. Admission first, before anything is staged or written: a batch larger than this cache's
@@ -434,12 +706,15 @@ void MuseKvCache::slot(int layer, int pbase, int rows, hipStream_t st, MuseKvSlo
                                  std::to_string(seq_bound) + (swa[(size_t) layer] ? " (bounded windowed layer)" :
                                                                                        " (full-history layer)"));
     if (!swa[(size_t) layer]) {
-        // Full-attention (NoPE) layer: full history, exactly the control route's geometry at the run's bound.
-        out->k_read = k[(size_t) layer];
-        out->v_read = v[(size_t) layer];
-        out->k_pack = k[(size_t) layer] + (int64_t) pbase * kv_dim;
-        out->v_pack = v[(size_t) layer] + (int64_t) pbase * kv_dim;
+        // Full-attention (NoPE) layer: full history, exactly the control route's geometry at the run's bound. A
+        // quantized plane of this class is the case the read-decode scratch is sized for: every retained row is
+        // readable, so its decode depth is the run's own bound, not the window.
+        b_slot_plane(&out->k_read, &out->k_pack, &out->k8, k[(size_t) layer], kinds.k, capacity, kv_dim, q8_blocks,
+                     pbase);
+        b_slot_plane(&out->v_read, &out->v_pack, &out->v8, v[(size_t) layer], kinds.v, capacity, kv_dim, q8_blocks,
+                     pbase);
         out->pbase_attn = pbase;
+        out->read_rows = pbase + rows;
         in_flight[(size_t) layer] = 1;
         in_flight_rows[(size_t) layer] = rows;
         return;
@@ -456,11 +731,12 @@ void MuseKvCache::slot(int layer, int pbase, int rows, hipStream_t st, MuseKvSlo
     // route would show; the softmax reduction's bounds differ, which is why the claim stops at identities.
     const int prefix_vis = pbase < window_rows - 1 ? pbase : window_rows - 1;
     if ((int64_t) pbase + (int64_t) rows <= (int64_t) ring_rows) {
-        out->k_read = k[(size_t) layer];
-        out->v_read = v[(size_t) layer];
-        out->k_pack = k[(size_t) layer] + (int64_t) pbase * kv_dim;
-        out->v_pack = v[(size_t) layer] + (int64_t) pbase * kv_dim;
+        b_slot_plane(&out->k_read, &out->k_pack, &out->k8, k[(size_t) layer], kinds.k, ring_rows, kv_dim, q8_blocks,
+                     pbase);
+        b_slot_plane(&out->v_read, &out->v_pack, &out->v8, v[(size_t) layer], kinds.v, ring_rows, kv_dim, q8_blocks,
+                     pbase);
         out->pbase_attn = pbase;
+        out->read_rows = pbase + rows;
         in_flight[(size_t) layer] = 1;
         in_flight_rows[(size_t) layer] = rows;
         return;
@@ -474,28 +750,29 @@ void MuseKvCache::slot(int layer, int pbase, int rows, hipStream_t st, MuseKvSlo
                                  "-row batch; block " + std::to_string(layer) + " cannot stage over a live batch - "
                                  "advance() or reset() must settle it first");
     try {
-        const int64_t row_bytes = (int64_t) kv_dim * (int64_t) sizeof(__half);
         const int64_t first = (int64_t) pbase - prefix_vis;   // absolute position of staging's first old row
         for (int which = 0; which < 2; ++which) {
-            __half * ring = which ? v[(size_t) layer] : k[(size_t) layer];
-            __half * ws = which ? ws_v : ws_k;
+            const bool is_v = which != 0;
+            uint8_t * const ring = (uint8_t *) (is_v ? v[(size_t) layer] : k[(size_t) layer]);
+            uint8_t * const ws = (uint8_t *) (is_v ? ws_v : ws_k);
+            const MuseKvKind kind = is_v ? kinds.v : kinds.k;
             int64_t done = 0;   // staging rows filled so far; the ring source wraps, the staging destination does not
             while (done < prefix_vis) {
                 const int64_t src = (first + done) % ring_rows;   // the absolute positions are contiguous...
                 const int64_t run = std::min<int64_t>(prefix_vis - done, ring_rows - src);   // ...the rows may not be
-                b_ck(hipMemcpyAsync(ws + done * kv_dim, ring + src * kv_dim, (size_t) run * row_bytes,
-                                    hipMemcpyDeviceToDevice, st),
-                     "bounded KV window staging copy");
+                // One call, either plane: an f16 row range is one copy exactly as it always was, and a `q8_0` range
+                // is its codes run plus its scales run, each at its own row stride and its own scale-region base.
+                b_plane_copy(ws, ws_rows, ring, ring_rows, kind, kv_dim, done, src, run, st,
+                             "bounded KV window staging copy");
                 done += run;
             }
         }
         if (prefix_vis + rows > stage_rows_peak) stage_rows_peak = prefix_vis + rows;
         if (rows > stage_batch_peak) stage_batch_peak = rows;
-        out->k_read = ws_k;
-        out->v_read = ws_v;
-        out->k_pack = ws_k + (int64_t) prefix_vis * kv_dim;
-        out->v_pack = ws_v + (int64_t) prefix_vis * kv_dim;
+        b_slot_plane(&out->k_read, &out->k_pack, &out->k8, ws_k, kinds.k, ws_rows, kv_dim, q8_blocks, prefix_vis);
+        b_slot_plane(&out->v_read, &out->v_pack, &out->v8, ws_v, kinds.v, ws_rows, kv_dim, q8_blocks, prefix_vis);
         out->pbase_attn = prefix_vis;
+        out->read_rows = prefix_vis + rows;
         in_flight[(size_t) layer] = 1;
         in_flight_rows[(size_t) layer] = rows;
         ws_owner = layer;             // staging belongs to this batch until advance() or reset() settles it
@@ -505,6 +782,145 @@ void MuseKvCache::slot(int layer, int pbase, int rows, hipStream_t st, MuseKvSlo
                ", rows " + std::to_string(rows) + "): " + e.what());
         throw;
     }
+}
+
+// BL-116: write one batch's K and V rows into planes of the two selected types, then serve the f16 rows the block's
+// attention call reads. The f16/f16 route never reaches either function - the block keeps its own accepted
+// `k_b_kv_pack` launch and reads the rings in place - so the accepted route's launches are untouched.
+//
+// The protocol is the accepted codec's, and its ORDER is the requirement: BOTH planes' every source row is validated
+// BEFORE either plane is written, and the verdict is read back from the device before a write is launched. One
+// rejected row means neither plane is written, the cache is poisoned, `filled` has not moved, and only reset() makes
+// the cache askable again. A row is rejected when
+//   - an f16 plane would have to hold a non-finite value, or a finite f32 whose f16 image is inf/nan, or
+//   - a q8_0 plane would have to hold a 32-value block whose non-zero amax produces an inf/nan scale or rounds to a
+//     zero scale, or whose scaled values are not finite (which is what a non-finite input looks like after scaling).
+void MuseKvCache::pack_planes(const MuseKvSlot & sl, const float * k_src, const float * v_src, int rows,
+                              hipStream_t st) {
+    if (!bounded || rows <= 0)
+        throw std::runtime_error(std::string(muse_blk_gap_kv_pack) +
+                                 ": a quantized pack needs the bounded cache and at least one row");
+    // Finding 1 (r1 verdict): the per-batch reject status word `pack_flag` exists only on a cache with a quantized
+    // plane, because the accepted f16 route has never had one - production converts an f16 batch with `k_b_kv_pack`
+    // in the block itself, and that path is untouched by this increment. Zeroing a flag this cache never allocated
+    // would fail on a null destination, and skipping the validation to avoid that would be the silent skip this
+    // ticket forbids, so an f16/f16 cache is refused here by name instead.
+    if (!quantized())
+        throw std::runtime_error(std::string(muse_blk_gap_kv_route) + " (this cache's planes are K=" +
+                                 muse_kv_kind_name(kinds.k) + " V=" + muse_kv_kind_name(kinds.v) + ")");
+    // A poisoned cache writes nothing more (the same rule `slot` and `advance` enforce): rows it can no longer vouch
+    // for must not gain a new batch, whose bytes could then not be told apart from the half-batch that poisoned it.
+    if (poisoned)
+        throw std::runtime_error(std::string(muse_blk_gap_cache_poison) + " (a pack asked it to write " +
+                                 std::to_string(rows) + " more rows; reason: " + poison_reason + ")");
+    bool is_full_history = false;
+    for (int l = 0; l < layers; ++l) {
+        if (!swa[(size_t) l] &&
+            ((sl.k_read && sl.k_read == k[(size_t) l]) ||
+             (sl.k8.read_codes && sl.k8.read_codes == (const uint8_t *) k[(size_t) l]))) {
+            is_full_history = true;
+            break;
+        }
+    }
+    if (!is_full_history && rows > admit_rows)
+        throw std::runtime_error(std::string(muse_blk_gap_kv_pack) + ": a batch of " + std::to_string(rows) +
+                                 " rows exceeds this cache's admission of " + std::to_string(admit_rows) +
+                                 ", so its staging tail cannot hold it; nothing was written");
+    try {
+        int flag = 0;
+        b_ck(hipMemsetAsync(pack_flag, 0, sizeof(int), st), "zero KV pack flag");
+        for (int which = 0; which < 2; ++which) {
+            const bool is_v = which != 0;
+            const float * src = is_v ? v_src : k_src;
+            const MuseKvKind kind = is_v ? kinds.v : kinds.k;
+            if (kind == MuseKvKind::q8_0)
+                k_b_kv_val_q8<<<(unsigned) rows, 256, 0, st>>>(src, kv_dim, pack_flag, (int64_t) rows);
+            else
+                k_b_kv_val_f16<<<(unsigned) rows, 256, 0, st>>>(src, kv_dim, pack_flag, (int64_t) rows);
+            b_ck(hipGetLastError(), (std::string("validate KV ") + (is_v ? "V" : "K") + " rows").c_str());
+        }
+        b_ck(hipStreamSynchronize(st), "read KV pack validation result");
+        b_ck(hipMemcpy(&flag, pack_flag, sizeof(int), hipMemcpyDeviceToHost), "read KV pack validation result");
+        if (flag || test_fault_pack == 1) {
+            poison("a row of this batch is not representable in the selected KV plane types"
+                   " (rejected by the pre-write validation of both planes)" +
+                   std::string(test_fault_pack == 1 ? " [injected]" : ""));
+            throw std::runtime_error(std::string(muse_blk_gap_kv_pack) + " (reason: " + poison_reason + ")");
+        }
+        // Nothing was rejected: write both planes. An f16 plane gets exactly the conversion the accepted pack kernel
+        // performed; a q8_0 plane gets codes then scales at the addresses the slot decided for it.
+        for (int which = 0; which < 2; ++which) {
+            const bool is_v = which != 0;
+            const float * src = is_v ? v_src : k_src;
+            const MuseKvKind kind = is_v ? kinds.v : kinds.k;
+            if (kind == MuseKvKind::q8_0) {
+                const MuseKvSlot::Q8Plane & q8 = is_v ? sl.v8 : sl.k8;
+                if (!q8.pack_codes || !q8.pack_scales)
+                    throw std::runtime_error(std::string(muse_blk_gap_kv_pack) + ": the slot handed no q8_0 pack"
+                                             " address for its " + (is_v ? "V" : "K") + " plane; nothing was written");
+                k_b_kv_pack_q8<<<(unsigned) rows, 256, 0, st>>>(src, q8.pack_codes, q8.pack_scales, kv_dim, q8_blocks,
+                                                                (int64_t) rows);
+            } else {
+                __half * dst = is_v ? sl.v_pack : sl.k_pack;
+                if (!dst)
+                    throw std::runtime_error(std::string(muse_blk_gap_kv_pack) + ": the slot handed no f16 pack"
+                                             " address for its " + (is_v ? "V" : "K") + " plane; nothing was written");
+                const int64_t n = (int64_t) rows * (int64_t) kv_dim;
+                k_b_kv_pack_f16<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(src, dst, n);
+            }
+            b_ck(hipGetLastError(), (std::string("write KV ") + (is_v ? "V" : "K") + " plane").c_str());
+            if (test_fault_pack == 2 && !is_v) {   // the K plane landed; pretend the V write never completed
+                poison("injected pack fault after the K plane wrote and before the V plane completed");
+                throw std::runtime_error(std::string(muse_blk_gap_kv_pack) + " (reason: " + poison_reason + ")");
+            }
+        }
+        b_ck(hipStreamSynchronize(st), "complete KV plane writes");
+    } catch (...) {
+        if (!poisoned) poison("a KV plane write failed while committing this batch");
+        throw;
+    }
+}
+
+// Serve the f16 rows attention reads. A plane that is already f16 is returned in place - no copy, no scratch - and a
+// `q8_0` plane is decoded into this cache's bounded scratch, for exactly the `read_rows` rows the slot said the
+// attention call will index. `read_rows` is at most `decode_rows` by construction (`decode_rows` is the deeper of the
+// geometry's two read depths, the run bound and the staging depth); the check below is what turns that from a claim
+// into a refusal, so the scratch can never be read past.
+void MuseKvCache::decode_planes(const MuseKvSlot & sl, hipStream_t st, __half ** k_out, __half ** v_out) {
+    // The read side of the same rule: a poisoned cache hands out no rows, because a row it cannot vouch for is worse
+    // than a refusal - attention would score against it as if it were retained history.
+    if (poisoned)
+        throw std::runtime_error(std::string(muse_blk_gap_cache_poison) + " (a read asked it for " +
+                                 std::to_string(sl.read_rows) + " rows; reason: " + poison_reason + ")");
+    *k_out = sl.k_read;
+    *v_out = sl.v_read;
+    // An f16 plane is served from where it lies, and that is all this call does for a cache with no quantized plane.
+    // Unlike pack_planes this needs no per-batch status word - it queues no write and mutates nothing - so keeping it
+    // working for the f16 route costs nothing and lets one read-side rule cover both plane types.
+    if (!quantized()) return;
+    if (sl.read_rows <= 0)
+        throw std::runtime_error(std::string(muse_blk_gap_kv_pack) + ": a quantized read asked for " +
+                                 std::to_string(sl.read_rows) + " rows");
+    if ((long long) sl.read_rows > decode_rows)
+        throw std::runtime_error(std::string(muse_blk_gap_kv_pack) + ": a quantized read asked for " +
+                                 std::to_string(sl.read_rows) + " rows, past this cache's decode scratch depth of " +
+                                 std::to_string(decode_rows) + "; the run is refused rather than read past a buffer");
+    for (int which = 0; which < 2; ++which) {
+        const bool is_v = which != 0;
+        const MuseKvKind kind = is_v ? kinds.v : kinds.k;
+        if (kind != MuseKvKind::q8_0) continue;
+        const MuseKvSlot::Q8Plane & q8 = is_v ? sl.v8 : sl.k8;
+        __half * dst = is_v ? dq_v : dq_k;
+        if (!q8.read_codes || !q8.read_scales || !dst)
+            throw std::runtime_error(std::string(muse_blk_gap_kv_pack) + ": a quantized read has no plane or no"
+                                     " scratch for its " + (is_v ? "V" : "K") + " plane");
+        if (sl.read_rows > decode_peak_rows) decode_peak_rows = sl.read_rows;
+        dim3 grid((unsigned) q8_blocks, (unsigned) sl.read_rows);
+        k_b_kv_decode_q8<<<grid, 256, 0, st>>>(q8.read_codes, q8.read_scales, dst, kv_dim, q8_blocks);
+        b_ck(hipGetLastError(), (std::string("decode KV ") + (is_v ? "V" : "K") + " plane").c_str());
+        if (is_v) *v_out = dst; else *k_out = dst;
+    }
+    b_ck(hipStreamSynchronize(st), "complete KV read decode");
 }
 
 void MuseKvCache::advance(int layer, int rows, hipStream_t st) {
@@ -542,22 +958,27 @@ void MuseKvCache::advance(int layer, int rows, hipStream_t st) {
         const int pbase = filled[(size_t) layer];
         try {
             const int prefix_vis = pbase < window_rows - 1 ? pbase : window_rows - 1;
-            const int64_t row_bytes = (int64_t) kv_dim * (int64_t) sizeof(__half);
             for (int which = 0; which < 2; ++which) {
                 if (bounded && test_fault_commit == 2 && which == 1) {
                     poison("injected commit fault after the K rows committed, before V, at advance(layer " +
                            std::to_string(layer) + ", rows " + std::to_string(rows) + ")");
                     throw std::runtime_error(std::string(muse_blk_gap_cache_poison) + " (reason: " + poison_reason + ")");
                 }
-                __half * ring = which ? v[(size_t) layer] : k[(size_t) layer];
-                const __half * src = (which ? ws_v : ws_k) + (int64_t) prefix_vis * kv_dim;
+                const bool is_v = which != 0;
+                uint8_t * const ring = (uint8_t *) (is_v ? v[(size_t) layer] : k[(size_t) layer]);
+                uint8_t * const src = (uint8_t *) (is_v ? ws_v : ws_k);
+                const MuseKvKind kind = is_v ? kinds.v : kinds.k;
                 int64_t done = 0;   // the destination wraps; the source (staging tail) is contiguous
                 while (done < rows) {
                     const int64_t dst = ((int64_t) pbase + done) % ring_rows;
                     const int64_t run = std::min<int64_t>(rows - done, ring_rows - dst);
-                    b_ck(hipMemcpyAsync(ring + dst * kv_dim, src + done * kv_dim, (size_t) run * row_bytes,
-                                        hipMemcpyDeviceToDevice, st),
-                         "bounded KV ring completion copy");
+                    // The same plane-copy rule as the staging copy on the way in: this is where a quantized batch's
+                    // codes AND its scales move from staging's tail into the ring, at the RING's scale base rather
+                    // than staging's. A row that moved one region without the other would be a fresh code against a
+                    // stale scale - the two regions of a plane move together or the commit does not happen, and any
+                    // fault below poisons before `filled` moves, so no reader can see the half.
+                    b_plane_copy(ring, ring_rows, src, ws_rows, kind, kv_dim, dst, prefix_vis + done, run, st,
+                                 "bounded KV ring completion copy");
                     done += run;
                 }
             }
@@ -592,15 +1013,21 @@ void MuseKvCache::reset(hipStream_t st) {
     try {
         for (int l = 0; l < layers; ++l) {
             const int rows = bounded && swa[(size_t) l] ? ring_rows : capacity;
-            const size_t bytes = (size_t) rows * (size_t) kv_dim * sizeof(__half);
-            b_ck(hipMemsetAsync(k[(size_t) l], 0, bytes, st), "reset KV cache K");
-            b_ck(hipMemsetAsync(v[(size_t) l], 0, bytes, st), "reset KV cache V");
+            b_ck(hipMemsetAsync(k[(size_t) l], 0, b_plane_bytes(rows, k_row_bytes), st), "reset KV cache K");
+            b_ck(hipMemsetAsync(v[(size_t) l], 0, b_plane_bytes(rows, v_row_bytes), st), "reset KV cache V");
         }
         if (bounded && ws_k) {
-            const size_t bytes = (size_t) ws_rows * (size_t) kv_dim * sizeof(__half);
-            b_ck(hipMemsetAsync(ws_k, 0, bytes, st), "reset KV staging K");
-            b_ck(hipMemsetAsync(ws_v, 0, bytes, st), "reset KV staging V");
+            b_ck(hipMemsetAsync(ws_k, 0, b_plane_bytes(ws_rows, k_row_bytes), st), "reset KV staging K");
+            b_ck(hipMemsetAsync(ws_v, 0, b_plane_bytes(ws_rows, v_row_bytes), st), "reset KV staging V");
         }
+        // The quantized route's read scratch is zeroed with the rest of it: what a fresh sequence reads out of a row
+        // it has not written yet must be zero there too, exactly as in the rings, and reset() is the only exit that
+        // makes a cache askable again.
+        if (dq_k) b_ck(hipMemsetAsync(dq_k, 0, b_plane_bytes(decode_rows, (long long) kv_dim * 2LL), st),
+                       "reset KV q8 read scratch K");
+        if (dq_v) b_ck(hipMemsetAsync(dq_v, 0, b_plane_bytes(decode_rows, (long long) kv_dim * 2LL), st),
+                       "reset KV q8 read scratch V");
+        if (pack_flag) b_ck(hipMemsetAsync(pack_flag, 0, sizeof(int), st), "reset KV pack flag");
         // r3 verdict, point 2: a clear that was only QUEUED has not cleared anything. The zeroing COMPLETES
         // before any host state is relaxed; if the sync fails, the catch keeps the cache poisoned and the
         // throw stands, so a reset nobody could prove never silently admits a fresh sequence.
@@ -613,6 +1040,7 @@ void MuseKvCache::reset(hipStream_t st) {
     poisoned = false;   // reset is the only way out: rows, counts, poison, reservations and the floor - together
     poison_reason.clear();
     stage_rows_peak = stage_batch_peak = 0;
+    decode_peak_rows = 0;
     std::fill(in_flight.begin(), in_flight.end(), 0);
     std::fill(in_flight_rows.begin(), in_flight_rows.end(), -1);
     ws_owner = -1;
@@ -660,20 +1088,64 @@ bool MuseKvCache::rewind(int p0, std::string * why_not) {
 }
 
 long long MuseKvCache::bytes() const {
+    // BL-116: `k_row_bytes + v_row_bytes` is the realized cost of one row of BOTH planes, so for the f16 route this
+    // multiplies out to exactly the `2 * kv_dim * sizeof(half)` unit it always used - the same number, from the same
+    // fields the allocation used, rather than a second formula that could disagree with it. A quantized plane's unit
+    // is its codes plus its scales, and the read-decode scratch this cache holds is counted here too, because it IS
+    // device memory this cache holds; the run's note states it separately so a reader can see what is retained and
+    // what is read scratch.
+    const long long unit = k_row_bytes + v_row_bytes;
     if (!bounded)
-        return (long long) layers * 2LL * (long long) capacity * (long long) kv_dim * (long long) sizeof(__half);
+        return (long long) layers * (long long) capacity * unit;
     long long nfull = 0, nswa = 0;
     for (char s : swa) { if (s) ++nswa; else ++nfull; }
-    const long long unit = 2LL * (long long) kv_dim * (long long) sizeof(__half);   // K and V, one row
+    const long long dq = quantized() ? decode_rows * (long long) kv_dim * 2LL *
+                                           ((kinds.k == MuseKvKind::q8_0 ? 1LL : 0LL) +
+                                            (kinds.v == MuseKvKind::q8_0 ? 1LL : 0LL))
+                                      : 0LL;
     return nfull * (long long) capacity * unit + nswa * (long long) ring_rows * unit +
-           (ws_k ? 2LL * (long long) ws_rows * (long long) kv_dim * (long long) sizeof(__half) : 0LL);
+           (ws_k ? (long long) ws_rows * unit : 0LL) + dq;
 }
 
 std::string MuseKvCache::bytes_note() const {
     if (!bounded) return std::string();
     long long nfull = 0, nswa = 0;
     for (char s : swa) { if (s) ++nswa; else ++nfull; }
-    const long long unit = 2LL * (long long) kv_dim * (long long) sizeof(__half);
+    const long long unit = k_row_bytes + v_row_bytes;
+    // For f16/f16 these are the exact numbers - and the exact text - the accepted bounded route reported. A quantized
+    // plane's per-class figure is its own realized cost (codes plus scales), and the two extra fields below name the
+    // types and the read scratch so no reader has to infer that a smaller number means a different layout.
+    std::string extra;
+    if (quantized()) {
+        const long long dq = decode_rows * (long long) kv_dim * 2LL *
+                             ((kinds.k == MuseKvKind::q8_0 ? 1LL : 0LL) + (kinds.v == MuseKvKind::q8_0 ? 1LL : 0LL));
+        // PER PLANE and per class, so "K is q8_0" is a byte figure a reader can check against
+        // `rows * (kv_dim + (kv_dim / 32) * 2)` rather than a claim beside a combined total.
+        const long long rk = nswa * ring_rows * k_row_bytes + nfull * (long long) capacity * k_row_bytes;
+        const long long rv = nswa * ring_rows * v_row_bytes + nfull * (long long) capacity * v_row_bytes;
+        extra = ",kv-plane-types=K-" + std::string(muse_kv_kind_name(kinds.k)) +
+                "-V-" + std::string(muse_kv_kind_name(kinds.v)) +
+                ",kv-row-bytes=K-" + std::to_string(k_row_bytes) + "+V-" + std::to_string(v_row_bytes) +
+                (k_row_bytes != (long long) kv_dim * 2LL
+                     ? "(q8_0 codes-" + std::to_string(kv_dim) + "+scales-" +
+                       std::to_string((long long) kv_dim / 32LL * 2LL) + " per row)"
+                     : "") +
+                (v_row_bytes != (long long) kv_dim * 2LL
+                     ? "(q8_0 codes-" + std::to_string(kv_dim) + "+scales-" +
+                       std::to_string((long long) kv_dim / 32LL * 2LL) + " per row)"
+                     : "") +
+                ",kv-retained-bytes=K-" + std::to_string(rk) + "+V-" + std::to_string(rv) +
+                ",kv-staging-bytes=K-" + std::to_string(ws_rows * k_row_bytes) +
+                "+V-" + std::to_string(ws_rows * v_row_bytes) +
+                ",q8-read-decode-scratch=" + std::to_string(dq) + "B(" + std::to_string(decode_rows) +
+                "-rows-f16-per-quantized-plane,reused-by-every-layer)" +
+                // Finding 2 (r1 verdict): this cache also owns the pack validation word, and the figure above is the
+                // retained + staging + scratch plan. Stating the word separately is the honest option: it is a
+                // per-cache device allocation, not a per-row cost, and folding 4 bytes into `bytes()` would make the
+                // accepted f16 byte figures and this one differ in kind rather than in size.
+                ",q8-pack-validation-word=" + std::to_string(pack_flag ? sizeof(int) : 0) +
+                "B(per-cache-device-allocation,not-in-the-figures-above,within-the-admission-headroom)";
+    }
     return ",bounded-kv=windowed-layers-" + std::to_string(nswa) + "-retained-" + std::to_string(ring_rows) +
            "-rows(" + std::string(ring_rows < window_rows ? "bound-capped-" : "=file-window-") +
            std::to_string(window_rows) + ";fixed-" +
@@ -682,7 +1154,7 @@ std::string MuseKvCache::bytes_note() const {
            "-rows;full-" + std::to_string(nfull * capacity * unit) + "B-growing)" +
            ",transient-staging-2x" + std::to_string(ws_rows) + "-rows(window-" + std::to_string(window_rows) +
            "-1+admit-" + std::to_string(admit_rows) + ";staging-" +
-           std::to_string(2LL * ws_rows * (long long) kv_dim * (long long) sizeof(__half)) + "B)";
+           std::to_string((long long) ws_rows * unit) + "B)" + extra;
 }
 
 std::string MuseKvCache::usage_note(int rows_used) const {
@@ -691,11 +1163,18 @@ std::string MuseKvCache::usage_note(int rows_used) const {
     for (char s : swa) { if (s) ++nswa; else ++nfull; }
     // Allocated vs used per class, and staging allocated vs the worst batch slot() actually staged - the
     // numbers a sizing review needs, reported rather than derived from the formula a second time.
+    // BL-116: the realized plane types and the decode scratch's depth are stated here too, from the fields the cache
+    // was built with. A row that says `K-q8_0` is a row whose KV bytes are codes plus scales; nothing in this note is
+    // a request that was made, only what the run actually has.
     return ",bounded-usage: retained-rows-allocated windowed-" + std::to_string(nswa * ring_rows) +
            "(used-" + std::to_string(rows_used < ring_rows ? rows_used : ring_rows) + " per windowed layer" +
            (rows_used > ring_rows ? ", older evicted" : "") + ") full-" + std::to_string(nfull * capacity) +
            "(used-" + std::to_string(rows_used) + " per full layer), staging-rows-" + std::to_string(ws_rows) +
-           "(peak-batch-" + std::to_string(stage_batch_peak) + ", peak-span-" + std::to_string(stage_rows_peak) + ")";
+           "(peak-batch-" + std::to_string(stage_batch_peak) + ", peak-span-" + std::to_string(stage_rows_peak) + ")" +
+           (quantized() ? std::string(",kv-planes K-") + muse_kv_kind_name(kinds.k) + " V-" +
+                              muse_kv_kind_name(kinds.v) + ",q8-read-rows-peak-" +
+                              std::to_string(decode_peak_rows) + "-of-" + std::to_string(decode_rows)
+                        : std::string());
 }
 
 static std::string bn(int layer, const char * tail) { return "blk." + std::to_string(layer) + "." + tail; }
@@ -1045,6 +1524,10 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     __half * kc_p = nullptr, * vc_p = nullptr, * kc_r = nullptr, * vc_r = nullptr;
     int attn_pbase = bc.pbase;   // what Gemm::attn is handed as its prefix length; the slot may shift it (BL-115)
     DevBuf kc_scratch, vc_scratch;
+    // BL-116: on a quantized cache this batch's rows go through the typed pack (both planes validated before either
+    // is written) and the attention read is served from the per-block f16 decode of the stored codes. `kv_packed` is
+    // what keeps the accepted f16 launch below from also writing this batch - one batch, one writer.
+    bool kv_packed = false;
     if (bc.kv) {
         MuseKvSlot sl;
         bc.kv->slot(bc.layer, bc.pbase, T, st, &sl);
@@ -1053,6 +1536,12 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
         kc_r = sl.k_read;
         vc_r = sl.v_read;
         attn_pbase = sl.pbase_attn;
+        if (bc.kv->quantized()) {
+            bc.kv->pack_planes(sl, k_rope, v.as<float>(), T, st);
+            bc.kv->decode_planes(sl, st, &kc_r, &vc_r);
+            kc_p = vc_p = nullptr;   // no f16 pack destination exists on this route; see the guard below
+            kv_packed = true;
+        }
     } else {
         kc_scratch.alloc((size_t) T * KVD * 2);
         vc_scratch.alloc((size_t) T * KVD * 2);
@@ -1063,7 +1552,10 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
         kc_r = kc_p;
         vc_r = vc_p;
     }
-    {
+    if (!kv_packed) {
+        if (!kc_p || !vc_p)
+            throw std::runtime_error(std::string(muse_blk_gap_kv_pack) + ": the cache handed no f16 pack address for"
+                                     " a route that is not quantized");
         const int64_t n = (int64_t) T * KVD;
         k_b_kv_pack<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(k_rope, v.as<float>(), kc_p, vc_p, n);
         b_launch_sync(st, "kv pack launch");
@@ -1096,7 +1588,11 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     rep->stage(muse_blk_stage_name(bc, "attn_gated"), "ATTENTION", bc.layer, { HD, (int64_t) T * NH, 1, 1 },
                (rope_on ? b_in(bc, "Qcur_rope") + "," + b_in(bc, "Kcur_rope") + ",Vcur" : b_in(bc, "Qcur_normed") + "," + b_in(bc, "Kcur_normed") + ",Vcur") +
                    ",gate,op-label-is-local-diagnostic=yes,realised=two-rocblas-gemms+k_attn_softmax+k_attn_gate"
-                   "(gemm.hip:1493-1523),kv_dtype=f16,scale=1/sqrt(head_dim),"
+                   "(gemm.hip:1493-1523),kv_dtype=" +
+                   // BL-116: the RETAINED types, from the cache that was built, not from what was asked. Both planes
+                   // f16 - every route before BL-116 - still writes exactly `kv_dtype=f16`, so those rows do not move.
+                   (bc.kv ? bc.kv->plane_note() : std::string("f16")) +
+                   ",scale=1/sqrt(head_dim),"
                    "gate=sigmoid-fused-before-output-projection,covers-reference-nodes=attn_out+attn_gate_sig+"
                    "attn_gated," +
                    mask_fact + ",rope_applied=" + (rope_on ? "yes" : "no"),

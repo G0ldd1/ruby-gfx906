@@ -93,6 +93,31 @@ struct MuseKvSlot {
     // base and the read buffer come from one decision instead of two - the same mistake MuseKvSlot exists to
     // prevent, one argument earlier.
     int pbase_attn = 0;
+
+    // BL-116: how many rows of the read buffer the attention call is about to read: rows [0, read_rows) of
+    // `k_read`/`v_read`, which is `pbase_attn + rows` - `Gemm::attn` indexes keys from key 0 and is handed
+    // `pbase + nt` keys, so this is its own extent, stated once by the same call that chose the read buffer.
+    // A quantized read decode is asked for exactly this many rows; no caller counts the rows a second time.
+    int read_rows = 0;
+
+    // BL-116: how one quantized (`q8_0`) plane is addressed for this batch. Every field is null or zero when that
+    // plane is f16, which is every route BL-115 ran, so an f16 slot is byte-for-byte the slot it always was.
+    //
+    // A q8_0 plane is TWO regions of one allocation, exactly as the accepted codec lays it out: the codes of all
+    // `plane_rows` rows (one i8 per value, row stride `kv_dim`), then that plane's whole scale region (one f16 per
+    // 32-value block, row stride `kv_dim / 32`). The scale region's start therefore depends on how many rows the
+    // PLANE holds - the ring's depth or the staging depth - which is why the slot carries `plane_rows` and why a
+    // staged row cannot borrow a scale offset from the ring it came from.
+    struct Q8Plane {
+        uint8_t * read_codes = nullptr, * read_scales = nullptr;   // row 0 of the buffer attention reads
+        uint8_t * pack_codes = nullptr, * pack_scales = nullptr;   // this batch's first row
+        long long plane_rows = 0;                                  // rows whose codes precede the scale region
+    };
+    Q8Plane k8, v8;
+    // The f16 addresses above (`k_read`/`v_read`/`k_pack`/`v_pack`) are null for a plane that is `q8_0`: that plane
+    // has no f16 rows to point at, and a stale half-pointer into its codes would be exactly the silent misread
+    // this struct was introduced to prevent. `Gemm::attn` is still handed f16 rows - the cache decodes the
+    // `q8_0` plane's [0, read_rows) into its own bounded scratch (see MuseKvCache::decode_planes).
 };
 
 struct MuseKvCache {
@@ -124,6 +149,46 @@ struct MuseKvCache {
     std::vector<char> swa;   // per layer: 1 = ring of `ring_rows`, 0 = full history of `capacity` rows
     __half * ws_k = nullptr, * ws_v = nullptr;   // one shared staging buffer, K and V
 
+    // BL-116: what the retained planes ACTUALLY hold, as opposed to what was asked for. `kinds` is f16/f16 on every
+    // route BL-115 ran, and then every byte rule below is the byte rule BL-115 ran: a row of each plane costs
+    // `kv_dim * 2`, staging is charged for both planes together, no decode scratch exists, and no `q8_0` code path
+    // is reachable. `k_row_bytes` / `v_row_bytes` are the realized per-row cost of one plane (for f16 exactly
+    // `kv_dim * 2`) and are the ONLY place a row's byte cost is computed in this file - the ring allocation, the
+    // staging allocation, the wrap copies and the notes all read them, so a plane cannot be sized one way and copied
+    // another. The pointers `k`, `v`, `ws_k`, `ws_v` stay the raw device addresses of the planes; for a `q8_0` plane
+    // those bytes are codes-then-scales, and only the addressing above interprets them.
+    //
+    // `dq_k` / `dq_v` are the quantized route's READ path, and they are the whole reason it is honest about its
+    // cost: `Gemm::attn` is two rocBLAS GEMMs over f16 rows and nothing here changes that kernel, so a stored
+    // `q8_0` row is decoded into f16 for the rows THIS block reads ([0, read_rows)) and freed back into the same
+    // scratch for the next block. The scratch is therefore bounded by the deepest read any layer of this run can ask
+    // for - `decode_rows` = max(`capacity`, `ws_rows`) - NOT by `layers x capacity`, and it holds no row between
+    // blocks: the retained KV stays quantized, and the read cost is one kernel per quantized plane per block,
+    // reported as its own term instead of being folded into another number.
+    MuseKvPlanes kinds;
+    long long k_row_bytes = 0, v_row_bytes = 0;
+    int q8_blocks = 0;        // kv_dim / 32 once a `q8_0` plane exists; 0 while both planes are f16
+    long long decode_rows = 0;   // 0 unless a plane is `q8_0`; then the scratch's row depth
+    int decode_peak_rows = 0;    // the deepest read a batch of this run actually asked the scratch for
+    __half * dq_k = nullptr, * dq_v = nullptr;
+    int * pack_flag = nullptr;   // the pack's reject flag, device-resident, owned by THIS cache: a rejection verdict
+                                 // is never read out of a buffer another cache could also be writing
+    bool quantized() const { return kinds.quantized(); }
+
+    // Pack this batch's K and V rows into the planes at the slot's pack addresses, then serve the f16 rows the
+    // attention call reads. BOTH are only reachable on the quantized route; the f16 route keeps its own accepted
+    // single `k_b_kv_pack` launch, byte for byte.
+    //
+    // The order is the accepted codec's protocol, and it is the whole failure story: every source row of BOTH
+    // planes is validated FIRST (f16 plane: no non-finite value, no value whose f16 image is inf or nan; q8 plane:
+    // per 32-value block, a non-zero amax must produce a finite non-zero scale, and every scaled value must be
+    // finite), and if any row is rejected NEITHER plane is written. A rejection, a failed launch or a failed
+    // completion POISONS the cache - the rows this batch would have written are uncommitted, `filled` has not moved,
+    // and nothing may read or write this cache until reset() zeroes it. That is "both planes protected, or the cache
+    // poisoned until reset", enforced rather than promised: a run cannot read a half-batched pair of planes.
+    void pack_planes(const MuseKvSlot & sl, const float * k_src, const float * v_src, int rows, hipStream_t st);
+    void decode_planes(const MuseKvSlot & sl, hipStream_t st, __half ** k_out, __half ** v_out);
+
     // Staging is ONE buffer shared by every windowed layer, so a staged batch that is still in flight makes
     // the buffer belong to that batch until it settles. r2 left that pairing to convention (r2 verdict F2);
     // r3 enforces it: slot() reserves staging (ws_owner = layer, ws_staged_rows = rows) whenever it stages,
@@ -153,6 +218,12 @@ struct MuseKvCache {
     // commit, where the fixture can read a ring whose K half moved and V half did not. Both poison and throw;
     // production leaves 0.
     int test_fault_commit = 0;
+
+    // The pack-half of that seam, same discipline (used only by g9-kvq8test, production leaves 0): 1 = as if the
+    // V-plane write failed after the K-plane write COMPLETED - the real partial pair, where the fixture can read a
+    // plane whose K landed and whose V did not, and must find the cache poisoned, `filled` unmoved and no read
+    // served until reset().
+    int test_fault_pack = 0;
 
     // Staging peaks, host-side counters: the largest prefix+batch row span one slot() staged and the largest
     // single batch it staged, so a run report can state staging used against staging allocated.
@@ -219,7 +290,19 @@ struct MuseKvCache {
     // `is_swa` is the file's own per-block pattern. `admit` is a REQUEST: the effective
     // admission stored in `admit_rows` is min(admit, ring_rows) - clamped here by the same formula the route's
     // estimator uses, so one number derived from the actual bounds governs admission and staging everywhere.
-    void init_bounded(int n_layers, int cap_rows, int kvd, const std::vector<bool> & is_swa, int window, int admit);
+    //
+    // BL-116 adds the plane types, and changes only the BYTE cost of a row, never a row count: every rule above is
+    // stated in rows, and rows are what the wrap, the retained floor, the rewind legality and the `filled == pbase`
+    // continuation check all turn on, so a `q8_0` run and an f16 run of one geometry have identical row identities
+    // (g9-kvq8test proves that by walking both). What a quantized plane changes: its retained and staging cost is
+    // `rows * (kv_dim + (kv_dim / 32) * 2)` instead of `rows * kv_dim * 2`; its zero-fill still reads as zeros, because
+    // zero codes against a zero scale decode to exactly zero; the checked preallocation arithmetic also charges the
+    // read-decode scratch the quantized read needs (`2 * decode_rows * kv_dim * 2` bytes, or one plane's worth when
+    // only one plane is quantized), and refuses naming required-vs-free before the first hipMalloc exactly as before.
+    // A `q8_0` ask at a `kv_dim` that is not a whole number of 32-value blocks is a named refusal here too, so a
+    // caller that skipped the route's earlier check still cannot get a rounded row.
+    void init_bounded(int n_layers, int cap_rows, int kvd, const std::vector<bool> & is_swa, int window, int admit,
+                      const MuseKvPlanes & kv = MuseKvPlanes{});
 
     void release();
     // Fill in where this batch writes and where attention reads, after checking that the layer holds exactly `pbase`
@@ -290,6 +373,14 @@ struct MuseKvCache {
     // run's final per-layer count is `rows_used` for a uniform walk), and staging allocated against the batch
     // and span peaks slot() recorded. Empty on the full-history route.
     std::string usage_note(int rows_used) const;
+    // BL-116: the RETAINED element types this cache was actually built with, as one fact for a diagnostic row: `f16`
+    // while both planes are f16 (the text every accepted route wrote, unchanged), and `K-<type>+V-<type>` plus where
+    // the attention read came from when either plane is `q8_0`. Reported, never inferred from a request.
+    std::string plane_note() const {
+        if (!quantized()) return "f16";
+        return std::string("K-") + muse_kv_kind_name(kinds.k) + "+V-" + muse_kv_kind_name(kinds.v) +
+               ",attention-read=per-block-f16-decode-of-quantized-planes";
+    }
 };
 
 // Everything the block needs that does not change between its stages. `layer` is the only thing that
@@ -454,6 +545,9 @@ const char * const muse_blk_gap_cache_cap  = "muse-block: this batch would write
 const char * const muse_blk_gap_cache_init = "muse-block: the KV cache was used before it was initialised with a layer count, a capacity and a kv width";
 const char * const muse_blk_gap_cache_poison = "muse-block: this KV cache is POISONED after a failed device operation - its retained rows can no longer be trusted, so it reads and writes nothing more; reset() clears it for a NEW sequence from position 0, and a mid-sequence resume is refused because rows a windowed layer evicted are gone";
 const char * const muse_blk_gap_cache_room = "muse-block: the bounded KV cache's checked preallocation arithmetic says this geometry does not fit the device's free memory; the run is refused before any allocation so no partial cache is left standing";
+const char * const muse_blk_gap_cache_kind = "muse-block: a retained KV plane of the type this run asked for cannot be laid out at this kv width, or is not a pairing this runtime serves; the cache is refused before any allocation rather than served as some other type";
+const char * const muse_blk_gap_kv_pack = "muse-block: a row this batch would have written to its quantized KV planes is not representable in them, or a plane write did not complete; neither plane's rows are published, the cache is POISONED, and only reset() makes it usable again";
+const char * const muse_blk_gap_kv_route = "muse-block: this cache holds no quantized KV plane, so its f16 rows are written by the accepted conversion kernel the block launches; the typed pack entry point serves a cache with at least one quantized plane, because that is the route whose per-batch reject status word it allocates, and it refuses rather than write f16 rows through a path with no validation word to read";
 const char * const muse_blk_gap_cache_pair = "muse-block: slot() and advance() did not pair on the bounded route - one batch per layer at a time, advancing exactly the rows slot() handed out; an unpaired or mismatched call means two writers may target the same rows, so the cache poisons rather than publishes";
 const char * const muse_blk_gap_matrix     = "muse-block: this matrix has no decode and prefill kernel in this engine";
 const char * const muse_blk_gap_tensor     = "muse-block: the model file does not carry this tensor";

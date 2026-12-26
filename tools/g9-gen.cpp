@@ -76,11 +76,14 @@ struct MuseRequest {
     std::string missing_value;   // an option that names a value with none left in argv
     std::string count_error;     // -n's value: not a plain integer, or outside this path's bound
     std::string ctx_error;       // CTX-2: --ctx's value: not a whole positive decimal, or past int range
+    std::string kv_error;        // BL-116: --muse-kv's value: not a plane type this runtime serves, or given twice
+    g9::MuseKvPlanes kv;         // the selection this run carries; absent --muse-kv leaves it f16/f16
 };
 
 static bool muse_takes_value(const std::string & a) {
     static const char * const v[] = {"-p", "-f", "-n", "--mtp", "--mtp-gap", "--draft-vocab", "--depth", "--pp", "--kv",
-                                     "--mtp-file", "--dflash", "--ctx", "--image", "--mmproj", "--batch", "--temp",
+                                     "--mtp-file", "--dflash", "--ctx", "--muse-kv", "--image", "--mmproj", "--batch",
+                                     "--temp",
                                      "--top-k", "--top-p", "--min-p", "--seed"};
     for (const char * const x : v) if (a == x) return true;
     return false;
@@ -102,8 +105,9 @@ static bool muse_refuses(const std::string & a) {
 
 static MuseRequest muse_scan(int argc, char ** argv) {
     MuseRequest m;
-    std::string last_n, last_ctx;
+    std::string last_n, last_ctx, last_kv;
     int ctx_seen = 0;   // CTX-6: every --ctx occurrence is counted; the parser below would stoi every one
+    int kv_seen = 0;    // BL-116: same rule for --muse-kv - two selections is a selection nobody agreed on
     bool n_given = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -112,11 +116,31 @@ static MuseRequest muse_scan(int argc, char ** argv) {
         if (!muse_takes_value(a)) continue;   // a flag: the next token is another option, as the parser below sees it
         if (i + 1 >= argc) {
             if (m.missing_value.empty()) m.missing_value = a;
+            // BL-116: reported here too, whatever the Muse path was asked for, so a dangling --muse-kv is a named
+            // refusal on its own and never reaches a parser that would read past the end of argv for its value.
+            if (a == "--muse-kv" && m.kv_error.empty())
+                m.kv_error = "--muse-kv names a value and the arguments end there";
             break;   // argv ended on an option that asked for a value: there is nothing left to walk
         }
         const std::string val = argv[++i];
         if (a == "-n") { last_n = val; n_given = true; }
         if (a == "--ctx") { ++ctx_seen; last_ctx = val; }   // captured as text; validated below iff the Muse path was asked for
+        if (a == "--muse-kv") { ++kv_seen; last_kv = val; } // BL-116: captured as TEXT; the parse below is the only one
+    }
+    // BL-116: the retained planes' element types, read from the TEXT of --muse-kv before the parser runs and before
+    // the model is opened. One name for this path (`--muse-kv`), because `--kv` is the other engines' runtime knob and
+    // this path refuses it - a Muse run cannot borrow it, and a Muse run cannot get a quantized cache by a near-miss:
+    // an unknown name is a refusal that lists the accepted names, never a fall-back to the f16 default. Absent is
+    // f16/f16, which is every accepted Muse run.
+    if (kv_seen > 0) {
+        if (!m.wanted)
+            m.kv_error = "--muse-kv selects the retained KV planes of a --muse-greedy run, and --muse-greedy was not"
+                         " asked for";
+        else if (kv_seen > 1)
+            m.kv_error = "--muse-kv: given " + std::to_string(kv_seen) + " times: this path reads one KV selection and"
+                         " refuses to guess which occurrence you meant";
+        else if (!g9::muse_kv_planes_parse(last_kv, &m.kv, &m.kv_error))
+            m.kv_error = "--muse-kv: " + m.kv_error;
     }
     if (m.wanted && ctx_seen > 0 && m.ctx_error.empty()) {
         // CTX-2/CTX-6: the TEXT rule for the declared bound, before the parser's std::stoi can read a numeric
@@ -183,17 +207,22 @@ static std::string utf8_replaced(const std::string & s) {
 static int run(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] ...\n"
-                        "       g9-gen MODEL.gguf --muse-greedy [-p PROMPT | -f FILE] [-n 1..%d] [--ctx N]\n"
+                        "       g9-gen MODEL.gguf --muse-greedy [-p PROMPT | -f FILE] [-n 1..%d] [--ctx N] [--muse-kv S]\n"
                         "         experimental muse-glimmer generation: the prompt is raw text (no chat template), the\n"
                         "         run is greedy over the retained KV cache, text comes from the vocabulary alone, the\n"
                         "         completion goes to stdout and every statement to stderr, and no file is written.\n"
                         "         --ctx above the file's window opts into the bounded long-context route (window per\n"
                         "         query on sliding layers, KV + prefill logits validated before allocation).\n"
+                        "         --muse-kv selects the RETAINED element types: f16 (default) or q8_0 for both planes,\n"
+                        "         or k=<type>,v=<type> to name them separately (q8_0 K with f16 V is refused by name).\n"
+                        "         A q8_0 plane is the bounded route's storage, so that ask selects it; anything not\n"
+                        "         spelled exactly f16 or q8_0 is refused, never served as the default.\n"
                         "         G9_DUMP_IDS=1 prints the prompt token ids; G9_MUSE_DEBUG=1 adds the generated ids.\n",
                 MUSE_GEN_MAX);
         return 1;
     }
     const MuseRequest mr = muse_scan(argc, argv);
+    if (!mr.kv_error.empty()) { fprintf(stderr, "g9-gen: %s\n", mr.kv_error.c_str()); return 1; }
     if (mr.wanted && (!mr.missing_value.empty() || !mr.count_error.empty() || !mr.ctx_error.empty())) {
         // refused before the parser reads them
         if (!mr.missing_value.empty())
@@ -246,6 +275,10 @@ static int run(int argc, char ** argv) {
         else if (a == "--batch") batch = std::stoi(next());
         else if (a == "--pipe") pipe = true;   // with --batch: the batched run as two groups in flight (decode_batch_begin / _end)   // test: B prompts in B slots, decode_batch vs each alone (greedy)
         else if (a == "--muse-greedy") muse_gen = true;   // experimental Muse path: raw prompt, greedy, bounded (see the usage text)
+        // BL-116: consumed here and honoured above. muse_scan has already read this text once, refused anything that
+        // is not a plane type this runtime serves, and left the result in mr.kv - so there is no second parse here
+        // that could disagree with the one that decided whether to run at all.
+        else if (a == "--muse-kv") (void) next();
         else if (a == "--temp") sp.temp = std::stof(next());
         else if (a == "--top-k") sp.top_k = std::stoi(next());
         else if (a == "--top-p") sp.top_p = std::stof(next());
@@ -298,7 +331,14 @@ static int run(int argc, char ** argv) {
             fprintf(stderr, "\n");
         }
         try {
-            const MuseGenResult g = muse_greedy(argv[1], toks, n_gen, [&tx](int32_t t) { return tx.is_eog(t); }, muse_seq_cap);
+            // BL-116: `mr.kv` is what --muse-kv said, already parsed (absent = f16/f16). What the RUN used is stated by
+            // the run itself in its note; nothing here reports a type the cache was not built with.
+            const MuseGenResult g = muse_greedy(argv[1], toks, n_gen, [&tx](int32_t t) { return tx.is_eog(t); },
+                                                muse_seq_cap, mr.kv);
+            if (mr.kv.quantized())
+                fprintf(stderr, "muse-gen: asked K=%s V=%s retained planes; the run refuses rather than serve another"
+                                " type, so its note states what it built\n",
+                        g9::muse_kv_kind_name(mr.kv.k), g9::muse_kv_kind_name(mr.kv.v));
             std::string text;   // the fed ids only: neither the end-of-text id nor the pending prediction is ever printed
             for (const int32_t t : g.ids) text += tx.piece(t);
             text = utf8_replaced(text);

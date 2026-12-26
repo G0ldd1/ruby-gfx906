@@ -2640,7 +2640,8 @@ private:
 // reached through the chat endpoint, and nothing more. What it does not run is answered rather than quietly dropped or
 // passed to another architecture's behavior, so a request gets a refusal naming the option: sampling of any kind
 // (temperature anything but 0 - a negative one included, which the other paths read as greedy - the penalties, and
-// top_p, top_k, min_p or a seed), a quantized KV cache (--kv q8_0: this path's KV is f16), a tool-call or
+// top_p, top_k, min_p or a seed), another architecture's KV-cache option (--kv with anything but f16: this path's
+// retained types come from the operator's own --muse-kv, so --kv is answered with a refusal, not ignored), a tool-call or
 // response_format grammar, a forced tool block, logprobs, image or video input, MTP, and any second sequence at once
 // (requests queue behind each other, as in InkEngine). The operator's own startup options are refused the same way,
 // where the server can still say why, instead of being remembered and quietly never applied.
@@ -2671,7 +2672,8 @@ private:
 // The same request with "stream": true answers in SSE pieces, each valid UTF-8 on its own.
 class MuseEngine : public GenEngine {
 public:
-    MuseEngine(const std::string & path, int n_ctx, int dev = 0) : n_ctx_(n_ctx), dev_(dev) {
+    MuseEngine(const std::string & path, int n_ctx, int dev = 0, const MuseKvPlanes & kv = MuseKvPlanes{})
+        : n_ctx_(n_ctx), dev_(dev), kv_(kv) {
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev_));   // the upload and the handle's stream are made on this card (HIP's current card is per thread)
         m_ = std::make_unique<MuseModel>(path);
@@ -2764,6 +2766,8 @@ public:
         q.ids = T;
         q.max_steps = max_new;
         q.seq_cap = seq_cap_;   // 0 unless --ctx declared a bound above the window; the run clamps and refuses on it
+        q.kv = kv_;   // BL-116: the operator's policy, handed to THIS run; unset is f16/f16, the accepted route. The
+                      // run builds its own cache from it and its note states the types that cache was built with.
         q.stop_at = [&](int32_t y) { return tx->is_eog(y) || (eot_ >= 0 && y == eot_); };
         // Each token as the run decides to feed it: text and stops here, the same safe-prefix rule InkEngine streams
         // by (no half UTF-8 character, no split stop string), and false to end the loop instead of running the step.
@@ -2806,6 +2810,13 @@ private:
     std::unique_ptr<MuseModel> m_;
     int n_ctx_;
     int seq_cap_ = 0;   // CTX-1: 0 = the accepted window-bound route; else the declared sequence bound from --ctx
+    // BL-116: the operator's POLICY for the retained KV planes, read once from --muse-kv at startup; unset is f16/f16,
+    // which is every accepted Muse run. The engine holds the policy and nothing else: the KV cache belongs to each run
+    // (MuseModel holds the weights, and every KV row, position and counter is released when the run ends), so this
+    // field only says what each new run must ask its own cache to be. The ask is not the fact: each run's note states
+    // the types its cache was actually built with, and a run that cannot build what was asked refuses before
+    // allocating rather than reporting another type.
+    MuseKvPlanes kv_;
     int dev_ = 0;   // the card (ink_card): one card, and the handle's stream belongs to it
     int eot_ = -1;  // the file's own assistant-turn terminator, by its vocabulary; -1: it has none
     std::mutex mu_;
@@ -2949,7 +2960,10 @@ static int run(int argc, char ** argv) {
                         "                 [--embed EMB.gguf] [--rerank RERANK.gguf] [--embed-ctx N]\n"
                         "                 [--temp T] [--top-p P] [--top-k K] [--min-p P] [--presence-penalty P]\n"
                         "                 [--frequency-penalty P] [--repeat-penalty P] [--repeat-last-n N]   (request defaults); [--experimental-muse] serves a muse-glimmer file (greedy text, one sequence, the file's own window as the cap)\n"
-                        "       g9-server --embed EMB.gguf [--rerank RERANK.gguf] [--host H] [--port P] ...   (embeddings / reranking only)\n");
+                        "       g9-server --embed EMB.gguf [--rerank RERANK.gguf] [--host H] [--port P] ...   (embeddings / reranking only)\n"
+                        "         --muse-kv S (--experimental-muse only) selects the RETAINED element types: f16 (default),\n"
+                        "         q8_0 for both planes, or k=<type>,v=<type> (q8_0 K with f16 V is refused by name). A q8_0\n"
+                        "         plane is the bounded route's storage; --kv stays the other engines' knob and is refused here.\n");
         return 1;
     }
     if (const char * e = getenv("G9_DFLASH")) dflash_path = e;
@@ -2961,8 +2975,17 @@ static int run(int argc, char ** argv) {
     bool think_default = true, kv_q8 = false, ctx_given = false, bmax_given = false, muse_opt_in = false;
     std::string ctx_text;   // CTX-2: the raw --ctx text; the Muse route validates the TEXT before any parse sees it
     int ctx_seen = 0;       // CTX-6: the loop would otherwise keep the last of several --ctx without saying so
+    // BL-116: the retained KV planes' element types, for the muse-glimmer path only, and under its own option name -
+    // `--kv` is the other engines' runtime knob and this path refuses it, so a Muse run cannot borrow it by accident.
+    // The TEXT is kept because the only parser is muse_kv_planes_parse, which refuses anything that is not exactly
+    // f16 or q8_0; unset leaves this f16/f16, which is every accepted Muse run.
+    std::string muse_kv_text;
+    int muse_kv_seen = 0;
+    g9::MuseKvPlanes muse_kv;
     bool temp_given = false, top_given = false, pen_given = false;   // did the operator ask for it? (muse-glimmer refuses what it cannot run)
     std::string kv_arg;   // --kv's own word, empty when not given: for the same reason
+    int kv_seen = 0;      // Finding 4 (r1 verdict): every --kv occurrence is counted, because the loop would
+                          // otherwise keep the last word and a conflict written earlier would go unseen
     SamplerParams sp_def;   // --temp ... --repeat-last-n: what a request gets for the fields it leaves out
     g9rag::Rag rag;
     for (int i = 2; i < argc; ++i) {
@@ -2984,6 +3007,7 @@ static int run(int argc, char ** argv) {
         }
         else if (a == "--port") port = std::stoi(next());
         else if (a == "--ctx") { ctx_text = next(); ctx_given = true; ++ctx_seen; }
+        else if (a == "--muse-kv") { muse_kv_text = next(); ++muse_kv_seen; }   // BL-116: text only; checked below
         else if (a == "--mtp") { const std::string v = next(); mtp_d = v == "auto" ? -2 : std::stoi(v); }
         else if (a == "--mtp-gap") gap_arg = std::stof(next());
         else if (a == "--mtp-file") mtp_file = next();
@@ -3003,7 +3027,7 @@ static int run(int argc, char ** argv) {
         else if (a == "--frequency-penalty") { sp_def.freq_pen = std::stof(next()); pen_given = true; }
         else if (a == "--repeat-penalty") { sp_def.rep_pen = std::stof(next()); pen_given = true; }
         else if (a == "--repeat-last-n") { sp_def.pen_last_n = std::stoi(next()); pen_given = true; }
-        else if (a == "--kv") { kv_arg = next(); kv_q8 = kv_arg == "q8_0"; }   // muse-glimmer reads the word itself, not just the flag
+        else if (a == "--kv") { kv_arg = next(); ++kv_seen; kv_q8 = kv_arg == "q8_0"; }   // muse-glimmer reads the word itself, not just the flag
         else if (a == "--experimental-muse") muse_opt_in = true;   // the opt-in to serve a muse-glimmer file (MuseEngine)
         else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
         else if (a == "--batch-max") { bmax = std::max(1, std::stoi(next())); bmax_given = true; }
@@ -3071,6 +3095,13 @@ static int run(int argc, char ** argv) {
         // refused rather than left sitting there unused (the rule --muse-greedy follows on the command line).
         if (muse_opt_in && arch != Arch::MUSE)
             throw std::runtime_error("--experimental-muse runs a muse-glimmer file only (this file is " + ff.arch() + ")");
+        // BL-116: the KV-type selection belongs to the path that can honour it. On another architecture it is refused
+        // by name rather than kept and quietly not applied - the same rule this route already follows for --mmproj and
+        // the sampler options - because a server that reported a quantized cache it never made would be reporting a
+        // thing that is not true of the bytes it is running.
+        if (muse_kv_seen && arch != Arch::MUSE)
+            throw std::runtime_error("--muse-kv selects the retained KV planes of a muse-glimmer file (--experimental-muse);"
+                                     " this file is " + ff.arch() + " and this path has nothing to select");
         if (arch == Arch::MUSE && !muse_opt_in)
             throw std::runtime_error(ff.arch() + " cannot be served by this build (metadata parsed, no runtime wired:"
                                      " --experimental-muse asks for the experimental greedy path, one sequence at a time)");
@@ -3113,9 +3144,58 @@ static int run(int argc, char ** argv) {
             if (top_given && (sp_def.top_p != spd.top_p || sp_def.top_k != spd.top_k || sp_def.min_p != spd.min_p))
                 throw std::runtime_error("--top-p, --top-k and --min-p ask for a sampler: muse-glimmer (--experimental-muse) reads"
                                          " none, so these are not applied (ask for none of them)");
-            if (!kv_arg.empty() && kv_arg != "f16")
-                throw std::runtime_error("--kv " + kv_arg + ": muse-glimmer (--experimental-muse) keeps its KV cache in f16, so"
-                                         " --kv q8_0 is not this path's (and its window stays the file's own)");
+            // Finding 4 (r1 verdict): every KV selection word the operator wrote is settled here, before the engine
+            // exists, and by PRESENCE rather than by emptiness - `--muse-kv ""` was previously indistinguishable from
+            // not asking, which let an empty argument quietly mean the default.
+            if (kv_seen > 1)
+                throw std::runtime_error("--kv given " + std::to_string(kv_seen) + " times: this server reads one KV"
+                                         " cache word and will not guess which occurrence was meant, because a"
+                                         " conflict written earlier would otherwise go unseen");
+            // r3 verdict 2: PRESENCE cuts both ways. `--kv ""` was an explicit word that an emptiness test
+            // let through as if it had not been written - the same quiet-default gap the paragraph above
+            // closed for --muse-kv, now closed on the other option. An explicit --kv is refused by
+            // presence, with its own named reason, before any other reading of it; not asking stays default.
+            if (kv_seen > 0 && kv_arg.empty())
+                throw std::runtime_error("--kv given with an empty argument: --kv names a KV cache word for"
+                                         " the other engines, and an empty one is not a word; muse-glimmer"
+                                         " (--experimental-muse) selects its retained KV types with --muse-kv"
+                                         " (f16 by default, q8_0 on the bounded route), so an explicit --kv"
+                                         " must say which word was meant");
+            if (kv_seen > 0 && kv_arg != "f16")
+                throw std::runtime_error("--kv " + kv_arg + ": --kv is the other engines' runtime knob and this path does"
+                                         " not read it; the retained KV element types of muse-glimmer (--experimental-muse)"
+                                         " are selected by --muse-kv (f16 by default, q8_0 on the bounded route)");
+            // BL-116: --muse-kv's TEXT is checked here, where the file's kv_dim is in hand and the engine has not been
+            // built yet: an empty or unparsable selection, a repeated option, a pairing this runtime does not serve
+            // (q8_0 K with f16 V), a reverse spelling and a q8_0 ask at a width that is not a whole number of 32-value
+            // blocks are all refusals that happen before a cache exists. The engine stores the operator's POLICY; the
+            // cache is built by the run that uses it, and each run reports the types its own cache was built with, so
+            // an operator never has to trust the flag, and one server's policy cannot be changed per request.
+            if (muse_kv_seen > 1)
+                throw std::runtime_error("--muse-kv given " + std::to_string(muse_kv_seen) +
+                                         " times: muse-glimmer reads one KV selection and will not guess which"
+                                         " occurrence was meant");
+            if (muse_kv_seen > 0) {
+                std::string why;
+                if (!muse_kv_planes_parse(muse_kv_text, &muse_kv, &why))
+                    throw std::runtime_error("--muse-kv '" + muse_kv_text + "': " + why);
+                if (!muse_kv_planes_supported(muse_kv, mc.muse.kv_dim(), &why))
+                    throw std::runtime_error("--muse-kv '" + muse_kv_text + "': " + why);
+                // The two option names choose one thing, so they cannot both be honoured when they disagree. An
+                // explicit `--kv f16` beside a quantized --muse-kv is a conflict even though its word is the default:
+                // it says an f16 cache to an engine that was just told to retain codes and scales. Two words that
+                // agree (both f16) are accepted, which is what every accepted legacy start wrote.
+                if (kv_seen > 0 && muse_kv.quantized())
+                    throw std::runtime_error("--kv " + kv_arg + " with --muse-kv '" + muse_kv_text + "': the retained"
+                                             " KV types of muse-glimmer come from --muse-kv, and an explicit --kv word"
+                                             " alongside a quantized selection is a conflict rather than a default -"
+                                             " ask for one or the other");
+                if (muse_kv.quantized())
+                    fprintf(stderr, "g9-server: muse-glimmer: retained KV planes K=%s V=%s (q8_0 is the bounded"
+                                    " route's storage; the cache belongs to each run, and each run reports the types"
+                                    " its own cache was built with)\n",
+                            muse_kv_kind_name(muse_kv.k), muse_kv_kind_name(muse_kv.v));
+            }
             const int win = mc.muse.n_swa > 0 ? mc.muse.n_swa : mc.muse.n_ctx_train;
             if (win < 2)
                 throw std::runtime_error("muse-glimmer: this file gives no usable attention window or context length (" +
@@ -3206,7 +3286,7 @@ static int run(int argc, char ** argv) {
         else
         if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
-        else if (arch == Arch::MUSE) engp = std::make_unique<MuseEngine>(argv[1], n_ctx, ink_dev);   // --experimental-muse
+        else if (arch == Arch::MUSE) engp = std::make_unique<MuseEngine>(argv[1], n_ctx, ink_dev, muse_kv);   // --experimental-muse
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
@@ -3220,9 +3300,14 @@ static int run(int argc, char ** argv) {
     // The name each API reports for this model: the file's own architecture word for muse-glimmer, since that is what
     // its metadata says it is (/api/show's model_info keys are built from it).
     const std::string arch_label = arch == Arch::INKLING ? "inkling" : arch == Arch::MUSE ? "muse-glimmer" : "qwen35";
-    // The KV word the diagnostics report is the one the engine actually holds: muse-glimmer's is f16 whatever --kv said
-    // (the startup check above refuses --kv q8_0 for it, so the two cannot drift apart).
-    g9diag::Diag diag({argv[1], alias, arch_label, arch == Arch::MUSE ? "f16" : (kv_q8 ? "q8_0" : "f16"), mmproj, n_ctx, eng.n_slots(), mtp_d,
+    // The KV word the diagnostics report is the one the engine actually holds. muse-glimmer's comes from --muse-kv, and
+    // another architecture's from --kv; `--kv` is refused for muse-glimmer at startup above, so the two cannot drift.
+    // BL-116: what this server's KV holds, as an operator sees it in /metrics. For muse-glimmer this is the --muse-kv
+    // selection the engine was built with (`f16` when both planes are f16, as every accepted run reported); the per-run
+    // note carries the types the cache was actually built with, and a run that could not build them never ran.
+    const std::string muse_kv_label = muse_kv.k == muse_kv.v ? muse_kv_kind_name(muse_kv.k)
+                            : std::string(muse_kv_kind_name(muse_kv.k)) + "+" + muse_kv_kind_name(muse_kv.v);
+    g9diag::Diag diag({argv[1], alias, arch_label, arch == Arch::MUSE ? muse_kv_label : (kv_q8 ? "q8_0" : "f16"), mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });
 

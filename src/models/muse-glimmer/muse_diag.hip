@@ -599,6 +599,86 @@ static void muse_check_room(const MuseConfig & c, long long kv_rows, long long h
                                  std::to_string(free_b) + " bytes free; refused before allocating");
 }
 
+// ---- BL-116: the retained-plane type selection, and every rule about it that runs before an allocation ------------
+// One name, one parser, one supported-pairing table, one row-size formula: the CLI flag, the server's request field,
+// this file's room arithmetic and MuseKvCache::init_bounded all read THESE, so a selection cannot be legal at one
+// site and refused at another, and a plane's byte cost cannot be derived two ways that happen to agree today.
+const char * muse_kv_kind_name(MuseKvKind kind) {
+    switch (kind) {
+        case MuseKvKind::f16:  return "f16";
+        case MuseKvKind::q8_0: return "q8_0";
+    }
+    return "unknown";
+}
+
+bool muse_kv_kind_parse(const std::string & text, MuseKvKind * out) {
+    if (text == "f16")  { *out = MuseKvKind::f16;  return true; }
+    if (text == "q8_0") { *out = MuseKvKind::q8_0; return true; }
+    return false;
+}
+
+// The accepted forms are `f16`, `q8_0` (both planes), and `k=<kind>,v=<kind>`. Written as one parse so a caller that
+// accepts a string has exactly one grammar to state. Trimming, case folding and abbreviations are deliberately absent:
+// "q8" is not this codec, and a run that guessed which codec a near-miss meant would be reporting a type it did not use.
+bool muse_kv_planes_parse(const std::string & spec, MuseKvPlanes * out, std::string * why_not) {
+    auto no = [&](const std::string & m) { if (why_not) *why_not = m; return false; };
+    if (spec.empty()) return no("an empty KV-type selection: ask f16, q8_0, or k=<kind>,v=<kind>");
+    const std::string k_mark = "k=", v_mark = "v=";
+    if (spec.find(k_mark) == std::string::npos && spec.find(v_mark) == std::string::npos) {
+        MuseKvKind both;
+        if (!muse_kv_kind_parse(spec, &both))
+            return no("'" + spec + "' is not a KV plane type; the accepted names are f16 and q8_0");
+        out->k = both;
+        out->v = both;
+        return true;
+    }
+    const size_t kc = spec.find(k_mark), vc = spec.find(v_mark);
+    if (kc == std::string::npos || vc == std::string::npos)
+        return no("'" + spec + "' names one plane and not the other; write k=<kind>,v=<kind> with both halves");
+    if (kc == vc) return no("'" + spec + "' is not a KV plane selection");
+    const size_t first = kc < vc ? kc : vc, second = kc < vc ? vc : kc;
+    if (first != 0) return no("'" + spec + "' has text before its first plane; write k=<kind>,v=<kind>");
+    if (second < first + 3 || spec[second - 1] != ',')
+        return no("'" + spec + "' does not separate its two planes with a comma: k=<kind>,v=<kind>");
+    const std::string first_key = spec.substr(first, 1);
+    const std::string first_body = spec.substr(first + 2, (second - 1) - (first + 2));
+    const std::string second_key = spec.substr(second, 1);
+    const std::string second_body = spec.substr(second + 2);
+    if (!((first_key == "k" && second_key == "v") || (first_key == "v" && second_key == "k")))
+        return no("'" + spec + "' uses keys other than k and v; the two planes are k and v");
+    MuseKvKind a, b;
+    if (!muse_kv_kind_parse(first_body, &a))
+        return no("the " + first_key + " plane type '" + first_body + "' is not a KV plane type; f16 and q8_0 only");
+    if (!muse_kv_kind_parse(second_body, &b))
+        return no("the " + second_key + " plane type '" + second_body + "' is not a KV plane type; f16 and q8_0 only");
+    if (first_key == "k") { out->k = a; out->v = b; } else { out->v = a; out->k = b; }
+    return true;
+}
+
+bool muse_kv_planes_supported(const MuseKvPlanes & p, int kv_dim, std::string * why_not) {
+    auto no = [&](const std::string & m) { if (why_not) *why_not = m; return false; };
+    if (p.k == MuseKvKind::q8_0 && p.v == MuseKvKind::f16)
+        return no("a q8_0 K plane with an f16 V plane is not a pairing this runtime serves: the accepted two-plane"
+                  " codec defines f16/f16, q8_0/q8_0 and f16 K with q8_0 V, and swapping the caller's planes to serve"
+                  " the fourth would report a KV type the request did not ask for");
+    if (kv_dim <= 0) return no("this file's kv_dim is " + std::to_string(kv_dim) + "; no KV plane of any type fits");
+    if ((p.k == MuseKvKind::q8_0 || p.v == MuseKvKind::q8_0) && (kv_dim % 32) != 0)
+        return no("a q8_0 plane blocks the row into 32-value blocks and this file's kv_dim " + std::to_string(kv_dim) +
+                  " is not a whole number of blocks (remainder " + std::to_string(kv_dim % 32) + "); refused rather"
+                  " than rounding the row");
+    return true;
+}
+
+long long muse_kv_plane_row_bytes(MuseKvKind kind, int kv_dim, std::string * why_not) {
+    if (kind == MuseKvKind::f16) return (long long) kv_dim * 2LL;
+    if (kv_dim <= 0 || (kv_dim % 32) != 0) {
+        if (why_not) *why_not = "a q8_0 plane needs kv_dim to be a positive multiple of 32; got " +
+                                std::to_string(kv_dim);
+        return -1;
+    }
+    return (long long) kv_dim + ((long long) kv_dim / 32LL) * 2LL;   // codes, then one f16 scale per 32-value block
+}
+
 // BL-115 r3 (r2 verdict, point 3): the bounded route's room question, with the bounded route's OWN terms -
 // retained windowed rings + retained full-attention rows + staging, each exactly as init_bounded will size
 // them, each product and sum overflow-checked - instead of the dense full-history estimate. It runs where
@@ -613,8 +693,13 @@ static void muse_check_room(const MuseConfig & c, long long kv_rows, long long h
 // construction: retained rings + full histories + the ONE shared staging buffer + projected logits rows, plus
 // MUSE_ROOM_HEADROOM_B for the scratch no formula here models (gemm workspace, rope tables, chain buffers,
 // the embedding upload). Fields stay separate so an accounting case can name which term it is checking.
+// BL-116: the retained and staging terms are computed PER PLANE from `muse_kv_plane_row_bytes`, which for f16/f16
+// multiplies out to exactly the `2 * kv_dim * sizeof(half)` row the accepted f16 route charged - every accepted
+// g9-cptest literal therefore still holds - and for a quantized plane adds that plane's own scale region. The decode
+// scratch appears ONLY when a plane is `q8_0`: it is the f16 rows the attention read is served from for this block,
+// bounded by the deepest read any layer of this run can ask for, reused by every layer, and never retained.
 MuseBoundedNeed muse_bounded_need(const MuseConfig & c, long long seq_rows, long long head_rows,
-                                  int admit, const char * who) {
+                                  int admit, const char * who, const MuseKvPlanes & kvk) {
     MuseBoundedNeed n;
     const long long window = (long long) c.n_swa;   // >0: muse_kv_bounded_requested refused a windowless file
     n.ring_rows = window < seq_rows ? window : seq_rows;
@@ -625,28 +710,77 @@ MuseBoundedNeed muse_bounded_need(const MuseConfig & c, long long seq_rows, long
     for (size_t l = 0; l < c.is_swa.size(); ++l) { if (c.is_swa[l]) ++n.nswa; else ++n.nfull; }
     const long long cap_prefix = seq_rows - 1 < window - 1 ? seq_rows - 1 : window - 1;
     n.ws_rows = cap_prefix + n.stage_rows;   // mirror of init_bounded, int-depth guard included
-    const long long row_bytes = 2LL * (long long) c.kv_dim() * (long long) sizeof(__half);
-    long long a = 0, b = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0, kv = 0, lg = 0, lower = 0, need = 0;
-    if (n.ws_rows > (long long)2147483647)   // the same guard init_bounded runs, before any cost is charged
+    std::string why;
+    n.k_row_bytes = muse_kv_plane_row_bytes(kvk.k, c.kv_dim(), &why);
+    n.v_row_bytes = muse_kv_plane_row_bytes(kvk.v, c.kv_dim(), &why);
+    if (n.k_row_bytes < 0 || n.v_row_bytes < 0)
+        throw std::runtime_error(std::string("muse-diag: ") + who + " asks a KV plane this runtime cannot lay out: " +
+                                 why + "; refused before allocating");
+    // Finding 2 (r1 verdict): this field is the scratch DEPTH the cache will actually allocate, so it is zero when no
+    // plane is quantized - an f16/f16 cache allocates no read scratch and B2c requires the estimator to say so.
+    // The deepest read any layer can ask for is the run bound or the staging depth, whichever is deeper, and only a
+    // `q8_0` plane needs a buffer of that depth at all.
+    n.decode_rows = kvk.quantized() ? (seq_rows > n.ws_rows ? seq_rows : n.ws_rows) : 0LL;
+    const long long row_bytes = n.k_row_bytes + n.v_row_bytes;     // one row of both planes, f16 route unchanged
+    long long a = 0, b = 0, t1 = 0, t2 = 0, h2 = 0, kv = 0, lg = 0, lower = 0, need = 0;
+    long long rk = 0, rv = 0, sk = 0, sv = 0, stg = 0, dq = 0, dq_b = 0;
+    const bool bad_ws = n.ws_rows > (long long)2147483647;
+    if (bad_ws)   // the same guard init_bounded runs, before any cost is charged
         throw std::runtime_error(std::string("muse-diag: ") + who + " sizes a staging depth of " +
                                  std::to_string(n.ws_rows) + " rows, past what the row arithmetic holds;"
                                  " refused before allocating");
-    if (__builtin_mul_overflow(n.ring_rows, row_bytes, &a) || __builtin_mul_overflow(n.nswa, a, &t1) ||
-        __builtin_mul_overflow(seq_rows, row_bytes, &b) || __builtin_mul_overflow(n.nfull, b, &t2) ||
-        __builtin_add_overflow(t1, t2, &kv) ||
-        __builtin_mul_overflow(2LL, n.ws_rows, &a) || __builtin_mul_overflow(a, (long long) c.kv_dim() *
-                                        (long long) sizeof(__half), &t3) ||
-        __builtin_add_overflow(kv, t3, &lower) ||
-        __builtin_mul_overflow(2LL * head_rows, (long long) c.n_vocab * 4LL, &lg) ||
-        __builtin_mul_overflow(1LL, lg, &t4) || __builtin_add_overflow(lower, t4, &lower) ||
+    // One overflow chain for the plane terms: retained per plane, staging per plane, and the quantized route's decode
+    // scratch. Every product is the compiler's own test, so a geometry that leaves int64 is a named refusal here rather
+    // than a truncated size that a later hipMalloc would either fail or, worse, accept at the wrong depth.
+    if (bad_ws ||
+        __builtin_mul_overflow(n.ring_rows, n.k_row_bytes, &a) || __builtin_mul_overflow(n.nswa, a, &rk) ||
+        __builtin_mul_overflow(seq_rows, n.k_row_bytes, &b) || __builtin_mul_overflow(n.nfull, b, &t1) ||
+        __builtin_add_overflow(rk, t1, &rk) ||
+        __builtin_mul_overflow(n.ring_rows, n.v_row_bytes, &a) || __builtin_mul_overflow(n.nswa, a, &rv) ||
+        __builtin_mul_overflow(seq_rows, n.v_row_bytes, &b) || __builtin_mul_overflow(n.nfull, b, &t2) ||
+        __builtin_add_overflow(rv, t2, &rv) ||
+        __builtin_mul_overflow(n.ws_rows, n.k_row_bytes, &sk) ||
+        __builtin_mul_overflow(n.ws_rows, n.v_row_bytes, &sv) || __builtin_add_overflow(sk, sv, &stg) ||
+        (kvk.k == MuseKvKind::q8_0 && (__builtin_mul_overflow(n.decode_rows, (long long) c.kv_dim() * 2LL, &dq) ||
+                                       __builtin_add_overflow(dq_b, dq, &dq_b))) ||
+        (kvk.v == MuseKvKind::q8_0 && (__builtin_mul_overflow(n.decode_rows, (long long) c.kv_dim() * 2LL, &dq) ||
+                                       __builtin_add_overflow(dq_b, dq, &dq_b))) ||
+        __builtin_add_overflow(rk, rv, &kv) ||
+        __builtin_add_overflow(kv, stg, &lower) || __builtin_add_overflow(lower, dq_b, &lower) ||
+        // Finding 2 (r1 verdict): the projection is multiplied in two CHECKED steps. `2 * head_rows` inside the
+        // multiply below would be computed BEFORE the compiler's test ran, so an absurd head-row count could wrap
+        // into a small number and be charged as a small projection.
+        __builtin_mul_overflow(head_rows, 2LL, &h2) ||
+        __builtin_mul_overflow(h2, (long long) c.n_vocab * 4LL, &lg) ||
+        __builtin_add_overflow(lower, lg, &lower) ||
         __builtin_add_overflow(lower, MUSE_ROOM_HEADROOM_B, &need))
         throw std::runtime_error(std::string("muse-diag: ") + who + " has a bounded geometry (" +
                                  std::to_string(n.nswa) + " windowed x " + std::to_string(n.ring_rows) + " + " +
                                  std::to_string(n.nfull) + " full x " + std::to_string(seq_rows) + " + staging 2 x " +
-                                 std::to_string(n.ws_rows) + " rows) that does not fit addressable arithmetic;"
-                                 " refused before allocating");
+                                 std::to_string(n.ws_rows) + " rows" +
+                                 (dq_b > 0 ? " + q8 read-decode scratch 2 x " + std::to_string(n.decode_rows) +
+                                             " rows of f16" : "") +
+                                 ") that does not fit addressable arithmetic; refused before allocating");
+    // For f16/f16 the accepted staging formula (`2 * ws_rows * kv_dim * sizeof(half)`, one charge for both planes)
+    // and the per-plane sum must land on the same number; g9-cptest pins the accepted one, so this is the site that
+    // proves the per-plane split cannot drift from it. For a quantized plane the per-plane sum is the honest cost
+    // (that plane's rows are codes plus scales, not halves) and the accepted formula no longer applies to it.
+    if (!kvk.quantized()) {
+        long long two_ws = 0, legacy = 0;
+        if (__builtin_mul_overflow(2LL, n.ws_rows, &two_ws) ||
+            __builtin_mul_overflow(two_ws, (long long) c.kv_dim() * (long long) sizeof(__half), &legacy) ||
+            legacy != stg)
+            throw std::runtime_error(std::string("muse-diag: ") + who + "'s f16 staging terms disagree between the"
+                                     " per-plane sum (" + std::to_string(stg) + ") and the accepted shared-buffer"
+                                     " formula (" + std::to_string(legacy) + "); refused before allocating");
+    }
+    n.retained_k_b = rk;
+    n.retained_v_b = rv;
+    n.staging_k_b = sk;
+    n.staging_v_b = sv;
+    n.decode_b = dq_b;
     n.retained_b = kv;
-    n.staging_b = t3;
+    n.staging_b = stg;
     n.logits_b = lg;
     n.headroom_b = MUSE_ROOM_HEADROOM_B;
     n.lower_b = lower;
@@ -655,8 +789,8 @@ MuseBoundedNeed muse_bounded_need(const MuseConfig & c, long long seq_rows, long
 }
 
 static long long muse_check_room_bounded(const MuseConfig & c, long long seq_rows, long long head_rows,
-                                         int admit, const char * who) {
-    const MuseBoundedNeed n = muse_bounded_need(c, seq_rows, head_rows, admit, who);
+                                         int admit, const char * who, const MuseKvPlanes & kvk) {
+    const MuseBoundedNeed n = muse_bounded_need(c, seq_rows, head_rows, admit, who, kvk);
     size_t free_b = 0, total_b = 0;
     if (hipMemGetInfo(&free_b, &total_b) != hipSuccess)
         throw std::runtime_error(std::string("muse-diag: ") + who + " is a bounded ask whose sizing came from"
@@ -668,7 +802,10 @@ static long long muse_check_room_bounded(const MuseConfig & c, long long seq_row
                                  std::to_string(n.nswa) + " windowed rings x " + std::to_string(n.ring_rows) +
                                  " rows + " +
                                  std::to_string(n.nfull) + " full-attention layers x " + std::to_string(seq_rows) +
-                                 " rows + staging 2 x " + std::to_string(n.ws_rows) + " rows + " +
+                                 " rows + staging 2 x " + std::to_string(n.ws_rows) + " rows" +
+                                 (n.decode_b > 0 ? " + q8 read-decode scratch " + std::to_string(n.decode_b) +
+                                                   " bytes" : "") +
+                                 " + " +
                                  std::to_string(head_rows) + " projected logits rows) plus " +
                                  std::to_string(MUSE_ROOM_HEADROOM_B) + " headroom for the unmodelled scratch; the"
                                  " card reports " + std::to_string((long long) free_b) + " free of " +
@@ -780,11 +917,17 @@ std::vector<long long> muse_gen_compare_positions(int total_rows, const std::vec
     return p;
 }
 
-static bool muse_kv_bounded_requested(const MuseConfig & c) {
+// The bounded route is asked for two ways, decided by one function: the environment knob, and a request whose retained
+// planes are quantized (BL-116 - a `q8_0` plane IS bounded-route storage, so such an ask has no other route to be on).
+// Either way the file must configure a sliding window: with none there is nothing to bound, and the refusal says which
+// ask it is answering instead of blaming a knob the caller never touched.
+static bool muse_kv_bounded_requested(const MuseConfig & c, bool quantized_ask = false) {
     const char * e = getenv("G9_MUSE_KV_BOUNDED");
-    if (!e || strcmp(e, "1") != 0) return false;
+    const bool env = e && strcmp(e, "1") == 0;
+    if (!env && !quantized_ask) return false;
     if (c.n_swa <= 0)
-        throw std::runtime_error("muse: G9_MUSE_KV_BOUNDED=1 asks for a bounded windowed cache but this file"
+        throw std::runtime_error(std::string("muse: ") + (env ? "G9_MUSE_KV_BOUNDED=1" : "a q8_0 KV plane") +
+                                 " asks for a bounded windowed cache but this file"
                                  " configures no sliding window - there is nothing to bound");
     return true;
 }
@@ -1956,7 +2099,21 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     // changes how many batches run, never how large any batch or any retained buffer is. The bounded admission
     // below feeds both this file's schedule and MuseKvCache::slot's admission from one formula over the run's
     // actual bounds (r4 point 1), which is what makes every scheduled batch admissible by construction.
-    const bool bounded_kv = muse_kv_bounded_requested(c);
+    // BL-116: the retained planes' element types, settled here - at the room question, before this request sizes
+    // anything. A `q8_0` plane exists only as bounded-route storage (the ring is where its codes and scales live), so a
+    // quantized ask selects that route rather than falling back to the full-history f16 control, and the windowed-file
+    // requirement is the same check the environment knob makes. What is refused BY NAME before a byte is allocated is a
+    // pairing or a width this runtime cannot lay out - `q8_0` K with f16 V, or a `kv_dim` that is not a whole number of
+    // 32-value blocks. Nothing here answers a `q8_0` ask with f16 planes or the reverse: the types the run reports are
+    // the ones `init_bounded` built, and if it could not build them the run never started.
+    const MuseKvPlanes kv_types = req.kv;
+    if (kv_types.quantized()) {
+        std::string kv_why;
+        if (!muse_kv_planes_supported(kv_types, (int) KVD, &kv_why))
+            throw std::runtime_error("muse: this request asks KV planes this runtime does not serve: " + kv_why +
+                                     "; refused before allocating");
+    }
+    const bool bounded_kv = muse_kv_bounded_requested(c, kv_types.quantized());
     // The effective admission for THIS ask, from the actual bounds, by the same formula the cache uses
     // (r4 point 1): a short run's ring is its sequence length, so its admission shrinks with it and a valid
     // T=5 run is admitted; the schedule is that admission applied to T. Unbounded, the run is one batch of T
@@ -1984,7 +2141,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     const long long gen_head_rows = (I.head_full && (!bounded_kv || gen_chunks.size() == 1)) ? (long long) T : 1LL;
     const long long gen_room_lower = bounded_kv
         ? muse_check_room_bounded(c, (long long) T + (long long) max_steps, gen_head_rows, MUSE_KV_STAGE_ROWS,
-                                  "this bounded request")
+                                  "this bounded request", kv_types)
         : (muse_check_room(c, (long long) T + (long long) max_steps, gen_head_rows, "this request"),
            muse_seq_bytes(c, (long long) T + (long long) max_steps, gen_head_rows));
 
@@ -2085,7 +2242,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
             // before the first batch touches it: every later batch extends the same cache through slot/advance.
             if (bounded_kv) {
                 kv.init_bounded(n_blocks, (int) ((long long) T + (long long) max_steps), (int) KVD, c.is_swa, c.n_swa,
-                                MUSE_KV_STAGE_ROWS);
+                                MUSE_KV_STAGE_ROWS, kv_types);
             } else {
                 kv.init(n_blocks, (int) ((long long) T + (long long) max_steps), (int) KVD);
             }
@@ -2316,8 +2473,16 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     note += std::string("; card free at the head call: ") +
             (room_e == hipSuccess ? std::to_string((long long) free_at_head) + " bytes"
                                   : std::string("not reported (") + hipGetErrorString(room_e) + ")");
+    // BL-116: this is the one note on the generation route that names the retained element type beside the byte
+    // figure, and the generation route is the only route a quantized cache is ever built on. The accepted text said
+    // `f16` unconditionally; saying that while the retained rows are codes and scales would report a KV type the run
+    // did not ask for. For f16/f16 the word is the SAME word in the SAME place, so every accepted run's note is
+    // byte-identical; a quantized run's note names the realized type of each plane.
+    const std::string kv_type_word = kv.quantized()
+        ? std::string(muse_kv_kind_name(kv.kinds.k)) + "-K/" + muse_kv_kind_name(kv.kinds.v) + "-V"
+        : std::string("f16");
     note += "; retained KV " + std::to_string(kv.layers) + " layers x K and V x " + std::to_string(kv.capacity) +
-            " rows x " + std::to_string(kv.kv_dim) + " f16 = " + std::to_string(kv.bytes()) +
+            " rows x " + std::to_string(kv.kv_dim) + " " + kv_type_word + " = " + std::to_string(kv.bytes()) +
             " bytes" + kv.bytes_note() + kv.usage_note(T + steps) +
             (kv.bounded
                  ? "; bounded route: every layer advanced exactly " + std::to_string(T + steps) +
@@ -2543,7 +2708,8 @@ void MuseModel::score_chunk(const int32_t * ids, int n, int first, bool prefill,
 // releases on the way out, including on a throw. The arithmetic, the refusals and every statement below come from
 // MuseModel::run above - there is no second copy of any of them here.
 MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int32_t> & prompt,
-                          int max_steps, const std::function<bool(int32_t)> & stop_at, int seq_cap) {
+                          int max_steps, const std::function<bool(int32_t)> & stop_at, int seq_cap,
+                          const MuseKvPlanes & kv) {
     MuseGenResult G;
     {
         GGUFFile f;
@@ -2559,6 +2725,7 @@ MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int3
     q.ids = prompt;
     q.max_steps = max_steps;
     q.seq_cap = seq_cap;
+    q.kv = kv;   // BL-116: unset here means f16/f16, which is every call that existed before this parameter
     q.stop_at = stop_at;
     const MuseRun R = m.run(q);
     G.ids = R.ids;
