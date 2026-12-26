@@ -978,6 +978,23 @@ void Glimmer::set_restored(int n) {
     n_past_ = n; last_n_ = 0; tap_n_ = 0;
 }
 
+void Glimmer::copy_seq(int from, int n, bool rings) {
+    if (from == sel_ || from < 0 || from >= (int) seqs_.size()) throw std::runtime_error("glimmer: copy_seq from sequence " + std::to_string(from));
+    if (ts_fan()) { ts_run([=](Glimmer & r) { r.copy_seq(from, n, rings); }); return; }
+    const Seq & a = seqs_[(size_t) from];
+    if (n <= 0 || n > a.n_past) throw std::runtime_error("glimmer: copy_seq of " + std::to_string(n) + " tokens, the sequence holds " + std::to_string(a.n_past));
+    if (rings && a.sbase > 0 && n < a.sbase + c_.n_swa - 1) throw std::runtime_error("glimmer: copy_seq below the sliding window's rows");
+    for (int il = 0; il < c_.n_layer; ++il) {
+        const size_t bytes = !c_.is_swa[il] ? (size_t) n * kvrow_ * 2 : rings ? kc_[il].n : 0;
+        if (!bytes) continue;
+        G9_CK(hipMemcpyAsync(kc_[il].p, a.kc[il].p, bytes, hipMemcpyDeviceToDevice, st_));
+        G9_CK(hipMemcpyAsync(vc_[il].p, a.vc[il].p, bytes, hipMemcpyDeviceToDevice, st_));
+    }
+    G9_CK(hipStreamSynchronize(st_));
+    last_n_ = 0; tap_n_ = 0;
+    if (rings) { sbase_ = a.sbase; ring_ = 0; n_past_ = n; }   // as from after set_n_past(n): the ring rows past n are written again
+}
+
 // ------------------------------------------------------------------ taps
 
 void Glimmer::set_tap_layers(std::vector<int> layers) {
