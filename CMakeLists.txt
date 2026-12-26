@@ -168,6 +168,10 @@ set_target_properties(g9-read-order-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${C
 add_executable(g9-pipe-test EXCLUDE_FROM_ALL tests/pipe-groups.cpp)
 target_include_directories(g9-pipe-test PRIVATE src/core)
 set_target_properties(g9-pipe-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# CPU only: where Muse Glimmer goes back to when a prompt shares part of the last one (src/models/muse-glimmer/read_cuts.h)
+add_executable(g9-read-cuts-test EXCLUDE_FROM_ALL tests/read-cuts.cpp)
+target_include_directories(g9-read-cuts-test PRIVATE src/models/muse-glimmer)
+set_target_properties(g9-read-cuts-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 # Image identity regression on the device and host checkpoint stores.
 add_executable(g9-ckpt-image-test EXCLUDE_FROM_ALL tools/g9-ckpt-image-test.cpp)
 target_link_libraries(g9-ckpt-image-test PRIVATE g9core)

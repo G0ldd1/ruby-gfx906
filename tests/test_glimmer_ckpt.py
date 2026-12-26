@@ -11,7 +11,8 @@ so that the cards of a bench machine cool in between.
 
 state1: a (system prompt S + message, past the window) -> long (a, its reply, another message) -> again (= a: a rewind below
 min_rewind(): the checkpoint at its end) -> edit (a with its last words changed: the checkpoint before the end)
-state2: a -> newchat (S + another message: the checkpoint where S ends) -> other (another system prompt) -> resume (= a: from the archive).
+state2: a -> newchat (S + another message: the checkpoint where S ends) -> mid (S changed past its middle: inside a read pass) ->
+other (another system prompt: only the template's first tokens shared) -> other_again (= other) -> resume (= a: from the archive).
 
 The prompts are short for the sake of the cards' temperature; run it with G9_PCHUNK=256 (a ring of 2303 rows), so that they still
 reach past it. Every restore the scenario is there for is checked too (tokens reused).
@@ -19,7 +20,7 @@ reach past it. Every restore the scenario is there for is checked too (tokens re
 import argparse, json, os, subprocess, sys, time, urllib.request
 
 
-PARTS = {"state1": ["a", "long", "again", "edit"], "state2": ["a", "newchat", "other", "resume"]}
+PARTS = {"state1": ["a", "long", "again", "edit"], "state2": ["a", "newchat", "mid", "other", "other_again", "resume"]}
 
 
 def scenario(text, reply=""):
@@ -33,7 +34,9 @@ def scenario(text, reply=""):
         "other": [("system", S2), ("user", "Summarise: " + text[70000:71500])],
     }
     r["long"] = r["a"] + [("assistant", reply), ("user", "And this one:\n" + text[20000:21500] + "\n\nCompare both.")]
+    r["mid"] = [("system", S[:1700] + " And that is all of them."), ("user", "List the topics of the reference notes. " + text[60000:60800])]
     r["again"] = r["resume"] = r["a"]
+    r["other_again"] = r["other"]
     return {k: [{"role": a, "content": c} for a, c in v] for k, v in r.items()}
 
 
@@ -46,10 +49,9 @@ def main():
     if a.mode == "compare":
         st, bad = {}, 0
         for m in PARTS: st.update({k: v for k, v in json.load(open(f"{a.out}/{m}.json")).items() if k not in st})
-        for f in sorted(os.listdir(a.out)):
-            if not f.startswith("fresh-"): continue
-            name, fr = f[6:-5], json.load(open(f"{a.out}/{f}"))
-            for k in [name] + {"a": ["again", "resume"]}.get(name, []):
+        for name in ("a", "edit", "newchat", "mid", "other"):
+            fr = json.load(open(f"{a.out}/fresh-{name}.json"))
+            for k in [name] + {"a": ["again", "resume"], "other": ["other_again"]}.get(name, []):
                 for kind in ("logprobs", "greedy", "seeded"):
                     if kind not in fr or kind not in st[k]: continue
                     x, y = st[k][kind], fr[kind]
@@ -57,7 +59,7 @@ def main():
                     bad += not same
                     print(f"  {'ok  ' if same else 'FAIL'} {k:8s} {kind:8s} = fresh read of {name}: {x['n']} tokens; reused {x['cache_n']} of {x['prompt']}, "
                           f"prompt {x['prompt_ms']:.0f} ms against {y['prompt_ms']:.0f} ms fresh")
-        for k in ("again", "edit", "newchat", "resume"):
+        for k in ("again", "edit", "newchat", "mid", "other_again", "resume"):
             ok = st[k]["logprobs"]["cache_n"] > 0
             bad += not ok
             print(f"  {'ok  ' if ok else 'FAIL'} {k}: {st[k]['logprobs']['cache_n']} tokens not read again")
