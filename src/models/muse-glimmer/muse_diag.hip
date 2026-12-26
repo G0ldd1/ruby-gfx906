@@ -2321,6 +2321,14 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     // without a prior request's dequantisation events or alternate slots.
     if (I.graph) I.gemm = std::make_unique<Gemm>(st);
     Gemm & gemm = *I.gemm;
+    const char * multi = getenv("G9_MUSE_MV_MULTI");
+    const bool packed_generation = I.mv_opt && !I.stage_waits && multi && !strcmp(multi, "1");
+    struct PackedScope {
+        Gemm & gemm;
+        bool prev;
+        PackedScope(Gemm & g, bool on) : gemm(g), prev(g.packed_generation()) { g.set_packed_generation(on); }
+        ~PackedScope() { gemm.set_packed_generation(prev); }
+    } packed_scope(gemm, packed_generation);
     const int T = (int) prompt.size(), E = c.n_embd;
     const int64_t QD = c.q_dim(), KVD = c.kv_dim();
     const int n_blocks = MUSE_BLOCKS_FULL;
@@ -2668,12 +2676,12 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
         G.ids.push_back(dtok);
         const int64_t dpos_one = (int64_t) dp;
 
-        demb.alloc((size_t) E * 4);
-        if (!capture || !demb_norm.p) demb_norm.alloc((size_t) E * 4);
+        if (demb.n < (size_t) E * 4) demb.alloc((size_t) E * 4);
+        if (demb_norm.n < (size_t) E * 4) demb_norm.alloc((size_t) E * 4);
+        if (graph.pos.n < sizeof(dpos_one)) graph.pos.alloc(sizeof(dpos_one));
         graph.warm = step == 1;
-        if (capture)
-            ck(hipMemcpyAsync(graph.pos.p, &dpos_one, sizeof(dpos_one), hipMemcpyHostToDevice, st),
-               "upload graph position");
+        ck(hipMemcpyAsync(graph.pos.p, &dpos_one, sizeof(dpos_one), hipMemcpyHostToDevice, st),
+           "upload decode position");
         {
             std::vector<float> hrow((size_t) E);
             embed_row(f, emb, dtok, hrow.data());
@@ -2682,7 +2690,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
         }
         k_m_rmsnorm_u<<<1, 256, 0, st>>>(demb.as<float>(), demb_norm.as<float>(), E, c.eps);
         ck(hipGetLastError(), "decode embedding norm launch");
-        ck(hipStreamSynchronize(st), "decode embedding norm");
+        if (I.stage_waits) ck(hipStreamSynchronize(st), "decode embedding norm");
 
         int dflip = 0;
         DevBuf * dhid = &demb_norm;
@@ -2695,19 +2703,15 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
             bc.fused_workspace = workspace.as<float>();
             bc.seq_cap = req.seq_cap;
             bc.stage_waits = I.stage_waits;   // same route, same discarded rows: see the prefill loop's note
-            DevBuf dn, dq, dk, dv, dg;
             if (capture) {
                 bc.stage_waits = false;
                 bc.graph = &graph;
+            } else {
+                bc.scratch = &graph;
             }
             DevBuf * out = &dchain[dflip];
-            if (capture) {
-                muse_block_head(bc, *dhid, graph.norm, graph.q, graph.k, graph.v, graph.gate, &quiet);
-                muse_block_tail(bc, graph.q, graph.k, graph.v, graph.gate, *dhid, *out, &quiet);
-            } else {
-                muse_block_head(bc, *dhid, dn, dq, dk, dv, dg, &quiet);
-                muse_block_tail(bc, dq, dk, dv, dg, *dhid, *out, &quiet);
-            }
+            muse_block_head(bc, *dhid, graph.norm, graph.q, graph.k, graph.v, graph.gate, &quiet);
+            muse_block_tail(bc, graph.q, graph.k, graph.v, graph.gate, *dhid, *out, &quiet);
             dhid = out;
             dhid_name = "l_out-" + std::to_string(layer);
             dflip ^= 1;
@@ -2824,6 +2828,10 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     G.free_at_head = room_e == hipSuccess ? (long long)free_at_head : -1;
     if (cache) note += "; prefix reused " + std::to_string(reuse) + ", suffix " + std::to_string(suffix);
     G.note = std::move(note);
+    if (getenv("G9_MUSE_MV_TRACE")) {
+        fprintf(stderr, "muse-batch timing: prefill_s=%.9f decode_s=%.9f steps=%d first_margin=%.9g pending_margin=%.9g\n",
+                G.prefill_s, G.decode_s, steps, first_margin, pending_margin);
+    }
     if (cache) {
         if (G.stop != "cancelled" && slot->complete(T+steps)) {
             ck(hipStreamSynchronize(st), "prefix publication");

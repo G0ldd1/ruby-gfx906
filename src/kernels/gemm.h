@@ -52,6 +52,15 @@ public:
     enum class Phase { Prefill, Decode, Head };   // which bucket the dispatch counters below take
     struct PhaseGuard;                             // defined in muse_diag.hip: a scoped counter bucket (a nested class sees the privates)
     void set_phase(Phase p) { phase_ = p; }
+    // Opt into the measured fused routes. The fixture can force a supported
+    // candidate to measure crossovers, including routes with no speedup.
+    void set_skinny(bool on, bool force = false) { skinny_ = on; skinny_force_ = on && force; }
+    // Scoped by the Muse generation caller. A rejected packed group launches nothing.
+    void set_packed_generation(bool on) { packed_generation_ = on; }
+    bool packed_generation() const { return packed_generation_; }
+    bool try_packed(const DevMat * const * W, int nw, const float * x, int64_t ldx,
+                    float * const * out, int nt);
+    bool try_packed_glu(const DevMat & up, const DevMat & gate, const float * x, float * out);
     void set_decode_mv(bool on) { decode_mv_ = on; }   // moved only by a MuseDecodePhase
     unsigned long long mv_calls(Phase p) const { return mv_calls_[(int) p].load(std::memory_order_relaxed); }
     unsigned long long i8_calls(Phase p) const { return i8_calls_[(int) p].load(std::memory_order_relaxed); }
@@ -77,6 +86,7 @@ private:
         int64_t N() const { int64_t s = 0; for (int j = 0; j < n; ++j) s += w[j]->L.N; return s; }
         bool operator==(const Grp & o) const { if (n != o.n) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
     };
+    void prepare_packed(const float * x, int64_t K, int nt);
     void prefetch(int i);
     void run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt);
     void dq_group(const Grp & g, void * dst, bool trans, hipStream_t s);
@@ -88,6 +98,11 @@ private:
     DevBuf qx_;                    // int8 path: activations (int8, scales, 16-sums)     // attention: q fp16, scores fp32, probabilities fp16, output fp32
     DevBuf qh_;                    // xjoin: this card's half of qx_
     DevBuf q8_;                    // decode column: the q8_1 form of x for the mv.h matvecs
+    bool skinny_force_ = false;
+    unsigned long long skinny_dispatches_ = 0;
+    bool skinny_ = false;          // gfx906 fused float GEMV/GEMM, G9_GEMM_SKINNY=1
+    bool packed_generation_ = false;
+    unsigned long long packed_groups_ = 0, packed_glus_ = 0, packed_fusions_ = 0, packed_splits_ = 0;
     bool decode_mv_ = false;       // the decode column's flag: moved only by a MuseDecodePhase (off)
     Phase phase_ = Phase::Prefill; // run_multi's counter bucket: off decode it is the prefill bucket
     // Per-phase dispatch counters (AB-1.2): the deltas between the arms are the dispatch evidence, and they

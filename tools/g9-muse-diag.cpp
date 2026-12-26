@@ -6,12 +6,15 @@
 //   g9-muse-diag --model FILE --ids FILE --out DIR [--gpu N] [--expect-bdf 0000:0f:00.0] [--tokens a,b,c]
 //                [--blocks N] [--decode-one | --decode-n K] [--seq-cap N]
 //   g9-muse-diag --model FILE --out DIR --attn-edge-check [--gpu N] [--expect-bdf 0000:0f:00.0]
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <sstream>
 #include <vector>
 
 #include <hip/hip_runtime.h>
@@ -84,7 +87,45 @@ static std::string join_ne(const std::vector<int64_t> & ne) {
     return s;
 }
 
+// Generation-path prompt batches using a fixed token prefix and a reused
+// handle. No cached verification or DFlash proposal is included in these times.
+static int packed_widths(int argc, char ** argv) try {
+    if (argc != 4) throw std::runtime_error("--packed-widths requires MODEL and comma-separated IDs");
+    std::vector<int32_t> ids;
+    std::istringstream input(argv[3]);
+    for (std::string field; std::getline(input, field, ',');) {
+        size_t consumed = 0;
+        const int token = std::stoi(field, &consumed);
+        if (consumed != field.size() || token < 0) throw std::runtime_error("invalid token ID");
+        ids.push_back(token);
+    }
+    if (ids.size() < 16) throw std::runtime_error("at least 16 token IDs required");
+    g9::MuseModel model(argv[2]);
+    printf("device,%s\n", model.device_line().c_str());
+    printf("M,median_prefill_ms,pending_id,pending_margin\n");
+    for (int width : {1, 2, 4, 6, 8, 12, 16}) {
+        g9::MuseRunReq req;
+        req.ids.assign(ids.begin(), ids.begin() + width);
+        req.stop_at = [](int32_t) { return true; };
+        const auto warm = model.run(req);
+        if (warm.pending < 0 || !warm.ids.empty()) throw std::runtime_error("unexpected prompt-only result");
+        std::array<double, 3> ms;
+        for (double & value : ms) {
+            const auto r = model.run(req);
+            if (r.pending != warm.pending || !r.ids.empty()) throw std::runtime_error("unstable prompt-only result");
+            value = r.prefill_s * 1000;
+        }
+        std::sort(ms.begin(), ms.end());
+        printf("%d,%.6f,%d,%.9g\n", width, ms[1], warm.pending, warm.pending_margin);
+    }
+    return 0;
+} catch (const std::exception & e) {
+    fprintf(stderr, "packed-widths: %s\n", e.what());
+    return 1;
+}
+
 int main(int argc, char ** argv) {
+    if (argc >= 2 && !strcmp(argv[1], "--packed-widths")) return packed_widths(argc, argv);
     std::string model, ids_file, out_dir, want_bdf, tok_str;
     int gpu = -1, blocks = 1;      // 1 = the accepted one-block bring-up, so an unchanged command line is unchanged
     // The cached pass is opt-in and off by default: an unchanged command line cannot ask for retained KV, so
