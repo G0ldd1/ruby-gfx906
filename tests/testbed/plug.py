@@ -21,7 +21,10 @@ def words(n, k=0): return " ".join(WORDS[(i * (k + 3) + i // 7 + k) % len(WORDS)
 
 def serve(toy=None, *args, slots=1, ctx=8192, env=None):
     e = dict(env or {}, **({"G9_TOY": toy} if toy is not None else {}))
-    return Server(binary=A.bin, model=A.model, slots=slots, ctx=ctx, env=e, args=args)
+    for k in range(5):   # many servers start at once here: another one can take the free port first
+        try: return Server(binary=A.bin, model=A.model, slots=slots, ctx=ctx, env=e, args=args)
+        except SystemExit as x:
+            if "cannot listen on" not in str(x) or k == 4: raise
 
 
 def ask(s, text, n=60, headers=None, status=200, **kw):
