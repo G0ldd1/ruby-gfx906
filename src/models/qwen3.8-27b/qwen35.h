@@ -308,10 +308,11 @@ private:
     void mvq(const DevMat & W, float * out);
     // a LoRA beside the weights (GGUFFile::low_rank, adapter.h): mv and mvm add s B (A x) to a matrix that has one
     struct LoraMat { DevBuf A, B; int K = 0, N = 0, r = 0; float s = 1; };
-    std::map<std::string, std::shared_ptr<const LoraMat>> lora_;
+    std::map<std::string, std::vector<std::shared_ptr<const LoraMat>>> lora_;
+    size_t lora_passes_ = 0;
     DevBuf lora_ax_[2];                    // A x of one step; [1]: the far card's
     void lora_load(const std::function<TensorSlice(const TensorInfo &)> & cut, const std::function<bool(const TensorInfo &)> & far);
-    bool lora_mul(std::initializer_list<std::pair<std::string, float *>> mo, int64_t K, LowRankMul & m) const;   // false: none has one
+    bool lora_mul(std::initializer_list<std::pair<std::string, float *>> mo, int64_t K, LowRankMul & m, size_t pass = 0) const;   // false: none in this pass
     void lora_add(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt);
     void mv0(const std::string & name, const float * x, int64_t K, float * out, int nt);   // mv without it
     int mv_split(const std::string & name, const float * x, int64_t K, float * out);   // split-K partials; returns their count

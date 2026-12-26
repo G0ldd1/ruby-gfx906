@@ -45,7 +45,12 @@ int main(int argc, char ** argv) {
 
     GGUFFile f;
     f.open(argv[1]);
-    adapter_from_env(f);
+    try {
+        const auto specs = adapter_stack_from_env();
+        check_adapter_stack_mode(specs);
+        if (specs.empty()) adapter_from_env(f);
+        else apply_adapter_stack(f, specs);
+    } catch (const std::exception & e) { fprintf(stderr, "%s\n", e.what()); return 1; }
     ModelConfig mc = load_config(f);
     const bool add_bos = f.get_int("tokenizer.ggml.add_bos_token", 0) != 0;
     const int bos = (int) f.get_int("tokenizer.ggml.bos_token_id", -1);

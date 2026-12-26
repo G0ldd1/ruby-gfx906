@@ -260,7 +260,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 2) { fprintf(stderr, "usage: g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] ...\n"); return 1; }
+    if (argc < 2) { fprintf(stderr, "usage: g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] [--lora PATH[:SCALE]] [--lora-scaled PATH SCALE] ...\n"); return 1; }
     std::string prompt = "The capital of France is";
     bool chat = false, think = true, show = false;
     int n_gen = 128, n_ctx = 4096, mtp_d = -1;   // -1: not given (the head file's depth, else off); -2: --mtp auto
@@ -268,6 +268,7 @@ int main(int argc, char ** argv) {
     float mtp_gap = -1;
     int draft_vocab = -1;
     std::string mtp_file, image, mmproj, dflash;
+    std::vector<AdapterSpec> adapter_specs;
     int depth = 0, pp = 0, batch = 0;
     bool pipe = false;
     bool kv_q8 = false, kv_host = false, pfile = false, lookup = false;
@@ -309,6 +310,13 @@ int main(int argc, char ** argv) {
         else if (a == "--top-p") sp.top_p = std::stof(next());
         else if (a == "--min-p") sp.min_p = std::stof(next());
         else if (a == "--seed") sp.seed = (uint32_t) std::stoul(next());
+        else if (a == "--lora" || a == "--lora-scaled") {
+            try {
+                const std::string path = next();
+                if (a == "--lora") adapter_specs.push_back(adapter_stack_spec(path));
+                else adapter_specs.push_back({path, adapter_stack_scale(next())});
+            } catch (const std::exception & e) { fprintf(stderr, "%s\n", e.what()); return 1; }
+        }
         else if (a == "--lookup") lookup = true;   // Glimmer, greedy: prompt-lookup drafts verified by forward_n (up to 24 columns)
         else if (a == "--chat-template-file") {
             const std::string p = next();
@@ -322,6 +330,10 @@ int main(int argc, char ** argv) {
         }
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
+    try {
+        if (adapter_specs.empty()) adapter_specs = adapter_stack_from_env();
+        check_adapter_stack_mode(adapter_specs, !dflash.empty());
+    } catch (const std::exception & e) { fprintf(stderr, "%s\n", e.what()); return 1; }
     Text tx(argv[1]);
     std::vector<int32_t> toks;
     std::string rendered;
@@ -339,7 +351,10 @@ int main(int argc, char ** argv) {
 
     GGUFFile f;
     f.open(argv[1]);
-    adapter_from_env(f);
+    try {
+        if (adapter_specs.empty()) adapter_from_env(f);
+        else apply_adapter_stack(f, adapter_specs);
+    } catch (const std::exception & e) { fprintf(stderr, "%s\n", e.what()); return 1; }
     ModelConfig mc = load_config(f);
     if (mc.arch == Arch::FLINT) {   // Flint: plain decode, the prompt in chunks of G9_FLINT_UB tokens
         if (mtp_d < 0) mtp_d = 0;

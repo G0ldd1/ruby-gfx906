@@ -2541,6 +2541,8 @@ static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig &
 
 // G9_FAST (fast.h, on by default): before the weights, because G9_R11_PACK decides how they are stored
 static void q4_fast(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o, std::unique_ptr<GGUFFile> & mapped) {
+    // The packed derivative is built from the original file, without the stack's replacements.
+    if (f.stacked_adapters && f.replaced()) return;
     if (!c.qwen4 || !c.moe || c.gate_up_merged || !fast_on() || !(fast_single(o.replicas) || (fast_split() && fast_layer_split(o.replicas))) ||
         o.share || o.reader || !o.dflash_path.empty() || !o.ple_path.empty() ||
         getenv("G9_PLE") || c.n_layer != 40 || c.n_nextn != 1 || c.n_embd != 2048 ||
@@ -3179,7 +3181,8 @@ void Qwen35::mvq(const DevMat & W, float * out) {
 void Qwen35::lora_load(const std::function<TensorSlice(const TensorInfo &)> & cut, const std::function<bool(const TensorInfo &)> & far) {
     if (o_.share) lora_ = o_.share->lora_;
     int rmax = 0;
-    for (auto & [name, l] : f_.low_rank) {
+    for (auto & [name, slices] : f_.low_rank) for (const auto & l : slices) {
+        lora_passes_ = std::max(lora_passes_, slices.size());
         rmax = std::max(rmax, (int) (l.r + 3) / 4 * 4);
         if (o_.share) continue;
         if (rs_) throw std::runtime_error("adapter: not with the row split (G9_RSPLIT) on this model; use one card, --cards or G9_TSPLIT");
@@ -3211,21 +3214,21 @@ void Qwen35::lora_load(const std::function<TensorSlice(const TensorInfo &)> & cu
         m->A.alloc(A.size() * 2); m->B.alloc(B4.size() * 2);
         G9_CK(hipMemcpy(m->A.p, A.data(), A.size() * 2, hipMemcpyHostToDevice));
         G9_CK(hipMemcpy(m->B.p, B4.data(), B4.size() * 2, hipMemcpyHostToDevice));
-        lora_[name] = std::move(m);
+        lora_[name].push_back(std::move(m));
     }
     if (!rmax) return;
     lora_ax_[0].alloc((size_t) NMAX * 4 * rmax * 4);
     if (split_) { DevScope d(dev_far_); lora_ax_[1].alloc((size_t) NMAX * 4 * rmax * 4); }
 }
 
-bool Qwen35::lora_mul(std::initializer_list<std::pair<std::string, float *>> mo, int64_t K, LowRankMul & m) const {
+bool Qwen35::lora_mul(std::initializer_list<std::pair<std::string, float *>> mo, int64_t K, LowRankMul & m, size_t pass) const {
     m = {};
     if (lora_.empty()) return false;
     m.K = (int) K;
     for (auto & p : mo) {
         const auto it = lora_.find(p.first);
-        if (it == lora_.end()) continue;
-        const LoraMat & l = *it->second;
+        if (it == lora_.end() || pass >= it->second.size()) continue;
+        const LoraMat & l = *it->second[pass];
         if (l.K != K || m.n == 4) throw std::runtime_error("adapter: " + p.first + ": wrong input");
         const int j = m.n++;
         m.A[j] = l.A.p; m.B[j] = l.B.p; m.y[j] = p.second; m.s[j] = l.s; m.N[j] = l.N;
@@ -3236,13 +3239,15 @@ bool Qwen35::lora_mul(std::initializer_list<std::pair<std::string, float *>> mo,
 }
 
 void Qwen35::lora_add(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt) {
-    LowRankMul m;
-    if (!lora_mul(mo, K, m)) return;
-    if (nt > mv_cols_ && gemm_) { gemm_->low_rank(m, x, nt); return; }
-    for (int t = 0; t < nt; t += NMAX) {
-        LowRankMul c = m;
-        for (int j = 0; j < m.n; ++j) c.y[j] += (size_t) t * m.N[j];
-        low_rank_mv(c, x + (size_t) t * K, lora_ax_[far_].as<float>(), std::min(NMAX, nt - t), st_);
+    for (size_t pass = 0; pass < lora_passes_; ++pass) {
+        LowRankMul m;
+        if (!lora_mul(mo, K, m, pass)) break;
+        if (nt > mv_cols_ && gemm_) { gemm_->low_rank(m, x, nt); continue; }
+        for (int t = 0; t < nt; t += NMAX) {
+            LowRankMul c = m;
+            for (int j = 0; j < m.n; ++j) c.y[j] += (size_t) t * m.N[j];
+            low_rank_mv(c, x + (size_t) t * K, lora_ax_[far_].as<float>(), std::min(NMAX, nt - t), st_);
+        }
     }
 }
 
@@ -3595,7 +3600,7 @@ void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const
     const int F = (int) Wu.L.N;
     if (!lora_.empty() && (lora_.count(gn) || lora_.count(un) || lora_.count(dn))) {   // a LoRA beside them: the plain steps, one formula for any nt
         LowRankMul m;
-        if (nt <= mv_cols_ && nt <= NMAX && F % 32 == 0 && M(dn).quant() && Wg.L.N == F && lora_mul({{gn, fg_.as<float>()}, {un, fu_.as<float>()}}, E, m) && m.n == 2) {
+        if (nt <= mv_cols_ && nt <= NMAX && F % 32 == 0 && M(dn).quant() && Wg.L.N == F && lora_passes_ == 1 && lora_mul({{gn, fg_.as<float>()}, {un, fu_.as<float>()}}, E, m) && m.n == 2) {
             mv0(gn, xn_.as<float>(), E, fg_.as<float>(), nt);
             mv0(un, xn_.as<float>(), E, fu_.as<float>(), nt);
             low_rank_glu(m, xn_.as<float>(), lora_ax_[far_].as<float>(), fh_.as<float>(), q8_.p, nt, st_);
