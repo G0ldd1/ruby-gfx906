@@ -43,6 +43,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import warnings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -75,6 +76,24 @@ UD_FILE = "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf"
 INT4_SHA = "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91"
 INT4_BYTES = 15686273440
 INT4_FILE = "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+GSQ_DRAFT_SHA = "0293c28e24edb27727b0609e0bcf26a19dc1b9b3d19bdf5f34274e08a0be1745"
+GSQ_DRAFT_BYTES = 1883988992
+GSQ_DRAFT_FILE = "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
+GSQ_IQ2S_SHA = "fe871ecf9420538c62023caaa024f77c023e8df0509a75ae6e57b7282d2281d0"
+GSQ_IQ2S_BYTES = 11805729024
+GSQ_IQ2S_FILE = "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf"
+GSQ_IQ2XS_SHA = "06ad2611f6118d314d478f52d9b99bc74e58e6185b6f7fe923e3d97ce81f9484"
+GSQ_IQ2XS_BYTES = 10989277440
+GSQ_IQ2XS_FILE = "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf"
+GSQ_IQ3S_SHA = "646f88d3fc5837a5d1c2a5e698c26669c800ca3a693ad069301708849ea984a5"
+GSQ_IQ3S_BYTES = 13442362880
+GSQ_IQ3S_FILE = "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf"
+PENDING_EXPECTED_PATCH = {
+    "GSQ-DRAFT": (GSQ_DRAFT_FILE, GSQ_DRAFT_BYTES, None, "PENDING-PIN"),
+    "GSQ-RCO-IQ2_S": (GSQ_IQ2S_FILE, GSQ_IQ2S_BYTES, None, "PENDING-PIN"),
+    "GSQ-RCO-IQ2_XS": (GSQ_IQ2XS_FILE, GSQ_IQ2XS_BYTES, None, "PENDING-PIN"),
+    "GSQ-RCO-IQ3_S": (GSQ_IQ3S_FILE, GSQ_IQ3S_BYTES, None, "PENDING-PIN"),
+}
 
 # The model column of bench/results.csv holds the admitted GGUF filename STEM. These are written out
 # as literals so the convention is pinned independently of Q.results_token: an edit to that helper
@@ -476,6 +495,10 @@ class TestS1CleanTreeAndAdmittedPins(QualCase):
             UD: (UD_FILE, UD_BYTES, UD_SHA, UD_ROW),
             INT4: (INT4_FILE, INT4_BYTES, INT4_SHA, INT4_ROW),
             DRAFT: (DRAFT_FILE, DRAFT_BYTES, DRAFT_SHA, None),
+            PENDING_DRAFT: (GSQ_DRAFT_FILE, GSQ_DRAFT_BYTES, GSQ_DRAFT_SHA, None),
+            "GSQ-RCO-IQ2_S": (GSQ_IQ2S_FILE, GSQ_IQ2S_BYTES, GSQ_IQ2S_SHA, "muse-glimmer-gsqrco-iq2s"),
+            "GSQ-RCO-IQ2_XS": (GSQ_IQ2XS_FILE, GSQ_IQ2XS_BYTES, GSQ_IQ2XS_SHA, "muse-glimmer-gsqrco-iq2xs"),
+            "GSQ-RCO-IQ3_S": (GSQ_IQ3S_FILE, GSQ_IQ3S_BYTES, GSQ_IQ3S_SHA, "muse-glimmer-gsqrco-iq3s"),
         }
         for pair, (efile, ebytes, esha, row) in expected.items():
             with self.subTest(pair=pair):
@@ -487,10 +510,6 @@ class TestS1CleanTreeAndAdmittedPins(QualCase):
         self.assertEqual((400, 600), Q.TARGETS[ISTA]["pp8192"])
         self.assertEqual((95, 120), Q.TARGETS[UD]["decode"])
         self.assertEqual((450, 650), Q.TARGETS[UD]["pp8192"])
-        for variant in UNPINNED:
-            with self.subTest(unpinned=variant):
-                self.assertIsNone(Q.EXPECTED[variant][2])
-        self.assertIsNone(Q.EXPECTED[PENDING_DRAFT][2])
 
 
 class TestS2RecordsRefusals(QualCase):
@@ -602,40 +621,42 @@ class TestS3NeverPassNeverCrash(QualCase):
         self.assertNotIn("PASS", reason)
 
     def test_unpinned_followups_block_with_a_matching_record(self):
-        """Each follow-up ISTA variant carries no admitted digest. With a NONEMPTY record whose
+        """An unpinned variant carries no admitted digest. With a NONEMPTY record whose
         model_sha256 is a well-formed digest, the check BLOCKS before the identity comparison; the
         defect it replaces was TypeError: 'NoneType' object is not subscriptable."""
-        for variant in UNPINNED:
-            with self.subTest(variant=variant):
-                ev = self.tree(pair=variant)
-                row = Q.ROW_FOR[variant]
-                ev.write_records(rows=[ev.record(row=row, model_id=row,
-                                                 model_sha256=_synthetic_digest("follow-up " + variant))])
-                try:
-                    verdict, reason = ev.kld()
-                except TypeError as exc:
-                    self.fail("TypeError regressed on %s: %s" % (variant, exc))
-                self.assertEqual("BLOCKED", verdict)
-                self.assertIn("PENDING-PIN", reason)
-                self.assertIn(variant, reason)
-                self.assertNotIn("PASS", reason)
+        with mock.patch.dict(Q.EXPECTED, PENDING_EXPECTED_PATCH):
+            for variant in UNPINNED:
+                with self.subTest(variant=variant):
+                    ev = self.tree(pair=variant)
+                    row = Q.ROW_FOR[variant]
+                    ev.write_records(rows=[ev.record(row=row, model_id=row,
+                                                     model_sha256=_synthetic_digest("follow-up " + variant))])
+                    try:
+                        verdict, reason = ev.kld()
+                    except TypeError as exc:
+                        self.fail("TypeError regressed on %s: %s" % (variant, exc))
+                    self.assertEqual("BLOCKED", verdict)
+                    self.assertIn("PENDING-PIN", reason)
+                    self.assertIn(variant, reason)
+                    self.assertNotIn("PASS", reason)
 
     def test_pending_drafter_never_passes(self):
-        """The pending drafter is admitted in name only: as --draft it BLOCKS identity, and as
+        """An unpinned drafter is admitted in name only: as --draft it BLOCKS identity, and as
         --pair it has no gate row, so it FAILs. Neither can PASS."""
-        ev = self.tree()
-        inp = ev.load()
+        with mock.patch.dict(Q.EXPECTED, PENDING_EXPECTED_PATCH):
+            ev = self.tree()
+            inp = ev.load()
 
-        verdict, reason = Q.check_identity_single(inp["rows"], ISTA, PENDING_DRAFT, inp["pins"])
-        self.assertEqual("BLOCKED", verdict)
-        self.assertIn("PENDING-PIN", reason)
-        self.assertIn(PENDING_DRAFT, reason)
+            verdict, reason = Q.check_identity_single(inp["rows"], ISTA, PENDING_DRAFT, inp["pins"])
+            self.assertEqual("BLOCKED", verdict)
+            self.assertIn("PENDING-PIN", reason)
+            self.assertIn(PENDING_DRAFT, reason)
 
-        verdict2, reason2 = Q.check_kld_single(inp["records"], inp["gate"], inp["receipt"],
-                                               inp["k_scores"], PENDING_DRAFT, inp["pins"],
-                                               inp["g_err"], inp["r_err"])
-        self.assertEqual("FAIL", verdict2)
-        self.assertIn("no gate row for pair", reason2)
+            verdict2, reason2 = Q.check_kld_single(inp["records"], inp["gate"], inp["receipt"],
+                                                   inp["k_scores"], PENDING_DRAFT, inp["pins"],
+                                                   inp["g_err"], inp["r_err"])
+            self.assertEqual("FAIL", verdict2)
+            self.assertIn("no gate row for pair", reason2)
 
 
 class TestS4OverridesAndGate(QualCase):
@@ -1152,10 +1173,11 @@ class TestS8ResultsRowIntegrity(QualCase):
         self.assertIn("!= admitted target", reason)
 
     def test_unpinned_drafter_blocks_before_any_row_is_graded(self):
-        ev = self.tree(draft=PENDING_DRAFT)
-        verdict, reason = ev.grade_results()
-        self.assertEqual("BLOCKED", verdict)
-        self.assertIn("PENDING-PIN", reason)
+        with mock.patch.dict(Q.EXPECTED, PENDING_EXPECTED_PATCH):
+            ev = self.tree(draft=PENDING_DRAFT)
+            verdict, reason = ev.grade_results()
+            self.assertEqual("BLOCKED", verdict)
+            self.assertIn("PENDING-PIN", reason)
 
     def test_target_and_drafter_roles_cannot_be_swapped(self):
         ev = self.tree()
@@ -1740,20 +1762,21 @@ class TestQualificationEvidenceChecks(QualCase):
     def test_unpinned_pair_or_draft_blocks_before_grading(self):
         """A pair or drafter with no admitted digest is never graded: the verdict is BLOCKED naming
         PENDING-PIN, whatever the document otherwise says."""
-        ev = self.tree()
-        pins = self.pins(ev)
-        for variant in UNPINNED:
-            with self.subTest(pair=variant):
-                verdict, reason = Q.check_prefix_single(dict(PREFIX_OK), variant, pins)
-                self.assertEqual("BLOCKED", verdict)
-                self.assertIn("PENDING-PIN", reason)
-                verdict2, _ = Q.check_rollback_single(dict(ROLLBACK_OK), variant, DRAFT, pins)
-                self.assertEqual("BLOCKED", verdict2)
-        verdict, reason = Q.check_behavior_single(dict(BEHAVIOR_OK), ISTA, PENDING_DRAFT, pins)
-        self.assertEqual("BLOCKED", verdict)
-        self.assertIn(PENDING_DRAFT, reason)
-        verdict2, _ = Q.check_rollback_single(dict(ROLLBACK_OK), ISTA, PENDING_DRAFT, pins)
-        self.assertEqual("BLOCKED", verdict2)
+        with mock.patch.dict(Q.EXPECTED, PENDING_EXPECTED_PATCH):
+            ev = self.tree()
+            pins = self.pins(ev)
+            for variant in UNPINNED:
+                with self.subTest(pair=variant):
+                    verdict, reason = Q.check_prefix_single(dict(PREFIX_OK), variant, pins)
+                    self.assertEqual("BLOCKED", verdict)
+                    self.assertIn("PENDING-PIN", reason)
+                    verdict2, _ = Q.check_rollback_single(dict(ROLLBACK_OK), variant, DRAFT, pins)
+                    self.assertEqual("BLOCKED", verdict2)
+            verdict, reason = Q.check_behavior_single(dict(BEHAVIOR_OK), ISTA, PENDING_DRAFT, pins)
+            self.assertEqual("BLOCKED", verdict)
+            self.assertIn(PENDING_DRAFT, reason)
+            verdict2, _ = Q.check_rollback_single(dict(ROLLBACK_OK), ISTA, PENDING_DRAFT, pins)
+            self.assertEqual("BLOCKED", verdict2)
 
     # -- prefix --------------------------------------------------------------------
 
