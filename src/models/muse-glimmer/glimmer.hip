@@ -7,9 +7,11 @@
 #include "mv.h"
 #include "device.h"
 #include "glimmer_ts.h"
+#include "../../text/glimmer_vision.h"
 #include <hip/hip_fp16.h>
 #include <rocblas/rocblas.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -1372,5 +1374,7 @@ void Glimmer::lm_head_raw(const float * d_h, const void * hq8, int n, float * d_
     }
     mv_q8(*lm_, 0, hq8, E / QK8, d_out, ld, n, st);
 }
+
+#include "glimmer_vision_gpu.inc"   // the vision tower on a card (G9_VISION_GPU)
 
 } // namespace g9
