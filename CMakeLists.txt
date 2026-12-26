@@ -54,7 +54,7 @@ add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
 set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
-set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp)
+set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/adapter_stack.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp)
 foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/mv.hip src/kernels/gemm.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
           src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip)
@@ -161,6 +161,11 @@ if (TARGET g9-server)
         target_link_libraries(g9-server PRIVATE OpenSSL::Crypto)
     endif()
 endif()
+add_executable(g9-adapter-stack-test EXCLUDE_FROM_ALL tests/adapter-stack.cpp)
+target_include_directories(g9-adapter-stack-test PRIVATE ${LCPP}/vendor)
+target_link_libraries(g9-adapter-stack-test PRIVATE g9core)
+set_target_properties(g9-adapter-stack-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 add_executable(g9-fast-test EXCLUDE_FROM_ALL tests/fast-test.cpp)
 target_link_libraries(g9-fast-test PRIVATE vendor::hash)
 target_include_directories(g9-fast-test PRIVATE ${LCPP}/ggml/include)

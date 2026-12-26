@@ -77,7 +77,7 @@ AdapterInfo apply_adapter(GGUFFile & f, const std::string & path, float scale, i
         throw std::runtime_error("adapter: " + path + " would make the model " + std::to_string(in.grown / 1000000) + " MB larger: use a model file with the adapter merged in");
 
     double d2 = 0, w2 = 0;
-    std::map<std::string, LowRank> low;
+    std::map<std::string, std::vector<LowRank>> low;
     std::vector<std::pair<std::string, std::vector<uint8_t>>> done;
     for (auto & [name, p] : ps) {
         const std::vector<float> A = to_f32(a, *p.A), B = to_f32(a, *p.B);
@@ -98,7 +98,7 @@ AdapterInfo apply_adapter(GGUFFile & f, const std::string & path, float scale, i
             ggml_fp32_to_fp16_row(bt.data(), l.B.data(), (int64_t) bt.size());
             in.beside_bytes += (int64_t) l.bytes();
             ++in.beside;
-            low.emplace(name, std::move(l));
+            low[name].push_back(std::move(l));
             continue;
         }
         const auto * tr = ggml_get_type_traits(W.type);

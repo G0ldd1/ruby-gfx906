@@ -76,7 +76,8 @@ public:
     // other bytes, in another type if given, for one matrix or array of the same shape (LoRA adapters: adapter.h)
     void replace(const std::string & name, ggml_type type, std::vector<uint8_t> && bytes);
     bool replaced() const { return !own_.empty(); }
-    std::map<std::string, LowRank> low_rank;   // by the matrix's name; set by apply_adapter
+    std::map<std::string, std::vector<LowRank>> low_rank;   // per matrix, in adapter order
+    bool stacked_adapters = false;   // runtime loaded through --lora/G9_LORA
 
 private:
     std::string key_(const std::string & k) const;

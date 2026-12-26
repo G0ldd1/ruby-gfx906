@@ -27,4 +27,12 @@ AdapterInfo apply_adapter(GGUFFile & f, const std::string & path, float scale = 
 // G9_ADAPTER=FILE (G9_ADAPTER_SCALE, default 1; G9_ADAPTER_BESIDE: beside, 0 also lifts max_grow): apply_adapter and one line on stderr. Unset, empty or "off": nothing.
 bool adapter_from_env(GGUFFile & f);
 
+struct AdapterSpec { std::string path; float scale = 1.0f; };
+float adapter_stack_scale(const std::string & value);
+AdapterSpec adapter_stack_spec(const std::string & value);
+std::vector<AdapterSpec> adapter_stack_from_env();
+void check_adapter_stack_mode(const std::vector<AdapterSpec> & specs, bool incompatible = false);
+size_t adapter_stack_budget(const GGUFFile & f, const std::vector<AdapterSpec> & specs);
+void apply_adapter_stack(GGUFFile & f, const std::vector<AdapterSpec> & specs);
+
 } // namespace g9
