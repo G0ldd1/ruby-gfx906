@@ -49,7 +49,8 @@ Two, yes. The layer split (`-e G9_SPLIT=1,0`) puts the first layers on one card 
 the same as on one card, long prompts and several chats at once get faster, and it is the mode for two 16 GB cards.
 The tensor split (`-e G9_TSPLIT=0,1`) is an opt-in for Qwen3.8-27B that makes a single chat faster; it is not available
 for Qwen4. On two 32 GB cards, the row split (`-e G9_RSPLIT=0,1`) makes a single Qwen4 chat faster, and `-e G9_CARDS=0,1` puts
-a whole copy on each card for several chats at once. See [multi-gpu.md](multi-gpu.md). More than two cards: not yet.
+a whole copy on each card for several chats at once. See [multi-gpu.md](multi-gpu.md). More than two cards: the layer
+split takes three or four (`-e G9_SPLIT=2,1,0`), not measured yet; the other modes take two.
 
 ## Can it offload to system RAM?
 

@@ -42,6 +42,32 @@ docker run ... -e G9_SPLIT=1,0:22 ...       # or say where: layers 0-21 on card 
 - The layer split makes no peer-to-peer copies: state goes through host memory, so it works on boards where one card has a
   small (16 GB) BAR.
 
+### Three and four cards
+
+```
+docker run ... -e G9_SPLIT=2,1,0 ...            # three cards in layer order; the last one (0) holds the output head
+docker run ... -e G9_SPLIT=3,2,1,0 ...          # four cards; Ruby picks the three cuts
+docker run ... -e G9_SPLIT=2,1,0:14,27 ...      # or say where: layers 0-13 on card 2, 14-26 on card 1, 27 on and the head on card 0
+```
+
+- `G9_SPLIT=a,b[,c[,d]][:K1[,K2[,K3]]]`: two to four cards, named in the order the layers run. The last card is `home`:
+  it holds the output head and the embeddings, and the MTP head when one is loaded. A card runs the layers from its cut
+  up to the next one, so `n` cards take `n - 1` cuts, each higher than the one before. Every card runs at least one layer;
+  on Qwen4 the first cut lies past the PLE layer. `far,home` and `far,home:K` are the two-card form of the same.
+- Without cuts Ruby picks them from the free memory of all the cards: the cuts that fit the largest context, and among
+  those the ones with the most even weights. The log names them (`fit: layer split: cuts 14,27 chosen`).
+- The state crosses once at each cut, through host memory as with two cards. Each cut has its own buffer, so the chunks
+  of a long prompt can be on different cards at the same time.
+- What a two-card layer split refuses, three and four cards refuse too (the DFlash2 drafter, `--cards`, the other splits).
+- Chats that write at the same time do not draft with MTP in flight: that is for two cards, and three and four take the
+  rounds of `G9_PIPE_MTP=0`. One Qwen4 chat that writes with MTP starts early as with two cards: the first card starts on
+  the next drafts while the others still check the last ones (`G9_PNXT_A=0`: off).
+- `ruby` (its planner, `ruby serve`, `ruby run`) sets up two cards only; for three or four, start the container or
+  g9-server with `G9_SPLIT` yourself.
+- **Not measured yet.** Three and four cards have not been run on real cards at the time of writing: no speeds, and the
+  byte-for-byte equality with one card that the release gate checks for two cards has not been checked for more. Each
+  extra cut adds one more trip through host memory for every token; what that costs a single chat is not measured.
+
 Measured on two MI50 32 GB, 2026-12-09, same session, cool cards, current power cap. Qwen4-35B-A3B UD-Q4_K_XL:
 
 | | One card | Layer split |
