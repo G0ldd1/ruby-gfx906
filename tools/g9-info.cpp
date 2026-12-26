@@ -127,7 +127,7 @@ int main(int argc, char ** argv) {
             if (lm.arch == Arch::NEMOTRON || lm.arch == Arch::MUSE) {
                 printf("%s: tensor layouts are not classified (%s)\n", f.arch().c_str(), lm.arch == Arch::MUSE ?
                          "the greedy path loads the tensors it names: g9-gen --muse-greedy, g9-server --experimental-muse" :
-                         (Cascade::matches(lm) ? "Cascade-3 uses native GGUF rows" : "unknown Nemotron geometry"));
+                         (Cascade::matches(lm) ? "Cascade-3 uses packed projections and native embedding rows" : "unknown Nemotron geometry"));
                 return 0;
             }
             layouts(f, lm); return 0;

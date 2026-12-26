@@ -1,4 +1,7 @@
 #include "cascade.h"
+#include "dgraph.h"
+#include "gemm.h"
+#include "model.h"
 #include "planner.h"
 #include "upload.h"
 #include <algorithm>
@@ -7,49 +10,13 @@
 #include <type_traits>
 namespace g9 {
 namespace {
-// One gfx906 wave per output. Inputs to quantized projections use the
-// reference Q8_0 activation rounding, including the fp16 block scale.
+// One 64-lane wave per reduction on gfx906.
 __device__ float sum64(float a) {
     for (int j = 32; j; j >>= 1)
         a += __shfl_xor(a, j, 64);
     return a;
 }
-__global__ void round8(float *out, const float *x) {
-    int i = blockIdx.x * 32 + threadIdx.x;
-    float v = x[i], a = fabsf(v);
-    for (int j = 16; j; j >>= 1)
-        a = fmaxf(a, __shfl_xor(a, j, 32));
-    float d = a / 127;
-    out[i] = d ? nearbyintf(v * (1 / d)) * float(__half(d)) : 0;
-}
-// Q5_1 uses Q8_1 activations. GGML rounds the block sum separately
-// from the scale. Reconstructing it from rounded values changes routing.
-__global__ void round81(float *out, const float *x) {
-    int i = blockIdx.x * 32 + threadIdx.x;
-    float v = x[i], a = fabsf(v);
-    for (int j = 16; j; j >>= 1)
-        a = fmaxf(a, __shfl_xor(a, j, 32));
-    float d = a / 127.f, q = a ? nearbyintf(v * (127.f / a)) : 0.f;
-    out[i] = q;
-    for (int j = 16; j; j >>= 1)
-        q += __shfl_xor(q, j, 32);
-    if (!threadIdx.x) {
-        out[gridDim.x * 32 + blockIdx.x] = float(__half(q * d));
-        out[gridDim.x * 33 + blockIdx.x] = float(__half(d));
-    }
-}
-// K-quants use 256-element Q8_K activation blocks with an fp32 scale.
-__global__ void roundK(float *dst, const float *src) {
-    int j = blockIdx.x * 256 + threadIdx.x;
-    float a = 0;
-    for (int i = 0; i < 256; i += 64)
-        a = fmaxf(a, fabsf(src[j + i]));
-    for (int i = 32; i; i >>= 1)
-        a = fmaxf(a, __shfl_xor(a, i, 64));
-    float inv = a ? 127.f / a : 0.f;
-    for (int i = 0; i < 256; i += 64)
-        dst[j + i] = inv ? nearbyintf(src[j + i] * inv) * (1.f / inv) : 0;
-}
+// Only embeddings stay in native GGUF layout for direct graph-safe indexing.
 __device__ float half_at(const unsigned char *p) { return float(*reinterpret_cast<const __half *>(p)); }
 __device__ float readw(const float *w, int t, size_t i) {
     if (!t)
@@ -95,118 +62,6 @@ __device__ float readw(const float *w, int t, size_t i) {
     return half_at(b) * scale * q - half_at(b + 2) * minv;
 }
 
-// Group up to eight token/expert pairs so a wave reuses one weight row.
-// The output scatter preserves each token's original top-six order.
-struct Tile {
-    int expert, count, slot[8];
-};
-__global__ void group_routes(const int *ids, int count, Tile *tiles, int *used) {
-    __shared__ int counts[128], first[128], offsets[128];
-    int e = threadIdx.x;
-    counts[e] = 0;
-    offsets[e] = 0;
-    __syncthreads();
-    for (int i = e; i < count; i += 128)
-        atomicAdd(&counts[ids[i]], 1);
-    __syncthreads();
-    // The sum of ceil(count[e]/8) never exceeds either count
-    // or 128+ceil(count/8), so no device-to-host dispatch count is needed.
-    int start = 0;
-    for (int i = 0; i < e; i++)
-        start += (counts[i] + 7) / 8;
-    first[e] = start;
-    for (int i = 0; i < counts[e]; i += 8) {
-        auto &t = tiles[start + i / 8];
-        t.expert = e;
-        t.count = min(8, counts[e] - i);
-    }
-    if (e == 127)
-        *used = start + (counts[e] + 7) / 8;
-    __syncthreads();
-    for (int i = e; i < count; i += 128) {
-        int id = ids[i], s = atomicAdd(&offsets[id], 1);
-        tiles[first[id] + s / 8].slot[s % 8] = i;
-    }
-}
-template <int Width, int Type>
-__global__ void mv(float *out, const float *x, const float *w, int t, int n, int rows, int batch, const int *ids,
-                   const Tile *tiles, const int *used, bool down, bool relu) {
-    constexpr bool affine = Type == GGML_TYPE_Q5_1;
-    int r = affine ? 8 * blockIdx.x + threadIdx.x / 8 : blockIdx.x;
-    int l = affine ? threadIdx.x % 8 : threadIdx.x, group = blockIdx.y;
-    int count = min(Width, batch - group * Width), expert = 0, slot[Width];
-    if (ids) {
-        if constexpr (Width == 1) {
-            expert = ids[group];
-            count = 1;
-            slot[0] = group;
-        } else {
-            if (group >= *used)
-                return;
-            auto &tile = tiles[group];
-            expert = tile.expert;
-            count = tile.count;
-#pragma unroll
-            for (int j = 0; j < Width; j++)
-                slot[j] = j < count ? tile.slot[j] : 0;
-        }
-    } else {
-#pragma unroll
-        for (int j = 0; j < Width; j++)
-            slot[j] = j < count ? group * Width + j : 0;
-    }
-    size_t base = (size_t(r) + expert * rows) * n;
-    float s[Width] = {};
-    if constexpr (affine) {
-        // Eight lanes per row, each accumulating a four-value integer dot
-        // before applying the block scale, as in ggml_vec_dot_q5_1_q8_1.
-        int blocks = n / 32;
-        int total = batch * (down ? 6 : 1) * blocks;
-        const float *sums = x + total * 32, *scales = sums + total;
-        float offset[Width] = {};
-        for (int i = 0; i < blocks; i++) {
-            auto b = reinterpret_cast<const unsigned char *>(w) + (base / 32 + i) * 24;
-            float d = half_at(b), m = half_at(b + 2);
-            unsigned high = b[4 + l / 2] >> (4 * (l % 2));
-            int q[4];
-#pragma unroll
-            for (int k = 0; k < 4; k++)
-                q[k] = ((b[8 + (l % 4) * 4 + k] >> (4 * (l / 4))) & 15) | (((high >> k) & 1) << 4);
-#pragma unroll
-            for (int j = 0; j < Width; j++) {
-                int a = (ids && !down ? slot[j] / 6 : slot[j]) * blocks + i;
-                int dot = 0;
-#pragma unroll
-                for (int k = 0; k < 4; k++)
-                    dot += q[k] * int(x[a * 32 + l * 4 + k]);
-                s[j] = fmaf(float(dot), d * scales[a], s[j]);
-                offset[j] += m * sums[a];
-            }
-        }
-#pragma unroll
-        for (int j = 0; j < Width; j++) {
-            for (int mask = 4; mask; mask >>= 1)
-                s[j] += __shfl_xor(s[j], mask, 8);
-            s[j] += offset[j];
-        }
-    } else {
-        for (int i = l; i < n; i += 64) {
-            float a = readw(w, Type < 0 ? t : Type, base + i);
-#pragma unroll
-            for (int j = 0; j < Width; j++)
-                s[j] = fmaf(x[(ids && !down ? slot[j] / 6 : slot[j]) * n + i], a, s[j]);
-        }
-#pragma unroll
-        for (int j = 0; j < Width; j++)
-            s[j] = sum64(s[j]);
-    }
-    if (!l) {
-        for (int j = 0; j < count; j++) {
-            float v = s[j];
-            out[r + slot[j] * rows] = relu ? fmaxf(v, 0.f) * fmaxf(v, 0.f) : v;
-        }
-    }
-}
 __global__ void embed(float *x, const float *w, int t, const int *tokens) {
     int id = tokens[blockIdx.y];
     x += blockIdx.y * 2688;
@@ -226,38 +81,163 @@ __global__ void norm(float *y, const float *x, const float *w, int n, int groups
     for (int j = threadIdx.x; j < n; j += 64)
         y[off + j] = x[off + j] * scale * w[weightOffset + j];
 }
-__global__ void residual(float *x, const float *y, const float *experts, const float *scores) {
+__global__ void residual(float *x, const float *y, const float *experts, const float *scores, const int *perm) {
     int i = blockIdx.x * 64 + threadIdx.x;
     int row = blockIdx.y;
     x += row * 2688;
     y += row * 2688;
     scores += row * 6;
-    if (experts)
-        experts += row * 6 * 2688;
+
     float v = 0;
     if (experts)
         for (int e = 0; e < 6; e++)
-            v += experts[e * 2688 + i] * scores[e];
+            v += experts[(perm ? perm[row * 6 + e] : row * 6 + e) * 2688 + i] * scores[e];
     x[i] += v + y[i];
 }
-__global__ void route(float *logits, const float *bias, int *ids, float *scores) {
-    logits += 128 * blockIdx.x;
-    ids += 6 * blockIdx.x;
-    scores += 6 * blockIdx.x;
-    for (int i = 0; i < 128; i++)
-        logits[i] = 1 / (1 + expf(-logits[i]));
-    float total = 0;
+// F32 router weights must not be rounded to q8.
+__global__ void router(float *out, const float *x, const float *w) {
+    int h = blockIdx.x, t = blockIdx.y;
+    float s = 0;
+    for (int i = threadIdx.x; i < 2688; i += 64)
+        s = fmaf(x[t * 2688 + i], w[h * 2688 + i], s);
+    s = sum64(s);
+    if (!threadIdx.x)
+        out[t * 128 + h] = s;
+}
+__global__ void route(const float *logits, const float *bias, int *ids, float *scores) {
+    int row = blockIdx.x, l = threadIdx.x;
+    float p[2];
+    for (int j = 0; j < 2; j++)
+        p[j] = 1.f / (1.f + expf(-logits[128 * row + l + j * 64]));
+    float sum = 0, values[6];
     for (int e = 0; e < 6; e++) {
-        int k = 0;
-        for (int i = 1; i < 128; i++)
-            if (logits[i] + bias[i] > logits[k] + bias[k])
-                k = i;
-        ids[e] = k;
-        total += scores[e] = logits[k];
-        logits[k] = -INFINITY;
+        int id = l;
+        float v = p[0] + bias[l], alt = p[1] + bias[l + 64];
+        if (alt > v) {
+            v = alt;
+            id += 64;
+        }
+        for (int k = 32; k; k >>= 1) {
+            float q = __shfl_xor(v, k, 64);
+            int r = __shfl_xor(id, k, 64);
+            if (q > v || (q == v && r < id)) {
+                v = q;
+                id = r;
+            }
+        }
+        float s = __shfl(p[id / 64], id % 64, 64);
+        if (l == id % 64)
+            p[id / 64] = -INFINITY;
+        if (!l)
+            ids[row * 6 + e] = id;
+        sum += s;
+        values[e] = s;
     }
-    for (int e = 0; e < 6; e++)
-        scores[e] = scores[e] / fmaxf(6.103515625e-5f, total) * 2.5f;
+    if (!l)
+        for (int e = 0; e < 6; e++)
+            scores[row * 6 + e] = values[e] / fmaxf(sum, 6.103515625e-5f) * 2.5f;
+}
+// GGML's affine Q5 dot uses the unrounded scale to form the block sum.
+// The shared q8_1 path rounds ties away from zero. For Q5 matrices use
+// nearest-even, as in the CPU reference. ReLU squared runs before packing.
+struct Activation {
+    __half2 ds;
+    int8_t q[32];
+};
+static_assert(sizeof(Activation) == Q8_BYTES);
+// Q5_1 has an additive offset. Match the reference's independent offset
+// accumulator and its eight lanes of four products, reading packed v4 directly.
+__global__ void affine_dot(const uint8_t *weights, const Activation *x, float *out, int K, int N, const int *ids,
+                           bool up) {
+    int row = blockIdx.x * 8 + threadIdx.x / 8, l = threadIdx.x % 8, z = blockIdx.y;
+    int blocks = K / 32;
+    int expert = ids ? ids[z] : 0;
+    x += blocks * (up ? z / 6 : z);
+    float sum = 0, bias = 0;
+    for (int i = 0; i < blocks; i++) {
+        auto w = weights + ((size_t(expert) * N + row) / 64 * blocks + i) * 1536;
+        auto first = w + (row % 64) * 16;
+        unsigned high = first[4 + l / 2] >> (4 * (l % 2));
+        const uint8_t *low = l % 4 < 2 ? first + 8 + (l % 4) * 4 : w + 1024 + (l % 4 - 2) * 256 + (row % 64) * 4;
+        int dot = 0;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int u = ((low[j] >> (4 * (l / 4))) & 15) | (((high >> j) & 1) << 4);
+            dot += u * x[i].q[l * 4 + j];
+        }
+        float2 ds = __half22float2(x[i].ds);
+        sum = fmaf(float(dot), half_at(first) * ds.x, sum);
+        bias += half_at(first + 2) * ds.y;
+    }
+    for (int j = 4; j; j >>= 1)
+        sum += __shfl_xor(sum, j, 8);
+    if (!l)
+        out[z * N + row] = sum + bias;
+}
+template <bool Relu, bool Even> __global__ void pack(const float *x, Activation *out, int n) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n)
+        return;
+    float v = x[i];
+    if constexpr (Relu) {
+        v = fmaxf(v, 0.f);
+        v *= v;
+    }
+    float a = fabsf(v);
+    for (int j = 16; j; j >>= 1)
+        a = fmaxf(a, __shfl_xor(a, j, 32));
+    float d = a / 127.f;
+    int q = a ? (Even ? nearbyintf(v * (127.f / a)) : roundf(v / d)) : 0;
+    int total = q;
+    for (int j = 16; j; j >>= 1)
+        total += __shfl_xor(total, j, 32);
+    out[i / 32].q[i % 32] = q;
+    if (!(i % 32))
+        out[i / 32].ds = make_half2(d, d * total);
+}
+__global__ void square(float *x, int n) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) {
+        float v = fmaxf(x[i], 0.f);
+        x[i] = v * v;
+    }
+}
+// Scatter into contiguous, independently padded expert rows. The inverse
+// permutation lets the residual sum in the original selection order.
+__global__ void group(const int *ids, int count, int width, int up, int down, int *perm, int *src, int2 *iu,
+                      int2 *idn, int *total) {
+    __shared__ int counts[128], offset[128], begin[128];
+    int e = threadIdx.x;
+    counts[e] = 0;
+    offset[e] = 0;
+    __syncthreads();
+    for (int j = e; j < count; j += 128)
+        atomicAdd(counts + ids[j], 1);
+    __syncthreads();
+    int start = 0;
+    for (int j = 0; j < e; j++)
+        start += (counts[j] + width - 1) / width * width;
+    int end = start + (counts[e] + width - 1) / width * width;
+    begin[e] = start;
+    for (int i = start; i < end; i += up)
+        iu[i / up] = make_int2(e, i);
+    for (int i = start; i < end; i += down)
+        idn[i / down] = make_int2(e, i);
+    for (int i = start + counts[e]; i < end; i++)
+        src[i] = 0;
+    if (e == 127)
+        *total = end;
+    __syncthreads();
+    for (int j = e; j < count; j += 128) {
+        int h = ids[j], r = begin[h] + atomicAdd(offset + h, 1);
+        perm[j] = r;
+        src[r] = j / 6;
+    }
+}
+__global__ void gather(const int *src, const int *x, int *out) {
+    int t = blockIdx.x;
+    for (int i = threadIdx.x; i < 756; i += 256)
+        out[t * 756 + i] = x[src[t] * 756 + i];
 }
 __global__ void conv(float *out, float *past, const float *in, const float *w, const float *b, int batch) {
     // Serialize time within each channel; the projection batch is parallel.
@@ -291,25 +271,58 @@ __global__ void scan(float *out, float *st, const float *z, const float *x, cons
     }
 }
 // Online softmax, no positional rotation in Nemotron-H.
-__global__ void attention(float *out, const float *q, const __half *cache, int pos) {
-    pos += blockIdx.y;
-    q += blockIdx.y * 4096;
-    out += blockIdx.y * 4096;
-    int i = blockIdx.x * 128 + threadIdx.x;
-    float m = -INFINITY, d = 0, a = 0, b = 0;
-    for (int j = 0; j <= pos; j++) {
-        auto k = cache + j * 512 + (blockIdx.x / 16) * 128 + threadIdx.x;
-        float s = sum64(q[i] * float(k[0]) + q[i + 64] * float(k[64])) * 0.08838834765f;
+// Eight independent segments per query. Each wave carries an unnormalised
+// value sum and its own softmax maximum. Merge them in a fixed order so
+// prefill and graph replay use the same key order for every absolute row.
+__global__ void attention(float *out, const float *q, const __half *cache, const int *base) {
+    constexpr int parts = 8;
+    __shared__ float partial[parts][130];
+    int pos = *base + blockIdx.y;
+    int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
+    int i = blockIdx.y * 4096 + blockIdx.x * 128 + lane;
+    float qa = q[i], qb = q[i + 64], m = -INFINITY, d = 0, a = 0, b = 0;
+    int n = pos + 1;
+    int stride = pos < 128 ? n : (n + parts - 1) / parts;
+    for (int j = wave * stride; j < min(n, (wave + 1) * stride); ++j) {
+        auto k = cache + size_t(j) * 512 + (blockIdx.x / 16) * 128 + lane;
+        float s = sum64(qa * float(k[0]) + qb * float(k[64])) * 0.08838834765f;
         float mx = fmaxf(m, s), u = expf(m - mx), v = expf(s - mx);
         a = a * u + v * float(k[256]);
         b = b * u + v * float(k[320]);
         d = d * u + v;
         m = mx;
     }
+    if (pos < 128) {
+        if (!wave) {
+            out[i] = a / d;
+            out[i + 64] = b / d;
+        }
+        return;
+    }
+    partial[wave][lane] = a;
+    partial[wave][lane + 64] = b;
+    if (!lane) {
+        partial[wave][128] = m;
+        partial[wave][129] = d;
+    }
+    __syncthreads();
+    if (wave)
+        return;
+    float mx = partial[0][128];
+    for (int j = 1; j < parts; j++)
+        mx = fmaxf(mx, partial[j][128]);
+    a = b = d = 0;
+    for (int j = 0; j < parts; j++) {
+        float w = expf(partial[j][128] - mx);
+        d += partial[j][129] * w;
+        a += partial[j][lane] * w;
+        b += partial[j][lane + 64] * w;
+    }
     out[i] = a / d;
     out[i + 64] = b / d;
 }
-__global__ void save(__half *dst, const float *src, int batch) {
+__global__ void save(__half *dst, const float *src, int batch, const int *pos) {
+    dst += 512 * (*pos);
     int i = blockIdx.x * 64 + threadIdx.x;
     dst[blockIdx.y * 512 + i] = __half(src[(i / 256 * batch + blockIdx.y) * 256 + i % 256]);
 }
@@ -349,7 +362,9 @@ size_t Cascade::validate(const GGUFFile &f, const ModelConfig &mc, std::vector<c
             (t != GGML_TYPE_COUNT ? w->type != t : !supported(w->type)))
             throw std::runtime_error("Cascade: unsupported shape or type for " + name);
         tensors.push_back(w);
-        bytes += (w->nbytes + 255) & ~size_t(255);
+        const size_t size =
+            w->type == GGML_TYPE_F32 || name == "token_embd.weight" ? w->nbytes : weight_layout(*w).bytes;
+        bytes += ((size + 255) & ~size_t(255)) + 256;
     };
     require("output.weight", 2688, 131072, 1);
     require("output_norm.weight", 2688, 1, 1, GGML_TYPE_F32);
@@ -388,6 +403,93 @@ size_t Cascade::validate(const GGUFFile &f, const ModelConfig &mc, std::vector<c
         throw std::runtime_error("unexpected Cascade tensors");
     return bytes;
 }
+struct Cascade::Engine {
+    struct Layer {
+        const float *norm, *conv, *bias, *dt, *a, *d, *groupNorm, *router, *correction;
+        const DevMat *in, *out, *q, *k, *v, *up, *down, *sharedUp, *sharedDown;
+        int upWidth, downWidth;
+        bool affine;
+    } layers[52]{};
+    Weights weights;
+    DevBuf embedding, input;
+    int type;
+    const float *finalNorm;
+    const DevMat *head;
+    hipStream_t stream = nullptr;
+    std::unique_ptr<Gemm> gemm;
+    DGraphs graph;
+    DStepBuf step;
+    bool wide, even, mixed;
+    Engine(const GGUFFile &f) {
+        auto &emb = f.at("token_embd.weight");
+        // The mixed Q5_0/Q5_1 family needs separate affine offsets. Uniform
+        // Q5_1 keeps the shared packed kernels, which have lower KLD there.
+        type = emb.type;
+        mixed = type == GGML_TYPE_Q5_0;
+        even = type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1;
+        embedding.alloc(emb.nbytes);
+        upload_pageable(embedding.p, f.data(emb), emb.nbytes, nullptr);
+        weights.load(
+            f, [](const TensorInfo &t) { return t.type != GGML_TYPE_F32; },
+            [](const TensorInfo &t) { return t.name == "token_embd.weight"; });
+        finalNorm = weights.vec("output_norm.weight");
+        head = &weights.mat("output.weight");
+        for (int i = 0; i < 52; i++) {
+            auto &l = layers[i];
+            auto p = "blk." + std::to_string(i) + ".";
+            auto mat = [&](const char *name) { return &weights.mat(p + name + ".weight"); };
+            auto vec = [&](const char *name) { return weights.vec(p + name); };
+            l.norm = vec("attn_norm.weight");
+            if (pattern[i] == 'S') {
+                l.in = mat("ssm_in");
+                l.out = mat("ssm_out");
+                l.conv = vec("ssm_conv1d.weight");
+                l.bias = vec("ssm_conv1d.bias");
+                l.dt = vec("ssm_dt.bias");
+                l.a = vec("ssm_a");
+                l.d = vec("ssm_d");
+                l.groupNorm = vec("ssm_norm.weight");
+            } else if (pattern[i] == 'A') {
+                l.q = mat("attn_q");
+                l.k = mat("attn_k");
+                l.v = mat("attn_v");
+                l.out = mat("attn_output");
+            } else {
+                l.up = mat("ffn_up_exps");
+                l.down = mat("ffn_down_exps");
+                l.sharedUp = mat("ffn_up_shexp");
+                l.sharedDown = mat("ffn_down_shexp");
+                l.router = vec("ffn_gate_inp.weight");
+                l.correction = vec("exp_probs_b.bias");
+                l.affine = mixed && l.down->L.type == GGML_TYPE_Q5_1;
+                l.upWidth = mv_q8_items_nt(*l.up);
+                l.downWidth = mv_q8_items_nt(*l.down);
+                if (!l.upWidth || !l.downWidth || l.upWidth > 8 || l.downWidth > 8)
+                    throw std::runtime_error("Cascade needs packed expert weights");
+            }
+        }
+        step.alloc();
+        input.alloc(chunk * 4);
+        G9_CK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+        // Wide GEMM is opt-in: its activation arithmetic differs from the
+        // decode kernels. Default packed batches preserve byte-exact replay.
+        wide = !even && type == GGML_TYPE_IQ4_NL && getenv("G9_CASCADE_GEMM") && atoi(getenv("G9_CASCADE_GEMM"));
+        if (wide) {
+            try {
+                gemm = std::make_unique<Gemm>(stream);
+            } catch (...) {
+                (void)hipStreamDestroy(stream);
+                throw;
+            }
+        }
+    }
+    ~Engine() {
+        graph.invalidate();
+        gemm.reset();
+        if (stream)
+            (void)hipStreamDestroy(stream);
+    }
+};
 Cascade::Cascade(const GGUFFile &f, int ctx) : capacity(ctx) {
     auto mc = load_config(f);
     std::vector<const TensorInfo *> tensors;
@@ -401,22 +503,19 @@ Cascade::Cascade(const GGUFFile &f, int ctx) : capacity(ctx) {
     G9_CK(hipMemGetInfo(&free, &total));
     auto plan = plan_memory(mc, bytes, free, ctx, 1, KvType::F16, 0);
     fprintf(stderr, "%s\n", plan.summary().c_str());
-    weights.alloc(bytes);
     work.alloc(plan.scratch);
     state.alloc(plan.state_per_slot);
     kv.alloc(ctx * plan.kv_per_token);
-    size_t off = 0;
-    for (auto t : tensors) {
-        auto dst = weights.as<char>() + off;
-        upload_pageable(dst, f.data(*t), t->nbytes, nullptr);
-        table.emplace(t->name, Matrix{(float *)dst, t->type});
-        off += (t->nbytes + 255) & ~size_t(255);
-    }
+    engine = std::make_unique<Engine>(f);
     reset();
+}
+Cascade::~Cascade() {
+    if (engine)
+        (void)hipStreamSynchronize(engine->stream);
 }
 void Cascade::reset() {
     history.clear();
-    G9_CK(hipMemset(state.p, 0, state.n));
+    G9_CK(hipMemsetAsync(state.p, 0, state.n, engine->stream));
 }
 void Cascade::rewind(size_t pos) {
     if (pos > history.size())
@@ -446,7 +545,8 @@ bool Cascade::prefill(const std::vector<int32_t> &tokens, const std::function<bo
 void Cascade::logits_to_host(float *dest) {
     if (history.empty())
         throw std::logic_error("no Cascade logits");
-    G9_CK(hipMemcpy(dest, work.p, 131072 * 4, hipMemcpyDeviceToHost));
+    G9_CK(hipMemcpyAsync(dest, work.p, 131072 * 4, hipMemcpyDeviceToHost, engine->stream));
+    G9_CK(hipStreamSynchronize(engine->stream));
     for (int i = 0; i < n_vocab(); i++)
         if (!std::isfinite(dest[i]))
             throw std::runtime_error("Cascade nonfinite logits");
@@ -457,91 +557,141 @@ void Cascade::decode(int32_t token) {
     forward(&token, 1, true);
 }
 void Cascade::forward(const int32_t *tokens, int batch, bool output) {
+    auto &e = *engine;
+    auto stream = e.stream;
     int pos = history.size();
-    // Scratch offsets are in floats and use the live chunk size.
-    auto logits = work.as<float>(), x = logits + 131072, y = x + batch * 2688, z = y + batch * 2688,
-         a = z + batch * 2688, b = a + batch * 16384, c = b + batch * 16384, tmp = c + batch * 16384,
-         scores = tmp + batch * 16384;
-    static_assert(sizeof(Tile) * 6 + 14 * sizeof(int) <= 400 * sizeof(float));
-    int *ids = (int *)(scores + 6 * batch), *input = ids + 6 * batch, *used = input + batch;
-    auto tiles = reinterpret_cast<Tile *>(used + 1);
-    G9_CK(hipMemcpy(input, tokens, batch * 4, hipMemcpyHostToDevice));
-    std::string p;
-    auto w = [&](const char *name) { return table.at(p + name).p; };
-    auto project = [&](const char *name, float *dst, float *src, int n, int rows, bool experts = false,
-                       bool down = false, bool act = false) {
-        auto m = table.at(p + name);
-        int nt = dst == logits ? 1 : batch;
-        if (m.type) {
-            int elems = n * nt * (down ? 6 : 1);
-            if (m.type == GGML_TYPE_Q4_K || m.type == GGML_TYPE_Q5_K || m.type == GGML_TYPE_Q6_K)
-                roundK<<<elems / 256, 64>>>(tmp, src);
-            else if (m.type == GGML_TYPE_Q5_1)
-                round81<<<elems / 32, 32>>>(tmp, src);
+    // DStepBuf is ordered by the stream. This avoids a pageable host
+    // copy racing the first kernel in a replayed graph.
+    e.step.set(stream, 0, tokens[0], pos);
+    if (batch > 1)
+        G9_CK(hipMemcpyAsync(e.input.p, tokens, batch * 4, hipMemcpyHostToDevice, stream));
+    auto run = [&] {
+        // Each expert wastes at most seven rows when both item widths are
+        // powers of two <= 8. Only real rows appear in the inverse map.
+        constexpr int padded = chunk * 6 + 128 * 7;
+        auto logits = work.as<float>(), x = logits + 131072, y = x + chunk * 2688, z = y + chunk * 2688,
+             a = z + chunk * 2688, b = a + chunk * 10304, c = b + padded * 1856, qbuf = c + padded * 2688,
+             tmp = qbuf + chunk * 4096, scores = tmp + padded * 756;
+        int *ids = (int *)(scores + 6 * chunk), *perm = ids + 6 * chunk, *src = perm + 6 * chunk,
+            *used = src + padded;
+        auto iu = reinterpret_cast<int2 *>(used + 2), idn = iu + padded;
+        static_assert((131072 + chunk * (3 * 2688 + 10304 + 4096 + 18) + padded * (1856 + 2688 + 756 + 5) + 2) *
+                          4 <=
+                      scratch_bytes);
+        const int *base = e.step.pos();
+        auto quant = [&](float *in, float *out, int cols, int rows, bool relu = false) {
+            int count = cols * rows;
+            auto dst = reinterpret_cast<Activation *>(out);
+            if (relu) {
+                if (e.even)
+                    pack<true, true><<<(count + 255) / 256, 256, 0, stream>>>(in, dst, count);
+                else
+                    pack<true, false><<<(count + 255) / 256, 256, 0, stream>>>(in, dst, count);
+            } else if (e.even)
+                pack<false, true><<<(count + 255) / 256, 256, 0, stream>>>(in, dst, count);
             else
-                round8<<<elems / 32, 32>>>(tmp, src);
-            src = tmp;
+                quantize_q8_1(in, out, cols, rows, stream);
+        };
+        auto dense = [&](const DevMat *m, float *dst, float *in, int nt, bool ready = false) {
+            if (nt >= 16 && e.wide) {
+                e.gemm->run(*m, in, m->L.K, dst, m->L.N, nt);
+                return;
+            }
+            if (!ready)
+                quant(in, qbuf, m->L.K, nt);
+            if (e.mixed && m->L.type == GGML_TYPE_Q5_1) {
+                affine_dot<<<dim3(m->L.N / 8, nt), 64, 0, stream>>>(m->d, (Activation *)qbuf, dst, m->L.K, m->L.N,
+                                                                    nullptr, false);
+                return;
+            }
+            mv_q8(*m, 0, qbuf, m->L.K / 32, dst, m->L.N, nt, stream);
+        };
+        if (batch >= 16 && e.wide)
+            e.gemm->begin();
+        embed<<<dim3(42, batch), 64, 0, stream>>>(x, e.embedding.as<float>(), e.type,
+                                                  batch == 1 ? e.step.tok() : e.input.as<int>());
+        auto st = state.as<float>();
+        auto cache = kv.as<__half>();
+        for (auto &l : e.layers) {
+            norm<<<batch, 64, 0, stream>>>(y, x, l.norm, 2688);
+            if (l.in) {
+                dense(l.in, a, y, batch);
+                conv<<<96, 64, 0, stream>>>(b, st, a + 4096, l.conv, l.bias, batch);
+                scan<<<4096, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt, batch);
+                norm<<<8 * batch, 64, 0, stream>>>(b, c, l.groupNorm, 512, 8);
+                dense(l.out, z, b, batch);
+                st += recurrent;
+            } else if (l.q) {
+                if (batch >= 16 && e.wide) {
+                    const DevMat *m[] = {l.q, l.k, l.v};
+                    float *o[] = {a, b, b + batch * 256};
+                    e.gemm->run_multi(m, 3, y, 2688, o, batch);
+                } else {
+                    dense(l.q, a, y, batch);
+                    if (batch != 1 || !mv_q8_pair(*l.k, qbuf, b, *l.v, qbuf, b + 256, stream)) {
+                        dense(l.k, b, y, batch, true);
+                        dense(l.v, b + 256 * batch, y, batch, true);
+                    }
+                }
+                save<<<dim3(8, batch), 64, 0, stream>>>(cache, b, batch, base);
+                attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, cache, base);
+                dense(l.out, z, c, batch);
+                cache += capacity * 512;
+            } else {
+                router<<<dim3(128, batch), 64, 0, stream>>>(a, y, l.router);
+                route<<<batch, 64, 0, stream>>>(a, l.correction, ids, scores);
+                quant(y, qbuf, 2688, batch);
+                if (l.affine) {
+                    if (l.up->L.type == GGML_TYPE_Q5_1)
+                        affine_dot<<<dim3(1856 / 8, 6 * batch), 64, 0, stream>>>(l.up->d, (Activation *)qbuf, b,
+                                                                                 2688, 1856, ids, true);
+                    else {
+                        for (int j = 0; j < batch; j++)
+                            mv_q8_ids(*l.up, ids + 6 * j, 6, (Activation *)qbuf + 84 * j, 0, b + 6 * j * 1856,
+                                      1856, stream);
+                    }
+                    quant(b, tmp, 1856, batch * 6, true);
+                    if (l.down->L.type == GGML_TYPE_Q5_1)
+                        affine_dot<<<dim3(2688 / 8, 6 * batch), 64, 0, stream>>>(l.down->d, (Activation *)tmp, c,
+                                                                                 1856, 2688, ids, false);
+                    else
+                        mv_q8_ids(*l.down, ids, batch * 6, tmp, 58, c, 2688, stream);
+                } else if (batch == 1) {
+                    mv_q8_ids(*l.up, ids, 6, qbuf, 0, b, 1856, stream);
+                    quant(b, tmp, 1856, 6, true);
+                    mv_q8_ids(*l.down, ids, 6, tmp, 1856 / 32, c, 2688, stream);
+                } else {
+                    int width = std::max(l.upWidth, l.downWidth), n = 0;
+                    group<<<1, 128, 0, stream>>>(ids, 6 * batch, width, l.upWidth, l.downWidth, perm, src, iu, idn,
+                                                 used);
+                    G9_CK(hipMemcpyAsync(&n, used, 4, hipMemcpyDeviceToHost, stream));
+                    G9_CK(hipStreamSynchronize(stream));
+                    if (n < batch * 6 || n > padded || n % width)
+                        throw std::runtime_error("Cascade invalid expert group size");
+                    gather<<<n, 256, 0, stream>>>(src, (int *)qbuf, (int *)tmp);
+                    mv_q8_items(*l.up, (int *)iu, n / l.upWidth, tmp, 2688 / 32, b, 1856, stream);
+                    quant(b, tmp, 1856, n, true);
+                    mv_q8_items(*l.down, (int *)idn, n / l.downWidth, tmp, 1856 / 32, c, 2688, stream);
+                }
+                dense(l.sharedUp, a, y, batch, true);
+                if (batch >= 16 && e.wide)
+                    square<<<(batch * 3712 + 255) / 256, 256, 0, stream>>>(a, batch * 3712);
+                else
+                    quant(a, qbuf, 3712, batch, true);
+                dense(l.sharedDown, z, a, batch, true);
+            }
+            residual<<<dim3(42, batch), 64, 0, stream>>>(x, z, l.up ? c : nullptr, scores,
+                                                         batch > 1 && !l.affine ? perm : nullptr);
         }
-        auto launch = [&](auto width, auto type) {
-            constexpr int W = decltype(width)::value;
-            int groups = experts ? (W == 1 ? 6 * nt : std::min(6 * nt, 128 + (6 * nt + 7) / 8)) : (nt + W - 1) / W;
-            mv<W, decltype(type)::value><<<dim3(m.type == GGML_TYPE_Q5_1 ? rows / 8 : rows, groups), 64>>>(
-                dst, src, m.p, m.type, n, rows, nt, experts ? ids : nullptr, tiles, used, down, act);
-        };
-        auto dispatch = [&](auto width) {
-            if (m.type == GGML_TYPE_IQ4_NL)
-                launch(width, std::integral_constant<int, GGML_TYPE_IQ4_NL>{});
-            else if (m.type == GGML_TYPE_Q5_1)
-                launch(width, std::integral_constant<int, GGML_TYPE_Q5_1>{});
-            else if (m.type == GGML_TYPE_Q2_0)
-                launch(width, std::integral_constant<int, GGML_TYPE_Q2_0>{});
-            else
-                launch(width, std::integral_constant<int, -1>{});
-        };
-        if (nt < 8)
-            dispatch(std::integral_constant<int, 1>{});
-        else
-            dispatch(std::integral_constant<int, 8>{});
+        if (output) {
+            norm<<<1, 64, 0, stream>>>(y, x + (batch - 1) * 2688, e.finalNorm, 2688);
+            dense(e.head, logits, y, 1);
+        }
     };
-    auto emb = table.at("token_embd.weight");
-    embed<<<dim3(42, batch), 64>>>(x, emb.p, emb.type, input);
-    auto st = state.as<float>();
-    auto cache = kv.as<__half>();
-    for (int i = 0; i < 52; i++) {
-        p = "blk." + std::to_string(i) + ".";
-        norm<<<batch, 64>>>(y, x, w("attn_norm.weight"), 2688);
-        if (pattern[i] == 'S') {
-            project("ssm_in.weight", a, y, 2688, 10304);
-            conv<<<96, 64>>>(b, st, a + 4096, w("ssm_conv1d.weight"), w("ssm_conv1d.bias"), batch);
-            scan<<<4096, 64>>>(c, st + 6144 * 3, a, b, w("ssm_a"), w("ssm_d"), w("ssm_dt.bias"), batch);
-            norm<<<8 * batch, 64>>>(b, c, w("ssm_norm.weight"), 512, 8);
-            project("ssm_out.weight", z, b, 4096, 2688);
-            st += recurrent;
-        } else if (pattern[i] == 'A') {
-            project("attn_q.weight", a, y, 2688, 4096);
-            project("attn_k.weight", b, y, 2688, 256);
-            project("attn_v.weight", b + 256 * batch, y, 2688, 256);
-            save<<<dim3(8, batch), 64>>>(cache + pos * 512, b, batch);
-            attention<<<dim3(32, batch), 64>>>(c, a, cache, pos);
-            project("attn_output.weight", z, c, 4096, 2688);
-            cache += capacity * 512;
-        } else {
-            project("ffn_gate_inp.weight", a, y, 2688, 128);
-            route<<<batch, 1>>>(a, w("exp_probs_b.bias"), ids, scores);
-            if (batch >= 8)
-                group_routes<<<1, 128>>>(ids, 6 * batch, tiles, used);
-            project("ffn_up_exps.weight", b, y, 2688, 1856, true, false, true);
-            project("ffn_down_exps.weight", c, b, 1856, 2688, true, true);
-            project("ffn_up_shexp.weight", a, y, 2688, 3712, false, false, true);
-            project("ffn_down_shexp.weight", z, a, 3712, 2688);
-        }
-        residual<<<dim3(42, batch), 64>>>(x, z, pattern[i] == 'E' ? c : nullptr, scores);
-    }
-    if (output) {
-        p.clear();
-        norm<<<1, 64>>>(y, x + (batch - 1) * 2688, w("output_norm.weight"), 2688);
-        project("output.weight", logits, y, 2688, 131072);
-    }
+    if (batch == 1 && DGraphs::enabled())
+        e.graph.launch(DGraphs::key(1, output ? 1 : 0), stream, run);
+    else
+        run();
     G9_CK(hipGetLastError());
     history.insert(history.end(), tokens, tokens + batch);
 }
