@@ -1,4 +1,5 @@
 #include "nemochonk_config.h"
+#include "mv.h"
 
 #include <algorithm>
 #include <cmath>
@@ -53,7 +54,7 @@ int NemoChonkConfig::max_ff() const {
 }
 
 int NemoChonkConfig::scratch_width() const {
-    return std::max({width, latent, experts, max_ff(), heads * head_dim, conv_channels(), index_heads * index_dim});
+    return std::max({width, latent, experts, max_ff(), 2 * head_dim + index_dim, heads * head_dim, conv_channels(), index_heads * index_dim});
 }
 
 std::string NemoChonkConfig::summary() const {
@@ -153,7 +154,12 @@ std::vector<NemoChonkWeight> plan_nemochonk_weights(const GGUFFile & f, const Ne
         w.tensor = &t;
         if (matrix) {
             require(matrix_type(t.type, m > 1), "unsupported matvec type for " + name);
-            w.layout = v4_layout(t.type, k, n, m);
+            w.layout = m > 1 ? v4_layout(t.type, k, n, m) : pick_layout(t.type, k, n, m);
+            // Keep the uploaded representation within the fit budget even when an IQ
+            // row repack expands it. The ordinary row path supports the same type.
+            if (w.layout.row && !row_possible(t.type, k, m))
+                w.layout = v4_layout(t.type, k, n, m);
+            if (w.layout.r4) w.layout = row_layout(t.type, k, n, m);
             w.bytes = w.layout.bytes;
         } else {
             require(t.type == GGML_TYPE_F32 || t.type == GGML_TYPE_F16, "expected F32/F16 for " + name);
@@ -269,6 +275,8 @@ NemoChonkFit fit_nemochonk(const GGUFFile & f, const NemoChonkConfig & c) {
                 + active * 36 * ((n + 31) / 32);
     // One FP32 score per cache position, shared between indexer and MQA.
     fit.cache_per_token += sizeof(float);
+    // Decode attention partitions up to the indexed window into 32-key tiles.
+    fit.scratch += sizeof(float) * size_t(c.heads) * ((c.index_top + 31) / 32) * (c.head_dim + 2);
     return fit;
 }
 

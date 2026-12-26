@@ -17,6 +17,9 @@ public:
     void save_prompt();
     const std::vector<float> & restore_prompt();
     const std::vector<float> & prefill(const std::vector<int32_t> & tokens);
+    // Commit n tokens. When all_logits is non-null it holds n contiguous
+    // vocabulary rows. That path uses the exact sequential decode arithmetic.
+    const std::vector<float> & forward_tokens(const int32_t * ids, size_t n, float * all_logits = nullptr);
     const std::vector<float> & decode(int32_t token);
 private:
     class Impl;

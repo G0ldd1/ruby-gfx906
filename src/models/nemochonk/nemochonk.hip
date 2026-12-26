@@ -1,10 +1,14 @@
 #include "nemochonk.h"
 #include "device.h"
 #include "mv.h"
+#include "dgraph.h"
+#include "gemm.h"
 
 #include <hip/hip_fp16.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <unordered_map>
@@ -18,30 +22,34 @@ int grid(int n) { return (n + block - 1) / block; }
 template<int N>
 __device__ float sum_block(float value, float * scratch) {
     const int lane = threadIdx.x;
-    scratch[lane] = value;
+    for (int offset = 32; offset; offset /= 2) value += __shfl_xor(value, offset, 64);
+    if (lane % 64 == 0) scratch[lane/64] = value;
     __syncthreads();
-    for (int size = N / 2; size; size /= 2) {
-        if (lane < size) scratch[lane] += scratch[lane + size];
-        __syncthreads();
-    }
     value = scratch[0];
+    for (int w = 1; w < N/64; ++w) value += scratch[w];
     __syncthreads();
     return value;
 }
 
 __global__ void replicate(const float * x, float * streams, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    x += blockIdx.y * n;
+    streams += blockIdx.y * 3 * n;
     if (i < n) for (int j = 0; j < 3; ++j) streams[j * n + i] = x[i];
 }
 
 __global__ void weighted_read(const float * x, const float * read, float * y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    x += blockIdx.y * 3 * n;
+    y += blockIdx.y * n;
     if (i < n) y[i] = read[0] * x[i] + read[1] * x[n + i] + read[2] * x[2 * n + i];
 }
 
 __global__ void weighted_write(float * x, const float * update, const float * write, const float * mix, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
+    x += blockIdx.y * 3 * n;
+    update += blockIdx.y * n;
     const float a = x[i], b = x[n + i], c = x[2 * n + i];
     for (int j = 0; j < 3; ++j)
         x[j * n + i] = mix[3 * j] * a + mix[3 * j + 1] * b + mix[3 * j + 2] * c + write[j] * update[i];
@@ -86,43 +94,58 @@ __global__ void convolve(const float * input, const float * weights, float * his
 
 __global__ void gdp(float * state, const float * mixed, const float * alpha, const float * beta,
                     const float * rate, const float * dt_bias, float decay_min, const float * gate,
-                    float * out, int heads) {
+                    float * out, int heads, int rows = 1) {
     constexpr int d = NemoChonkConfig::state_width, v = NemoChonkConfig::value_width;
     constexpr int steps = NemoChonkConfig::gdp_steps;
     __shared__ float scratch[d];
     const int head = blockIdx.x, col = blockIdx.y, i = threadIdx.x;
     float * cell = state + (head * v + col) * d + i;
-    const float q = mixed[head * d + i];
-    const float * keys = mixed + heads * d;
-    const float * vals = mixed + (1 + steps) * heads * d;
-    const float dt = alpha[head] + dt_bias[head];
-    const float softplus = fmaxf(dt, 0.0f) + log1pf(expf(-fabsf(dt)));
-    float g = softplus * rate[head];
-    if (decay_min < 0.0f) g = fminf(0.0f, fmaxf(decay_min, g));
-    float s = *cell * expf(g);
-    for (int step = 0; step < steps; ++step) {
-        const int group = step * heads + head;
-        float k = keys[group * d + i];
-        k *= rsqrtf(sum_block<d>(k * k, scratch) + 1e-6f);
-        const float dot = sum_block<d>(s * k, scratch);
-        const float delta = (vals[group * v + col] - dot) * sigmoid(beta[group]);
-        s += k * delta;
+    float value = *cell;
+    for (int t = 0; t < rows; ++t) {
+        const float q = mixed[head * d + i];
+        const float * keys = mixed + heads * d;
+        const float * vals = mixed + (1 + steps) * heads * d;
+        const float dt = alpha[head] + dt_bias[head];
+        const float softplus = fmaxf(dt, 0.0f) + log1pf(expf(-fabsf(dt)));
+        float g = softplus * rate[head];
+        if (decay_min < 0.0f) g = fminf(0.0f, fmaxf(decay_min, g));
+        value *= expf(g);
+        for (int step = 0; step < steps; ++step) {
+            const int group = step * heads + head;
+            float k = keys[group * d + i];
+            k *= rsqrtf(sum_block<d>(k * k, scratch) + 1e-6f);
+            const float dot = sum_block<d>(value * k, scratch);
+            const float delta = (vals[group * v + col] - dot) * sigmoid(beta[group]);
+            value += k * delta;
+        }
+        const float qscale = rsqrtf(sum_block<d>(q * q, scratch) + 1e-6f) * rsqrtf(float(d));
+        const float result = sum_block<d>(value * q * qscale, scratch);
+        if (i == 0) out[head * v + col] = result * silu(gate[head * v + col]);
+        mixed += heads * ((1 + steps) * d + steps * v);
+        alpha += heads;
+        beta += steps * heads;
+        gate += heads * v;
+        out += heads * v;
     }
-    *cell = s;
-    const float qscale = rsqrtf(sum_block<d>(q * q, scratch) + 1e-6f) * rsqrtf(float(d));
-    const float result = sum_block<d>(s * q * qscale, scratch);
-    if (i == 0) out[head * v + col] = result * silu(gate[head * v + col]);
+    *cell = value;
 }
 
-__global__ void put_half(const float * x, __half * dst, int n) {
+__global__ void put_half(const float * x, __half * dst, int n, const int * position = nullptr) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = __float2half_rn(x[i]);
+    if (i < n) dst[(position ? size_t(*position) * n : 0) + i] = __float2half_rn(x[i]);
 }
 
 __global__ void index_scores(const float * q, const float * weights, const __half * keys,
-                             float * scores, int dim, int heads) {
+                             float * scores, int dim, int heads, const int * position = nullptr,
+                             int base = 0, int stride = 0) {
     __shared__ float scratch[block];
     const int pos = blockIdx.x, lane = threadIdx.x;
+    const int query = blockIdx.y;
+    // Must match select_keys's count = (position ? *position : base + query) + 1 so unwritten tails are never read.
+    if ((position || stride) && pos > (position ? *position : base + query)) return;
+    q += query * dim * heads;
+    weights += query * heads;
+    scores += size_t(query) * stride;
     const float k = lane < dim ? __half2float(keys[size_t(pos) * dim + lane]) : 0;
     float score = 0;
     for (int h = 0; h < heads; ++h) {
@@ -132,24 +155,60 @@ __global__ void index_scores(const float * q, const float * weights, const __hal
     if (lane == 0) scores[pos] = score * rsqrtf(float(dim * heads));
 }
 
-__global__ void attention(const float * q, const __half * k, const __half * v, const int * positions,
-                          float * out, int dim, int count) {
-    __shared__ float scratch[block];
-    const int h = blockIdx.x, lane = threadIdx.x;
+constexpr int attention_tile = 32;
+
+__global__ void attention_tiles(const float * q, const __half * k, const __half * v, const int * positions,
+                                float * partials, int dim, int top, const int * position, int base = 0) {
+    __shared__ float wave[4];
+    const int h = blockIdx.x, tile = blockIdx.y, lane = threadIdx.x;
+    const int query_row = blockIdx.z;
+    const int pos = position ? *position : base + query_row;
+    const int lo = tile * attention_tile, hi = min(lo + attention_tile, min(top, pos + 1));
+    q += size_t(query_row) * gridDim.x * dim;
+    if (positions) positions += size_t(query_row) * top;
+    float * out = partials + ((size_t(query_row) * gridDim.x + h) * gridDim.y + tile) * (dim + 2);
+    if (lo >= hi) return;
+    const float query = lane < dim ? q[h*dim+lane] : 0.0f;
     const float scale = rsqrtf(float(dim));
-    const float query = lane < dim ? q[h * dim + lane] : 0;
-    float largest = -INFINITY, total = 0, result = 0;
-    for (int i = 0; i < count; ++i) {
-        const size_t off = size_t(positions ? positions[i] : i) * dim + lane;
-        const float qk = lane < dim ? query * __half2float(k[off]) : 0;
-        const float score = sum_block<block>(qk, scratch) * scale;
-        const float max_score = fmaxf(largest, score);
-        const float carry = expf(largest - max_score), add = expf(score - max_score);
+    float maximum = -INFINITY, total = 0, result = 0;
+    for (int i = lo; i < hi; ++i) {
+        const size_t row = size_t(positions ? positions[i] : i) * dim;
+        float dot = lane < dim ? query * __half2float(k[row+lane]) : 0.0f;
+        for (int offset = 32; offset; offset /= 2) dot += __shfl_xor(dot, offset, 64);
+        if (lane % 64 == 0) wave[lane/64] = dot;
+        __syncthreads();
+        const float score = ((wave[0]+wave[1])+(wave[2]+wave[3])) * scale;
+        const float next = fmaxf(maximum, score);
+        const float carry = expf(maximum-next), add = expf(score-next);
         total = total * carry + add;
-        if (lane < dim) result = result * carry + add * __half2float(v[off]);
-        largest = max_score;
+        if (lane < dim) result = result * carry + add * __half2float(v[row+lane]);
+        maximum = next;
+        __syncthreads();
     }
-    if (lane < dim) out[h * dim + lane] = result / total;
+    if (lane < dim) out[lane] = result;
+    if (lane == 0) {
+        out[dim] = maximum;
+        out[dim+1] = total;
+    }
+}
+
+__global__ void merge_attention(const float * partials, float * out, int dim, int top, int stride,
+                                const int * position, int base = 0) {
+    const int head = blockIdx.x, lane = threadIdx.x, query = blockIdx.y;
+    if (lane >= dim) return;
+    const int pos = position ? *position : base + query;
+    const int tiles = (min(top, pos + 1) + attention_tile - 1) / attention_tile;
+    const size_t head_row = size_t(query) * gridDim.x + head;
+    const float * row = partials + head_row * stride * (dim + 2);
+    float maximum = -INFINITY, total = 0, result = 0;
+    for (int t = 0; t < tiles; ++t, row += dim + 2) {
+        const float next = fmaxf(maximum, row[dim]);
+        const float carry = expf(maximum-next), add = expf(row[dim]-next);
+        total = total * carry + row[dim+1] * add;
+        result = result * carry + row[lane] * add;
+        maximum = next;
+    }
+    out[head_row*dim+lane] = result / total;
 }
 
 __global__ void relu_square(float * x, int n) {
@@ -163,27 +222,54 @@ __global__ void relu_square(float * x, int n) {
 
 __global__ void route(const float * logits, const float * bias, int n, int top,
                       bool normalize, bool bias_on_logits, float scale, int * ids, float * weights) {
+    __shared__ float scores[1024], best[block];
+    __shared__ int index[block];
+    __shared__ bool used[1024];
+    logits += blockIdx.x * n;
+    ids += blockIdx.x * top;
+    weights += blockIdx.x * top;
+    const int lane = threadIdx.x;
+    for (int i = lane; i < n; i += block) {
+        const float score = (bias_on_logits ? logits[i] : sigmoid(logits[i])) + bias[i];
+        scores[i] = isnan(score) ? -INFINITY : score;
+        used[i] = false;
+    }
+    __syncthreads();
     float total = 0;
     for (int j = 0; j < top; ++j) {
-        int best = -1;
-        float best_score = -INFINITY;
-        for (int e = 0; e < n; ++e) {
-            bool used = false;
-            for (int i = 0; i < j; ++i) used |= e == ids[i];
-            if (used) continue;
-            const float score = (bias_on_logits ? logits[e] : sigmoid(logits[e])) + bias[e];
-            if (best < 0 || score > best_score) {
-                best = e;
-                best_score = score;
+        float score = -INFINITY;
+        int winner = n;
+        for (int i = lane; i < n; i += block) {
+            if (!used[i] && (winner == n || scores[i] > score)) {
+                score = scores[i];
+                winner = i;
             }
         }
-        ids[j] = best;
-        const float w = sigmoid(logits[best]);
-        weights[j] = w;
-        total += w;
+        best[lane] = score;
+        index[lane] = winner;
+        __syncthreads();
+        for (int offset = block/2; offset; offset /= 2) {
+            if (lane < offset && (best[lane+offset] > best[lane] ||
+                    (best[lane+offset] == best[lane] && index[lane+offset] < index[lane]))) {
+                best[lane] = best[lane+offset];
+                index[lane] = index[lane+offset];
+            }
+            __syncthreads();
+        }
+        if (lane == 0) {
+            const int chosen = index[0];
+            ids[j] = chosen;
+            const float w = sigmoid(logits[chosen]);
+            weights[j] = w;
+            total += w;
+            used[chosen] = true;
+        }
+        __syncthreads();
     }
-    const float factor = normalize ? scale / fmaxf(total, 6.103515625e-5f) : scale;
-    for (int i = 0; i < top; ++i) weights[i] *= factor;
+    if (lane == 0) {
+        const float factor = normalize ? scale / fmaxf(total, 6.103515625e-5f) : scale;
+        for (int i = 0; i < top; ++i) weights[i] *= factor;
+    }
 }
 
 __global__ void expert_sum(const float * x, const float * weights, float * y, int n, int top) {
@@ -198,9 +284,87 @@ template<bool Multiply>
 __global__ void combine(float * x, const float * y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        if constexpr (Multiply) x[i] *= y[i];
-        else x[i] += y[i];
+        if constexpr (Multiply) x[blockIdx.y*n+i] *= y[i];
+        else x[blockIdx.y*n+i] += y[blockIdx.y*n+i];
     }
+}
+
+__global__ void convolve_rows(const float * q, const float * k, const float * v, int nq, int nk, int nv,
+                             const float * weights, float * history, float * y, int rows) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, n = nq + nk + nv;
+    if (i >= n) return;
+    const float * input = i < nq ? q + i : i < nq + nk ? k + i - nq : v + i - nq - nk;
+    const int stride = i < nq ? nq : i < nq + nk ? nk : nv;
+    float a = history[i], b = history[n+i], c = history[2*n+i];
+    const float * w = weights + 4*i;
+    for (int t = 0; t < rows; ++t) {
+        const float x = input[t * stride];
+        y[t*n+i] = silu(a*w[0] + b*w[1] + c*w[2] + x*w[3]);
+        a = b;
+        b = c;
+        c = x;
+    }
+    history[i] = a;
+    history[n+i] = b;
+    history[2*n+i] = c;
+}
+
+__global__ void count_experts(const int * ids, int items, int experts, int * counts) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= experts) return;
+    int count = 0;
+    for (int i = 0; i < items; ++i) count += ids[i] == e;
+    counts[e] = count;
+}
+
+__global__ void expert_tiles(const int * counts, int experts, int up_tile, int down_tile,
+                             int * full_offsets, int * tail_offsets, int2 * up, int2 * down, int * sizes) {
+    const int tile = max(up_tile, down_tile);
+    int full = 0;
+    for (int e = 0; e < experts; ++e) full += counts[e] / tile * tile;
+    int row = 0, tail = full, u = 0, d = 0;
+    for (int e = 0; e < experts; ++e) {
+        const int bulk = counts[e] / tile * tile;
+        full_offsets[e] = row;
+        tail_offsets[e] = tail;
+        for (int i = 0; i < bulk; i += up_tile) up[u++] = make_int2(e, row+i);
+        for (int i = 0; i < bulk; i += down_tile) down[d++] = make_int2(e, row+i);
+        row += bulk;
+        tail += counts[e] - bulk;
+    }
+    sizes[0] = full;
+    sizes[1] = u;
+    sizes[2] = d;
+}
+
+__global__ void group_experts(const float * x, const int * ids, const int * counts, const int * full_offsets,
+                              const int * tail_offsets, int * inverse, int * tail_ids, float * grouped,
+                              int width, int top, int tile, int full) {
+    __shared__ int row;
+    const int item = blockIdx.x;
+    if (threadIdx.x == 0) {
+        const int expert = ids[item], bulk = counts[expert] / tile * tile;
+        int rank = 0;
+        for (int i = 0; i < item; ++i) rank += ids[i] == expert;
+        row = rank < bulk ? full_offsets[expert] + rank : tail_offsets[expert] + rank - bulk;
+        if (rank >= bulk) tail_ids[row-full] = expert;
+        inverse[item] = row;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < width; i += blockDim.x)
+        grouped[row * width+i] = x[item / top * width+i];
+}
+
+__global__ void ungroup_experts(const float * x, const int * inverse, const float * weights,
+                                float * y, int width, int top) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= width) return;
+    float sum = 0;
+    for (int j = 0; j < top; ++j) {
+        const int item = t*top+j;
+        sum += weights[item] * x[inverse[item]*width+i];
+    }
+    y[t*width+i] = sum;
 }
 
 class Stream {
@@ -210,13 +374,45 @@ public:
     hipStream_t value = nullptr;
 };
 
-void select_positions(std::vector<int> & positions, const std::vector<float> & scores, int count, int top) {
-    std::iota(positions.begin(), positions.begin() + count, 0);
-    std::partial_sort(positions.begin(), positions.begin() + top, positions.begin() + count, [&](int a, int b) {
-        return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
-    });
-    std::sort(positions.begin(), positions.begin() + top);
+// Radix-select the cutoff score, then keep the lowest positions at its tie.
+__device__ uint32_t score_key(float score) {
+    if (isnan(score)) score = -INFINITY;
+    if (score == 0.0f) score = 0.0f; // both signed zeros are equal
+    const uint32_t u = __float_as_uint(score);
+    return u ^ (u & 0x80000000u ? 0xffffffffu : 0x80000000u);
 }
+
+__global__ void select_keys(const float * scores, int * positions, const int * position, int top,
+                            int base = 0, int stride = 0, int * nonfinite = nullptr) {
+    __shared__ float sums[block];
+    const int query = blockIdx.x;
+    // Must match index_scores's early-return predicate so only written prefix [0, count) is read.
+    const int count = (position ? *position : base + query) + 1;
+    scores += size_t(query) * stride;
+    positions += size_t(query) * top;
+    int rank = min(top, count);
+    uint32_t prefix = 0, mask = 0;
+    for (uint32_t bit = 0x80000000u; bit; bit >>= 1) {
+        int ones = 0;
+        for (int i = threadIdx.x; i < count; i += block) {
+            const float s = scores[i];
+            if (nonfinite && bit == 0x80000000u && !isfinite(s)) atomicOr(nonfinite, 1);
+            ones += (score_key(s) & (mask | bit)) == (prefix | bit);
+        }
+        const int n = int(sum_block<block>(ones, sums));
+        if (n >= rank) prefix |= bit;
+        else rank -= n;
+        mask |= bit;
+    }
+    if (threadIdx.x == 0) {
+        int n = 0;
+        for (int i = 0; i < count; ++i) {
+            const uint32_t key = score_key(scores[i]);
+            if (key > prefix || (key == prefix && rank-- > 0)) positions[n++] = i;
+        }
+    }
+}
+
 
 } // namespace
 
@@ -230,6 +426,7 @@ public:
         std::string why;
         if (!kernels_match_device(why)) throw std::runtime_error(why);
 
+        mv_set_multi(true);
         const auto plan = fit_nemochonk(f, cfg);
         const auto free = device_free_bytes();
         const size_t payload = plan.bytes(ctx);
@@ -243,12 +440,15 @@ public:
         stream = std::make_unique<Stream>();
         weights.alloc(plan.weights);
         upload();
+        bind_weights();
         memory.alloc(plan.state + plan.scratch + plan.cache_per_token * ctx);
         assign_memory();
-        tokens.resize(cfg.width);
+        pinned_tokens.alloc(cfg.width);
+        index_nonfinite_dev.alloc(sizeof(int));
+        index_nonfinite_host.alloc(1);
+        *index_nonfinite_host.data = 0;
+        step_params.alloc();
         logits.resize(cfg.vocab);
-        positions.resize(ctx);
-        scores.resize(ctx);
         reset();
         fprintf(stderr, "NemoChonk loaded: %s, free_after=%zu\n", device_caps_line().c_str(), device_free_bytes());
     }
@@ -315,10 +515,24 @@ public:
     }
 
     const std::vector<float> & prefill(const std::vector<int32_t> & ids) {
-        if (ids.empty() || ids.size() > size_t(context - pos))
-            throw std::runtime_error("NemoChonk prefill needs a nonempty prompt within the remaining context");
-        for (int32_t id : ids) check_token(id);
-        for (size_t i = 0; i < ids.size(); ++i) step(ids[i], i + 1 == ids.size());
+        return forward_tokens(ids.data(), ids.size(), nullptr);
+    }
+
+    const std::vector<float> & forward_tokens(const int32_t * ids, size_t n, float * all_logits) {
+        if (!ids || !n || n > size_t(context - pos))
+            throw std::runtime_error("NemoChonk forward needs nonempty tokens within the remaining context");
+        for (size_t i = 0; i < n; ++i) check_token(ids[i]);
+        if (!all_logits && !draft && n >= 16 && start_batch()) {
+            for (size_t i = 0; i < n; i += batch_size) {
+                const int nt = std::min<size_t>(batch_size, n - i);
+                forward_chunk(ids + i, nt, i + nt == n);
+            }
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                step(ids[i], all_logits || i + 1 == n);
+                if (all_logits) std::copy(logits.begin(), logits.end(), all_logits + i * cfg.vocab);
+            }
+        }
         return logits;
     }
 
@@ -330,6 +544,58 @@ public:
     }
 
 private:
+    struct HyperWeights {
+        const float *read = nullptr, *write = nullptr, *mix = nullptr;
+    };
+
+    struct LayerWeights {
+        HyperWeights attn, ffn;
+        const DevMat * attn_gate = nullptr;
+        const DevMat * attn_k = nullptr;
+        const DevMat * attn_output = nullptr;
+        const DevMat * attn_q = nullptr;
+        const DevMat * attn_v = nullptr;
+        const DevMat * ffn_down = nullptr;
+        const DevMat * ffn_down_exps = nullptr;
+        const DevMat * ffn_down_shexp = nullptr;
+        const DevMat * ffn_gate_inp = nullptr;
+        const DevMat * ffn_latent_down = nullptr;
+        const DevMat * ffn_latent_up = nullptr;
+        const DevMat * ffn_up = nullptr;
+        const DevMat * ffn_up_exps = nullptr;
+        const DevMat * ffn_up_shexp = nullptr;
+        const DevMat * indexer_attn_k = nullptr;
+        const DevMat * indexer_attn_q_b = nullptr;
+        const DevMat * indexer_proj = nullptr;
+        const DevMat * nextn_eh_proj = nullptr;
+        const DevMat * ssm_alpha = nullptr;
+        const DevMat * ssm_beta = nullptr;
+        const float * _mix = nullptr;
+        const float * _write = nullptr;
+        const float * attn_norm = nullptr;
+        const float * exp_probs_b_bias = nullptr;
+        const float * ffn_norm = nullptr;
+        const float * ffn_pre_exp_norm = nullptr;
+        const float * ffn_routed_norm = nullptr;
+        const float * hc_moe_read = nullptr;
+        const float * indexer_k_norm_bias = nullptr;
+        const float * indexer_k_norm = nullptr;
+        const float * indexer_q_norm_bias = nullptr;
+        const float * indexer_q_norm = nullptr;
+        const float * nextn_enorm = nullptr;
+        const float * nextn_hnorm = nullptr;
+        const float * nextn_shared_head_norm = nullptr;
+        const float * ssm_a = nullptr;
+        const float * ssm_conv1d = nullptr;
+        const float * ssm_dt_bias = nullptr;
+        const float * ssm_norm = nullptr;
+    };
+
+    std::vector<LayerWeights> layer_weights;
+    const DevMat * head = nullptr;
+    const float *head_read = nullptr, *output_norm = nullptr;
+    const TensorInfo * embedding_table = nullptr;
+
     struct LayerMemory {
         float * state = nullptr, * history = nullptr;
         __half * k = nullptr, * v = nullptr, * idx = nullptr;
@@ -349,11 +615,38 @@ private:
     DevBuf weights, memory;
     std::unordered_map<std::string, DevMat> tensors;
     std::vector<LayerMemory> layers;
-    std::vector<float> tokens, logits, scores;
-    std::vector<int> positions;
+    template <typename T>
+    struct PinnedBuffer {
+        T * data = nullptr;
+        void alloc(size_t count) {
+            G9_CK(hipHostMalloc(reinterpret_cast<void **>(&data), count * sizeof(T), hipHostMallocDefault));
+        }
+        ~PinnedBuffer() { if (data) (void) hipHostFree(data); }
+    };
+    static constexpr int batch_size = 64;
+    struct Batch {
+        explicit Batch(hipStream_t s) : gemm(s) {}
+        Gemm gemm;
+        PinnedBuffer<float> tokens;
+        PinnedBuffer<int> counts;
+        DevBuf arena, sizes;
+        float *work[10]{}, *streams = nullptr, *route_weights = nullptr;
+        float *grouped = nullptr, *up = nullptr, *down = nullptr, *scores = nullptr, *partials = nullptr;
+        int *ids = nullptr, *inverse = nullptr, *counts_dev = nullptr, *offsets = nullptr, *positions = nullptr;
+        int *tail_offsets = nullptr, *tail_ids = nullptr;
+        int2 *up_tiles = nullptr, *down_tiles = nullptr;
+        void * quant = nullptr;
+    };
+    std::unique_ptr<Batch> batch;
+    PinnedBuffer<float> pinned_tokens;
+    DevBuf index_nonfinite_dev;
+    PinnedBuffer<int> index_nonfinite_host;
+    std::vector<float> logits;
+    DStepBuf step_params;
+    DGraphs graphs;
     size_t state_bytes = 0;
     float * work[8]{}, * streams = nullptr, * output = nullptr, * expert_up = nullptr, * expert_down = nullptr;
-    float * route_weights = nullptr, * device_scores = nullptr;
+    float * route_weights = nullptr, * device_scores = nullptr, * attention_partials = nullptr;
     int * route_ids = nullptr, * device_positions = nullptr;
     void * quant = nullptr;
 
@@ -401,6 +694,8 @@ private:
         route_ids = reinterpret_cast<int *>(floats(top));
         device_positions = reinterpret_cast<int *>(floats(cfg.index_top));
         device_scores = floats(context);
+        attention_partials = floats(size_t(cfg.heads) * ((cfg.index_top + attention_tile - 1) / attention_tile) *
+                                    (cfg.head_dim + 2));
         quant = take(top * q8_bytes((n + 31) / 32 * 32));
         for (int i = cfg.draft_only ? cfg.layers : 0; i < int(layers.size()); ++i) {
             if (!cfg.kv_heads[i]) continue;
@@ -415,95 +710,198 @@ private:
         if (id < 0 || id >= cfg.vocab) throw std::runtime_error("NemoChonk token outside vocabulary");
     }
 
-    const float * scalar(const std::string & key) const {
-        return reinterpret_cast<const float *>(tensors.at(key).d);
+    void bind_weights() {
+        auto mat = [&](const std::string & name) -> const DevMat * {
+            auto it = tensors.find(name);
+            return it == tensors.end() ? nullptr : &it->second;
+        };
+        auto vec = [&](const std::string & name) -> const float * {
+            const auto * w = mat(name);
+            return w ? reinterpret_cast<const float *>(w->d) : nullptr;
+        };
+        embedding_table = &file.at("token_embd.weight");
+        head = mat("output.weight");
+        head_read = vec("hc_head_read.weight");
+        output_norm = vec("output_norm.weight");
+        layer_weights.resize(cfg.layers + cfg.nextn);
+        for (int i = cfg.draft_only ? cfg.layers : 0; i < int(layer_weights.size()); ++i) {
+            auto & w = layer_weights[i];
+            const std::string p = "blk." + std::to_string(i) + ".";
+            auto hyper = [&](const std::string & name) {
+                return HyperWeights{vec(p + name + "_read.weight"), vec(p + name + "_write.weight"),
+                                    vec(p + name + "_mix.weight")};
+            };
+            w.attn = hyper("hc_attn");
+            w.ffn = hyper("hc_ffn");
+            w.attn_gate = mat(p + "attn_gate.weight");
+            w.attn_k = mat(p + "attn_k.weight");
+            w.attn_output = mat(p + "attn_output.weight");
+            w.attn_q = mat(p + "attn_q.weight");
+            w.attn_v = mat(p + "attn_v.weight");
+            w.ffn_down = mat(p + "ffn_down.weight");
+            w.ffn_down_exps = mat(p + "ffn_down_exps.weight");
+            w.ffn_down_shexp = mat(p + "ffn_down_shexp.weight");
+            w.ffn_gate_inp = mat(p + "ffn_gate_inp.weight");
+            w.ffn_latent_down = mat(p + "ffn_latent_down.weight");
+            w.ffn_latent_up = mat(p + "ffn_latent_up.weight");
+            w.ffn_up = mat(p + "ffn_up.weight");
+            w.ffn_up_exps = mat(p + "ffn_up_exps.weight");
+            w.ffn_up_shexp = mat(p + "ffn_up_shexp.weight");
+            w.indexer_attn_k = mat(p + "indexer.attn_k.weight");
+            w.indexer_attn_q_b = mat(p + "indexer.attn_q_b.weight");
+            w.indexer_proj = mat(p + "indexer.proj.weight");
+            w.nextn_eh_proj = mat(p + "nextn.eh_proj.weight");
+            w.ssm_alpha = mat(p + "ssm_alpha.weight");
+            w.ssm_beta = mat(p + "ssm_beta.weight");
+            w._mix = vec(p + "_mix.weight");
+            w._write = vec(p + "_write.weight");
+            w.attn_norm = vec(p + "attn_norm.weight");
+            w.exp_probs_b_bias = vec(p + "exp_probs_b.bias");
+            w.ffn_norm = vec(p + "ffn_norm.weight");
+            w.ffn_pre_exp_norm = vec(p + "ffn_pre_exp_norm.weight");
+            w.ffn_routed_norm = vec(p + "ffn_routed_norm.weight");
+            w.hc_moe_read = vec(p + "hc_moe_read.weight");
+            w.indexer_k_norm_bias = vec(p + "indexer.k_norm.bias");
+            w.indexer_k_norm = vec(p + "indexer.k_norm.weight");
+            w.indexer_q_norm_bias = vec(p + "indexer.q_norm.bias");
+            w.indexer_q_norm = vec(p + "indexer.q_norm.weight");
+            w.nextn_enorm = vec(p + "nextn.enorm.weight");
+            w.nextn_hnorm = vec(p + "nextn.hnorm.weight");
+            w.nextn_shared_head_norm = vec(p + "nextn.shared_head_norm.weight");
+            w.ssm_a = vec(p + "ssm_a.weight");
+            w.ssm_conv1d = vec(p + "ssm_conv1d.weight");
+            w.ssm_dt_bias = vec(p + "ssm_dt.bias");
+            w.ssm_norm = vec(p + "ssm_norm.weight");
+        }
     }
 
-    void mv(const std::string & key, const float * x, float * y) {
-        const auto & w = tensors.at(key);
+    void mv(const DevMat * weight, const float * x, float * y, bool prepared = false) {
+        const auto & w = *weight;
         if (w.quant()) {
-            quantize_q8_1(x, quant, w.L.K, 1, s());
+            if (!prepared) quantize_q8_1(x, quant, w.L.K, 1, s());
             mv_q8(w, 0, quant, w.L.K / 32, y, w.L.N, 1, s());
         } else {
             mv_f32(w, 0, x, w.L.K, y, w.L.N, 1, s());
         }
     }
 
-    void read(const std::string & hc, const std::string & weight, float * y) {
-        weighted_read<<<grid(cfg.width), block, 0, s()>>>(streams, scalar(hc), y, cfg.width);
-        norm<<<1, block, 0, s()>>>(y, scalar(weight), nullptr, cfg.rms_eps, cfg.width);
+    struct Projection { const DevMat * weight; float * out; };
+
+    void project(const float * x, std::initializer_list<Projection> jobs) {
+        // Every job sees the same input row. Float jobs can run directly,
+        // while quantized jobs share one activation buffer.
+        const Projection * packed[6]{};
+        int count = 0;
+        for (const auto & job : jobs) {
+            if (job.weight->quant()) packed[count++] = &job;
+            else mv(job.weight, x, job.out);
+        }
+        if (!count) return;
+        const int width = packed[0]->weight->L.K;
+        quantize_q8_1(x, quant, width, 1, s());
+        for (int i = 0; i < count; ++i) {
+            if (!packed[i]) continue;
+            const auto & first = *packed[i];
+            const auto & layout = first.weight->L;
+            int group[4]{i};
+            int size = 1;
+            for (int j = i + 1; j < count && size < 4; ++j) {
+                if (!packed[j]) continue;
+                const auto & other = packed[j]->weight->L;
+                if (!layout.row && !other.row && layout.type == other.type && layout.K == other.K &&
+                    layout.rg_bytes == other.rg_bytes && layout.n_rg == other.n_rg)
+                    group[size++] = j;
+            }
+            if (size == 4) {
+                const DevMat * weights[4];
+                const void * inputs[4];
+                float * outputs[4];
+                for (int k = 0; k < 4; ++k) {
+                    weights[k] = packed[group[k]]->weight;
+                    inputs[k] = quant;
+                    outputs[k] = packed[group[k]]->out;
+                }
+                if (mv_q8_quad(weights, inputs, outputs, s())) {
+                    for (int k = 1; k < 4; ++k) packed[group[k]] = nullptr;
+                    continue;
+                }
+            }
+            if (size >= 2) {
+                const auto & next = *packed[group[1]];
+                if (mv_q8_pair(*first.weight, quant, first.out, *next.weight, quant, next.out, s())) {
+                    packed[group[1]] = nullptr;
+                    continue;
+                }
+            }
+            mv(first.weight, x, first.out, true);
+        }
     }
 
-    void write(const std::string & p, const float * update) {
-        weighted_write<<<grid(cfg.width), block, 0, s()>>>(
-            streams, update, scalar(p + "_write.weight"), scalar(p + "_mix.weight"), cfg.width);
+    void read(const float * hc, const float * weight, float * y) {
+        weighted_read<<<grid(cfg.width), block, 0, s()>>>(streams, hc, y, cfg.width);
+        norm<<<1, block, 0, s()>>>(y, weight, nullptr, cfg.rms_eps, cfg.width);
     }
 
-    void recurrent(const std::string & p, LayerMemory & cache) {
+    void write(const HyperWeights & w, const float * update) {
+        weighted_write<<<grid(cfg.width), block, 0, s()>>>(streams, update, w.write, w.mix, cfg.width);
+    }
+
+    void recurrent(const LayerWeights & w, LayerMemory & cache) {
         const int h = cfg.gdp_heads, d = cfg.state_width, v = cfg.value_width;
         float * x = work[0], * packed = work[2], * mixed = work[3];
-        mv(p + "attn_q.weight", x, packed);
-        mv(p + "attn_k.weight", x, packed + d * h);
-        mv(p + "attn_v.weight", x, packed + 4 * d * h);
-        mv(p + "ssm_alpha.weight", x, work[4]);
-        mv(p + "ssm_beta.weight", x, work[5]);
-        mv(p + "attn_gate.weight", x, work[6]);
+        project(x, {{w.attn_q, packed}, {w.attn_k, packed + d * h}, {w.attn_v, packed + 4 * d * h},
+                    {w.ssm_alpha, work[4]}, {w.ssm_beta, work[5]}, {w.attn_gate, work[6]}});
         convolve<<<grid(cfg.conv_channels()), block, 0, s()>>>(
-            packed, scalar(p + "ssm_conv1d.weight"), cache.history, mixed, cfg.conv_channels());
-        gdp<<<dim3(h, v), d, 0, s()>>>(cache.state, mixed, work[4], work[5], scalar(p + "ssm_a.weight"),
-            scalar(p + "ssm_dt.bias"), cfg.decay_min, work[6], work[7], h);
+            packed, w.ssm_conv1d, cache.history, mixed, cfg.conv_channels());
+        gdp<<<dim3(h, v), d, 0, s()>>>(cache.state, mixed, work[4], work[5], w.ssm_a,
+            w.ssm_dt_bias, cfg.decay_min, work[6], work[7], h);
         norm<<<h, block, 0, s()>>>(work[7], nullptr, nullptr, cfg.rms_eps, v);
-        combine<true><<<grid(h * v), block, 0, s()>>>(work[7], scalar(p + "ssm_norm.weight"), h * v);
-        mv(p + "attn_output.weight", work[7], x);
+        combine<true><<<grid(h * v), block, 0, s()>>>(work[7], w.ssm_norm, h * v);
+        mv(w.attn_output, work[7], x);
     }
 
-    void attend(const std::string & p, LayerMemory & cache) {
+    void attend(const LayerWeights & w, LayerMemory & cache, bool sparse, int limit) {
         float * x = work[0], * q = work[2], * tmp = work[3], * aq = work[4], * aw = work[5];
         const int d = cfg.head_dim, index = cfg.index_dim;
-        mv(p + "attn_q.weight", x, q);
-        mv(p + "attn_k.weight", x, tmp);
-        put_half<<<grid(d), block, 0, s()>>>(tmp, cache.k + size_t(pos) * d, d);
-        mv(p + "attn_v.weight", x, tmp);
-        put_half<<<grid(d), block, 0, s()>>>(tmp, cache.v + size_t(pos) * d, d);
-        mv(p + "indexer.attn_k.weight", x, tmp);
-        norm<<<1, block, 0, s()>>>(tmp, scalar(p + "indexer.k_norm.weight"), scalar(p + "indexer.k_norm.bias"), cfg.index_eps, index);
-        put_half<<<grid(index), block, 0, s()>>>(tmp, cache.idx + size_t(pos) * index, index);
-        const int count = pos + 1, top = cfg.index_top;
-        const int * selected = nullptr;
-        if (count > top) {
-            mv(p + "indexer.proj.weight", x, aw);
-            norm<<<1, block, 0, s()>>>(x, scalar(p + "indexer.q_norm.weight"), scalar(p + "indexer.q_norm.bias"), cfg.index_eps, cfg.width);
-            mv(p + "indexer.attn_q_b.weight", x, aq);
-            index_scores<<<count, block, 0, s()>>>(aq, aw, cache.idx, device_scores, index, cfg.index_heads);
-            G9_CK(hipMemcpyAsync(scores.data(), device_scores, count * sizeof(float), hipMemcpyDeviceToHost, s()));
-            G9_CK(hipStreamSynchronize(s()));
-            if (std::any_of(scores.begin(), scores.begin() + count, [](float v) { return !std::isfinite(v); }))
-                throw std::runtime_error("NemoChonk indexer produced a non-finite score");
-            select_positions(positions, scores, count, top);
-            G9_CK(hipMemcpyAsync(device_positions, positions.data(), top * sizeof(int), hipMemcpyHostToDevice, s()));
-            selected = device_positions;
+        const int * position = step_params.pos();
+        if (sparse)
+            project(x, {{w.attn_q, q}, {w.attn_k, tmp}, {w.attn_v, tmp + d}, {w.indexer_attn_k, tmp + 2*d},
+                        {w.indexer_proj, aw}});
+        else
+            project(x, {{w.attn_q, q}, {w.attn_k, tmp}, {w.attn_v, tmp + d}, {w.indexer_attn_k, tmp + 2*d}});
+        put_half<<<grid(d), block, 0, s()>>>(tmp, cache.k, d, position);
+        put_half<<<grid(d), block, 0, s()>>>(tmp + d, cache.v, d, position);
+        norm<<<1, block, 0, s()>>>(tmp + 2*d, w.indexer_k_norm, w.indexer_k_norm_bias, cfg.index_eps, index);
+        put_half<<<grid(index), block, 0, s()>>>(tmp + 2*d, cache.idx, index, position);
+        if (sparse) {
+            norm<<<1, block, 0, s()>>>(x, w.indexer_q_norm, w.indexer_q_norm_bias, cfg.index_eps, cfg.width);
+            mv(w.indexer_attn_q_b, x, aq);
+            index_scores<<<context, block, 0, s()>>>(aq, aw, cache.idx, device_scores, index, cfg.index_heads, position);
+            select_keys<<<1, block, 0, s()>>>(device_scores, device_positions, position, cfg.index_top, 0, 0, index_nonfinite_dev.as<int>());
         }
-        attention<<<cfg.heads, block, 0, s()>>>(q, cache.k, cache.v, selected, tmp, d, std::min(count, top));
-        mv(p + "attn_output.weight", tmp, x);
+        const int tiles = (limit + attention_tile - 1) / attention_tile;
+        attention_tiles<<<dim3(cfg.heads, tiles), block, 0, s()>>>(q, cache.k, cache.v,
+            sparse ? device_positions : nullptr, attention_partials, d, limit, position);
+        merge_attention<<<cfg.heads, block, 0, s()>>>(attention_partials, tmp, d, limit, tiles, position);
+        mv(w.attn_output, tmp, x);
     }
 
-    void ffn(const std::string & p, int layer) {
+    void ffn(const LayerWeights & w, int layer) {
         float * x = work[0], * tmp = work[2];
         if (const int dense = cfg.dense_ff[layer]) {
-            mv(p + "ffn_up.weight", x, tmp);
+            mv(w.ffn_up, x, tmp);
             relu_square<<<grid(dense), block, 0, s()>>>(tmp, dense);
-            mv(p + "ffn_down.weight", tmp, x);
+            mv(w.ffn_down, tmp, x);
             return;
         }
         const int h = cfg.expert_ff[layer], l = cfg.latent, top = cfg.active_experts;
         float * shortcut = work[1], * gate = work[3], * latent = work[4], * routed = work[5];
-        mv(p + "ffn_gate_inp.weight", shortcut, gate);
-        route<<<1, 1, 0, s()>>>(gate, scalar(p + "exp_probs_b.bias"), cfg.experts, top,
+        project(shortcut, {{w.ffn_gate_inp, gate}, {w.ffn_latent_down, latent}});
+        route<<<1, block, 0, s()>>>(gate, w.exp_probs_b_bias, cfg.experts, top,
             cfg.norm_experts, cfg.bias_on_logits, cfg.expert_scale, route_ids, route_weights);
-        mv(p + "ffn_latent_down.weight", shortcut, latent);
         quantize_q8_1(latent, quant, l, 1, s());
-        const auto & up = tensors.at(p + "ffn_up_exps.weight");
-        const auto & down = tensors.at(p + "ffn_down_exps.weight");
+        const auto & up = *w.ffn_up_exps;
+        const auto & down = *w.ffn_down_exps;
         if (!mv_q8_ids(up, route_ids, top, quant, 0, expert_up, h, s()))
             throw std::runtime_error("NemoChonk expert up matvec rejected its layout");
         relu_square<<<dim3(grid(h), top), block, 0, s()>>>(expert_up, h);
@@ -511,61 +909,266 @@ private:
         if (!mv_q8_ids(down, route_ids, top, quant, h / 32, expert_down, l, s()))
             throw std::runtime_error("NemoChonk expert down matvec rejected its layout");
         expert_sum<<<grid(l), block, 0, s()>>>(expert_down, route_weights, latent, l, top);
-        norm<<<1, block, 0, s()>>>(latent, scalar(p + "ffn_routed_norm.weight"), nullptr, cfg.rms_eps, l);
-        mv(p + "ffn_latent_up.weight", latent, routed);
-        mv(p + "ffn_up_shexp.weight", x, tmp);
+        norm<<<1, block, 0, s()>>>(latent, w.ffn_routed_norm, nullptr, cfg.rms_eps, l);
+        mv(w.ffn_latent_up, latent, routed);
+        mv(w.ffn_up_shexp, x, tmp);
         relu_square<<<grid(h), block, 0, s()>>>(tmp, h);
-        mv(p + "ffn_down_shexp.weight", tmp, x);
+        mv(w.ffn_down_shexp, tmp, x);
         combine<false><<<grid(cfg.width), block, 0, s()>>>(x, routed, cfg.width);
     }
 
-    void embedding(int32_t id) {
-        const int e = cfg.width;
-        const auto & emb = file.at("token_embd.weight");
+    void embedding_row(int32_t id, float * dst) {
+        const auto & emb = *embedding_table;
         const auto * row = file.data(emb) + size_t(id) * emb.row_bytes();
-        if (emb.type == GGML_TYPE_F32) {
-            G9_CK(hipMemcpyAsync(work[0], row, e * sizeof(float), hipMemcpyHostToDevice, s()));
-        } else {
-            ggml_get_type_traits(emb.type)->to_float(row, tokens.data(), e);
-            G9_CK(hipMemcpyAsync(work[0], tokens.data(), e * sizeof(float), hipMemcpyHostToDevice, s()));
+        if (emb.type == GGML_TYPE_F32) std::memcpy(dst, row, cfg.width * sizeof(float));
+        else ggml_get_type_traits(emb.type)->to_float(row, dst, cfg.width);
+    }
+
+    void embedding(int32_t id) {
+        embedding_row(id, pinned_tokens.data);
+        G9_CK(hipMemcpyAsync(work[0], pinned_tokens.data, cfg.width * sizeof(float), hipMemcpyHostToDevice, s()));
+    }
+
+    bool start_batch() {
+        if (batch) return true;
+        constexpr size_t gemm_reserve = 512ull << 20;
+        const size_t n = cfg.scratch_width(), e = cfg.width, top = cfg.active_experts;
+        // Full expert tiles and the individual tail rows share a compact arena.
+        const size_t max_rows = batch_size * top;
+        const size_t partials_per_row = size_t(cfg.heads) * ((cfg.index_top + attention_tile - 1) / attention_tile) *
+                                        (cfg.head_dim + 2);
+        const size_t floats = batch_size * (10 * n + 3 * e + top + context + partials_per_row) +
+                              max_rows * (2 * cfg.latent + cfg.max_ff());
+        const size_t integers = 3 * batch_size * top + 3 * cfg.experts + 1 + 4 * max_rows + batch_size * cfg.index_top;
+        const size_t qbytes = max_rows * q8_bytes((std::max(cfg.latent, cfg.max_ff()) + 31) / 32 * 32);
+        const size_t bytes = floats * sizeof(float) + integers * sizeof(int) + qbytes;
+        if (device_free_bytes() <= bytes + gemm_reserve) return false;
+        batch = std::make_unique<Batch>(s());
+        batch->arena.alloc(bytes);
+        batch->tokens.alloc(batch_size * e);
+        batch->counts.alloc(3);
+        float * next = batch->arena.as<float>();
+        auto take = [&next](size_t count) { auto * buf = next; next += count; return buf; };
+        for (auto & ptr : batch->work) ptr = take(batch_size*n);
+        batch->streams = take(batch_size * 3 * e);
+        batch->route_weights = take(batch_size * top);
+        batch->grouped = take(max_rows * cfg.latent);
+        batch->up = take(max_rows * cfg.max_ff());
+        batch->down = take(max_rows * cfg.latent);
+        batch->ids = reinterpret_cast<int *>(take(batch_size * top));
+        batch->inverse = reinterpret_cast<int *>(take(batch_size * top));
+        batch->counts_dev = reinterpret_cast<int *>(take(cfg.experts));
+        batch->offsets = reinterpret_cast<int *>(take(cfg.experts));
+        batch->tail_offsets = reinterpret_cast<int *>(take(cfg.experts));
+        batch->tail_ids = reinterpret_cast<int *>(take(batch_size * top));
+        if (reinterpret_cast<uintptr_t>(next) % alignof(int2)) take(1);
+        batch->up_tiles = reinterpret_cast<int2 *>(take(2 * max_rows));
+        batch->down_tiles = reinterpret_cast<int2 *>(take(2 * max_rows));
+        batch->scores = take(batch_size * size_t(context));
+        batch->partials = take(batch_size * partials_per_row);
+        batch->positions = reinterpret_cast<int *>(take(batch_size * cfg.index_top));
+        batch->quant = next;
+        batch->sizes.alloc(3 * sizeof(int));
+        fprintf(stderr, "NemoChonk prompt workspace: %zu B, chunk=%d\n", bytes + 3 * sizeof(int), batch_size);
+        return true;
+    }
+
+    void batch_mv(const DevMat * w, const float * x, float * y, int nt) {
+        batch->gemm.run(*w, x, w->L.K, y, w->L.N, nt);
+    }
+
+    void batch_project(const float * x, std::initializer_list<Projection> jobs, int nt) {
+        const DevMat * weights[4]{};
+        float * outputs[4]{};
+        int n = 0;
+        for (const auto & job : jobs) {
+            weights[n] = job.weight;
+            outputs[n++] = job.out;
         }
+        batch->gemm.run_multi(weights, n, x, weights[0]->L.K, outputs, nt);
+    }
+
+    void batch_recurrent(const LayerWeights & w, LayerMemory & cache, int nt) {
+        auto & b = *batch;
+        const int h = cfg.gdp_heads, d = cfg.state_width, v = cfg.value_width;
+        auto * x = b.work[0];
+        batch_project(x, {{w.attn_q, b.work[2]}, {w.attn_k, b.work[3]}, {w.attn_v, b.work[4]}}, nt);
+        batch_project(x, {{w.ssm_alpha, b.work[5]}, {w.ssm_beta, b.work[6]}, {w.attn_gate, b.work[7]}}, nt);
+        convolve_rows<<<grid(cfg.conv_channels()), block, 0, s()>>>(
+            b.work[2], b.work[3], b.work[4], d*h, 3*d*h, 3*v*h,
+            w.ssm_conv1d, cache.history, b.work[8], nt);
+        gdp<<<dim3(h, v), d, 0, s()>>>(cache.state, b.work[8], b.work[5], b.work[6], w.ssm_a,
+                                      w.ssm_dt_bias, cfg.decay_min, b.work[7], b.work[9], h, nt);
+        norm<<<h*nt, block, 0, s()>>>(b.work[9], nullptr, nullptr, cfg.rms_eps, v);
+        combine<true><<<dim3(grid(h*v), nt), block, 0, s()>>>(b.work[9], w.ssm_norm, h*v);
+        batch_mv(w.attn_output, b.work[9], x, nt);
+    }
+
+    void batch_attend(const LayerWeights & w, LayerMemory & cache, int nt) {
+        auto & b = *batch;
+        const int d = cfg.head_dim, index = cfg.index_dim;
+        auto * x = b.work[0];
+        batch_project(x, {{w.attn_q, b.work[2]}, {w.attn_k, b.work[3]}, {w.attn_v, b.work[4]},
+                          {w.indexer_attn_k, b.work[5]}}, nt);
+        norm<<<nt, block, 0, s()>>>(b.work[5], w.indexer_k_norm, w.indexer_k_norm_bias, cfg.index_eps, index);
+        put_half<<<grid(nt*d), block, 0, s()>>>(b.work[3], cache.k + size_t(pos)*d, nt*d);
+        put_half<<<grid(nt*d), block, 0, s()>>>(b.work[4], cache.v + size_t(pos)*d, nt*d);
+        put_half<<<grid(nt*index), block, 0, s()>>>(b.work[5], cache.idx + size_t(pos)*index, nt*index);
+        const int dense = std::clamp(cfg.index_top - pos, 0, nt);
+        if (dense) b.gemm.attn(b.work[2], cache.k, cache.v, nullptr, b.work[6], dense, pos,
+                               cfg.heads, 1, d, 1.0f / std::sqrt(float(d)));
+        if (dense < nt) {
+            batch_mv(w.indexer_proj, x, b.work[7], nt);
+            norm<<<nt, block, 0, s()>>>(x, w.indexer_q_norm, w.indexer_q_norm_bias, cfg.index_eps, cfg.width);
+            batch_mv(w.indexer_attn_q_b, x, b.work[8], nt);
+            const int sparse = nt - dense, base = pos + dense, count = pos + nt;
+            const int tiles = (cfg.index_top + attention_tile - 1) / attention_tile;
+            index_scores<<<dim3(count, sparse), block, 0, s()>>>(b.work[8] + dense*index*cfg.index_heads,
+                b.work[7] + dense*cfg.index_heads, cache.idx, b.scores, index, cfg.index_heads, nullptr, base, count);
+            select_keys<<<sparse, block, 0, s()>>>(b.scores, b.positions, nullptr, cfg.index_top, base, count, index_nonfinite_dev.as<int>());
+            attention_tiles<<<dim3(cfg.heads, tiles, sparse), block, 0, s()>>>(b.work[2] + dense*d*cfg.heads,
+                cache.k, cache.v, b.positions, b.partials, d, cfg.index_top, nullptr, base);
+            merge_attention<<<dim3(cfg.heads, sparse), block, 0, s()>>>(b.partials, b.work[6] + dense*d*cfg.heads,
+                d, cfg.index_top, tiles, nullptr, base);
+        }
+        batch_mv(w.attn_output, b.work[6], x, nt);
+    }
+
+    void batch_ffn(const LayerWeights & w, int layer, int nt) {
+        auto & b = *batch;
+        auto * x = b.work[0], * tmp = b.work[2];
+        if (const int dense = cfg.dense_ff[layer]) {
+            batch_mv(w.ffn_up, x, tmp, nt);
+            relu_square<<<dim3(grid(dense), nt), block, 0, s()>>>(tmp, dense);
+            batch_mv(w.ffn_down, tmp, x, nt);
+            return;
+        }
+        const int h = cfg.expert_ff[layer], l = cfg.latent, top = cfg.active_experts, items = nt*top;
+        auto * latent = b.work[4], * routed = b.work[5];
+        batch_project(b.work[1], {{w.ffn_gate_inp, b.work[3]}, {w.ffn_latent_down, latent}}, nt);
+        route<<<nt, block, 0, s()>>>(b.work[3], w.exp_probs_b_bias, cfg.experts, top,
+            cfg.norm_experts, cfg.bias_on_logits, cfg.expert_scale, b.ids, b.route_weights);
+        const int up_tile = mv_q8_items_nt(*w.ffn_up_exps), down_tile = mv_q8_items_nt(*w.ffn_down_exps);
+        if (!up_tile || !down_tile || up_tile > 8 || down_tile > 8)
+            throw std::runtime_error("NemoChonk batched experts require supported v4 items");
+        count_experts<<<grid(cfg.experts), block, 0, s()>>>(b.ids, items, cfg.experts, b.counts_dev);
+        expert_tiles<<<1,1,0,s()>>>(b.counts_dev, cfg.experts, up_tile, down_tile, b.offsets,
+                                     b.tail_offsets, b.up_tiles, b.down_tiles, b.sizes.as<int>());
+        G9_CK(hipMemcpyAsync(b.counts.data, b.sizes.p, b.sizes.n, hipMemcpyDeviceToHost, s()));
+        G9_CK(hipStreamSynchronize(s()));
+        const int * sizes = b.counts.data;
+        const int full = sizes[0], tail = items - full;
+        if (full < 0 || tail < 0) throw std::logic_error("invalid NemoChonk expert tile count");
+        group_experts<<<items, block, 0, s()>>>(latent, b.ids, b.counts_dev, b.offsets, b.tail_offsets,
+            b.inverse, b.tail_ids, b.grouped, l, top, std::max(up_tile, down_tile), full);
+        auto experts = [&](const DevMat & w, const int2 * tiles, int count, int k, int n, float * out) {
+            const bool groups_ok = !count || mv_q8_items(w, reinterpret_cast<const int *>(tiles), count,
+                                                       b.quant, k/32, out, n, s());
+            const auto * tail_input = static_cast<const uint8_t *>(b.quant) + size_t(full)*q8_bytes(k);
+            const bool tails_ok = !tail || mv_q8_ids(w, b.tail_ids, tail, tail_input, k/32, out + full*n, n, s());
+            if (!groups_ok || !tails_ok) throw std::runtime_error("NemoChonk batched expert layout refused");
+        };
+        quantize_q8_1(b.grouped, b.quant, l, items, s());
+        experts(*w.ffn_up_exps, b.up_tiles, sizes[1], l, h, b.up);
+        relu_square<<<dim3(grid(h), items), block, 0, s()>>>(b.up, h);
+        quantize_q8_1(b.up, b.quant, h, items, s());
+        experts(*w.ffn_down_exps, b.down_tiles, sizes[2], h, l, b.down);
+        ungroup_experts<<<dim3(grid(l), nt), block, 0, s()>>>(b.down, b.inverse, b.route_weights, latent, l, top);
+        norm<<<nt, block, 0, s()>>>(latent, w.ffn_routed_norm, nullptr, cfg.rms_eps, l);
+        batch_mv(w.ffn_latent_up, latent, routed, nt);
+        batch_mv(w.ffn_up_shexp, x, tmp, nt);
+        relu_square<<<dim3(grid(h), nt), block, 0, s()>>>(tmp, h);
+        batch_mv(w.ffn_down_shexp, tmp, x, nt);
+        combine<false><<<dim3(grid(cfg.width), nt), block, 0, s()>>>(x, routed, cfg.width);
+    }
+
+    void forward_chunk(const int32_t * ids, int nt, bool score_last) {
+        auto & b = *batch;
+        const int e = cfg.width;
+        const bool check_index = pos + nt > cfg.index_top;
+        if (check_index) G9_CK(hipMemsetAsync(index_nonfinite_dev.p, 0, sizeof(int), s()));
+        for (int t = 0; t < nt; ++t) embedding_row(ids[t], b.tokens.data + t*e);
+        auto * x = b.work[0];
+        G9_CK(hipMemcpyAsync(x, b.tokens.data, size_t(nt)*e*sizeof(float), hipMemcpyHostToDevice, s()));
+        b.gemm.begin();
+        replicate<<<dim3(grid(e), nt), block, 0, s()>>>(x, b.streams, e);
+        auto read_rows = [&](const float * hc, const float * weight, float * y) {
+            weighted_read<<<dim3(grid(e), nt), block, 0, s()>>>(b.streams, hc, y, e);
+            norm<<<nt, block, 0, s()>>>(y, weight, nullptr, cfg.rms_eps, e);
+        };
+        auto write_rows = [&](const HyperWeights & w) {
+            weighted_write<<<dim3(grid(e), nt), block, 0, s()>>>(b.streams, x, w.write, w.mix, e);
+        };
+        for (int i = 0; i < cfg.layers; ++i) {
+            const auto & w = layer_weights[i];
+            read_rows(w.attn.read, w.attn_norm, x);
+            if (cfg.expert_ff[i]) read_rows(w.hc_moe_read, w.ffn_pre_exp_norm, b.work[1]);
+            if (cfg.kv_heads[i]) batch_attend(w, layers[i], nt);
+            else batch_recurrent(w, layers[i], nt);
+            write_rows(w.attn);
+            if (cfg.dense_ff[i] || cfg.expert_ff[i]) {
+                read_rows(w.ffn.read, w.ffn_norm, x);
+                batch_ffn(w, i, nt);
+                write_rows(w.ffn);
+            }
+        }
+        if (score_last) {
+            weighted_read<<<grid(e), block, 0, s()>>>(b.streams + (nt-1)*3*e, head_read, work[0], e);
+            norm<<<1, block, 0, s()>>>(work[0], output_norm, nullptr, cfg.rms_eps, e);
+            mv(head, work[0], output);
+            G9_CK(hipMemcpyAsync(logits.data(), output, logits.size()*sizeof(float), hipMemcpyDeviceToHost, s()));
+        }
+        if (check_index)
+            G9_CK(hipMemcpyAsync(index_nonfinite_host.data, index_nonfinite_dev.p, sizeof(int), hipMemcpyDeviceToHost, s()));
+        G9_CK(hipGetLastError());
+        G9_CK(hipStreamSynchronize(s()));
+        if (check_index && *index_nonfinite_host.data)
+            throw std::runtime_error("NemoChonk indexer produced a non-finite score");
+        pos += nt;
     }
 
     // Pair the previous normalized trunk output with the next committed token.
     // During prompt ingestion only the draft attention cache is needed.
     int32_t predict(int32_t id, const float * hidden, bool score) {
         const int e = cfg.width;
-        const std::string p = "blk." + std::to_string(cfg.layers) + ".";
+        const auto & w = layer_weights.back();
         embedding(id);
         float * x = work[0], * residual = streams;
         auto copy = [&](float * dst, const float * src) {
             G9_CK(hipMemcpyAsync(dst, src, e * sizeof(float), hipMemcpyDeviceToDevice, s()));
         };
-        auto rms = [&](float * v, const std::string & name) {
-            norm<<<1, block, 0, s()>>>(v, scalar(p + name + ".weight"), nullptr, cfg.rms_eps, e);
+        auto rms = [&](float * v, const float * weight) {
+            norm<<<1, block, 0, s()>>>(v, weight, nullptr, cfg.rms_eps, e);
         };
         copy(x + e, hidden);
-        rms(x, "nextn.enorm");
-        rms(x + e, "nextn.hnorm");
-        mv(p + "nextn.eh_proj.weight", x, residual);
+        rms(x, w.nextn_enorm);
+        rms(x + e, w.nextn_hnorm);
+        mv(w.nextn_eh_proj, x, residual);
         copy(x, residual);
-        rms(x, "attn_norm");
-        attend(p, layers.back());
+        rms(x, w.attn_norm);
+        const bool sparse = pos >= cfg.index_top;
+        if (sparse) G9_CK(hipMemsetAsync(index_nonfinite_dev.p, 0, sizeof(int), s()));
+        step_params.set(s(), 0, id, pos);
+        attend(w, layers.back(), sparse, std::min(cfg.index_top, pos + 1));
         if (score) {
             copy(work[1], residual);
             combine<false><<<grid(e), block, 0, s()>>>(residual, x, e);
             copy(x, residual);
-            rms(x, "ffn_norm");
-            if (file.find(p + "ffn_pre_exp_norm.weight")) rms(work[1], "ffn_pre_exp_norm");
+            rms(x, w.ffn_norm);
+            if (w.ffn_pre_exp_norm) rms(work[1], w.ffn_pre_exp_norm);
             else copy(work[1], x);
-            ffn(p, cfg.layers);
+            ffn(w, cfg.layers);
             combine<false><<<grid(e), block, 0, s()>>>(x, residual, e);
-            rms(x, "nextn.shared_head_norm");
-            mv("output.weight", x, output);
+            rms(x, w.nextn_shared_head_norm);
+            mv(head, x, output);
             G9_CK(hipMemcpyAsync(logits.data(), output, logits.size() * sizeof(float), hipMemcpyDeviceToHost, s()));
         }
+        if (sparse)
+            G9_CK(hipMemcpyAsync(index_nonfinite_host.data, index_nonfinite_dev.p, sizeof(int), hipMemcpyDeviceToHost, s()));
         G9_CK(hipGetLastError());
         G9_CK(hipStreamSynchronize(s()));
+        if (sparse && *index_nonfinite_host.data)
+            throw std::runtime_error("NemoChonk indexer produced a non-finite score");
         ++pos;
         if (!score) return -1;
         if (std::any_of(logits.begin(), logits.end(), [](float v) { return !std::isfinite(v); }))
@@ -577,27 +1180,41 @@ private:
         const int e = cfg.width;
         if (draft && pos) candidate = draft->predict(id, work[0], want_logits);
         embedding(id);
-        replicate<<<grid(e), block, 0, s()>>>(work[0], streams, e);
-        for (int i = 0; i < cfg.layers; ++i) {
-            const std::string p = "blk." + std::to_string(i) + ".";
-            read(p + "hc_attn_read.weight", p + "attn_norm.weight", work[0]);
-            if (cfg.expert_ff[i]) read(p + "hc_moe_read.weight", p + "ffn_pre_exp_norm.weight", work[1]);
-            if (cfg.kv_heads[i]) attend(p, layers[i]);
-            else recurrent(p, layers[i]);
-            write(p + "hc_attn", work[0]);
-            if (cfg.dense_ff[i] || cfg.expert_ff[i]) {
-                read(p + "hc_ffn_read.weight", p + "ffn_norm.weight", work[0]);
-                ffn(p, i);
-                write(p + "hc_ffn", work[0]);
+        const bool sparse = pos >= cfg.index_top;
+        if (sparse) G9_CK(hipMemsetAsync(index_nonfinite_dev.p, 0, sizeof(int), s()));
+        step_params.set(s(), 0, id, pos);
+        const int limit = std::min(cfg.index_top, pos < 32 ? 32 : pos < 128 ? 128 : pos < 512 ? 512 : cfg.index_top);
+        auto run = [&] {
+            replicate<<<grid(e), block, 0, s()>>>(work[0], streams, e);
+            for (int i = 0; i < cfg.layers; ++i) {
+                const auto & w = layer_weights[i];
+                read(w.attn.read, w.attn_norm, work[0]);
+                if (cfg.expert_ff[i]) read(w.hc_moe_read, w.ffn_pre_exp_norm, work[1]);
+                if (cfg.kv_heads[i]) attend(w, layers[i], sparse, limit);
+                else recurrent(w, layers[i]);
+                write(w.attn, work[0]);
+                if (cfg.dense_ff[i] || cfg.expert_ff[i]) {
+                    read(w.ffn.read, w.ffn_norm, work[0]);
+                    ffn(w, i);
+                    write(w.ffn, work[0]);
+                }
             }
-        }
-        if (want_logits || draft) read("hc_head_read.weight", "output_norm.weight", work[0]);
+            if (want_logits || draft) read(head_read, output_norm, work[0]);
+            if (want_logits) mv(head, work[0], output);
+        };
+        if (want_logits && DGraphs::enabled())
+            graphs.launch(DGraphs::key(1, (limit << 2) | (int(sparse) << 1) | int(bool(draft))), s(), run);
+        else run();
         if (want_logits) {
-            mv("output.weight", work[0], output);
             G9_CK(hipMemcpyAsync(logits.data(), output, logits.size() * sizeof(float), hipMemcpyDeviceToHost, s()));
+        }
+        if (sparse) {
+            G9_CK(hipMemcpyAsync(index_nonfinite_host.data, index_nonfinite_dev.p, sizeof(int), hipMemcpyDeviceToHost, s()));
         }
         G9_CK(hipGetLastError());
         G9_CK(hipStreamSynchronize(s()));
+        if (sparse && *index_nonfinite_host.data)
+            throw std::runtime_error("NemoChonk indexer produced a non-finite score");
         ++pos;
     }
 };
@@ -610,6 +1227,9 @@ void NemoChonk::save_prompt() { impl_->save_prompt(); }
 const std::vector<float> & NemoChonk::restore_prompt() { return impl_->restore_prompt(); }
 void NemoChonk::reset() { impl_->reset(); }
 const std::vector<float> & NemoChonk::prefill(const std::vector<int32_t> & tokens) { return impl_->prefill(tokens); }
+const std::vector<float> & NemoChonk::forward_tokens(const int32_t * ids, size_t n, float * all_logits) {
+    return impl_->forward_tokens(ids, n, all_logits);
+}
 const std::vector<float> & NemoChonk::decode(int32_t token) { return impl_->decode(token); }
 
 namespace {
@@ -718,15 +1338,35 @@ void test_indexed_attention(int rows, int top) {
     }
     const auto scores = fetch_f32(sc);
     compare("lightning indexer", scores, ref);
-    std::vector<int> positions(rows), ranked(rows);
-    select_positions(positions, scores, rows, top);
+    std::vector<int> observed(top), ranked(rows);
     std::iota(ranked.begin(), ranked.end(), 0);
-    std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) { return ref[a] > ref[b]; });
+    std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) { return scores[a] > scores[b]; });
     std::sort(ranked.begin(), ranked.begin() + top);
-    if (!std::equal(ranked.begin(), ranked.begin() + top, positions.begin()))
-        throw std::runtime_error("lightning indexer selected different positions");
-    G9_CK(hipMemcpy(selection.p, positions.data(), selection.n, hipMemcpyHostToDevice));
-    attention<<<heads, block>>>(dev_q.as<float>(), kh.as<__half>(), vh.as<__half>(), selection.as<int>(), out.as<float>(), d, top);
+    select_keys<<<1, block>>>(sc.as<float>(), selection.as<int>(), nullptr, top, rows - 1, rows);
+    G9_CK(hipGetLastError());
+    G9_CK(hipMemcpy(observed.data(), selection.p, selection.n, hipMemcpyDeviceToHost));
+    if (!std::equal(ranked.begin(), ranked.begin() + top, observed.begin()))
+        throw std::runtime_error("GPU lightning indexer selected different positions");
+    {
+        DevBuf nf(sizeof(int));
+        int flag = 0;
+        G9_CK(hipMemset(nf.p, 0, sizeof(int)));
+        select_keys<<<1, block>>>(sc.as<float>(), selection.as<int>(), nullptr, top, rows - 1, rows, nf.as<int>());
+        G9_CK(hipMemcpy(&flag, nf.p, sizeof(int), hipMemcpyDeviceToHost));
+        if (flag != 0) throw std::runtime_error("GPU lightning indexer flagged finite scores as non-finite");
+        std::vector<float> bad = scores;
+        bad[rows / 2] = std::numeric_limits<float>::quiet_NaN();
+        auto dev_bad = upload_f32(bad);
+        DevBuf bad_sel(top * 4);
+        select_keys<<<1, block>>>(dev_bad.as<float>(), bad_sel.as<int>(), nullptr, top, rows - 1, rows, nf.as<int>());
+        G9_CK(hipMemcpy(&flag, nf.p, sizeof(int), hipMemcpyDeviceToHost));
+        if (flag == 0) throw std::runtime_error("GPU lightning indexer missed a non-finite score");
+    }
+    const int tiles = (top + attention_tile - 1) / attention_tile;
+    DevBuf partials(sizeof(float) * heads * tiles * (d + 2));
+    attention_tiles<<<dim3(heads, tiles), block>>>(dev_q.as<float>(), kh.as<__half>(), vh.as<__half>(),
+        selection.as<int>(), partials.as<float>(), d, top, nullptr, rows - 1);
+    merge_attention<<<heads, block>>>(partials.as<float>(), out.as<float>(), d, top, tiles, nullptr, rows - 1);
     G9_CK(hipGetLastError());
     std::vector<double> values(d * heads);
     for (int head = 0; head < heads; ++head) {
@@ -765,7 +1405,7 @@ void test_route() {
     DevBuf ids(3 * sizeof(int)), weights(3 * sizeof(float));
     for (bool logit : {false, true}) {
         const std::vector<int> expected = logit ? std::vector<int>{1, 0, 2} : std::vector<int>{2, 1, 0};
-        route<<<1, 1>>>(logits.as<float>(), bias.as<float>(), 6, 3, true, logit, 3.16f,
+        route<<<1, block>>>(logits.as<float>(), bias.as<float>(), 6, 3, true, logit, 3.16f,
                         ids.as<int>(), weights.as<float>());
         G9_CK(hipGetLastError());
         std::vector<int> observed(3);
