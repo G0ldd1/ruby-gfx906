@@ -302,7 +302,6 @@ template <> constexpr int mmqk_lds<GGML_TYPE_IQ3_S> = 512;
 template <> struct Mmqk<GGML_TYPE_IQ3_XXS> {
     static constexpr bool ok = true;
     static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[4], const uint32_t * lds) {
-        const float d = h2f_bits(rd16_(w, B0));
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
             const int j = 2 * c + k;
@@ -315,12 +314,9 @@ template <> struct Mmqk<GGML_TYPE_IQ3_XXS> {
                 q[8 * k + 2 * l] = apply_sgn(lds[(qq >> (16 * (l & 1))) & 0xFF], s8 & 15);
                 q[8 * k + 2 * l + 1] = apply_sgn(lds[(qq >> (16 * (l & 1) + 8)) & 0xFF], s8 >> 4);
             }
-            s[k] = d * (0.5f * (float) (aux >> 28) + 0.25f);
+            s[k] = (float) (aux >> 28);
         }
         s[2] = s[3] = 0.0f;
-    }
-    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], YP yq, float & acc) {
-        Mmqk<GGML_TYPE_IQ4_XS>::dot(q, s, yq, acc);
     }
 };
 
@@ -329,7 +325,6 @@ template <> struct Mmqk<GGML_TYPE_IQ3_XXS> {
 template <> struct Mmqk<GGML_TYPE_IQ3_S> {
     static constexpr bool ok = true;
     static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[4], const uint32_t * lds) {
-        const float d = h2f_bits(rd16_(w, B0));
         const uint32_t sc = rd8_(w, B0 + 106 + c);
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
@@ -345,12 +340,9 @@ template <> struct Mmqk<GGML_TYPE_IQ3_S> {
                 q[8 * k + 2 * l] = apply_sgn(lds[i1], sp & 15);
                 q[8 * k + 2 * l + 1] = apply_sgn(lds[i2], sp >> 4);
             }
-            s[k] = d * (float) (1 + 2 * (int) ((sc >> (4 * k)) & 0x0F));
+            s[k] = (float) ((sc >> (4 * k)) & 0x0F);
         }
         s[2] = s[3] = 0.0f;
-    }
-    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], YP yq, float & acc) {
-        Mmqk<GGML_TYPE_IQ4_XS>::dot(q, s, yq, acc);
     }
 };
 template <ggml_type T> static __device__ __forceinline__ void mmqk_lds_init(uint32_t * lds) {
@@ -385,6 +377,26 @@ static __device__ __forceinline__ void mmqk_load(const uint8_t * sb, int lane, u
 #include "qwen4_r11.inc"
 #undef G9_R11_MMQ
 
+template <ggml_type T> constexpr bool mmqk_iq3 = T == GGML_TYPE_IQ3_XXS || T == GGML_TYPE_IQ3_S;
+
+template <ggml_type T, class YP>
+static __device__ __forceinline__ void mmqk_accumulate(const int (&q)[16], const float (&s)[4],
+        YP yq, float dw, float & acc) {
+    if constexpr (mmqk_iq3<T>) {
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            int dot = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                dot = __builtin_amdgcn_sdot4(q[8 * k + i], yq[9 * k + 1 + i], dot, false);
+            acc += iq3_items_term<T == GGML_TYPE_IQ3_XXS>(dw, h2f_bits((uint32_t) yq[9 * k]),
+                                                          (int) s[k], dot);
+        }
+    } else {
+        Mmqk<T>::dot(q, s, yq, acc);
+    }
+}
+
 // block b of a v4 superblock: decode its 4 chunks, dot each against the nr columns. TAIL: v4's partial superblock of one
 // block (rem 1 of a two-block K-quant: Q6_K, IQ3_XXS, IQ3_S), a word every 256 bytes (v4_word_offset)
 template <ggml_type T, int NC, int b, int TB = 1, bool R11 = false, bool TAIL = false>
@@ -401,6 +413,8 @@ static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, 
     } else {
         mmqk_load<W, A, NW>(sb, lane, wv);
     }
+    const float dw = mmqk_iq3<T> ? h2f_bits(rd16_(wv, b * BS - 4 * A)) : 0.0f;
+    float block[mmqk_iq3<T> ? NC : 1] = {};
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
         int q[16];
@@ -414,7 +428,11 @@ static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, 
             if (cc * 8 < nr) {
                 if constexpr (TB == 1) {
 #pragma unroll
-                    for (int t = 0; t < 8; ++t) Mmqk<T>::dot(q, s, yj + (int64_t) (cc * 8 + t) * yc, acc[cc * 8 + t]);
+                    for (int t = 0; t < 8; ++t) {
+                        const int col = cc * 8 + t;
+                        mmqk_accumulate<T>(q, s, yj + (int64_t) col * yc, dw,
+                                          mmqk_iq3<T> ? block[col] : acc[col]);
+                    }
                 } else {   // TB tokens' 18 words loaded together (one s_waitcnt), then their dots in the same order
 #pragma unroll
                     for (int t0 = 0; t0 < 8; t0 += TB) {
@@ -424,16 +442,21 @@ static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, 
 #pragma unroll
                             for (int i = 0; i < 18; ++i) yv[u][i] = yj[(int64_t) (cc * 8 + t0 + u) * yc + i];
 #pragma unroll
-                        for (int u = 0; u < TB; ++u) Mmqk<T>::dot(q, s, (const int *) yv[u], acc[cc * 8 + t0 + u]);
+                        for (int u = 0; u < TB; ++u)
+                            mmqk_accumulate<T>(q, s, (const int *) yv[u], dw, acc[cc * 8 + t0 + u]);
                     }
                 }
             }
     }
+    if constexpr (mmqk_iq3<T>)
+#pragma unroll
+        for (int i = 0; i < NC; ++i) acc[i] += block[i];
 }
 
 // items[blockIdx.y] = (e | nr << 16, r0); out row r0 + t (os floats apart), weight row blockIdx.x * 64 + lane
 template <ggml_type T, int NC, int TB = 1, bool R11 = false>
-__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQK_WPE))) k_mmqk_items(const uint8_t * __restrict__ W0,
+__global__ void __launch_bounds__(mmqk_iq3<T> ? 512 : 64)
+__attribute__((amdgpu_waves_per_eu(mmqk_iq3<T> ? 2 : G9_MMQK_WPE))) k_mmqk_items(const uint8_t * __restrict__ W0,
         size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
         int N, int nsb, size_t rg_bytes, int tail) {
     constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4;
@@ -441,7 +464,9 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQK
     const int2 it = items[blockIdx.y];
     const int e = it.x & 0xFFFF, nr = it.x >> 16, r0 = it.y;
     if (nr == 0) return;
-    const int lane = threadIdx.x;
+    const int lane = threadIdx.x % 64;
+    const int waves = mmqk_iq3<T> ? blockDim.x / 64 : 1;
+    const int wave = mmqk_iq3<T> ? __builtin_amdgcn_readfirstlane(threadIdx.x / 64) : 0;
     const uint8_t * base = W0 + (size_t) e * mat_bytes + (size_t) blockIdx.x * rg_bytes;
     const CAS int * y0 = (const CAS int *) (y + (int64_t) r0 * ys);
     const int64_t yc = ys * 9;
@@ -451,7 +476,7 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQK
     float acc[NC];
 #pragma unroll
     for (int t = 0; t < NC; ++t) acc[t] = 0.0f;
-    for (int j = 0; j < nsb; ++j) {
+    for (int j = wave; j < nsb; j += waves) {
         const uint8_t * sb = base + (size_t) j * W * 256;
         const CAS int * yj = y0 + (int64_t) j * G * 8 * 9;
         mmqk_block<T, NC, 0, TB, R11>(sb, lane, yj, yc, nr, acc, lgrid);
@@ -459,10 +484,30 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQK
         static_assert(G <= 2, "K-quant MMQ: at most 2 blocks a v4 superblock");
     }
     if constexpr (G == 2 && !R11)   // mv_mmq_cols: rem 1 at most, non-R11
-        if (tail) mmqk_block<T, NC, 0, TB, false, true>(base + (size_t) nsb * W * 256, lane, y0 + (int64_t) nsb * G * 8 * 9, yc, nr, acc, lgrid);
+        if (tail && wave == nsb % waves) mmqk_block<T, NC, 0, TB, false, true>(base + (size_t) nsb * W * 256, lane, y0 + (int64_t) nsb * G * 8 * 9, yc, nr, acc, lgrid);
     const int row = blockIdx.x * 64 + lane;
-    if (row >= N) return;
     float * o = out + (int64_t) r0 * os + row;
+    if constexpr (mmqk_iq3<T>) {
+        // Match the items matvec's wave order. Reuse the LDS for each group
+        // of eight padded rows so NC=64 does not multiply the LDS footprint.
+        extern __shared__ float red[];
+        for (int c = 0; c < NC && c < nr; c += 8) {
+#pragma unroll
+            for (int t = 0; t < 8; ++t) red[(t * waves + wave) * 64 + lane] = acc[c + t];
+            __syncthreads();
+            if (wave == 0 && row < N) {
+#pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    float sum = 0.0f;
+                    for (int w = 0; w < waves; ++w) sum += red[(t * waves + w) * 64 + lane];
+                    o[(int64_t) (c + t) * os] = sum;
+                }
+            }
+            __syncthreads();
+        }
+        return;
+    }
+    if (row >= N) return;
 #pragma unroll
     for (int c = 0; c < NC / 8; ++c)
         if (c * 8 < nr)

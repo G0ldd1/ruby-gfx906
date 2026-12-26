@@ -876,6 +876,8 @@ static void launch_mmqk(const DevMat & W, int nc, const int2 * it, int n, const 
         return;
     }
     if (mv_mmqk_share(L, W.d, nc, (const int *) it, n, y, ys, out, os, s)) return;   // G9_MMQK_SHARE
+    const int waves = mmqk_iq3<T> ? waves_for(L) : 1;
+    const size_t red = mmqk_iq3<T> ? 8 * waves * 64 * sizeof(float) : 0;
     for (int i0 = 0; i0 < n; i0 += 65535) {   // grid y <= 65535
         const dim3 grid((unsigned) L.n_rg, (unsigned) std::min(65535, n - i0));
 #define G9_MA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes, L.rem
@@ -883,14 +885,14 @@ static void launch_mmqk(const DevMat & W, int nc, const int2 * it, int n, const 
         // a token). Qwen4 35B pp ABBA vs 1: 512 +4.4 %, 1024 +3.5 %, 4K +2.8 %, 16K +1.2 %, 32K +1.6 %; bit-identical
         static const int tb = getenv("G9_MMQK_TB") ? atoi(getenv("G9_MMQK_TB")) : 4;
         constexpr bool kq3 = T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K;
-        if (kq3 && tb == 2 && nc == 8) k_mmqk_items<T, 8, kq3 ? 2 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
-        else if (kq3 && tb == 4 && nc == 8) k_mmqk_items<T, 8, kq3 ? 4 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
-        else if (kq3 && tb == 2 && nc == 16) k_mmqk_items<T, 16, kq3 ? 2 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
-        else if (kq3 && tb == 4 && nc == 16) k_mmqk_items<T, 16, kq3 ? 4 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
-        else if (nc == 8) k_mmqk_items<T, 8, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
-        else if (nc == 16) k_mmqk_items<T, 16, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
-        else if (nc == 64) k_mmqk_items<T, 64, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
-        else k_mmqk_items<T, 32, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+        if (kq3 && tb == 2 && nc == 8) k_mmqk_items<T, 8, kq3 ? 2 : 1, R11><<<grid, 64 * waves, red, s>>>(G9_MA);
+        else if (kq3 && tb == 4 && nc == 8) k_mmqk_items<T, 8, kq3 ? 4 : 1, R11><<<grid, 64 * waves, red, s>>>(G9_MA);
+        else if (kq3 && tb == 2 && nc == 16) k_mmqk_items<T, 16, kq3 ? 2 : 1, R11><<<grid, 64 * waves, red, s>>>(G9_MA);
+        else if (kq3 && tb == 4 && nc == 16) k_mmqk_items<T, 16, kq3 ? 4 : 1, R11><<<grid, 64 * waves, red, s>>>(G9_MA);
+        else if (nc == 8) k_mmqk_items<T, 8, 1, R11><<<grid, 64 * waves, red, s>>>(G9_MA);
+        else if (nc == 16) k_mmqk_items<T, 16, 1, R11><<<grid, 64 * waves, red, s>>>(G9_MA);
+        else if (nc == 64) k_mmqk_items<T, 64, 1, R11><<<grid, 64 * waves, red, s>>>(G9_MA);
+        else k_mmqk_items<T, 32, 1, R11><<<grid, 64 * waves, red, s>>>(G9_MA);
 #undef G9_MA
     }
 }

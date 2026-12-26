@@ -5,6 +5,8 @@
 //  - activations through scalar loads (address space 4), shared by the 64 lanes (rows) of a wave,
 //  - compile-time byte offsets into the superblock registers (alignbyte for 2-byte aligned fields).
 
+#include "iq3_items_math.h"
+
 #define CAS __attribute__((address_space(4)))
 #ifndef G9_FAST_WPE
 #define G9_FAST_WPE 4   // waves per SIMD the fast kernels are built for (4: <= 64 VGPRs, 3: <= 84)
@@ -55,8 +57,7 @@ template <> struct Fast<GGML_TYPE_IQ3_XXS> {
                 sumi = __builtin_amdgcn_sdot4(apply_sgn(g2, s8 >> 4), YQ(ib, 2 * l + 1), sumi, false);
             }
             const int ls = aux >> 28;
-            sumi = (ls * sumi + sumi / 2) / 2;
-            s += dw * YD(ib) * sumi;
+            s += iq3_items_term<true>(dw, YD(ib), ls, sumi);
         }
         return s;
     }
@@ -85,8 +86,8 @@ template <> struct Fast<GGML_TYPE_IQ3_S> {
                 sumi = __builtin_amdgcn_sdot4(apply_sgn(lds[i1], sp & 15), YQ(ib, 2 * l), sumi, false);
                 sumi = __builtin_amdgcn_sdot4(apply_sgn(lds[i2], sp >> 4), YQ(ib, 2 * l + 1), sumi, false);
             }
-            sumi *= 1 + 2 * ((rd8(BO + 106 + ib / 2) >> (4 * (ib & 1))) & 0x0F);
-            s += dw * YD(ib) * sumi;
+            const int ls = (rd8(BO + 106 + ib / 2) >> (4 * (ib & 1))) & 0x0F;
+            s += iq3_items_term<false>(dw, YD(ib), ls, sumi);
         }
         return s;
     }

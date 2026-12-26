@@ -168,6 +168,12 @@ set_target_properties(g9-read-order-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${C
 add_executable(g9-pipe-test EXCLUDE_FROM_ALL tests/pipe-groups.cpp)
 target_include_directories(g9-pipe-test PRIVATE src/core)
 set_target_properties(g9-pipe-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# CPU only: IQ3 expert MMQ compatibility with the items matvec.
+add_executable(g9-iq3-items-test EXCLUDE_FROM_ALL tests/iq3-items.cpp)
+target_include_directories(g9-iq3-items-test PRIVATE src/kernels)
+target_compile_options(g9-iq3-items-test PRIVATE -ffp-contract=off)
+set_target_properties(g9-iq3-items-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
 # CPU only: where Muse Glimmer goes back to when a prompt shares part of the last one (src/models/muse-glimmer/read_cuts.h)
 add_executable(g9-read-cuts-test EXCLUDE_FROM_ALL tests/read-cuts.cpp)
 target_include_directories(g9-read-cuts-test PRIVATE src/models/muse-glimmer)
