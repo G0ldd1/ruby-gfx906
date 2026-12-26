@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include "muse_greedy_select.h"   // BL-117/S09: the opt-in device greedy selector the generation route's handle owns
 
 namespace g9 {
 

@@ -20,6 +20,7 @@
 #include "gguf_file.h"
 #include "model.h"
 #include "muse_block.h"
+#include "muse_greedy_select.h"   // BL-117/S09: device greedy selection (kernels + the host-side launcher)
 
 namespace g9 {
 
@@ -305,11 +306,13 @@ struct HeadOut {
     std::vector<std::string> top5;        // the last position ranked five deep
 };
 
+// BL-117.3 r5: per-handle nonthrowing retention lives inside struct MuseGreedySel (zero global shelf/alloc).
+
 static HeadOut run_head(DiagReport & R, DiagStageReporter & rep, Gemm & gemm, Weights & w, const GGUFFile & f,
                         const MuseConfig & c, const DevBuf & hidden, int T, int pos_base,
                         const std::string & trunk_name, const std::string & sfx, const std::string & precap_file,
                         const std::string & cap_file, const std::string & last_file, hipStream_t st,
-                        int row0 = 0) {
+                        int row0 = 0, struct MuseGreedySel * sel = nullptr) {
     HeadOut ho;
     const int E = c.n_embd, V = c.n_vocab;
     // BL-113: which of this hidden block's T rows the head projects. 0 projects every row, which is what the
@@ -416,6 +419,90 @@ static HeadOut run_head(DiagReport & R, DiagStageReporter & rep, Gemm & gemm, We
                                                   inv_cap, cap);
     ck(hipGetLastError(), "logit scale and softcap launch");
     ck(hipStreamSynchronize(st), "logit scale and softcap");
+
+    // BL-117/S09 device greedy selection (opt-in, generation route only). The two sites that pass a selector
+    // are the generation route's prefill head and its per-step head, and a selector reaches here only when no
+    // comparison file was asked for - the diagnostic ladder and score_chunk call WITHOUT one and reach none of
+    // this. The branch additionally requires Tr == 1: this head projected exactly the one row the run feeds
+    // from (the generation prefill with BL-113 last-row projection, every chunk's tail row, and each decode
+    // step), so the device scan of that single row covers exactly the extent (lfloats == V) the accepted host
+    // finite-check covers. A head that projects MORE rows - G9_MUSE_FULL_HEAD, or any future multi-row
+    // projection - keeps the accepted host path whole, with its finite check over every projected float: an
+    // earlier poisoned row then still refuses the run before anything is fed, even when the last row is
+    // clean. The device row itself is never consumed here: it lives on in the head's own buffer, which is
+    // where the scoring and diagnostic paths keep reading their full logits. The finite rule is the accepted
+    // host rule: any non-finite value refuses the step - the same message form, with the flat index projected
+    // into this head's extent as the host scan's is. Tie and runner-up rules, including signed zeros and the
+    // exact same-block top two, are the kernel's proven ones (see muse_greedy_select.h); the margin is formed
+    // here in double from the two returned words, the one accepted expression.
+    // r4: a workspace quarantined by an earlier selection whose completion could not be proven is NOT silently
+    // dropped to the host path here (r3's `!sel->quarantined` in the gate did exactly that, and a following
+    // step then kept issuing work on the handle). Work whose completion was never proven may still be
+    // outstanding on this stream, so this request is refused here - one explicit recovery attempt first,
+    // which proceeds only if a drain PROVES completion - at every caller of this function, one-shot included.
+    // MuseModel::run additionally refuses at entry so a following request usually never allocates or launches
+    // at all; this site is the last gate before any selection.
+    if (sel != nullptr && sel->enabled && sel->quarantined) {
+        if (!muse_sel_try_recover(sel, st))
+            throw std::runtime_error("muse-diag: the device greedy workspace is quarantined after \"" +
+                                     std::string(sel->first_error) + "\" and a drain at this point did not"
+                                     " prove completion; this request is refused here rather than continuing"
+                                     " on a stream whose outstanding work could not be proven. Only a proven"
+                                     " drain or handle teardown releases the workspace");
+    }
+    const bool dev_sel = sel != nullptr && sel->enabled && sel->scratch != nullptr &&
+                         sel->result != nullptr &&
+                         precap_file.empty() && cap_file.empty() && last_file.empty() && Tr == 1 &&
+                         muse_sel_selectable(V);
+    if (dev_sel) {
+        struct MuseSelResult sr;
+        // r4: if this selection fails with completion unproven it quarantines the workspace - and an
+        // outstanding scan of it could still be READING this request's capped row, while kernels of the same
+        // stream earlier than it may still write the result-norm buffer and read the pre-cap buffer. Their
+        // destructors would hipFree all three as the exception unwinds run_head (that was r3). Keep them
+        // alive instead: move them into the process-lifetime shelf, stated, before propagating. A selection
+        // failure that PROVED completion (the drain worked) leaves nothing outstanding, so it shelves nothing.
+        try {
+            muse_greedy_select(sel, capped.as<float>() + (size_t) (Tr - 1) * (size_t) V, V, st, &sr);
+        } catch (...) {
+            if (sel->quarantined) {
+                muse_sel_retain_buf(sel, rnorm.p, rnorm.n);
+                muse_sel_retain_buf(sel, precap.p, precap.n);
+                muse_sel_retain_buf(sel, capped.p, capped.n);
+                fprintf(stderr, "muse-diag: greedy selection failed with completion unproven; this request's"
+                                " device logits buffers (result_norm, pre-cap, capped) are retained on this"
+                                " handle (noexcept, allocation-free) until a proven drain or teardown\n");
+            }
+            throw;
+        }
+        if (sr.nonfinite != 0) {
+            // Same sentence the host scan builds; first_bad here indexes the selected row, so the projection's
+            // flat index adds the row's offset - which is exactly where the host scan would have found it.
+            const long long first_flat = (long long) (Tr - 1) * (long long) V + (long long) sr.first_bad;
+            ho.note += ", finite values " + std::to_string((long long) V - (long long) sr.nonfinite) + " of " +
+                       std::to_string(V) + ", first non-finite at flat index " + std::to_string(first_flat) +
+                       " of the projection (position " + std::to_string(pos_base + row0 + first_flat / V) + " = " +
+                       std::to_string(pos_base) + "+" + std::to_string(row0) + "+" + std::to_string(first_flat / V) +
+                       ", vocabulary id " + std::to_string(first_flat % V) + ")";
+            throw std::runtime_error("muse-diag: " + ho.note);
+        }
+        float bval = 0.0f, sval = 0.0f;
+        std::memcpy(&bval, &sr.score_word, sizeof bval);
+        std::memcpy(&sval, &sr.second_word, sizeof sval);
+        ho.last_top1 = sr.best;
+        ho.last_top2 = sr.second;
+        ho.last_margin = (double) bval - (double) sval;
+        ho.fingerprint = "not-computed:device-select";
+        ho.note += ", finite values " + std::to_string(V) + " of " + std::to_string(V) +
+                   ", non-finite 0; logit_scale " + std::to_string(c.logit_scale) + ", softcap " +
+                   std::to_string(cap) + (cap != 0.0f ? " applied after scaling" : " not applied");
+        ho.note += "; this step's row was selected on the device (BL-117/S09 opt-in): top1 and the runner-up came"
+                   " from one bounded scan of the final capped row, " + std::to_string(muse_sel_d2h_bytes()) +
+                   " bytes read back instead of " + std::to_string(lbytes) + "; the device row is kept in full for"
+                   " the scoring and diagnostic paths, which never take this route; row tables and the whole-run"
+                   " fingerprint are diagnostic-path observations and are not computed on this route";
+        return ho;
+    }
 
     // Read the capped values back and inspect them BEFORE the comparison files are written: a run that produced a
     // non-finite logit has no logits to compare, and stopping here leaves the pre-cap file as the evidence of where
@@ -1886,6 +1973,12 @@ struct MuseModel::Impl {
     bool mv_opt = false;               // G9_MUSE_MV=1 read per handle: this handle's decode phases may take mv.h's matvecs
     bool head_full = false;            // G9_MUSE_FULL_HEAD=1 read per handle: a generation run's prefill head projects every row
     bool stage_waits = true;           // G9_MUSE_NOWAIT=1 read per handle: false asks the generation route to skip stage waits
+    // BL-117/S09: G9_MUSE_DEV_SELECT=1 asks THIS HANDLE's generation route for device top-1 + runner-up
+    // selection (muse_greedy_select.h). The workspace (scratch + one fixed result slot + a readback counter)
+    // is owned by the handle and allocated once here; the constructor also refuses a vocabulary the scan
+    // cannot select, so an enabled handle only ever runs a selectable row. Diagnostics and scoring never
+    // receive the selector and keep the accepted host path. Released in ~MuseModel.
+    struct MuseGreedySel sel;
 };
 
 MuseModel::MuseModel(const std::string & model_path) : impl_(new Impl) {
@@ -1969,9 +2062,77 @@ MuseModel::MuseModel(const std::string & model_path) : impl_(new Impl) {
         fprintf(stderr, "muse: G9_MUSE_NOWAIT=1: per-stage waits are skipped on the generation route only; every "
                         "diagnostic and scoring run still waits at every stage. A kernel that fails during execution "
                         "is then reported at a later stage than the one that failed it.\n");
+    // G9_MUSE_DEV_SELECT=1 asks THIS HANDLE's generation route to select each step's top-1 and runner-up on the
+    // device (BL-117/S09): the two head calls a generation run makes pass the selector below, and every other
+    // route keeps the accepted host scan. Like the switches above the variable is read once per handle, and a
+    // value that is not exactly "1" says so. The workspace is sized for the file's vocabulary NOW, at open, so
+    // an unselectable vocabulary is refused at handle construction - before a block runs - rather than at the
+    // first step that would have needed it.
+    const char * sel_env = getenv("G9_MUSE_DEV_SELECT");
+    if (sel_env && !strcmp(sel_env, "1")) {
+        const int v_sel = I.mc.muse.n_vocab;
+        if (!muse_sel_selectable(v_sel)) {
+            throw std::runtime_error("muse: G9_MUSE_DEV_SELECT=1 asks for device greedy selection but this file's"
+                                     " vocabulary (" + std::to_string(v_sel) + ") is outside [2, " +
+                                     std::to_string(MUSE_SEL_MAX_VOCAB) + "], the row the scan selects; nothing ran."
+                                     " unset the variable to use the accepted host scan");
+        }
+        I.sel.enabled = true;
+        I.sel.scratch_bytes = muse_sel_scratch_bytes(MUSE_SEL_MAX_VOCAB);
+        // Exception-safe construction: a failed construction NEVER reaches ~MuseModel, so an allocation that
+        // throws after one already succeeded would leak it. Allocate into locals; if the second hipMalloc
+        // fails, free the first before the exception escapes (a free during unwinding is best effort: its
+        // own failure cannot be reported through the active exception and is stated on stderr). The members
+        // take the pointers only once BOTH hold, so no half-published workspace is ever reachable.
+        void * sel_scratch = nullptr;
+        struct MuseSelResult * sel_slot = nullptr;
+        try {
+            ck(hipMalloc(&sel_scratch, I.sel.scratch_bytes), "device-select scratch allocation");
+        } catch (...) {
+            I.sel.enabled = false;
+            throw;
+        }
+        try {
+            ck(hipMalloc((void **) &sel_slot, sizeof(struct MuseSelResult)), "device-select result slot allocation");
+        } catch (...) {
+            const hipError_t freed = hipFree(sel_scratch);
+            if (freed != hipSuccess)
+                fprintf(stderr, "muse: releasing the half-built device-select scratch failed (%s)\n",
+                        hipGetErrorString(freed));
+            I.sel.enabled = false;
+            throw;
+        }
+        I.sel.scratch = sel_scratch;
+        I.sel.result = sel_slot;
+    } else if (sel_env) {
+        fprintf(stderr, "muse: G9_MUSE_DEV_SELECT=%s is not 1: the generation route keeps the host scan\n", sel_env);
+    }
 }
 
-MuseModel::~MuseModel() = default;   // the members release themselves, in the order documented on Impl
+MuseModel::~MuseModel() noexcept {
+    // BL-117/S09 (r3, r4): the device-select workspace is released through the SAME shared transition the
+    // fixture exercises (muse_sel_workspace_teardown): it drains the handle's stream FIRST and frees the
+    // scratch, the result slot and the heap landing pad only once completion is proven; a workspace whose
+    // drain fails - one quarantined with work that may still be outstanding - has ALL THREE deliberately
+    // left allocated and stated on stderr (r4: the pad is heap memory precisely so this leak can outlive
+    // this object - an embedded pad would be reclaimed by member destruction while its copy still landed).
+    // The stream is still valid here (Impl's members release after this body, in the documented order), so
+    // the drain can be attempted against the very stream the selection used. A destructor must not throw;
+    // the helper does not. RESIDUAL BOUNDARY, stated not hidden: the remaining members (weights, KV, the
+    // hidden buffers) still release after this body even when the workspace leaked - a full keep-alive of
+    // every handle buffer under unproven work is engine-wide policy beyond this ticket's selector scope;
+    // what r4 guarantees is that after an unproven quarantine NO FURTHER WORK is ever issued on the handle
+    // (entry refusal), and the leak note below names the state for whoever audits the process.
+    Impl & I = *impl_;
+    if (I.sel.scratch != nullptr || I.sel.result != nullptr || I.sel.held_buf_count > 0) {
+        const MuseSelTeardown td = muse_sel_workspace_teardown(&I.sel, I.stream.s);
+        if (td == MUSE_SEL_TEARDOWN_LEAKED_UNDRAINED)
+            fprintf(stderr, "muse: handle closed with the device-select workspace un-drained; its buffers are"
+                            " leaked and the rest of this handle's device state is now being released under a"
+                            " possibly-outstanding kernel. No request can have been accepted after the"
+                            " quarantine (entry refusal), but this process should be retired promptly.\n");
+    }
+}   // the remaining members release themselves, in the order documented on Impl
 
 int MuseModel::window() const { const MuseConfig & c = impl_->mc.muse; return c.n_swa > 0 ? c.n_swa : c.n_ctx_train; }
 long long MuseModel::seq_ceiling() const { return muse_seq_ceiling(impl_->mc.muse); }
@@ -2069,6 +2230,19 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     const MuseConfig & c = I.mc.muse;
     const TensorInfo & emb = *I.emb;
     muse_check_prompt(c, prompt, max_steps, req.seq_cap);
+    // BL-117.3 r4: a quarantined device greedy workspace is handle state, so the request is refused HERE -
+    // at the entry, before this run issues a single launch or allocation on the handle - unless one explicit
+    // drain PROVES completion (the r3 behaviour let every following request run on as if nothing happened,
+    // continuing work on a stream whose outstanding work could never be proven). Refusal, not fallback: a
+    // quarantined workspace stays quarantined until a proven drain or teardown releases it.
+    if (I.sel.enabled && I.sel.quarantined) {
+        if (!muse_sel_try_recover(&I.sel, st))
+            throw std::runtime_error("muse-diag: the device greedy workspace is quarantined after \"" +
+                                     std::string(I.sel.first_error) + "\" and a drain at request entry did not"
+                                     " prove completion; this request is refused before any work is issued on"
+                                     " this handle. Only a proven drain (muse_sel_try_recover) or teardown"
+                                     " releases the workspace");
+    }
     const int T = (int) prompt.size(), E = c.n_embd;
     const int64_t QD = c.q_dim(), KVD = c.kv_dim();
     const int n_blocks = MUSE_BLOCKS_FULL;
@@ -2346,7 +2520,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     const hipError_t room_e = hipMemGetInfo(&free_at_head, &total_unused);
     HeadOut pre = run_head(r, rep, gemm, w, f, c, *hid, prefill_last_rows, prefill_first,
                            "l_out-" + std::to_string(n_blocks - 1), "",
-                           std::string(), std::string(), std::string(), st, row0);
+                           std::string(), std::string(), std::string(), st, row0, &I.sel);
     const std::string head_extents = pre.note;      // run_head's own sentence about the rows it projected
     const int32_t first_id = pre.last_top1;         // the id this run feeds at position T, and its margin: the
     const double first_margin = pre.last_margin;    // value whose equality across arms BL-113 is measured on
@@ -2422,7 +2596,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
         hbase.pos_last = dp;
         rep.base = hbase;
         HeadOut ho = run_head(r, rep, gemm, w, f, c, *dhid, 1, dp, dhid_name, "",
-                              std::string(), std::string(), std::string(), st);
+                              std::string(), std::string(), std::string(), st, 0, &I.sel);
         fed = ho.last_top1;
         pending_margin = ho.last_margin;
         steps = step;
