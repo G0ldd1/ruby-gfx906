@@ -125,7 +125,13 @@ struct GenReq {
     int tool_prefix = 0;         // before a generation suffix the next turn can omit
     int sys_end = 0;             // --sys-checkpoint: prompt tokens of the system prompt and tools (0: none found)
     std::shared_ptr<std::atomic<bool>> gone;   // streaming: set once the client has left (KeepAlive)
+    // whose request it is (session_key(); empty: no session). Muse Glimmer with G9_GL_PREFIX_SHARE=session copies a prompt
+    // prefix from another slot only for the session that put it there (g9-share.h)
+    std::string session;
 };
+// The request's session key: the X-Ruby-Session header as it came (empty: none). The one place that reads it: a server
+// with per-session caches has its own notion of a session, and that is what belongs here.
+static std::string session_key(const httplib::Request & rq) { return rq.get_header_value("X-Ruby-Session"); }
 
 // RFC 4648 base64 (padding optional, whitespace skipped); throws on other characters
 std::string b64_decode(const std::string & s) {
@@ -4551,6 +4557,7 @@ int main(int argc, char ** argv) {
             return json{{"content", c}};
         };
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
+        p.g.session = session_key(rq);
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
@@ -4811,6 +4818,7 @@ int main(int argc, char ** argv) {
         } catch (const std::exception & e) { ollama_err(res, 400, e.what()); return; }
         if (too_long(p)) { ollama_err(res, 400, too_long_msg(p)); return; }
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
+        p.g.session = session_key(rq);
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { ollama_err(res, 500, e.what()); return; }
@@ -4967,6 +4975,7 @@ int main(int argc, char ** argv) {
             return "";
         };
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
+        p.g.session = session_key(rq);
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { anth_err(res, 500, e.what(), "api_error"); return; }
