@@ -1,5 +1,6 @@
 #include "muse_graph.h"
 #include "muse_attn_fused.h"
+#include "muse_spec.h"
 #include "muse_diag.h"
 
 #include <cmath>
@@ -2332,6 +2333,12 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     const int T = (int) prompt.size(), E = c.n_embd;
     const int64_t QD = c.q_dim(), KVD = c.kv_dim();
     const int n_blocks = MUSE_BLOCKS_FULL;
+    std::unique_ptr<MuseDraft> draft;
+    if (!req.dflash.empty()) {
+        if (req.draft_k < 4 || req.draft_k > 15 || E != 6656 || c.n_vocab != 202048)
+            throw std::invalid_argument("Muse DFlash-2 needs K=4..15 and the Muse 30B geometry");
+        draft.reset(new MuseDraft(req.dflash, st));
+    }
 
     QuietMuseReporter quiet;
     // run_head takes the concrete reporter, so its rows land in this throwaway report; with save() refusing
@@ -2375,7 +2382,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
                                      "; refused before allocating");
     }
     const char * cache_env = getenv("G9_MUSE_PREFIX_CACHE");
-    const bool cache = cache_env && !strcmp(cache_env,"1") && !I.head_full;
+    const bool cache = cache_env && !strcmp(cache_env,"1") && !I.head_full && !draft;
     const bool bounded_kv = cache || req.seq_cap > 0 || muse_kv_bounded_requested(c, kv_types.quantized());
     // Allocate the declared capacity, including for short probes. A slot
     // with no explicit bound reserves the model window for later appends.
@@ -2560,6 +2567,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
                 muse_block_head(bc, hin, nm, pq, pk, pv, pg, &quiet);
                 muse_block_tail(bc, pq, pk, pv, pg, hin, *out, &quiet);
             }
+            if (draft) draft->capture(layer, out->as<float>(), rows_p);
             hid = out;
             hid_name = "l_out-" + std::to_string(layer);
             flip ^= 1;
@@ -2594,6 +2602,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
                                          ", element " + std::to_string(bad % (unsigned) E) + "); the run refuses to"
                                          " sample from it");
         }
+        if (draft) draft->feed(p0);
         chunk_first += rows_p;
         if (chunk_first == target) {
             if (!slot->complete(target)) throw std::runtime_error("muse: incomplete prefix boundary");
@@ -2650,14 +2659,14 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     int32_t fed = pre.last_top1;
     MuseGraph graph;
     graph.poisoned = &I.graph_poisoned;
-    const bool capture = I.graph && !kv.quantized() && !kv.bounded && !getenv("G9_GEMM_PROF");
+    const bool capture = I.graph && !draft && !kv.quantized() && !kv.bounded && !getenv("G9_GEMM_PROF");
     if (capture) graph.pos.alloc(sizeof(int64_t));
     const auto bytes_before = I.sel.d2h_bytes;
     double pending_margin = pre.last_margin;
     int steps = 0;
     G.stop = "requested-count";
     MuseDecodePhase<> dec_phase(gemm, I.mv_opt);   // decode bucket + the opt-in's column, restored on every exit, a throw included
-    for (int step = 1; step <= max_steps; ++step) {
+    while (steps < max_steps) {
         if (stop_at(fed)) {
             // The loop's candidate is the run's own next prediction; refusing to feed it ends the completion with
             // that id reported as the unfed final prediction, which is the same rule the measured pass' note states.
@@ -2671,24 +2680,35 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
             G.stop = "cancelled";
             break;
         }
-        const int dp = T + step - 1;
-        const int32_t dtok = fed;
-        G.ids.push_back(dtok);
-        const int64_t dpos_one = (int64_t) dp;
-
-        if (demb.n < (size_t) E * 4) demb.alloc((size_t) E * 4);
-        if (demb_norm.n < (size_t) E * 4) demb_norm.alloc((size_t) E * 4);
-        if (graph.pos.n < sizeof(dpos_one)) graph.pos.alloc(sizeof(dpos_one));
-        graph.warm = step == 1;
-        ck(hipMemcpyAsync(graph.pos.p, &dpos_one, sizeof(dpos_one), hipMemcpyHostToDevice, st),
-           "upload decode position");
+        const int dp = T + steps;
+        const int count = draft ? std::min(req.draft_k, max_steps - steps - 1) : 0;
+        const int rows = 1 + count;
+        std::vector<int32_t> batch{fed};
+        std::unique_ptr<MuseUndo> undo;
+        if (count) {
+            auto proposed = draft->propose(fed, dp, count, f, emb, w.mat("output.weight"));
+            batch.insert(batch.end(), proposed.begin(), proposed.end());
+            G.proposals += count;
+            ++G.cycles;
+            undo.reset(new MuseUndo(kv, st, dp, rows));
+        }
+        int64_t positions[16];
+        if (demb.n < (size_t) rows * E * 4) demb.alloc((size_t) rows * E * 4);
+        if (demb_norm.n < (size_t) rows * E * 4) demb_norm.alloc((size_t) rows * E * 4);
+        if (graph.pos.n < (size_t) rows * sizeof(int64_t)) graph.pos.alloc((size_t) rows * sizeof(int64_t));
+        graph.warm = (steps == 0);
         {
-            std::vector<float> hrow((size_t) E);
-            embed_row(f, emb, dtok, hrow.data());
-            ck(hipMemcpyAsync(demb.p, hrow.data(), (size_t) E * 4, hipMemcpyHostToDevice, st), "upload decode embedding");
+            std::vector<float> hrow((size_t) rows * E);
+            for (int i = 0; i < rows; ++i) {
+                positions[i] = dp + i;
+                embed_row(f, emb, batch[i], hrow.data() + (size_t) i * E);
+            }
+            ck(hipMemcpyAsync(graph.pos.p, positions, (size_t) rows * sizeof(int64_t), hipMemcpyHostToDevice, st),
+               "upload decode positions");
+            ck(hipMemcpyAsync(demb.p, hrow.data(), hrow.size() * 4, hipMemcpyHostToDevice, st), "upload decode embedding");
             ck(hipStreamSynchronize(st), "upload decode embedding");
         }
-        k_m_rmsnorm_u<<<1, 256, 0, st>>>(demb.as<float>(), demb_norm.as<float>(), E, c.eps);
+        k_m_rmsnorm_u<<<rows, 256, 0, st>>>(demb.as<float>(), demb_norm.as<float>(), E, c.eps);
         ck(hipGetLastError(), "decode embedding norm launch");
         if (I.stage_waits) ck(hipStreamSynchronize(st), "decode embedding norm");
 
@@ -2696,7 +2716,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
         DevBuf * dhid = &demb_norm;
         std::string dhid_name = "embd_norm";
         for (int layer = 0; layer < n_blocks; ++layer) {
-            MuseBlockCtx bc{ &c, &w, &gemm, st, layer, 1, dp, &dpos_one, "consecutive-pairs" };
+            MuseBlockCtx bc{ &c, &w, &gemm, st, layer, rows, dp, positions, "consecutive-pairs" };
             bc.suffix_stages = true;
             bc.in_name = dhid_name;
             bc.kv = &kv;
@@ -2712,6 +2732,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
             DevBuf * out = &dchain[dflip];
             muse_block_head(bc, *dhid, graph.norm, graph.q, graph.k, graph.v, graph.gate, &quiet);
             muse_block_tail(bc, graph.q, graph.k, graph.v, graph.gate, *dhid, *out, &quiet);
+            if (draft) draft->capture(layer, out->as<float>(), rows);
             dhid = out;
             dhid_name = "l_out-" + std::to_string(layer);
             dflip ^= 1;
@@ -2720,14 +2741,44 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
         else ck(hipStreamSynchronize(st), "cached step complete");
 
         hbase.pos_first = dp;
-        hbase.pos_last = dp;
+        hbase.pos_last = dp + count;
         rep.base = hbase;
-        HeadOut ho = run_head(r, rep, gemm, w, f, c, *dhid, 1, dp, dhid_name, "",
-                              std::string(), std::string(), std::string(), st, 0, &I.sel);
-        fed = ho.last_top1;
-        pending_margin = ho.last_margin;
-        if (req.collect_margins) G.decode_margins.push_back(pending_margin);
-        steps = step;
+        HeadOut ho = run_head(r, rep, gemm, w, f, c, *dhid, rows, dp, dhid_name, "",
+                              std::string(), std::string(), std::string(), st, 0, count > 0 ? nullptr : &I.sel);
+        // The anchor was selected by the preceding target head. Each subsequent
+        // token needs its own preceding row. Never publish a rejected token.
+        G.ids.push_back(fed);
+        int keep = 1;
+        for (int i = 0; i < rows; ++i) {
+            if (i == count) {
+                fed = ho.last_top1;
+                pending_margin = ho.last_margin;
+                if (req.collect_margins) G.decode_margins.push_back(pending_margin);
+                break;
+            }
+            auto row = ho.lg.data() + (size_t) i * c.n_vocab;
+            int best = 0, second = -1;
+            for (int j = 1; j < c.n_vocab; ++j) {
+                if (row[j] > row[best]) { second = best; best = j; }
+                else if (second < 0 || row[j] > row[second]) second = j;
+            }
+            fed = best;
+            pending_margin = double(row[best]) - row[second];
+            if (req.collect_margins) G.decode_margins.push_back(pending_margin);
+            if (fed != batch[i + 1]) break;
+            if (stop_at(fed)) { G.stop = "end-of-text"; break; }
+            if (req.on_token && !req.on_token(fed)) { G.stop = "cancelled"; break; }
+            G.ids.push_back(fed);
+            ++G.accepted;
+            ++keep;
+        }
+        if (undo) undo->commit(keep);
+        if (draft) {
+            draft->muse_rewind(dp + keep);
+            draft->feed(dp);
+        }
+        steps += keep;
+        if (G.stop != "requested-count") break;
     }
     G.graph_captures = graph.captures;
     G.graph_replays = graph.replays;
@@ -2745,6 +2796,11 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
                                      std::to_string(T + steps - 1) + " = " + std::to_string(T) + " prompt rows + " +
                                      std::to_string(steps) + " step rows; the rows attention read are not the rows "
                                      "the passes produced");
+    }
+    if (draft) {
+        fprintf(stderr, "Muse DFlash-2 K=%d cycles=%d proposed=%d accepted=%d rate=%.3f rejected=%d verified=%.3f tok/s\n",
+                req.draft_k, G.cycles, G.proposals, G.accepted, G.proposals ? double(G.accepted)/G.proposals : 0.,
+                G.proposals - G.accepted, G.decode_s > 0 ? steps/G.decode_s : 0.);
     }
     G.pending = fed;
     G.pending_margin = pending_margin;
@@ -3040,7 +3096,7 @@ void MuseModel::score_chunk(const int32_t * ids, int n, int first, bool prefill,
 // MuseModel::run above - there is no second copy of any of them here.
 MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int32_t> & prompt,
                           int max_steps, const std::function<bool(int32_t)> & stop_at, int seq_cap,
-                          const MuseKvPlanes & kv) {
+                          const MuseKvPlanes & kv, const std::string & dflash, int draft_k) {
     MuseGenResult G;
     {
         GGUFFile f;
@@ -3057,6 +3113,8 @@ MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int3
     q.max_steps = max_steps;
     q.seq_cap = seq_cap;
     q.kv = kv;   // BL-116: unset here means f16/f16, which is every call that existed before this parameter
+    q.dflash = dflash;
+    q.draft_k = draft_k;
     q.stop_at = stop_at;
     const MuseRun R = m.run(q);
     G.ids = R.ids;

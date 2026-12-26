@@ -96,7 +96,7 @@ static bool muse_takes_value(const std::string & a) {
 // to muse_greedy - not the other engines' runtime knob, which this path still does not have.
 static bool muse_refuses(const std::string & a) {
     static const char * const b[] = {"--chat", "--no-think", "--temp", "--top-k", "--top-p", "--min-p", "--seed",
-                                     "--mtp", "--mtp-gap", "--mtp-file", "--draft-vocab", "--dflash", "--check-n",
+                                     "--mtp", "--mtp-gap", "--mtp-file", "--draft-vocab", "--check-n",
                                      "--check-pf", "--depth", "--pp", "--kv", "--kv-host", "--image",
                                      "--mmproj", "--batch", "--pipe"};
     for (const char * const x : b) if (a == x) return true;
@@ -217,6 +217,7 @@ static int run(int argc, char ** argv) {
                         "         or k=<type>,v=<type> to name them separately (q8_0 K with f16 V is refused by name).\n"
                         "         A q8_0 plane is the bounded route's storage, so that ask selects it; anything not\n"
                         "         spelled exactly f16 or q8_0 is refused, never served as the default.\n"
+                        "         --dflash PATH enables Muse DFlash-2 (G9_MUSE_DFLASH_K=4..15, default 8).\n"
                         "         G9_DUMP_IDS=1 prints the prompt token ids; G9_MUSE_DEBUG=1 adds the generated ids.\n",
                 MUSE_GEN_MAX);
         return 1;
@@ -333,8 +334,17 @@ static int run(int argc, char ** argv) {
         try {
             // BL-116: `mr.kv` is what --muse-kv said, already parsed (absent = f16/f16). What the RUN used is stated by
             // the run itself in its note; nothing here reports a type the cache was not built with.
+            int draft_k = 8;
+            if (!dflash.empty()) {
+                if (auto value = getenv("G9_MUSE_DFLASH_K")) {
+                    std::string k(value);
+                    if (k.empty() || k.size() > 2 || k.find_first_not_of("0123456789") != std::string::npos ||
+                        (draft_k = std::stoi(k)) < 4 || draft_k > 15)
+                        throw std::invalid_argument("G9_MUSE_DFLASH_K must be 4..15");
+                }
+            }
             const MuseGenResult g = muse_greedy(argv[1], toks, n_gen, [&tx](int32_t t) { return tx.is_eog(t); },
-                                                muse_seq_cap, mr.kv);
+                                                muse_seq_cap, mr.kv, dflash, draft_k);
             if (mr.kv.quantized())
                 fprintf(stderr, "muse-gen: asked K=%s V=%s retained planes; the run refuses rather than serve another"
                                 " type, so its note states what it built\n",

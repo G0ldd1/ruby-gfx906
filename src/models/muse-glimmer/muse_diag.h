@@ -257,6 +257,8 @@ long long muse_kv_plane_row_bytes(MuseKvKind kind, int kv_dim, std::string * why
 // request to stop, not a refusal of the token: the run keeps its arithmetic decisions to itself, and neither answer
 // changes which id the argmax picked. A caller that wants neither question leaves the field empty.
 struct MuseRunReq {
+    std::string dflash;
+    int draft_k = 8;
     std::vector<int32_t> ids;
     int max_steps = 1;
     // The run's declared sequence bound in keys (CTX-1): 0 is every route accepted so far - prompt + steps must fit
@@ -284,6 +286,7 @@ struct MuseRun {
     std::vector<double> decode_margins;
     int reused_tokens = 0, kv_capacity = 0;
     long long kv_bytes = 0, free_at_head = 0;
+    int proposals = 0, accepted = 0, cycles = 0;
     std::vector<int32_t> ids;
     std::string stop;              // "requested-count", "end-of-text" or "cancelled" (on_token answered false)
     int32_t pending = -1;          // the unfed final prediction; -1 only when no step ran
@@ -372,7 +375,7 @@ private:
 // on any refusal or device error; a throw frees the stream and every buffer through the same guards.
 MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int32_t> & prompt,
                           int max_steps, const std::function<bool(int32_t)> & stop_at, int seq_cap = 0,
-                          const MuseKvPlanes & kv = MuseKvPlanes{});
+                          const MuseKvPlanes & kv = MuseKvPlanes{}, const std::string & dflash = {}, int draft_k = 8);
 
 // BL-115 r6: what the bounded generation route refuses when asked to schedule a prefill that is not a schedule.
 // MuseModel::run refuses an empty prompt, a count past int and an over-bound sequence in muse_check_prompt before
