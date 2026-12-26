@@ -1,8 +1,6 @@
 // g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--show-prompt]
 // Generate text with our engine (plain decode graph). --chat wraps PROMPT as a user turn with the model's template.
 // Prints prefill and decode speed (prefill is token-at-a-time until the prefill GEMM lands).
-// --muse-greedy: opt-in experimental Muse generation (raw prompt, bounded greedy through retained KV, vocabulary-only
-// text path, no chat template, no files). Without it a Muse file stays refused like every other unwired arch.
 #include "gguf_file.h"
 #include "config.h"
 #include "qwen35.h"
@@ -21,7 +19,6 @@
 #include "dfl_ctl.h"
 #include "vision.h"
 #include "chat.h"
-#include "muse_diag.h"
 #include "nemochonk.h"
 #include <fstream>
 #include <sstream>
@@ -66,124 +63,6 @@ static int check_pf(const std::vector<std::vector<float>> & la, const std::vecto
     const bool ok = P > 0 && mean <= 0.25 && top >= 50.0;
     printf("check-pf: %d positions, mean KLD %.6f, max %.6f, same top %.1f %% -> %s\n", P, mean, mx, top, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
-}
-
-// --muse-greedy is the short readable path, and short is part of its contract: the bound here is the tool's, and
-// muse_greedy separately refuses prompt+count past the bound that run carries - the file's window unless --ctx
-// declared a longer one (CTX-1).
-static const int MUSE_GEN_MAX = 256;
-
-// What --muse-greedy needs from the command line before it runs: the options it does not implement, a value an option
-// named that argv does not carry, and the token count it was asked for. The scan walks argv the way the parser below
-// does - an option's value is a value, never an option - so a prompt whose text is "--chat" is a prompt here and not
-// a refusal, and an option with no value left in argv is refused by name instead of reaching the parser's std::stoi,
-// which has no answer for a missing argument.
-struct MuseRequest {
-    bool wanted = false;         // --muse-greedy appeared at an option position
-    std::string refused;         // the first option this path does not run
-    std::string missing_value;   // an option that names a value with none left in argv
-    std::string count_error;     // -n's value: not a plain integer, or outside this path's bound
-    std::string ctx_error;       // CTX-2: --ctx's value: not a whole positive decimal, or past int range
-    std::string kv_error;        // BL-116: --muse-kv's value: not a plane type this runtime serves, or given twice
-    g9::MuseKvPlanes kv;         // the selection this run carries; absent --muse-kv leaves it f16/f16
-};
-
-static bool muse_takes_value(const std::string & a) {
-    static const char * const v[] = {"-p", "-f", "-n", "--mtp", "--mtp-gap", "--draft-vocab", "--depth", "--pp", "--kv",
-                                     "--mtp-file", "--dflash", "--dflash-file", "--dflash-n-max", "--ctx", "--muse-kv", "--image", "--mmproj", "--batch",
-                                     "--temp",
-                                     "--top-k", "--top-p", "--min-p", "--seed"};
-    for (const char * const x : v) if (a == x) return true;
-    return false;
-}
-
-// Every option --muse-greedy refuses: sampling and its seed (the path is greedy), the chat template (the prompt is
-// raw), batching and the pipeline, the speculative heads, the multimodal paths, the check modes, and the KV knob
-// that belongs to the other engines' runtime. They are refused, never quietly ignored. --ctx is the exception since
-// CTX-1: on this path it means the declared sequence bound, validated against the file's window below and carried
-// to muse_greedy - not the other engines' runtime knob, which this path still does not have.
-static bool muse_refuses(const std::string & a) {
-    static const char * const b[] = {"--chat", "--no-think", "--temp", "--top-k", "--top-p", "--min-p", "--seed",
-                                     "--mtp", "--mtp-gap", "--mtp-file", "--draft-vocab", "--check-n",
-                                     "--check-pf", "--depth", "--pp", "--kv", "--kv-host", "--image",
-                                     "--mmproj", "--batch", "--pipe", "--lookup", "--dflash-n-max"};
-    for (const char * const x : b) if (a == x) return true;
-    return false;
-}
-
-static MuseRequest muse_scan(int argc, char ** argv) {
-    MuseRequest m;
-    std::string last_n, last_ctx, last_kv;
-    int ctx_seen = 0;   // CTX-6: every --ctx occurrence is counted; the parser below would stoi every one
-    int kv_seen = 0;    // BL-116: same rule for --muse-kv - two selections is a selection nobody agreed on
-    bool n_given = false;
-    for (int i = 2; i < argc; ++i) {
-        const std::string a = argv[i];
-        if (a == "--muse-greedy") m.wanted = true;
-        else if (m.refused.empty() && muse_refuses(a)) m.refused = a;
-        if (!muse_takes_value(a)) continue;   // a flag: the next token is another option, as the parser below sees it
-        if (i + 1 >= argc) {
-            if (m.missing_value.empty()) m.missing_value = a;
-            // BL-116: reported here too, whatever the Muse path was asked for, so a dangling --muse-kv is a named
-            // refusal on its own and never reaches a parser that would read past the end of argv for its value.
-            if (a == "--muse-kv" && m.kv_error.empty())
-                m.kv_error = "--muse-kv names a value and the arguments end there";
-            break;   // argv ended on an option that asked for a value: there is nothing left to walk
-        }
-        const std::string val = argv[++i];
-        if (a == "-n") { last_n = val; n_given = true; }
-        if (a == "--ctx") { ++ctx_seen; last_ctx = val; }   // captured as text; validated below iff the Muse path was asked for
-        if (a == "--muse-kv") { ++kv_seen; last_kv = val; } // BL-116: captured as TEXT; the parse below is the only one
-    }
-    // BL-116: the retained planes' element types, read from the TEXT of --muse-kv before the parser runs and before
-    // the model is opened. One name for this path (`--muse-kv`), because `--kv` is the other engines' runtime knob and
-    // this path refuses it - a Muse run cannot borrow it, and a Muse run cannot get a quantized cache by a near-miss:
-    // an unknown name is a refusal that lists the accepted names, never a fall-back to the f16 default. Absent is
-    // f16/f16, which is every accepted Muse run.
-    if (kv_seen > 0) {
-        if (!m.wanted)
-            m.kv_error = "--muse-kv selects the retained KV planes of a --muse-greedy run, and --muse-greedy was not"
-                         " asked for";
-        else if (kv_seen > 1)
-            m.kv_error = "--muse-kv: given " + std::to_string(kv_seen) + " times: this path reads one KV selection and"
-                         " refuses to guess which occurrence you meant";
-        else if (!g9::muse_kv_planes_parse(last_kv, &m.kv, &m.kv_error))
-            m.kv_error = "--muse-kv: " + m.kv_error;
-    }
-    if (m.wanted && ctx_seen > 0 && m.ctx_error.empty()) {
-        // CTX-2/CTX-6: the TEXT rule for the declared bound, before the parser's std::stoi can read a numeric
-        // prefix ("4096x"), choke on an empty value or throw a nameless out_of_range - and before it processes
-        // a SECOND occurrence, which is a bound nobody agreed on, so repetition is refused outright rather than
-        // last-value-wins. Whole positive decimals only; the window and ceiling proper are checked below, where
-        // the file's metadata is in hand; -1 is refused here as malformed, which is what it is to a key count.
-        // Checked after the walk so --muse-greedy may be typed either side of --ctx.
-        if (ctx_seen > 1) {
-            m.ctx_error = "given " + std::to_string(ctx_seen) + " times: this path reads one --ctx bound and refuses"
-                            " to guess which occurrence you meant";
-        } else if (last_ctx.empty()) {
-            m.ctx_error = "names no value: --ctx on this path takes a whole positive decimal";
-        } else {
-            bool digits = true;
-            for (char ch : last_ctx) if (ch < '0' || ch > '9') digits = false;
-            if (!digits)
-                m.ctx_error = "'" + last_ctx + "' is not a sequence bound: --ctx on this path takes a whole positive"
-                                " decimal - digits only, no sign, no suffix";
-            else if (std::strtoll(last_ctx.c_str(), nullptr, 10) > (long long) 2147483647)
-                m.ctx_error = "'" + last_ctx + "' is too large to read as a number of keys; --ctx on this path reaches at"
-                                " most " + std::to_string(g9::MUSE_SEQ_CAP_MAX);
-        }
-    }
-    if (!n_given) return m;   // no count given: the parser's own default applies and the Muse path bounds it below
-    long long n = 0;
-    bool ok = !last_n.empty();
-    const size_t d = (ok && (last_n[0] == '-' || last_n[0] == '+')) ? 1 : 0;
-    if (d == 1 && last_n.size() == 1) ok = false;   // a lone sign is not a number
-    for (size_t j = d; ok && j < last_n.size(); ++j) ok = last_n[j] >= '0' && last_n[j] <= '9';
-    if (ok) { try { n = std::stoll(last_n); } catch (...) { ok = false; } }
-    if (!ok) m.count_error = "'" + last_n + "' is not a token count: -n takes a plain integer";
-    else if (n < 1 || n > MUSE_GEN_MAX) m.count_error = "'" + last_n + "' is outside this path's 1.." +
-                                                        std::to_string(MUSE_GEN_MAX) + " token bound";
-    return m;
 }
 
 // A token's piece is raw bytes: a piece can end inside a multi-byte character, and a model can emit bytes that are no
@@ -233,11 +112,12 @@ static int glimmer_lookup(const std::vector<int32_t> & h, int32_t * out, int nma
 // --check-pf (decode vs batched prefill, KLD), --pp N (prefill bench).
 static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const std::vector<int32_t> & toks, const std::string & prompt,
                        const char * path, bool chat, bool pfile, int n_gen, int n_ctx, SamplerParams sp, bool check_n, bool check_pf_, int pp,
-                       bool lookup, const std::string & dflash, int dfl_n_max, bool unsupported) {
+                       bool lookup, const std::string & dflash, int dfl_n_max, const std::string & kv_arg, bool unsupported) {
     if (unsupported) { fprintf(stderr, "g9-gen: Muse Glimmer runs plain decode, --lookup, --dflash-file, --check-n, --check-pf and --pp (no --batch, --depth, --image)\n"); return 1; }
     auto is_end = [](int32_t t) { return t == glimmer::tok::kEot || t == glimmer::tok::kEos; };
     try {
         GlimmerOptions go;
+        go.kv = parse_glimmer_kv(kv_arg);
         go.n_ctx = std::max(n_ctx, (int) toks.size() + n_gen + Glimmer::NMAX);
         if (pp > 0) go.n_ctx = std::max(go.n_ctx, pp + 64);
         if (!dflash.empty()) {   // the drafter beside the model on the home card
@@ -245,7 +125,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
             if (stat(dflash.c_str(), &sd) != 0) { fprintf(stderr, "g9-gen: cannot read %s\n", dflash.c_str()); return 1; }
             fit_extra = (size_t) sd.st_size + DFlash2Drafter::scratch_bytes(gc.n_vocab) + DFlash2Ctx::bytes() + ((size_t) 64 << 20);
         }
-        go.n_ctx = fit_glimmer_ctx(f, gc, go.prefill_chunk, dflash.empty() ? 0 : dfl2::NTAP, go.n_ctx, true, path);
+        go.n_ctx = fit_glimmer_ctx(f, gc, go.prefill_chunk, dflash.empty() ? 0 : dfl2::NTAP, go.n_ctx, true, path, (int) go.kv);
         Glimmer m(f, gc, go);
         G9_CK(hipSetDevice(m.home_device()));
         std::unique_ptr<DFlash2Drafter> dft;
@@ -256,12 +136,14 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
             tg.embed = DFlash2Target::embed_from(f, f.at("token_embd.weight"));
             tg.lm_head = [&m](const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { m.lm_head_raw(h, hq8, rows, lg, ld, st); };
             DFlash2Drafter::Opts op;
-            op.n_max = std::max(1, std::min(dfl2::P, dfl_n_max));
+            op.n_max = dfl_n_max > 0 ? std::max(1, std::min(dfl2::P, dfl_n_max)) : dfl2::P;
             dft = std::make_unique<DFlash2Drafter>(dflash, m.n_vocab(), tg, m.stream(), op);
             if (!getenv("G9_DFL_GEMM") || atoi(getenv("G9_DFL_GEMM")) != 0) dft->set_gemm(m.gemm_ptr());
             m.set_tap_layers(std::vector<int>(dft->taps(), dft->taps() + dfl2::NTAP));
             m.on_tap = [&](const float * rows, int n, int pos0) { if (!defer_tap) dft->ingest(dctx, rows, n, pos0); };
-            fprintf(stderr, "g9-gen: DFlash-2 drafter %s, up to %d drafts a cycle\n", dflash.c_str(), op.n_max);
+            fprintf(stderr, "g9-gen: DFlash-2 drafter %s, %s (kv=%s)\n", dflash.c_str(),
+                    dfl_n_max > 0 ? ("fixed " + std::to_string(op.n_max) + " drafts").c_str() : "adaptive 3..15 drafts",
+                    glimmer_kv_name(m.kv_mode()));
         }
         print_vram_use("g9-gen");
         const int V = m.n_vocab();
@@ -350,6 +232,8 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
             int32_t pend = first_tok;
             std::vector<int32_t> in(Glimmer::NMAX), ids(Glimmer::NMAX);
             int32_t dd[dfl2::P];
+            Dfl2Adapt adapt;
+            adapt.init(dfl_n_max);
             while (n < n_gen && !is_end(pend)) {
                 printf("%s", tx.piece(pend).c_str()); fflush(stdout); ++n;
                 hist.push_back(pend);
@@ -357,8 +241,9 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                 in[0] = pend;
                 int nd = room > 0 && lookup ? glimmer_lookup(hist, in.data() + 1, room) : 0, src = nd > 0 ? 1 : 0;
                 if (nd == 0 && dft && room > 0 && dctx.hi == m.n_past()) {
+                    const int k_req = adapt.next(room);
                     const auto ta = clk::now();
-                    nd = std::min(room, dft->draft(dctx, pend, m.n_past(), dd));
+                    nd = std::min(room, dft->draft(dctx, pend, m.n_past(), dd, nullptr, k_req));
                     dfl_ms += std::chrono::duration<double, std::milli>(clk::now() - ta).count();
                     std::copy(dd, dd + nd, in.begin() + 1);
                     src = nd > 0 ? 2 : 0;
@@ -372,7 +257,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                 defer_tap = false;
                 if (dft) dft->ingest(dctx, m.tap_buffer(), 1 + a, m.tap_pos0());
                 ++cycles; drafted += nd; accepted += a;
-                if (src == 1) { ++c_lk; a_lk += a; } else if (src == 2) { ++c_dfl; a_dfl += a; }
+                if (src == 1) { ++c_lk; a_lk += a; } else if (src == 2) { ++c_dfl; a_dfl += a; adapt.update(nd, a); }
                 bool eog = false;
                 for (int j = 0; j < a; ++j) {
                     if (is_end(in[1 + j])) { eog = true; break; }
@@ -410,37 +295,13 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
 
 static int run(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] ...\n"
-                        "       g9-gen MODEL.gguf --muse-greedy [--muse-graph] [-p PROMPT | -f FILE] [-n 1..%d] [--ctx N] [--muse-kv S]\n"
-                        "         experimental muse-glimmer generation: the prompt is raw text (no chat template), the\n"
-                        "         run is greedy over the retained KV cache, text comes from the vocabulary alone, the\n"
-                        "         completion goes to stdout and every statement to stderr, and no file is written.\n"
-                        "         --ctx above the file's window opts into the bounded long-context route (window per\n"
-                        "         query on sliding layers, KV + prefill logits validated before allocation).\n"
-                        "         --muse-kv selects the RETAINED element types: f16 (default) or q8_0 for both planes,\n"
-                        "         or k=<type>,v=<type> to name them separately (q8_0 K with f16 V is refused by name).\n"
-                        "         A q8_0 plane is the bounded route's storage, so that ask selects it; anything not\n"
-                        "         spelled exactly f16 or q8_0 is refused, never served as the default.\n"
-                        "         --dflash PATH enables Muse DFlash-2 (G9_MUSE_DFLASH_K=4..15, default 8).\n"
-                        "         G9_DUMP_IDS=1 prints the prompt token ids; G9_MUSE_DEBUG=1 adds the generated ids.\n",
-                MUSE_GEN_MAX);
-        return 1;
-    }
-    const MuseRequest mr = muse_scan(argc, argv);
-    if (!mr.kv_error.empty()) { fprintf(stderr, "g9-gen: %s\n", mr.kv_error.c_str()); return 1; }
-    if (mr.wanted && (!mr.missing_value.empty() || !mr.count_error.empty() || !mr.ctx_error.empty())) {
-        // refused before the parser reads them
-        if (!mr.missing_value.empty())
-            fprintf(stderr, "g9-gen: --muse-greedy: %s names a value and the arguments end there\n", mr.missing_value.c_str());
-        if (!mr.count_error.empty()) fprintf(stderr, "g9-gen: --muse-greedy: -n %s\n", mr.count_error.c_str());
-        if (!mr.ctx_error.empty()) fprintf(stderr, "g9-gen: --muse-greedy: --ctx %s\n", mr.ctx_error.c_str());
+        fprintf(stderr, "usage: g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] ...\n");
         return 1;
     }
     std::string prompt = "The capital of France is";
     bool chat = false, think = true, show = false;
     int n_gen = 128, n_ctx = 4096, mtp_d = -1;   // -1: not given (the head file's depth, else off); -2: --mtp auto
-    bool ctx_given = false;   // CTX-1: --ctx is refused by other Muse paths and validated as a bound by this one
-    std::string ctx_text;     // CTX-2: the raw --ctx text; the Muse path validates the TEXT before any parse sees it
+    bool ctx_given = false;
     bool check_n = false, check_pf_ = false;
     float mtp_gap = -1;
     int draft_vocab = -1;
@@ -448,8 +309,8 @@ static int run(int argc, char ** argv) {
     int depth = 0, pp = 0, batch = 0;
     bool pipe = false;
     bool kv_q8 = false, kv_host = false, pfile = false, lookup = false;
-    int dfl_n_max = 15;
-    bool muse_gen = false;   // --muse-greedy: the opt-in experimental Muse path
+    std::string kv_arg;
+    int dfl_n_max = 0;   // 0: adaptive 3..15 (override with --dflash-n-max N)
     SamplerParams sp;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -472,7 +333,7 @@ static int run(int argc, char ** argv) {
         else if (a == "--check-pf") check_pf_ = true;   // decode vs batched prefill logits (KLD), every prompt position
         else if (a == "--depth") depth = std::stoi(next());
         else if (a == "--pp") pp = std::stoi(next());   // bench: prefill of pp random tokens (warm-up + 2 timed runs), then exit
-        else if (a == "--kv") kv_q8 = next() == "q8_0";            // KV cache type: f16 (default) or q8_0   // bench: start at KV depth N (zero rows), tg at depth
+        else if (a == "--kv") { kv_arg = next(); kv_q8 = kv_arg == "q8_0"; }   // KV cache: f16, f16-q8_0 (Glimmer), or q8_0
         else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF; "none": no auto-pickup (mtp_head.h)            // forward_n / commit vs decode(), logits bit for bit
         else if (a == "--dflash") dflash = next();   // Qwen4, greedy: drafts from a DFlash2 GGUF (Muse Glimmer: as --dflash-file)
         else if (a == "--dflash-file") dflash = next();   // Muse Glimmer, greedy: DFlash-2 drafts (dflash-Muse-Glimmer-1.5-*.gguf)
@@ -482,12 +343,6 @@ static int run(int argc, char ** argv) {
         else if (a == "--mmproj") mmproj = next();
         else if (a == "--batch") batch = std::stoi(next());
         else if (a == "--pipe") pipe = true;   // with --batch: the batched run as two groups in flight (decode_batch_begin / _end)   // test: B prompts in B slots, decode_batch vs each alone (greedy)
-        else if (a == "--muse-graph") setenv("G9_MUSE_GRAPH", "1", 1);
-        else if (a == "--muse-greedy") muse_gen = true;   // experimental Muse path: raw prompt, greedy, bounded (see the usage text)
-        // BL-116: consumed here and honoured above. muse_scan has already read this text once, refused anything that
-        // is not a plane type this runtime serves, and left the result in mr.kv - so there is no second parse here
-        // that could disagree with the one that decided whether to run at all.
-        else if (a == "--muse-kv") (void) next();
         else if (a == "--temp") sp.temp = std::stof(next());
         else if (a == "--top-k") sp.top_k = std::stoi(next());
         else if (a == "--top-p") sp.top_p = std::stof(next());
@@ -499,84 +354,6 @@ static int run(int argc, char ** argv) {
     GGUFFile f;
     f.open(argv[1]);
     ModelConfig mc = load_config_or_exit(f, "g9-gen");
-    if (muse_gen && mc.arch != Arch::GLIMMER) {   // the opt-in belongs to Muse; on any other file it is refused, not ignored
-        fprintf(stderr, "g9-gen: --muse-greedy runs a muse-glimmer file only (this file is %s)\n", f.arch().c_str());
-        return 1;
-    }
-    if (mc.arch == Arch::GLIMMER && muse_gen) {   // the opt-in experimental path; without --muse-greedy Muse stays refused below
-        if (!mr.refused.empty()) {   // every option this path does not run is refused, never silently ignored
-            fprintf(stderr, "g9-gen: --muse-greedy refuses %s (greedy only, raw prompt, single sequence)\n",
-                    mr.refused.c_str());
-            return 1;
-        }
-        if (n_gen < 1 || n_gen > MUSE_GEN_MAX) {
-            fprintf(stderr, "g9-gen: --muse-greedy generates 1..%d tokens (-n %d given)\n", MUSE_GEN_MAX, n_gen);
-            return 1;
-        }
-        // CTX-1/CTX-2: --ctx on this path is the declared sequence bound, not the other engines' runtime knob. Its
-        // TEXT was already guarded before the parser (whole positive decimals, overflow named). Here the file's own
-        // numbers finish the check: the bound must name more than the window (below it there is nothing to extend,
-        // and this path refuses to pretend a bound was honored when the window already applied) and stay inside the
-        // route's ceiling - the smaller of the built MUSE_SEQ_CAP_MAX and this file's trained context. Un-given, the
-        // accepted route stands: muse_greedy sizes seq_cap 0 and prompt + count must fit the window, as measured.
-        int muse_seq_cap = 0;
-        if (ctx_given) {
-            const long long win = mc.muse.n_swa > 0 ? mc.muse.n_swa : mc.muse.n_ctx_train;
-            const long long ceiling = g9::muse_seq_ceiling(mc.muse);
-            if ((long long) n_ctx <= win || (long long) n_ctx > ceiling) {
-                fprintf(stderr, "g9-gen: --muse-greedy --ctx %d: on this path --ctx declares a sequence bound: it must"
-                                " be above this file's window (%lld keys) and at most %lld. Eager attention is"
-                                " limited to 32768 keys. Omit --ctx to use the window.\n", n_ctx, win, ceiling);
-                return 1;
-            }
-            muse_seq_cap = n_ctx;
-        }
-        Text tx(argv[1]);
-        const std::vector<int32_t> toks = tx.tokenize(prompt, true, true);
-        if (toks.empty()) { fprintf(stderr, "g9-gen: --muse-greedy got a prompt that tokenizes to nothing\n"); return 1; }
-        if (show) fprintf(stderr, "--- prompt (%zu tokens) ---\n%s\n---\n", toks.size(), prompt.c_str());
-        if (getenv("G9_DUMP_IDS")) {   // the same prompt-id format the other arches print: these ids feed g9-muse-diag --ids
-            for (size_t i = 0; i < toks.size(); ++i) fprintf(stderr, "%s%d", i ? "," : "ids: ", (int) toks[i]);
-            fprintf(stderr, "\n");
-        }
-        try {
-            // BL-116: `mr.kv` is what --muse-kv said, already parsed (absent = f16/f16). What the RUN used is stated by
-            // the run itself in its note; nothing here reports a type the cache was not built with.
-            int draft_k = 8;
-            if (!dflash.empty()) {
-                if (auto value = getenv("G9_MUSE_DFLASH_K")) {
-                    std::string k(value);
-                    if (k.empty() || k.size() > 2 || k.find_first_not_of("0123456789") != std::string::npos ||
-                        (draft_k = std::stoi(k)) < 4 || draft_k > 15)
-                        throw std::invalid_argument("G9_MUSE_DFLASH_K must be 4..15");
-                }
-            }
-            const MuseGenResult g = muse_greedy(argv[1], toks, n_gen, [&tx](int32_t t) { return tx.is_eog(t); },
-                                                muse_seq_cap, mr.kv, dflash, draft_k);
-            if (mr.kv.quantized())
-                fprintf(stderr, "muse-gen: asked K=%s V=%s retained planes; the run refuses rather than serve another"
-                                " type, so its note states what it built\n",
-                        g9::muse_kv_kind_name(mr.kv.k), g9::muse_kv_kind_name(mr.kv.v));
-            std::string text;   // the fed ids only: neither the end-of-text id nor the pending prediction is ever printed
-            for (const int32_t t : g.ids) text += tx.piece(t);
-            text = utf8_replaced(text);
-            fwrite(text.data(), 1, text.size(), stdout);   // length aware: a vocabulary piece may hold any byte
-            fputc('\n', stdout);
-            fflush(stdout);
-            fprintf(stderr, "muse-gen: %s\nmuse-gen: %s\n", g.pattern.c_str(), g.device_line.c_str());
-            fprintf(stderr, "muse-gen: prompt %zu tokens in %.2f s, generated %zu tokens in %.2f s (%.1f tok/s),"
-                            " stopped: %s\n", toks.size(), g.prefill_s, g.ids.size(), g.decode_s,
-                            g.decode_s > 0 ? (double) g.ids.size() / g.decode_s : 0.0, g.stop.c_str());
-            if (getenv("G9_MUSE_DEBUG")) {   // what the run fed and predicted: statements, kept off stdout either way
-                fprintf(stderr, "muse-gen: %s\n", g.note.c_str());
-                fprintf(stderr, "muse-gen ids (the completion, in order):");
-                for (const int32_t t : g.ids) fprintf(stderr, " %d", (int) t);
-                fprintf(stderr, "\nmuse-gen pending id %d (this run's final prediction, no step consumed it)%s\n",
-                        (int) g.pending, g.stop == "end-of-text" ? " - the end-of-text id that stopped the run" : "");
-            }
-        } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
-        return 0;
-    }
     if (mc.arch != Arch::QWEN35 && mc.arch != Arch::INKLING && mc.arch != Arch::FLINT &&
         mc.arch != Arch::GLIMMER && mc.arch != Arch::NEMOCHONK && !Cascade::matches(mc)) {
         fprintf(stderr, "g9-gen: %s cannot be run by this tool (architecture not supported)\n", f.arch().c_str());
@@ -906,9 +683,9 @@ static int run(int argc, char ** argv) {
             else { fprintf(stderr, "g9-gen: Muse Glimmer has no MTP head: --mtp-file %s is %s, not dflash\n", mtp_file.c_str(), df.arch().c_str()); return 1; }
         }
         if (mtp_d == 0) dflash.clear();   // --mtp 0: no drafter (A/B)
-        else if (mtp_d > 0) dfl_n_max = std::min(dfl_n_max, mtp_d);
+        else if (mtp_d > 0) dfl_n_max = dfl_n_max > 0 ? std::min(dfl_n_max, mtp_d) : mtp_d;
         return run_glimmer(f, mc.glim, tx, toks, prompt, argv[1], chat, pfile, n_gen, n_ctx, sp, check_n, check_pf_, pp, lookup, dflash,
-                           dfl_n_max, batch || depth || !image.empty());
+                           dfl_n_max, kv_arg, batch || depth || !image.empty());
     }
     if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-gen: unsupported architecture\n"); return 1; }
     if (kv_host) setenv("G9_KV_HOST", "1", 1);   // fit_qwen and the constructor read it

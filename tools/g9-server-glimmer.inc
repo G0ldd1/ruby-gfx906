@@ -70,13 +70,15 @@ struct GlLookGate {
 
 class GlimmerEngine : public GenEngine {
 public:
-    GlimmerEngine(const std::string & path, int n_ctx, const std::string & dflash, int dfl_n_max) : n_ctx_(n_ctx) {
+    GlimmerEngine(const std::string & path, int n_ctx, const std::string & dflash, int dfl_n_max,
+                  GlimmerKvMode kv = GlimmerKvMode::F16) : n_ctx_(n_ctx), dfl_n_max_(dfl_n_max) {
         tx = std::make_unique<Text>(path);
         f_.open(path);
         mc_ = load_config(f_);
         if (mc_.arch != Arch::GLIMMER) throw std::runtime_error("internal: GlimmerEngine on another architecture");
         GlimmerOptions o;
         o.n_ctx = n_ctx;
+        o.kv = kv;
         if (const char * e = getenv("G9_PCHUNK")) o.prefill_chunk = std::max(Glimmer::NMAX + 1, atoi(e));
         m_ = std::make_unique<Glimmer>(f_, mc_.glim, o);
         dev_ = m_->home_device();
@@ -87,7 +89,7 @@ public:
             Glimmer * g = m_.get();
             tg.lm_head = [g](const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { g->lm_head_raw(h, hq8, rows, lg, ld, st); };
             DFlash2Drafter::Opts op;
-            op.n_max = std::max(1, std::min(dfl2::P, dfl_n_max));
+            op.n_max = dfl_n_max > 0 ? std::max(1, std::min(dfl2::P, dfl_n_max)) : dfl2::P;
             if (const char * e = getenv("G9_DFL_PMIN")) op.p_min = (float) atof(e);
             dft_ = std::make_unique<DFlash2Drafter>(dflash, m_->n_vocab(), tg, m_->stream(), op);
             if (!getenv("G9_DFL_GEMM") || atoi(getenv("G9_DFL_GEMM")) != 0) dft_->set_gemm(m_->gemm_ptr());   // the target's GEMM, same stream
@@ -313,6 +315,8 @@ public:
             long n_lk = 0, n_dfl = 0, n_plain = 0, acc_lk = 0, acc_dfl = 0, dr_lk = 0, dr_dfl = 0;
             double dfl_ms = 0;
             bool warned = false;
+            Dfl2Adapt adapt;
+            adapt.init(dfl_n_max_);
             gate_.begin();
             while (emit(pend)) {
                 const auto tc = clk::now();
@@ -335,8 +339,9 @@ public:
                 }
                 if (nd == 0 && spec >= 2 && dft_ && room > 0) {
                     if (dctx_.hi == m.n_past()) {
+                        const int k_req = adapt.next(room);
                         const auto ta = clk::now();
-                        nd = std::min(room, dft_->draft(dctx_, pend, m.n_past(), d));
+                        nd = std::min(room, dft_->draft(dctx_, pend, m.n_past(), d, nullptr, k_req));
                         dfl_ms += std::chrono::duration<double, std::milli>(clk::now() - ta).count();
                         src = nd > 0 ? 2 : 0;
                     } else if (!warned) {
@@ -391,7 +396,7 @@ public:
                 cur_.insert(cur_.end(), in.begin(), in.begin() + 1 + a);
                 if (dft_ && dctx_.hi > m.n_past()) DFlash2Drafter::trim(dctx_, m.n_past());
                 ++out.cycles; out.accepted += a;
-                if (src == 1) { ++n_lk; dr_lk += nd; acc_lk += a; } else if (src == 2) { ++n_dfl; dr_dfl += nd; acc_dfl += a; } else ++n_plain;
+                if (src == 1) { ++n_lk; dr_lk += nd; acc_lk += a; } else if (src == 2) { ++n_dfl; dr_dfl += nd; acc_dfl += a; adapt.update(nd, a); } else ++n_plain;
                 if (dfl_ok && lk_len > 0 && (src == 1 || src == 2))
                     gate_.seen(lk_len, src == 1, nd, a, std::chrono::duration<double, std::milli>(clk::now() - tc).count());
                 bool go = true;
@@ -437,7 +442,7 @@ private:
     std::vector<int32_t> cur_;      // the tokens the state holds
     std::vector<ImgKey> cur_imgs_;  // its image spans by identity
     GlLookGate gate_;               // lookup vs DFlash-2
-    int n_ctx_, dev_ = 0;
+    int n_ctx_, dev_ = 0, dfl_n_max_ = 0;
     bool defer_tap_ = false;
     LiveSlot live_;
     std::mutex mu_;

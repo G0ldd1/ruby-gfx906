@@ -303,13 +303,14 @@ public:
     // the rows that are projected. Returns the rows skipped at the front (only the last CAP rows reach the ring).
     static int ingest_plan(DFlash2Ctx & ctx, int & n, int & pos0);
 
-    // queue the draft of the block at pos (pos >= ctx.hi; == in the normal round): the anchor id_last there, MASK after
-    void draft_queue(DFlash2Ctx & ctx, int32_t id_last, int pos);
+    // queue the draft of the block at pos (pos >= ctx.hi; == in the normal round): the anchor id_last there, MASK after.
+    // n_draft (> 0): run the draft head (and optional compact body) for only n_draft positions (1 .. P); <= 0 uses opt_.n_max.
+    void draft_queue(DFlash2Ctx & ctx, int32_t id_last, int pos, int n_draft = -1);
     // wait for the stream, walk the lattice: up to n_max tokens into out (conf: the selector's probability of each)
     int draft_finish(int32_t * out, float * conf = nullptr, int n_max = -1, float p_min = -1.0f);
-    int draft(DFlash2Ctx & ctx, int32_t id_last, int pos, int32_t * out, float * conf = nullptr) {
-        draft_queue(ctx, id_last, pos);
-        return draft_finish(out, conf);
+    int draft(DFlash2Ctx & ctx, int32_t id_last, int pos, int32_t * out, float * conf = nullptr, int n_draft = -1) {
+        draft_queue(ctx, id_last, pos, n_draft);
+        return draft_finish(out, conf, n_draft);
     }
     // after draft_finish: the lattice of the last draft (host), for debugging / probabilistic walks
     const dfl2::LatticeRow * lattice() const { return lat_h_; }
@@ -355,7 +356,27 @@ private:
     DevBuf gate_;
     float * erow_h_ = nullptr;               // pinned: the anchor's embedding row
     dfl2::LatticeRow * lat_h_ = nullptr;     // pinned: the lattice of the last draft
-    int last_anchor_ = -1, pending_ = 0;
+    int last_anchor_ = -1, pending_ = 0, last_nr_ = dfl2::P;
+};
+
+// Adaptive draft depth controller for DFlash-2: starts at K=4, ramps up (4->6->8->12->15) on full-accept streaks,
+// shrinks back to 3..4 when acceptance drops so prose/code and copy/repetitive tasks all hit peak speed.
+// When user_n_max > 0 (--dflash-n-max N), stays fixed at N. G9_DFL_ADAPT=0 disables adaptation (fixed 15).
+struct Dfl2Adapt {
+    int cur = 4, hi = dfl2::P;
+    bool on = false;
+    void init(int user_n_max) {
+        static const bool allow = !getenv("G9_DFL_ADAPT") || atoi(getenv("G9_DFL_ADAPT")) != 0;
+        if (user_n_max > 0) { on = false; cur = std::max(1, std::min(dfl2::P, user_n_max)); hi = cur; }
+        else if (!allow)    { on = false; cur = dfl2::P; hi = dfl2::P; }
+        else                { on = true;  cur = 4; hi = dfl2::P; }
+    }
+    int next(int room) const { return std::max(1, std::min({room, cur, hi})); }
+    void update(int nd, int a) {
+        if (!on || nd <= 0) return;
+        if (a >= nd) cur = std::min(hi, cur + (cur < 8 ? 2 : 4));
+        else if (a + 2 <= cur) cur = std::max(3, std::min(cur - 1, a + 2));
+    }
 };
 
 } // namespace g9

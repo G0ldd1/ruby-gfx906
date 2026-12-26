@@ -10,7 +10,6 @@
 #include "inkling.h"
 #include "flint.h"
 #include "glimmer.h"
-#include "muse_diag.h"
 #include "nemochonk.h"
 #include <memory>
 #include "device.h"
@@ -28,7 +27,12 @@ int main(int argc, char ** argv) {
     if (argc < 3) { fprintf(stderr, "usage: g9-kld MODEL.gguf BASE.kldbase [--chunks N]\n"); return 1; }
     int max_chunks = 1 << 30;
     bool pf = false;   // --prefill: every chunk through Qwen35::prefill (GEMM), all logits from it
-    for (int i = 3; i < argc; ++i) { if (!strcmp(argv[i], "--chunks")) max_chunks = atoi(argv[++i]); else if (!strcmp(argv[i], "--prefill")) pf = true; }
+    std::string kv_arg;
+    for (int i = 3; i < argc; ++i) {
+        if (!strcmp(argv[i], "--chunks")) max_chunks = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--prefill")) pf = true;
+        else if (!strcmp(argv[i], "--kv") && i + 1 < argc) kv_arg = argv[++i];
+    }
     std::ifstream in(argv[2], std::ios::binary);
     char magic[9] = {0};
     in.read(magic, 8);
@@ -59,7 +63,6 @@ int main(int argc, char ** argv) {
     std::unique_ptr<Inkling> im;
     std::unique_ptr<Flint> fm;
     std::unique_ptr<Glimmer> gm;
-    std::unique_ptr<MuseModel> mm;
     std::unique_ptr<NemoChonk> nm;
     if (mc.arch == Arch::FLINT) {
         FlintOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true;   // --prefill: chunks of G9_FLINT_UB (1024) tokens through Flint::forward
@@ -76,24 +79,20 @@ int main(int argc, char ** argv) {
         if (pf) { fprintf(stderr, "g9-kld: NemoChonk only supports sequential scoring\n"); return 2; }
         try { nm = std::make_unique<NemoChonk>(f, n_ctx); }
         catch (const std::exception & e) { fprintf(stderr, "g9-kld: %s\n", e.what()); return 1; }
-    } else if (mc.arch == Arch::GLIMMER && getenv("G9_KLD_MUSE_LEGACY") && atoi(getenv("G9_KLD_MUSE_LEGACY")) != 0) {
-        try { mm.reset(new MuseModel(argv[1])); }   // opt-in legacy MuseModel diagnostic path
-        catch (const std::exception & e) { fprintf(stderr, "g9-kld: muse: %s\n", e.what()); return 1; }
     } else if (mc.arch == Arch::GLIMMER) {
-        GlimmerOptions o; o.n_ctx = (int) n_ctx;
+        GlimmerOptions o; o.n_ctx = (int) n_ctx; o.kv = parse_glimmer_kv(kv_arg);
         gm.reset(new Glimmer(f, mc.glim, o));
     } else {
         fprintf(stderr, "g9-kld: arch %s parses but has no KLD forward wired (Qwen35, Inkling, Muse and NemoChonk only)\n", f.arch().c_str());
         return 2;
     }
-    const int m_vocab = fm ? fm->n_vocab() : gm ? gm->n_vocab() : qm ? qm->n_vocab() : im ? im->n_vocab() : mm ? mm->n_vocab() : mc.nemo.vocab;
+    const int m_vocab = fm ? fm->n_vocab() : gm ? gm->n_vocab() : qm ? qm->n_vocab() : im ? im->n_vocab() : mc.nemo.vocab;
     if (m_vocab != n_vocab) { fprintf(stderr, "vocab %d vs base %d\n", m_vocab, n_vocab); return 1; }
     printf("kld: %s vs %s\n  n_ctx %u, %d chunks (running %d), vocab %d, add_bos %d, scored %d per chunk (from position %d)\n", argv[1], argv[2],
            n_ctx, n_chunk, std::min(n_chunk, max_chunks), n_vocab, add_bos, nscore, first);
 
     std::vector<uint16_t> base((size_t) nscore * nv);
-    std::vector<float> lg(n_vocab), all(!mm && pf ? (size_t) (n_ctx - 1 - off) * n_vocab : 0);   // Muse fills mlg, not all
-    std::vector<float> mlg(mm ? (size_t) nscore * n_vocab : 0);   // Muse score_chunk output: [nscore][n_vocab], row j-first holds position j
+    std::vector<float> lg(n_vocab), all(pf ? (size_t) (n_ctx - 1 - off) * n_vocab : 0);
     std::vector<double> klds;
     double s_nll = 0, s_nll_base = 0, s_pd2 = 0;
     long same = 0, cnt = 0;
@@ -104,14 +103,7 @@ int main(int argc, char ** argv) {
         if (fm) fm->reset(); else if (gm) gm->reset(); else if (qm) qm->reset(); else if (im) im->reset(); else if (nm) nm->reset();
         const int32_t * tk = tokens.data() + (size_t) ch * n_ctx;
         double c_kld = 0; long c_same = 0;
-        if (mm) {
-            // Muse: one score_chunk call per chunk fills every scored position's logits; no per-position decode.
-            std::vector<int32_t> in(n_ctx - 1);
-            for (int j = 0; j < (int) n_ctx - 1; ++j) in[j] = (j == 0 && add_bos) ? bos : tk[j];
-            std::fill(mlg.begin(), mlg.end(), std::nanf(""));   // unwritten cells stay NaN, so the finite check below catches a short write
-            try { mm->score_chunk(in.data(), (int) n_ctx - 1, first, pf, mlg.data()); }
-            catch (const std::exception & e) { fprintf(stderr, "g9-kld: muse chunk %d: score_chunk failed: %s\n", ch, e.what()); return 1; }
-        } else if (pf) {
+        if (pf) {
             std::vector<int32_t> in(n_ctx - 1);
             for (int j = 0; j < (int) n_ctx - 1; ++j) in[j] = (j == 0 && add_bos) ? bos : tk[j];
             if (qm) {
@@ -140,11 +132,7 @@ int main(int argc, char ** argv) {
             if (nm) lg = nm->decode(tok);
             if (!pf) { if (fm) fm->decode(tok); else if (gm) gm->decode(tok); else if (qm) qm->decode(tok); else if (im) im->decode(tok); }
             if (j < first) continue;
-            if (mm) {
-                memcpy(lg.data(), mlg.data() + (size_t) (j - first) * n_vocab, (size_t) n_vocab * 4);
-                for (int i = 0; i < n_vocab; ++i)
-                    if (!std::isfinite(lg[i])) { fprintf(stderr, "g9-kld: muse chunk %d position %d: non-finite or unwritten logit at %d\n", ch, j, i); return 1; }
-            } else if (pf) memcpy(lg.data(), all.data() + (size_t) (j - off) * n_vocab, (size_t) n_vocab * 4);
+            if (pf) memcpy(lg.data(), all.data() + (size_t) (j - off) * n_vocab, (size_t) n_vocab * 4);
             else if (fm) fm->logits_to_host(lg.data());
             else if (gm) gm->logits_to_host(lg.data());
             else if (qm) qm->logits_to_host(lg.data());

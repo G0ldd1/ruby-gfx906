@@ -68,21 +68,15 @@ foreach(f
     src/core/dgraph.hip
     src/kernels/mv.hip
     src/kernels/gemm.hip
-    src/kernels/muse_attn_fused.hip
     src/core/model.cpp
     src/models/qwen3.8-27b/qwen35.hip
+    src/models/qwen4-35b-a3b/dflash2.hip
     src/models/inkling-2-mini/inkling.hip
     src/models/flint/flint.hip
     src/models/qwen3-embed/embed.hip
     src/models/muse-glimmer/glimmer.hip
     src/models/muse-glimmer/dflash2.hip
     src/models/muse-glimmer/gl_w4.hip
-    src/models/muse-glimmer/muse_spec.hip
-    src/models/muse-glimmer/muse_diag.hip
-    src/models/muse-glimmer/muse_qknorm.hip
-    src/models/muse-glimmer/muse_block.hip
-    src/models/muse-glimmer/muse_greedy_select.hip
-    src/models/muse-glimmer/muse_dflash_bind.cpp
     src/models/nemotron-cascade3/cascade.hip
     src/models/nemochonk/nemochonk.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
@@ -119,9 +113,6 @@ set_source_files_properties(src/kernels/mv.hip PROPERTIES COMPILE_OPTIONS -ffp-c
 set_source_files_properties(src/models/muse-glimmer/glimmer.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 # k_gl_w4 (Glimmer's verify / decode with G9_GL_W4=1 and the DFlash-2 drafter): the same bits whichever caller, any launch width
 set_source_files_properties(src/models/muse-glimmer/gl_w4.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
-set_source_files_properties(src/models/muse-glimmer/muse_qknorm.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
-set_source_files_properties(src/models/muse-glimmer/muse_block.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
-set_source_files_properties(src/models/muse-glimmer/muse_greedy_select.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 set_source_files_properties(src/kernels/mv_r19.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 set_source_files_properties(src/kernels/mv_r22.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 set_source_files_properties(src/kernels/mv_qgrid.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
@@ -171,19 +162,6 @@ g9_tool(g9-mvtest)
 g9_tool(g9-dqtest)
 g9_tool(g9-iq-skinny-test)
 g9_tool(g9-q2route)
-g9_tool(g9-kvtest)
-g9_tool(g9-cptest)
-g9_tool(g9-kv52test)
-g9_tool(g9-kvq8test)
-g9_tool(g9-greedsel-test)
-g9_tool(g9-muse-spec-test g9text)
-g9_tool(g9-muse-attn)
-g9_tool(g9-muse-attn-num)
-g9_tool(g9-muse-dflash-bind)
-g9_tool(g9-muse-diag)
-g9_tool(g9-muse-graph-test)
-g9_tool(g9-muse-fused-attn-test)
-g9_tool(g9-muse-prefix-test)
 g9_tool(g9-kld llama-common)
 g9_tool(g9-gen g9text)
 g9_tool(g9-vbench g9text)   # check passes of 1 .. 8 columns: ms a pass, logits against decode()

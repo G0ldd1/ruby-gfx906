@@ -56,9 +56,9 @@ FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int c
 // Muse Glimmer (glimmer.hip). chunk: the prefill chunk (GlimmerOptions::prefill_chunk), n_taps: DFlash2 feature taps (0: none).
 // rank -1: one card; 0 / 1: that rank of the tensor split G9_TSPLIT=a,b (half of each tensor glimmer_ts_slice cuts, rank 1
 // without the lm head). No card needed (free / total 0).
-FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int rank);
+FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int rank, int kv_mode = 0);
 // fit_ctx over one card, or with G9_TSPLIT=a,b over both ranks (the card with the least room decides)
-int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path);
+int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path, int kv_mode = 0);
 
 // The context to run with. ctx_given: the user passed --ctx (then too big is an error; the default is lowered to
 // what fits, with a note). Throws std::runtime_error with a readable message when nothing fits.

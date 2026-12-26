@@ -1,7 +1,6 @@
 // g9-stream-test: CPU only. Drives tools/g9-stream.h with scripted parses: steps that lose a tool call or text, parses
 // that throw, and the final-step fallback.
 #include "g9-stream.h"
-#include "g9-muse-turn.h"
 #include <cstdio>
 #include <stdexcept>
 
@@ -151,74 +150,6 @@ int main() {
         const bool ok = cut_in_call(half, "length") && !cut_in_call(half, "stop") && !cut_in_call(whole, "length") && !cut_in_call(none, "length");
         printf("%s %s\n", ok ? "PASS" : "FAIL", "a call cut by max_tokens is a cut reply; whole calls and stop ends are not");
         if (!ok) ++fails;
-    }
-    // muse-glimmer: the unread end of a reply, judged by the turn shape of g9-muse-turn.h. Two text shapes are asked:
-    // the bare tail (what the bound leaves after the last byte a partial parse read) and the fully framed reply (what a
-    // lost final parse left behind - self block and all, which must never be an answer). Each is asked with the final
-    // parse taken and with the final parse failing outright, because the reply a parser loses is the very reply this
-    // rule exists to rescue. The framed cases carry the answer's own words where the client should see nothing of them.
-    {
-        const std::string SELF = "<|start|>assistant to=self<|message|>";   // the thinking block, fully framed
-        const std::string gap = "<|eom|><|start|>assistant to=user<|message|>";   // what the bound leaves between thinking and answer
-        struct T { const char * what; std::string tail; const char * want; };
-        const T cases[] = {
-            {"the full empty transition: markup is no answer", gap, ""},
-            {"a recipient header cut in its middle", "<|eom|><|start|>assistant to=u", ""},
-            {"a recipient header cut at its first word", "<|eom|><|st", ""},
-            {"an answer the parser never read, after its header", gap + "Red", "Red"},
-            {"an answer the parser never read, up to the turn's end", gap + "Red<|eot|>", "Red"},
-            {"an answer the bound cut inside a delimiter", gap + "Red<|e", "Red"},
-            {"several answer words, kept whole", gap + "Red, Blue, Green", "Red, Blue, Green"},
-            {"text that only looks like a delimiter stays an answer", gap + "write <|start|> literally", "write <|start|> literally"},
-            {"a reply that never reached a block header owes no content", "reasoning the parser dropped", ""},
-            {"a framed self block followed by an answer returns only the answer", SELF + "the thinking" + gap + "Red", "Red"},
-            {"a framed self block closed with no answer after it returns nothing", SELF + "the thinking" + gap, ""},
-            {"a framed self block alone is never exposed, even with the parse lost", SELF + "the thinking only", ""},
-            {"a framed answer that repeats itself comes whole and once", SELF + "the thinking" + gap + "Red, Red is bright",
-             "Red, Red is bright"},
-            {"a recipient being written at the reply's end is no answer and no leak", gap + "Red, Blue<|start|>assistant to=u", "Red, Blue"},
-            {"a self block opened after the answer neither extends it nor leaks it", gap + "Red<|eom|>" + SELF + "more thinking", "Red"},
-            {"an answer followed straight by a self frame, no eom between, stops there", SELF + "the thinking" + gap +
-             "Red<|start|>assistant to=self<|message|>private thoughts", "Red"},
-        };
-        int bad = 0;
-        for (const T & c : cases)
-            for (int broken = 0; broken < 2; ++broken) {   // 0: the final parse was taken; 1: it threw
-                Client k;
-                k.g.missing = muse_answer_missing;
-                const common_chat_msg m = msg("thinking", "");
-                k.step("thinking" + c.tail, true, broken ? nullptr : &m);
-                const bool ok = k.c == c.want && k.r == (broken ? "" : "thinking");
-                printf("%s muse, %s%s\n", ok ? "PASS" : "FAIL", c.what, broken ? " [parse failed]" : "");
-                if (!ok) { ++bad; ++fails; printf("  reasoning [%s] content [%s] want content [%s]\n", k.r.c_str(), k.c.c_str(), c.want); }
-            }
-        if (!bad) printf("PASS muse, all %d cases with a taken parse and with a failed one\n", (int)(sizeof cases / sizeof *cases));
-    }
-    {   // partial delivery, then a lost final step, with the answer repeating itself inside its own words: the client
-        // must hold "Red, Red is bright" exactly once. "Red" was delivered; the last place that string appears in the
-        // reply is near its end, and cutting there would drop the ", Red" delivered in between.
-        const std::string SELF = "<|start|>assistant to=self<|message|>", gap = "<|eom|><|start|>assistant to=user<|message|>";
-        const std::string t1 = SELF + "thinking" + gap + "Red";
-        const std::string t2 = SELF + "thinking" + gap + "Red, Red is bright";
-        for (int broken = 0; broken < 2; ++broken) {   // final step: 0 taken, 1 throwing
-            Client k;
-            k.g.missing = muse_answer_missing;
-            const common_chat_msg m1 = msg("thinking", "Red"), m2 = msg("thinking", "Red, Red is bright");
-            k.step(t1, false, &m1);
-            k.step(t2, true, broken ? nullptr : &m2);
-            const bool ok = k.c == "Red, Red is bright" && k.r == "thinking";
-            printf("%s muse, partial delivery then %s: the answer reaches the client whole and once\n", ok ? "PASS" : "FAIL",
-                   broken ? "a failed final parse" : "the final parse taken");
-            if (!ok) { ++fails; printf("  reasoning [%s] content [%s]\n", k.r.c_str(), k.c.c_str()); }
-        }
-    }
-    {   // and what every other architecture sees, unchanged: the same tail with no rule set goes out as content
-        Client k;
-        const common_chat_msg m = msg("thinking", "");
-        k.step("thinking<|eom|><|start|>assistant to=user<|message|>", true, &m);
-        const bool ok = k.r == "thinking" && k.c == "<|eom|><|start|>assistant to=user<|message|>";
-        printf("%s unset rule: the tail is sent as content as it always was\n", ok ? "PASS" : "FAIL");
-        if (!ok) { ++fails; printf("  reasoning [%s] content [%s]\n", k.r.c_str(), k.c.c_str()); }
     }
     printf(fails ? "FAILED: %d\n" : "all passed\n", fails);
     return fails ? 1 : 0;

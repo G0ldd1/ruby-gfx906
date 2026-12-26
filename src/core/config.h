@@ -121,35 +121,6 @@ struct InklingConfig {
     std::vector<int> eval_block() const;  // block index for each evaluation
 };
 
-// Muse Glimmer 1.5 30B, arch "muse-glimmer" (the pinned llama.cpp v1.2.0 src/models/muse-glimmer.cpp is the reference):
-// a dense trunk where every fourth block is full attention and the rest run a 2,048-token sliding window. The windowed
-// blocks carry RoPE, the full blocks are NoPE - that reference sets rope_pattern to the same per-block array as is_swa.
-// Attention is gated (sigmoid of the gate rows applied to the attention output before o_proj) and QK-normed; the Q and K
-// norm weights absorb the q/k scale factor at conversion, and all four per-block norms are stored already +1-shifted.
-struct MuseConfig {
-    int n_layer = 0;
-    int n_embd = 0, n_ff = 0, n_vocab = 0, n_ctx_train = 0;
-    int n_head = 0, n_head_kv = 0, head_dim = 0;
-    std::vector<bool> is_swa;         // per block: the windowed blocks, which are also the RoPE blocks
-    int n_swa = 0;                    // attention.sliding_window
-    float eps = 0;                    // attention.layer_norm_rms_epsilon: embd_norm, attn_norm, ffn_norm, output_norm
-    float post_eps = 0;               // attn_post_norm and ffn_post_norm: a reference constant, not file metadata
-    float softcap = 0;                // final_logit_softcapping
-    float logit_scale = 0;            // logit_scale, applied before the softcap
-    float rope_base = 0, rope_base_swa = 0;
-    int rope_dims = 0;                // rotated width of the head; the reference defaults it to the head width
-    bool untied_output = false;       // output.weight present next to token_embd.weight
-
-    bool is_rope(int i) const { return is_swa[i]; }
-    int n_swa_layers() const;         // windowed blocks
-    int n_full_layers() const;        // full-attention (NoPE) blocks
-    int kv_dim() const { return n_head_kv * head_dim; }
-    int q_dim() const { return n_head * head_dim; }
-    size_t kv_bytes_per_token() const;   // f16 K and V for one token over the blocks that have them: the all-layer equivalent
-    size_t kv_growing_bytes_per_token() const;   // the part that grows with the prompt: the full-attention blocks
-    size_t ring_bytes() const;                   // one window per windowed block, n_swa deep, fixed by the pattern
-};
-
 // Flint (arch "flint", RecursiveSI): attention + MoE. q / k RMS-normed per head, attention sinks, sliding-window
 // layers (window n_swa keys) that also carry RoPE (NEOX, has_rope); the full-attention layers have no RoPE. The first
 // n_dense_lead layers a dense SwiGLU FFN, the others a sigmoid-routed MoE (top n_expert_used, weights renormalised)
@@ -195,7 +166,6 @@ struct ModelConfig {
     InklingConfig ink;
     FlintConfig flint;
     GlimmerConfig glim;
-    MuseConfig muse;
     NemoChonkConfig nemo;
     std::string summary() const;
 };

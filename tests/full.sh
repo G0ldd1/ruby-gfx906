@@ -31,22 +31,6 @@ if [ "$kc" = 0 ] && [ "$KCOK" = ok ]; then
 else
   res G.kindcontract FAIL "${KCSUM:-no summary line} (exit $kc, see G-kindcontract.txt)"
 fi
-# ticket 4: the muse-glimmer metadata record. Every case states the exit status and the exact diagnostic it must
-# produce, so a crash, a timeout, a wrong reason or a missing binary fails the suite instead of passing it. The
-# configured directory is a parent only: the suite owns one unique child under it and cleans up nothing else, so this
-# row never removes a directory it did not create.
-# the parent is named ON the command: a standalone assignment is a shell variable and never reaches python3, and the
-# suite now refuses to run without it (it exits 2). Inside the checkout, so scripts/run.sh sees the fixtures.
-G9_MUSE_WORK="$(dirname "$T")/build" timeout 1800 python3 -I "$T/museneg.py" > "$OUT/G-museneg.txt" 2>&1; mn=$?
-MNSUM=$(grep '^== museneg:' "$OUT/G-museneg.txt" | tail -1)
-MNSAFE=$(grep -c '^== museneg scratch: scoped ok' "$OUT/G-museneg.txt")
-MNOK=$(awk -F'[ ,]+' '/^== museneg:/{ split($3, a, "/"); split($8, b, "/");
-             if (a[1] == a[2] && a[2] >= 43 && b[1] == b[2] && b[2] >= 43) print "ok" }' "$OUT/G-museneg.txt")
-if [ "$mn" = 0 ] && [ "$MNOK" = ok ] && [ "$MNSAFE" = 1 ]; then
-  res G.museneg PASS "$MNSUM"
-else
-  res G.museneg FAIL "${MNSUM:-no summary line} (exit $mn, scratch scope line $MNSAFE, see G-museneg.txt)"
-fi
 # ticket 11: the GGUF input-validation policy shared by the standalone scanner and the engine loader, checked by the
 # suite that pins it. Exactly ONE scope per invocation; the default is the portable fixture scope, which reads no pinned
 # file, so it runs on any checkout. The manifest-bound and canonical-admission scopes are deliberately not selectable

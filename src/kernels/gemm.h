@@ -7,7 +7,6 @@
 #include "mv.h"
 #include "device.h"
 #include <vector>
-#include <atomic>
 
 namespace g9 {
 
@@ -49,28 +48,9 @@ public:
     std::function<void(const void * src, void * dst, int w, int n)> xjoin;   // n rows of w ints -> this half's places in n rows of 2 w
     int xj_kd = 0;
     static bool int8_path(const DevMat & W);
-    // The decode column an engine opts into (Muse, PERF-1A): with a handle's flag on, its int8 run_multi at
-    // nt == 1 goes through mv.h's packed matvecs - the weights read once in their quantised form, where the
-    // slot path repacks every matrix a call. The mv arithmetic is q8_1 activations: equal to the slot path
-    // within its rounding, not bit-identical. Only MuseDecodePhase (muse_diag.hip) ever moves the flag, and
-    // only for an opted-in handle's incremental generation or teacher-forced scoring; a handle that never
-    // takes that phase runs the schedule below unchanged.
-    enum class Phase { Prefill, Decode, Head };   // which bucket the dispatch counters below take
-    struct PhaseGuard;                             // defined in muse_diag.hip: a scoped counter bucket (a nested class sees the privates)
-    void set_phase(Phase p) { phase_ = p; }
     // Opt into the measured fused routes. The fixture can force a supported
     // candidate to measure crossovers, including routes with no speedup.
     void set_skinny(bool on, bool force = false) { skinny_ = on; skinny_force_ = on && force; }
-    // Scoped by the Muse generation caller. A rejected packed group launches nothing.
-    void set_packed_generation(bool on) { packed_generation_ = on; }
-    void set_speculative_packed(bool on) { speculative_packed_ = on; }
-    bool packed_generation() const { return packed_generation_; }
-    bool try_packed(const DevMat * const * W, int nw, const float * x, int64_t ldx,
-                    float * const * out, int nt);
-    bool try_packed_glu(const DevMat & up, const DevMat & gate, const float * x, float * out);
-    void set_decode_mv(bool on) { decode_mv_ = on; }   // moved only by a MuseDecodePhase
-    unsigned long long mv_calls(Phase p) const { return mv_calls_[(int) p].load(std::memory_order_relaxed); }
-    unsigned long long i8_calls(Phase p) const { return i8_calls_[(int) p].load(std::memory_order_relaxed); }
     void set_stream(hipStream_t s);   // the old one must be idle
     // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over an f16 KV cache (key row stride
     // n_head_kv * hd halves): ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
@@ -93,7 +73,6 @@ private:
         int64_t N() const { int64_t s = 0; for (int j = 0; j < n; ++j) s += w[j]->L.N; return s; }
         bool operator==(const Grp & o) const { if (n != o.n) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
     };
-    void prepare_packed(const float * x, int64_t K, int nt, int padded = 0);
     void prefetch(int i);
     void run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt);
     void dq_group(const Grp & g, void * dst, bool trans, hipStream_t s);
@@ -104,20 +83,9 @@ private:
     DevBuf part_;                  // int8 path: split-K partials [ks][T][N] (k_mmq)
     DevBuf qx_;                    // int8 path: activations (int8, scales, 16-sums)     // attention: q fp16, scores fp32, probabilities fp16, output fp32
     DevBuf qh_;                    // xjoin: this card's half of qx_
-    DevBuf q8_;                    // decode column: the q8_1 form of x for the mv.h matvecs
     bool skinny_force_ = false;
     unsigned long long skinny_dispatches_ = 0;
     bool skinny_ = false;          // gfx906 fused float GEMV/GEMM, G9_GEMM_SKINNY=1
-    DevBuf packed_tail_out_;
-    bool speculative_packed_ = false;
-    bool packed_generation_ = false;
-    unsigned long long packed_groups_ = 0, packed_glus_ = 0, packed_fusions_ = 0, packed_splits_ = 0;
-    bool decode_mv_ = false;       // the decode column's flag: moved only by a MuseDecodePhase (off)
-    Phase phase_ = Phase::Prefill; // run_multi's counter bucket: off decode it is the prefill bucket
-    // Per-phase dispatch counters (AB-1.2): the deltas between the arms are the dispatch evidence, and they
-    // are relaxed atomics, so the evidence exists in BOTH arms with no timing and no schedule effect.
-    std::atomic<unsigned long long> mv_calls_[3] = {}, i8_calls_[3] = {};
-    void count(Phase p, bool mv) { (mv ? mv_calls_ : i8_calls_)[(int) p].fetch_add(1, std::memory_order_relaxed); }
     DevBuf slot_[2];               // fp16 weights: prefetched (slot i & 1 for matmul i), or dequantised in place (slot 0)
     Grp slot_mat_[2];
     int slot_pos_[2] = {-1, -1};

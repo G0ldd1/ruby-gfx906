@@ -1282,10 +1282,6 @@ void Gemm::set_stream(hipStream_t s) {
 }
 
 Gemm::~Gemm() {
-    if (getenv("G9_MUSE_MV_TRACE")) {
-        std::fprintf(stderr, "gemm: packed groups %llu, fused pairs/quads %llu, fused GLUs %llu, split-K %llu\n",
-                     packed_groups_, packed_fusions_, packed_glus_, packed_splits_);
-    }
     if (getenv("G9_GEMM_SKINNY_TRACE")) {
         std::fprintf(stderr, "gemm: fused skinny launches %llu\n", skinny_dispatches_);
     }
@@ -1382,154 +1378,6 @@ void Gemm::run(const DevMat & W, const float * x, int64_t ldx, float * out, int6
 static bool gemm_i8on() { static const bool v = !(getenv("G9_GEMM_I8") && !strcmp(getenv("G9_GEMM_I8"), "0")); return v; }
 bool Gemm::int8_path(const DevMat & W) { return gemm_i8on() && W.L.K % 128 == 0 && dq8_supported(W.L.type); }
 
-// The multi-column rules are calibrated against the existing native Gemm
-// on the stored Muse layouts. Bit nt-1 admits that measured width.
-struct PackedRule {
-    ggml_type type;
-    int layout, K, N;
-    unsigned widths;
-};
-static constexpr PackedRule packed_rules[] = {
-#include "gemm_mv_crossover.inc"
-};
-
-static bool packed_width(const V4Layout & L, int nt) {
-    const int layout = L.row ? (L.r4 ? 2 : 0) : 1;
-    for (const auto & rule : packed_rules) {
-        if (rule.type == L.type && rule.layout == layout && rule.K == L.K && rule.N == L.N)
-            return rule.widths & (1u << (nt - 1));
-    }
-    return false;
-}
-
-// Both ROW and v4 matvec dispatchers implement these sidecar and target
-// quant formats. The speculative opt-in can use them even when the ordinary
-// prefill path has no int8 slot decoder (for example Q2_0).
-static bool speculative_packed_type(const V4Layout & L) {
-    if (L.K <= 0 || L.N <= 0 || L.K % 256 != 0) return false;
-    switch (L.type) {
-        case GGML_TYPE_Q2_0: case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K:
-        case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
-        case GGML_TYPE_Q8_0: case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ2_XXS:
-        case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS:
-        case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ4_XS: return true;
-        case GGML_TYPE_IQ1_M: return !L.row;
-        default: return false;
-    }
-}
-
-void Gemm::prepare_packed(const float * x, int64_t K, int nt, int padded) {
-    if (!off_) {
-        off_ = true;
-        G9_CK(hipStreamSynchronize(sdq_));
-        slot_pos_[0] = slot_pos_[1] = -1;
-    }
-    const size_t row = q8_bytes(K);
-    grow(q8_, std::max(nt, padded) * row + 64, st_);
-    quantize_q8_1(x, q8_.p, K, nt, st_);
-    if (padded > nt)
-        G9_CK(hipMemsetAsync(q8_.as<uint8_t>() + nt * row, 0, (padded - nt) * row, st_));
-}
-
-bool Gemm::try_packed(const DevMat * const * W, int nw, const float * x, int64_t ldx,
-                      float * const * out, int nt) {
-    if (nw < 1 || nw > 4 || nt < 1 || nt > 16 || xjoin) return false;
-    if (speculative_packed_ ? !gemm_i8on() : (nt == 1 ? !decode_mv_ : !packed_generation_)) return false;
-    const int64_t K = W[0]->L.K;
-    if (ldx != K) return false;
-    static const bool f32out = getenv("G9_GEMM_OUT") && !strcmp(getenv("G9_GEMM_OUT"), "f32");
-    if (f32out && nw > 1) return false;
-    for (int j = 0; j < nw; ++j) {
-        if (W[j]->L.K != K) return false;
-        if (speculative_packed_) {
-            if (!speculative_packed_type(W[j]->L)) return false;
-        } else if (!int8_path(*W[j]) || (nt > 1 && !packed_width(W[j]->L, nt))) return false;
-    }
-    const char * pad_env = speculative_packed_ ? getenv("G9_MUSE_SPEC_PAD_WIDE") : nullptr;
-    const bool pad_wide = pad_env && !strcmp(pad_env, "1");
-    const auto wide_row = [pad_wide](const V4Layout & L) {
-        return pad_wide && L.row && L.K <= 8192 &&
-               (L.r4 == 1 || L.r4 == 2 || L.type == GGML_TYPE_IQ4_XS ||
-                (L.type == GGML_TYPE_IQ2_XXS && !L.r4));
-    };
-    const int tail = nt > 8 ? nt - 8 : nt;
-    const bool pad_tail = tail == 6 || tail == 7;
-    int padded = nt;
-    if (pad_tail) {
-        for (int j = 0; j < nw; ++j) {
-            if (wide_row(W[j]->L)) padded = nt + 8 - tail;
-        }
-    }
-    prepare_packed(x, K, nt, padded);
-    if (packed_generation_ && nw > 1) ++packed_groups_;
-    const void * ys[] = {q8_.p, q8_.p, q8_.p, q8_.p};
-    if (packed_generation_ && nw == 4 && nt <= 8 && mv_q8_quad(W, ys, out, st_, nullptr, nt)) {
-        ++packed_fusions_;
-    } else {
-        bool done[4] = {};
-        if (nt == 1 && (packed_generation_ || nw == 2)) {
-            for (int a = 0; a < nw; ++a) {
-                if (done[a]) continue;
-                for (int b = a + 1; b < nw; ++b) {
-                    if (!done[b] && mv_q8_pair(*W[a], q8_.p, out[a], *W[b], q8_.p, out[b], st_)) {
-                        done[a] = done[b] = true;
-                        if (packed_generation_) ++packed_fusions_;
-                        break;
-                    }
-                }
-            }
-        }
-        const char * split = packed_generation_ ? getenv("G9_MUSE_MV_SPLITK") : nullptr;
-        for (int j = 0; j < nw; ++j) {
-            if (done[j]) continue;
-            const auto & mat = *W[j];
-            const int64_t N = mat.L.N;
-            const int ks = nt == 1 && split && !strcmp(split, "1") && N <= 1024 ? mv_splits(mat) : 1;
-            if (ks == 1 && wide_row(mat.L) && (pad_tail || nt > 8)) {
-                const int prefix = nt > 8 ? 8 : 0;
-                const int64_t ys = K / QK8;
-                if (prefix) mv_q8(mat, 0, q8_.p, ys, out[j], N, prefix, st_);
-                const auto * input = q8_.as<uint8_t>() + prefix * q8_bytes(K);
-                float * dst = out[j] + prefix * N;
-                if (pad_tail) {
-                    grow(packed_tail_out_, (size_t) 8 * N * sizeof(float), st_);
-                    mv_q8(mat, 0, input, ys, packed_tail_out_.as<float>(), N, 8, st_);
-                    G9_CK(hipMemcpyAsync(dst, packed_tail_out_.p, (size_t) tail * N * sizeof(float),
-                                          hipMemcpyDeviceToDevice, st_));
-                } else {
-                    mv_q8(mat, 0, input, ys, dst, N, tail, st_);
-                }
-            } else if (ks <= 1) {
-                mv_q8(mat, 0, q8_.p, K / QK8, out[j], N, nt, st_);
-            } else {
-                ++packed_splits_;
-                grow(part_, (size_t) ks * N * sizeof(float), st_);
-                mv_q8(mat, 0, q8_.p, K / QK8, part_.as<float>(), N, 1, st_, ks, N);
-                SplitOut so{};
-                so.n = 1;
-                so.y[0] = out[j];
-                so.c0[1] = N;
-                k_mmq_red<<<(unsigned) ((N + 255) / 256), 256, 0, st_>>>(part_.as<float>(), ks, (int) N, 1, so);
-            }
-        }
-    }
-    if (packed_generation_) G9_CK(hipGetLastError());
-    count(phase_, true);
-    return true;
-}
-
-bool Gemm::try_packed_glu(const DevMat & up, const DevMat & gate, const float * x, float * out) {
-    const char * glu = getenv("G9_MUSE_MV_GLU");
-    if (!packed_generation_ || !decode_mv_ || xjoin || (glu && !strcmp(glu, "0")) ||
-        !int8_path(up) || !int8_path(gate) || !mv_q8_glu_ok(up, gate)) return false;
-    prepare_packed(x, up.L.K, 1);
-    if (!mv_q8_glu(up, gate, q8_.p, out, st_)) return false;
-    G9_CK(hipGetLastError());
-    ++packed_glus_;
-    count(phase_, true);
-    return true;
-}
-
 void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t ldx, float * const * out, int nt) {
     if (nw < 1 || nw > 4) throw std::runtime_error("gemm: 1 .. 4 matrices");
     Grp g; g.n = nw;
@@ -1539,7 +1387,6 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
         if (W[j]->L.K != W[0]->L.K) throw std::runtime_error("gemm: K differs in a group");
         g.i8 = g.i8 && dq8_supported(W[j]->L.type);
     }
-    if (try_packed(W, nw, x, ldx, out, nt)) return;
     // Benchmark controls can force a route. Normal dispatch admits the
     // entire group against the native int8 crossover before any launch.
     if (skinny_ && !xjoin && (skinny_force_ || g.i8)) {
@@ -1574,7 +1421,7 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
     static const bool f32out = getenv("G9_GEMM_OUT") && !strcmp(getenv("G9_GEMM_OUT"), "f32");
     static const bool notrans = getenv("G9_GEMM_NT") != nullptr;   // weights [N][K] (T, N GEMM) instead of [K][N] (N, N)
     if (f32out && nw > 1) throw std::runtime_error("gemm: G9_GEMM_OUT=f32 with a group");
-    if (g.i8) { count(phase_, false); run_i8(g, x, ldx, out, nt); return; }
+    if (g.i8) { run_i8(g, x, ldx, out, nt); return; }
     if (xjoin) throw std::runtime_error("gemm: a split input needs the int8 path");
     grow(xh_, (size_t) nt * K * 2, st_);
     if (!f32out) grow(oh_, (size_t) nt * N * 2, st_);

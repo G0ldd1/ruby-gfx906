@@ -42,6 +42,8 @@
 #include "gguf_file.h"
 #include "model.h"
 #include "gl_w4.h"
+#include "dgraph.h"
+#include <set>
 
 namespace g9 {
 
@@ -49,9 +51,16 @@ class Gemm;
 struct GlTsGroup;
 struct GlTsComm;
 
+enum class GlimmerKvMode { F16 = 0, F16_Q8 = 1, Q8_0 = 2 };
+GlimmerKvMode parse_glimmer_kv(const std::string & s);
+const char * glimmer_kv_name(GlimmerKvMode m);
+
+struct GlStepMeta { int p0, sbase; };
+
 struct GlimmerOptions {
     int n_ctx = 4096;
     int prefill_chunk = 512;   // tokens a prefill chunk (GEMM); G9_PCHUNK overrides
+    GlimmerKvMode kv = GlimmerKvMode::F16;   // KV cache format: f16, f16-q8_0, or q8_0 (G9_KV overrides when default)
 };
 
 bool glimmer_is_mat(const TensorInfo & t);   // the tensors Glimmer uploads as matrices (Weights::load is_mat)
@@ -74,7 +83,8 @@ public:
     int pchunk() const { return pm_; }
     hipStream_t stream() const { return st_; }
     bool tsplit() const { return comm_ != nullptr; }
-    int home_device() const { return dev_; }          // rank 0's card: the logits, taps and lm head live here
+    int home_device() const { return dev_; }
+    GlimmerKvMode kv_mode() const { return kv_; }          // rank 0's card: the logits, taps and lm head live here
     Gemm * gemm_ptr() { return gemm_.get(); }         // rank 0's prefill GEMM (on stream()); a drafter on this card may share it
 
     void reset();                     // empty sequence
@@ -168,17 +178,32 @@ private:
     int rank_ = 0, dev_ = 0;
 
     // KV: per layer K, V; SWA layers W_ rows from sbase_
+    GlimmerKvMode kv_ = GlimmerKvMode::F16;
+    bool k_q8_ = false, v_q8_ = false;
     std::vector<DevBuf> kc_, vc_;
     DevBuf slide_;                            // the shift's scratch
+    DevBuf kv_deq_k_, kv_deq_v_;              // prefill tile dequant scratch [BK][HD] fp16 when k_q8_ / v_q8_
     int W_ = 0, sbase_ = 0;
     int64_t kvrow_ = 0;                       // halves a KV row (n_head_kv * head_dim)
+    size_t k_rb_ = 0, v_rb_ = 0;              // bytes a KV row (K and V may differ in f16-q8_0)
 
     // pass buffers, T_ rows
     int T_ = 0;
     DevBuf xres_[2], xn_, t_, q8_, q_, k_, v_, g_, ao_, fg_, fu_, logits_, part_;
     int nchmax_ = 128;                        // split-K attention: chunks a token at most (G9_GL_NCH)
     int cur_ = 0;
-    float * pin_ = nullptr;                   // pinned input rows (T_ x n_embd)
+    float * pin_ = nullptr;                   // mapped coherent pinned input rows (T_ x n_embd)
+    float * pind_ = nullptr;                  // device alias of pin_ (HIP graph safe)
+    GlStepMeta * hmeta_ = nullptr;            // mapped coherent pinned step metadata (p0, sbase)
+    GlStepMeta * hmeta_d_ = nullptr;          // device alias of hmeta_
+    DevBuf dmeta_;                            // device step metadata populated by k_gl_take_in
+    const GlStepMeta * dmeta_active_ = nullptr;
+    int nch_swa_ov_ = 0, nch_glob_ov_ = 0;    // power-of-2 chunk overrides inside captured graphs
+    DGraphs dg_;
+    std::set<uint64_t> gwarmed_;
+    bool graph_en_ = true;
+    int gwarm_ = 1;
+    mutable bool after_graph_ = false;
     hipEvent_t pin_ev_ = nullptr;
     DevBuf as_, ap_, aq_, ao2_;               // prefill attention scratch
     DevBuf ml_, ao_acc_, tile_w_;             // K-tiled online softmax scratch

@@ -326,28 +326,6 @@ std::vector<int> InklingConfig::eval_block() const {
     return r;
 }
 
-int MuseConfig::n_swa_layers() const {
-    int n = 0;
-    for (bool b : is_swa) n += b;
-    return n;
-}
-
-int MuseConfig::n_full_layers() const {
-    return (int) is_swa.size() - n_swa_layers();
-}
-
-size_t MuseConfig::kv_bytes_per_token() const {
-    return (size_t) 2 * n_layer * kv_dim() * 2;   // K and V, f16, every block: the all-layer equivalent
-}
-
-size_t MuseConfig::kv_growing_bytes_per_token() const {
-    return (size_t) 2 * n_full_layers() * kv_dim() * 2;   // what actually grows with the prompt
-}
-
-size_t MuseConfig::ring_bytes() const {
-    return (size_t) 2 * n_swa_layers() * n_swa * kv_dim() * 2;   // one window per windowed block, fixed depth
-}
-
 // Nemotron-H metadata also covers files outside the Cascade runtime contract. Without a
 // hybrid_override_pattern key, the mixer of a block is decided by what its tensors are, then cross-checked against
 // the per-block head arrays, before any zero count is used.
@@ -552,148 +530,6 @@ static InklingConfig load_inkling(const GGUFFile & f) {
     return c;
 }
 
-// The pinned reference (llama.cpp v1.2.0 src/models/muse-glimmer.cpp:64,69-71,134-135,154-155) applies unweighted
-// embedding RMSNorm before the first residual and uses a constant epsilon for the two post-mixer norms, while the
-// ordinary epsilon comes from the file. Every shape below is checked against the tensor table, not inferred.
-static MuseConfig load_muse(const GGUFFile & f) {
-    MuseConfig c;
-    // Read as int64 and bound BEFORE any narrowing: a value that would fold into a plausible int32 dimension when cast
-    // must be rejected as what it is. The same applies to doubles, which are checked for float representability rather
-    // than trusted through a cast that can produce infinity.
-    auto i64 = [&](const char * key, int64_t def, int64_t lo, int64_t hi) {
-        const int64_t v = f.get_int(key, def);
-        need(v >= lo && v <= hi, std::string("muse-glimmer ") + key + " out of range: " + std::to_string(v));
-        return v;
-    };
-    auto num = [&](const char * key, int64_t def, int64_t lo, int64_t hi) { return (int) i64(key, def, lo, hi); };
-    auto dbl = [&](const char * key, double def) {
-        const double v = f.get_f(key, def);
-        need(std::isfinite(v) && v >= -6.6e37 && v <= 6.6e37,
-             std::string("muse-glimmer ") + key + " is not a finite number representable as float");
-        return v;
-    };
-    // Constrain the value the runtime keeps, not only the number in the file. A double can satisfy its own bound and
-    // still convert to a float that means something else: 1e-50 is above zero and is 0.0f (an epsilon of nothing, a
-    // softcap that becomes the "no cap" sentinel, a scale that zeroes every logit), and 1 + 1e-10 is above one and is
-    // exactly 1.0f, which leaves every rotary frequency identical.
-    auto f32 = [&](const char * key, double v) {
-        const float cv = (float) v;
-        need(std::isfinite(cv), std::string("muse-glimmer ") + key + " is not finite as float");
-        need(v == 0.0 || cv != 0.0f, std::string("muse-glimmer ") + key + " underflows to zero as float");
-        return cv;
-    };
-    auto rope32 = [&](const char * key, double v) {
-        const float cv = f32(key, v);
-        need(cv != 1.0f, std::string("muse-glimmer ") + key + " rounds to exactly 1.0 as float, which leaves no rotation");
-        return cv;
-    };
-
-    const int64_t nlay = i64(".block_count", 0, 1, 4096);   // the same bound count_blocks applies; it comes before any array expansion
-    c.n_layer = count_blocks(f);
-    need(c.n_layer > 0, "muse-glimmer: no blocks in the tensor table");
-    need(nlay == c.n_layer, "muse-glimmer block_count != stored blocks");
-    c.n_embd = num(".embedding_length", 0, 1, 1 << 20);
-    c.n_ff = num(".feed_forward_length", 0, 1, 1 << 23);
-    c.n_ctx_train = num(".context_length", 0, 8, 1 << 30);
-    c.head_dim = num(".attention.key_length", 0, 1, 1 << 15);
-    need(c.head_dim == num(".attention.value_length", 0, 1, 1 << 15), "muse-glimmer key_length != value_length");
-
-    const auto nh = block_ints(f, ".attention.head_count", c.n_layer, "attention.head_count", 1, 4096);
-    const auto nkv = block_ints(f, ".attention.head_count_kv", c.n_layer, "attention.head_count_kv", 1, 4096);
-    for (int b = 1; b < c.n_layer; ++b) {
-        need(nh[b] == nh[0], "muse-glimmer attention.head_count differs between blocks");
-        need(nkv[b] == nkv[0], "muse-glimmer attention.head_count_kv differs between blocks");
-    }
-    c.n_head = nh[0];
-    c.n_head_kv = nkv[0];
-    // Integer relations and ranges, before any narrowing or multiplying.
-    need(c.n_head % c.n_head_kv == 0, "muse-glimmer head_count is not a multiple of head_count_kv (grouped-query attention)");
-    need(c.head_dim % 2 == 0, "muse-glimmer attention.key_length must be even (RoPE rotates pairs)");
-    need(c.n_embd <= (1 << 20) && c.n_ff <= (1 << 23) && c.n_layer <= 4096, "muse-glimmer embd / ff / block count out of range");
-    need((int64_t) c.n_head * c.head_dim <= (1 << 26), "muse-glimmer head_count x key_length out of range");
-    need(c.kv_dim() <= c.q_dim() && c.q_dim() <= c.n_embd, "muse-glimmer head counts vs embedding length");
-
-    // The bring-up quant publishes no vocab_size key, so the token table decides the vocabulary; when the key is there
-    // it has to agree with that table, and both embedding tables have to carry that many rows.
-    const int64_t ntok = f.arr_len("tokenizer.ggml.tokens");
-    need(ntok > 0, "muse-glimmer: tokenizer.ggml.tokens is absent or not a string array, so the vocabulary cannot be derived");
-    need(ntok <= (1 << 26), "muse-glimmer token table too large");
-    c.n_vocab = num(".vocab_size", ntok, 1, 1 << 26);
-    need(c.n_vocab == ntok, "muse-glimmer vocab_size != tokenizer.ggml.tokens length");
-    auto two_d = [&](const std::string & n, uint64_t in_w, uint64_t out_w) {
-        const TensorInfo & t = f.at(n);
-        need(t.ne[0] == in_w && t.ne[1] == out_w, n + " shape vs the published dimensions");
-        need(t.ne[2] == 1 && t.ne[3] == 1, n + " has extra non-singleton dimensions");
-    };
-    auto one_d = [&](const std::string & n, uint64_t w) {
-        const TensorInfo & t = f.at(n);
-        need(t.ne[0] == w && t.ne[1] == 1 && t.ne[2] == 1 && t.ne[3] == 1, n + " must be one vector of the published width");
-    };
-    two_d("token_embd.weight", c.n_embd, c.n_vocab);
-    const TensorInfo * out = f.find("output.weight");
-    need(out != nullptr, "muse-glimmer: no output.weight (this arch publishes an untied output)");
-    c.untied_output = true;
-    two_d("output.weight", c.n_embd, c.n_vocab);
-    one_d("output_norm.weight", c.n_embd);
-
-    // The pattern. The reference reads one flag per block and stops: llama-model.cpp:4325-4332 returns on the array
-    // path, and its array reader copies only the values a file supplies, so a short array is never tiled. Only a
-    // non-array key takes the scalar interval of llama-hparams.cpp:8-22, and muse-glimmer.cpp:13 calls it with the
-    // default dense_first = false (llama-hparams.h:483), where a block is windowed when b % iv < iv - 1. For the
-    // default interval of 4 that puts the full blocks at 3, 7, ..., 51, which is the shape the shipped arrays carry.
-    c.n_swa = num(".attention.sliding_window", 0, 1, 1 << 30);
-    const char * pk = ".attention.sliding_window_pattern";
-    if (f.is_array(pk)) {
-        const auto pat = f.get_int_arr(pk);
-        need(pat.size() == (size_t) c.n_layer, "muse-glimmer attention.sliding_window_pattern must hold one flag per block");
-        for (size_t i = 0; i < pat.size(); ++i) c.is_swa.push_back(pat[i] != 0);
-    } else {
-        const int64_t iv = i64(pk, 4, 0, c.n_layer);
-        for (int b = 0; b < c.n_layer; ++b) c.is_swa.push_back(iv == 0 || b % iv < iv - 1);
-    }
-    need(c.n_swa_layers() > 0 && c.n_full_layers() > 0, "muse-glimmer: the pattern makes every block the same kind");
-
-    const double eps = dbl(".attention.layer_norm_rms_epsilon", 0.0);
-    need(eps > 0.0 && eps < 1.0, "muse-glimmer attention.layer_norm_rms_epsilon must be a number in (0, 1)");
-    c.eps = f32(".attention.layer_norm_rms_epsilon", eps);
-    c.post_eps = 1e-8f;   // fixed by the reference (muse-glimmer.cpp:64,134,154); a key of a file's own is not honoured
-    const double ls = dbl(".logit_scale", 0.0);
-    need(ls > 0.0, "muse-glimmer logit_scale must be a positive number");
-    c.logit_scale = f32(".logit_scale", ls);
-    const double sc = dbl(".final_logit_softcapping", 0.0);
-    need(sc >= 0.0, "muse-glimmer final_logit_softcapping must be a non-negative number");
-    c.softcap = f32(".final_logit_softcapping", sc);   // 0: no cap, and nothing may divide by it
-    const double rb = dbl(".rope.freq_base", 1e4);
-    need(rb > 1.0, "muse-glimmer rope.freq_base must be a number above 1");
-    c.rope_base = rope32(".rope.freq_base", rb);
-    const double rbs = dbl(".rope.freq_base_swa", rb);   // llama-arch.cpp LLM_KV_ROPE_FREQ_BASE_SWA
-    need(rbs > 1.0, "muse-glimmer rope.freq_base_swa must be a number above 1");
-    c.rope_base_swa = rope32(".rope.freq_base_swa", rbs);
-    // the reference defaults the rotary width to the head width; bound it there before any cast or narrowing
-    const int rot = num(".rope.dimension_count", c.head_dim, 1, c.head_dim);
-    need(rot % 2 == 0, "muse-glimmer rope.dimension_count must be an even width no larger than the head width");
-    c.rope_dims = rot;
-    need(num(".rope.dimension_count_swa", rot, 1, c.head_dim) == rot,
-         "muse-glimmer rope.dimension_count_swa differing from rope.dimension_count is not supported");
-
-    for (int b = 0; b < c.n_layer; ++b) {
-        const std::string p = "blk." + std::to_string(b) + ".";
-        two_d(p + "attn_q.weight", c.n_embd, c.q_dim());
-        two_d(p + "attn_k.weight", c.n_embd, c.kv_dim());
-        two_d(p + "attn_v.weight", c.n_embd, c.kv_dim());
-        two_d(p + "attn_gate.weight", c.n_embd, c.q_dim());
-        two_d(p + "attn_output.weight", c.q_dim(), c.n_embd);
-        two_d(p + "ffn_up.weight", c.n_embd, c.n_ff);
-        two_d(p + "ffn_gate.weight", c.n_embd, c.n_ff);
-        two_d(p + "ffn_down.weight", c.n_ff, c.n_embd);
-        one_d(p + "attn_q_norm.weight", c.head_dim);
-        one_d(p + "attn_k_norm.weight", c.head_dim);
-        for (const char * n : {"attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"})
-            one_d(p + n + ".weight", c.n_embd);
-    }
-    return c;
-}
-
 static FlintConfig load_flint(const GGUFFile & f) {
     FlintConfig c;
     c.n_layer = (int) f.get_int(".block_count");
@@ -823,7 +659,6 @@ ModelConfig load_config(const GGUFFile & f) {
     } else if (f.arch() == "muse-glimmer") {
         m.arch = Arch::GLIMMER;
         m.glim = load_glimmer(f);
-        m.muse = load_muse(f);
     } else {
         throw std::runtime_error("config: unsupported architecture " + f.arch() +
                                  (f.arch() == "qwen3" ? " for chat (an embedding or reranker model? give it to --embed / --rerank)" : ""));

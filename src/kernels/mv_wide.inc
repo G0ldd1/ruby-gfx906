@@ -100,16 +100,20 @@ static bool mv_wide8(const DevMat & W, int64_t m, const block_q8_1 * y, int64_t 
     if (L.row) {
         if ((L.K / 32 + 255) / 256 != 1) return false;   // one chunk a lane: NT columns of activations in registers
 #define C(T) case T: return row_launch<T, NT>(W.mat(m), y, out, (int) L.K, (int) L.N, L.row_bytes, ys, os, s);
+        switch (r4_ptype(L)) {
+            C(G9_R4X) C(G9_R4S)
+            default: break;
+        }
         if constexpr (NT == 5 || NT == 8) switch (r4_ptype(L)) {
-            C(G9_R4X) C(G9_R4S) C(GGML_TYPE_IQ4_XS) C(GGML_TYPE_IQ2_XXS)
+            C(GGML_TYPE_IQ4_XS) C(GGML_TYPE_IQ2_XXS)
             default: break;
         }
         if constexpr (NT == 5 || NT == 6) switch (r4_ptype(L)) {
-            C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K)
+            C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_IQ2_S)
             default: break;
         }
         if constexpr (NT == 5) switch (r4_ptype(L)) {
-            C(GGML_TYPE_Q3_K) C(GGML_TYPE_IQ1_S) C(GGML_TYPE_Q2_K)
+            C(GGML_TYPE_Q3_K) C(GGML_TYPE_IQ1_S) C(GGML_TYPE_Q2_K) C(GGML_TYPE_IQ2_XS)
             default: break;
         }
 #undef C
