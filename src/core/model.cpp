@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
+#include <sys/mman.h>
 
 namespace g9 {
 
@@ -106,6 +107,12 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         }
         uint8_t * d = arena_.as<uint8_t>() + it.off;
         G9_CK(hipMemcpy(d, h, it.bytes, hipMemcpyHostToDevice));
+        if (it.t->name != "token_embd.weight" && it.t->name != "per_layer_token_embd.weight" && it.t->nbytes >= 65536) {
+            const uintptr_t a = (uintptr_t) f.data(*it.t);
+            const uintptr_t a0 = (a + 4095u) & ~(uintptr_t) 4095u;
+            const uintptr_t a1 = (a + it.t->nbytes) & ~(uintptr_t) 4095u;
+            if (a1 > a0) (void) madvise((void *) a0, a1 - a0, MADV_DONTNEED);
+        }
         if (it.mat) mats_[t.name] = DevMat{it.L, d};
         else vecs_[t.name] = (const float *) d;
     }

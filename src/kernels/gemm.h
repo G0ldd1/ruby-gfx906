@@ -65,10 +65,10 @@ public:
     static bool int8_path(const DevMat & W);
     void low_rank(const LowRankMul & m, const float * x, int nt);   // a prefill chunk: fp32 GEMMs
     void set_stream(hipStream_t s);   // the old one must be idle
-    // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over an f16 KV cache (key row stride
-    // n_head_kv * hd halves): ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
+    // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over a KV cache (kv_type: 0 f16, 1 q8_0):
+    // ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
     void attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
-              int n_head, int n_head_kv, int hd, float scale);
+              int n_head, int n_head_kv, int hd, float scale, int kv_type = 0);
     double dq_ms = 0, mm_ms = 0;   // G9_GEMM_PROF=1: per-phase times (synchronising; turns the overlap off)
 private:
     struct Grp {
@@ -88,7 +88,7 @@ private:
     hipStream_t st_, sdq_ = nullptr;
     void * h_ = nullptr;           // rocblas_handle
     DevBuf xh_, oh_;               // fp16 activation / output scratch
-    DevBuf aq_, as_, ap_, ao_;
+    DevBuf aq_, as_, ap_, ao_, ak_, av_;
     DevBuf part_;                  // int8 path: split-K partials [ks][T][N] (k_mmq)
     DevBuf qx_;                    // int8 path: activations (int8, scales, 16-sums)     // attention: q fp16, scores fp32, probabilities fp16, output fp32
     DevBuf lra_, lrb_, lry_;       // low_rank: A and B in fp32, A x

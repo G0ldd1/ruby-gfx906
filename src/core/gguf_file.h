@@ -78,6 +78,7 @@ public:
     bool replaced() const { return !own_.empty(); }
     std::map<std::string, std::vector<LowRank>> low_rank;   // per matrix, in adapter order
     bool stacked_adapters = false;   // runtime loaded through --lora/G9_LORA
+    const std::string & file_path(const TensorInfo & t) const { return t.file ? extra_[t.file - 1].path : path_; }
 
 private:
     std::string key_(const std::string & k) const;
@@ -91,6 +92,7 @@ private:
     int fd_ = -1;
     std::vector<TensorInfo> tensors_;
     struct Extra {   // a further file of a split model
+        std::string path;
         gguf_context * g = nullptr;
         ggml_context * meta = nullptr;
         const uint8_t * map = nullptr;

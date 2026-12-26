@@ -7,14 +7,17 @@ __global__ void __launch_bounds__(512) k_q4_r9_gu(const uint8_t * __restrict__ W
         size_t mat_bytes, size_t rg_bytes, const int * __restrict__ ids, const block_q8_1 * __restrict__ y,
         const uint8_t * __restrict__ Sg, const uint8_t * __restrict__ Su, size_t srg_bytes,
         block_q8_1 * __restrict__ hq, block_q8_1 * __restrict__ shq) {
-    static_assert(TG == GGML_TYPE_Q4_K || TG == GGML_TYPE_Q5_K || TG == GGML_TYPE_Q6_K, "R9 routed type");
+    static_assert(TG == GGML_TYPE_Q4_K || TG == GGML_TYPE_Q5_K || TG == GGML_TYPE_Q6_K ||
+                  TG == GGML_TYPE_IQ4_XS || TG == GGML_TYPE_Q3_K || TG == GGML_TYPE_Q2_K, "R9 routed type");
     constexpr int NB = Q4_E / 32, W = Q4K<TG>::W, G = Q4K<TG>::G;
+    constexpr bool need_sum = TG != GGML_TYPE_IQ4_XS;
+    constexpr bool sum16 = TG == GGML_TYPE_Q6_K || TG == GGML_TYPE_Q3_K || TG == GGML_TYPE_Q2_K;
     const int t = blockIdx.x, rank = (int) blockIdx.y - 1, r = blockIdx.z;
     const bool shared = rank < 0;
     const int z = shared ? t : t * 8 + rank;
     const int e = shared ? 0 : ids[z];
     const int tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid / 64), lane = tid % 64;
-    __shared__ int yi[NB * 9], sums[NB * G];
+    __shared__ int yi[NB * 9], sums[need_sum ? (sum16 ? NB * 2 : NB) : 1];
     __shared__ float rg[8][64], ru[8][64];
 
     // Eight lanes per q8_1 block. Build the integer corrections directly
@@ -24,15 +27,17 @@ __global__ void __launch_bounds__(512) k_q4_r9_gu(const uint8_t * __restrict__ W
     const int q = src[i];
     yi[i] = q;
     if (tid < NB) yi[9 * tid] = src[9 * tid];
-    if (!shared) {
-        int s = __builtin_amdgcn_sdot4(0x01010101, q, 0, false);
-        s += q4_dppi<0xB1>(s);
-        s += q4_dppi<0x4E>(s);
-        if constexpr (TG == GGML_TYPE_Q6_K) {
-            if ((j & 3) == 0) sums[tid / 4] = s;   // two signed sums of 16
-        } else {
-            s += __shfl_xor(s, 4, 64);
-            if (j == 0) sums[b] = s;                // one signed sum of 32
+    if constexpr (need_sum) {
+        if (!shared) {
+            int s = __builtin_amdgcn_sdot4(0x01010101, q, 0, false);
+            s += q4_dppi<0xB1>(s);
+            s += q4_dppi<0x4E>(s);
+            if constexpr (sum16) {
+                if ((j & 3) == 0) sums[tid / 4] = s;   // two signed sums of 16
+            } else {
+                s += __shfl_xor(s, 4, 64);
+                if (j == 0) sums[b] = s;                // one signed sum of 32
+            }
         }
     }
     __syncthreads();
@@ -50,8 +55,8 @@ __global__ void __launch_bounds__(512) k_q4_r9_gu(const uint8_t * __restrict__ W
             q4_r3_load<17>(Su + off, lane, w);
             q8v4_dot(w, yi + sb * 18, au);
         }
-    } else if constexpr (TG == GGML_TYPE_Q6_K) {
-        // Four 512-value superblocks. Waves 0..3 take gate, 4..7 take up.
+    } else if constexpr (G == 2) {
+        // Four 512-value superblocks (Q6_K / Q3_K). Waves 0..3 take gate, 4..7 take up.
         // Map up back to slots 0..3 and write +0 to slots 4..7 of both.
         const int sb = wave & 3;
         const size_t off = (size_t) e * mat_bytes + (size_t) r * rg_bytes + (size_t) sb * W * 256;
@@ -66,9 +71,9 @@ __global__ void __launch_bounds__(512) k_q4_r9_gu(const uint8_t * __restrict__ W
         const size_t off = (size_t) e * mat_bytes + (size_t) r * rg_bytes + (size_t) wave * W * 256;
         uint32_t w[W];
         q4_r3_load<W>(Wg + off, lane, w);
-        ag += q4k_blk<TG, W, 0>(w, yi + wave * 8 * 9, sums + wave * 8);
+        kq_sbw<TG, W>(w, yi + wave * 8 * 9, sums + wave * 8, sums + wave * 16, ag);
         q4_r3_load<W>(Wu + off, lane, w);
-        au += q4k_blk<TG, W, 0>(w, yi + wave * 8 * 9, sums + wave * 8);
+        kq_sbw<TG, W>(w, yi + wave * 8 * 9, sums + wave * 8, sums + wave * 16, au);
     }
     rg[wave][lane] = ag;
     ru[up_wave][lane] = au;
@@ -86,8 +91,11 @@ static void q4_r9_gu(int nt, const DevMat & Wg, const DevMat & Wu, const int * i
         const DevMat & Sg, const DevMat & Su, block_q8_1 * hq, block_q8_1 * shq, hipStream_t st) {
     static const int logged = fprintf(stderr, "qwen4: G9_R9_VER=1 active (tile-major gate/up, first nt=%d)\n", nt);
     (void) logged;
-    auto * gu = Wg.L.type == GGML_TYPE_Q4_K ? k_q4_r9_gu<GGML_TYPE_Q4_K> :
-                Wg.L.type == GGML_TYPE_Q5_K ? k_q4_r9_gu<GGML_TYPE_Q5_K> : k_q4_r9_gu<GGML_TYPE_Q6_K>;
+    auto * gu = Wg.L.type == GGML_TYPE_IQ4_XS ? k_q4_r9_gu<GGML_TYPE_IQ4_XS> :
+                Wg.L.type == GGML_TYPE_Q4_K   ? k_q4_r9_gu<GGML_TYPE_Q4_K> :
+                Wg.L.type == GGML_TYPE_Q5_K   ? k_q4_r9_gu<GGML_TYPE_Q5_K> :
+                Wg.L.type == GGML_TYPE_Q3_K   ? k_q4_r9_gu<GGML_TYPE_Q3_K> :
+                Wg.L.type == GGML_TYPE_Q2_K   ? k_q4_r9_gu<GGML_TYPE_Q2_K> : k_q4_r9_gu<GGML_TYPE_Q6_K>;
     gu<<<dim3(nt, 9, 512 / 64), 512, 0, st>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, y,
                                                Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, hq, shq);
 }
