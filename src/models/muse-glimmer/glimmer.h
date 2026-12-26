@@ -202,7 +202,7 @@ private:
     const float * pass(const float * rows, int nt, int lm, float * host, bool mvp = false);
     void pass_multi(const MultiSeg * segs, int nseg, int nt);
     // every Q4_K product of a pass on k_gl_w4 at any width: a matvec pass's row has decode()'s bits
-    bool mv_exact() const { return all_w4_ && w4min_ == 1 && vgemm_ == 0; }
+    bool mv_exact() const { return batch_layout_ok_ && w4min_ == 1 && vgemm_ == 0; }
     const float * pass_head(int nt, int lm, float * host);
     const float * prefill_any(const int32_t * toks, const float * rows, int n, float * all_logits);
     void upload_rows(const float * rows, int nt);
@@ -231,7 +231,7 @@ private:
     void * blas_ = nullptr;                   // rocblas_handle (prefill attention)
     int n_past_ = 0, last_n_ = 0, pm_ = 512, pf_min_ = 25;
     int nb_ = NMAX;                           // rows a matvec pass at most (NMAX .. BMAX)
-    bool all_w4_ = false;                     // every layer matrix passes gl_w4_ok
+    bool batch_layout_ok_ = false;                     // eligible layer layout for multi-sequence decode
     // tensor split: rank 0 owns ts_ (the comm, rank 1's object, its worker); comm_ is set on both
     std::unique_ptr<GlTsGroup> ts_;
     GlTsComm * comm_ = nullptr;

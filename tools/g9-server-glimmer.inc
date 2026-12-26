@@ -221,7 +221,7 @@ public:
                 bth_ = std::thread([this] { batch_loop(); });
                 fprintf(stderr, "g9-server: Muse Glimmer: batched decode: the slots that write share each pass, up to %d columns (G9_GL_BATCH=0: turns)\n", m_->multi_max());
             } else
-                fprintf(stderr, "g9-server: Muse Glimmer: no batched decode: G9_GL_W4 is not 1, so a pass's width would change a reply; the slots take turns\n");
+                fprintf(stderr, "g9-server: Muse Glimmer: no batched decode: matrix layout or W4/verify settings do not guarantee identical replies across widths; the slots take turns\n");
         }
     }
     // G9_WARMUP (default 1): a dummy prompt of a chunk + 40 tokens, a verify pass and (DFlash-2) one draft, then reset. In slot 0

@@ -806,11 +806,27 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     GL_RB(rocblas_set_atomics_mode(h, rocblas_atomics_not_allowed));   // the same bits every run (and on both cards)
     blas_ = h;
     tap_of_.assign(c.n_layer, -1);
-    all_w4_ = true;
-    for (int il = lo_; il < hi_; ++il)
-        for (const char * n : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight", "attn_output.weight", "ffn_gate.weight",
-                               "ffn_up.weight", "ffn_down.weight"})
-            all_w4_ = all_w4_ && gl_w4_ok(M(il, n));
+    // Glimmer 30B Q4_K_M uses Q8_0 for every attention matrix. Those go to
+    // mv_q8 at every width. Never substitute this path for split or unknown layouts.
+    bool mixed = env_int("G9_GL_BATCH_Q8_ATTN", 0) == 1 && !comm_ && !part_ly_ &&
+                 E == 6656 && F == 19968 && Hq == 32 && Hkv == 2 && c.n_layer == 52 &&
+                 lm_ && lm_->L.type == GGML_TYPE_Q8_0;
+    bool w4 = true;
+    for (int il = lo_; il < hi_; ++il) {
+        for (const char * n : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight", "attn_output.weight"}) {
+            const auto & mat = M(il, n);
+            w4 = w4 && gl_w4_ok(mat);
+            mixed = mixed && mat.L.type == GGML_TYPE_Q8_0 && mat.L.n_mat == 1 && !mat.L.row;
+        }
+        for (const char * n : {"ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"}) {
+            const bool ok = gl_w4_ok(M(il, n));
+            w4 = w4 && ok;
+            mixed = mixed && ok;
+        }
+    }
+    batch_layout_ok_ = w4 || mixed;
+    if (mixed && mv_exact())
+        fprintf(stderr, "g9: glimmer: Q8_0 attention / Q4_K FFN batch layout enabled\n");
     G9_CK(hipStreamSynchronize(st_));
     if (ts_) {
         std::exception_ptr e = ts_->worker->wait();

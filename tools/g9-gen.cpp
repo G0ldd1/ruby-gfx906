@@ -184,7 +184,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
             // layouts (even, uneven and reversed, wide, one sequence alone, after a partial commit).
             const int S = m.n_slots(), K = std::max(2, std::min(16, n_gen));
             if ((int) toks.size() < 4 * S + 2) { fprintf(stderr, "g9-gen: --check-multi needs a prompt of %d+ tokens\n", 4 * S + 2); return 1; }
-            if (!m.multi_exact()) fprintf(stderr, "check-multi: note: G9_GL_W4 is not 1, so narrow and wide passes use different matvecs: differences are expected\n");
+            if (!m.multi_exact()) fprintf(stderr, "check-multi: note: layout or W4/verify settings may change matvecs across widths: differences are expected\n");
             std::vector<int> base(S);
             std::vector<std::vector<int32_t>> seq(S);
             std::vector<std::vector<std::vector<float>>> dl(S);
