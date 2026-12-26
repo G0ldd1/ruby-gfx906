@@ -72,6 +72,23 @@ static int gl_lookup_n() {
 //     8 .. 64 offers go to DFlash-2 (doubling while the weak passes go on, reset by a good one); a reply starts afresh
 //   - past those, LookupCtl's rate test: both are timed (tokens a ms, the pass's draft + verify) by match length, the faster
 //     one goes, the other every 16th offer (kept for the process, as Qwen4's lookup vs MTP)
+// Prefer the stripped match when it goes at least as far as the plain prompt match.
+template<class History>
+static int gl_lookup(const History & h, int nh, const std::vector<int32_t> * alt, int32_t * drafts, int nmax, int & count) {
+    int len = LookupCtl::find(h, nh, drafts, nmax, count);
+    if (alt && !alt->empty()) {
+        int32_t stripped[Glimmer::NMAX];
+        int n = 0;
+        const int match = LookupCtl::find_in(*alt, h, nh, stripped, nmax, n);
+        if (match > 0 && match >= len) {
+            len = match;
+            count = n;
+            std::copy(stripped, stripped + n, drafts);
+        }
+    }
+    return len;
+}
+
 struct GlLookGate {
     bool on = true;
     int min_len = 8, poor = std::max(2, gl_lookup_n() / 4), cool = 0, streak = 0;
@@ -243,6 +260,12 @@ public:
     int n_slots() const override { return (int) S_.size(); }
     int n_embd() const override { return mc_.glim.n_embd; }
     bool has_drafter() const { return dft_ != nullptr; }
+    void native_slots(g9native::Slots & slots) const override {
+        for (const auto & slot : S_) {
+            if (slots.full()) break;
+            slots.add(slot->live.processing.load(std::memory_order_relaxed));
+        }
+    }
     json slots_json(int id_offset = 0) const override {
         json out = json::array();
         for (int s = 0; s < (int) S_.size(); ++s) {
@@ -409,7 +432,7 @@ public:
             std::vector<float> kv(tkK > 1 ? (size_t) Glimmer::NMAX * tkK : 0);
             std::vector<int32_t> in(Glimmer::NMAX), ids(Glimmer::NMAX);
             int32_t d[Glimmer::NMAX], lkd[Glimmer::NMAX];
-            static const int lk_n = std::max(1, std::min(Glimmer::NMAX - 1, getenv("G9_GL_LOOKUP_N") ? atoi(getenv("G9_GL_LOOKUP_N")) : Glimmer::NMAX - 1));
+            const int lk_n = gl_lookup_n();
 
             // T[a .. e) into the state, committed, in chunks, each chunk a turn of its own (the other slots' requests go between
             // them); a chunk with image rows goes in as embedding rows. The prompt's last chunk keeps its turn: its logits give the
@@ -591,13 +614,7 @@ public:
                     const int nh = (int) S.cur.size() + 1, nmax = std::min(room, lk_n);
                     auto h = [&](int i) { return i < nh - 1 ? S.cur[i] : pend; };
                     int c = 0;
-                    int len = LookupCtl::find(h, nh, d, nmax, c);
-                    if (!alt.empty()) {   // the lines without their numbers: a match as long goes on past the line's end
-                        int32_t d2[Glimmer::NMAX];
-                        int c2 = 0;
-                        const int l2 = LookupCtl::find_in(alt, h, nh, d2, nmax, c2);
-                        if (l2 > 0 && l2 >= len) { len = l2; c = c2; std::copy(d2, d2 + c2, d); }
-                    }
+                    const int len = gl_lookup(h, nh, &alt, d, nmax, c);
                     if (len > 0 && c > 0) {
                         lk_len = len;
                         if (!dfl_ok || gate.take(len)) { nd = c; src = 1; }
@@ -868,7 +885,7 @@ private:
     void batch_pass(std::vector<Dec *> & A) {
         Glimmer & m = *m_;
         static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
-        static const int lk_n = std::max(1, std::min(Glimmer::NMAX - 1, getenv("G9_GL_LOOKUP_N") ? atoi(getenv("G9_GL_LOOKUP_N")) : Glimmer::NMAX - 1));
+        const int lk_n = gl_lookup_n();
         {
             std::lock_guard<std::mutex> lk(bm_);
             for (Dec * d : dec_) {
@@ -905,8 +922,7 @@ private:
                 const int nh = (int) S.cur.size() + 1;
                 auto h = [&](int k) { return k < nh - 1 ? S.cur[(size_t) k] : D.pend; };
                 int c = 0;
-                int len = LookupCtl::find(h, nh, d, std::min(room, lk_n), c);
-                if (len == 0 && D.alt && !D.alt->empty()) len = LookupCtl::find_in(*D.alt, h, nh, d, std::min(room, lk_n), c);
+                const int len = gl_lookup(h, nh, D.alt, d, std::min(room, lk_n), c);
                 if (len > 0 && c > 0) {
                     p.lk_len = len;
                     if (!p.dfl_ok || S.gate.take(len)) { nd = c; p.src = 1; }
