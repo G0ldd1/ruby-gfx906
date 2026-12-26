@@ -328,6 +328,11 @@ inline json anthropic_to_oai(json b, bool need_max_tokens = true) {
     }
     for (const char * k : {"temperature", "top_p", "top_k"})
         if (b.contains(k)) { if (!b.at(k).is_number()) throw bad_request(std::string(k) + " must be a number"); o[k] = b.at(k); }
+    // not an Anthropic field: the same sampler seed as the other two APIs (null: none)
+    if (b.contains("seed") && !b.at("seed").is_null()) {
+        if (!b.at("seed").is_number()) throw bad_request("seed must be a number");
+        o["seed"] = b.at("seed");
+    }
     if (b.contains("stream")) o["stream"] = b.at("stream").get<bool>();
     // output_config.effort (Claude Code, llama-swap's -xhigh / -low / -off presets), else a top-level reasoning_effort:
     // passed on as reasoning_effort, which /v1/chat/completions maps to the template (off / none: thinking off).

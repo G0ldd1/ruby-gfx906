@@ -181,6 +181,9 @@ int main() {
         CHECK(o["enable_thinking"] == false, "anth.thinking disabled");
     }
     CHECK(throws([] { g9api::anthropic_to_oai(json::parse(R"({"messages":[{"role":"user","content":"x"}]})")); }), "anth.max_tokens required");
+    { json o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[],"seed":7})")); CHECK(o.contains("seed") && o["seed"] == 7, "anth.seed passed on"); }
+    { json o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[],"seed":null})")); CHECK(!o.contains("seed"), "anth.seed null ignored"); }
+    CHECK(throws([] { g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[],"seed":"7"})")); }), "anth.seed not a number refused");
     CHECK(!throws([] { g9api::anthropic_to_oai(json::parse(R"({"messages":[{"role":"user","content":"x"}]})"), false); }), "anth.count_tokens needs no max_tokens");
     { json o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"system","content":"x"},{"role":"user","content":"y"}]})")); CHECK(o["messages"][0]["role"] == "system" && o["messages"][0]["content"] == "x", "anth.system role in messages accepted"); }
     CHECK(throws([] { g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"http://x"}}]}]})")); }), "anth.image url refused");
