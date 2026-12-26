@@ -76,6 +76,8 @@ public:
     size_t count() const { return items_.size(); }
     // the length restore_longest(tokens, s) would restore, without restoring (0: none)
     size_t longest(const std::vector<int32_t> & tokens) const;
+    // the bytes of a checkpoint of another store with the same regions (its each_prefix_of's) into this store's regions
+    void load_bytes(const void * src, bool host, hipStream_t s) { copy_in(src, host ? hipMemcpyHostToDevice : hipMemcpyDeviceToDevice, s); sync_all(s); }
     // chat resume: every checkpoint with an empty ident whose prefix is a prefix of `tokens`, longer than min_len and at
     // most max_len: f(length, its bytes (bytes_per_checkpoint(), the regions in order), bytes on the host)
     void each_prefix_of(const std::vector<int32_t> & tokens, size_t min_len, size_t max_len,
