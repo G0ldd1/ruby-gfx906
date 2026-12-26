@@ -958,6 +958,9 @@ private:
         }
         feed(N - 1, N);
         S.cur = T;
+        // A new request may replace an interior span while retaining all three sampled tokens.
+        if (S.sfx.indexed) S.sfx.reset();
+        if (S.alt_sfx.indexed) S.alt_sfx.reset();
         S.mtp_n = mtp_d_ > 0 ? T.size() : 0;
         S.dirty = false;
         const float * row = m.logits_n(nl - 1);
