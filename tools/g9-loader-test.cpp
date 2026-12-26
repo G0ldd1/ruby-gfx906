@@ -299,7 +299,9 @@ int main(int argc, char ** argv) {
             const AdapterInfo in = apply_adapter(f, tmp("aq.gguf"));
             check(in.matrices == 2 && in.beside == 1 && in.grown == 0 && f.low_rank.size() == 1, "adapter: one matrix changed, one beside");
             check(f.at("blk.0.ffn_up.weight").type == GGML_TYPE_Q4_K && !f.at("blk.0.ffn_up.weight").own, "adapter: beside keeps the matrix");
-            const LowRank & l = f.low_rank.at("blk.0.ffn_up.weight");
+            const auto & terms = f.low_rank.at("blk.0.ffn_up.weight");
+            check(terms.size() == 1, "adapter: a single pair beside the matrix");
+            const LowRank & l = terms.at(0);
             const std::vector<float> A = f32(a, "blk.0.ffn_up.weight.lora_a"), B = f32(a, "blk.0.ffn_up.weight.lora_b");
             bool ok = l.K == 256 && l.N == 4 && l.r == 2 && l.s == 2.0f;
             for (int j = 0; ok && j < 2; ++j) {
