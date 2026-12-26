@@ -1043,30 +1043,30 @@ private:
         auto h = [&](int i) { return i < nh - 1 ? S.cur[i] : S.y; };
         static const bool use_sfx = getenv("G9_SUFFIX") && !strcmp(getenv("G9_SUFFIX"), "1");
         if (!use_sfx) {
-        if (!lookup_trail_on()) {   // 2.2.2's: a scan, and nothing kept of a copy that broke
-            const int len = LookupCtl::find(h, nh, out, nmax, c);
-            const std::vector<int32_t> & a = S.job->alt.tok;
-            if (a.empty() || len >= LookupCtl::CAP) return len;
+            if (!lookup_trail_on()) {   // 2.2.2's: a scan, and nothing kept of a copy that broke
+                const int len = LookupCtl::find(h, nh, out, nmax, c);
+                const std::vector<int32_t> & a = S.job->alt.tok;
+                if (a.empty() || len >= LookupCtl::CAP) return len;
+                int32_t o2[Qwen35::NMAX];
+                int c2 = 0;
+                const int l2 = LookupCtl::find_in(a, h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), c2);
+                if (l2 <= len) return len;
+                std::copy(o2, o2 + c2, out);
+                c = c2;
+                return l2;
+            }
+            S.ix.extend(S.cur);
+            if (m_->cfg().qwen4) return S.trail.offer(S.ix, S.job->alt, h, nh, out, nmax, c);
+            int at = -1;
+            const int len = LookupCtl::find_ix(S.ix, true, h, nh, out, nmax, c, at);
+            if (S.job->alt.tok.empty() || len >= LookupCtl::CAP) return len;
             int32_t o2[Qwen35::NMAX];
             int c2 = 0;
-            const int l2 = LookupCtl::find_in(a, h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), c2);
+            const int l2 = LookupCtl::find_ix(S.job->alt, false, h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), c2, at);
             if (l2 <= len) return len;
             std::copy(o2, o2 + c2, out);
             c = c2;
             return l2;
-        }
-        S.ix.extend(S.cur);
-        if (m_->cfg().qwen4) return S.trail.offer(S.ix, S.job->alt, h, nh, out, nmax, c);
-        int at = -1;
-        const int len = LookupCtl::find_ix(S.ix, true, h, nh, out, nmax, c, at);
-        if (S.job->alt.tok.empty() || len >= LookupCtl::CAP) return len;
-        int32_t o2[Qwen35::NMAX];
-        int c2 = 0;
-        const int l2 = LookupCtl::find_ix(S.job->alt, false, h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), c2, at);
-        if (l2 <= len) return len;
-        std::copy(o2, o2 + c2, out);
-        c = c2;
-        return l2;
         }
         static const int smin = getenv("G9_SUFFIX_MIN") ? std::max(3, atoi(getenv("G9_SUFFIX_MIN"))) : 4;
         const bool img_stop = lookup_img_stop();
@@ -1211,7 +1211,7 @@ private:
         // the copied drafts directly without running the MTP head; pairs wait in hb and feed_pairs catches the head up.
         static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
         static const bool lk_run_on = !getenv("G9_LOOKUP_RUN") || atoi(getenv("G9_LOOKUP_RUN")) != 0;
-        static const bool skip_mtp_on = !getenv("G9_SUFFIX_SKIP_MTP") || atoi(getenv("G9_SUFFIX_SKIP_MTP")) != 0;
+        static const bool skip_mtp_on = getenv("G9_SUFFIX") && !strcmp(getenv("G9_SUFFIX"), "1") && getenv("G9_SUFFIX_SKIP_MTP") && !strcmp(getenv("G9_SUFFIX_SKIP_MTP"), "1");
         const int nh = (int) S.cur.size() + 1;
         int lc = 0, pre_len = -1;
         SuffixIndex::Match sm{};

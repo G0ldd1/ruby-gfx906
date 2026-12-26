@@ -2827,7 +2827,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     }
     if (o.reader) st_ = stream_own_queue(0);
     else {
-        static const bool hi_prio = !getenv("G9_HIP_PRIO") || atoi(getenv("G9_HIP_PRIO")) != 0;
+        static const bool hi_prio = getenv("G9_HIP_PRIO") && !strcmp(getenv("G9_HIP_PRIO"), "1");
         int lo = 0, hi = 0;
         if (hi_prio && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess && hi != lo) {
             G9_CK(hipStreamCreateWithPriority(&st_, hipStreamNonBlocking, hi));
@@ -2966,10 +2966,10 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         if (pemb_t_ && (pemb_t_->ne[0] != c.ple_dim || !ggml_get_type_traits(pemb_t_->type)->to_float))
             throw std::runtime_error("qwen4: per_layer_token_embd row width / type");
         if (pemb_t_) check_ple_table(c, *pemb_t_, pf_ ? pf_->path() : f.path());   // every row the heads read is in it
-        if (pemb_t_ && o.share && o.share->ple_io_) {
+        if (pemb_t_ && !pemb_t_->own && o.share && o.share->ple_io_) {
             ple_io_ = o.share->ple_io_;
             ple_ctx_ = std::make_unique<PleDirect::IoCtx>(*ple_io_, 256);
-        } else if (pemb_t_ && PleDirect::requested()) {
+        } else if (pemb_t_ && !pemb_t_->own && PleDirect::requested()) {
             const GGUFFile & pff = pf_ ? *pf_ : f;
             ple_io_ = std::make_shared<PleDirect>(pff.file_path(*pemb_t_), pemb_t_->offset, pemb_t_->nbytes,
                                                   ggml_row_size(pemb_t_->type, c.ple_dim), pff.data(*pemb_t_));
@@ -3737,7 +3737,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         return;
     }
     static const bool apf_old = getenv("G9_ATTN_PF_OLD") != nullptr;
-    static const bool apf_q8 = !getenv("G9_ATTN_PF_Q8") || atoi(getenv("G9_ATTN_PF_Q8")) != 0;
+    static const bool apf_q8 = getenv("G9_ATTN_PF_Q8") && !strcmp(getenv("G9_ATTN_PF_Q8"), "1");
     if (nt > NMAX && gemm_ && (kv_type_ == KV_F16 || (apf_q8 && pbase + nt <= 4096)) && !attn_old_ && !apf_old) {   // prefill chunk: attention as GEMMs
         gemm_->attn(q_.as<float>(), kv_k_[il].p, kv_v_[il].p, kv_type_ == KV_TQ4 ? nullptr : gate_.as<float>(), ao_.as<float>(), nt, pbase, c.n_head, c.n_head_kv, hd,
                     c.attn_scale, kv_type_);
@@ -4212,7 +4212,7 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
         static const bool pre2 = !getenv("G9_GDN_PRE") || atoi(getenv("G9_GDN_PRE")) != 0;   // 0: a block a (head, token)
         // G9_GDN_PRE3=0: pre2 (pre3: the conv window slides over 8 tokens a block; Q8_0 + BF16/F32 alpha/beta)
         static const bool pre3 = !getenv("G9_GDN_PRE3") || atoi(getenv("G9_GDN_PRE3")) != 0;
-        static const bool pre3_bf = !getenv("G9_GDN_PRE3_BF") || atoi(getenv("G9_GDN_PRE3_BF")) != 0;
+        static const bool pre3_bf = getenv("G9_GDN_PRE3_BF") && !strcmp(getenv("G9_GDN_PRE3_BF"), "1");
         if (pre2 && pre3 && (fq8 || (pre3_bf && (fbf || ff32))) && E / 32 <= 64 && c.ssm_conv <= 8) {
             auto * k3 = ff32 ? k_gdn_pf_pre3<128, 8, 2> : fbf ? k_gdn_pf_pre3<128, 8, 1> : k_gdn_pf_pre3<128, 8, 0>;
             k3<<<dim3((nt + 7) / 8, 4), 256, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0),
@@ -5352,7 +5352,7 @@ void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, f
     const int n = nv > 0 && nv < c_.n_vocab ? nv : c_.n_vocab, nb = (n + 4095) / 4096, m = nb * K;
     if (m > 4096 * 4) throw std::runtime_error("qwen35: top-k pass 2 too large");
     float * cv = tkv_.as<float>(); int * ci = (int *) tki_.p;
-    static const bool fast_tk = !getenv("G9_TOPK_FAST") || atoi(getenv("G9_TOPK_FAST")) != 0;
+    static const bool fast_tk = getenv("G9_TOPK_FAST") && !strcmp(getenv("G9_TOPK_FAST"), "1");
     if (fast_tk && ((uintptr_t) src & 15) == 0 && (stride & 3) == 0 && (K <= 2 || (K <= 64 && m <= 4096))) {
         float * fv = cv + (size_t) nrows * m; int * fi = ci + (size_t) nrows * m;
         const bool direct = tk_mapped_ && host == tk_host_;

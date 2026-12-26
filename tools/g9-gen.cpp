@@ -947,7 +947,7 @@ int main(int argc, char ** argv) {
         ctl.init(mtp_d, mc.qwen.qwen4 && ms.spec, ms.vocab);
         ctl.toks(toks.begin(), toks.end()); ctl.tok(y);
         std::vector<int32_t> hs;   // prompt + output, the pending token last (the lookup's history)
-        const bool sfx_on = (!getenv("G9_SUFFIX") || atoi(getenv("G9_SUFFIX")) != 0) && ctl.ngk == 0 && mc.qwen.qwen4;
+        const bool sfx_on = (getenv("G9_SUFFIX") && !strcmp(getenv("G9_SUFFIX"), "1")) && ctl.ngk == 0 && mc.qwen.qwen4;
         const int sfx_min = getenv("G9_SUFFIX_MIN") ? std::max(3, atoi(getenv("G9_SUFFIX_MIN"))) : 4;
         SuffixIndex sfx;
         LookupCtl lkc;

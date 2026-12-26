@@ -135,7 +135,7 @@ int main() {
             err_dot = std::max(err_dot, (float) fabs(d0 - d1));
         }
         printf("PASS [2/4] FWHT-256 invertibility: block_err=%.2e wave64_err=%.2e dot_err=%.2e\n", err_b, err_w, err_dot);
-        if (err_b > 1e-4f || err_w > 1e-4f || err_dot > 1e-3f) { fprintf(stderr, "FAIL FWHT tolerance\n"); return 1; }
+        if (!std::isfinite(err_b + err_w + err_dot) || err_b > 1e-4f || err_w > 1e-4f || err_dot > 1e-3f) { fprintf(stderr, "FAIL FWHT tolerance\n"); return 1; }
     }
 
     // 3. TQ4 SQNR on outlier-heavy LLM KV vectors
@@ -160,7 +160,7 @@ int main() {
         }
         const double sqnr = 10.0 * log10(sig / mse);
         printf("PASS [3/4] TQ4 outlier SQNR = %.2f dB (expect >= 19.5 dB)\n", sqnr);
-        if (sqnr < 19.5) { fprintf(stderr, "FAIL TQ4 SQNR too low\n"); return 1; }
+        if (!std::isfinite(sqnr) || sqnr < 19.5) { fprintf(stderr, "FAIL TQ4 SQNR too low\n"); return 1; }
     }
 
     // 4. End-to-end QSA read pipeline (k_qs_q2q8 + k_qs_e2_tq4 + k_qs_w + k_qs_v2_tq4) vs FP32 exact reference
@@ -254,7 +254,7 @@ int main() {
             const double rel_l2 = sqrt(num / den);
             printf("PASS [4/4] QSA TQ4 pipeline (dot4=%d) vs FP32 exact: rel_l2 = %.4f (SQNR = %.2f dB)\n",
                    dot4, rel_l2, -20.0 * log10(rel_l2));
-            if (rel_l2 > 0.15) { fprintf(stderr, "FAIL QSA TQ4 rel_l2 too high\n"); return 1; }
+            if (!std::isfinite(rel_l2) || rel_l2 > 0.15) { fprintf(stderr, "FAIL QSA TQ4 rel_l2 too high\n"); return 1; }
         }
         CK(hipFree(d_Q)); CK(hipFree(d_Qr)); CK(hipFree(d_Kf)); CK(hipFree(d_Vf));
         CK(hipFree(d_K)); CK(hipFree(d_V)); CK(hipFree(d_qq8)); CK(hipFree(d_gate));

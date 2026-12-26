@@ -100,7 +100,7 @@ __global__ void __launch_bounds__(256) k_qsa_score(const float * __restrict__ qi
 
 // Coalesced QSA block scoring for decode / MTP verify (ng = 1..5): 16 threads per pooled block j
 // (each reads one contiguous uint4 = 8 halfs = 16 B -> 1024 B contiguous per Wave64, ~22 VGPRs).
-// G9_QSA_SC_C (default 1): 0 falls back to k_qsa_score.
+// G9_QSA_SC_C (default 0): 0 falls back to k_qsa_score.
 template <int NH, int NT_MAX>
 __global__ void __launch_bounds__(256) k_qsa_score_c(const float * __restrict__ qi, const __half * __restrict__ ip, float * __restrict__ sc,
                                                      int64_t ldsc, int nq, int t0, int P, float scale, const int * d_gp = nullptr) {
@@ -700,13 +700,13 @@ int Qwen35::qsa_slots() { static const int s = getenv("G9_KV_SLOTS") ? std::max(
 int Qwen35::qsa_group() { static const int g = getenv("G9_QSA_QG") ? std::max((int) NMAX, atoi(getenv("G9_QSA_QG"))) : 64; return g; }
 
 // G9_QSA_RD: queries a launch of the prompt attention without partials (qwen4_qsread.inc); 0: k_attn_sel + k_attn_combine.
-// G9_QSA_RD_Q8 (default 1): enable k_qs_e2_{q8,tq4} / k_qs_v2_{q8,tq4} for q8_0 / tq4 KV (0: fall back to k_attn_sel).
+// G9_QSA_RD_Q8 (default 0): enable k_qs_e2_{q8,tq4} / k_qs_v2_{q8,tq4} for q8_0 / tq4 KV (0: fall back to k_attn_sel).
 // For q8_0 / tq4 KV the default group is 256 so qpart_ stays inside the existing QSA_NCH * QG partial allocation (0 extra VRAM).
 // Host KV keeps groups of QG (its cache slots are planned a group).
 int Qwen35::qsa_read_group() const {
     static const char * ev = getenv("G9_QSA_RD");
     static const int g_env = ev ? std::max(0, atoi(ev)) : -1;
-    static const bool q8_on = !getenv("G9_QSA_RD_Q8") || atoi(getenv("G9_QSA_RD_Q8")) != 0;
+    static const bool q8_on = getenv("G9_QSA_RD_Q8") && !strcmp(getenv("G9_QSA_RD_Q8"), "1");
     if (kv_type_ != KV_F16 && !q8_on) return 0;
     const int g = g_env >= 0 ? g_env : (kv_type_ != KV_F16 ? 256 : 512);
     return g == 0 ? 0 : kvh_ ? qsa_group() : std::max(g, qsa_group());
@@ -1011,7 +1011,7 @@ void Qwen35::qsa_attn_q(int il, int qt0, int a, int n, bool r8) {
         float * e = qpart_.as<float>(), * ml = e + (size_t) rows * QS_KEYS, * wd = ml + (size_t) rows * QS_LDC * 2;
         const uint8_t * K = (const uint8_t *) kv_k_[il].p, * V = (const uint8_t *) kv_v_[il].p;
         if (kv_type_ == KV_TQ4) {
-            static const bool dot4 = !getenv("G9_QSA_Q8_DOT4") || atoi(getenv("G9_QSA_Q8_DOT4")) != 0;
+            static const bool dot4 = getenv("G9_QSA_Q8_DOT4") && !strcmp(getenv("G9_QSA_Q8_DOT4"), "1");
             if (dot4) {
                 k_qs_q2q8<<<dim3(nh, n), 64, 0, st_>>>(q_.as<float>() + qo, (uint8_t *) qq8_.p, nh);
                 k_qs_e2_tq4<1, true><<<dim3(QS_KEYS / 64, c.n_head_kv, n), 64, 0, st_>>>(qq8_.p, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
@@ -1023,7 +1023,7 @@ void Qwen35::qsa_attn_q(int il, int qt0, int a, int n, bool r8) {
             return;
         }
         if (kvq8_) {
-            static const bool dot4 = !getenv("G9_QSA_Q8_DOT4") || atoi(getenv("G9_QSA_Q8_DOT4")) != 0;
+            static const bool dot4 = getenv("G9_QSA_Q8_DOT4") && !strcmp(getenv("G9_QSA_Q8_DOT4"), "1");
             if (dot4) {
                 k_qs_q2q8<<<dim3(nh, n), 64, 0, st_>>>(q_.as<float>() + qo, (uint8_t *) qq8_.p, nh);
                 k_qs_e2_q8<1, true><<<dim3(QS_KEYS / 64, c.n_head_kv, n), 64, 0, st_>>>(qq8_.p, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
@@ -1114,7 +1114,7 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
     for (int g0 = a0; g0 < a0 + na; g0 += QG) {
         const int ng = std::min(QG, a0 + na - g0), t0 = pbase + s0 + g0, nbm = gpos_dev_ ? gpos_nbm_ : ((t0 + ng) / P);
         static const bool sg = !getenv("G9_QSA_SC") || atoi(getenv("G9_QSA_SC")) != 0;   // 0: k_qsa_score for prompts too
-        static const bool sgc = !getenv("G9_QSA_SC_C") || atoi(getenv("G9_QSA_SC_C")) != 0;   // 0: legacy k_qsa_score for decode
+        static const bool sgc = getenv("G9_QSA_SC_C") && !strcmp(getenv("G9_QSA_SC_C"), "1");   // 0: legacy k_qsa_score for decode
         if (sg && ng >= 8)
             k_qs_score<4, 4, 1><<<dim3((nbm + 63) / 64, (ng + 3) / 4), 64, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
                 ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);

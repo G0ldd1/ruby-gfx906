@@ -101,7 +101,7 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, in
         const size_t QG = getenv("G9_QSA_QG") ? std::max(5, atoi(getenv("G9_QSA_QG"))) : 64;
         const size_t S = getenv("G9_KV_SLOTS") ? std::max(4096, atoi(getenv("G9_KV_SLOTS"))) : 8192;
         p.per_token += (size_t) n_attn * DI * 2 / P + QG * 4 / P + (host ? 8 / P : (size_t) n_attn * DI * 2);
-        const size_t rd_q8 = (!getenv("G9_QSA_RD_Q8") || atoi(getenv("G9_QSA_RD_Q8")) != 0) ? (getenv("G9_QSA_RD") ? (size_t) std::max(0, atoi(getenv("G9_QSA_RD"))) : 256) : 0;
+        const size_t rd_q8 = (getenv("G9_QSA_RD_Q8") && !strcmp(getenv("G9_QSA_RD_Q8"), "1")) ? (getenv("G9_QSA_RD") ? (size_t) std::max(0, atoi(getenv("G9_QSA_RD"))) : 256) : 0;
         const size_t AG = host ? (kv_quant ? (rd_q8 ? QG : 0) : QG) : (kv_quant ? (rd_q8 ? std::max(rd_q8, QG) : 0) : (getenv("G9_QSA_RD") ? (size_t) std::max(0, atoi(getenv("G9_QSA_RD"))) : 512));
         p.fixed += std::max((size_t) 65 * QG * c.n_head * (c.head_dim + 2) * 4, AG * c.n_head * 2310 * 4);   // attention partials / the prompt kernels (qwen4_qsread.inc)
         if (kv_quant && AG > 0) p.fixed += AG * c.n_head * 288;   // qq8_ scratch for k_qs_e2_{q8,tq4} (sdot4)

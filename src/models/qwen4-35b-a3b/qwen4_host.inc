@@ -72,7 +72,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
             block_q8_1 * yqd = (block_q8_1 *) hgate_.p;   // [nt][hc][E / 32] q8_1 (hgate_ is the unfused path's; not used here)
             static const int fn = getenv("G9_HC_FN") ? atoi(getenv("G9_HC_FN")) : 3;   // most columns it takes: from 4 (two cards) or 5 the launches below are faster
             static const int r6_max = getenv("G9_R6_MAXNT") ? std::max(1, std::min(5, atoi(getenv("G9_R6_MAXNT")))) : 3;
-            if (r6 && nt <= r6_max && inject && !card_shared && split_ == 0 && !comm_ && !rs_ && !o_.reader && Wd.L.n_rg == 5) {
+            if (!r27 && r6 && nt <= r6_max && inject && !card_shared && split_ == 0 && !comm_ && !rs_ && !o_.reader && Wd.L.n_rg == 5) {
                 q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
                 hinj_p_ ^= 1;
                 q8_src_ = xn_.as<float>();
@@ -516,9 +516,9 @@ bool Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, int part_, 
         throw std::runtime_error("qwen4: past " + std::to_string(lim) + " tokens QSA selects blocks (phase 2, not drafted; G9_QSA_DENSE=1 runs dense)");
     q4_record_pool_positions(pbase, nt);
     const bool is_qsa = qsa_on_ && pbase >= lim;
-    static const bool g_on = (!getenv("G9_Q4_GRAPH") || atoi(getenv("G9_Q4_GRAPH")) != 0) &&
+    static const bool g_on = (getenv("G9_Q4_GRAPH") && !strcmp(getenv("G9_Q4_GRAPH"), "1")) &&
                              !getenv("G9_MOE_STAT") && !getenv("G9_R5_CHECK");
-    const bool use_graph = g_on && DGraphs::enabled() && run_lm && mode <= 1 && kv_type_ == KV_TQ4 &&
+    const bool use_graph = g_on && DGraphs::enabled() && !part_ && lora_.empty() && !f_.replaced() && run_lm && mode <= 1 && kv_type_ == KV_TQ4 &&
                            !parts_ && !prof_lm && !split_ && !comm_ && !rs_ && !img_pos_ && !kvh_ && !clef_dst_ && !dfl_ && !o_.reader &&
                            !attn_old_ && !g_q4_slots && nt >= 1 && nt <= 5 && q4_r8_on() && c.ple_layer == 1 &&
                            c.n_head == 16 && c.n_head_kv == 2 && c.head_dim == 256 && (!idx_on_ || (c.idx_dim == 128 && c.idx_pool == 4)) &&
@@ -926,9 +926,9 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     if (pos0 + n > lim && !qsa_dense_ && !qsa_on_) throw std::runtime_error("qwen4: MTP past the dense-exact range (QSA phase 2)");
     if (!embd) { for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E); embd = hrow_.data(); }
     const bool is_qsa = qsa_on_ && pos0 >= lim;
-    static const bool mg_on = (!getenv("G9_MTP_GRAPH") || atoi(getenv("G9_MTP_GRAPH")) != 0) &&
+    static const bool mg_on = (getenv("G9_MTP_GRAPH") && !strcmp(getenv("G9_MTP_GRAPH"), "1")) &&
                               !getenv("G9_MOE_STAT") && !getenv("G9_R5_CHECK");
-    const bool use_mtp_graph = mg_on && DGraphs::enabled() && want_logits && kv_type_ == KV_TQ4 &&
+    const bool use_mtp_graph = mg_on && DGraphs::enabled() && lora_.empty() && !f_.replaced() && want_logits && kv_type_ == KV_TQ4 &&
                                !parts_ && !prof_lm && !split_ && !comm_ && !rs_ && !img_pos_ && !kvh_ && !o_.reader &&
                                !attn_old_ && !g_q4_slots && n >= 1 && n <= 5 && q4_r8_on() &&
                                c.n_head == 16 && c.n_head_kv == 2 && c.head_dim == 256 && (!idx_on_ || (c.idx_dim == 128 && c.idx_pool == 4)) &&
@@ -1115,7 +1115,7 @@ bool Qwen35::q4_moe(int il, int nt) {
         }
         return false;
     }
-    static const bool iq_fuse = !getenv("G9_IQ4_FUSE") || atoi(getenv("G9_IQ4_FUSE")) != 0;   // 0: IQ4_XS / Q4_K-down / Q3_K / Q2_K on layer_moe
+    static const bool iq_fuse = getenv("G9_IQ4_FUSE") && !strcmp(getenv("G9_IQ4_FUSE"), "1");   // 0: IQ4_XS / Q4_K-down / Q3_K / Q2_K on layer_moe
     if (e8) { if (!q8e(Wg, E, F) || !q8e(Wu, E, F) || !q8e(Wd, F, E) || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes) return false; }
     else {
         const bool tg_ok = q6x || tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K ||
@@ -1236,8 +1236,8 @@ bool Qwen35::q4_moe(int il, int nt) {
     static const int gmin_env = getenv("G9_GU_GMIN") ? atoi(getenv("G9_GU_GMIN")) : -1;
     // IQ4_XS + Q8_0 shared expert: LUT-hoisted spill-free k_q4_gu_g<IQ4_XS, Q8_0, 5> wins from nt=4 (nt=2..3 keep R9).
     const int gmin = gmin_env >= 0 ? gmin_env : ((tg == GGML_TYPE_IQ4_XS && s8) ? 4 : 8);
-    // G9_DOWN_G (default 1) + G9_DOWN_GMIN (default 4): deduplicated + LUT-hoisted IQ4_XS down + single-read Q8_0 shared expert.
-    static const bool down_g_on = !getenv("G9_DOWN_G") || atoi(getenv("G9_DOWN_G")) != 0;
+    // G9_DOWN_G (default 0) + G9_DOWN_GMIN (default 4): deduplicated + LUT-hoisted IQ4_XS down + single-read Q8_0 shared expert.
+    static const bool down_g_on = getenv("G9_DOWN_G") && !strcmp(getenv("G9_DOWN_G"), "1");
     static const int down_gmin = getenv("G9_DOWN_GMIN") ? atoi(getenv("G9_DOWN_GMIN")) : 4;
     const bool down_g = down_g_on && td == GGML_TYPE_IQ4_XS && s8 && !e8 && nt >= std::max(2, down_gmin) && nt <= 5 && il < c.n_layer &&
                         !split_ && !comm_ && !o_.reader && !g_q4_slots && q4_cols();

@@ -848,7 +848,7 @@ int mv_mmq_cols(const DevMat & W) {
     const bool tail1 = L.rem == 1 && !L.r11 && g_mmq_k &&
                        (L.type == GGML_TYPE_Q6_K || (iq3 && (L.type == GGML_TYPE_IQ3_XXS || L.type == GGML_TYPE_IQ3_S)));
     if (L.row || !W.quant() || (L.rem != 0 && !tail1) || g_generic) return 0;
-    static const bool k32 = !getenv("G9_MMQ_K32") || atoi(getenv("G9_MMQ_K32")) != 0;   // 0: Q3_K / Q2_K experts on the items matvec
+    static const bool k32 = getenv("G9_MMQ_K32") && !strcmp(getenv("G9_MMQ_K32"), "1");   // 0: Q3_K / Q2_K experts on the items matvec
     const bool kq = L.type == GGML_TYPE_Q4_K || L.type == GGML_TYPE_Q5_K || L.type == GGML_TYPE_Q6_K || (iq4 && L.type == GGML_TYPE_IQ4_XS) ||
                     (k32 && (L.type == GGML_TYPE_Q3_K || L.type == GGML_TYPE_Q2_K)) ||
                     (iq3 && (L.type == GGML_TYPE_IQ3_XXS || L.type == GGML_TYPE_IQ3_S));
@@ -886,9 +886,9 @@ static void launch_mmqk(const DevMat & W, int nc, const int2 * it, int n, const 
         // G9_MMQK_TB (K-quants + IQ4_XS, NC 8 / 16, plus streamed IQ4_XS NC 32): the activation words of TB tokens loaded behind one wait (default 4; 1: one
         // a token). Qwen4 35B pp ABBA vs 1: 512 +4.4 %, 1024 +3.5 %, 4K +2.8 %, 16K +1.2 %, 32K +1.6 %; bit-identical
         static const int tb = getenv("G9_MMQK_TB") ? atoi(getenv("G9_MMQK_TB")) : 4;
-        static const bool iq4_str = !getenv("G9_IQ4_STREAM") || atoi(getenv("G9_IQ4_STREAM")) != 0;
+        static const bool iq4_str = getenv("G9_IQ4_STREAM") && !strcmp(getenv("G9_IQ4_STREAM"), "1");
         if constexpr (T == GGML_TYPE_IQ4_XS && !R11) {
-            if (iq4_str && (nc == 16 || nc == 32) && (tb == 2 || tb == 4)) {
+            if (iq4_str && !L.rem && (nc == 16 || nc == 32) && (tb == 2 || tb == 4)) {
                 if (tb == 4 && nc == 16)      k_mmqk_iq4xs<16, 4><<<grid, 64, 0, s>>>(G9_MA_BASE);
                 else if (tb == 2 && nc == 16) k_mmqk_iq4xs<16, 2><<<grid, 64, 0, s>>>(G9_MA_BASE);
                 else                          k_mmqk_iq4xs<32, 2><<<grid, 64, 0, s>>>(G9_MA_BASE);
@@ -902,11 +902,11 @@ static void launch_mmqk(const DevMat & W, int nc, const int2 * it, int n, const 
             continue;
         }
         constexpr bool kq3 = T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K;
-        constexpr bool kq_tb = kq3 || T == GGML_TYPE_IQ4_XS;
+        const bool kq_tb = kq3 || (iq4_str && T == GGML_TYPE_IQ4_XS);
         if (kq3 && tb == 2 && nc == 8) k_mmqk_items<T, 8, kq3 ? 2 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
         else if (kq3 && tb == 4 && nc == 8) k_mmqk_items<T, 8, kq3 ? 4 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
         else if (kq3 && tb == 2 && nc == 16) k_mmqk_items<T, 16, kq3 ? 2 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
-        else if (kq_tb && tb == 4 && nc == 16) k_mmqk_items<T, 16, kq_tb ? 4 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+        else if (kq_tb && tb == 4 && nc == 16) k_mmqk_items<T, 16, (kq3 || T == GGML_TYPE_IQ4_XS) ? 4 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
         else if (nc == 8) k_mmqk_items<T, 8, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
         else if (nc == 16) k_mmqk_items<T, 16, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
         else if (nc == 64) k_mmqk_items<T, 64, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
