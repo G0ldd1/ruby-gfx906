@@ -2541,6 +2541,8 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
             bc.in_name = hid_name;
             bc.kv = &kv;
             bc.fused_workspace = workspace.as<float>();
+            if (fused && !bc.fused_workspace)
+                throw std::runtime_error("muse-diag: fused attention active with null workspace");
             bc.seq_cap = req.seq_cap;
             // G9_MUSE_NOWAIT=1 applies here and in the cached-step loop below, and nowhere else: this loop's reporter is
             // `quiet`, whose stage() throws the row away, so no read of the device is waiting on that row.
@@ -2721,6 +2723,8 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
             bc.in_name = dhid_name;
             bc.kv = &kv;
             bc.fused_workspace = workspace.as<float>();
+            if (fused && !bc.fused_workspace)
+                throw std::runtime_error("muse-diag: fused attention active with null workspace");
             bc.seq_cap = req.seq_cap;
             bc.stage_waits = I.stage_waits;   // same route, same discarded rows: see the prefill loop's note
             if (capture) {

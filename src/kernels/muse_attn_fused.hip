@@ -1,17 +1,18 @@
 #include "muse_attn_fused.h"
 #include <hip/hip_fp16.h>
+#include <cstdint>
 #include <stdexcept>
 #include <algorithm>
 
 namespace g9 {
 namespace {
-__device__ inline float read_plane(MusePlane p, int i) {
+__device__ inline float read_plane(MusePlane p, int64_t i) {
     if (!p.scales) return __half2float(static_cast<const __half *>(p.data)[i]);
     const float s = __half2float(static_cast<const __half *>(p.scales)[i / 32]);
     return __half2float(__float2half(s * static_cast<const signed char *>(p.data)[i]));
 }
 
-__device__ inline float gated(float x, const float * gate, int i) {
+__device__ inline float gated(float x, const float * gate, int64_t i) {
     return gate ? x * (1.0f / (1.0f + expf(-gate[i]))) : x;
 }
 
@@ -34,7 +35,7 @@ __global__ void __launch_bounds__(256) online(const float * q, MusePlane k, Muse
     for (int r = 0; r < R; ++r) m[r] = -INFINITY;
     for (int i = t; i < R*16*64; i += 256) {
         const int a = i/64, d = i%64;
-        int head = min(rows-1,row+a/16)*32 + blockIdx.y*16 + a%16;
+        const int64_t head = int64_t(min(rows-1,row+a/16))*32 + blockIdx.y*16 + a%16;
         float2 x = reinterpret_cast<const float2 *>(q)[head*64+d];
         queries[a][2*d] = __half2float(__float2half(x.x));
         queries[a][2*d+1] = __half2float(__float2half(x.y));
@@ -42,12 +43,12 @@ __global__ void __launch_bounds__(256) online(const float * q, MusePlane k, Muse
     for (int base = start; base < stop; base += 16) {
         __syncthreads();
         const int a = t/16, col = lane*4;
-        const int idx = (base+a)*256 + blockIdx.y*128 + col*2;
+        const int64_t idx = int64_t(base+a)*256 + blockIdx.y*128 + col*2;
         Pair key[4] = {}, val[4] = {};
         if (base+a < stop) {
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                int d = idx + 2*j;
+                const int64_t d = idx + 2*j;
                 key[j] = Pair{(_Float16)read_plane(k,d),(_Float16)read_plane(k,d+1)};
                 val[j] = Pair{(_Float16)read_plane(v,d),(_Float16)read_plane(v,d+1)};
             }
@@ -107,16 +108,25 @@ __global__ void __launch_bounds__(256) online(const float * q, MusePlane k, Muse
     #pragma unroll
     for (int r = 0; r < R; ++r) {
         if (row+r >= rows) continue;
-        const int head = (row+r)*32+h, off = (head*gridDim.z+blockIdx.z)*130;
-        if (gridDim.z > 1 && lane == 0) {
-            partial[off+128] = m[r];
-            partial[off+129] = l[r];
-        }
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            int d = lane*8+j, i = head*128+d;
-            if (gridDim.z > 1) partial[off+d] = acc[r][j];
-            else out[i] = gated(acc[r][j]/l[r],gate,i);
+        const int64_t head = int64_t(row+r)*32 + h;
+        if (gridDim.z > 1) {
+            const int64_t off = (head * int64_t(gridDim.z) + int64_t(blockIdx.z)) * 130;
+            if (lane == 0) {
+                partial[off+128] = m[r];
+                partial[off+129] = l[r];
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int d = lane*8+j;
+                partial[off+d] = acc[r][j];
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int d = lane*8+j;
+                const int64_t i = head*128 + d;
+                out[i] = gated(acc[r][j]/l[r],gate,i);
+            }
         }
     }
 }
@@ -124,8 +134,8 @@ __global__ void __launch_bounds__(256) online(const float * q, MusePlane k, Muse
 // Bounded split-K for small batches. Each split has its own softmax
 // origin, so convert to the common maximum before normalizing.
 __global__ void merge(const float * partial, int n, const float * gate, float * out) {
-    const int i = blockIdx.x*128 + threadIdx.x;
-    const float * src = partial + blockIdx.x*n*130;
+    const int64_t i = int64_t(blockIdx.x)*128 + threadIdx.x;
+    const float * src = partial + int64_t(blockIdx.x)*int64_t(n)*130;
     float m = -INFINITY, l = 0, a = 0;
     for (int j = 0; j < n; ++j) m = fmaxf(m,src[j*130+128]);
     for (int j = 0; j < n; ++j) {
