@@ -146,6 +146,11 @@ g9_tool(g9-video-test g9text)   # video layout + encoder rows vs llama.cpp mtmd 
 target_sources(g9core PRIVATE src/models/clef/clef.hip)
 g9_tool(g9-server g9text cpp-httplib)
 target_sources(g9-server PRIVATE tools/clef-server.cpp)
+# Engines written for one file and card (src/engine/engine.h): each folder's engine.cmake adds its files to g9-server
+file(GLOB PLUG_ENGINES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/engines/*/engine.cmake)
+foreach(e ${PLUG_ENGINES})
+    include(${e})
+endforeach()
 if (TARGET g9-server)
     target_include_directories(g9-server PRIVATE ${LCPP}/vendor ${LCPP}/vendor/cpp-httplib)
     target_link_libraries(g9-server PRIVATE vendor::hash)   # Muse Glimmer images: SHA-256 ids (stb_image comes with mtmd)

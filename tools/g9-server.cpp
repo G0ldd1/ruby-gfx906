@@ -61,6 +61,9 @@
 #include "mtp_head.h"
 #include "spec_ctl.h"
 #include "read_order.h"
+#include "../src/engine/engine.h"   // engines written for one file and card
+#include "../src/engine/probe.h"
+#include "../src/engine/check.h"
 #include "lookup_lines.h"
 #include "pipe_groups.h"
 #include "dfl_ctl.h"
@@ -3321,6 +3324,7 @@ static std::string rand_id(const char * pre) {
     return b;
 }
 
+#include "g9-server-plug.inc"   // PlugEngine: an engine behind the plug-in point (--engine)
 #include "server_diag.inc"   // GET /v1/diag: bug-report facts, the log tail, throttle visibility
 // A request ready for the engine, whatever API it came in by: prompt tokens, sampler, grammar, and the parser that
 // splits the reply text into reasoning, content and tool calls.
@@ -3443,6 +3447,7 @@ int main(int argc, char ** argv) {
                         "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
                         "                 [--draft-vocab N] [--mtp-gap G] [--edit-checkpoint] [--sys-checkpoint] [--chat-resume MB]\n"
                         "                 [--dflash-file F] [--dflash-n-max N]   (Muse Glimmer: DFlash-2 drafts)\n"
+                        "                 [--engine auto|off|NAME] [--engine-check]   (engines written for one file and card)\n"
                         "                 [--chat-template NAME|JINJA | --chat-template-file F] [--chat-template-kwargs JSON]\n"
                         "                 [--video-fps F] [--video-max-frames N] [--video-dir D]\n"
                         "                 [--embed EMB.gguf] [--rerank RERANK.gguf] [--embed-ctx N]\n"
@@ -3493,6 +3498,8 @@ int main(int argc, char ** argv) {
         else if (a == "--edit-checkpoint") edit_checkpoint = true;
         else if (a == "--sys-checkpoint") sys_checkpoint = true;
         else if (a == "--chat-resume") chat_resume_mb = (size_t) std::max(0, std::stoi(next()));
+        else if (a == "--engine") engine_mode = next();   // auto, off or the name of a plugged-in engine
+        else if (a == "--engine-check") engine_check = true;
         else if (a == "--no-warmup") setenv("G9_WARMUP", "0", 1);   // no load-time warm-up (Engine / InkEngine warmup)
         else if (a == "--alias") alias = next();
         else if (a == "--no-think") think_default = false;
@@ -3550,6 +3557,7 @@ int main(int argc, char ** argv) {
     Arch arch = Arch::QWEN35;
     std::vector<int> cards;
     int ink_dev = 0;   // Inkling's card (ink_card)
+    std::unique_ptr<GenEngine> engp;
     try {   // check the model fits before loading it; the default context shrinks to what fits
         vram_limit_from_env();
         GGUFFile ff;
@@ -3566,6 +3574,19 @@ int main(int argc, char ** argv) {
         if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::FLINT && arch != Arch::GLIMMER) throw std::runtime_error("unsupported architecture");
         if (const char * ad = getenv("G9_ADAPTER"); ad && *ad && strcmp(ad, "off") && arch != Arch::QWEN35)
             throw std::runtime_error("--adapter: Qwen models only");
+        {   // an engine written for this file and card goes first, before any HIP call; without one everything below is as ever
+            const char * ad = getenv("G9_ADAPTER");
+            const bool many = cards_arg.find(',') != std::string::npos;
+            std::string not_for = !mmproj.empty() ? "--mmproj" : ad && *ad && strcmp(ad, "off") ? "--adapter" : many ? "--cards of two or more" : !dflash_path.empty() ? "--dflash" :
+                                  edit_checkpoint ? "--edit-checkpoint" : sys_checkpoint ? "--sys-checkpoint" : chat_resume_mb > 0 ? "--chat-resume" : "";
+            for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_KV_HOST"}) if (const char * e = getenv(v); not_for.empty() && e && *e && strcmp(e, "0")) not_for = v;
+            g9plug::Want w;
+            w.path = argv[1]; w.file = &ff; w.n_ctx = n_ctx; w.ctx_given = ctx_given; w.slots = n_slots; w.drafts = mtp_d < 0 ? -1 : mtp_d;
+            w.mtp_file = mtp_file; w.kv_q8 = kv_q8; w.hip_in_use = rag.any();
+            engp = plug_engine(w, arch, many || cards_arg.empty() ? 0 : std::stoi(cards_arg), not_for, n_ctx, mtp_d);
+            if (engine_check && !engp) { fprintf(stderr, "g9-server: --engine-check: no plugged-in engine to check\n"); return 2; }
+        }
+        if (!engp) {   // the context Ruby's own engine has room for, and its drafter
         if (arch == Arch::GLIMMER) {
             if (n_slots > 1) fprintf(stderr, "g9-server: Muse Glimmer runs one sequence: --slots %d is not used (requests queue)\n", n_slots);
             n_slots = 1;
@@ -3655,9 +3676,10 @@ int main(int argc, char ** argv) {
                 n_ctx = fit_qwen_ctx(ff, mc.qwen, mtp_d > 0, kv_q8, std::max(1, 4 / per), mtp_file, n_ctx, ctx_given, per, argv[1]);
             }
         }
+        }
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
-    std::unique_ptr<GenEngine> engp;
     try {
+        if (engp) {} else
 #ifdef G9_TEST_ENGINE   // tests/testbed (CPU, scripted replies): never defined in the shipped server
         if ((engp = g9_test_engine(argv[1], n_ctx, n_slots))) {} else
 #endif
@@ -3670,7 +3692,7 @@ int main(int argc, char ** argv) {
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
-    print_vram_use("g9-server");
+    if (!no_hip) print_vram_use("g9-server");
     Text & tx = *eng.tx;
     const bool ink_chat = tx.inkling_chat();   // Inkling-family reply blocks and reasoning_effort (Text::inkling_parse)
     std::unique_ptr<Vision> vis;   // --mmproj: image input; encoding is serialised (one mtmd context)
@@ -3847,7 +3869,7 @@ int main(int argc, char ** argv) {
         put("ruby_slots", "gauge", "Slots.", eng.n_slots());
         put("ruby_kv_host", "gauge", "1 if the KV cache is in host RAM (--kv-host / G9_KV_HOST).", eng.kv_host() ? 1 : 0);
         size_t fr = 0, tot = 0;
-        if (hipMemGetInfo(&fr, &tot) == hipSuccess) {
+        if (!no_hip && hipMemGetInfo(&fr, &tot) == hipSuccess) {
             put("ruby_vram_used_bytes", "gauge", "VRAM in use on the GPU.", (double) (tot - fr));
             put("ruby_vram_total_bytes", "gauge", "VRAM on the GPU.", (double) tot);
         }
@@ -4774,7 +4796,7 @@ int main(int argc, char ** argv) {
         m.erase("modified_at");
         size_t fr = 0, tot = 0;
         m["expires_at"] = "2999-01-01T00:00:00Z";   // never unloaded
-        m["size_vram"] = hipMemGetInfo(&fr, &tot) == hipSuccess ? (int64_t) (tot - fr) : model_bytes;
+        m["size_vram"] = !no_hip && hipMemGetInfo(&fr, &tot) == hipSuccess ? (int64_t) (tot - fr) : model_bytes;
         m["context_length"] = n_ctx;
         res.set_content(json{{"models", json::array({m})}}.dump(), "application/json");
     });

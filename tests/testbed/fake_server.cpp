@@ -15,6 +15,7 @@ std::unique_ptr<GenEngine> g9_test_engine(const char * gguf, int n_ctx, int n_sl
 #include TB_SERVER
 #undef main
 #include "fake_engine.h"
+#include "fake_plug.h"   // a made-up engine behind the plug-in point, off without G9_TOY
 #include "repack.h"
 
 // What the context fit (src/core/fit.cpp) asks of the GPU sources, for a card with 64 GB free: the estimate's exact size

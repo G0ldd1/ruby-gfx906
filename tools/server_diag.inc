@@ -107,7 +107,7 @@ class Diag {
 public:
     explicit Diag(Info i) : info_(std::move(i)), t0_(std::chrono::steady_clock::now()) {
         int n = 0;
-        if (hipGetDeviceCount(&n) != hipSuccess) n = 0;
+        if (no_hip || hipGetDeviceCount(&n) != hipSuccess) n = 0;
         for (int d = 0; d < n; ++d) {
             Gpu g; g.index = d;
             char bus[64] = {0};

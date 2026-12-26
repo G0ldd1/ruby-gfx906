@@ -1,0 +1,486 @@
+// g9-server with a plugged-in engine (src/engine/engine.h): PlugEngine is the GenEngine around it, plug_engine() the choice.
+// The engine runs the model; here are the slots and their queue, prefix reuse, saved chats, sampling with the tool grammar, stop
+// strings, the thinking budget, drafts and cancellation, by the rules of Engine and FlintEngine.
+//
+// One thread owns the engine. Each round reads one chunk of one waiting prompt (the one with least left) and then gives every
+// writing slot one step, so a long prompt never stops the other chats for more than a chunk.
+
+// --engine auto | off | NAME (G9_ENGINE); --engine-check: test the engine's rules (src/engine/check.h) and end
+static std::string engine_mode = getenv("G9_ENGINE") && *getenv("G9_ENGINE") ? getenv("G9_ENGINE") : "auto";
+static bool engine_check = false;
+static bool no_hip = false;   // the plugged-in engine talks to the card itself: no HIP call from the server
+
+class PlugEngine : public GenEngine {
+public:
+    PlugEngine(const std::string & path, std::unique_ptr<g9plug::Engine> e, std::string name, std::string close)
+        : e_(std::move(e)), i_(e_->info()), name_(std::move(name)), close_(std::move(close)) {
+        tx = std::make_unique<Text>(path);
+        if (i_.n_vocab != tx->n_vocab()) throw std::runtime_error("its vocabulary is " + std::to_string(i_.n_vocab) + " tokens, the file's " + std::to_string(tx->n_vocab()));
+        if (i_.slots < 1 || i_.chunk < 1 || i_.batch < 1 || i_.rows < 1 + i_.drafts || i_.rows < i_.batch) throw std::runtime_error("its sizes do not fit together");
+        S_.resize(i_.slots);
+        live_ = std::make_unique<LiveSlot[]>(i_.slots);
+        for (int s = 0; s < i_.slots; ++s) {
+            S_[s].id = s;
+            S_[s].ck = std::make_unique<Saved>(*e_, s, i_.saves ? ckpt_host_bytes() / i_.slots : 0);
+            live_[s].n_ctx = i_.n_ctx;
+            live_[s].speculative = i_.drafts > 0;
+        }
+        th_ = std::thread([this] { loop(); });
+    }
+    ~PlugEngine() {
+        { std::lock_guard<std::mutex> lk(qm_); stop_ = true; }
+        qcv_.notify_all();
+        th_.join();
+    }
+    int n_slots() const override { return i_.slots; }
+    int n_embd() const override { return i_.n_embd; }
+    void native_slots(g9native::Slots & slots) const override {
+        for (int s = 0; s < i_.slots && !slots.full(); ++s) slots.add(live_[s].processing.load(std::memory_order_relaxed));
+    }
+    json slots_json(int off = 0) const override {
+        json a = json::array();
+        for (int s = 0; s < i_.slots; ++s) {
+            const LiveSlot & l = live_[s];
+            const bool on = l.processing.load(std::memory_order_acquire);
+            const int nd = l.n_decoded.load(std::memory_order_relaxed), mt = l.max_tokens.load(std::memory_order_relaxed);
+            a.push_back({{"id", off + s}, {"id_task", on ? l.id_task.load() : 0}, {"n_ctx", i_.n_ctx}, {"speculative", i_.drafts > 0}, {"is_processing", on},
+                         {"n_prompt_tokens", on ? l.n_prompt_tokens.load() : 0}, {"n_prompt_tokens_cache", l.n_prompt_cache.load()},
+                         {"n_prompt_tokens_processed", on ? l.n_prompt_processed.load() : 0}, {"params", {{"n_predict", mt}}},
+                         {"next_token", json::array({json{{"n_decoded", on ? nd : 0}, {"n_remain", on && mt > 0 ? std::max(0, mt - nd) : -1}}})}});
+        }
+        return a;
+    }
+
+    GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
+        if (T.empty()) throw std::runtime_error("empty prompt");
+        if ((int) T.size() + 8 > i_.n_ctx) throw std::runtime_error("prompt longer than the context (" + std::to_string(i_.n_ctx) + ")");
+        if (!r.imgs.empty()) throw std::runtime_error("the engine " + name_ + " takes text only");
+        auto j = std::make_shared<Job>();
+        j->T = T; j->r = r;
+        { std::lock_guard<std::mutex> lk(qm_); if (stop_) throw std::runtime_error("the server is stopping"); q_.push_back(j); }
+        qcv_.notify_one();
+        for (;;) {
+            std::string t;
+            bool fin;
+            {
+                std::unique_lock<std::mutex> lk(j->mu);
+                j->cv.wait(lk, [&] { return j->fresh || j->fin; });
+                t = j->text; fin = j->fin; j->fresh = false;
+            }
+            if (fin) break;
+            if (!j->cancel && !on_text(t, false)) j->cancel = true;
+        }
+        if (!j->err.empty()) throw std::runtime_error(j->err);
+        on_text(j->out.text, true);
+        return j->out;
+    }
+
+private:
+    static constexpr int SAVE_MIN = 512;   // the shortest prompt whose end is saved (Info::saves)
+
+    // the states of a slot saved in host RAM, and what the slot can go back to with them or by itself
+    struct Saved {
+        struct Item { std::vector<int32_t> prefix; std::vector<uint8_t> bytes; };
+        g9plug::Engine & e;
+        int slot;
+        size_t budget, held = 0;
+        std::list<Item> items;   // newest first
+        Saved(g9plug::Engine & e_, int s, size_t b) : e(e_), slot(s), budget(b) {}
+        static bool within(const Item & x, const std::vector<int32_t> & T, size_t n) { return x.prefix.size() <= n && std::equal(x.prefix.begin(), x.prefix.end(), T.begin()); }
+        const Item * find(const std::vector<int32_t> & T, size_t n) const {
+            const Item * b = nullptr;
+            for (const Item & x : items) if (within(x, T, n) && (!b || x.prefix.size() > b->prefix.size())) b = &x;
+            return b;
+        }
+        size_t longest(const std::vector<int32_t> & T) const {   // g9cache: T is a part of what the slot holds
+            const Item * x = find(T, T.size());
+            return std::max(x ? x->prefix.size() : 0, (size_t) std::max(0, e.can_go_back(slot, (int) T.size())));
+        }
+        void drop(std::list<Item>::iterator i) { held -= i->bytes.size(); items.erase(i); }
+        void drop_after(size_t n) { for (auto i = items.begin(); i != items.end();) { auto k = i++; if (k->prefix.size() > n) drop(k); } }
+        void clear() { items.clear(); held = 0; }
+        void save(const std::vector<int32_t> & cur) {
+            const size_t n = e.save_bytes(slot);
+            if (n == 0 || n > budget) return;
+            drop_after(cur.size() - 1);
+            while (held + n > budget) drop(std::prev(items.end()));
+            Item x{cur, std::vector<uint8_t>(n)};
+            e.save(slot, x.bytes.data());
+            held += n;
+            items.push_front(std::move(x));
+        }
+    };
+    struct Slot {
+        // what g9cache::pick and assign use
+        g9cache::Scope scope;
+        std::vector<int32_t> cur, pt;        // cur: the tokens the state holds
+        std::unique_ptr<Saved> ck;
+        std::shared_ptr<Job> job;
+        uint64_t used = 0;
+        bool aside = false, bl_ok = false, in_model = false, dirty = false;
+        size_t kept = 0, mtp_n = 0;
+        // the request
+        int id = 0;
+        std::vector<int32_t> T;              // what is to be read: the prompt, then a closed thinking's end
+        bool ready = false, first = true;    // read: writing; first: T is the prompt itself
+        int32_t y = -1;                      // the last token written, not in the state yet
+        std::unique_ptr<Sampler> smp;
+        TokLogprob lp;                       // y's
+        std::vector<int32_t> d;              // this step's drafts
+        int max_new = 0;
+        size_t maxstop = 0;
+        clk::time_point t0, t1;
+    };
+
+    void publish(Job & j, const std::string & t, bool fin) {
+        { std::lock_guard<std::mutex> lk(j.mu); if (fin) j.fin = true; else { j.text = t; j.fresh = true; } }
+        j.cv.notify_one();
+    }
+
+    void loop() {
+        try { e_->begin_thread(); } catch (const std::exception & x) { dead_ = "the engine " + name_ + " did not start (" + x.what() + ")"; }
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(qm_);
+                qcv_.wait(lk, [&] { return stop_ || !q_.empty() || busy(); });
+                if (stop_) break;
+            }
+            admit();
+            Slot * r = nullptr;   // every fourth chunk goes to the prompt that came first, so that short ones cannot keep a long one waiting
+            const bool turn = ++round_ % 4 == 0;
+            for (Slot & S : S_)
+                if (S.job && !S.ready && (!r || (turn ? S.t0 < r->t0 : S.T.size() - S.cur.size() < r->T.size() - r->cur.size()))) r = &S;
+            if (r) guard({r}, [&] { read(*r); });
+            write();
+        }
+        for (Slot & S : S_) if (S.job) fail(S, "the server is stopping");
+        std::lock_guard<std::mutex> lk(qm_);
+        for (auto & j : q_) { j->err = "the server is stopping"; publish(*j, "", true); }
+        q_.clear();
+    }
+    bool busy() const { return std::any_of(S_.begin(), S_.end(), [](const Slot & S) { return (bool) S.job; }); }
+
+    // f runs the engine for these slots: when it throws, their requests end with the error and the slots start over
+    template<class F> void guard(const std::vector<Slot *> & v, F f) {
+        try { f(); return; }
+        catch (const std::exception & x) { for (Slot * S : v) if (S->job) fail(*S, x.what()); }
+        for (Slot * S : v) {
+            S->cur.clear(); S->ck->clear();
+            try { e_->go_back(S->id, 0); }
+            catch (const std::exception & x) { if (dead_.empty()) dead_ = "the engine " + name_ + " no longer answers (" + x.what() + "); restart the server"; }
+        }
+        if (!dead_.empty()) for (Slot & S : S_) if (S.job) fail(S, dead_);
+    }
+    void fail(Slot & S, const std::string & why) {
+        S.job->err = why;
+        fprintf(stderr, "g9-server: slot %d: %s\n", S.id, why.c_str());
+        end(S);
+    }
+
+    // waiting requests into idle slots, the oldest first: the slot that can keep most of the prompt (g9cache::pick)
+    void admit() {
+        for (;;) {
+            std::shared_ptr<Job> j;
+            size_t keep = 0;
+            int s = -1;
+            {
+                std::lock_guard<std::mutex> lk(qm_);
+                if (q_.empty()) return;
+                j = q_.front();
+                if (!dead_.empty()) j->err = dead_;
+                else if (!j->gone() && !j->cancel && (s = g9cache::pick(S_, j->r.scope, j->T, [](const Slot & x) { return (bool) x.job; }, keep)) < 0) return;
+                q_.pop_front();
+            }
+            if (s < 0) {   // its client left while it waited, or the engine is gone
+                if (j->err.empty()) { j->out.finish = "cancelled"; j->out.n_prompt = (int) j->T.size(); }
+                publish(*j, "", true);
+                continue;
+            }
+            Slot & S = S_[s];
+            S.job = j;
+            guard({&S}, [&] { start(S); });
+        }
+    }
+
+    void start(Slot & S) {
+        Job & j = *S.job;
+        const int N = (int) j.T.size();
+        g9cache::assign(S, j.r.scope);
+        S.aside = j.r.plain_completion;
+        S.used = ++tick_;
+        S.t0 = S.t1 = clk::now();
+        S.ready = false; S.first = true; S.y = -1;
+        size_t L = 0;
+        while (L < S.cur.size() && L < j.T.size() && S.cur[L] == j.T[L]) ++L;
+        L = std::min<size_t>(L, N - 1);   // the last token is read for its logits
+        if (S.dirty || L < S.cur.size()) {
+            const int b = S.dirty ? 0 : std::max(0, std::min((int) L, e_->can_go_back(S.id, (int) L)));
+            const Saved::Item * x = S.dirty ? nullptr : S.ck->find(j.T, L);
+            if (x && (int) x->prefix.size() > b) { L = x->prefix.size(); e_->load(S.id, x->bytes.data(), x->bytes.size(), (int) L); }
+            else { e_->go_back(S.id, b); L = b; }
+            S.cur.resize(L);
+            S.dirty = false;
+        }
+        S.ck->drop_after(L);   // the rows from L on are written again
+        S.T = j.T;
+        S.smp = std::make_unique<Sampler>(j.r.sp, i_.n_vocab);
+        if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
+        S.max_new = std::min(j.r.max_tokens, i_.n_ctx - N - 8);
+        S.maxstop = 0;
+        for (auto & x : j.r.stop) S.maxstop = std::max(S.maxstop, x.size());
+        // G9_THINK_ROOM, as Engine: the thinking closes at three quarters of max_tokens or at the client's budget
+        j.think_budget = j.n_think = 0; j.in_think = j.wrap = false;
+        if (j.r.think_room && j.r.think_end >= 0 && j.r.logprobs < 0) {
+            j.think_budget = S.max_new >= 1024 ? S.max_new - std::min(std::max(512, S.max_new / 4), S.max_new / 2) : 0;
+            if (j.r.think_max > 0) j.think_budget = j.think_budget ? std::min(j.think_budget, j.r.think_max) : j.r.think_max;
+            j.in_think = j.r.think_open;
+        }
+        j.out.n_prompt = N; j.out.n_reused = (int) L; j.out.finish = "length";
+        LiveSlot & l = live_[S.id];
+        l.id_task = ++g_live_seq_; l.n_prompt_tokens = N; l.n_prompt_cache = (int) L; l.n_prompt_processed = 0; l.n_decoded = 0; l.max_tokens = S.max_new;
+        l.processing.store(true, std::memory_order_release);
+        g_pf.begin(S.id, N - (int) L, (int) L);
+    }
+
+    // one chunk of S.T. A prompt whose end is saved is read to its last token, saved, then the last token: always, so that a
+    // restored reply and a fresh one are read in the same passes
+    void read(Slot & S) {
+        Job & j = *S.job;
+        if (j.cancel || j.gone()) { j.out.finish = "cancelled"; end(S); return; }   // what was read is kept
+        const int N = (int) S.T.size(), a = (int) S.cur.size();
+        const bool cut = S.first && i_.saves && N > SAVE_MIN;
+        const int e = cut && a < N - 1 ? N - 1 : N, n = std::min(i_.chunk, e - a);
+        e_->read(S.id, &S.T[a], n, a + n == N);
+        S.cur.insert(S.cur.end(), S.T.begin() + a, S.T.begin() + a + n);
+        if (S.first) { live_[S.id].n_prompt_processed = a + n - j.out.n_reused; g_pf.mark(S.id, a + n); }
+        if (cut && a + n == N - 1) S.ck->save(S.cur);
+        if (a + n < N) return;
+        S.ready = true;
+        if (S.first) {
+            g_pf.end(S.id);
+            S.t1 = clk::now();
+            j.out.t_prompt = std::chrono::duration<double>(S.t1 - S.t0).count();
+        }
+        if (S.max_new <= 0) { end(S); return; }
+        next(S, pick(S, 0));
+    }
+
+    // the sampler's token for a row of the last pass, the tool grammar's among the allowed ones when it refuses that
+    int32_t pick(Slot & S, int row) {
+        const GenReq & r = S.job->r;
+        const int K = S.smp->topk_needed();
+        const bool whole = r.logprobs >= 0 || K <= 0 || K > i_.top;
+        int32_t t;
+        if (whole) { lg_.resize(i_.n_vocab); e_->logits(row, lg_.data()); t = S.smp->sample(lg_.data()); }
+        else { ki_.resize(K); kv_.resize(K); e_->top(row, K, ki_.data(), kv_.data()); t = S.smp->sample_topk(ki_.data(), kv_.data(), K); }
+        if (!S.smp->allowed(t) && !S.smp->release_if_cut(t)) {
+            if (!whole) { lg_.resize(i_.n_vocab); e_->logits(row, lg_.data()); }
+            int32_t ai[64]; float av[64];
+            const int n = S.smp->topk_allowed(lg_.data(), 64, ai, av);
+            if (n) t = S.smp->sample_topk(ai, av, n);
+        }
+        if (r.logprobs >= 0) S.lp = token_logprob(lg_.data(), i_.n_vocab, t, r.logprobs);
+        return t;
+    }
+
+    // token t joins the reply; false: the reply ends here
+    bool emit(Slot & S, int32_t t) {
+        Job & j = *S.job;
+        GenOut & o = j.out;
+        if (j.cancel || j.gone()) { o.finish = "cancelled"; return false; }
+        S.smp->accept(t);
+        if (tx->is_eog(t) || j.r.fim.stops(t)) { o.finish = "stop"; return false; }
+        if (j.r.logprobs >= 0) o.lps.push_back(S.lp);
+        const size_t before = o.text.size();
+        o.text += tx->piece(t, std::binary_search(j.r.keep.begin(), j.r.keep.end(), t));
+        ++o.n_gen;
+        live_[S.id].n_decoded.store(o.n_gen, std::memory_order_relaxed);
+        if (trim_new_stop(o.text, before, j.r.stop, o.stop_word)) { o.finish = "stop"; return false; }
+        if (o.n_gen >= S.max_new) { o.finish = "length"; return false; }
+        if (j.think_budget > 0) {
+            if (t == j.r.think_end) j.in_think = false;
+            else if (t == j.r.think_start) j.in_think = true;
+            else if (j.in_think) ++j.n_think;
+            if (j.in_think && j.n_think >= j.think_budget && utf8_ok(o.text) == o.text.size()) j.wrap = true;
+        }
+        publish(j, o.text.substr(0, utf8_ok(o.text.substr(0, o.text.size() - std::min(o.text.size(), S.maxstop ? S.maxstop - 1 : 0)))), false);
+        return true;
+    }
+    // t is the reply's next token and not in the state yet
+    void next(Slot & S, int32_t t) {
+        S.y = t;
+        if (!emit(S, t)) end(S);
+        else if (S.job->wrap) close_think(S);
+    }
+    // the thinking reached its budget: S.y, the closing sentence and </think> are read as a prompt is, and the answer follows.
+    // With no room left the reply goes on as it was
+    void close_think(Slot & S) {
+        Job & j = *S.job;
+        j.wrap = false; j.think_budget = 0;
+        std::vector<int32_t> w = tx->tokenize("\n\n" + j.r.think_msg + "\n", false, false);
+        for (int32_t t : tx->tokenize(close_, false, true)) w.push_back(t);
+        const int k = (int) w.size();
+        if (S.max_new - j.out.n_gen - k < 1) return;
+        fprintf(stderr, "g9-server: slot %d: thinking closed at %d tokens, %d left for the answer\n", S.id, j.n_think, S.max_new - j.out.n_gen - k);
+        j.in_think = false;
+        S.T = S.cur;
+        S.T.push_back(S.y);
+        for (int32_t t : w) {
+            S.smp->accept(t);
+            j.out.text += tx->piece(t, std::binary_search(j.r.keep.begin(), j.r.keep.end(), t));
+            S.T.push_back(t);
+        }
+        j.out.n_gen += k;
+        S.first = S.ready = false;
+    }
+
+    // one step for every writing slot, as many together as the engine takes
+    void write() {
+        std::vector<Slot *> v;
+        for (Slot & S : S_) {
+            if (!S.job || !S.ready) continue;
+            if (S.job->cancel || S.job->gone()) { S.job->out.finish = "cancelled"; end(S); continue; }
+            v.push_back(&S);
+        }
+        for (size_t a = 0; a < v.size();) {
+            const size_t n = std::min<size_t>(i_.batch, v.size() - a);
+            const std::vector<Slot *> g(v.begin() + a, v.begin() + a + n);
+            guard(g, [&] { step(g); });
+            a += n;
+        }
+    }
+    void step(const std::vector<Slot *> & g) {
+        std::vector<g9plug::Run> runs;
+        int left = i_.rows - (int) g.size(), top = 0;
+        bool whole = false;
+        for (Slot * p : g) {
+            Slot & S = *p;
+            Job & j = *S.job;
+            S.d.assign(1, S.y);
+            const int room = std::min({i_.drafts, left, S.max_new - j.out.n_gen, i_.n_ctx - (int) S.cur.size() - 2});
+            if (room > 0) {
+                S.d.resize(1 + room);
+                int n = std::max(0, std::min(room, e_->draft(S.id, S.y, &S.d[1], room)));
+                for (int k = 0; k < n; ++k) if (S.d[1 + k] < 0 || S.d[1 + k] >= i_.n_vocab) n = k;
+                S.d.resize(1 + n);
+                left -= n;
+            }
+            const int K = S.smp->topk_needed();
+            if (j.r.logprobs >= 0 || K <= 0 || K > i_.top) whole = true; else top = std::max(top, K);
+            runs.push_back({S.id, S.d.data(), (int) S.d.size()});
+        }
+        e_->step(runs.data(), (int) runs.size(), whole ? 0 : top);
+        // every row is read before a commit: an engine may use its buffers again then
+        struct Then { int keep; bool more; int32_t y; };
+        std::vector<Then> then;
+        int row = 0;
+        for (Slot * p : g) {
+            Slot & S = *p;
+            Job & j = *S.job;
+            const int nd = (int) S.d.size() - 1;
+            Then t{0, true, -1};
+            int k = 0;
+            for (;;) {   // a draft is taken while it is the sampler's own token there
+                const int32_t u = pick(S, row + k);
+                if (k == nd || u != S.d[1 + k]) { t.y = u; break; }
+                ++k;
+                t.more = emit(S, u);
+                if (!t.more || j.wrap) break;
+            }
+            // a draft that filled the thinking's budget stays out of the state, as a token without drafts would be
+            t.keep = t.more && j.wrap ? k : 1 + k;
+            if (t.more && j.wrap) S.y = S.d[k];
+            j.out.cycles += nd > 0; j.out.accepted += k;
+            j.out.by[0].cycles += nd > 0; j.out.by[0].tokens += nd; j.out.by[0].kept += k;
+            row += 1 + nd;
+            then.push_back(t);
+        }
+        for (size_t i = 0; i < g.size(); ++i) {
+            e_->commit(g[i]->id, then[i].keep);
+            g[i]->cur.insert(g[i]->cur.end(), g[i]->d.begin(), g[i]->d.begin() + then[i].keep);
+        }
+        for (size_t i = 0; i < g.size(); ++i) {
+            if (!then[i].more) end(*g[i]);
+            else if (g[i]->job->wrap) close_think(*g[i]);   // with no room for that, S.y is the next step's token
+            else next(*g[i], then[i].y);
+        }
+    }
+
+    void end(Slot & S) {
+        Job & j = *S.job;
+        GenOut & o = j.out;
+        const auto now = clk::now();
+        if (!S.ready && S.first) { g_pf.end(S.id); o.t_prompt = std::chrono::duration<double>(now - S.t0).count(); }
+        else o.t_gen = std::chrono::duration<double>(now - S.t1).count();
+        if (j.err.empty())
+            fprintf(stderr, "g9-server: %s, slot %d: prompt %d (%d reused) %.2f s, %d generated (%s), %.1f tok/s, %d of %d drafts kept\n", name_.c_str(), S.id,
+                    o.n_prompt, o.n_reused, o.t_prompt, o.n_gen, o.finish.c_str(), o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0, o.by[0].kept, o.by[0].tokens);
+        LiveSlot & l = live_[S.id];
+        l.n_prompt_cache = S.scope ? 0 : (int) S.cur.size();
+        l.processing.store(false, std::memory_order_release);
+        const std::shared_ptr<Job> p = std::move(S.job);
+        S.job.reset(); S.smp.reset();
+        S.used = ++tick_;
+        publish(*p, "", true);
+    }
+
+    std::unique_ptr<g9plug::Engine> e_;
+    const g9plug::Info i_;
+    const std::string name_, close_;
+    std::vector<Slot> S_;
+    std::unique_ptr<LiveSlot[]> live_;
+    std::vector<float> lg_, kv_;
+    std::vector<int32_t> ki_;
+    uint64_t tick_ = 0, round_ = 0;
+    std::string dead_;
+    std::mutex qm_;
+    std::condition_variable qcv_;
+    std::deque<std::shared_ptr<Job>> q_;
+    bool stop_ = false;
+    std::thread th_;
+};
+
+// The plugged-in engine for this file, card and start options, loaded, or null: Ruby's own engine runs then. not_for: a start
+// option the plug-in point has no part for, or empty.
+static std::unique_ptr<GenEngine> plug_engine(g9plug::Want w, Arch arch, int card, const std::string & not_for, int & n_ctx, int & drafts) {
+    const std::vector<g9plug::Entry> v = g9plug::to_try(engine_mode);
+    const bool named = engine_mode != "auto" && engine_mode != "off";
+    const auto no = [&](const std::string & what) {
+        fprintf(stderr, "g9-server: %s; Ruby's own engine runs\n", what.c_str());
+        return std::unique_ptr<GenEngine>();
+    };
+    if (v.empty()) return named ? no("--engine " + engine_mode + ": this build has no engine of that name") : nullptr;
+    const std::string who = named ? "engine " + engine_mode : "plugged-in engines";
+    if (arch != Arch::QWEN35 && arch != Arch::FLINT) return no(who + ": not for this model family yet");
+    if (!not_for.empty()) return no(who + ": not with " + not_for);
+#ifdef G9_TEST_ENGINE
+    const std::vector<g9plug::Card> cards = g9plug::list_cards(getenv("G9_TOY_SYS") ? getenv("G9_TOY_SYS") : "/sys");
+#else
+    const std::vector<g9plug::Card> cards = g9plug::list_cards();
+#endif
+    if (card < 0 || card >= (int) cards.size()) return no(who + ": card " + std::to_string(card) + " not found");
+    w.card = cards[card];
+    w.print = g9plug::layout_print(*w.file);
+    for (const g9plug::Entry & e : v) {
+        const std::string tag = std::string("engine ") + e.name;
+        try {
+            if (e.api != g9plug::API) throw std::runtime_error("written for version " + std::to_string(e.api) + " of the plug-in point, this is " + std::to_string(g9plug::API));
+            const g9plug::Offer o = e.check(w);
+            if (!o.no.empty()) throw std::runtime_error(o.no);
+            if (o.n_ctx < 256 || o.n_ctx > w.n_ctx || (w.ctx_given && o.n_ctx < w.n_ctx)) throw std::runtime_error("no room for a context of " + std::to_string(w.n_ctx) + " tokens");
+            const auto t0 = clk::now();
+            std::unique_ptr<g9plug::Engine> m = e.load(w, o);
+            if (!m) throw std::runtime_error("it did not load");
+            const g9plug::Info i = m->info();
+            if (i.slots != w.slots || i.n_ctx != o.n_ctx) throw std::runtime_error("it loaded with other sizes than it offered");
+            if (engine_check) exit(g9plug::Check(*m).run() ? 1 : 0);
+            auto g = std::make_unique<PlugEngine>(w.path, std::move(m), e.name, arch == Arch::FLINT ? "</think>" : "</think>\n\n");
+            no_hip = i.own_gpu;
+            n_ctx = o.n_ctx; drafts = i.drafts;
+            fprintf(stderr, "g9-server: engine %s on card %d (%s, %s), file layout %s, loaded in %.1f s: %d x %d tokens, up to %d drafts a step (--engine off: Ruby's own)\n",
+                    e.name, w.card.id, w.card.isa.c_str(), w.card.pci.c_str(), w.print.c_str(), std::chrono::duration<double>(clk::now() - t0).count(), i.slots, i.n_ctx, i.drafts);
+            return g;
+        } catch (const std::exception & x) { fprintf(stderr, "g9-server: %s: %s (file layout %s, card %s)\n", tag.c_str(), x.what(), w.print.c_str(), w.card.isa.c_str()); }
+    }
+    return no("no plugged-in engine for this start");
+}

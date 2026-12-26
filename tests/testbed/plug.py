@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""tests/testbed/plug.py: the plug-in point for engines (src/engine/engine.h) on the CPU, with a made-up engine (fake_plug.h).
+  plug.py [-k TEXT] [--bin PATH] [--model GGUF]
+The made-up engine's reply depends on every token its state holds, so a reply that is the same as a fresh one means that slots, prefix
+reuse, saved states, drafts and cancellation gave it the right tokens. Behind it, the scripted engine stands for Ruby's own.
+It proves nothing about a card, about speed, or about a real engine: --engine-check and tests/engine_match.py are for that."""
+import argparse, concurrent.futures, json, os, subprocess, sys, tempfile, time, traceback
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from harness import Server, call, free_port
+
+OWN = "This is the test engine's plain reply, always the same."   # the scripted engine: Ruby's own took the request
+CHECKS, A = [], None
+WORDS = "the river runs past an old mill where nobody has worked for a very long time and still its wheel turns in the rain".split()
+
+
+def check(f): CHECKS.append((f.__name__.replace("_", "-"), f)); return f
+def eq(got, want, what=""): assert got == want, f"{what}: got {str(got)[:300]!r}, want {str(want)[:300]!r}"
+def words(n, k=0): return " ".join(WORDS[(i * (k + 3) + i // 7 + k) % len(WORDS)] for i in range(n))
+
+
+def serve(toy=None, *args, slots=1, ctx=8192, env=None):
+    e = dict(env or {}, **({"G9_TOY": toy} if toy is not None else {}))
+    return Server(binary=A.bin, model=A.model, slots=slots, ctx=ctx, env=e, args=args)
+
+
+def ask(s, text, n=60, headers=None, status=200, **kw):
+    b = dict({"model": "m", "messages": text if isinstance(text, list) else [{"role": "user", "content": text}], "max_tokens": n, "temperature": 0,
+              "chat_template_kwargs": {"enable_thinking": False}}, **kw)
+    return s.post("/v1/chat/completions", b, status=status, headers=headers)
+
+
+def said(j): c = j["choices"][0]; return c["message"].get("content") or "", c["message"].get("reasoning_content") or "", c["finish_reason"], j["usage"]["completion_tokens"]
+def reused(j): return j["timings"]["cache_n"]
+
+
+KINDS = {"greedy": {}, "seeded": {"temperature": 0.9, "seed": 5, "top_k": 30}, "whole rows": {"temperature": 0.8, "seed": 6, "top_k": 0, "top_p": 0.9},
+         "penalties": {"temperature": 0.7, "seed": 7, "repeat_penalty": 1.2, "presence_penalty": 0.5}, "logprobs": {"logprobs": True, "top_logprobs": 3}}
+
+
+@check
+def drafts_never_change_a_reply():
+    for toy in ("saves", "keep"):
+        with serve(toy, "--mtp", "0") as a, serve(toy, "--mtp", "auto") as b, serve(toy + ",plain") as c:
+            for n in (20, 700):
+                for name, kw in KINDS.items():
+                    j, k, m = (ask(s, words(n), **kw) for s in (a, b, c))
+                    eq(said(k), said(j), f"{toy}, {n} words, {name}: drafts"); eq(said(m), said(j), f"{toy}, {n} words, {name}: no top()")
+                    eq(k["choices"][0].get("logprobs"), j["choices"][0].get("logprobs"), "logprobs")
+                    assert said(j)[0].strip(), "an empty reply"
+            assert " of 0 drafts kept" in a.log() and "engine toy on card 0" in b.log()
+            kept = [int(l.split("tok/s, ")[1].split()[0]) for l in b.log().splitlines() if "drafts kept" in l]
+            assert sum(kept) > 50, "drafts were hardly ever kept"
+
+
+@check
+def reuse_is_a_fresh_read():
+    long, sysm = words(900), {"role": "system", "content": words(500, 2)}
+    edit = long[:len(long) // 2] + " and then it stopped " + words(200, 5)
+    first = [sysm, {"role": "user", "content": words(300, 3)}]
+    other = [sysm, {"role": "user", "content": words(300, 4)}]
+    for toy in ("saves", "keep"):
+        with serve(toy, "--mtp", "auto") as f:
+            fresh = {}
+            for name, t in (("long", long), ("edit", edit), ("first", first), ("other", other)):
+                ask(f, words(40, len(name)) + name)   # something else in the slot: nothing shared but the template's start
+                j = ask(f, t); fresh[name] = said(j)
+        with serve(toy, "--mtp", "auto") as s:
+            eq(said(ask(s, long)), fresh["long"], "long")
+            j = ask(s, long); eq(said(j), fresh["long"], f"{toy}: again")
+            eq(j["usage"]["prompt_tokens"] - reused(j), 1 if toy == "saves" else j["usage"]["prompt_tokens"] - reused(j), "tokens read again")
+            j = ask(s, edit); eq(said(j), fresh["edit"], f"{toy}: edited")
+            assert toy == "saves" or reused(j) > 300, reused(j)
+            eq(said(ask(s, first)), fresh["first"], f"{toy}: first")
+            j = ask(s, other); eq(said(j), fresh["other"], f"{toy}: the same system prompt")
+            assert toy == "saves" or reused(j) > 400, reused(j)
+            turn = [*other, {"role": "assistant", "content": fresh["other"][0]}, {"role": "user", "content": "And then?"}]
+            j = ask(s, turn); assert reused(j) >= 700, f"the next turn kept {reused(j)}"
+
+
+@check
+def many_chats_at_once():
+    asks = [(words(30 + 90 * k, k), dict(list(KINDS.values())[k % 4])) for k in range(12)]
+    with serve("saves", "--mtp", "auto") as s:
+        want = [said(ask(s, "%d. " % k + t, 90, **kw)) for k, (t, kw) in enumerate(asks)]
+    for toy, slots in (("saves", 3), ("saves,batch", 4), ("saves,batch", 7)):
+        with serve(toy, "--mtp", "auto", slots=slots) as s, concurrent.futures.ThreadPoolExecutor(12) as ex:
+            got = list(ex.map(lambda x: said(ask(s, "%d. " % x[0] + x[1][0], 90, **x[1][1])), enumerate(asks)))
+            for k in range(12): eq(got[k], want[k], f"{toy}, {slots} slots, chat {k}")
+            st = s.get("/slots"); eq((len(st), [x["is_processing"] for x in st]), (slots, [False] * slots), "slots")
+
+
+@check
+def stops_and_limits():
+    with serve("saves", "--mtp", "auto") as s, serve("saves", "--mtp", "0") as p:
+        k = next(k for k in range(20) if len(said(ask(p, words(50, k), 80))[0]) > 200)
+        q = words(50, k)
+        t = said(ask(p, q, 80))[0]
+        for stop in (t[20:26], t[-30:-18]):
+            j = ask(s, q, 80, stop=[stop]); eq(said(j)[0], t[:t.index(stop)], "stop string"); eq(said(j)[2], "stop")
+        for n in (1, 2, 3, 7, 20): eq(said(ask(s, q, n)), said(ask(p, q, n)), f"max_tokens {n}"); eq(ask(s, q, n)["usage"]["completion_tokens"], n)
+        f = s.stream("/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": q}], "max_tokens": 80, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}})
+        eq("".join(x["choices"][0]["delta"].get("content") or "" for _, x in f if isinstance(x, dict) and x.get("choices")), t, "streamed")
+    with serve("saves", "--mtp", "auto", ctx=600) as s:
+        ends = [ask(s, words(480, k), 5000) for k in range(8)]   # some replies end by themselves before the context does
+        full = [j["usage"]["total_tokens"] for j in ends if said(j)[2] == "length"]; assert full and all(580 <= n <= 600 for n in full), full
+        st, _, d = s.raw("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": words(900)}]}); assert st >= 400, st
+        eq(said(ask(s, "Hello"))[3] > 0, True)
+
+
+@check
+def thinking_closes_in_time():
+    kw = {"chat_template_kwargs": {"enable_thinking": True}}
+    with serve("saves", "--mtp", "auto", env={"G9_THINK_ROOM": "1"}) as s, serve("saves", "--mtp", "0", env={"G9_THINK_ROOM": "1"}) as p:
+        closed = 0
+        for k in range(6):
+            a, b = (said(ask(x, words(60, k), 400, reasoning_budget_tokens=25 + k, reasoning_budget_message="Enough of that.", **kw)) for x in (s, p))
+            eq(a, b, f"budget {25 + k}")
+            closed += "Enough of that." in a[1]
+        assert closed >= 4 and "thinking closed at" in s.log(), closed
+
+
+@check
+def grammar_holds():
+    schema = {"type": "object", "properties": {"mill": {"enum": ["old", "new"]}, "wheel": {"type": "boolean"}}, "required": ["mill", "wheel"], "additionalProperties": False}
+    f = {"type": "json_schema", "json_schema": {"name": "x", "strict": True, "schema": schema}}
+    with serve("saves", "--mtp", "auto") as s, serve("saves", "--mtp", "0") as p:
+        for k, kw in enumerate((KINDS["greedy"], KINDS["seeded"], KINDS["whole rows"])):
+            a, b = (said(ask(x, words(40, k), 200, response_format=f, **kw)) for x in (s, p))
+            eq(a, b, "drafts"); o = json.loads(a[0]); assert set(o) == {"mill", "wheel"} and o["mill"] in ("old", "new"), o
+
+
+@check
+def clients_that_leave():
+    with serve("saves,batch", "--mtp", "auto", slots=2) as s:
+        want = said(ask(s, words(400, 1)))
+        for wait in (0.0, 0.05, 0.3):
+            hs = [s.open("/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": words(3000, k + 5)}], "max_tokens": 4000, "stream": True}) for k in range(5)]
+            time.sleep(wait)
+            for h in hs: h.drop()
+        t0 = time.time()
+        while any(x["is_processing"] for x in s.get("/slots")): assert time.time() - t0 < 20, "a slot went on without its client"; time.sleep(0.02)
+        eq(said(ask(s, words(400, 1))), want, "after them")
+        assert "ruby_prefill_tokens_total 0" in s.raw("GET", "/metrics")[2].decode()
+
+
+@check
+def a_failed_step_ends_one_request():
+    with serve("saves,break=throw", "--mtp", "0") as s, serve("saves", "--mtp", "0") as p:
+        st, _, d = s.raw("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": words(30)}], "max_tokens": 300, "temperature": 0})
+        assert st >= 500 and b"fell over" in d, (st, d)
+        eq(said(ask(s, words(700))), said(ask(p, words(700))), "the next request")
+
+
+@check
+def sessions_stay_apart():
+    t = words(700, 1)
+    with serve("saves", "--mtp", "auto") as s:
+        a = ask(s, t, headers={"X-Ruby-Session": "a" * 64}); b = ask(s, t, headers={"X-Ruby-Session": "b" * 64}); c = ask(s, t)
+        eq((reused(a), reused(b), reused(c)), (0, 0, 0), "another session's chat"); eq(said(b), said(a)); eq(said(c), said(a))
+        d = ask(s, t); assert reused(d) > 600, reused(d)
+
+
+@check
+def ruby_runs_when_no_engine_does():
+    sysfs = tempfile.TemporaryDirectory()
+    n = Path(sysfs.name) / "class/kfd/kfd/topology/nodes"
+    for k, (simd, ver) in enumerate(((0, 0), (240, 90008), (240, 90006))):
+        (n / str(k)).mkdir(parents=True); (n / str(k) / "properties").write_text(f"simd_count {simd}\ngfx_target_version {ver}\nlocation_id {k * 256}\ndomain 0\n")
+    cards = {"G9_TOY_SYS": sysfs.name}
+    cases = {   # name: (G9_TOY, arguments, environment, what the log says)
+        "no engine": (None, (), {}, None), "off": ("saves", ("--engine", "off"), {}, None), "off by G9_ENGINE": ("saves", (), {"G9_ENGINE": "off"}, None),
+        "another file": ("nofit", (), {}, "not the one it was written for"), "load fails": ("noload", (), {}, "out of memory on the card"),
+        "wrong vocabulary": ("vocab", (), {}, "its vocabulary is"), "unknown name": ("saves", ("--engine", "nobody"), {}, "no engine of that name"),
+        "older interface": ("saves", ("--engine", "toy-old"), {}, "version 2 of the plug-in point"), "chat resume": ("saves", ("--chat-resume", "100"), {}, "not with --chat-resume"),
+        "KV in host memory": ("saves", (), {"G9_KV_HOST": "1"}, "not with G9_KV_HOST"), "another card": ("saves", (), cards, "needs a gfx906 card"),
+        "only by name": ("saves,byname", (), {}, None)}
+    def one(x):
+        name, (toy, args, env, log) = x
+        with serve(toy, *args, env=env) as s:
+            eq(said(ask(s, "Hello"))[0], OWN, name)
+            assert log is None or (log in s.log() and "Ruby's own engine runs" in s.log()), f"{name}: {s.log()[-600:]}"
+            assert log is not None or "own engine runs" not in s.log(), name
+    with concurrent.futures.ThreadPoolExecutor(5) as ex: list(ex.map(one, cases.items()))
+    for args, env in ((("--cards", "1"), cards), (("--engine", "toy"), {})):
+        with serve("saves,byname", "--engine", "toy", *args, env=env) as s: assert said(ask(s, "Hello"))[0] != OWN and "engine toy on card" in s.log()
+    with serve("saves", env=dict(cards, HIP_VISIBLE_DEVICES="1")) as s: assert "engine toy on card 0 (gfx906, 0000:02:00.0)" in s.log(), s.log()[-500:]
+
+
+@check
+def the_checks_find_every_fault():
+    want = {"saves": None, "keep": None, "saves,batch": None, "plain": None, "break=draft": "right drafts", "break=commit": "wrong drafts", "break=save": "save and load",
+            "break=slot": "other slots", "break=top": "top()", "keep,break=back": "going back", "break=throw": "the same again"}
+    def one(x):
+        toy, fault = x
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("G9_", "RUBY_"))}
+        p = subprocess.run([A.bin, A.model, "--control-port", str(free_port()), "--slots", "2", "--ctx", "4096", "--engine-check"], env=dict(env, G9_TOY=toy), capture_output=True, text=True, timeout=60)
+        eq(p.returncode, 1 if fault else 0, toy + p.stdout[-400:])
+        assert fault is None or "FAIL " + fault in p.stdout, p.stdout
+    with concurrent.futures.ThreadPoolExecutor(6) as ex: list(ex.map(one, want.items()))
+
+
+@check
+def the_match_test_tells_engines_apart():
+    tool = Path(__file__).resolve().parents[1] / "engine_match.py"
+    with tempfile.TemporaryDirectory() as d:
+        def rec(x):
+            with serve(x[1], "--mtp", x[2], ctx=16384) as s: subprocess.run([sys.executable, "-B", tool, "record", f"http://127.0.0.1:{s.port}", f"{d}/{x[0]}", "--key", s.key], check=True, capture_output=True)
+        with concurrent.futures.ThreadPoolExecutor(3) as ex: list(ex.map(rec, (("a", "saves", "0"), ("b", "saves", "auto"), ("c", "keep", "auto"))))
+        cmp = lambda x, y: subprocess.run([sys.executable, "-B", tool, "compare", f"{d}/{x}", f"{d}/{y}"], capture_output=True, text=True)
+        r = cmp("a", "b"); eq(r.returncode, 0, r.stdout); assert "PASSED" in r.stdout
+        r = cmp("a", "c"); eq(r.returncode, 1, r.stdout); assert "KLD" in r.stdout and "FAIL" in r.stdout   # its long prompts are read in other passes
+
+
+def main():
+    global A
+    ap = argparse.ArgumentParser(); ap.add_argument("-k", default=""); ap.add_argument("--bin"); ap.add_argument("--model")
+    A = ap.parse_args()
+    from harness import MODELS, ROOT
+    A.bin = A.bin or str(ROOT / "build-testbed/g9-testbed"); A.model = A.model or next((m for m in MODELS if m and Path(m).is_file()), None)
+    t0 = time.time()
+    def run(c):
+        t = time.time()
+        try: c[1](); err = ""
+        except BaseException: err = traceback.format_exc(limit=-3)
+        print(f"{'FAIL' if err else 'PASS'}  {c[0]} ({time.time() - t:.1f} s){': ' + err.strip() if err else ''}", flush=True)
+        return bool(err)
+    todo = [c for c in CHECKS if A.k in c[0]]
+    with concurrent.futures.ThreadPoolExecutor(4) as ex: bad = sum(ex.map(run, todo))
+    print(f"{'FAILED' if bad else 'OK'}: {len(todo) - bad} passed, {bad} failed of {len(todo)} in {time.time() - t0:.1f} s")
+    return 1 if bad or not todo else 0
+
+
+if __name__ == "__main__": sys.exit(main())

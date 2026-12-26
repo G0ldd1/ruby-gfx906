@@ -41,6 +41,7 @@ WORKDIR /opt/ruby
 COPY CMakeLists.txt ./
 COPY third_party third_party
 COPY src src
+COPY engines engines
 COPY tools tools
 RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \

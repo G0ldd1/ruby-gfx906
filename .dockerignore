@@ -4,6 +4,7 @@
 !CMakeLists.txt
 !third_party
 !src
+!engines
 !tools
 !tune
 !docker/entrypoint.sh
