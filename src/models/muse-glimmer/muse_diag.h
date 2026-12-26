@@ -61,16 +61,15 @@ const int MUSE_BLOCKS_FULL = 52;
 // only up to this number - and only up to the file's own trained context when THAT is smaller, which muse_check_bound
 // in muse_diag.hip enforces at BOTH shared entry paths (muse_check_prompt, so the handle's run and muse_greedy, and
 // the diagnostic ladder directly: library calls included, prefill-only runs included) before any upload or sizing.
-// It bounds the ASK, not the allocation - what an ask actually sizes is muse_seq_bytes / scratch_bytes_for, and
-// whether that fits the card is answered by muse_check_room inside MuseModel::run and muse_diagnostic BEFORE
-// anything is allocated. Two steps of the pinned file's own 2048 window: a bounded extension, not a leap to some
-// other model's 32K or 512K.
-const int MUSE_SEQ_CAP_MAX = 32768;
+// Bounded generation reserves the declared capacity. The eager and
+// diagnostic routes cannot use the fused kernel's long-context limit.
+const int MUSE_SEQ_CAP_MAX = 524288;
+const int MUSE_EAGER_CAP_MAX = 32768;
 
 struct MuseConfig;   // config.h: the free ceiling helper below reads its trained-context field; no include here (pimpl header)
 struct DevBuf;       // core/device.h: the batch residual selector below takes it by reference; no include here
 
-// The one ceiling a declared bound may reach: min(MUSE_SEQ_CAP_MAX, the file's trained context when stated).
+// The one ceiling a declared bound may reach: the lower of the route and trained limits.
 // The library enforces it at both shared entry paths; every tool that refuses --ctx on its own asks THE SAME number.
 long long muse_seq_ceiling(const MuseConfig & c);
 
@@ -270,8 +269,7 @@ struct MuseRunReq {
     // It sits with the run-shape asks and every caller here fills the struct by named field, so no existing
     // construction of it gains a quantized plane by accident. A `q8_0` ask is served on the bounded route, which such
     // an ask selects; nothing answers it with f16 planes or the reverse - the run refuses instead. This is the run's
-    // own ask: the cache it describes belongs to this run and is released when the run ends, so no two runs share a
-    // plane type, and no server or CLI option has to be re-read by the cache itself.
+    // own ask. A retained prefix is eligible only with these same plane types.
     MuseKvPlanes kv;
     std::function<bool(int32_t)> stop_at;
     std::function<bool(int32_t)> on_token;
@@ -279,12 +277,13 @@ struct MuseRunReq {
 };
 
 // What one run of the handle leaves behind: the ids it FED, in order, which is the completion; `stop` as to which
-// bound ended it; the unfed final prediction and its margin; the two timings; and the note. The prompt's state is
-// gone by the time this is returned, so the next run starts from nothing but the weights.
+// bound ended it; the unfed final prediction and its margin; the two timings; and the note. The optional prefix slot is private to the handle.
 struct MuseRun {
     int graph_captures = 0, graph_replays = 0;
     unsigned long long decode_selection_bytes = 0;
     std::vector<double> decode_margins;
+    int reused_tokens = 0, kv_capacity = 0;
+    long long kv_bytes = 0, free_at_head = 0;
     std::vector<int32_t> ids;
     std::string stop;              // "requested-count", "end-of-text" or "cancelled" (on_token answered false)
     int32_t pending = -1;          // the unfed final prediction; -1 only when no step ran
@@ -299,11 +298,10 @@ struct MuseRun {
 // several requests from one process builds one once and calls `run`, so a second request no longer reads the file
 // again or uploads the weights again - which is the whole reason for this class.
 //
-// What is NOT here is the state of a request. Every buffer whose row count is the prompt's length, both scratch
-// chains, the per-layer KV cache and the absolute-position array are locals of `run`, sized to that request, and
-// freed when it returns or throws: a request inherits no rows, no positions and no counters from the one before it,
-// and an error partway through a run releases what that run allocated through the same guards. One run at a time
-// per handle; a caller that has several threads serialises them itself (the server's Muse engine holds a mutex).
+// G9_MUSE_PREFIX_CACHE=1 retains a single successful generation's KV on this
+// handle. Other settings clear the slot on the next run. Reuse requires an
+// identical token prefix, plane types, bound and attention mode. The caller
+// serializes requests on each handle (the server's Muse engine holds a mutex).
 // The device a handle runs on is the one that is current when it is constructed: a caller whose threads start on
 // another card sets that card current before opening the handle and before each run (as the server's engine does).
 //
@@ -449,7 +447,7 @@ struct MuseBoundedNeed {
     long long staging_k_b = 0, staging_v_b = 0, decode_rows = 0, decode_b = 0;
 };
 MuseBoundedNeed muse_bounded_need(const MuseConfig & c, long long seq_rows, long long head_rows,
-                                  int admit, const char * who, const MuseKvPlanes & kv = MuseKvPlanes{});
+                                  int admit, const char * who, const MuseKvPlanes & kv = MuseKvPlanes{}, bool direct = false);
 
 // The prompt gate muse_greedy and the handle's run both pass through BEFORE any device work: empty prompt, step
 // count below one, prompt length or prompt+steps sum past int, a token outside the vocabulary, a declared cap

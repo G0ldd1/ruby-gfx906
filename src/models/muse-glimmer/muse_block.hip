@@ -1,4 +1,5 @@
 #include "muse_graph.h"
+#include "muse_attn_fused.h"
 // One Muse Glimmer transformer block on Ruby's own g9core/HIP path. See muse_block.h for why the
 // block is split into a head and a tail, and for the rule that an unsupported operation throws a
 // named gap instead of computing something else.
@@ -415,7 +416,7 @@ void MuseKvCache::init(int n_layers, int cap_rows, int kvd) {
 // Bookkeeping then mirrors init(): vectors sized before any allocation, pointers allocated directly into
 // owned storage, so no window exists in which a live allocation is unowned (r2 verdict, point 4).
 void MuseKvCache::init_bounded(int n_layers, int cap_rows, int kvd, const std::vector<bool> & is_swa,
-                               int window, int admit, const MuseKvPlanes & kv) {
+                               int window, int admit, const MuseKvPlanes & kv, bool direct) {
     release();
     if (n_layers <= 0 || cap_rows <= 0 || kvd <= 0 || window <= 0 || admit <= 0 ||
         (size_t) n_layers != is_swa.size())
@@ -458,7 +459,7 @@ void MuseKvCache::init_bounded(int n_layers, int cap_rows, int kvd, const std::v
     // BL-116: PER PLANE, because a quantized K plane and an f16 V plane cost different amounts and both numbers are
     // realized properties of the run. For f16/f16 `k_row_bytes + v_row_bytes` multiplies out to exactly the
     // `2 * kv_dim * sizeof(half)` row the accepted route charged, so every accepted bounded literal still holds.
-    // The quantized route adds its own read-decode scratch to the ask - `decode_rows` rows of f16 per quantized
+    // The eager quantized route adds its own read-decode scratch to the ask - `decode_rows` rows of f16 per quantized
     // plane, where decode_rows is the deepest read any layer of this geometry can be asked for, ring or staging -
     // so a card that cannot hold the read path is refused here, not at the first block.
     std::string kind_why;
@@ -470,7 +471,7 @@ void MuseKvCache::init_bounded(int n_layers, int cap_rows, int kvd, const std::v
         throw std::runtime_error(std::string(muse_blk_gap_cache_kind) + ": " + kind_why);
     kinds = kv;
     q8_blocks = kinds.quantized() ? kvd / 32 : 0;
-    decode_rows = kinds.quantized() ? ((long long) cap_rows > (long long) ws_rows ? (long long) cap_rows
+    decode_rows = !direct && kinds.quantized() ? ((long long) cap_rows > (long long) ws_rows ? (long long) cap_rows
                                                                                   : (long long) ws_rows)
                                     : 0LL;
     const long long row_bytes = k_row_bytes + v_row_bytes;   // one row of both planes, whatever their types
@@ -552,14 +553,14 @@ void MuseKvCache::init_bounded(int n_layers, int cap_rows, int kvd, const std::v
     // the deepest read this geometry can ask for and reused by every layer, so nothing here grows with the number of
     // layers and nothing survives the block that used it.
     const size_t dq_bytes = (size_t) (decode_rows * (long long) kvd * 2LL);
-    if (kv.k == MuseKvKind::q8_0) {
+    if (dq_bytes && kv.k == MuseKvKind::q8_0) {
         dq_k = nullptr;
         e = hipMalloc(&dq_k, dq_bytes);
         if (e == hipErrorOutOfMemory) out_of_vram(dq_bytes);
         b_ck(e, "bounded KV q8 read-decode scratch K allocation");
         b_ck(hipMemset(dq_k, 0, dq_bytes), "zero bounded KV q8 read-decode scratch K");
     }
-    if (kv.v == MuseKvKind::q8_0) {
+    if (dq_bytes && kv.v == MuseKvKind::q8_0) {
         dq_v = nullptr;
         e = hipMalloc(&dq_v, dq_bytes);
         if (e == hipErrorOutOfMemory) out_of_vram(dq_bytes);
@@ -1539,8 +1540,8 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     // is written) and the attention read is served from the per-block f16 decode of the stored codes. `kv_packed` is
     // what keeps the accepted f16 launch below from also writing this batch - one batch, one writer.
     bool kv_packed = false;
+    MuseKvSlot sl{};
     if (bc.kv) {
-        MuseKvSlot sl;
         bc.kv->slot(bc.layer, bc.pbase, T, st, &sl);
         kc_p = sl.k_pack;
         vc_p = sl.v_pack;
@@ -1549,7 +1550,9 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
         attn_pbase = sl.pbase_attn;
         if (bc.kv->quantized()) {
             bc.kv->pack_planes(sl, k_rope, v.as<float>(), T, st);
-            bc.kv->decode_planes(sl, st, &kc_r, &vc_r);
+            if (!bc.fused_workspace) bc.kv->decode_planes(sl, st, &kc_r, &vc_r);
+            else if (bc.kv->poisoned || sl.read_rows != attn_pbase + T)
+                throw std::runtime_error("muse: invalid direct KV read");
             kc_p = vc_p = nullptr;   // no f16 pack destination exists on this route; see the guard below
             kv_packed = true;
         }
@@ -1588,18 +1591,28 @@ void muse_block_tail(const MuseBlockCtx & bc, const DevBuf & q, const DevBuf & k
     // they always have. Every query inside its first window computes boundary 0 and takes exactly the loops the
     // accepted runs took, so those bytes do not move - see k_attn_softmax (gemm.hip) for the same statement.
     const bool swa_layer = (size_t) bc.layer < c.is_swa.size() && c.is_swa[bc.layer];
-    bc.gemm->attn(q_rope, kc_r, vc_r, gate.as<float>(), ao.as<float>(), T, attn_pbase, NH, NKV,
-                  HD, 1.0f / sqrtf((float) HD), (swa_layer && c.n_swa > 0) ? c.n_swa : 0);
+    const int win = swa_layer && c.n_swa > 0 ? c.n_swa : 0;
+    if (bc.fused_workspace) {
+        if (NH != 32 || NKV != 2 || HD != 128)
+            throw std::runtime_error("muse: unsupported fused attention dimensions");
+        auto plane = [](const __half * f, const MuseKvSlot::Q8Plane & p) -> MusePlane {
+            if (f) return {f, nullptr};
+            if (!p.read_codes || !p.read_scales) throw std::runtime_error("muse: missing q8 plane");
+            return {p.read_codes, p.read_scales};
+        };
+        muse_attn_fused(st, q_rope, plane(kc_r,sl.k8), plane(vc_r,sl.v8), gate.as<float>(),
+                        ao.as<float>(), T, attn_pbase, win, bc.fused_workspace);
+    } else {
+        bc.gemm->attn(q_rope, kc_r, vc_r, gate.as<float>(), ao.as<float>(), T, attn_pbase, NH, NKV,
+                       HD, 1.0f / sqrtf((float) HD), win);
+    }
     b_wait(st, "attention", w);
-    // The op token ATTENTION is a LOCAL diagnostic label, not a member of the accepted operation
-    // vocabulary: this engine runs no flash-attention kernel, so claiming FLASH_ATTN_EXT would describe a
-    // kernel that does not exist here. One row covers the reference's attn_out, attn_gate_sig and
-    // attn_gated nodes because the gate is fused inside Gemm::attn; the row says so, and the comparison
-    // joins on operation and inputs rather than on a name either side invented.
+    // Both routes fuse the sigmoid gate into the attention output.
     rep->stage(muse_blk_stage_name(bc, "attn_gated"), "ATTENTION", bc.layer, { HD, (int64_t) T * NH, 1, 1 },
                (rope_on ? b_in(bc, "Qcur_rope") + "," + b_in(bc, "Kcur_rope") + ",Vcur" : b_in(bc, "Qcur_normed") + "," + b_in(bc, "Kcur_normed") + ",Vcur") +
-                   ",gate,op-label-is-local-diagnostic=yes,realised=two-rocblas-gemms+k_attn_softmax+k_attn_gate"
-                   "(gemm.hip:1493-1523),kv_dtype=" +
+                   (bc.fused_workspace ? ",gate,op-label-is-local-diagnostic=yes,realised=fused-online-gqa,kv_dtype=" :
+                    ",gate,op-label-is-local-diagnostic=yes,realised=two-rocblas-gemms+k_attn_softmax+k_attn_gate"
+                    "(gemm.hip:1493-1523),kv_dtype=") +
                    // BL-116: the RETAINED types, from the cache that was built, not from what was asked. Both planes
                    // f16 - every route before BL-116 - still writes exactly `kv_dtype=f16`, so those rows do not move.
                    (bc.kv ? bc.kv->plane_note() : std::string("f16")) +

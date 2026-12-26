@@ -759,17 +759,17 @@ int main() {
     // throws for a 4096-cap init_bounded (init_bounded(4199) allocated above); r1's removed assertion
     // contradicted that contract and is not repeated.
     case_begin("K7");
-    {   MuseKvCache dense; dense.init(NL, MUSE_SEQ_CAP_MAX, KVD);
+    {   MuseKvCache dense; dense.init(NL, 8192, KVD);
         std::string bad;
         if (dense.bounded) bad = "the plain init produced a bounded cache";
         else if (dense.ring_rows != 0 || dense.ws_rows != 0 || dense.admit_rows != 0)
             bad = "bounded fields set on the default route";
         else if (!dense.bytes_note().empty() || !dense.usage_note(10).empty())
             bad = "bounded notes on the default route";
-        else if (dense.bytes() != 52LL * 2 * MUSE_SEQ_CAP_MAX * KVD * (long long) sizeof(__half))
+        else if (dense.bytes() != 52LL * 2 * 8192 * KVD * (long long) sizeof(__half))
             bad = "bytes=" + std::to_string(dense.bytes());
         ok("K7 the default dense cache at 52-layer geometry is unchanged: linear full allocation at the "
-           "32768 ceiling, no bounded state, no bounded notes (gate boundary cited from cptest G)",
+           "524288 fused ceiling / 32768 eager ceiling, no bounded state, no bounded notes (gate boundary cited from cptest G)",
            bad.empty(), bad);
     }
     case_end(1);

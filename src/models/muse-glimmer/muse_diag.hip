@@ -1,4 +1,5 @@
 #include "muse_graph.h"
+#include "muse_attn_fused.h"
 #include "muse_diag.h"
 
 #include <cmath>
@@ -787,7 +788,7 @@ long long muse_kv_plane_row_bytes(MuseKvKind kind, int kv_dim, std::string * why
 // scratch appears ONLY when a plane is `q8_0`: it is the f16 rows the attention read is served from for this block,
 // bounded by the deepest read any layer of this run can ask for, reused by every layer, and never retained.
 MuseBoundedNeed muse_bounded_need(const MuseConfig & c, long long seq_rows, long long head_rows,
-                                  int admit, const char * who, const MuseKvPlanes & kvk) {
+                                  int admit, const char * who, const MuseKvPlanes & kvk, bool direct) {
     MuseBoundedNeed n;
     const long long window = (long long) c.n_swa;   // >0: muse_kv_bounded_requested refused a windowless file
     n.ring_rows = window < seq_rows ? window : seq_rows;
@@ -808,7 +809,7 @@ MuseBoundedNeed muse_bounded_need(const MuseConfig & c, long long seq_rows, long
     // plane is quantized - an f16/f16 cache allocates no read scratch and B2c requires the estimator to say so.
     // The deepest read any layer can ask for is the run bound or the staging depth, whichever is deeper, and only a
     // `q8_0` plane needs a buffer of that depth at all.
-    n.decode_rows = kvk.quantized() ? (seq_rows > n.ws_rows ? seq_rows : n.ws_rows) : 0LL;
+    n.decode_rows = !direct && kvk.quantized() ? (seq_rows > n.ws_rows ? seq_rows : n.ws_rows) : 0LL;
     const long long row_bytes = n.k_row_bytes + n.v_row_bytes;     // one row of both planes, f16 route unchanged
     long long a = 0, b = 0, t1 = 0, t2 = 0, h2 = 0, kv = 0, lg = 0, lower = 0, need = 0;
     long long rk = 0, rv = 0, sk = 0, sv = 0, stg = 0, dq = 0, dq_b = 0;
@@ -841,6 +842,7 @@ MuseBoundedNeed muse_bounded_need(const MuseConfig & c, long long seq_rows, long
         __builtin_mul_overflow(head_rows, 2LL, &h2) ||
         __builtin_mul_overflow(h2, (long long) c.n_vocab * 4LL, &lg) ||
         __builtin_add_overflow(lower, lg, &lower) ||
+        __builtin_add_overflow(lower, direct ? (long long)muse_attn_workspace : 0LL, &lower) ||
         __builtin_add_overflow(lower, MUSE_ROOM_HEADROOM_B, &need))
         throw std::runtime_error(std::string("muse-diag: ") + who + " has a bounded geometry (" +
                                  std::to_string(n.nswa) + " windowed x " + std::to_string(n.ring_rows) + " + " +
@@ -877,16 +879,23 @@ MuseBoundedNeed muse_bounded_need(const MuseConfig & c, long long seq_rows, long
 }
 
 static long long muse_check_room_bounded(const MuseConfig & c, long long seq_rows, long long head_rows,
-                                         int admit, const char * who, const MuseKvPlanes & kvk) {
-    const MuseBoundedNeed n = muse_bounded_need(c, seq_rows, head_rows, admit, who, kvk);
+                                         int admit, const char * who, const MuseKvPlanes & kvk, bool direct, long long resident, long long snapshot) {
+    const MuseBoundedNeed n = muse_bounded_need(c, seq_rows, head_rows, admit, who, kvk, direct);
     size_t free_b = 0, total_b = 0;
     if (hipMemGetInfo(&free_b, &total_b) != hipSuccess)
         throw std::runtime_error(std::string("muse-diag: ") + who + " is a bounded ask whose sizing came from"
                                  " arithmetic, and the card would not answer the free-memory question; refused"
                                  " before allocating");
-    if ((long long) free_b < n.need_b)
-        throw std::runtime_error(std::string("muse-diag: ") + who + " would size AT LEAST " + std::to_string(n.need_b) +
-                                 " bytes: a checked lower bound of " + std::to_string(n.lower_b) + " (retained " +
+    if (resident < 0 || resident > n.retained_b + n.staging_b + n.decode_b)
+        throw std::runtime_error("muse: inconsistent resident KV accounting");
+    long long required = 0;
+    if (snapshot < 0 || __builtin_add_overflow(n.need_b - resident, snapshot, &required))
+        throw std::runtime_error("muse: prefix snapshot exceeds accounting range");
+    if ((long long) free_b < required)
+        throw std::runtime_error(std::string("muse-diag: ") + who + " would size AT LEAST " + std::to_string(required) +
+                                 " bytes: a checked lower bound of " + std::to_string(n.lower_b) +
+                                 " minus resident KV " + std::to_string(resident) +
+                                 " plus new snapshot " + std::to_string(snapshot) + " (retained " +
                                  std::to_string(n.nswa) + " windowed rings x " + std::to_string(n.ring_rows) +
                                  " rows + " +
                                  std::to_string(n.nfull) + " full-attention layers x " + std::to_string(seq_rows) +
@@ -898,14 +907,19 @@ static long long muse_check_room_bounded(const MuseConfig & c, long long seq_row
                                  std::to_string(MUSE_ROOM_HEADROOM_B) + " headroom for the unmodelled scratch; the"
                                  " card reports " + std::to_string((long long) free_b) + " free of " +
                                  std::to_string((long long) total_b) + "; refused before allocating");
-    return n.need_b;
+    return required;
+}
+
+static bool muse_fused_enabled(const MuseConfig & c) {
+    const char * mode = getenv("G9_MUSE_FUSED_ATTN");
+    return (!mode || !strcmp(mode, "1")) && c.n_head == 32 && c.n_head_kv == 2 && c.head_dim == 128;
 }
 
 // The one ceiling a declared bound may reach: the smaller of the built MUSE_SEQ_CAP_MAX and the file's own trained
 // context when that is stated and smaller. Exported so the MuseEngine startup line and the CLI Muse branches check
 // the SAME number the library enforces - CTX-2 asked for one rule, not three that happen to agree.
 long long muse_seq_ceiling(const MuseConfig & c) {
-    const long long built = MUSE_SEQ_CAP_MAX;
+    const long long built = muse_fused_enabled(c) ? MUSE_SEQ_CAP_MAX : MUSE_EAGER_CAP_MAX;
     const long long trained = c.n_ctx_train > 0 ? (long long) c.n_ctx_train : built;
     return trained < built ? trained : built;
 }
@@ -1042,6 +1056,8 @@ static void muse_check_bound(const MuseConfig & c, int seq_cap) {
         return;
     }
     const long long ceiling = muse_seq_ceiling(c);
+    if (seq_cap > MUSE_EAGER_CAP_MAX && !muse_fused_enabled(c))
+        throw std::runtime_error("muse: eager attention is limited to 32768 keys; larger bounds require fused attention");
     if ((long long) seq_cap > ceiling)
         throw std::runtime_error("muse-diag: a declared bound of " + std::to_string(seq_cap) + " keys is above this"
                                  " route's ceiling of " + std::to_string(ceiling) + " (the smaller of the built"
@@ -1277,6 +1293,8 @@ DiagReport muse_diagnostic(const std::string & model_path, const std::vector<int
     // into a refusal that names its own numbers before a single weight is uploaded. Exactly-window (sum == n_swa) is
     // accepted, matching b_validate's `>`; one past it is refused, not truncated and never wrapped.
     muse_check_bound(c, seq_cap);   // sign, ceiling, trained-context and never-shortens rules: one rule, every entry
+    if (seq_cap > MUSE_EAGER_CAP_MAX)
+        throw std::runtime_error("muse diagnostic uses eager attention and is limited to 32768 keys");
     const long long run_bound = seq_cap > 0 ? (long long) seq_cap : (long long) c.n_swa;
     {
         const long long total_keys = (long long) T + (long long) decode_count;
@@ -1954,12 +1972,63 @@ static void muse_check_file(const GGUFFile & f, const MuseConfig & c, int n_bloc
                                  " file does not carry one");
 }
 
-// What a handle holds, and nothing else: the mapped file the embedding rows are read from, the config the arithmetic
-// comes from, the uploaded weights, the stream every kernel of every run is queued on, the GEMM engine that owns the
-// dequantising stream and its scratch, and the two statements a caller prints (which device, which pattern). Members
-// are made in the order below and released in the reverse of it: the GEMM engine goes before the stream it syncs on,
-// and the stream before the buffers it queued work for.
+// One owner at a time. run() removes the slot before writing any suffix.
+// Only a complete, synchronized request publishes it again. Global rows
+// before the checkpoint are immutable. SWA rows need an independent copy
+// because a later suffix can overwrite every physical ring position.
+struct MusePrefix {
+    MuseKvCache kv;
+    DevBuf rings;
+    std::vector<int32_t> ids;
+    int checkpoint = 0, declared = 0;
+    bool fused = false, allow_append = false;
+
+    bool complete(int rows) const {
+        return kv.bounded && !kv.poisoned && kv.ws_owner < 0 && kv.layers == MUSE_BLOCKS_FULL &&
+               kv.phys_hw == rows && kv.filled.size() == (size_t)kv.layers &&
+               std::all_of(kv.filled.begin(), kv.filled.end(), [rows](int n) { return n == rows; }) &&
+               std::none_of(kv.in_flight.begin(), kv.in_flight.end(), [](char f) { return f != 0; });
+    }
+
+    int match(const MuseRunReq & req, bool use_fused, int capacity) const {
+        if (req.seq_cap != declared || kv.capacity != capacity || req.kv.k != kv.kinds.k ||
+            req.kv.v != kv.kinds.v || use_fused != fused || !complete((int)ids.size())) return 0;
+        const auto & prompt = req.ids;
+        // Always leave at least one new row for the logits head.
+        if (allow_append && !ids.empty() && ids.size() < prompt.size() && std::equal(ids.begin(),ids.end(),prompt.begin()))
+            return (int)ids.size();
+        if (rings.p && checkpoint > 0 && checkpoint <= (int)ids.size() && checkpoint < (int)prompt.size() &&
+            std::equal(ids.begin(),ids.begin()+checkpoint,prompt.begin())) return checkpoint;
+        return 0;
+    }
+
+    void transfer(hipStream_t st, bool restore) {
+        size_t offset = 0;
+        auto copy = [&](void * plane, long long width) {
+            size_t bytes = size_t(kv.ring_rows)*width;
+            if (offset > rings.n || bytes > rings.n-offset)
+                throw std::runtime_error("muse: invalid prefix snapshot size");
+            void * snapshot = rings.as<unsigned char>() + offset;
+            ck(hipMemcpyAsync(restore ? plane : snapshot, restore ? snapshot : plane,
+                              bytes, hipMemcpyDeviceToDevice, st), "prefix ring copy");
+            offset += bytes;
+        };
+        for (int l = 0; l < kv.layers; ++l) if (kv.swa[l]) {
+            // Copy both regions of a quantized plane, including its scales.
+            copy(kv.k[l],kv.k_row_bytes);
+            copy(kv.v[l],kv.v_row_bytes);
+        }
+        ck(hipStreamSynchronize(st), "prefix ring completion");
+        if (offset != rings.n) throw std::runtime_error("muse: incomplete prefix snapshot");
+        if (restore) {
+            std::fill(kv.filled.begin(),kv.filled.end(),checkpoint);
+            kv.phys_hw = checkpoint;  // physical rings have actually been restored
+        }
+    }
+};
+
 struct MuseModel::Impl {
+    // The prefix and GEMM scratch are destroyed before their stream.
     struct Stream {
         hipStream_t s = nullptr;
         ~Stream() { if (s) (void) hipStreamDestroy(s); }
@@ -1980,6 +2049,7 @@ struct MuseModel::Impl {
     // is owned by the handle and allocated once here; the constructor also refuses a vocabulary the scan
     // cannot select, so an enabled handle only ever runs a selectable row. Diagnostics and scoring never
     // receive the selector and keep the accepted host path. Released in ~MuseModel.
+    std::unique_ptr<MusePrefix> prefix;
     struct MuseGreedySel sel;
 };
 
@@ -2288,6 +2358,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     // pairing or a width this runtime cannot lay out - `q8_0` K with f16 V, or a `kv_dim` that is not a whole number of
     // 32-value blocks. Nothing here answers a `q8_0` ask with f16 planes or the reverse: the types the run reports are
     // the ones `init_bounded` built, and if it could not build them the run never started.
+    const bool fused = muse_fused_enabled(c);
     const MuseKvPlanes kv_types = req.kv;
     if (kv_types.quantized()) {
         std::string kv_why;
@@ -2295,15 +2366,23 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
             throw std::runtime_error("muse: this request asks KV planes this runtime does not serve: " + kv_why +
                                      "; refused before allocating");
     }
-    const bool bounded_kv = muse_kv_bounded_requested(c, kv_types.quantized());
-    // The effective admission for THIS ask, from the actual bounds, by the same formula the cache uses
-    // (r4 point 1): a short run's ring is its sequence length, so its admission shrinks with it and a valid
-    // T=5 run is admitted; the schedule is that admission applied to T. Unbounded, the run is one batch of T
-    // rows - the exact batch every accepted route ran - and the chunk loop below runs once, at pbase 0.
-    const long long gen_seq = (long long) T + (long long) max_steps;
+    const char * cache_env = getenv("G9_MUSE_PREFIX_CACHE");
+    const bool cache = cache_env && !strcmp(cache_env,"1") && !I.head_full;
+    const bool bounded_kv = cache || req.seq_cap > 0 || muse_kv_bounded_requested(c, kv_types.quantized());
+    // Allocate the declared capacity, including for short probes. A slot
+    // with no explicit bound reserves the model window for later appends.
+    const long long gen_seq = req.seq_cap ? req.seq_cap : (cache ? c.n_swa : T + max_steps);
+    auto slot = std::move(I.prefix);
+    const int reuse = cache && slot ? slot->match(req, fused, (int)gen_seq) : 0;
+    if (!reuse) slot = std::make_unique<MusePrefix>();
+    slot->declared = req.seq_cap;
+    slot->fused = fused;
+    MuseKvCache & kv = slot->kv;
+    G.reused_tokens = reuse;
+    const int suffix = T - reuse;
     const long long gen_ring = (long long) c.n_swa < gen_seq ? (long long) c.n_swa : gen_seq;
     const long long gen_stage = (long long) MUSE_KV_STAGE_ROWS < gen_ring ? (long long) MUSE_KV_STAGE_ROWS : gen_ring;
-    const std::vector<int> gen_chunks = bounded_kv ? muse_plan_chunks(T, (int) gen_stage)
+    const std::vector<int> gen_chunks = bounded_kv ? muse_plan_chunks(suffix, (int) gen_stage)
                                                    : std::vector<int>{T};
     // The one unsupported pairing, stated rather than silently downgraded (BL-115 r6 P4): a full-row head projects
     // EVERY prompt row, whose hidden rows a chunked prefill does not hold past its last batch - keeping them
@@ -2321,12 +2400,21 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     // unchunked), one row otherwise - the room estimate and the head call read this same value, so an arm can
     // never be charged for an extent it is not projecting.
     const long long gen_head_rows = (I.head_full && (!bounded_kv || gen_chunks.size() == 1)) ? (long long) T : 1LL;
+
+    // Keep a full, non-final batch boundary so an identical prompt still
+    // evaluates its final batch. An append preserves the original checkpoint.
+    const int target = cache && !slot->checkpoint && gen_chunks.size() > 1
+                     ? T - gen_chunks.back() : 0;
+    const long long snapshot = target ? c.n_swa_layers() * gen_ring *
+        (muse_kv_plane_row_bytes(kv_types.k,(int)KVD,nullptr) +
+         muse_kv_plane_row_bytes(kv_types.v,(int)KVD,nullptr)) : 0;
     const long long gen_room_lower = bounded_kv
-        ? muse_check_room_bounded(c, (long long) T + (long long) max_steps, gen_head_rows, MUSE_KV_STAGE_ROWS,
-                                  "this bounded request", kv_types)
+        ? muse_check_room_bounded(c, gen_seq, gen_head_rows, MUSE_KV_STAGE_ROWS,
+                                  "this bounded request", kv_types, fused, reuse ? kv.bytes() : 0, snapshot)
         : (muse_check_room(c, (long long) T + (long long) max_steps, gen_head_rows, "this request"),
            muse_seq_bytes(c, (long long) T + (long long) max_steps, gen_head_rows));
 
+    DevBuf workspace(fused ? muse_attn_workspace : 0);
     // Chunked-prefill buffer extents (BL-115 r6): a bounded run sizes every batch-row buffer at ONE admitted
     // batch and reuses them batch after batch, so no row buffer grows with the prompt; gen_batch_rows is the
     // largest batch muse_plan_chunks can emit here. A short bounded run's extent is exactly what r4 sized (the
@@ -2354,9 +2442,10 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     std::string hid_name = "embd_norm";
     DevBuf chain[2];
     int flip = 0;
-    MuseKvCache kv;
-    bool kv_sized = false;
-    int chunk_first = 0;
+    bool kv_sized = reuse > 0;
+    if (target) slot->rings.alloc((size_t)snapshot);
+    if (reuse && reuse != (int)slot->ids.size()) slot->transfer(st,true);
+    int chunk_first = reuse;
     // The prompt pass, batch by batch (BL-115 r6). Unbounded, gen_chunks is {T}: ONE iteration at pbase 0 with
     // every extent T - the accepted path's device statements in the accepted order. Bounded, each batch's
     // MuseBlockCtx::pbase is the row count every earlier batch committed, which is exactly what
@@ -2423,8 +2512,8 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
             // init_bounded re-runs its own pre-allocation arithmetic as the second pair of eyes it is. Sized once,
             // before the first batch touches it: every later batch extends the same cache through slot/advance.
             if (bounded_kv) {
-                kv.init_bounded(n_blocks, (int) ((long long) T + (long long) max_steps), (int) KVD, c.is_swa, c.n_swa,
-                                MUSE_KV_STAGE_ROWS, kv_types);
+                kv.init_bounded(n_blocks, (int) gen_seq, (int) KVD, c.is_swa, c.n_swa,
+                                MUSE_KV_STAGE_ROWS, kv_types, fused);
             } else {
                 kv.init(n_blocks, (int) ((long long) T + (long long) max_steps), (int) KVD);
             }
@@ -2436,6 +2525,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
             bc.suffix_stages = true;
             bc.in_name = hid_name;
             bc.kv = &kv;
+            bc.fused_workspace = workspace.as<float>();
             bc.seq_cap = req.seq_cap;
             // G9_MUSE_NOWAIT=1 applies here and in the cached-step loop below, and nowhere else: this loop's reporter is
             // `quiet`, whose stage() throws the row away, so no read of the device is waiting on that row.
@@ -2497,6 +2587,11 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
                                          " sample from it");
         }
         chunk_first += rows_p;
+        if (chunk_first == target) {
+            if (!slot->complete(target)) throw std::runtime_error("muse: incomplete prefix boundary");
+            slot->transfer(st,false);
+            slot->checkpoint = target;
+        }
     }
     // What reaches the head: the LAST batch's hidden rows and position range (hbase above already carries the
     // last batch's rows, since the scan set it). One row was projected at the accepted extent; a chunked pass
@@ -2506,7 +2601,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
     // schedule covers exactly T, so a partial schedule cannot reach a head at all. On a one-batch run both
     // reduce to the accepted values 0 and T-1.
     const int prefill_last_rows = gen_chunks.back();
-    const int prefill_first = muse_chunk_head_base(T, gen_chunks);
+    const int prefill_first = reuse + muse_chunk_head_base(suffix, gen_chunks);
     const int head_row = muse_chunk_head_row(prefill_last_rows);
 
     Gemm::PhaseGuard head_ph(gemm, Gemm::Phase::Head);   // this call's dispatch lands in the head bucket
@@ -2597,6 +2692,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
             bc.suffix_stages = true;
             bc.in_name = dhid_name;
             bc.kv = &kv;
+            bc.fused_workspace = workspace.as<float>();
             bc.seq_cap = req.seq_cap;
             bc.stage_waits = I.stage_waits;   // same route, same discarded rows: see the prefill loop's note
             DevBuf dn, dq, dk, dv, dg;
@@ -2673,7 +2769,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
                 std::to_string(prefill_last_rows) + " rows";
     }
     note += "; room charged for this ask before allocating: at least " + std::to_string(gen_room_lower) +
-            " bytes (retained KV " + std::to_string(T + max_steps) + " rows + " + std::to_string(gen_head_rows) +
+            " bytes (retained KV " + std::to_string(gen_seq) + " rows + " + std::to_string(gen_head_rows) +
             " projected logits rows) + " + std::to_string(MUSE_ROOM_HEADROOM_B) + " of stand-in";
     note += std::string("; card free at the head call: ") +
             (room_e == hipSuccess ? std::to_string((long long) free_at_head) + " bytes"
@@ -2703,7 +2799,7 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
                 " admitted batches of at most " + std::to_string(gen_stage) + " rows, sizes";
         for (size_t ci = 0; ci < gen_chunks.size(); ++ci)
             note += (ci ? " + " : " ") + std::to_string(gen_chunks[ci]);
-        note += " = " + std::to_string(T) + " prompt rows; every batch was admitted at or below the fixed"
+        note += " = " + std::to_string(suffix) + " prefilled rows; every batch was admitted at or below the fixed"
                 " staging cap, and the retained geometry is a single-batch run's exactly";
     }
     // Per-phase dispatch deltas (AB-1.2): the buckets are prefill (everything that is neither a decode step
@@ -2722,7 +2818,23 @@ MuseRun MuseModel::run(const MuseRunReq & req) {
                 ", reused " + std::to_string(G.graph_replays) +
                 " (dispatch counters exclude reuse), decode selection D2H bytes " +
                 std::to_string(G.decode_selection_bytes);
-    G.note = note;
+    if (fused) note += "; fused online GQA, direct KV, workspace bytes " + std::to_string(muse_attn_workspace);
+    G.kv_capacity = kv.capacity;
+    G.kv_bytes = kv.bytes();
+    G.free_at_head = room_e == hipSuccess ? (long long)free_at_head : -1;
+    if (cache) note += "; prefix reused " + std::to_string(reuse) + ", suffix " + std::to_string(suffix);
+    G.note = std::move(note);
+    if (cache) {
+        if (G.stop != "cancelled" && slot->complete(T+steps)) {
+            ck(hipStreamSynchronize(st), "prefix publication");
+            // Packed matvec decode may differ from the prefill arithmetic.
+            // The immutable prompt checkpoint remains valid in that mode.
+            slot->allow_append = !I.mv_opt || steps == 0;
+            slot->ids = prompt;
+            slot->ids.insert(slot->ids.end(),G.ids.begin(),G.ids.end());
+            I.prefix = std::move(slot);
+        }
+    }
     return G;
 }
 

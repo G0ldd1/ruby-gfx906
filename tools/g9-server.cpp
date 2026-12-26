@@ -2645,9 +2645,9 @@ private:
 // response_format grammar, a forced tool block, logprobs, image or video input, MTP, and any second sequence at once
 // (requests queue behind each other, as in InkEngine). The operator's own startup options are refused the same way,
 // where the server can still say why, instead of being remembered and quietly never applied.
-// It also keeps no prompt state between requests: MuseModel holds the loaded weights, and every KV row, absolute
-// position and counter belongs to one run and is released when that run ends, so a repeated prompt is computed from
-// nothing but the weights - there is no prefix reuse and no checkpoint to restore here.
+// G9_MUSE_PREFIX_CACHE=1 retains one prefix on this serialized engine.
+// This shares prompt state between clients of the same server. Enable it
+// only for a common trust domain. The default is off.
 //
 // The prompt is built the way every other arch's prompt is: llama.cpp's chat code applies the model file's own
 // tokenizer.chat_template to the request's messages (prepare(), use_jinja), and the result is tokenized with that
@@ -2767,7 +2767,7 @@ public:
         q.max_steps = max_new;
         q.seq_cap = seq_cap_;   // 0 unless --ctx declared a bound above the window; the run clamps and refuses on it
         q.kv = kv_;   // BL-116: the operator's policy, handed to THIS run; unset is f16/f16, the accepted route. The
-                      // run builds its own cache from it and its note states the types that cache was built with.
+                      // run checks retained state against both plane types.
         q.stop_at = [&](int32_t y) { return tx->is_eog(y) || (eot_ >= 0 && y == eot_); };
         // Each token as the run decides to feed it: text and stops here, the same safe-prefix rule InkEngine streams
         // by (no half UTF-8 character, no split stop string), and false to end the loop instead of running the step.
@@ -2795,10 +2795,11 @@ public:
             return true;
         };
         const MuseRun R = m_->run(q);
+        out.n_reused = R.reused_tokens;
         out.t_prompt = R.prefill_s;
         out.t_gen = R.decode_s;
         if (!cut && !gone) out.finish = R.stop == "end-of-text" ? "stop" : "length";
-        fprintf(stderr, "g9-server: muse-glimmer: prompt %d %.2f s, %d generated (%s), %.1f tok/s\n", out.n_prompt, out.t_prompt,
+        fprintf(stderr, "g9-server: muse-glimmer: prompt %d (%d reused) %.2f s, %d generated (%s), %.1f tok/s\n", out.n_prompt, out.n_reused, out.t_prompt,
                 out.n_gen, out.finish.c_str(), out.t_gen > 0 ? out.n_gen / out.t_gen : 0.0);
         if (getenv("G9_MUSE_DEBUG")) fprintf(stderr, "g9-server: muse-glimmer: %s\n", R.note.c_str());
         // A client that left was told by the callback that found it gone: the final call would hand that same writer a
@@ -2810,12 +2811,7 @@ private:
     std::unique_ptr<MuseModel> m_;
     int n_ctx_;
     int seq_cap_ = 0;   // CTX-1: 0 = the accepted window-bound route; else the declared sequence bound from --ctx
-    // BL-116: the operator's POLICY for the retained KV planes, read once from --muse-kv at startup; unset is f16/f16,
-    // which is every accepted Muse run. The engine holds the policy and nothing else: the KV cache belongs to each run
-    // (MuseModel holds the weights, and every KV row, position and counter is released when the run ends), so this
-    // field only says what each new run must ask its own cache to be. The ask is not the fact: each run's note states
-    // the types its cache was actually built with, and a run that cannot build what was asked refuses before
-    // allocating rather than reporting another type.
+    // A checkpoint must match this server's retained plane types.
     MuseKvPlanes kv_;
     int dev_ = 0;   // the card (ink_card): one card, and the handle's stream belongs to it
     int eot_ = -1;  // the file's own assistant-turn terminator, by its vocabulary; -1: it has none
@@ -3212,8 +3208,7 @@ static int run(int argc, char ** argv) {
             if (n_ctx > win && ctx_given && (long long) n_ctx > ceiling)
                 throw std::runtime_error("muse-glimmer: --ctx " + std::to_string(n_ctx) + " asks for a sequence bound"
                                          " above this engine's ceiling of " + std::to_string(ceiling) +
-                                         " keys (the smaller of the route's " + std::to_string(MUSE_SEQ_CAP_MAX) +
-                                         "-key ceiling and this file's trained context); the window stays " +
+                                         " keys (eager attention is limited to 32768); the window stays " +
                                          std::to_string(win) + " and a bounded run reaches at most the ceiling");
             if (n_ctx > win && !(ctx_given && (long long) n_ctx <= ceiling)) {
                 // No bound was declared (the 32768 default): lower to the window, as every accepted run did.

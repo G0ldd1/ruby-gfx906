@@ -302,7 +302,7 @@ struct MuseKvCache {
     // A `q8_0` ask at a `kv_dim` that is not a whole number of 32-value blocks is a named refusal here too, so a
     // caller that skipped the route's earlier check still cannot get a rounded row.
     void init_bounded(int n_layers, int cap_rows, int kvd, const std::vector<bool> & is_swa, int window, int admit,
-                      const MuseKvPlanes & kv = MuseKvPlanes{});
+                      const MuseKvPlanes & kv = MuseKvPlanes{}, bool direct = false);
 
     void release();
     // Fill in where this batch writes and where attention reads, after checking that the layer holds exactly `pbase`
@@ -482,6 +482,7 @@ struct MuseBlockCtx {
     // attention GEMMs read the packed rows.
     bool stage_waits = true;
     struct MuseGraph * graph = nullptr;
+    float * fused_workspace = nullptr;   // request-owned, stream ordered
 };
 
 // The one place a block's stage row names itself: `name`, plus `-<layer>` when the batch is part of a chain, plus

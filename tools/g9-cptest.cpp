@@ -75,7 +75,7 @@ static void case_end(int expect) {
 
 // The fixture's file shape: the pinned file's published pattern - 39 windowed + 13 full-attention blocks,
 // window 2048, kvd 256 (2 heads x 128), vocab 65536 (a round fixture value: every expected byte figure below
-// was written from these numbers), trained context 4096 (the route's built ceiling, so cap 4096 is legal).
+// was written from these numbers), trained context 8192 for the smaller-file ceiling test.
 static MuseConfig cfg() {
     MuseConfig c;
     c.n_layer = 52; c.n_embd = 4096; c.n_ff = 12288; c.n_vocab = 65536; c.n_ctx_train = 32768;
@@ -177,7 +177,7 @@ int main() {
         case_end(5);
     }
 
-    // ---- P1 G: the PRODUCTION prompt gate (r7 F2: muse_check_prompt itself, 16 checks G1-G16) ------------------
+    // ---- P1 G: the PRODUCTION prompt gate (r7 F2: muse_check_prompt itself, 23 checks G1-G23) ------------------
     {
         case_begin("G");
         ok("G1 T=4088 steps=8 cap=4096 admits (last read 4096 keys == bound)", gate(c, 4088, 8, 4096).empty(),
@@ -225,12 +225,27 @@ int main() {
         {   const std::string m = gate(c, 8185, 8, 8192);
             ok("G18 T=8185 steps=8 cap=8192 refuses naming 8193 keys against bound 8192",
                          named(m, muse_blk_gap_window) && named(m, "8193 keys") && named(m, "bound of 8192") && named(m, "before the KV is sized"), m); }
-        ok("G19 T=32760 steps=8 cap=32768 admits (last read 32768 keys == 32K bound)", gate(c, 32760, 8, 32768).empty(),
-                     gate(c, 32760, 8, 32768));
-        {   const std::string m = gate(c, 32761, 8, 32768);
-            ok("G20 T=32761 steps=8 cap=32768 refuses naming 32769 keys against bound 32768",
-                         named(m, muse_blk_gap_window) && named(m, "32769 keys") && named(m, "bound of 32768") && named(m, "before the KV is sized"), m); }
-        case_end(20);
+        MuseConfig large = c;
+        large.n_ctx_train = 1048576;
+        const char * old = getenv("G9_MUSE_FUSED_ATTN");
+        const std::string saved = old ? old : "";
+        const bool present = old != nullptr;
+        setenv("G9_MUSE_FUSED_ATTN","1",1);
+        ok("G19 fused 512K boundary", gate(large,524287,1,524288).empty(), "524288");
+        ok("G20 fused refuses 524289", named(gate(large,1,1,524289),"ceiling of 524288"), "524289");
+        setenv("G9_MUSE_FUSED_ATTN","0",1);
+        ok("G21 eager 32K boundary", gate(large,32767,1,32768).empty(), "32768");
+        ok("G22 eager refuses 32769", named(gate(large,1,1,32769),"eager attention"), "32769");
+        if (present) setenv("G9_MUSE_FUSED_ATTN",saved.c_str(),1);
+        else unsetenv("G9_MUSE_FUSED_ATTN");
+        MuseKvPlanes mixed;
+        mixed.v = MuseKvKind::q8_0;
+        auto need = muse_bounded_need(large,524288,1,512,"direct 512K",mixed,true);
+        const long long expected = (13LL*524288 + 39LL*2048 + 2559)*784 + 524288 + 2129920;
+        ok("G23 512K mixed planes, staging, projected head and fixed split-K storage",
+           !need.decode_b && need.lower_b == expected && need.need_b == expected + 8589934592LL,
+           std::to_string(need.lower_b));
+        case_end(23);
     }
 
     // ---- P2 C1: the stage sweep, aggregated to one line per stage (5 checks) -----------------------------------
@@ -260,13 +275,13 @@ int main() {
         case_end(5);
     }
 
-    // ---- P2 C2: planner-legality at 4096 rows is NOT a generation admission (1 check) -------------------------
+    // ---- P2 C2: planner-legality at 8192 rows is NOT a generation admission (1 check) -------------------------
     {
         case_begin("C2");
-        const std::vector<int> p = muse_plan_chunks(MUSE_SEQ_CAP_MAX, 512);
-        const std::string m = gate(c, MUSE_SEQ_CAP_MAX, 1, MUSE_SEQ_CAP_MAX);   // 4096 + 1 step = 4097 keys
-        ok("planner schedules 64x512 for 32768 rows, while the gate refuses 32768 prompt + 1 step (32769 keys)",
-                     (int)p.size() == 64 && p.front() == 512 && p.back() == 512 && named(m, muse_blk_gap_window),
+        const std::vector<int> p = muse_plan_chunks(8192, 512);
+        const std::string m = gate(c, 8192, 1, 8192);
+        ok("planner schedules 16x512 for 8192 rows, while the gate refuses 8192 prompt + 1 step (8193 keys)",
+                     vec_s(p) == "512,512,512,512,512,512,512,512,512,512,512,512,512,512,512,512" && named(m, muse_blk_gap_window),
                      "{" + vec_s(p) + "} gate: " + m);
         case_end(1);
     }
@@ -280,9 +295,9 @@ int main() {
                "    q=2047 -> sliding rows 0..2047 (2048);     q=2048 -> sliding rows 1..2048;\n"
                "    q=2049 -> sliding rows 2..2049;            q=2055 -> sliding rows 8..2055;\n"
                "    q=4095 -> sliding rows 2048..4095 (last legal row at the 4096 ceiling; full layers 0..4095).\n");
-        ok("W4 pins MUSE_SEQ_CAP_MAX == 32768 (BL-129.4 32K ceiling)",
-                     MUSE_SEQ_CAP_MAX == 32768, std::to_string(MUSE_SEQ_CAP_MAX));
-        {   const std::string m = gate(c, MUSE_SEQ_CAP_MAX + 1, 1, MUSE_SEQ_CAP_MAX);
+        ok("W4 pins MUSE_SEQ_CAP_MAX == 524288 (BL-129.6 fused ceiling)",
+                     MUSE_SEQ_CAP_MAX == 524288, std::to_string(MUSE_SEQ_CAP_MAX));
+        {   const std::string m = gate(c, 4097, 1, 4096);
             ok("W5 a 4097-row SEQUENCE is refused by the production gate before any sizing (P3's 4097 case)",
                          named(m, muse_blk_gap_window) && named(m, "before the KV is sized"), m);
         }
@@ -562,12 +577,12 @@ int main() {
     }
 
     // r8 C1: global totals, derived by hand from the case expansions above and charged to NEITHER counter.
-    // checks = A 11*5=55 + B 5 + G 16 + C1 5 + C2 1 + W 2 + Hpos 6 + Hhead 8 + Hcmp 2 + E 23
-    //        + S (1+2*2)+(1+2*2)+(1+2*2)+(1+2*3)+(1+2*5)+(1+2*2)=38 + Smimic 1 = 162.
+    // checks = A 11*5=55 + B 5 + G 23 + C1 5 + C2 1 + W 2 + Hpos 6 + Hhead 8 + Hcmp 2 + E 23
+    //        + S (1+2*2)+(1+2*2)+(1+2*2)+(1+2*3)+(1+2*5)+(1+2*2)=38 + Smimic 1 = 169.
     // counts = one case_end per case: 11 A + B + G + C1 + C2 + W + Hpos + Hhead + Hcmp + 5 E + 6 S + Smimic = 31.
-    const bool total_ok = checks == 166 && count_checks == 31;
+    const bool total_ok = checks == 169 && count_checks == 31;
     if (!total_ok) ++fails;
-    printf("%s [TOTAL] checks=%d expected=166 counts=%d expected=31\n", total_ok ? "PASS" : "FAIL",
+    printf("%s [TOTAL] checks=%d expected=169 counts=%d expected=31\n", total_ok ? "PASS" : "FAIL",
            checks, count_checks);
 
     // ---- summary + the explicit deferred list (F2: device-only assertions stay named, never implied) -----------

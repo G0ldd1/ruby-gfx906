@@ -316,9 +316,8 @@ static int run(int argc, char ** argv) {
             const long long ceiling = g9::muse_seq_ceiling(mc.muse);
             if ((long long) n_ctx <= win || (long long) n_ctx > ceiling) {
                 fprintf(stderr, "g9-gen: --muse-greedy --ctx %d: on this path --ctx declares a sequence bound: it must"
-                                " be above this file's window (%lld keys) and at most %lld (the smaller of the route's"
-                                " %d-key ceiling and this file's trained context); ask for nothing to keep the accepted"
-                                " window-bound run\n", n_ctx, win, ceiling, g9::MUSE_SEQ_CAP_MAX);
+                                " be above this file's window (%lld keys) and at most %lld. Eager attention is"
+                                " limited to 32768 keys. Omit --ctx to use the window.\n", n_ctx, win, ceiling);
                 return 1;
             }
             muse_seq_cap = n_ctx;

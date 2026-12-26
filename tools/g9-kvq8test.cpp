@@ -382,7 +382,7 @@ static long long first_diff(const std::vector<uint8_t> & a, const std::vector<ui
 
 static MuseConfig file_cfg() {   // the accepted g9-cptest file shape: 39 windowed + 13 full, window 2048, kvd 256
     MuseConfig c;
-    c.n_layer = 52; c.n_embd = 4096; c.n_ff = 12288; c.n_vocab = 65536; c.n_ctx_train = 32768;
+    c.n_layer = 52; c.n_embd = 4096; c.n_ff = 12288; c.n_vocab = 65536; c.n_ctx_train = 524288;
     c.n_head = 32; c.n_head_kv = 2; c.head_dim = 128;
     c.is_swa.assign(52, false);
     for (int l = 0; l < 52; l += 4)
@@ -567,8 +567,8 @@ int main() {
            "q8_0(64)=" + std::to_string(muse_kv_plane_row_bytes(MuseKvKind::q8_0, 64, &why)) + " want " +
            std::to_string(Q8_ROW));
     }
-    {   // B2: the estimator's per-plane terms at the file's shape and its ceiling. 4096 keys is the route's own bound,
-        // which BL-116 does not raise (checked in B2f), and admission 512 is what the route passes.
+    {   // B2: the estimator's per-plane terms at the file's shape and its ceiling. The ceiling is
+        // checked in B2f, and admission 512 is what the route passes.
         const MuseConfig c = file_cfg();
         long long nfull = 0, nswa = 0;
         for (size_t l = 0; l < c.is_swa.size(); ++l) { if (c.is_swa[l]) ++nswa; else ++nfull; }
@@ -582,7 +582,7 @@ int main() {
         const MuseBoundedNeed fq = muse_bounded_need(c, seq, head, (int) admit, "projection", FQ);
         const long long ret_q8 = nswa * ring * r8 + nfull * seq * r8;
         const long long ret_f16 = nswa * ring * r16 + nfull * seq * r16;
-        ok("B2 at the file's shape (39 windowed + 13 full, 256-wide, a 4096-key run, admit 512) a q8_0 plane's retained "
+        ok("B2 at the file's shape (39 windowed + 13 full, 256-wide, a 524288-key sizing, admit 512) a q8_0 plane's retained "
            "bytes are its own rows x 272, the total is K + V, and staging is its own term",
            nswa == 39 && nfull == 13 && q8.ring_rows == ring && q8.ws_rows == ws &&
                q8.k_row_bytes == r8 && q8.v_row_bytes == r8 && q8.retained_k_b == ret_q8 && q8.retained_v_b == ret_q8 &&
@@ -596,7 +596,7 @@ int main() {
                f16.staging_b == 2 * ws * kvd * 2 && f16.retained_b > q8.retained_b,
            "f16 retained=" + std::to_string(f16.retained_b) + " q8 retained=" + std::to_string(q8.retained_b));
         ok("B2c the read-decode scratch is charged ONLY for a quantized plane, once per quantized plane for the deepest "
-           "read (4096 rows here, never 52 x 4096), and the lower bound is exactly retained + staging + decode + logits",
+           "read (524288 rows, one buffer per quantized plane), and the lower bound is exactly retained + staging + decode + logits",
            f16.decode_b == 0 && f16.decode_rows == 0 && q8.decode_b == 2 * seq * kvd * 2 && q8.decode_rows == seq &&
                q8.lower_b == q8.retained_b + q8.staging_b + q8.decode_b + q8.logits_b &&
                f16.lower_b == f16.retained_b + f16.staging_b + f16.logits_b &&
@@ -763,14 +763,14 @@ int main() {
         {   // B2f: the gates a quantized run passes through are the accepted ones, restated here so BL-116 cannot
             // silently widen a bound. The prompt gate takes no plane argument at all, so nothing a selection says can
             // reach it; these are the accepted g9-cptest literals for the same ceiling.
-            const std::string m1 = gate(c, MUSE_SEQ_CAP_MAX, 1, MUSE_SEQ_CAP_MAX);        // 4097 keys
-            const std::string m2 = gate(c, MUSE_SEQ_CAP_MAX + 1, 1, MUSE_SEQ_CAP_MAX);    // a 4097-row sequence
+            const std::string m1 = gate(c, MUSE_SEQ_CAP_MAX, 1, MUSE_SEQ_CAP_MAX);        // 524289 keys
+            const std::string m2 = gate(c, MUSE_SEQ_CAP_MAX + 1, 1, MUSE_SEQ_CAP_MAX);    // a 524289-row sequence
             const std::string m3 = gate(c, MUSE_SEQ_CAP_MAX - 1, 1, MUSE_SEQ_CAP_MAX);    // exactly at the bound
-            ok("B2f the 32768 ceiling is pinned, one past it still refuses before the KV is sized, a sequence exactly "
+            ok("B2f the 524288 ceiling is pinned, one past it still refuses before the KV is sized, a sequence exactly "
                "at it is admitted, and the gate has no plane parameter for a selection to widen",
-               MUSE_SEQ_CAP_MAX == 32768 && named(m1, muse_blk_gap_window) &&
+               MUSE_SEQ_CAP_MAX == 524288 && named(m1, muse_blk_gap_window) &&
                    named(m2, "before the KV is sized") && m3.empty(),
-               "gate(4097 keys)=" + m1 + " | gate(4097 rows)=" + m2 + " | gate(4096 keys)=" + m3);
+               "gate(524289 keys)=" + m1 + " | gate(524289 rows)=" + m2 + " | gate(524288 keys)=" + m3);
         }
     }
     {   // B3: the estimator refuses a q8_0 width it cannot lay out too, so the two arithmetic sites cannot disagree
