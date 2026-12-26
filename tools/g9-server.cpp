@@ -3654,9 +3654,11 @@ int main(int argc, char ** argv) {
             std::string not_for = !mmproj.empty() ? "--mmproj" : ad && *ad && strcmp(ad, "off") ? "--adapter" : many ? "--cards of two or more" : !dflash_path.empty() ? "--dflash" :
                                   edit_checkpoint ? "--edit-checkpoint" : sys_checkpoint ? "--sys-checkpoint" : chat_resume_mb > 0 ? "--chat-resume" : "";
             for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_KV_HOST"}) if (const char * e = getenv(v); not_for.empty() && e && *e && strcmp(e, "0")) not_for = v;
+            // The plug-in ABI can only request f16 or q8_0.
+            if (not_for.empty() && kv_type == 2) not_for = "--kv tq4";
             g9plug::Want w;
             w.path = argv[1]; w.file = &ff; w.n_ctx = n_ctx; w.ctx_given = ctx_given; w.slots = n_slots; w.drafts = mtp_d < 0 ? -1 : mtp_d;
-            w.mtp_file = mtp_file; w.kv_q8 = kv_q8; w.hip_in_use = rag.any();
+            w.mtp_file = mtp_file; w.kv_q8 = (kv_type == 1); w.hip_in_use = rag.any();
             engp = plug_engine(w, arch, many || cards_arg.empty() ? 0 : std::stoi(cards_arg), not_for, n_ctx, mtp_d);
             if (engine_check && !engp) { fprintf(stderr, "g9-server: --engine-check: no plugged-in engine to check\n"); return 2; }
         }
