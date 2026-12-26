@@ -78,7 +78,7 @@ static void case_end(int expect) {
 // was written from these numbers), trained context 4096 (the route's built ceiling, so cap 4096 is legal).
 static MuseConfig cfg() {
     MuseConfig c;
-    c.n_layer = 52; c.n_embd = 4096; c.n_ff = 12288; c.n_vocab = 65536; c.n_ctx_train = 8192;
+    c.n_layer = 52; c.n_embd = 4096; c.n_ff = 12288; c.n_vocab = 65536; c.n_ctx_train = 32768;
     c.n_head = 32; c.n_head_kv = 2; c.head_dim = 128;
     c.is_swa.assign(52, false);
     for (int l = 0; l < 52; l += 4)
@@ -202,14 +202,14 @@ int main() {
             ok("G8 zero steps refuses", named(m, "the generation count is 0"), m); }
         {   const std::string m = gate(c, 1, -3, 0);
             ok("G9  and a negative count", named(m, "the generation count is -3"), m); }
-        {   const std::string m = gate(c, 2, 0, 8193);   // steps refused BEFORE the cap - the published order
+        {   const std::string m = gate(c, 2, 0, 32769);   // steps refused BEFORE the cap - the published order
             ok("G10 steps refuse fires before the bound rule (ordering)", named(m, "the generation count"), m); }
         {   const std::string m = gate(c, 2, 2147483647, 0);
             ok("G11 prompt+steps past int refuses as an overflow, not a truncation",
                          named(m, "overflow a position count"), m); }
-        {   const std::string m = gate(c, 1, 1, 8193);
-            ok("G12 cap 8193 above the route ceiling refuses, naming both numbers",
-                         named(m, "bound of 8193") && named(m, "ceiling of 8192"), m); }
+        {   const std::string m = gate(c, 1, 1, 32769);
+            ok("G12 cap 32769 above the route ceiling refuses, naming both numbers",
+                         named(m, "bound of 32769") && named(m, "ceiling of 32768"), m); }
         {   const std::string m = gate(c, 1, 1, -1);
             ok("G13 negative cap refuses", named(m, "not a key count"), m); }
         {   const std::string m = gate(c, 1, 1, 2047);
@@ -225,7 +225,12 @@ int main() {
         {   const std::string m = gate(c, 8185, 8, 8192);
             ok("G18 T=8185 steps=8 cap=8192 refuses naming 8193 keys against bound 8192",
                          named(m, muse_blk_gap_window) && named(m, "8193 keys") && named(m, "bound of 8192") && named(m, "before the KV is sized"), m); }
-        case_end(18);
+        ok("G19 T=32760 steps=8 cap=32768 admits (last read 32768 keys == 32K bound)", gate(c, 32760, 8, 32768).empty(),
+                     gate(c, 32760, 8, 32768));
+        {   const std::string m = gate(c, 32761, 8, 32768);
+            ok("G20 T=32761 steps=8 cap=32768 refuses naming 32769 keys against bound 32768",
+                         named(m, muse_blk_gap_window) && named(m, "32769 keys") && named(m, "bound of 32768") && named(m, "before the KV is sized"), m); }
+        case_end(20);
     }
 
     // ---- P2 C1: the stage sweep, aggregated to one line per stage (5 checks) -----------------------------------
@@ -260,8 +265,8 @@ int main() {
         case_begin("C2");
         const std::vector<int> p = muse_plan_chunks(MUSE_SEQ_CAP_MAX, 512);
         const std::string m = gate(c, MUSE_SEQ_CAP_MAX, 1, MUSE_SEQ_CAP_MAX);   // 4096 + 1 step = 4097 keys
-        ok("planner schedules 16x512 for 8192 rows, while the gate refuses 8192 prompt + 1 step (8193 keys)",
-                     vec_s(p) == "512,512,512,512,512,512,512,512,512,512,512,512,512,512,512,512" && named(m, muse_blk_gap_window),
+        ok("planner schedules 64x512 for 32768 rows, while the gate refuses 32768 prompt + 1 step (32769 keys)",
+                     (int)p.size() == 64 && p.front() == 512 && p.back() == 512 && named(m, muse_blk_gap_window),
                      "{" + vec_s(p) + "} gate: " + m);
         case_end(1);
     }
@@ -275,8 +280,8 @@ int main() {
                "    q=2047 -> sliding rows 0..2047 (2048);     q=2048 -> sliding rows 1..2048;\n"
                "    q=2049 -> sliding rows 2..2049;            q=2055 -> sliding rows 8..2055;\n"
                "    q=4095 -> sliding rows 2048..4095 (last legal row at the 4096 ceiling; full layers 0..4095).\n");
-        ok("W4 pins MUSE_SEQ_CAP_MAX == 8192 (BL-129.3 8K ceiling)",
-                     MUSE_SEQ_CAP_MAX == 8192, std::to_string(MUSE_SEQ_CAP_MAX));
+        ok("W4 pins MUSE_SEQ_CAP_MAX == 32768 (BL-129.4 32K ceiling)",
+                     MUSE_SEQ_CAP_MAX == 32768, std::to_string(MUSE_SEQ_CAP_MAX));
         {   const std::string m = gate(c, MUSE_SEQ_CAP_MAX + 1, 1, MUSE_SEQ_CAP_MAX);
             ok("W5 a 4097-row SEQUENCE is refused by the production gate before any sizing (P3's 4097 case)",
                          named(m, muse_blk_gap_window) && named(m, "before the KV is sized"), m);
@@ -474,7 +479,7 @@ int main() {
         {   // No hidden whole-prefix windowed allocation at ANY legal L: ws <= 2559 rows while the dense route
             // would hold (L-1) windowed rows per windowed layer.
             bool okws = true; long long worst = 0;
-            for (long long L : {513LL, 600LL, 1024LL, 1025LL, 2048LL, 4096LL, 8192LL}) {
+            for (long long L : {513LL, 600LL, 1024LL, 1025LL, 2048LL, 4096LL, 8192LL, 32768LL}) {
                 const MuseBoundedNeed n = muse_bounded_need(c, L, 1, 512, "fixture");
                 if (n.ws_rows > 2559) { okws = false; }
                 if (n.ws_rows > worst) worst = n.ws_rows;
@@ -560,9 +565,9 @@ int main() {
     // checks = A 11*5=55 + B 5 + G 16 + C1 5 + C2 1 + W 2 + Hpos 6 + Hhead 8 + Hcmp 2 + E 23
     //        + S (1+2*2)+(1+2*2)+(1+2*2)+(1+2*3)+(1+2*5)+(1+2*2)=38 + Smimic 1 = 162.
     // counts = one case_end per case: 11 A + B + G + C1 + C2 + W + Hpos + Hhead + Hcmp + 5 E + 6 S + Smimic = 31.
-    const bool total_ok = checks == 164 && count_checks == 31;
+    const bool total_ok = checks == 166 && count_checks == 31;
     if (!total_ok) ++fails;
-    printf("%s [TOTAL] checks=%d expected=164 counts=%d expected=31\n", total_ok ? "PASS" : "FAIL",
+    printf("%s [TOTAL] checks=%d expected=166 counts=%d expected=31\n", total_ok ? "PASS" : "FAIL",
            checks, count_checks);
 
     // ---- summary + the explicit deferred list (F2: device-only assertions stay named, never implied) -----------

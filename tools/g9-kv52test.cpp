@@ -769,7 +769,7 @@ int main() {
         else if (dense.bytes() != 52LL * 2 * MUSE_SEQ_CAP_MAX * KVD * (long long) sizeof(__half))
             bad = "bytes=" + std::to_string(dense.bytes());
         ok("K7 the default dense cache at 52-layer geometry is unchanged: linear full allocation at the "
-           "8192 ceiling, no bounded state, no bounded notes (gate boundary cited from cptest G)",
+           "32768 ceiling, no bounded state, no bounded notes (gate boundary cited from cptest G)",
            bad.empty(), bad);
     }
     case_end(1);
