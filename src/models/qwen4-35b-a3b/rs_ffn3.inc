@@ -1,4 +1,4 @@
-// G9_RS_FFN3 (default on; =0: k_ffn): k_ffn3 = k_ffn's arithmetic bit for bit (every number is computed by the same lane
+// G9_RS_FFN3=1 (default off): k_ffn3 = k_ffn's arithmetic bit for bit (every number is computed by the same lane
 // in the same order), with less on the critical path. Included by qwen4_rsplit.inc inside namespace rs, after k_ffn.
 //  - The shared expert's gate + up does not depend on the routing: blocks RB0.. (no router row at G = 60) run its items
 //    while blocks 0 .. RB0 - 1 compute the router rows, so the gate + up phase holds the routed items only.

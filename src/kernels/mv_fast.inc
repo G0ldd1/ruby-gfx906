@@ -401,8 +401,19 @@ template <> struct FastN<GGML_TYPE_IQ2_S> {
             for (int l = 0; l < 4; ++l) {
                 const uint32_t gi = ((qs >> (8 * l)) & 0xFF) | ((qh << (8 - 2 * l)) & 0x300);
                 const uint32_t sp = (sg >> (8 * l)) & 0xFF;
-                g[2 * l] = apply_sgn(lds[2 * gi], sp & 15);
-                g[2 * l + 1] = apply_sgn(lds[2 * gi + 1], sp >> 4);
+                if constexpr (NT == 4) {
+                    // Nonzero IQ2 grid bytes each borrow. Cancel the incoming
+                    // borrow in bytes 1..3 and select signed bytes with v_perm.
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const uint32_t v = lds[2 * gi + h];
+                        const uint32_t sel = (__umul24((sp >> (4*h)) & 15u, 0x00810204u) & 0x04040404u) | 0x03020100u;
+                        g[2 * l + h] = (int) __builtin_amdgcn_perm(0x01010100u - v, v, sel);
+                    }
+                } else {
+                    g[2 * l] = apply_sgn(lds[2 * gi], sp & 15);
+                    g[2 * l + 1] = apply_sgn(lds[2 * gi + 1], sp >> 4);
+                }
             }
             fastn_iq2h<NT>(g, sc, dw, yq, ys, ib, s);
             if constexpr (SB) __builtin_amdgcn_sched_barrier(0);

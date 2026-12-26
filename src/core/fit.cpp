@@ -1,4 +1,6 @@
 #include "fit.h"
+#include "flint.h"
+#include "glimmer_ts.h"
 #include "device.h"
 #include "mv.h"
 #include <algorithm>
@@ -70,7 +72,7 @@ CacheCharge cache_charge(int n_blocks, int kv_elements_per_block, int indexer_el
 }
 
 FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
-                     int lo, int hi, bool head) {
+                     int lo, int hi, bool head, const GGUFFile * opened_head) {
     FitPlan p;
     // weights: the same tensors and layouts as Weights::load in the Qwen35 constructor (layer split: blk.<lo..hi-1> here,
     // everything else, the MTP block included, with the head)
@@ -88,8 +90,9 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bo
     for (int il = lo; il < hi; ++il) (c.is_attn(il) ? n_attn : c.is_recr(il) ? n_recr : n_ffn) += 1;
     if (load_mtp && head && mtp_path.empty()) for (int il = c.n_layer; il < c.n_layer_all; ++il) n_attn += c.is_attn(il);
     if (load_mtp && head && !mtp_path.empty()) {
-        GGUFFile m;
-        m.open(mtp_path);
+        GGUFFile local;
+        if (!opened_head) local.open(mtp_path);
+        const GGUFFile & m = opened_head ? *opened_head : local;
         const std::string pre = "blk." + std::to_string(c.n_layer) + ".";
         for (auto & t : m.tensors()) if (t.name.rfind(pre, 0) == 0) p.weights += mat_bytes(t);
         n_attn += 1;
@@ -153,14 +156,46 @@ size_t fit_extra = 0;
 int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
                  int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {
     const char * sp = getenv("G9_SPLIT");
-    if (!sp || !*sp || (getenv("G9_TSPLIT") && *getenv("G9_TSPLIT")))
-    {
+    const char * ts = getenv("G9_TSPLIT");
+    if (const char * rs = getenv("G9_RSPLIT"); rs && *rs) {
+        if ((sp && *sp) || (ts && *ts)) throw std::runtime_error("G9_RSPLIT excludes G9_SPLIT and G9_TSPLIT");
+        int a = -1, b = -1, nd = 0;
+        G9_CK(hipGetDeviceCount(&nd));
+        if (sscanf(rs, "%d,%d", &a, &b) != 2 || a == b || a < 0 || b < 0 || a >= nd || b >= nd)
+            throw std::runtime_error("G9_RSPLIT requires two distinct visible cards");
+
+        // Both ranks hold every slot. Use the loader's head counts for KV, GDN and scratch.
+        // The QSA indexer keys and scores depend on idx_dim/pool, not the KV head count.
+        auto p = fit_qwen_est(f, rs_config(c), load_mtp, kv_q8, ckpt_per_slot, mtp_path, 0, c.n_layer, true);
+        p.weights += fit_extra;
+        // Retain conservative whole weights except for known cuts. Never deduct an unloaded head.
+        for (const auto & t : f.tensors()) {
+            const int il = t.name.rfind("blk.", 0) == 0 ? std::stoi(t.name.substr(4)) : -1;
+            if (il >= c.n_layer && (!load_mtp || !mtp_path.empty())) continue;
+            if (t.name == "output.weight" || (!c.moe && il >= 0 && t.n_dims == 2 && t.name.find(".ffn_") != std::string::npos) ||
+                (il >= 0 && il < c.n_layer && t.name.find("_exps.weight") != std::string::npos))
+                p.weights -= mat_bytes(t) / 2;
+        }
+        int prev = -1;
+        G9_CK(hipGetDevice(&prev));
+        try {
+            for (int dev : {a, b}) {
+                G9_CK(hipSetDevice(dev));
+                const size_t avail = device_free_bytes(), total = device_total_bytes();
+                fprintf(stderr, "fit: row split card %d: need %zu bytes at ctx %d, %zu free of %zu\n",
+                        dev, p.need(n_ctx, n_slots), n_ctx, avail, total);
+                if (dev == a || avail < p.free) { p.free = avail; p.total = total; }
+            }
+        } catch (...) {
+            G9_CK(hipSetDevice(prev));
+            throw;
+        }
+        G9_CK(hipSetDevice(prev));
+        return fit_ctx(p, n_ctx, ctx_given, n_slots, model_path);
+    }
+    if (!sp || !*sp || (ts && *ts)) {
         auto p = fit_qwen(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path);
         p.weights += fit_extra;
-        if (const char * rs = getenv("G9_RSPLIT"); rs && *rs)   // row split: each card holds half the rows of the trunk's routed experts and of the head
-            for (auto & t : f.tensors())
-                if (t.name == "output.weight" || (!c.moe && t.n_dims == 2 && t.name.rfind("blk.", 0) == 0 && t.name.find(".ffn_") != std::string::npos) || (t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) < c.n_layer && t.name.find("_exps.weight") != std::string::npos))
-                    p.weights -= mat_bytes(t) / 2;
         return fit_ctx(p, n_ctx, ctx_given, n_slots, model_path);
     }
     // layer split: layers [0, K) on card far, the rest and the head on card home. Checkpoints are kept in host RAM
@@ -225,6 +260,33 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
     return ctx;
 }
 
+FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int ckpt, int swa_keep) {
+    setenv("G9_LAYOUT", "v4", 0);   // before the first pick_layout (it reads G9_LAYOUT once)
+    FitPlan p;
+    for (auto & t : f.tensors()) {
+        if (t.name == "token_embd.weight") continue;   // embedded on the host
+        if (flint_is_mat(t)) { p.weights += mat_bytes(t); continue; }
+        const size_t n = (size_t) t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
+        p.weights += ((n * 4 + 255) & ~(size_t) 255) + 256;
+        if (t.name.find("ffn_gate_inp") != std::string::npos) p.weights += ((n * 2 + 255) & ~(size_t) 255) + 256;   // the BF16 decode router
+    }
+    // full-attention layers keep n_ctx rows, the sliding-window ones a ring of n_swa + n_ubatch rows (f16 K and V)
+    const int T = std::max(1, n_ubatch), HK = c.n_head_kv, D = c.head_dim, E = c.n_embd, H = c.n_head;
+    const int nf = c.n_full(), ns = c.n_layer - nf;
+    const size_t row = (size_t) 2 * HK * D * 2;
+    p.per_token = (size_t) nf * row;
+    const size_t ring = (size_t) ns * (c.n_swa + T + std::max(0, swa_keep)) * row;
+    p.per_slot = ring + (size_t) std::max(0, ckpt) * ring;
+    // chunk buffers as the constructor sizes them (the largest), then the engine spare
+    const size_t F = c.expert_ff, KU = c.n_expert_used, rows = (size_t) T * KU + 7 * c.n_expert, FF = std::max(c.n_ff, c.shexp_ff);
+    p.fixed = (size_t) c.n_vocab * 4 + rows * (2 * F + E) * 4 * 2 + (size_t) T * H * D * 4 * 3 + (size_t) T * E * 4 * 12 +
+              (size_t) T * FF * 4 * 3 + SPARE + MISC;
+    p.free = device_free_bytes();
+    p.total = device_total_bytes();
+    p.ink = true;   // the Inkling hints: no MTP, no q8_0 KV, one sequence
+    return p;
+}
+
 FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int ckpt, bool kv_q8) {
     FitPlan p;
     // weights as Inkling's constructor loads them: the dense attention / expert matrices and output repacked, the
@@ -266,6 +328,70 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
     p.total = device_total_bytes();
     p.ink = true;
     return p;
+}
+
+FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank) {
+    const GlimmerConfig c = rank >= 0 ? glimmer_ts_config(c0) : c0;
+    const bool tied = f.find("output.weight") == nullptr;
+    FitPlan p;
+    p.ink = true;
+    size_t lm = 0, big = 0;
+    for (const auto & t0 : f.tensors()) {
+        if (glimmer_skip(t0, rank, tied)) continue;
+        TensorInfo t = t0;
+        if (rank >= 0) {
+            const TensorSlice s = glimmer_ts_slice(c0, t0);
+            if (s.dim >= 0) t.ne[s.dim] /= 2;
+        }
+        const size_t b = mat_bytes(t);
+        p.weights += b;
+        if (t.name == "output.weight" || t.name == "token_embd.weight") lm = b;
+    }
+    const size_t E = c.n_embd, F = c.n_ff, HQ = (size_t) c.n_head * c.head_dim, HK = (size_t) c.n_head_kv * c.head_dim;
+    big = std::max({2 * F * E, (2 * HQ + 2 * HK) * E, F * E});
+    (void) lm;
+    const size_t T = (size_t) std::max(chunk, 24), NMAX = 24;
+    const size_t row = HK * 2 * 2;   // K + V of a position, f16
+    p.per_token = (size_t) c.n_global() * row;
+    // SWA layers: a window of n_swa - 1 rows plus a pass (chunk) and the shift scratch (glimmer.hip swa_slide)
+    p.per_slot = (size_t) c.n_swa_layers() * (c.n_swa + T) * row + (size_t) c.n_swa * row;
+    // pass buffers (T rows): residual x2, xn, t, q8, q / gate / ao, k / v, ffn gate / up; logits (NMAX rows, rank 0); taps;
+    // attention partials; the prefill attention budget (G9_GL_ATTN_MB, 256); the GEMM's two weight slots (int8 + scales)
+    const size_t q8 = (size_t) (std::max(E, F) / 32) * 36;
+    p.fixed = T * (4 * E * 4 + q8 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + (rank == 1 ? 0 : NMAX * (size_t) c.n_vocab * 4) +
+              T * (size_t) n_taps * E * 4 + (size_t) 1024 * 16 * 130 * 4 + ((size_t) 256 << 20) + 2 * (big * 3 / 2) + SPARE + MISC;
+    if (rank != 1) p.weights += fit_extra;   // beside it on the home card: g9-server's DFlash2 drafter (weights, ring, scratch)
+    return p;
+}
+
+int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path) {
+    const char * tse = getenv("G9_TSPLIT");
+    if (!(tse && *tse)) {
+        FitPlan p = fit_glimmer_est(f, c, chunk, n_taps, -1);
+        p.free = device_free_bytes();
+        p.total = device_total_bytes();
+        return fit_ctx(p, std::min(n_ctx, c.n_ctx_train), ctx_given, 1, model_path);
+    }
+    int a = -1, b = -1;
+    if (sscanf(tse, "%d,%d", &a, &b) != 2) throw std::runtime_error("G9_TSPLIT=a,b");
+    FitPlan pr[2];
+    int prev = 0;
+    G9_CK(hipGetDevice(&prev));
+    for (int r = 0; r < 2; ++r) {
+        pr[r] = fit_glimmer_est(f, c, chunk, n_taps, r);
+        G9_CK(hipSetDevice(r ? b : a));
+        pr[r].free = device_free_bytes();
+        pr[r].total = device_total_bytes();
+    }
+    G9_CK(hipSetDevice(prev));
+    if (a == b) {   // both halves on one card (testing): one plan of the two
+        FitPlan s = pr[0];
+        s.weights += pr[1].weights; s.fixed += pr[1].fixed; s.per_slot += pr[1].per_slot; s.per_token += pr[1].per_token;
+        return fit_ctx(s, std::min(n_ctx, c.n_ctx_train), ctx_given, 1, model_path);
+    }
+    const int r = pr[0].max_ctx(1) <= pr[1].max_ctx(1) ? 0 : 1;
+    fprintf(stderr, "fit: tensor split: card %d most that fits --ctx %d, card %d --ctx %d\n", a, pr[0].max_ctx(1), b, pr[1].max_ctx(1));
+    return fit_ctx(pr[r], std::min(n_ctx, c.n_ctx_train), ctx_given, 1, model_path);
 }
 
 int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {

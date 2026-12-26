@@ -364,8 +364,11 @@ def oa_schema():
     say(fa == "stop" and valid(jload(a["content"]), SCHEMA), "openai.json-schema", f"{fa} {a['content'][:120]!r}")
     b, _ = oai([{"role": "user", "content": SCHEMA_Q}], True, max_tokens=1024, response_format=rf)
     say(b["content"] == a["content"], "openai.json-schema-stream-equal", b["content"][:120])
-    c, _ = oai([{"role": "user", "content": SCHEMA_Q}], max_tokens=2048, think=True, response_format=rf)
-    say(valid(jload(c["content"]), SCHEMA) and (c.get("reasoning_content") or "").strip() != "", "openai.json-schema-thinking", c["content"][:120])
+    c, finish = oai([{"role": "user", "content": SCHEMA_Q}], max_tokens=2048, think=True, response_format=rf)
+    say(valid(jload(c["content"]), SCHEMA) and (c.get("reasoning_content") or "").strip() != "", "openai.json-schema-thinking", f"{finish} reasoning_chars={len(c.get('reasoning_content') or '')} content={c['content'][:120]!r}")
+    streamed, end = oai([{"role": "user", "content": SCHEMA_Q}], True, max_tokens=2048, think=True, response_format=rf)
+    say(end=="stop" and valid(jload(streamed["content"]),SCHEMA) and streamed["content"]==c["content"],
+        "openai.json-schema-thinking-stream", f"finish={end} bytes={len(streamed['content'])}")
     d, fd = oai([{"role": "user", "content": "Describe Paris in a small JSON object: three short fields."}], max_tokens=2048,
                 response_format={"type": "json_object"})
     say(fd == "stop" and isinstance(jload(d["content"]), dict), "openai.json-object", f"{fd} {d['content'][:120]!r}")

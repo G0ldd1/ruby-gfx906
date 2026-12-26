@@ -65,6 +65,7 @@ MTMD_API struct mtmd_helper_video_init_params mtmd_helper_video_init_params_defa
 // opt for mtmd_helper_bitmap_init_from_*()
 struct mtmd_helper_init_opt {
     struct mtmd_helper_video_init_params video_params;
+    bool allow_video; // allow an undifferentiated input to fall back to a video stream
 };
 typedef struct mtmd_helper_init_opt mtmd_helper_init_opt;
 

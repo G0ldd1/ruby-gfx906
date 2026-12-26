@@ -154,6 +154,14 @@ struct ffmpeg_video {
         return !input_buf.empty();
     }
 
+    void append_input_policy(std::vector<const char *> & cmd) const {
+        // Uploaded data enters through stdin. Ruby reads --video-dir files itself
+        // and passes those bytes through stdin as well.
+        cmd.insert(cmd.end(), {"-protocol_whitelist", is_buf_input() ? "cache,pipe" : "file,pipe",
+                               "-format_whitelist",
+                               "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegts,ogg,flv,asf,ivf,webp_pipe"});
+    }
+
     bool probe(mtmd_helper_video_stream_info & info) {
         // cache: makes stdin seekable; without it ffprobe reports width/height 0
         // for mp4 files whose moov atom sits at the end
@@ -169,6 +177,7 @@ struct ffmpeg_video {
             // remove the 64KB read-ahead limit of cache:, or else ffprobe cannot reach a moov atom at end of file
             cmd.insert(cmd.end(), {"-read_ahead_limit", "-1"});
         }
+        append_input_policy(cmd);
         cmd.insert(cmd.end(), {input_arg, nullptr});
 
         LOG_DBG("%s: launching:", __func__);
@@ -249,6 +258,7 @@ struct ffmpeg_video {
         if (is_buf_input()) {
             cmd.insert(cmd.end(), {"-read_ahead_limit", "-1"});
         }
+        append_input_policy(cmd);
         cmd.insert(cmd.end(), {"-i", is_buf_input() ? "cache:pipe:0" : path.c_str(), "-map", "0:a:0", "-vn", "-ac", "1",
                                "-ar", rate_str.c_str(), "-f", "f32le", "pipe:1", "-loglevel", "error", nullptr});
         subprocess_handle audio_sp;
@@ -283,6 +293,7 @@ struct ffmpeg_video {
             cmd.push_back("-read_ahead_limit");
             cmd.push_back("-1");
         }
+        append_input_policy(cmd);
         cmd.push_back("-i");
         // cache:pipe:0 wraps stdin with a seekable in-memory cache, letting ffmpeg seek
         // backwards for container headers (e.g. MP4 moov atom at end of file)

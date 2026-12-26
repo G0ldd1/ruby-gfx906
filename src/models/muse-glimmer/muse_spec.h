@@ -1,5 +1,5 @@
 #pragma once
-#include "dflash2.h"
+#include "../qwen4-35b-a3b/dflash2.h"
 #include "gemm.h"
 #include "muse_block.h"
 

@@ -29,7 +29,7 @@
 // equality. Nonfinite values are rejected BEFORE any error is compared - a NaN compares false against everything, so a
 // worst-error scan alone would score one as the best result in the run. COVERAGE at the end states what was exercised
 // and what this tool could not reach. Exit 0 = every check PASS.
-#include "dflash2.h"
+#include "../src/models/qwen4-35b-a3b/dflash2.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>

@@ -33,6 +33,7 @@ struct V4Layout {
     size_t  mat_bytes = 0;  // one matrix (padded rows included)
     size_t  bytes = 0;      // all matrices
     bool    row = false;    // ROW layout: ggml's own row-major bytes (the fork kernels' layout, mv_row.inc)
+    bool    r11 = false;    // routed K-quants: same v4 offsets and sizes, R11 word contents
     size_t  row_bytes = 0;  // ROW: bytes per row
     int     r4 = 0;         // ROW + R4 repack (ruby): from 1 IQ3_XXS, 2 IQ3_S, 3 IQ2_XXS, 4 IQ2_XS, 5 IQ2_S (row4_layout)
     int     cut = 1;        // row split: N is 1 / cut of the file's rows. Choices that set the order of a sum go by the whole matrix:

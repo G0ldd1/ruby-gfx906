@@ -348,6 +348,12 @@ inline json anthropic_to_oai(json b, bool need_max_tokens = true) {
         const std::string ty = t.is_object() ? t.value("type", "") : "";
         if (ty != "enabled" && ty != "adaptive" && ty != "disabled") throw bad_request("thinking.type must be enabled, adaptive or disabled");
         think_disabled = (ty == "disabled");
+        if (ty == "enabled" && t.contains("budget_tokens")) {
+            const auto & budget = t.at("budget_tokens");
+            if (!budget.is_number_integer() || budget <= 0 || budget > (1 << 30))
+                throw bad_request("thinking.budget_tokens must be a positive integer up to 1073741824");
+            o["reasoning_budget_tokens"] = budget;
+        }
         if (think_disabled) o["enable_thinking"] = false;
         else if (effort.is_null()) o["enable_thinking"] = true;
     }

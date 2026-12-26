@@ -17,6 +17,16 @@ static void need2(bool c, const std::string & what) {
     if (load_checks()) need(c, what);
 }
 
+// the row split's config of a rank: half the attention and GDN heads (each with its own KV rows and state), the rest whole
+QwenConfig rs_config(const QwenConfig & c0) {
+    QwenConfig c = c0;
+    for (int * v : {&c.n_head, &c.n_head_kv, &c.ssm_k_heads, &c.ssm_v_heads, &c.ssm_inner}) {
+        if (*v % 2) throw std::runtime_error("row split: an odd head count");
+        *v /= 2;
+    }
+    return c;
+}
+
 int QwenConfig::n_attn_layers() const {
     int n = 0;
     for (int i = 0; i < n_layer; ++i) n += is_attn(i);
@@ -131,7 +141,7 @@ static std::vector<int> block_ints(const GGUFFile & f, const char * key, size_t 
 
 static QwenConfig load_qwen(const GGUFFile & f) {
     QwenConfig c;
-    c.qwen4 = f.arch() == "qwen4exp";
+    c.qwen4 = f.arch() == "qwen4exp" || f.arch() == "clef2";
     c.moe = f.arch() == "qwen35moe" || c.qwen4;
     c.n_layer_all = (int) f.get_int(".block_count");
     c.n_nextn = (int) f.get_int(".nextn_predict_layers", 0);
@@ -684,6 +694,115 @@ static MuseConfig load_muse(const GGUFFile & f) {
     return c;
 }
 
+static FlintConfig load_flint(const GGUFFile & f) {
+    FlintConfig c;
+    c.n_layer = (int) f.get_int(".block_count");
+    c.n_embd = (int) f.get_int(".embedding_length");
+    c.n_ff = (int) f.get_int(".feed_forward_length");
+    c.n_ctx_train = (int) f.get_int(".context_length");
+    c.n_head = (int) f.get_int(".attention.head_count");
+    c.n_head_kv = (int) f.get_int(".attention.head_count_kv");
+    c.head_dim = (int) f.get_int(".attention.key_length");
+    need(f.get_int(".attention.value_length") == c.head_dim, "flint: key_length != value_length");
+    c.n_swa = (int) f.get_int(".attention.sliding_window");
+    c.n_dense_lead = (int) f.get_int(".leading_dense_block_count");
+    c.n_expert = (int) f.get_int(".expert_count");
+    c.n_expert_used = (int) f.get_int(".expert_used_count");
+    c.expert_ff = (int) f.get_int(".expert_feed_forward_length");
+    c.shexp_ff = (int) f.get_int(".expert_shared_feed_forward_length");
+    c.gating = (int) f.get_int(".expert_gating_func");
+    c.weights_norm = f.get_int(".expert_weights_norm", 0) != 0;
+    c.weights_scale = (float) f.get_f(".expert_weights_scale", 1.0);
+    if (c.weights_scale == 0.0f) c.weights_scale = 1.0f;
+    c.eps = (float) f.get_f(".attention.layer_norm_rms_epsilon");
+    c.rope_base = (float) f.get_f(".rope.freq_base", 10000.0);
+    const auto sw = f.get_int_arr(".attention.sliding_window_pattern", c.n_layer), rp = f.get_int_arr(".attention.rope_pattern", c.n_layer);
+    need((int) sw.size() == c.n_layer && (int) rp.size() == c.n_layer, "flint: per-layer pattern length");
+    for (int i = 0; i < c.n_layer; ++i) { c.is_swa.push_back(sw[i] != 0); c.has_rope.push_back(rp[i] != 0); }
+    const TensorInfo & emb = f.at("token_embd.weight");
+    c.n_vocab = (int) emb.ne[1];
+    need(emb.ne[0] == c.n_embd, "flint: token_embd shape");
+    need(c.head_dim == 128, "flint: head_dim 128 only");
+    need(c.n_head % c.n_head_kv == 0 && c.n_head / c.n_head_kv == 8, "flint: 8 q heads a kv head only");
+    need(c.gating == 2, "flint: sigmoid expert gating only");
+    need(c.n_expert <= 256 && c.n_expert_used <= 32, "flint: router sizes");
+    need(!f.find("blk." + std::to_string(c.n_dense_lead) + ".exp_probs_b.bias"), "flint: expert bias not supported");
+    for (int b = 0; b < c.n_layer; ++b) {
+        const std::string p = "blk." + std::to_string(b) + ".";
+        need(f.at(p + "attn_q.weight").ne[1] == c.n_head * c.head_dim, p + "attn_q shape");
+        need(f.at(p + "attn_k.weight").ne[1] == c.n_head_kv * c.head_dim, p + "attn_k shape");
+        if (b >= c.n_dense_lead) need(f.at(p + "ffn_gate_exps.weight").ne[2] == c.n_expert, p + "ffn_gate_exps shape");
+    }
+    return c;
+}
+
+static GlimmerConfig load_glimmer(const GGUFFile & f) {
+    GlimmerConfig c;
+    c.n_layer = (int) f.get_int(".block_count");
+    c.n_embd = (int) f.get_int(".embedding_length");
+    c.n_ff = (int) f.get_int(".feed_forward_length");
+    c.n_ctx_train = (int) f.get_int(".context_length");
+    c.n_head = (int) f.get_int(".attention.head_count");
+    c.n_head_kv = (int) f.get_int(".attention.head_count_kv");
+    c.head_dim = (int) f.get_int(".attention.key_length");
+    need(c.n_layer > 0 && c.n_embd > 0 && c.n_ff > 0 && c.n_head > 0 && c.n_head_kv > 0, "glimmer: zero shape");
+    need((int) f.get_int(".attention.value_length", c.head_dim) == c.head_dim, "glimmer: value_length != key_length");
+    need(c.head_dim == 128, "glimmer: head_dim " + std::to_string(c.head_dim) + " (the kernels are built for 128)");
+    need(c.n_head % c.n_head_kv == 0, "glimmer: head_count % head_count_kv");
+    need(c.n_head / c.n_head_kv <= 16, "glimmer: more than 16 q heads a kv head");
+    need(c.n_embd % 256 == 0 && c.n_ff % 256 == 0, "glimmer: embd / ff not a multiple of 256");
+    c.eps = (float) f.get_f(".attention.layer_norm_rms_epsilon");
+    c.rope_base = (float) f.get_f(".rope.freq_base");
+    c.rope_base_swa = (float) f.get_f(".rope.freq_base_swa", c.rope_base);   // llama.cpp: rope_freq_base_train_swa
+    need((int) f.get_int(".rope.dimension_count", c.head_dim) == c.head_dim, "glimmer: partial RoPE is not supported");
+    c.n_swa = (int) f.get_int(".attention.sliding_window");
+    need(c.n_swa > 0, "glimmer: sliding_window");
+    c.logit_scale = (float) f.get_f(".logit_scale");
+    c.softcap = (float) f.get_f(".final_logit_softcapping", 0.0);
+    c.attn_scale = 1.0f / sqrtf((float) c.head_dim);
+    // llama.cpp load_swa_pattern(ml, 4): the array when present, else a pattern of 4 (il % 4 < 3 sliding)
+    if (f.has(".attention.sliding_window_pattern")) {
+        const auto v = f.get_int_arr(".attention.sliding_window_pattern", c.n_layer);
+        need((int) v.size() == c.n_layer, "glimmer: sliding_window_pattern length");
+        for (int i = 0; i < c.n_layer; ++i) c.is_swa.push_back(v[i] != 0);
+    } else
+        for (int i = 0; i < c.n_layer; ++i) c.is_swa.push_back(i % 4 < 3);
+    const TensorInfo & emb = f.at("token_embd.weight");
+    c.n_vocab = (int) emb.ne[1];
+    need(emb.ne[0] == c.n_embd, "glimmer: token_embd shape");
+    if (const TensorInfo * o = f.find("output.weight")) need(o->ne[0] == c.n_embd && o->ne[1] == c.n_vocab, "glimmer: output shape");
+    const int64_t hq = (int64_t) c.n_head * c.head_dim, hk = (int64_t) c.n_head_kv * c.head_dim;
+    for (int il = 0; il < c.n_layer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        auto shp = [&](const char * n, int64_t a, int64_t b) {
+            const TensorInfo & t = f.at(p + n);
+            need(t.ne[0] == a && t.ne[1] == b, "glimmer: " + p + n + " shape");
+        };
+        shp("attn_q.weight", c.n_embd, hq); shp("attn_gate.weight", c.n_embd, hq);
+        shp("attn_k.weight", c.n_embd, hk); shp("attn_v.weight", c.n_embd, hk);
+        shp("attn_output.weight", hq, c.n_embd);
+        shp("ffn_gate.weight", c.n_embd, c.n_ff); shp("ffn_up.weight", c.n_embd, c.n_ff); shp("ffn_down.weight", c.n_ff, c.n_embd);
+        for (const char * n : {"attn_norm.weight", "post_attention_norm.weight", "ffn_norm.weight", "post_ffw_norm.weight"})
+            need(f.at(p + n).ne[0] == c.n_embd, "glimmer: " + p + n);
+        need(f.at(p + "attn_q_norm.weight").ne[0] == c.head_dim && f.at(p + "attn_k_norm.weight").ne[0] == c.head_dim, "glimmer: " + p + "q / k norm");
+    }
+    need(f.at("output_norm.weight").ne[0] == c.n_embd, "glimmer: output_norm");
+    return c;
+}
+
+// Clef-2 is decision-only. Keep normal chat and generation entry points closed to it.
+ModelConfig load_clef_config(const GGUFFile & f) {
+    if (f.arch() != "clef2") throw std::runtime_error("expected Clef-2 GGUF");
+    ModelConfig m;
+    m.arch = Arch::QWEN35;
+    m.qwen = load_qwen(f);
+    if (m.qwen.n_embd != 2048 || f.get_int(".decision.routing_block_count") != 2 ||
+        f.get_int(".decision.block_count") != 4 || f.get_int(".decision.head_count") != 16 ||
+        float(f.get_f(".attention.layer_norm_epsilon")) != 1.e-5f)
+        throw std::runtime_error("unsupported Clef decision architecture");
+    return m;
+}
+
 ModelConfig load_config(const GGUFFile & f) {
     ModelConfig m;
     if (f.arch() == "qwen35" || f.arch() == "qwen35moe" || f.arch() == "qwen4exp") {   // qwen4exp: QwenConfig::qwen4
@@ -698,9 +817,13 @@ ModelConfig load_config(const GGUFFile & f) {
     } else if (f.arch() == "nemochonk") {
         m.arch = Arch::NEMOCHONK;
         m.nemo = load_nemochonk_config(f);
+    } else if (f.arch() == "flint") {
+        m.arch = Arch::FLINT;
+        m.flint = load_flint(f);
     } else if (f.arch() == "muse-glimmer") {
-        m.arch = Arch::MUSE;
-        m.muse = load_muse(f);         // metadata and budget only until the forward pass lands
+        m.arch = Arch::GLIMMER;
+        m.glim = load_glimmer(f);
+        m.muse = load_muse(f);
     } else {
         throw std::runtime_error("config: unsupported architecture " + f.arch() +
                                  (f.arch() == "qwen3" ? " for chat (an embedding or reranker model? give it to --embed / --rerank)" : ""));
@@ -751,27 +874,21 @@ std::string ModelConfig::summary() const {
           << "  state per sequence " << c.gdn_state_bytes() / 1e6 << " MB, f16 KV " << c.kv_bytes_per_token(4, 4) / 1024.0 << " KiB/token"
           << ", eps " << c.eps << "\n  attention blocks:";
         for (int i = 0; i < c.n_layer_all; ++i) if (c.is_attn(i)) o << " " << i;
-    } else if (muse.n_layer > 0) {
-        const auto & c = muse;
-        o << "muse-glimmer: " << c.n_layer << " layers, embd " << c.n_embd << ", ff " << c.n_ff << ", vocab " << c.n_vocab
-          << " (" << (c.untied_output ? "untied output" : "tied") << "), ctx " << c.n_ctx_train << "\n"
-          << "  attention: " << c.n_head << " q / " << c.n_head_kv << " kv heads x " << c.head_dim
-          << " (grouped x" << (c.n_head / c.n_head_kv) << "), gate on every block, qk-norm, rope " << c.rope_dims << " of "
-          << c.head_dim << " dims\n"
-          << "  sliding window " << c.n_swa << " on " << c.n_swa_layers() << " blocks (RoPE), full attention with NoPE on "
-          << c.n_full_layers() << ":";
-        for (int b = 0; b < c.n_layer; ++b) if (!c.is_swa[b]) o << " " << b;
-        bool every_fourth = true;
-        for (int b = 0; b < c.n_layer; ++b) if (c.is_swa[b] != (b % 4 != 3)) every_fourth = false;
-        o << (every_fourth ? "  (every fourth block)\n" : "  (not the every-fourth form)\n")
-          << "  cache: f16 KV " << c.kv_bytes_per_token() / 1024.0 << " KiB/token if every block kept its history"
-          << " (all-layer equivalent), " << c.kv_growing_bytes_per_token() / 1024.0 << " KiB/token growing with the prompt"
-          << " on the " << c.n_full_layers() << " full blocks, plus " << c.ring_bytes() / 1e6 << " MB of fixed windows"
-          << " (" << c.n_swa_layers() << " x " << c.n_swa << ")\n"
-          << "  logits: scale " << c.logit_scale << (c.softcap > 0.f ? " then tanh(x/" + std::to_string(c.softcap) + ")*" + std::to_string(c.softcap) : " (no softcap)")
-          << ", rope base " << std::to_string(c.rope_base)
-          << (c.rope_base_swa == c.rope_base ? "" : " / windowed " + std::to_string(c.rope_base_swa))
-          << ", eps " << c.eps << " and post-norm " << c.post_eps << " (the reference constant; a file key of the same name is ignored)";
+    } else if (arch == Arch::FLINT) {
+        const auto & c = flint;
+        o << "flint: " << c.n_layer << " layers (" << c.n_dense_lead << " dense), embd " << c.n_embd << ", vocab " << c.n_vocab << ", ctx " << c.n_ctx_train
+          << "\n  attention: " << c.n_head << " q / " << c.n_head_kv << " kv heads x " << c.head_dim << ", window " << c.n_swa << " (" << c.n_layer - c.n_full()
+          << " layers, RoPE base " << c.rope_base << "), " << c.n_full() << " full layers without RoPE, sinks"
+          << "\n  moe: " << c.n_expert << " experts, top " << c.n_expert_used << " (sigmoid" << (c.weights_norm ? ", renormalised" : "") << ", scale "
+          << c.weights_scale << "), expert ff " << c.expert_ff << ", shared ff " << c.shexp_ff << ", dense ff " << c.n_ff << ", eps " << c.eps;
+    } else if (arch == Arch::GLIMMER) {
+        const auto & c = glim;
+        o << "muse-glimmer: " << c.n_layer << " layers (" << c.n_swa_layers() << " sliding-window " << c.n_swa << " + RoPE base " << c.rope_base_swa
+          << ", " << c.n_global() << " global NoPE), embd " << c.n_embd << ", ff " << c.n_ff << ", vocab " << c.n_vocab << ", ctx " << c.n_ctx_train << "\n"
+          << "  attention: " << c.n_head << " q / " << c.n_head_kv << " kv heads x " << c.head_dim << ", gated (sigmoid), q / k rms norm, scale "
+          << c.attn_scale << "\n  logits: x " << c.logit_scale << ", softcap " << c.softcap << "; eps " << c.eps << ", post-norm eps " << c.post_eps
+          << "; f16 KV " << (double) c.n_global() * 2 * c.n_head_kv * c.head_dim * 2 / 1024.0 << " KiB/token (global layers)\n  global layers:";
+        for (int i = 0; i < c.n_layer; ++i) if (!c.is_swa[i]) o << " " << i;
     } else {
         const auto & c = ink;
         o << c.arch_key << ": " << c.n_block << " blocks, " << c.n_eval << " evaluations (blocks " << c.loop_start << "-" << c.loop_end - 1

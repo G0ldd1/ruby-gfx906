@@ -8,7 +8,7 @@
 
 namespace g9 {
 
-enum class Arch { QWEN35, INKLING, NEMOTRON, MUSE, NEMOCHONK };   // NEMOTRON: Cascade-3 runtime checks the supported tensor contract
+enum class Arch { QWEN35, INKLING, FLINT, GLIMMER, NEMOTRON, NEMOCHONK };   // NEMOTRON: Cascade-3 runtime checks the supported tensor contract
 
 // What a block's mixer is. FfnOnly: the block has no mixer, its feed-forward (routed experts or dense) is the
 // block itself, as in Nemotron-Cascade. NemoChonk has a separate mixer and FFN within a block.
@@ -96,6 +96,9 @@ struct QwenConfig {
     size_t moe_token_bytes() const;   // MoE scratch a token: router logits, ids / weights / shared gate, shared expert out
 };
 
+// Shared by the row-split loader and pre-load memory planner. Indexer dimensions stay whole.
+QwenConfig rs_config(const QwenConfig & c);
+
 // Inkling 2 Mini, arch "inkling2" (num_loops/loop.core_*) or "inkling2_loop" (loop.count/start/end/varying).
 // Blocks are stored once; blocks [loop_start, loop_end) run loop_count times. Per-block arrays are normalised to n_block.
 struct InklingConfig {
@@ -147,17 +150,59 @@ struct MuseConfig {
     size_t ring_bytes() const;                   // one window per windowed block, n_swa deep, fixed by the pattern
 };
 
+// Flint (arch "flint", RecursiveSI): attention + MoE. q / k RMS-normed per head, attention sinks, sliding-window
+// layers (window n_swa keys) that also carry RoPE (NEOX, has_rope); the full-attention layers have no RoPE. The first
+// n_dense_lead layers a dense SwiGLU FFN, the others a sigmoid-routed MoE (top n_expert_used, weights renormalised)
+// plus an ungated shared expert. llama.cpp src/models/flint.cpp is the reference.
+struct FlintConfig {
+    int n_layer = 0, n_embd = 0, n_ff = 0, n_vocab = 0, n_ctx_train = 0;
+    int n_head = 0, n_head_kv = 0, head_dim = 0, n_swa = 0, n_dense_lead = 0;
+    int n_expert = 0, n_expert_used = 0, expert_ff = 0, shexp_ff = 0, gating = 0;
+    bool weights_norm = true;
+    float weights_scale = 1.0f, eps = 1e-6f, rope_base = 10000.0f;
+    std::vector<bool> is_swa, has_rope;   // per layer
+    int n_full() const { int n = 0; for (bool b : is_swa) n += !b; return n; }
+};
+
+// Muse Glimmer 1.5 (arch "muse-glimmer"; llama.cpp src/models/muse-glimmer.cpp): a dense GQA transformer.
+//   x = rms(embd)                                   (no weight, eps)
+//   per layer: a = attn(rms(x) * attn_norm)         (q / k: per-head rms * attn_q_norm / attn_k_norm; RoPE NORM only on
+//                                                    SWA layers, the global ones are NoPE; out = softmax(q k / sqrt(hd)) v
+//                                                    * sigmoid(attn_gate . xn), then attn_output)
+//              x = x + rms(a, 1e-8) * post_attention_norm
+//              f = down(silu(gate . xn2) * (up . xn2)), xn2 = rms(x) * ffn_norm
+//              x = x + rms(f, 1e-8) * post_ffw_norm
+//   logits = softcap * tanh(logit_scale * (output . rms(x) * output_norm) / softcap)
+// is_swa (sliding_window_pattern): a layer sees keys p - n_swa + 1 .. p (llama.cpp LLAMA_SWA_TYPE_STANDARD) and is rotated;
+// the others see 0 .. p, unrotated.
+struct GlimmerConfig {
+    int n_layer = 0, n_embd = 0, n_ff = 0, n_vocab = 0, n_ctx_train = 0;
+    int n_head = 0, n_head_kv = 0, head_dim = 0;
+    int n_swa = 0;                 // sliding window (keys a SWA layer sees, its own position included)
+    std::vector<bool> is_swa;      // per layer
+    float eps = 0;                 // attention.layer_norm_rms_epsilon (embd, attn, q / k, ffn, output norms)
+    float post_eps = 1e-8f;        // post_attention_norm / post_ffw_norm (muse-glimmer.cpp: post_norm_eps)
+    float rope_base = 0, rope_base_swa = 0;
+    float logit_scale = 1.0f, softcap = 0.0f;   // softcap 0: none
+    float attn_scale = 0;          // 1 / sqrt(head_dim)
+    int n_global() const { int n = 0; for (bool s : is_swa) n += s ? 0 : 1; return n; }
+    int n_swa_layers() const { return n_layer - n_global(); }
+};
+
 struct ModelConfig {
     Arch arch;
     QwenConfig qwen;
     InklingConfig ink;
+    FlintConfig flint;
+    GlimmerConfig glim;
     MuseConfig muse;
     NemoChonkConfig nemo;
     std::string summary() const;
 };
 
-ModelConfig load_config(const GGUFFile & f);
-ModelConfig load_config_or_exit(const GGUFFile & f, const char * who);   // cannot run this file: report and exit 1   // throws on anything inconsistent
+ModelConfig load_clef_config(const GGUFFile & f);
+ModelConfig load_config(const GGUFFile & f);   // throws on anything inconsistent
+ModelConfig load_config_or_exit(const GGUFFile & f, const char * who);   // cannot run this file: report and exit 1
 
 // the Qwen4 n-gram table t against the model: row width, and (G9_LOAD_CHECK) every row the heads can read is in the table
 void check_ple_table(const QwenConfig & c, const TensorInfo & t, const std::string & where);

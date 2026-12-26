@@ -487,7 +487,9 @@ bool Qwen35::rs_gdn_ver(int il, int nt, const float * qs, const float * ks, cons
     constexpr int NTM = 8;
     if (SV != 128 || nt < 1 || nt > NTM || H > 63 || H < 1 || il < 0 || il >= c.n_layer_all || zst <= 0) return false;
     static const int pe = getenv("G9_RS_GDN_P") ? atoi(getenv("G9_RS_GDN_P")) : 0;
-    const int P = pe == 1 || pe == 2 || pe == 4 ? pe : H <= 16 ? 4 : H <= 32 ? 2 : 1;
+    // P 4 by default: P 2 and 1 (several column passes a block) gave other numbers than decode() on Qwen3.8-27B (24 heads a
+    // card: check-n 28 of 29 columns, G9_RS_GDN_P=1 and =2 alike, 17 Dec); P 4 matched. Qwen4 (16 heads a card) had P 4 already.
+    const int P = pe == 1 || pe == 2 || pe == 4 ? pe : 4;
     const int KD = c.key_dim(), w = KD / 32 * 9, n = nt * (c.ssm_inner / KD);
     static const size_t dma = (size_t) (getenv("G9_RS_DMA") ? atoll(getenv("G9_RS_DMA")) : 128) << 10;
     static const bool jon = !getenv("G9_RS_GDN_J") || atoi(getenv("G9_RS_GDN_J")) != 0;

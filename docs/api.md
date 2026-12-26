@@ -5,6 +5,8 @@ down the same path inside the server: the model's chat template, tool calls cons
 thinking, images, and prefix reuse. A request gives the same reply whichever API it comes in through (the gate checks
 this at temperature 0).
 
+[Muse Glimmer](muse-glimmer.md) queues requests and processes one sequence at a time. It accepts still images with a CPU projector. Its tool selection and JSON output rely on the prompt. Validate the reply before using it.
+
 Base URLs (default port 8080):
 
 | Client speaks | Base URL |
@@ -26,6 +28,9 @@ The server runs one model. The `model` field of a request is not checked: any na
 | `GET /metrics` | Prometheus | llama.cpp metric names where one exists |
 | `GET /v1/models` | OpenAI, Anthropic | the one model, with the fields both SDKs read |
 | `POST /v1/chat/completions` | OpenAI | streamed (SSE) or not |
+| `POST /v1/embeddings` | OpenAI | with `--embed MODEL`. `input` is a string, a list of strings or token ids; `encoding_format` (`float`, `base64`), `dimensions` |
+| `POST /v1/rerank` (also `/rerank`) | Jina, Cohere, TEI | with `--rerank MODEL`. `query`, `documents`, `top_n`, `return_documents` |
+| `GET /v1/diag` | - | version, GPUs, settings and recent throttling, for bug reports. Read it before you share it |
 | `POST /tokenize` | llama-server | `{"content": "...", "add_special": false, "with_pieces": false}` -> `{"tokens": [...]}` (`with_pieces`: `[{"id", "piece"}]`) |
 | `POST /detokenize` | llama-server | `{"tokens": [...]}` -> `{"content": "..."}` |
 | `POST /api/chat` | Ollama | streamed (NDJSON, the default) or `"stream": false` |
@@ -42,29 +47,34 @@ The server runs one model. The `model` field of a request is not checked: any na
 | Field | Supported |
 |---|---|
 | `messages` (system, user, assistant, tool), `stream`, `stream_options` | Yes |
-| `tools`, `tool_choice` (`auto`, `none`, `required`, or `{"type": "function", "function": {"name": ...}}`), `parallel_tool_calls` | Yes. A named function: only that tool is offered and a call is required. `required` is enforced: after any thinking the reply is a tool call at once (Qwen: the template's tool-call grammar from the first answer token; Inkling: a text block, or a second thinking block, becomes a tool block, and that block follows the tools' schemas, one call a reply). |
+| `tools`, `tool_choice` (`auto`, `none`, `required`, or `{"type": "function", "function": {"name": ...}}`), `parallel_tool_calls` | If you omit `parallel_tool_calls`, Ruby follows the chat template. Pass `false` for at most one call. A named function: only that tool is offered and a call is required. On Qwen and Inkling, `required` is enforced: after any thinking the reply is a tool call at once (Qwen: the template's tool-call grammar from the first answer token; Inkling: a text block, or a second thinking block, becomes a tool block, and that block follows the tools' schemas, one call a reply). |
 | `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Yes (defaults 0.6 / 0.95 / 20 / 0; the server's `--temp`, `--top-p`, `--top-k`, `--min-p` change them) |
 | `presence_penalty`, `frequency_penalty` (-2 .. 2), `repeat_penalty` / `repetition_penalty` (> 0), `repeat_last_n` | Yes, on the reply's own tokens (llama.cpp's penalties; `repeat_last_n` default 64, `-1` the whole reply). Off by default; `--presence-penalty`, `--frequency-penalty`, `--repeat-penalty`, `--repeat-last-n` set server defaults. A request with a penalty decodes without MTP. |
 | `max_tokens`, `max_completion_tokens`, `stop` (string or list) | Yes. Without one, a reply stops at 8192 tokens (thinking included): agents that write whole files should send a larger `max_tokens`. A reply cut inside a tool call ends with `finish_reason: "length"` and no call (`G9_CUT_CALL`). On Inkling a stop string ends the reply only in its answer, not in thinking or a tool call; on Qwen models it is matched in the reasoning too, as llama-server does. |
-| `response_format`: `text`, `json_object`, `json_schema` | Yes, enforced by the grammar. See [Structured output](#structured-output). |
+| `response_format`: `text`, `json_object`, `json_schema` | Grammar support depends on the model and schema. See [Structured output](#structured-output). |
 | Thinking: `chat_template_kwargs.enable_thinking`, `enable_thinking`, `reasoning_effort` | Yes. Reasoning comes back in `reasoning_content`. `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) maps to the nearest level the model's template takes (Qwen4: `low` / `high` / `xhigh`, Qwen3.8: `low` / `medium` / `xhigh`); `none` turns thinking off, any other level turns it on, and `enable_thinking` saying the opposite is a 400. Inkling takes its own levels as before. |
+| `reasoning_budget_tokens`, `reasoning_budget_message` | With [the Qwen thinking reserve](clients.md#thinking-budgets) active, lower the reasoning budget or change the sentence that ends it. |
 | Images (`image_url` parts with base64 `data:` URLs) | With `--mmproj` |
+| Video (`video_url` parts) | On the Qwen models with `--mmproj`. See [video.md](video.md) |
 | `logprobs`, `top_logprobs` (0 .. 20) | Yes. See [Logprobs](#logprobs). |
 | `n` > 1, `logit_bias`, `user`, `metadata` | Ignored |
 
 Errors: `{"error": {"message", "type", "code"}}` with status 400 (bad request), 401, 404, or 500.
 A prompt longer than the context is a 400 with `code: "context_length_exceeded"` (Anthropic: `prompt is too long: N tokens > M maximum`), before any stream starts (`G9_CTX_400`).
+With `G9_CTX_ROOM=N` the same 400 comes as soon as the prompt leaves fewer than N tokens for the reply (or fewer than `max_tokens`, when that is smaller).
 
 ### Structured output
 
-With `response_format` `{"type": "json_schema", "json_schema": {"schema": {...}}}`, the answer is sampled under a
+On Qwen and Inkling, with `response_format` `{"type": "json_schema", "json_schema": {"schema": {...}}}`, the answer is sampled under a
 grammar made from the schema by llama.cpp's `json_schema_to_grammar`. This is the same grammar engine the tool calls
 use. `json_object` allows any JSON object. Ollama's `format` (`"json"` or a schema) maps to the same thing.
 
-- Thinking is not constrained. With thinking on, the model reasons freely, and the JSON grammar starts after `</think>`.
+- Glimmer uses the prompt for `response_format` and `tool_choice: required` and does not enforce either with a grammar.
+- The JSON grammar starts after `</think>`. On Qwen3.5 4B, Ruby automatically reserves room for the JSON answer when thinking is on. Set `G9_THINK_ROOM=0` to disable the reserve.
 - The schema features are llama.cpp's: types, `properties`, `required`, `additionalProperties`, `enum`, `const`,
   `items`, `minItems` / `maxItems`, string `pattern` and `format` (subset), `anyOf` / `oneOf`, `$ref` within the schema.
-  A schema it cannot turn into a grammar gets 400.
+  A schema that cannot be converted gets 400. A few schemas convert but give a grammar that does not load, for example
+  `minLength` 3000: the reply is then not constrained, and the server log says `the response_format grammar did not parse`.
 - A reply cut off by `max_tokens` is incomplete JSON (`finish_reason: "length"`).
 - Not with `tools` in the same request (400).
 - Inkling: its answer is a `<|content_text|>` block after its thinking blocks, so the grammar starts at that block
@@ -117,11 +127,11 @@ Not supported (501 with `{"error": ...}`): `/api/pull`, `/api/push`, `/api/creat
 | Field | Supported |
 |---|---|
 | `system` (string or text blocks), `messages` with string or block content; `system` / `developer` messages inside `messages` | Yes |
-| Blocks: `text`, `image` (base64 source), `tool_use`, `tool_result` (text content, `is_error`), `thinking` | Yes. A `tool_reference` in a `tool_result` becomes the text `Loaded tool: NAME`. `redacted_thinking` and server-tool blocks (`server_tool_use`, `web_search_tool_result`, `tool_search_tool_result`) are dropped; `document` blocks, image URLs and images inside a `tool_result` get 400. |
+| Blocks: `text`, `image` (base64 source), `tool_use`, `tool_result` (text content, `is_error`), `thinking` | Yes. A `tool_reference` in a `tool_result` becomes the text `Loaded tool: NAME`. `redacted_thinking` and server-tool blocks (`server_tool_use`, `web_search_tool_result`, `tool_search_tool_result`) are dropped; `document` blocks and image URLs get 400. An image inside a `tool_result` is replaced by a short note saying it was left out. |
 | `tools` (client tools with `input_schema`) | Yes. Anthropic's server tools (web search, tool search and so on) are skipped and named in the server log (since 2.1.2). |
 | `tool_choice`: `auto`, `any`, `none`, `{"type": "tool", "name"}`, `disable_parallel_tool_use` | Yes |
 | `max_tokens` (required), `stop_sequences`, `temperature`, `top_p`, `top_k` | Yes |
-| `thinking`: `enabled` / `adaptive` / `disabled` | Thinking on or off. `budget_tokens` is not enforced. Without the field, the server's default is used (thinking on unless `--no-think`). |
+| `thinking`: `enabled` / `adaptive` / `disabled` | Thinking on or off. With [the Qwen thinking reserve](clients.md#thinking-budgets) active, `thinking.type=enabled` accepts a positive integer `thinking.budget_tokens` to start closing the thinking block earlier. Closing text also uses tokens. Without the field, the server's default is used (thinking on unless `--no-think`). |
 | `output_config.effort` (or a top-level `reasoning_effort`) | Passed on as `reasoning_effort` (`off` / `none`: thinking off). `thinking: {"type": "disabled"}` always keeps thinking off (since 2.1.2). |
 | `stream` | SSE: `message_start`, `content_block_start` / `_delta` / `_stop` (`thinking_delta`, `text_delta`, `input_json_delta`), `message_delta`, `message_stop`, and `ping` while waiting |
 | `metadata`, `service_tier`, cache control | Ignored |
@@ -135,7 +145,7 @@ Not supported (501 with `{"error": ...}`): `/api/pull`, `/api/push`, `/api/creat
 
 ## Limits shared by all three
 
-- One model per server. A multi-model setup runs one server per model behind a router.
+- One model per server. For several models behind one port, use [`ruby serve`](models.md#serve-several-models).
 - A tool call the model writes so that it cannot be read to its end is never handed out as a call. Not streamed, it
   comes back as text. Streamed, the reply ends with an error (OpenAI: an `error` chunk; Ollama: an `{"error"}` line;
   Anthropic: an `error` event).

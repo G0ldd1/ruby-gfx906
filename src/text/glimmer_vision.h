@@ -1,0 +1,135 @@
+// Muse Glimmer 1.5 image encoder: the ViT-G/14 vision tower + adapter MLP of
+// mmproj-Muse-Glimmer-1.5-30B-BF16.gguf (clip.vision.projector_type = "muse-glimmer-1.5"), self-contained.
+//
+// The reference is llama.cpp tools/mtmd (models/muse-glimmer.cpp graph, mtmd-subcontext.cpp set_input,
+// mtmd-image.cpp preprocessor, upstream #35153/#35170/#35195). This module reproduces that graph on the CPU
+// with no ggml dependency: its own GGUF reader (the file is mmap'd, weights are read in place, nothing is
+// copied or uploaded), FP32 math and FP32 accumulation over the BF16 weights.
+//
+// Pipeline (one still image, or one video frame pair):
+//   RGB u8 --Lanczos (Pillow) stretch to a 28-px multiple--> [-1,1] planar
+//   --patch 14x14 conv (Conv3d temporal kernel: w0*frame0 + w1*frame1; a still image is both frames)
+//   + learned 32x32 position table, bilinearly resized to the patch grid
+//   --gather into 32x32-patch windows--> pre-LN --50 pre-norm blocks (2D RoPE; 3 windowed layers, then 1 global)
+//   --post-LN, un-gather--> (video: 2x2 average pool) --2x2 pixel shuffle (6144 = 1536 x 4, channel-major)
+//   --mm.0 6144->4096, GELU(erf), mm.1 4096->4096, GELU(erf), mm.2 4096->6656--> rows for the decoder.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace g9 {
+
+// The prompt markers mtmd uses for this projector (mtmd.cpp, PROJECTOR_TYPE_MUSE_GLIMMER_1_5). A still image:
+// <|image_start|> rows <|image_end|>. A video: <|vid_start|> ... <|vid_end|> around the whole clip, frame pairs
+// separated by <|vid_frame_separator|>, no image markers around the pairs.
+inline constexpr const char * GLIMMER_IMG_BEGIN = "<|image_start|>";
+inline constexpr const char * GLIMMER_IMG_END   = "<|image_end|>";
+inline constexpr const char * GLIMMER_VID_BEGIN = "<|vid_start|>";
+inline constexpr const char * GLIMMER_VID_END   = "<|vid_end|>";
+inline constexpr const char * GLIMMER_VID_SEP   = "<|vid_frame_separator|>";
+
+struct GlimmerVisionHParams {
+    std::string projector_type;   // "muse-glimmer-1.5" (or "muse-glimmer": 1.0, no video pooling)
+    int n_embd = 1536;            // clip.vision.embedding_length
+    int n_ff = 8960;              // clip.vision.feed_forward_length
+    int n_head = 16;              // clip.vision.attention.head_count (head dim 96)
+    int n_layer = 50;             // clip.vision.block_count
+    int patch_size = 14;          // clip.vision.patch_size
+    int image_size = 896;         // clip.vision.image_size (informational; the input size is dynamic)
+    int n_merge = 2;              // clip.vision.spatial_merge_size (2x2 pixel shuffle)
+    int proj_dim = 6656;          // clip.vision.projection_dim = mm.2 output = the decoder's n_embd
+    int pos_grid = 32;            // sqrt(rows of v.position_embd.weight); also the attention window, in patches
+    int sparse_factor = 4;        // layers il with (il+1) % 4 == 0, and the last, attend globally
+    int video_pool = 2;           // 1.5: 2x2 average pool of a video frame pair's patches before the shuffle
+    int video_max_frame_tokens = 256;
+    float eps = 1e-5f;            // clip.vision.attention.layer_norm_epsilon
+    float rope_theta = 10000.0f;
+    float mean[3] = {0.5f, 0.5f, 0.5f};
+    float std[3] = {0.5f, 0.5f, 0.5f};
+};
+
+struct GlimmerVisionOutput {
+    int nx = 0, ny = 0;           // output token grid (merged): rows are in raster order, nx a row
+    int n_tokens = 0;             // nx * ny
+    int n_embd = 0;               // proj_dim (6656)
+    int in_w = 0, in_h = 0;       // the resized input the encoder saw, pixels
+    std::vector<float> embd;      // n_tokens * n_embd, row-major
+    double preprocess_ms = 0, encode_ms = 0;
+};
+
+class GlimmerVisionEncoder {
+public:
+    struct Options {
+        int n_threads = 0;        // OpenMP threads (0: the OpenMP default, all hardware threads)
+        // Merged output tokens an image may have at most (mtmd: hparams.set_default_max_tokens(32*32), raised
+        // by --image-max-tokens up to the model limit 4096). 1024 = a 64x64 patch grid = 896x896 px.
+        int max_tokens = 1024;
+        // Round each BF16 matmul's FP32 input to BF16 first, as ggml-cpu does (the BF16 vec_dot_type) and as the
+        // Transformers model computes in bf16. Accumulation is FP32 either way. false: FP32 inputs (a little
+        // more exact, further from the llama.cpp CPU reference).
+        bool bf16_activations = true;
+        // Round the patch-embedding inputs and weights to F16 as upstream ggml_conv_2d does (its im2col is F16
+        // for an F32 kernel, and the F32 kernel then meets the F16 vec_dot_type): F16 x F16 products, FP32 sums.
+        // Keeps the input bit-compatible with llama.cpp (rel 1.8e-4 off otherwise, amplified by the late layers'
+        // massive activations). false: full FP32 patch embedding.
+        bool f16_patch_embd = true;
+        bool verbose = false;     // load/encode notes on stderr
+        // Parity/debug tap, called with row-major [rows][cols] FP32 intermediates named as mtmd's graph callbacks
+        // (cb_eval): patch_embd (raster order, before the position table), after_posemb, layer_inp_normed-0, Qcur_pos-0, attn_out-0, ffn_out-0,
+        // layer_out-<il> (window order), encoder_out (pixel-shuffled), projected. Unset: no cost.
+        std::function<void(const char * name, const float * data, int rows, int cols)> debug;
+    };
+
+    // Maps the mmproj and binds every tensor; throws std::runtime_error on a missing, extra, mistyped or
+    // misshaped tensor, or a projector type other than muse-glimmer(-1.5).
+    explicit GlimmerVisionEncoder(const std::string & mmproj_path);
+    GlimmerVisionEncoder(const std::string & mmproj_path, const Options & opt);
+    ~GlimmerVisionEncoder();
+    GlimmerVisionEncoder(const GlimmerVisionEncoder &) = delete;
+    GlimmerVisionEncoder & operator=(const GlimmerVisionEncoder &) = delete;
+
+    // clip.vision.projector_type of a GGUF ("" if absent or unreadable), without loading it: lets a caller pick
+    // this encoder over the mtmd path.
+    static std::string probe_projector_type(const std::string & mmproj_path);
+
+    const GlimmerVisionHParams & hparams() const;
+    const Options & options() const;
+    int n_embd_out() const;                 // 6656
+    size_t n_tensors_file() const;          // tensors in the GGUF (810)
+    size_t n_tensors_bound() const;         // of those, the ones the encoder uses (all 810, or the load threw)
+    size_t weight_bytes() const;            // bytes of tensor data mapped
+
+    // The size an image is stretched to before encoding (transformers get_aspect_ratio_preserving_size, as
+    // mtmd's muse_glimmer_grid_size): a multiple of 28 px a side (56 for video frames), at most max_tokens
+    // (video: video_max_frame_tokens) output tokens. width, height in pixels.
+    static void grid_size(int img_w, int img_h, int patch_hw, int max_tokens, int & out_w, int & out_h);
+    void target_size(int img_w, int img_h, bool video, int & out_w, int & out_h) const;
+    int n_output_tokens(int img_w, int img_h, bool video = false) const;
+
+    // Encode one still image: packed RGB u8, w*h*3 bytes, row-major. Resizes (Lanczos, Pillow-exact),
+    // normalizes, encodes. Thread-safe for concurrent calls (no shared mutable state), though each call
+    // already uses every OpenMP thread.
+    GlimmerVisionOutput encode_rgb(const uint8_t * rgb, int w, int h) const;
+    // Encode one video frame pair (both w x h RGB u8). An odd last frame: pass it twice (mtmd repeats it).
+    GlimmerVisionOutput encode_video_pair(const uint8_t * rgb0, const uint8_t * rgb1, int w, int h) const;
+
+    // Lower level: already resized and normalized planar float input, [3][h][w] per frame (c-major, as mtmd's
+    // inp_raw). w, h multiples of patch_size * n_merge (* video_pool for video). frame1 nullptr: a still image
+    // (frame0 is used for both temporal taps). video: apply the 2x2 pool.
+    GlimmerVisionOutput encode_planar(const float * frame0, const float * frame1, int w, int h, bool video) const;
+
+    // Preprocessing only (exposed for tests and for parity checks against mtmd): Pillow Lanczos resize of
+    // packed RGB u8, then (x/255 - mean)/std into planar [3][h][w].
+    static std::vector<uint8_t> resize_lanczos(const uint8_t * rgb, int w, int h, int out_w, int out_h);
+    std::vector<float> normalize_planar(const uint8_t * rgb, int w, int h) const;
+
+    struct Impl;
+private:
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace g9

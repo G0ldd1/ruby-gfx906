@@ -1,7 +1,7 @@
 """The built-in tools, and the approval hook: tools not marked safe ask y/N first (with a diff for file changes);
 with -p (no one to ask) they are refused. --root keeps the file tools in one folder and drops run_command unless
 --allow-run."""
-import difflib, os, re, subprocess
+import difflib, json, os, re, subprocess
 
 from .ui import CYAN, DIM, PINK, ask_yes, c
 
@@ -70,8 +70,8 @@ def register(h):
 
     @h.tool(preview=lambda a: diff(a.get("path", ""), a.get("old", ""), a.get("new", "")))
     def edit_file(path: str, old: str, new: str):
-        """Replace one exact piece of a text file. old must occur exactly once: include a few lines around the change.
-        path: file path
+        """Read the file first, then replace one exact piece of text. old must occur exactly once: include a few lines around the change.
+        path: keep relative paths relative to the working directory, without a leading slash
         old: the exact text to replace, whitespace included
         new: the text to put in its place"""
         p = h.resolve(path)
@@ -82,7 +82,8 @@ def register(h):
         return "edited %s (%+d lines)" % (path, new.count("\n") - old.count("\n"))
 
     if not h.root or h.cfg.get("allow_run"):
-        @h.tool()
+        # Preview the final arguments after module hooks, with terminal controls escaped.
+        @h.tool(preview=lambda args: json.dumps(args, ensure_ascii=True))
         def run_command(command: str):
             """Run a shell command and return its exit code and output.
             command: the command line"""

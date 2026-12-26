@@ -1262,7 +1262,7 @@ DiagReport muse_diagnostic(const std::string & model_path, const std::vector<int
     GGUFFile f;
     f.open(model_path);
     const ModelConfig mc = load_config(f);
-    if (mc.arch != Arch::MUSE)
+    if (mc.arch != Arch::GLIMMER)
         throw std::runtime_error("muse-diag: " + f.arch() + " is not muse-glimmer; this diagnostic has no other arch");
     const MuseConfig & c = mc.muse;
     const int T = (int) tokens.size(), E = c.n_embd;
@@ -2100,7 +2100,7 @@ MuseModel::MuseModel(const std::string & model_path) : impl_(new Impl) {
     Impl & I = *impl_;
     I.f.open(model_path);
     I.mc = load_config(I.f);
-    if (I.mc.arch != Arch::MUSE)
+    if (I.mc.arch != Arch::GLIMMER)
         throw std::runtime_error("muse-diag: " + I.f.arch() + " is not muse-glimmer; this generator has no other arch");
     const MuseConfig & c = I.mc.muse;
     const int n_blocks = MUSE_BLOCKS_FULL;
@@ -3197,7 +3197,7 @@ MuseGenResult muse_greedy(const std::string & model_path, const std::vector<int3
         GGUFFile f;
         f.open(model_path);
         const ModelConfig mc = load_config(f);
-        if (mc.arch != Arch::MUSE)
+        if (mc.arch != Arch::GLIMMER)
             throw std::runtime_error("muse-diag: " + f.arch() + " is not muse-glimmer; this generator has no other arch");
         muse_check_prompt(mc.muse, prompt, max_steps, seq_cap);
         muse_check_file(f, mc.muse, MUSE_BLOCKS_FULL);

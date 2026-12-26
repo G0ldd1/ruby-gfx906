@@ -29,7 +29,7 @@
 // carries a distinct value, so a wrong head mapping, a wrong window edge or an accidental scale
 // produces an O(1) error rather than a small one that could hide in a tolerance.
 
-#include "dflash2.h"
+#include "../src/models/qwen4-35b-a3b/dflash2.h"
 
 #include <algorithm>
 #include <array>

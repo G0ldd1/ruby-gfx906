@@ -676,7 +676,7 @@ bool Qwen35::kvh_get(int il, int a, int n) {
 }
 
 // attention of queries [a, a + n) of the group whose lists are in qsel_ (rows q_ / gate_ / ao_ from token qt0 + a)
-void Qwen35::qsa_attn_q(int il, int qt0, int a, int n) {
+void Qwen35::qsa_attn_q(int il, int qt0, int a, int n, bool r8) {
     const QwenConfig & c = c_;
     if (kvh_ && !kvh_get(il, a, n)) {
         qsa_attn_q(il, qt0, a, n / 2);
@@ -707,13 +707,17 @@ void Qwen35::qsa_attn_q(int il, int qt0, int a, int n) {
                                                        c.n_head_kv, rows, c.attn_scale, nh);
     else k_attn_sel<8, false><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, qpart_.as<float>(),
                                                   c.n_head_kv, rows, c.attn_scale, nh);
-    attn_combine(st_, qpart_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, QSA_NCH, rows);
+    // Only a whole pass can publish q8_src_. Keep nondefault wide-row launch choices in attn_combine.
+    if (r8 && (rows <= 48 || !getenv("G9_ATTN_CW"))) {
+        q4_r8_combine(st_, qpart_.as<float>(), gate_.as<float>(), ao_.as<float>(), q8_.p, rows, Q4R8Chunks{{QSA_NCH}});
+        q8_src_ = ao_.as<float>();
+    } else attn_combine(st_, qpart_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, QSA_NCH, rows);
 }
 
 // layer_attn for the qwen4 attention layers once a token of the pass is past the dense-exact range (after the q / k / v
 // matvecs). False: every token is in range (layer_attn's own path). Tokens before lim in a forward_n run decode()'s
 // dense launch; a prefill chunk takes the selection for all its tokens (a token in range then selects every block).
-bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase) {
+bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
     const QwenConfig & c = c_;
     const int P = c.idx_pool, lim = c.idx_topk + P - 1;
     if (!qsa_on_ || pbase + nt <= lim) return false;
@@ -729,8 +733,10 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase) {
             pos4[0] + t0, pos4[1] + t0, pos4[2] + t0, pos4[3] + t0, kvq8_ ? 1 : 0, img_pos_ ? img_pos_ + 4 * t0 : nullptr);
     };
     const int n1 = std::min(nt, R - pbase % R);
-    prep(0, n1);
-    if (n1 < nt) prep(n1, nt - n1);
+    if (!r8) {   // R8 has already prepared the full, non-wrapping span in layer_attn
+        prep(0, n1);
+        if (n1 < nt) prep(n1, nt - n1);
+    }
     const int s0 = nt > NMAX ? 0 : std::max(0, lim - pbase);
     for (int tk = 0; tk < s0; ++tk) {   // decode()'s launch (layer_attn's per-token loop, gqa 8); rows 0 .. n_kv - 1 never wrap here
         const int n_kv = pbase + tk + 1;
@@ -761,7 +767,7 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase) {
             ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
         k_qsa_topk<<<ng, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, qsa_ldsel_);
     }
-    qsa_attn_q(il, s0 + a0, 0, na);
+    qsa_attn_q(il, s0 + a0, 0, na, r8 && na == nt);
     }
     out_attn(il, nt);
     return true;

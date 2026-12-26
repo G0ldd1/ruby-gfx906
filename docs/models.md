@@ -18,12 +18,21 @@ files are yours, and `ruby list` works while a server holds port 8080. `ruby ser
 
 From a clone of this repo, `python3 scripts/ruby.py` does the same with `~/models` (or `--models-dir`).
 
+## Experimental models from local files
+
+- **[Flint 40B](../models/flint/README.md)** runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
+- **[Clef-2](../models/clef-2/README.md)** scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
+
+Use the linked commands with local GGUFs. These ports do not have pull aliases.
+
 ## Pull a model
 
 ```bash
 ruby pull qwen4 --dry-run     # the plan: quant, layout, context, files, command; downloads nothing
 ruby pull qwen4               # download and record it
 ```
+
+For [Qwen3.5 9B and 4B](../models/qwen3.5/README.md), mount the GGUF directly. These models have no `ruby pull` alias yet.
 
 Models: `qwen4` (Qwen4-35B-A3B), `qwen3.8-27b` (Qwen3.8-27B), `inkling` (Inkling 2 Mini). What it picks:
 
@@ -34,7 +43,7 @@ Models: `qwen4` (Qwen4-35B-A3B), `qwen3.8-27b` (Qwen3.8-27B), `inkling` (Inkling
 | 2 x 16 GB | UD-Q4_K_XL split across both cards, 64K | UD-IQ3_XXS on one card, q8_0 KV | GSQ-RCO IQ3_S on one card |
 | 2 x 32 GB | UD-Q4_K_XL on one card, 128K | UD-IQ3_XXS on one card, 128K | UD-Q4_K_XL on one card, 128K |
 
-These are the headline quants of the [README](../README.md#speed) tables: the fastest tested file that fits. On
+These are the headline quants of the [README](../README.md#speed-on-the-mi50) tables: the fastest tested file that fits. On
 two 32 GB cards a model stays on one card (a layer split is slower), so the other card is free for a second model.
 A mix of a 32 GB and a 16 GB card gets the 1 x 32 GB pick. Qwen4 also needs about 12 GB of system RAM for its
 per-layer embeddings, and for the Qwen models the vision projector is downloaded too (`--no-vision` skips it).
@@ -98,7 +107,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
   `ruby`. `GET /health` is the router's own health. `POST /ruby/load` and `POST /ruby/unload` with
   `{"model": NAME}` load or unload by hand; `GET /ruby/status` shows the cards and what is planned on each.
 - `--preload qwen4` loads a model at start; `--idle-unload 30` unloads a model idle for 30 minutes.
-- `-e API_KEY=...`: clients must send `Authorization: Bearer KEY` (or `x-api-key: KEY`).
+- `-e API_KEY=...`: clients must send `Authorization: Bearer KEY` (or `x-api-key: KEY`). Since 2.2.2 the key is checked before the
+  request body is read, and bodies over 100 MiB get HTTP 413.
 - Each model's server log is `/tmp/ruby-serve/NAME.log` in the container (`RUBY_LOG_DIR`).
 
 The printed commands mount the models folder you pulled into, keep the server on this machine (`127.0.0.1`), and pick

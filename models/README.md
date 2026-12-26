@@ -1,16 +1,26 @@
 # Models
 
-One folder per supported model: results on an MI50 32 GB against llama.cpp, the KLD quality gate, and the scripts
-to reproduce both.
+[Muse Glimmer 1.5 30B](../docs/muse-glimmer.md) supports text, tools and still images. Its setup guide covers the projector, optional drafter and two-card tensor split.
+
+## Experimental ports
+
+- **[Flint 40B](flint/README.md)** runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
+- **[Clef-2](clef-2/README.md)** scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
+
+## Chat benchmarks
+
+[Ruby 2.2.0 measurements](../bench/2.2.0.md) cover five models, including quality checks for Inkling.
+The table below is Ruby 2.2.2 against upstream llama.cpp at 150 W. The pages it links to have older measurements, with their dates.
 
 | Model | Decode, Ruby vs llama.cpp | Folder |
 |---|--:|---|
-| Qwen4-35B-A3B (UD-Q4_K_XL; 7 quants on its page) | 127.2 vs 59.9 tok/s (2.12×); 160.9 with MTP (2.68×) | [qwen4-35b-a3b](qwen4-35b-a3b) |
-| Qwen3.8-27B (UD-IQ3_XXS) | 38.9 vs 30.3 tok/s (1.28×); 57.6 with MTP (1.90×) | [qwen3.8-27b](qwen3.8-27b) |
-| Inkling 2 Mini (UD-Q4_K_XL) | 84.1 vs 28.1 tok/s (2.99×) | [inkling-2-mini](inkling-2-mini) |
+| Qwen3.5 9B and 4B (IQ4_XS) | 104 vs 85.8 tok/s (1.2×) and 164 vs 115 tok/s (1.4×) | [qwen3.5](qwen3.5/README.md) |
+| Qwen4-35B-A3B (UD-Q4_K_XL; 7 quants on its page) | 139 vs 69.4 tok/s (2.0×); 257 with MTP (3.7×) | [qwen4-35b-a3b](qwen4-35b-a3b) |
+| Qwen3.8-27B (UD-IQ3_XXS) | 36.7 vs 18.9 tok/s (1.9×); 58.8 with MTP (3.1×) | [qwen3.8-27b](qwen3.8-27b) |
+| Inkling 2 Mini (UD-Q4_K_XL) | 92.4 vs 42.2 tok/s (2.2×) | [inkling-2-mini](inkling-2-mini) |
 
-[`kld.sh`](kld.sh) is the quality gate for any file; each folder's `bench.sh` runs its speed comparison. Every run
-over time is in [bench/](../bench/README.md). Model files are not in this repository: each folder links to where
+[`kld.sh`](kld.sh) is the quality gate for any file; each folder's `bench.sh` runs its speed comparison. The
+benchmark results are in [bench/](../bench/README.md). Model files are not in this repository: each folder links to where
 its file is published.
 
 ## Quality

@@ -168,9 +168,12 @@ class Harness:
 
     # ---- the conversation
     def system_prompt(self):
+        # One-shot requests without an explicit root use relative paths. A random
+        # working directory in the system prompt can change tool syntax and cache keys.
+        folder = self.root or (os.getcwd() if self.interactive or not self.ruby else ".")
         base = ("You are a helpful assistant in a terminal chat%s. You have tools for the files in the current folder (%s); "
                 "use them when they help, then answer briefly.") % (", running locally on the Ruby inference engine" if self.ruby else "",
-                                                                    self.root or os.getcwd())
+                                                                    folder)
         if self.cfg.get("system"):
             with open(self.cfg["system"], encoding="utf-8") as f: base = f.read()
         here, dirs = os.path.abspath(self.root or os.getcwd()), []
@@ -211,7 +214,9 @@ class Harness:
 
     def run_tool(self, call):
         name, raw = call["function"]["name"], call["function"]["arguments"] or "{}"
-        print(c(CYAN, "  ⚙ %s" % name) + " " + c(PALE, raw[:300]))
+        # Interactive commands have a separate preview immediately before confirmation.
+        summary = "" if self.interactive and name == "run_command" else " " + c(PALE, raw[:300])
+        print(c(CYAN, "  ⚙ %s" % name) + summary)
         t = self.tools.get(name)
         if not t: return "error: there is no tool called %s" % name
         try: args = json.loads(raw)

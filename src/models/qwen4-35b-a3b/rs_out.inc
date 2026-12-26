@@ -157,7 +157,7 @@ static Scr scratch(int dev, hipStream_t s) {
 }
 } // namespace rso
 
-// G9_RS_OUT (default 1): the output matrix of layer il's GDN (gdn) or attention on this card's half of the rows, the input and
+// G9_RS_OUT=1 (default 0): the output matrix of layer il's GDN (gdn) or attention on this card's half of the rows, the input and
 // output halves exchanged inside the launch; t_ as out_gdn / out_attn leave it. false: not applicable (nothing run)
 bool Qwen35::rs_out(int il, int nt, bool gdn) {
     static const bool on = getenv("G9_RS_OUT") && atoi(getenv("G9_RS_OUT")) != 0;

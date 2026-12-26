@@ -21,10 +21,12 @@
 #include "mv.h"
 #include "qwen35.h"
 #include "inkling.h"
+#include "glimmer.h"
 #include "fit.h"
 #include "mtp_head.h"
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <map>
 #include <stdexcept>
 
@@ -35,17 +37,26 @@ static int block_of(const std::string & n) {   // blk.<i>. -> i, else -1
     return atoi(n.c_str() + 4);
 }
 
+// is_mat of the engine that runs mc (Weights::load)
+static bool engine_mat(const ModelConfig & mc, const TensorInfo & t) {
+    if (mc.arch == Arch::QWEN35) return qwen35_is_mat(t, mc.qwen.qwen4);
+    if (mc.arch == Arch::GLIMMER) return glimmer_is_mat(t);
+    if (mc.arch == Arch::INKLING) return inkling_is_mat(t);
+    return false;
+}
+
 static void layouts(const GGUFFile & f, const ModelConfig & mc) {
-    const bool qwen = mc.arch == Arch::QWEN35;
+    const bool qwen = mc.arch == Arch::QWEN35 || mc.arch == Arch::GLIMMER;   // Glimmer: dense, one visit a block
     std::map<int, int> visits;   // block -> evaluations a token
     if (!qwen) for (int b : mc.ink.eval_block()) visits[b]++;
     const bool tied = f.find("output.weight") == nullptr;
     const int used = qwen ? (mc.qwen.moe ? mc.qwen.n_expert_used : 1) : mc.ink.n_expert_used;
-    printf("# arch %s tied %d n_expert_used %d\n", qwen ? (mc.qwen.qwen4 ? "qwen4" : "qwen35") : "inkling", tied ? 1 : 0, used);
+    printf("# arch %s tied %d n_expert_used %d\n", mc.arch == Arch::GLIMMER ? "muse-glimmer" : qwen ? (mc.qwen.qwen4 ? "qwen4" : "qwen35") : "inkling",
+           tied ? 1 : 0, used);
     std::map<std::string, V4Layout> L;
     std::vector<const TensorInfo *> mats;
     for (auto & t : f.tensors()) {
-        if (!(qwen ? qwen35_is_mat(t, mc.qwen.qwen4) : inkling_is_mat(t))) continue;
+        if (!engine_mat(mc, t)) continue;
         if (t.name == "token_embd.weight" && (!qwen || !tied)) continue;   // looked up on the host, not a matvec
         if (t.name == "per_layer_token_embd.weight") continue;            // Qwen4 n-gram table: host mmap, not a matvec
         mats.push_back(&t);
@@ -54,7 +65,7 @@ static void layouts(const GGUFFile & f, const ModelConfig & mc) {
     for (const TensorInfo * tp : mats) {
         const TensorInfo & t = *tp;
         const int b = block_of(t.name);
-        const char * role = b < 0 ? "head" : qwen && b >= mc.qwen.n_layer ? "mtp" : "trunk";
+        const char * role = b < 0 ? "head" : mc.arch == Arch::QWEN35 && b >= mc.qwen.n_layer ? "mtp" : "trunk";
         const int64_t n_mat = t.ne[2] * t.ne[3];
         const int vis = b < 0 || qwen ? 1 : visits.count(b) ? visits[b] : 0;
         const char * lay = "none";
@@ -95,6 +106,22 @@ static void fit_report(const char * path, const GGUFFile & f, const QwenConfig &
         }
 }
 
+// Glimmer: one card, then each rank of the tensor split (G9_TSPLIT=a,b), f16 KV, the default prefill chunk, no taps and 5
+// (DFlash2's target_layers)
+static void fit_report_glimmer(const GGUFFile & f, const GlimmerConfig & c, double gb_free) {
+    const size_t fr = (size_t) (gb_free * 1e9);
+    const int chunk = GlimmerOptions().prefill_chunk;
+    printf("  fit (estimate: the engine's own formula, one sequence, %.2f GB free a card, prefill chunk %d):\n", gb_free, chunk);
+    for (int taps : {0, 5})
+        for (int rank = -1; rank < 2; ++rank) {
+            FitPlan p = fit_glimmer_est(f, c, chunk, taps, rank);
+            p.free = fr;
+            printf("    %-22s %d taps: weights %.2f GB + buffers %.2f GB + KV %.1f KiB a token: most that fits --ctx %d\n",
+                   rank < 0 ? "one card," : rank == 0 ? "G9_TSPLIT rank 0 (head)," : "G9_TSPLIT rank 1,", taps, p.weights / 1e9,
+                   (p.fixed + p.per_slot) / 1e9, (p.per_token + p.per_token_all) / 1024.0, std::min(p.max_ctx(1), c.n_ctx_train));
+        }
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) { fprintf(stderr, "usage: g9-info MODEL.gguf [--keys] [--tensors] [--layouts] [--fit [GB]]\n"); return 1; }
     bool keys = false, tens = false, lays = false, fit = false;
@@ -124,10 +151,9 @@ int main(int argc, char ** argv) {
                 }
                 return 0;
             }
-            if (lm.arch == Arch::NEMOTRON || lm.arch == Arch::MUSE) {
-                printf("%s: tensor layouts are not classified (%s)\n", f.arch().c_str(), lm.arch == Arch::MUSE ?
-                         "the greedy path loads the tensors it names: g9-gen --muse-greedy, g9-server --experimental-muse" :
-                         (Cascade::matches(lm) ? "Cascade-3 uses packed projections and native embedding rows" : "unknown Nemotron geometry"));
+            if (lm.arch == Arch::NEMOTRON) {
+                printf("%s: tensor layouts are not classified (%s)\n", f.arch().c_str(),
+                       Cascade::matches(lm) ? "Cascade-3 uses packed projections and native embedding rows" : "unknown Nemotron geometry");
                 return 0;
             }
             layouts(f, lm); return 0;
@@ -150,7 +176,7 @@ int main(int argc, char ** argv) {
                 catch (std::exception & e) { note = e.what(); unsup += t.nbytes; }
             }
             // a matrix the engine uploads (not the host-side embeddings): decode and prefill kernels (model.h)
-            if (note.empty() && (qwen || ink) && (qwen ? qwen35_is_mat(t, mc.qwen.qwen4) : inkling_is_mat(t)) && t.name != "per_layer_token_embd.weight" &&
+            if (note.empty() && engine_mat(mc, t) && t.name != "per_layer_token_embd.weight" &&
                 t.name != "token_embd.weight") {
                 note = matrix_kernel_gap(t, qwen ? qwen35_prefill_route : nullptr);   // what this engine would actually refuse
                 if (!note.empty()) gap += t.nbytes;
@@ -170,17 +196,12 @@ int main(int argc, char ** argv) {
                 auto plan = plan_memory(mc, bytes, size_t(fit_gb * 1e9), 0, 1, KvType::F16, 0);
                 printf("  %s\n", plan.summary().c_str());
             } else if (qwen || mc.arch == Arch::NEMOTRON) fit_report(argv[1], f, mc.qwen, fit_gb);
+            else if (mc.arch == Arch::GLIMMER) fit_report_glimmer(f, mc.glim, fit_gb);
             else if (mc.arch == Arch::NEMOCHONK) {
                 const auto p = fit_nemochonk(f, mc.nemo);
                 printf("  fit: weights %zu B, recurrent state %zu B, scratch %zu B, cache and scores %zu B/token, reserve %zu B, max ctx %d\n",
                        p.weights, p.state, p.scratch, p.cache_per_token, p.reserve,
                        p.max_ctx(size_t(fit_gb * 1e9), mc.nemo.max_ctx));
-            } else if (mc.arch == Arch::MUSE) {
-                // an explicit request gets an explicit answer: the estimate would need the hybrid cache's real cost
-                // model, which does not exist yet, so no number is printed and the status is distinct from success.
-                fprintf(stderr, "g9-info: muse-glimmer: no fit estimate is available for this architecture yet"
-                                " (metadata is parsed; the hybrid cache cost model is not implemented)\n");
-                return 2;
             }
         }
     } catch (std::exception & e) {

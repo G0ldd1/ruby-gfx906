@@ -1,0 +1,26 @@
+{
+ "nothink-0": {
+  "prompt": "What is the capital of France? One word.",
+  "content": "Paris"
+ },
+ "nothink-1": {
+  "prompt": "Reply with only this JSON: {\"ok\": true}",
+  "content": "{\"ok\": true}"
+ },
+ "nothink-2": {
+  "prompt": "Count from 1 to 5, separated by commas.",
+  "content": "1, 2, 3, 4, 5"
+ },
+ "nothink-3": {
+  "prompt": "Reply with the single word: end",
+  "content": "end"
+ },
+ "nothink-4": {
+  "prompt": "Translate 'good morning' into Spanish. Reply with the translation only.",
+  "content": "Buenos días"
+ },
+ "think-0": {
+  "prompt": "What is 17 + 25? Reply with the number only.",
+  "content": "42"
+ }
+}

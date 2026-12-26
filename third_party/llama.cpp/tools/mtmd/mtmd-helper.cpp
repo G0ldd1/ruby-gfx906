@@ -423,6 +423,11 @@ static bool is_webp_file(const unsigned char * buf, size_t len) {
     return len >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WEBP", 4) == 0;
 }
 
+static bool is_avif_still(const unsigned char * buf, size_t len) {
+    // An AVIF still image has the ISO base media file type and the avif major brand.
+    return len >= 12 && memcmp(buf + 4, "ftypavif", 8) == 0;
+}
+
 static mtmd_bitmap * decode_still_image(const char * path, const unsigned char * buf, size_t len, bool placeholder,
                                         const mtmd_helper_video_init_params & params);
 static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * path, const unsigned char * buf, size_t len,
@@ -470,19 +475,19 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
         // otherwise, fallthrough to video decoding (if supported)
     }
 
-    // stb_image does not support webp; decode it with the video decoder as a single frame
-    if (!result && is_webp_file(buf, len)) {
+    // Decode recognized still-image formats that stb_image cannot read as a single frame.
+    if (!result && (is_webp_file(buf, len) || is_avif_still(buf, len))) {
         result = decode_still_image(fname, buf, len, placeholder, opt.video_params);
         if (!result) {
-            LOG_ERR("%s: failed to decode webp buffer\n", __func__);
+            LOG_ERR("%s: failed to decode still-image buffer\n", __func__);
             return {nullptr, nullptr};
         }
         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
         return {result, nullptr};
     }
 
-    // last try: load as video
-    if (!result) {
+    // Last try for clients that accept mixed media: load as video.
+    if (!result && opt.allow_video) {
         auto video_ctx = video_init(ctx, fname, buf, len, opt.video_params);
         if (!video_ctx) {
             LOG_ERR("%s: failed to decode buffer as either image/audio/video\n", __func__);
@@ -952,6 +957,7 @@ mtmd_helper_video_init_params mtmd_helper_video_init_params_default() {
 mtmd_helper_init_opt mtmd_helper_init_opt_default() {
     return {
         /* video_params */ mtmd_helper_video_init_params_default(),
+        /* allow_video  */ true,
     };
 }
 

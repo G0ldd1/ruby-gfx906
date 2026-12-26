@@ -2,11 +2,11 @@
 PORT=${G9_TEST_PORT:-18190}
 # G9_GATE_LABEL: this run's container label and name prefix (two gate jobs at once, one a GPU, each its own)
 TLAB=${G9_GATE_LABEL:-1}; TPRE=ruby-test${G9_GATE_LABEL:+-$G9_GATE_LABEL}
-UNIT="g9-api-test g9-stream-test g9-inkstream-test g9-inktools-test g9-grammar-test g9-q4tools-test g9-q4fuzz g9-q4bool-test g9-loader-test g9-device-test g9-fit-test"
+UNIT="g9-fast-test g9-clef-test g9-api-test g9-stream-test g9-inkstream-test g9-inktools-test g9-grammar-test g9-q4tools-test g9-q4fuzz g9-q4bool-test g9-loader-test g9-device-test g9-fit-test"
 FAILS=0
 
 res() {   # res NAME PASS|FAIL DETAIL: a FAIL that tests/waivers.txt lists (unexpired) becomes WAIVED
-  local name=$1 st=$2; shift 2; local d="$*"
+  local name=$1 st=$2 w; shift 2; local d="$*"   # w local: the D and E loops call res inside their own "for w"
   if [ "$st" = FAIL ] && w=$(waiver "$name"); then st=WAIVED; d="$d [waiver: $w]"; fi
   [ "$st" = FAIL ] && FAILS=$((FAILS + 1)) && echo 1 >> "$OUT/.fails"
   printf '%-6s %s: %s\n' "$st" "$name" "$d" | tee -a "$OUT/SUMMARY.txt"

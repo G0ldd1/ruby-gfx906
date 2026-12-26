@@ -1,4 +1,4 @@
-// Row split, prompt reading (G9_RS_PF, default 1): the large exchanges of TsComm::join on two streams, so one card's half
+// Row split, prompt reading (G9_RS_PF=1, default 0): the large exchanges of TsComm::join on two streams, so one card's half
 // goes out (device -> host) while the other card's half comes in (host -> device). Included by qwen4_rsplit.inc before
 // TsComm::join (inside namespace g9).
 //
@@ -12,7 +12,7 @@
 // 2 .. 8). The layer's stream copies piece i out and raises a flag; a second stream of the same card waits for the other
 // card's flag of piece i and copies it in, so the way in of piece i runs while piece i + 1 goes out. The layer's stream
 // waits for the second one before it places the halves. Only bytes move: the numbers are v2's, bit for bit.
-// G9_RS_PF=0: TsComm::join as in v2.
+// G9_RS_PF=0 or unset: TsComm::join as in v2.
 
 namespace rspf {
 constexpr size_t CAP = (size_t) 8 << 20;   // bytes of one card's half an exchange (more: v2's join)

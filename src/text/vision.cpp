@@ -1,6 +1,6 @@
 #include "vision.h"
 #include "text.h"
-#include "chat.h"
+#include "prompt_runs.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "hash/hash.h"
@@ -20,6 +20,7 @@ Vision::Vision(const std::string & mmproj, const Text & tx, int n_threads) : Vis
 
 Vision::Vision(const std::string & mmproj, llama_model * model, int n_threads) {
     gguf_validate(mmproj);   // a projector is a GGUF file this engine reads without GGUFFile: the same policy applies
+    vocab_ = llama_model_get_vocab(model);
     mtmd_context_params mp = mtmd_context_params_default();
     encoder_backend_ = configure_vision_backend(mp, mmproj);
     mp.n_threads = n_threads > 0 ? n_threads : (int) std::max(1u, std::thread::hardware_concurrency());
@@ -70,9 +71,11 @@ mtmd_input_chunks * Vision::chunks(const common_chat_params & p, const std::vect
     for (size_t i = 0; i < media.size(); ++i) {
         const VisionMedia & md = media[i];
         if (!md.video) {
-            mtmd_helper_bitmap_wrapper w = mtmd_helper_bitmap_init_from_buf(ctx_, (const unsigned char *) md.bytes.data(), md.bytes.size(), false,
-                                                                            mtmd_helper_init_opt_default());
-            if (!w.bitmap) throw std::runtime_error("could not decode an image (supported: jpg, png, bmp, gif)");
+            auto opt = mtmd_helper_init_opt_default();
+            opt.allow_video = false;
+            mtmd_helper_bitmap_wrapper w = mtmd_helper_bitmap_init_from_buf(ctx_,
+                (const unsigned char *) md.bytes.data(), md.bytes.size(), false, opt);
+            if (!w.bitmap) throw std::runtime_error("could not decode a still image; send videos using video_url");
             if (mtmd_bitmap_is_audio(w.bitmap)) { mtmd_bitmap_free(w.bitmap); throw std::runtime_error("audio input is not supported"); }
             items[i].push_back({(int) bms.size(), std::string()});
             bms.emplace_back(w.bitmap);
@@ -93,27 +96,21 @@ mtmd_input_chunks * Vision::chunks(const common_chat_params & p, const std::vect
         left -= vi.est_tokens;
         videos.push_back(vi);
     }
-    // parts: each prompt part split at the marker; template text parses special tokens, user content does not
     const std::string mk = marker();
     std::vector<std::string> texts;
     std::vector<std::pair<int, bool>> plan;   // (text index or -1 - bitmap index, parse_special)
     size_t nb = 0;
-    for (auto & part : p.prompt.parts) {
-        size_t a = 0;
-        for (;;) {
-            const size_t m = part.text.find(mk, a);
-            const std::string t = part.text.substr(a, m == std::string::npos ? std::string::npos : m - a);
-            if (!t.empty()) { texts.push_back(t); plan.push_back({(int) texts.size() - 1, !part.is_input}); }
-            if (m == std::string::npos) break;
-            if (nb >= media.size()) throw std::runtime_error("more image markers than images");
-            for (auto & it : items[nb]) {
-                if (it.first >= 0) plan.push_back({-1 - it.first, false});
-                else { texts.push_back(it.second); plan.push_back({(int) texts.size() - 1, false}); }
-            }
-            ++nb;
-            a = m + mk.size();
+    auto text = [&](const std::string & t, bool parse, const std::vector<int32_t> *) {
+        texts.push_back(t);
+        plan.push_back({(int) texts.size() - 1, parse});
+    };
+    prompt_runs(vocab_, p, &mk, text, [&]() {
+        if (nb >= media.size()) throw std::runtime_error("more image markers than images");
+        for (auto & it : items[nb++]) {
+            if (it.first >= 0) plan.push_back({-1 - it.first, false});
+            else text(it.second, false, nullptr);  // video timestamp
         }
-    }
+    });
     if (nb != media.size()) throw std::runtime_error("more images than image markers");
     std::vector<mtmd_input_text> it(plan.size());
     std::vector<mtmd_input_part> parts(plan.size());

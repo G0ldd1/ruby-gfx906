@@ -77,7 +77,7 @@ claude --model ruby
 **Set the compaction window.** Claude Code does not know how much context your server has, so a long session can grow until
 the server answers 400 (`prompt is too long`). `CLAUDE_CODE_AUTO_COMPACT_WINDOW` tells it when to compact: pick a number some
 way below the context the server prints at startup (140000 above is for a context of 163840). Its minimum is 100000, so with
-a smaller context, run `/compact` yourself before it fills up. This is Claude Code's own setting; we have not yet
+a smaller context, run `/compact` yourself before it fills up. This is Claude Code's own setting; I have not yet
 tested it over a long session.
 
 ## OpenAI SDK and scripts
@@ -98,8 +98,10 @@ What the server supports:
 | Tool calls (`tools`, `tool_choice`, streamed or not, tool results sent back) | Yes |
 | `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Yes (defaults 0.6 / 0.95 / 20 / 0) |
 | `max_tokens`, `max_completion_tokens`, `stop` | Yes |
+| `presence_penalty`, `frequency_penalty`, `repeat_penalty` | Yes, off by default. A request with one decodes without MTP |
 | Images (`image_url` content parts, data URLs) | Yes, when the server is started with `--mmproj` |
-| Fields sent as `null`, and fields Ruby doesn't use (`n`, `user`, `logit_bias`, penalties, `metadata`) | Ignored safely |
+| Video (`video_url` content parts) | Yes, on the Qwen models with `--mmproj` ([docs/video.md](video.md)) |
+| Fields sent as `null`, and fields Ruby doesn't use (`n`, `user`, `logit_bias`, `metadata`) | Ignored safely |
 | `response_format` (`json_object`, `json_schema`) | Yes, enforced by the grammar ([docs/api.md](api.md#structured-output)) |
 | `logprobs`, `top_logprobs` | Yes ([docs/api.md](api.md#logprobs)) |
 | `n` > 1 | Not supported |
@@ -107,7 +109,21 @@ What the server supports:
 
 **Sampling defaults.** A request that leaves out `temperature`, `top_p`, `top_k` or `min_p` gets Qwen's recommended values (0.6 / 0.95 / 20 / 0). To change them for every request that doesn't send its own, set server-wide defaults on the container, for example `ARGS="--top-k 40 --min-p 0.05"` (llama-server's defaults); a value a request sends still wins. Qwen4-35B-A3B at 4-bit sometimes switches language for a word in non-English replies (in German: a Chinese or Russian word in about 1 short answer in 15 at temperature 0.7, measured). Upstream llama.cpp does the same with the same file, and `min_p` 0.05 does not remove it: these are likely words to the model, not sampling noise.
 
-**Many requests with the same system prompt.** For a batch of short requests that share a long system prompt or tool list,
+### Thinking budgets
+
+On Qwen, start the server with `G9_THINK_ROOM=1` to
+ask the model to wrap up its reasoning before it runs out of output tokens. With 2,048 tokens available,
+Ruby starts closing the thinking block after 1,536 reasoning tokens at the latest. The closing text also
+uses tokens. A smaller `reasoning_budget_tokens` value on a chat request or `thinking.budget_tokens` on
+an Anthropic request with thinking enabled brings that point forward. This still counts towards the
+request's total output limit. Requests for log probabilities skip this mechanism.
+
+On Qwen3.5 4B, thinking with structured JSON output reserves space by default. Set `G9_THINK_ROOM=0`
+to disable the reserve for all requests.
+
+### Many requests with the same system prompt
+
+For a batch of short requests that share a long system prompt or tool list,
 start a Qwen model with `--sys-checkpoint` (Docker: `-e G9_SYS_CHECKPOINT=1`). The shared part is then read once and each
 request reads only its own messages. It is off by default because Qwen4's replies can differ in a few tokens from a server
 without it. Text prompts only, and the shared part has to be at least 256 tokens ([env.md](env.md)).

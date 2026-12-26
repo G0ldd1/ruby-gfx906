@@ -122,7 +122,109 @@ static void r4_block(int kind, const uint8_t * b, uint8_t * o, const ggml_type_t
     memcpy(o + 4, &sc, H ? 8 : 4);
 }
 
+// R11 changes only the contents of a lane's v4 words. Each group of 32
+// codes is stored independently, in the order consumed by eight dot4s.
+// All arithmetic below is four byte positions in parallel, little endian.
+static inline uint32_t r11_rd(const uint8_t * p) {
+    uint32_t x;
+    memcpy(&x, p, 4);
+    return x;
+}
+
+template <bool Q5>
+static inline void r11_q45(const uint8_t * b, uint32_t * w) {
+    w[0] = r11_rd(b);   // unmodified d, dmin
+    w[1] = w[2] = w[3] = 0;
+    const uint8_t * s = b + 4;
+    for (int i = 0; i < 8; ++i) {
+        const unsigned sc = i < 4 ? s[i] & 63 : (s[i + 4] & 15) | ((s[i - 4] >> 6) << 4);
+        const unsigned mn = i < 4 ? s[i + 4] & 63 : (s[i + 4] >> 4) | ((s[i] >> 6) << 4);
+        const uint32_t sm = sc | (mn << 6);
+        const int word = 1 + (12 * i) / 32, shift = (12 * i) % 32;
+        w[word] |= sm << shift;
+        if (shift > 20) w[word + 1] |= sm >> (32 - shift);
+
+        const uint8_t * qs = b + (Q5 ? 48 : 16) + 32 * (i / 2);
+        auto q = [&](int k) {
+            uint32_t x = (r11_rd(qs + 4 * k) >> (4 * (i & 1))) & 0x0f0f0f0fu;
+            if constexpr (Q5) x |= ((r11_rd(b + 16 + 4 * k) >> i) & 0x01010101u) << 4;
+            return x;
+        };
+        uint32_t * p = w + 4 + i * (Q5 ? 5 : 4);
+        if constexpr (Q5) {
+            // Five low-5-bit codes. F, G and H share the upper three bits.
+            const uint32_t f = q(5), g = q(6), h = q(7);
+            p[0] = q(0) | ((f & 0x07070707u) << 5);
+            p[1] = q(1) | ((g & 0x07070707u) << 5);
+            p[2] = q(2) | ((h & 0x07070707u) << 5);
+            p[3] = q(3) | ((f & 0x18181818u) << 2) | ((h & 0x08080808u) << 4);
+            p[4] = q(4) | ((g & 0x18181818u) << 2) | ((h & 0x10101010u) << 3);
+        } else {
+            for (int k = 0; k < 4; ++k) p[k] = q(k) | (q(k + 4) << 4);
+        }
+    }
+}
+
+static inline void r11_q6_pair(const uint8_t * src, uint32_t * w) {
+    for (int z = 0; z < 2; ++z) {
+        const uint8_t * b = src + 210 * z;
+        uint32_t * v = w + 53 * z;
+        memcpy(v + 48, b + 192, 16);   // signed scales in original order
+        memcpy((uint8_t *) (w + 52) + 2 * z, b + 208, 2);   // d0, d1
+        for (int i = 0; i < 8; ++i) {
+            const uint8_t * ql = b + 64 * (i / 4) + 32 * (i & 1);
+            const uint8_t * qh = b + 128 + 32 * (i / 4);
+            auto q = [&](int k) {
+                return ((r11_rd(ql + 4 * k) >> (4 * ((i >> 1) & 1))) & 0x0f0f0f0fu)
+                     | (((r11_rd(qh + 4 * k) >> (2 * (i & 3))) & 0x03030303u) << 4);
+            };
+            for (int h = 0; h < 2; ++h) {
+                uint32_t * p = v + 6 * i + 3 * h;
+                const uint32_t d = q(4 * h + 3);
+                p[0] = q(4 * h)     | ((d & 0x03030303u) << 6);
+                p[1] = q(4 * h + 1) | ((d & 0x0c0c0c0cu) << 4);
+                p[2] = q(4 * h + 2) | ((d & 0x30303030u) << 2);
+            }
+        }
+    }
+}
+
+template <int W>
+static void r11_pack(const V4Layout & L, const uint8_t * src, uint8_t * dst) {
+    if (L.row || L.rem || L.blck != 256 || L.W != W || L.g != (W == 105 ? 2 : 1))
+        throw std::runtime_error("R11: expected full K-quant superblocks");
+    const size_t rb = (size_t) L.nsb_full * W * 4;
+    #pragma omp parallel for collapse(2) schedule(static)
+    for (int64_t m = 0; m < L.n_mat; ++m) {
+        for (int64_t rg = 0; rg < L.n_rg; ++rg) {
+            const uint8_t * rows = src + ((size_t) m * L.N + rg * 64) * rb;
+            uint8_t * group = dst + (size_t) m * L.mat_bytes + (size_t) rg * L.rg_bytes;
+            if ((rg + 1) * 64 > L.N) memset(group, 0, L.rg_bytes);
+            for (int64_t j = 0; j < L.nsb_full; ++j) {
+                uint8_t * sb = group + (size_t) j * W * 256;
+                for (int l = 0; l < 64 && rg * 64 + l < L.N; ++l) {
+                    const uint8_t * b = rows + l * rb + j * W * 4;
+                    uint32_t w[W];
+                    if constexpr (W == 105) r11_q6_pair(b, w);
+                    else r11_q45<W == 44>(b, w);
+                    // v4_word_offset, one 16-byte quad at a time, then the Q6 tail.
+                    for (int q = 0; q < W / 4; ++q) memcpy(sb + q * 1024 + l * 16, w + q * 4, 16);
+                    if constexpr (W == 105) memcpy(sb + 26 * 1024 + l * 4, w + 104, 4);
+                }
+            }
+        }
+    }
+}
+
 void v4_pack(const V4Layout & L, const uint8_t * src, uint8_t * dst) {
+    if (L.r11) {
+        switch (L.type) {
+            case GGML_TYPE_Q4_K: return r11_pack<36>(L, src, dst);
+            case GGML_TYPE_Q5_K: return r11_pack<44>(L, src, dst);
+            case GGML_TYPE_Q6_K: return r11_pack<105>(L, src, dst);
+            default: throw std::runtime_error("R11: unsupported weight type");
+        }
+    }
     if (L.row && L.r4) {
         const ggml_type_traits * tr = ggml_get_type_traits(L.type);
         const size_t rb = (size_t) (L.K / L.blck) * L.bs;
@@ -150,6 +252,7 @@ void v4_pack(const V4Layout & L, const uint8_t * src, uint8_t * dst) {
 }
 
 void v4_unpack(const V4Layout & L, const uint8_t * src, uint8_t * dst) {
+    if (L.r11) throw std::runtime_error("R11: no unpack");
     if (L.r4) throw std::runtime_error("r4: no unpack");
     if (L.row) { memcpy(dst, src, L.bytes); return; }
     const size_t rb = (size_t) (L.K / L.blck) * L.bs;

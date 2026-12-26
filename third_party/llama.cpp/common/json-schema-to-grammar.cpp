@@ -235,9 +235,9 @@ struct BuiltinRule {
 
 static std::unordered_map<std::string, BuiltinRule> PRIMITIVE_RULES = {
     {"boolean", {"(\"true\" | \"false\")", {}}},
-    {"decimal-part", {"[0-9]{1,16}", {}}},
-    {"integral-part", {"[0] | [1-9] [0-9]{0,15}", {}}},
-    {"number", {"(\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)?", {"integral-part", "decimal-part"}}},
+    {"decimal-part", {"[0-9]+", {}}},
+    {"integral-part", {"[0] | [1-9] [0-9]*", {}}},
+    {"number", {"(\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? [0-9]+)?", {"integral-part", "decimal-part"}}},
     {"integer", {"(\"-\"? integral-part)", {"integral-part"}}},
     {"value", {"object | array | string | number | boolean | null", {"object", "array", "string", "number", "boolean", "null"}}},
     {"object", {"\"{\" space ( string \":\" space value (\",\" space string \":\" space value)* )? space \"}\"", {"string", "value"}}},
@@ -431,6 +431,9 @@ private:
         if (pattern.length() < 2 || pattern.front() != '^' || pattern.back() != '$') {
             throw unsupported_pattern("not anchored with '^' and '$'");
         }
+        if (pattern.size() > 512) {
+            throw invalid_pattern("pattern exceeds the size budget");
+        }
         std::string sub_pattern = pattern.substr(1, pattern.length() - 2);
         std::unordered_map<std::string, std::string> sub_rule_ids;
 
@@ -438,10 +441,31 @@ private:
         size_t length = sub_pattern.length();
         int paren_depth = 0;
 
-        using literal_or_rule = std::pair<std::string, bool>;
+        struct literal_or_rule {
+            std::string text;
+            bool literal;
+            bool branching;
+            literal_or_rule(std::string value, bool is_literal, bool has_branching = false)
+                : text(std::move(value)), literal(is_literal), branching(has_branching) {}
+        };
+        size_t alternatives = 1;
+        const auto reserve_repeat = [&](const literal_or_rule & atom, int lo, int hi) {
+            if (atom.branching) {
+                throw invalid_pattern("nested or ambiguous pattern repetition exceeds the budget");
+            }
+            if (lo < 0 || hi < lo || lo > 256 ||
+                    (hi != std::numeric_limits<int>::max() && hi > 256)) {
+                throw invalid_pattern("pattern repetition exceeds the budget");
+            }
+            const size_t choices = hi == std::numeric_limits<int>::max() ? 16 : size_t(hi - lo + 1);
+            if (alternatives > 128 / choices) {
+                throw invalid_pattern("pattern alternatives exceed the budget");
+            }
+            alternatives *= choices;
+        };
         auto to_rule = [&](const literal_or_rule & ls) {
-            auto is_literal = ls.second;
-            auto s = ls.first;
+            auto is_literal = ls.literal;
+            auto s = ls.text;
             return is_literal ? "\"" + s + "\"" : s;
         };
         std::function<literal_or_rule()> transform = [&]() -> literal_or_rule {
@@ -472,9 +496,9 @@ private:
                 };
 
                 for (const auto & item : seq) {
-                    auto is_literal = item.second;
+                    auto is_literal = item.literal;
                     if (is_literal) {
-                        literal += item.first;
+                        literal += item.text;
                     } else {
                         flush_literal();
                         ret.push_back(item);
@@ -487,7 +511,9 @@ private:
                 for (const auto & item : ret) {
                     results.push_back(to_rule(item));
                 }
-                return std::make_pair(string_join(results, " "), false);
+                const bool branching = std::any_of(seq.begin(), seq.end(),
+                    [](const literal_or_rule & item) { return item.branching; });
+                return literal_or_rule{string_join(results, " "), false, branching};
             };
 
             while (i < length) {
@@ -509,7 +535,8 @@ private:
                     if (paren_depth > COMMON_RECURSIVE_LIMIT) {
                         throw unsupported_pattern("pattern nesting too deep");
                     }
-                    seq.emplace_back("(" + to_rule(transform()) + ")", false);
+                    const auto group = transform();
+                    seq.emplace_back("(" + to_rule(group) + ")", false, group.branching);
                 } else if (c == ')') {
                     i++;
                     if (paren_depth == 0) {
@@ -542,13 +569,15 @@ private:
                     i++;
                     seq.emplace_back(square_brackets, false);
                 } else if (c == '|') {
-                    seq.emplace_back("|", false);
+                    seq.emplace_back("|", false, true);
                     i++;
                 } else if (c == '*' || c == '+' || c == '?') {
                     if (seq.empty()) {
                         throw invalid_pattern("nothing to repeat");
                     }
-                    seq.back() = std::make_pair(to_rule(seq.back()) + c, false);
+                    reserve_repeat(seq.back(), c == '+' ? 1 : 0,
+                                   c == '?' ? 1 : std::numeric_limits<int>::max());
+                    seq.back() = {to_rule(seq.back()) + c, false, true};
                     i++;
                 } else if (c == '{') {
                     std::string curly_brackets = std::string(1, c);
@@ -586,8 +615,9 @@ private:
                         throw invalid_pattern("nothing to repeat");
                     }
                     auto &last = seq.back();
-                    auto &sub = last.first;
-                    auto sub_is_literal = last.second;
+                    reserve_repeat(last, min_times, max_times);
+                    auto &sub = last.text;
+                    auto sub_is_literal = last.literal;
 
                     if (!sub_is_literal) {
                         std::string & sub_id = sub_rule_ids[sub];
@@ -596,13 +626,14 @@ private:
                         }
                         sub = sub_id;
                     }
-                    seq.back().first = build_repetition(
+                    seq.back().text = build_repetition(
                         sub_is_literal ? "\"" + sub + "\"" : sub,
                         min_times,
                         max_times,
                         ""
                     );
-                    seq.back().second = false;
+                    seq.back().literal = false;
+                    seq.back().branching = true;
                 } else {
                     std::string literal;
                     auto is_non_literal = [&](char c) {

@@ -21,6 +21,24 @@
 #include <thread>
 #include <vector>
 
+// A token can add more than 64 bytes. Only matches ending after old_size
+// are new. Inkling limits ordinary stops to the current text block.
+inline bool trim_new_stop(std::string & text, size_t old_size, const std::vector<std::string> & stops,
+                          std::string & hit, size_t text_start = 0) {
+    size_t first = std::string::npos;
+    for (const auto & word : stops) {
+        if (word.empty()) continue;
+        size_t from = old_size >= word.size() ? old_size - word.size() + 1 : 0;
+        if (word.compare(0, 2, "<|") != 0 && from < text_start) from = text_start;
+        if (from >= text.size()) continue;
+        const size_t pos = text.find(word, from);
+        if (pos < first) { first = pos; hit = word; }
+    }
+    if (first == std::string::npos) return false;
+    text.resize(first);
+    return true;
+}
+
 // A streamed reply says nothing while the prompt is read (minutes for a long chat) or waits behind another request, and
 // clients give up on a silent connection. After `every` without a write, an SSE comment line is sent (clients ignore it).
 // All writes of the stream go through write(), so the two threads never interleave. `ping` is what is written (an API

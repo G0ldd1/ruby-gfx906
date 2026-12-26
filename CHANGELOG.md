@@ -1,6 +1,114 @@
 # Changelog
 
-Ruby 2.1: see the [release notes](https://github.com/G0ldd1/ruby-gfx906/releases) and the README.
+## 2.2.2
+
+[Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.2) · [Before and after, with settings](bench/2.2.2.md)
+
+### Faster Qwen4 by default
+
+Qwen4-35B-A3B UD-Q4_K_XL and UD-Q5_K_XL on one card now use these decode kernels without any setting. Ruby recognises the two files by their contents. Other files, other models and anything on two cards run as before. `G9_FAST=0` goes back to the 2.2.1 defaults, and a single setting you give yourself wins. [What it needs](docs/env.md#faster-qwen4-kernels) · [Tests](bench/2.2.2.md#faster-qwen4-by-default)
+
+Thanks to aberthondeleo for all of them.
+
+| Setting | What it does | From |
+|---|---|---|
+| `G9_R11_PACK`, `G9_R3_MOE`, `G9_R9_VER` | Expert weights packed for faster reading, with faster paths for layers that aren't packed | [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53) |
+| `G9_R8_FUSE` | Small attention steps combined into fewer launches | [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53) |
+| `G9_R12_DOWN` | Stages the packed expert down projection for 2–5 columns | [#58](https://github.com/G0ldd1/ruby-gfx906/pull/58) |
+| `G9_R17_COMMIT`, `G9_R17_KV`, `G9_R17_ATTN` | Fewer launches while MTP checks its drafts | [#67](https://github.com/G0ldd1/ruby-gfx906/pull/67) |
+| `G9_R19_CAP`, `G9_R19_IC`, `G9_R19_HEAD` | Fewer resident groups, smaller code, and an output head that loads earlier | [#68](https://github.com/G0ldd1/ruby-gfx906/pull/68) |
+| `G9_R22_SEG` | Q8_0 projections request the next weights early | [#70](https://github.com/G0ldd1/ruby-gfx906/pull/70) |
+| `G9_R13_ATTN`, `G9_R13_GDN`, `G9_R20_ATTN`, `G9_R20_GDN` | Shorter attention and recurrent verify kernels | [#71](https://github.com/G0ldd1/ruby-gfx906/pull/71) |
+| `G9_R23_QGRID`, `G9_R23_TAIL4` | Q, K, V and the index key in one launch, and shorter prompt padding | [#72](https://github.com/G0ldd1/ruby-gfx906/pull/72) |
+
+Four parts stay off. `G9_R5_ROUTER` and `G9_R6_HC` were both on when a long Q5 rewrite stalled on 21 December, and I haven't found the cause. The mixer path from #67 is disabled because its workgroups can wait on each other without a limit. `G9_Q6_FUSE` is disabled because it changed replies.
+
+### New model: Muse Glimmer 1.5 30B
+
+Thanks to Bryan Smith (brabsmit). [Setup and limits](docs/muse-glimmer.md).
+
+- Text engine with its own Q4_K kernel, on one card or a tensor split over two with `G9_TSPLIT` ([#60](https://github.com/G0ldd1/ruby-gfx906/pull/60)).
+- DFlash-2 drafter with `--dflash-file`, up to 15 drafts a cycle (`--dflash-n-max`), and prompt lookup ([#61](https://github.com/G0ldd1/ruby-gfx906/pull/61)).
+- Chat, reasoning levels and tool calls in `g9-server` ([#62](https://github.com/G0ldd1/ruby-gfx906/pull/62)).
+- Still images with `--mmproj`, encoded on the CPU ([#63](https://github.com/G0ldd1/ruby-gfx906/pull/63)).
+- `g9-info` and the `ruby serve` planner know its memory needs. Added a [server test](tests/glimmer_server.py) for chat, tool calls, queued requests and images.
+
+### Fixes
+
+- **Qwen4 chat resume after images.** A slot that has read an image can save and restore text chats again. Before, it stopped until the server restarted. Ruby rebuilds the pool positions of the restored text. Prompts with images still aren't kept. Thanks to randomdreft for [#82](https://github.com/G0ldd1/ruby-gfx906/pull/82). [Test](tests/resume_image.py).
+- **Qwen4 row split, memory check.** Ruby checks both cards and counts only the KV rows and recurrent state each one holds. Six slots on two 32 GB cards were refused and now load (262,144 context, Q8 KV, MTP 2: 41.0 GB estimated per card before, 30.9 GB now). Thanks to iskyun for [#79](https://github.com/G0ldd1/ruby-gfx906/issues/79). [Test](tests/fit_row_cpu.py).
+- **Qwen4 row split, disconnects.** The `forward_n` prompt path checks for a client that has left, frees the slot and keeps the processed prefix for a retry. Thanks to iskyun for [#57](https://github.com/G0ldd1/ruby-gfx906/issues/57). [Test](tests/row_abort.py).
+- **Qwen3.5 4B and 9B, images.** With a vision projector and one slot, a long system prompt followed by a short first text message is saved, so adding an image next can reuse it. It applies with thinking set off and without tools. [Test](tests/image_prefix.py).
+- **ROCm 10.4 (ROCr 1.22).** Ruby asks for driver-backed host memory in the way the newer runtime expects. Without this, HIP reported out of memory at startup. ROCr 1.18 and values you set yourself are left alone. I haven't run it on 10.4 myself. Thanks to aberthondeleo for [#74](https://github.com/G0ldd1/ruby-gfx906/pull/74).
+- **`G9_RS_HC` and `G9_RS_HC_FN`** are ignored outside a row split.
+
+### Server and tools
+
+- **[Clef-2](models/clef-2/README.md).** Up to 128 fields and 256 options in total (64 and 128 before), `--host` for the listen address (loopback by default), and a log line for each rejected record without its contents. Thanks to tolylee for [#85](https://github.com/G0ldd1/ruby-gfx906/pull/85).
+- **`ruby serve`.** The router checks the API key and the request's framing before it reads a body. Bodies over 100 MiB get HTTP 413 and malformed framing gets HTTP 400.
+- **Ruby-Harness.** The approval prompt for `run_command` shows the complete final arguments, with terminal control characters escaped. It used to cut them at 300 characters.
+
+### Optional settings, off by default
+
+- **Qwen4.** `G9_Q6_STATIC_PAIR` is a [fixed-layout HIP launch](docs/env.md#q6_k-gate-and-up-projections) for Q6_K gate and up. I wrote it separately after aberthondeleo's idea in [#65](https://github.com/G0ldd1/ruby-gfx906/pull/65).
+- **Inkling 2 Mini.** `G9_INK_GROUP_MASK` lets two to eight active writers that pick the same expert [share its weight reads](models/inkling-2-mini/README.md#optional-expert-reuse), and `G9_INK_GROUP` sets the group size. Thanks to Abe Indoria (AIndoria) for [#77](https://github.com/G0ldd1/ruby-gfx906/pull/77).
+- **Qwen3.5 and Qwen3.8.** `G9_TOOL_CHECKPOINT` saves an extra checkpoint for tool requests with thinking off. It can change replies on 4B.
+
+### Known issues
+
+- With thinking off, Qwen4-35B-A3B UD-Q5_K_XL can write a few sentences before the JSON when asked in plain text to reply with only JSON. 2.2.1 gives the same reply. Use [structured output](docs/api.md#structured-output) if you need only JSON.
+- A Q4 run also stopped while loading the model on 21 December, with R5 and R6 off. I haven't found the cause. [What to do if the server stops answering](docs/troubleshooting.md#qwen4-stops-answering)
+- The rest are in [#24](https://github.com/G0ldd1/ruby-gfx906/issues/24).
+
+### Builds, diagnostics and docs
+
+- `RUBY_HIP_ARCH` picks the HIP target, gfx906 by default. Thanks to aberthondeleo for [#73](https://github.com/G0ldd1/ruby-gfx906/pull/73).
+- `G9_LOGIT_HASH=1` with `g9-gen --check-n` prints one hash of all decode logits, to compare two runs. Thanks to aberthondeleo for [#75](https://github.com/G0ldd1/ruby-gfx906/pull/75).
+- The defaults of `G9_RS_PF`, `G9_RS_OUT` and `G9_RS_FFN3` are documented correctly (all off). Thanks to urani-dev for [#78](https://github.com/G0ldd1/ruby-gfx906/pull/78).
+- New CPU tests cover the HIP target, ROCr startup and Inkling grouping settings. The model-switching test no longer picks ports that other programs can take.
+
+## 2.2.1
+
+- **Media security.** Ruby restricts FFmpeg and FFprobe input for uploads and files under `--video-dir`. Thanks to [Ranga-Prasath-22](https://github.com/ggml-org/llama.cpp/pull/35296) for the upstream buffer policy. Read the [security notice](docs/security-2.2.1.md). Video sent as a still image now returns HTTP 400 without leaving pipes or child processes behind.
+- **Image caching.** Adding or removing an image preserves the shared text prefix. Thanks to Nequrim for [#54](https://github.com/G0ldd1/ruby-gfx906/issues/54) and AIndoria for [#56](https://github.com/G0ldd1/ruby-gfx906/pull/56).
+- **Structured output.** Tool calls and `response_format` preserve exponent notation and long integers. Ruby bounds schema pattern compilation and rejects excessively nested Clef records.
+- **Qwen4.** Thanks to aberthondeleo for [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53). Added the [six-task benchmark](bench/bench6.py), optional reply space with `G9_CTX_ROOM` and [opt-in kernels](docs/env.md#faster-qwen4-kernels). Q6 fusion remains disabled. Avoid combining R5 and R6 on Q5.
+- **Inkling.** AIndoria improved the residual mixer and attention bias reads and added cross-build logit checks in [#55](https://github.com/G0ldd1/ruby-gfx906/pull/55). All 102,429,696 values matched at eight slots across F16 and Q8 KV.
+- **Two GPUs.** Corrected DFlash2 row-split documentation and added a [disconnect test](tests/row_abort.py) for iskyun’s [#57](https://github.com/G0ldd1/ruby-gfx906/issues/57). The reported hang with built-in MTP remains open.
+
+## 2.2.0
+
+**Inkling 2 Mini.** [@AIndoria](https://github.com/AIndoria) shared work across active chat slots in the router, expert projections and top-k selection ([#40](https://github.com/G0ldd1/ruby-gfx906/pull/40)). Greedy replies matched solo runs at 2, 3, 4 and 8 slots over 64 tokens per slot.
+
+**Experimental models**
+
+- **[Flint 40B](models/flint/README.md)** runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
+- **[Clef-2](models/clef-2/README.md)** scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
+
+Ruby packs inputs for dense verification, writes small top-k results directly and combines the last row operations on Qwen4. Overall decode speeds stayed close to 2.1.3.
+
+**Tool calls.** Ruby tokenizes the rendered history together to avoid splitting a tool name differently
+when a client sends it back ([#48](https://github.com/G0ldd1/ruby-gfx906/issues/48), reported by @urani-dev).
+The parser accepts spaces before a closing tool tag, by @aberthondeleo
+([#43](https://github.com/G0ldd1/ruby-gfx906/pull/43)). Requests without `parallel_tool_calls` follow the
+template. The Qwen tool grammar checks required and duplicate arguments for tools with up to eight arguments.
+
+**Thinking.** @aberthondeleo added an optional thinking limit
+([#44](https://github.com/G0ldd1/ruby-gfx906/pull/44)). Ruby also reads Anthropic's `thinking.budget_tokens`
+when the limit is active. Qwen3.5 4B reserves room for structured JSON by default when thinking is on.
+[Settings](docs/clients.md#thinking-budgets)
+
+**Running several chats.** Qwen4 row split lets other slots run between prompt chunks. Qwen3.8-27B
+uses depth 3 with `--mtp auto` and its built-in head. [Qwen3.5 9B and 4B](models/qwen3.5/README.md)
+passed eight-slot tests at 8,192 tokens per slot with a 16 GiB software limit. Both passed image and video checks.
+
+[2.2.0 measurements and limits](bench/2.2.0.md) · [Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.0)
+
+## 2.1.3
+
+Faster Qwen4 prompt reading and row split, better handling of long requests and retries, pinned uploads
+and shared verification rows by @AIndoria, and live prefill gauges by @glock2how.
+[Full 2.1.3 notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.1.3)
 
 ## 2.1.2
 
@@ -17,7 +125,7 @@ memory full, Ruby threw away the newest checkpoint instead of the oldest, so a c
 
 **A prompt read that fails no longer spoils the next reply** in the same slot.
 
-**`--kv-host` without the long pauses.** The part of a host KV cache that did not fit the driver's pool of pinned memory could be moved by
+**Host KV without the long pauses.** The part of a host KV cache that did not fit the driver's pool of pinned memory could be moved by
 Linux, and the driver stopped the GPU each time. The server now pins that part itself. In Docker this needs `--ulimit memlock=-1`;
 the log says so when it is missing. One MI50, two slots of 256K, 13.3 GB outside the pool,
 while another program kept filling and fragmenting the memory, two runs each of about 170 s: the GPU stood still for 74 s
@@ -72,13 +180,13 @@ as fast as with the table in RAM. `G9_PLE_AHEAD=0`: off.
 **Prompts past 2K tokens, faster** (Qwen4, f16 KV, same replies): new attention kernels for reading. One MI50, against the
 old ones on a development build, alternated runs: a 31K prompt 9 % faster, and the turns of 3 subagents at 45K context 14 to
 15 % shorter than without them. `G9_QSA_RD=0`: off. Choosing which blocks to attend to is faster too: a 77K prompt with
-`--kv-host` about 2 % faster (`G9_QSA_SC=0`: off).
+host KV about 2 % faster (`G9_QSA_SC=0`: off).
 
 **Long pauses: fixed for memory that fits the pinned pool.** When Linux moved pages of Ruby's host buffers, for example while
 another program read large files, the GPU driver stopped all work until they were mapped again, at times for seconds. The
 buffers are now pinned (`HSA_USERPTR_FOR_PAGED_MEM=1`: the old way). Steps over 0.25 s are logged with what they waited for
 (`G9_SLOW_MS`).
-- **Known limit:** all cards and programs share one pool of pinned memory, about half of the RAM. The part of a `--kv-host`
+- **Known limit:** all cards and programs share one pool of pinned memory, about half of the RAM. The part of a host KV
   cache that does not fit stays movable, and replies can still stop for seconds (the longest in our tests: 16.5 s). The log
   says when this applies; a smaller context or fewer slots avoids it.
 
@@ -92,21 +200,21 @@ prompt up to the checkpoint in each slot, by [@AIndoria](https://github.com/AInd
 for the whole prompt and MTP stayed off while requests shared the card.
 - One MI50, Qwen4-35B-A3B UD-Q4_K_XL, a long reply in one slot and an agent doing 12 short read/write turns in the
   other (`bench/agent_slots.py`), the 2.1.0 image against this one: the long reply 21 -> 104 tok/s with short chats in VRAM
-  and 21 -> 85 with a 90K-token chat and `--kv-host`; both slots together 40 -> 122 and 41 -> 101; the reply's longest pause
+  and 21 -> 85 with a 90K-token chat and host KV; both slots together 40 -> 122 and 41 -> 101; the reply's longest pause
   4.3 s -> 0.1 s and 12.2 s -> 0.1 s. The agent's turns get longer (2.5 -> 3.1 s and 3.1 -> 3.8 s): the reply no longer stops
   for them. With a 30K-token chat and three agents: the main chat 9 -> 68 tok/s, an agent's turn 8.1 -> 10.5 s.
   `G9_DECODE_SHARE` (default 0.5) sets the split.
 - A short question sent while a 100K-token prompt is read: 96 s -> 0.5 s.
 - Every reply equals the same request run alone, greedy and seeded. In 2.1 a later turn of a chat could differ after a
   turn that had shared the card.
-- **Fixed:** with `--kv-host`, going back to a checkpoint after a long reply could read wrong KV rows and change the
+- **Fixed:** with host KV, going back to a checkpoint after a long reply could read wrong KV rows and change the
   text.
 - `G9_SLOT_SCHED=0` brings back 2.1's scheduling.
 
 **Parts of that** (same replies; one MI50, development builds, each with against without it):
 - A prompt is read beside decode, not in turns with it: a second set of buffers on the same weights, on its own stream
   and 40 of the 60 compute units while other slots write. `bench/agent_slots.py`: 98 -> 104 tok/s with short chats, 83 ->
-  93 with three agents, 85 -> 95 with a 90K-token chat and `--kv-host`; the long reply's longest pause 0.2 s -> 0.05 s. It
+  93 with three agents, 85 -> 95 with a 90K-token chat and host KV; the long reply's longest pause 0.2 s -> 0.05 s. It
   takes about 1.3 GB more VRAM; without room for it prompts are read in turns as before. `G9_OVERLAP=0`: off.
 - Two replies at once share one MTP pass (a draft each, checked together): 197 -> 238 tok/s in total on short chats, 179
   -> 196 at 8K tokens. Four and eight slots are unchanged (293 and 349). `G9_MTP_BATCH=0`: off.
@@ -135,7 +243,7 @@ chats read prompts).
   leaves is kept in up to MB of host RAM (KV rows and recurrent state; the server logs the size of each, e.g. about
   1.4 GB for a 16K-token Qwen3.8-27B chat); going back to it restores it instead of reading it again. A 12K-token
   Qwen4 chat: 13.4 s -> 0.9 s to the first word. The switching request pays the copy; the oldest conversation goes
-  first when the budget is full. Off with `--kv-host`, a layer or tensor split, and image prompts.
+  first when the budget is full. Off with host KV, a layer or tensor split, and image prompts.
 - **`--sys-checkpoint`** (`G9_SYS_CHECKPOINT`, opt-in, Qwen): a checkpoint where the system prompt and tools end, so a
   new conversation with the same ones reads only its own messages.
 - **Qwen4 prefill:** experts read 4 tokens' activations behind one wait, and the GDN conv window slides over 8 tokens
@@ -189,5 +297,5 @@ keeps Qwen4's KV cache in host RAM, tested to about 800K tokens. Other models ar
 
 **v1.1.1 (fix):** v1.1 stopped with an error once a Qwen4 conversation passed 2051 tokens. v1.1.1 adds Qwen4's
 sparse attention (QSA block selection, as in llama.cpp), so long prompts and chats work; 6 more Qwen4 quants are
-tested; and `g9-gen --kv-host` keeps the KV cache in host RAM for up to 1M tokens of context. Speed below 2051
+tested; and the `g9-gen` option `--kv-host` (an alias for `G9_KV_HOST=1`) keeps the KV cache in host RAM for up to 1M tokens of context. Speed below 2051
 tokens and every other model are unchanged.

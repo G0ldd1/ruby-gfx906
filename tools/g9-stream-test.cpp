@@ -32,6 +32,19 @@ struct Client {
 };
 
 int main() {
+    {
+        std::string hit;
+        std::string text = "before STOP" + std::string(120, 'x') + "END";
+        if (!trim_new_stop(text, 7, {"END", "STOP"}, hit) || text != "before " || hit != "STOP") ++fails;
+        text = "abcSTOP";
+        if (!trim_new_stop(text, 5, {"", "STOP"}, hit) || text != "abc") ++fails;
+        text = "oldSTOPnew";
+        if (trim_new_stop(text, 7, {"STOP"}, hit)) ++fails;
+        text = "STOP<|end|>";
+        if (!trim_new_stop(text, 0, {"STOP", "<|end|>"}, hit, std::string::npos) || text != "STOP") ++fails;
+        text = "a\xc3\xa9!";
+        if (!trim_new_stop(text, 2, {"\xc3\xa9"}, hit) || text != "a") ++fails;
+    }
     {   // the reported failure: a step loses the call, the next one has it again
         Client k; auto m1 = msg("hm", "", "{"), m2 = msg("hm", ""), m3 = msg("hm", "", "{\"p\":1}");
         k.step("aaaa", false, &m1); k.step("aaaaa", false, &m2); k.step("aaaaaaaa", true, &m3);

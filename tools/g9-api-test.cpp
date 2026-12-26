@@ -92,7 +92,29 @@ static double prom_value(const std::string & t, const std::string & series) {   
     return p == std::string::npos ? -1e30 : atof(t.c_str() + p - 1 + k.size());
 }
 
+#include "../src/models/flint/flint_spec.h"
+
 int main() {
+    // Flint's copied drafts: latest match wins ties, longest takes precedence.
+    {
+        g9::FlintSpec f;
+        int32_t drafts[8] = {};
+        const int32_t history[] = {7,1,2,3,4,5,8,1,2,3,9,7,1,2,3};
+        CHECK(f.find(history, 15, drafts) == 0, "Flint disabled");
+        f.dmax = 7;
+        CHECK(f.find(history, 15, drafts) == 7 && drafts[0] == 4 && drafts[6] == 9, "Flint longest match");
+        CHECK(f.find(history+1, 14, drafts) == 5 && drafts[0] == 9 && drafts[4] == 3, "Flint latest matching suffix");
+        CHECK(f.find(history, 3, drafts) == 0, "Flint short input");
+        f.mn = INT32_MAX;
+        CHECK(f.find(history, 15, drafts) == 0, "Flint unreachable match threshold");
+        f.mn = 3;
+        f.fixed = true;
+        CHECK(f.choose(history, 3) == 3, "Flint fixed depth");
+        f.tok(7); f.tok(99);
+        CHECK(f.sn == 0 && f.ok > 0 && f.ok < f.tri, "Flint mismatch clears pending offer");
+        f.begin();
+        CHECK(f.sn == 0 && f.si == 0 && f.ok == 0 && f.tri == 0, "Flint fresh reply");
+    }
     // ---- Ollama /api/chat
     {
         json b = json::parse(R"({"model":"x","messages":[{"role":"system","content":"be brief"},
@@ -190,6 +212,8 @@ int main() {
         CHECK(o["reasoning_effort"] == "xhigh", "anth.top-level reasoning_effort");
         o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":"x"}],"thinking":{"type":"adaptive"}})"));
         CHECK(!o.contains("reasoning_effort") && o["enable_thinking"] == true, "anth.thinking adaptive without effort");
+        o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":4096,"messages":[{"role":"user","content":"x"}],"thinking":{"type":"enabled","budget_tokens":1024}})"));
+        CHECK(o.at("reasoning_budget_tokens") == 1024, "anth.thinking explicit budget");
     }
     CHECK(throws([] { g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[],"output_config":"high"})")); }), "anth.output_config not an object refused");
     {

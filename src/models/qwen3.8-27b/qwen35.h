@@ -20,10 +20,13 @@
 
 namespace g9 {
 
+namespace clef { struct Record; }
 class DFlash2;
 struct DflState;
 
 struct QwenOptions {
+    int fit_draft_vocab = 0;  // zero includes adaptive vocabularies
+    int replicas = 1, fit_checkpoints = 0;  // server layout for automatic kernel admission
     int n_ctx = 4096;
     bool load_mtp = true;
     std::string mtp_path;   // a GGUF holding blk.<n_layer> (nextn), for files without one
@@ -65,6 +68,8 @@ public:
     int pos_off() const { return pos_off_; }
     void set_pos_off(int o);
 
+    // Captures normalized rows in order. Scoped to one model and one request.
+    void clef_rows(const clef::Record & record, float * device_rows);
     void reset();                                   // empty sequence: zero GDN/conv state, KV length 0 (the current slot)
     // slots (QwenOptions::n_slots): every call below works on the current slot's sequence. Switching is O(1) (the
     // state buffers swap) and stream-ordered; not between a forward_n and its commit.
@@ -119,9 +124,13 @@ public:
     std::vector<StateRegion> state_regions();       // recurrent state + the pending MTP h (CheckpointStore)
     // chat resume (g9-server): the current slot's per-row buffers for rows [0, n), each a prefix of its buffer: K and V of
     // every attention layer (the MTP head's too) and, qwen4, the indexer's raw keys and the pooled keys of complete
-    // blocks. Empty when they are not plain prefixes on one card: host KV, a layer or tensor split, or a slot that has
-    // read an image (its pool position table).
+    // blocks. Empty when they are not plain prefixes of device buffers: host KV or a tensor split (a layer split: each
+    // region names its card's stream).
     std::vector<StateRegion> seq_regions(int n);
+    // chat resume: rows [0, n) were just restored through seq_regions(n) and are text (RoPE position = row). A slot that
+    // has read an image takes the position of a pool's first row from its table: those of the pools that begin in the
+    // restored rows are the slot's previous conversation's until they are written again here.
+    void seq_restored(int n);
     void prepare_checkpoint();
     void restore_checkpoint_prefix(const int32_t * tokens, int n);
     void set_n_past(int n);   // host KV: rows past n come from the ring again
@@ -155,7 +164,8 @@ public:
     // prefill's chunks (its arithmetic) stay as they are. yield_fn(false): before a chunk (not the first); any call is
     // allowed, another slot's prefill too. yield_fn(true): between two layers of a chunk, only when yield_want() is true
     // (one card, no image rows): decode / decode_batch / forward_n + commit / mtp of at most NMAX pairs on other slots,
-    // no prefill. It must leave this prefill's slot current. Not called with a tensor split. On a layer split with
+    // no prefill. It must leave this prefill's slot current. Not called with a tensor split; a row split calls only
+    // yield_fn(false) (both cards wait at the chunk boundary meanwhile). On a layer split with
     // hop_yield set, yield_fn(true) comes once a chunk instead: at the cards' hand-off, on the home card, after the hop.
     std::function<void(bool)> yield_fn;
     std::function<bool()> yield_want;
@@ -191,6 +201,8 @@ private:
     struct TsRankArg { TsComm * comm; int rank, dev; bool rs; };
     Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o, const TsRankArg * peer_of);
     std::unique_ptr<TsGroup> ts_;
+    TsGroup * ts_home_ = nullptr;          // rank 1: rank 0's group (its worker thread runs rank 1's calls; pf_yield)
+    bool pf_hand_ = false;                 // row split: the running fanned prefill meets rank 0's yield_fn between chunks (pf_yield)
     TsComm * comm_ = nullptr;
     int ts_rank_ = 0, ts_dev_ = 0;
     std::shared_ptr<struct PartProf> parts_;   // G9_PARTS=1 (measurement only): where a Qwen4 pass's time goes, both cards of a row split too
@@ -223,7 +235,7 @@ private:
     void dfl_top(const int * slots, const int32_t * last, int Z, int nv);   // dfl_draft up to the blocks' top-K tables in dtk_
     void rs_lm(const float * x, float * out, int nt, int64_t ids = 0);   // ids: only the first ids of them
     void rs_row(bool mtp, int64_t off, float * out) const;     // this card's half of a row -> its places in out
-    bool q4_attn_cols(int il, int nt, int pbase);              // forward_n's dense attention, all columns in one launch
+    bool q4_attn_cols(int il, int nt, int pbase, bool r8);     // forward_n's dense attention, all columns in one launch
     bool ts_fan() const;                   // a public call to run on both ranks
     template <class F> auto ts_run(F f);   // f(rank 1) on the worker thread, f(*this) here
     void ts_sum(float * x, size_t n);      // the two ranks' partial block outputs, added (no-op without tensor split)
@@ -282,6 +294,9 @@ private:
     QwenOptions o_;
     Weights w_;
     const TensorInfo * emb_ = nullptr;
+    float * clef_dst_ = nullptr;
+    int clef_left_ = 0;
+    void clef_append(int n);
     hipStream_t st_ = nullptr;
     int n_past_ = 0;
     int pos_off_ = 0;                      // RoPE position - KV row (images)
@@ -313,6 +328,7 @@ private:
     int mpi_ = 0;
     DevBuf q8b_;                           // a second q8_1 buffer (fused kernels write it while q8_ is still read)
     DevBuf tkv_, tki_;                     // top-K: per-block candidates (topk_to_host)
+    float * tk_mapped_ = nullptr;          // device alias of tk_host_ for small synchronous results
     float * tk_host_ = nullptr;            // pinned: K values then K ids
     DevBuf attn_part_;                     // split-K attention partials (k_attn_split)
     bool attn_old_ = false;                // G9_ATTN_OLD=1: the one-block-a-head kernel
@@ -320,6 +336,8 @@ private:
     int64_t kv_rb_ = 0;                    // bytes a (position, kv head) KV row
     DevBuf gpf_;   // GDN prefill scratch
     DevBuf hbuf_, gsv_, qkvs_, cl_, mtpe_, cat_, mtph_, mtplog_, hpend_, hcat_;   // forward_n / commit / MTP
+    DevBuf r19_jmajor_;   // private Qwen4 draft prefix, allocated only on demand
+    const uint8_t * r19_source_ = nullptr;
     int mtp_nlog_ = 0;
     size_t gsv_per_ = 0, qkvs_per_ = 0;
     int64_t qst_ = 0;                      // floats between forward_n's saved qkv rows (k_gdn_commit); 0: conv_dim
@@ -433,12 +451,13 @@ private:
     std::vector<int64_t> ple_all_;                               // ngram - 1 history tokens + the ple_n_ pending ones
     int ple_n_ = 0;
     void ple_apply(int nt, const int * slots = nullptr);         // pemb_ -> hres_ (gate, dilated causal conv); slots: decode_batch columns
+    void ple_advance(const int32_t * toks, int a);   // host half selector and token history after queuing the device copy
     void ple_commit(const int32_t * toks, int a, int col = 0);   // conv history + token history after a committed tokens (pn_ from column col)
     const float * q4_prefill_image(const float * embd, int nx, int ny, bool mtp_pairs);
     void q4_record_pool_positions(int pbase, int nt);
     DevBuf q4_pool_pos_alt_;   // layer split: the other card's copy (swap_side swaps them)
     DevBuf q4_pool_pos_;   // position of each QSA pool’s first KV row; allocated on first image
-    void qsa_index(int il, int nt, int pbase);                   // indexer cache: raw + pooled keys (phase 2 groundwork)
+    void qsa_index(int il, int nt, int pbase, bool defer);       // indexer cache: raw + pooled keys (phase 2 groundwork)
     std::unique_ptr<GGUFFile> pf_;                               // the file holding per_layer_token_embd (null: the model file)
     const TensorInfo * pemb_t_ = nullptr;
     DevBuf hres_, hxn_, hli_, hlo2_, hgate_, hinj_;              // hc residual [NB][hc E]; mixer: norms, down_inject out, silu(lo), gate, inject
@@ -452,10 +471,10 @@ private:
     bool idx_on_ = false;                                        // G9_QSA_IDX=1: fill the indexer cache (unused until phase 2)
     bool qsa_dense_ = false;                                     // G9_QSA_DENSE=1: dense past the exact range (not upstream's math)
     // QSA selection past the dense-exact range and the host-RAM KV cache (qwen4_qsa.inc)
-    bool q4_attn(int il, const int pos4[4], int nt, int pbase);  // layer_attn's QSA path; false: every token in the dense range
+    bool q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8);  // false for a fully dense pass
     void qsa_init(const QwenOptions & o, size_t NB);
     void qsa_free();
-    void qsa_attn_q(int il, int qt0, int a, int n);
+    void qsa_attn_q(int il, int qt0, int a, int n, bool r8 = false);
     void qsa_bench_depth(int n);
     bool kvh_get(int il, int a, int n);
     void kvh_reset();

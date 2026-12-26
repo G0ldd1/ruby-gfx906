@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "parsers.h"
 
 common_chat_params common_chat_params_init_qwen3_coder(const common_chat_template &          tmpl,
@@ -164,9 +165,46 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
                 // ruby: all arguments in any order. Upstream takes the required ones in any order but the optional ones only
                 // after them; Qwen does write an optional one first (read: offset before path), which failed the whole call,
                 // and a streaming client got it with half its arguments. Ruby samples without a grammar.
+                // ruby: each argument at most once and every required one before </function> (2.1.3 took any number of
+                // any of them, so a call missing a required argument, or with one twice, passed the grammar and the
+                // parser). The rules track which arguments the call has: with at most G9_ARGS_SET_MAX (8) arguments every
+                // one of them (a rule a subset); with more, the required ones only (at most 8 of them; the optional ones
+                // any number of times, as before); past that, as before. G9_ARGS_SET_MAX=0: as before for every tool.
+                static const int set_max = getenv("G9_ARGS_SET_MAX") ? atoi(getenv("G9_ARGS_SET_MAX")) : 8;
                 std::vector<common_peg_parser> all_args = required_args;
                 all_args.insert(all_args.end(), optional_args.begin(), optional_args.end());
+                const int n_req = (int) required_args.size(), n_all = (int) all_args.size();
                 auto args = all_args.empty() ? p.eps() : p.zero_or_more(p.choice(all_args));
+                if (set_max > 0 && n_all > 0 && n_all <= set_max) {
+                    // S(m): the arguments not in m, each once, any order; may end once m holds every required one
+                    // (bits 0..n_req-1). Built from the full set down, so each rule names only rules made before it.
+                    const unsigned full = (1u << n_all) - 1, req = (1u << n_req) - 1;
+                    std::vector<common_peg_parser> S(full + 1, p.eps());
+                    for (int m = (int) full; m >= 0; --m) {
+                        auto alt = p.choice();
+                        for (int a = 0; a < n_all; ++a)
+                            if (!(m & (1u << a))) alt |= all_args[a] + S[m | (1u << a)];
+                        // may end here: optional, not an empty alternative (GBNF reads "a | " then a newline as one rule)
+                        const bool done = ((unsigned) m & req) == req;
+                        S[m] = (unsigned) m == full ? p.eps()
+                             : p.rule("tool-" + std::to_string(tool_index) + "-args-" + std::to_string(m), done ? p.optional(alt) : alt);
+                    }
+                    args = S[0];
+                } else if (set_max > 0 && n_req > 0 && n_req <= set_max) {
+                    // T(m): any number of optional arguments, then (m short of the required ones) one required one not in m
+                    // and T of the larger set; once m holds them all, optional ones only
+                    const unsigned req = (1u << n_req) - 1;
+                    auto opt = optional_args.empty() ? p.eps() : p.zero_or_more(p.choice(optional_args));
+                    std::vector<common_peg_parser> T(req + 1, p.eps());
+                    T[req] = p.rule("tool-" + std::to_string(tool_index) + "-args-done", opt);
+                    for (int m = (int) req - 1; m >= 0; --m) {
+                        auto alt = p.choice();
+                        for (int a = 0; a < n_req; ++a)
+                            if (!(m & (1u << a))) alt |= required_args[a] + T[m | (1u << a)];
+                        T[m] = p.rule("tool-" + std::to_string(tool_index) + "-args-" + std::to_string(m), opt + alt);
+                    }
+                    args = T[0];
+                }
 
                 auto func = p.tool(p.tool_open("<function=" + p.tool_name(p.literal(name)) + ">\n") +
                                    p.tool_args(args) +

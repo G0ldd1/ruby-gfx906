@@ -8,6 +8,8 @@
 #include "config.h"
 #include "qwen35.h"
 #include "inkling.h"
+#include "flint.h"
+#include "glimmer.h"
 #include "muse_diag.h"
 #include "nemochonk.h"
 #include <memory>
@@ -55,9 +57,15 @@ int main(int argc, char ** argv) {
     const int bos = (int) f.get_int("tokenizer.ggml.bos_token_id", -1);
     std::unique_ptr<Qwen35> qm;
     std::unique_ptr<Inkling> im;
+    std::unique_ptr<Flint> fm;
+    std::unique_ptr<Glimmer> gm;
     std::unique_ptr<MuseModel> mm;
     std::unique_ptr<NemoChonk> nm;
-    if (mc.arch == Arch::QWEN35) {
+    if (mc.arch == Arch::FLINT) {
+        FlintOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true;   // --prefill: chunks of G9_FLINT_UB (1024) tokens through Flint::forward
+        if (getenv("G9_FLINT_UB")) o.n_ubatch = atoi(getenv("G9_FLINT_UB"));
+        fm.reset(new Flint(f, mc.flint, o));
+    } else if (mc.arch == Arch::QWEN35) {
         QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0;
         qm.reset(new Qwen35(f, mc.qwen, o));
     } else if (mc.arch == Arch::INKLING) {
@@ -68,14 +76,17 @@ int main(int argc, char ** argv) {
         if (pf) { fprintf(stderr, "g9-kld: NemoChonk only supports sequential scoring\n"); return 2; }
         try { nm = std::make_unique<NemoChonk>(f, n_ctx); }
         catch (const std::exception & e) { fprintf(stderr, "g9-kld: %s\n", e.what()); return 1; }
-    } else if (mc.arch == Arch::MUSE) {
-        try { mm.reset(new MuseModel(argv[1])); }   // MuseModel opens the file itself; score_chunk is the per-chunk teacher-forced surface
+    } else if (mc.arch == Arch::GLIMMER && getenv("G9_KLD_MUSE_LEGACY") && atoi(getenv("G9_KLD_MUSE_LEGACY")) != 0) {
+        try { mm.reset(new MuseModel(argv[1])); }   // opt-in legacy MuseModel diagnostic path
         catch (const std::exception & e) { fprintf(stderr, "g9-kld: muse: %s\n", e.what()); return 1; }
+    } else if (mc.arch == Arch::GLIMMER) {
+        GlimmerOptions o; o.n_ctx = (int) n_ctx;
+        gm.reset(new Glimmer(f, mc.glim, o));
     } else {
         fprintf(stderr, "g9-kld: arch %s parses but has no KLD forward wired (Qwen35, Inkling, Muse and NemoChonk only)\n", f.arch().c_str());
         return 2;
     }
-    const int m_vocab = qm ? qm->n_vocab() : im ? im->n_vocab() : mm ? mm->n_vocab() : mc.nemo.vocab;
+    const int m_vocab = fm ? fm->n_vocab() : gm ? gm->n_vocab() : qm ? qm->n_vocab() : im ? im->n_vocab() : mm ? mm->n_vocab() : mc.nemo.vocab;
     if (m_vocab != n_vocab) { fprintf(stderr, "vocab %d vs base %d\n", m_vocab, n_vocab); return 1; }
     printf("kld: %s vs %s\n  n_ctx %u, %d chunks (running %d), vocab %d, add_bos %d, scored %d per chunk (from position %d)\n", argv[1], argv[2],
            n_ctx, n_chunk, std::min(n_chunk, max_chunks), n_vocab, add_bos, nscore, first);
@@ -90,7 +101,7 @@ int main(int argc, char ** argv) {
     for (int ch = 0; ch < std::min(n_chunk, max_chunks); ++ch) {
         in.read((char *) base.data(), base.size() * 2);
         if (!in) { fprintf(stderr, "short read at chunk %d\n", ch); return 1; }
-        if (qm) qm->reset(); else if (im) im->reset(); else if (nm) nm->reset();
+        if (fm) fm->reset(); else if (gm) gm->reset(); else if (qm) qm->reset(); else if (im) im->reset(); else if (nm) nm->reset();
         const int32_t * tk = tokens.data() + (size_t) ch * n_ctx;
         double c_kld = 0; long c_same = 0;
         if (mm) {
@@ -106,7 +117,17 @@ int main(int argc, char ** argv) {
             if (qm) {
                 if (off) { qm->prefill(in.data(), off, false); qm->prefill(in.data() + off, (int) n_ctx - 1 - off, false, all.data()); }
                 else qm->prefill(in.data(), (int) n_ctx - 1, false, all.data());
-            } else
+            } else if (gm) {
+                if (off) { gm->prefill(in.data(), off); gm->prefill(in.data() + off, (int) n_ctx - 1 - off, all.data()); }
+                else gm->prefill(in.data(), (int) n_ctx - 1, all.data());
+            } else if (fm)
+                for (int j0 = 0; j0 < (int) n_ctx - 1; j0 += fm->n_ubatch()) {
+                    const int n = std::min(fm->n_ubatch(), (int) n_ctx - 1 - j0);
+                    fm->forward(in.data() + j0, n, true);
+                    for (int t = 0; t < n; ++t)
+                        if (j0 + t >= off) fm->logits_to_host(all.data() + (size_t) (j0 + t - off) * n_vocab, t);
+                }
+            else
                 for (int j0 = 0; j0 < (int) n_ctx - 1; j0 += im->n_ubatch()) {
                     const int n = std::min(im->n_ubatch(), (int) n_ctx - 1 - j0);
                     im->forward(in.data() + j0, n, true);
@@ -117,13 +138,15 @@ int main(int argc, char ** argv) {
         for (int j = 0; j < (int) n_ctx - 1; ++j) {
             const int tok = (j == 0 && add_bos) ? bos : tk[j];
             if (nm) lg = nm->decode(tok);
-            if (!pf) { if (qm) qm->decode(tok); else if (im) im->decode(tok); }
+            if (!pf) { if (fm) fm->decode(tok); else if (gm) gm->decode(tok); else if (qm) qm->decode(tok); else if (im) im->decode(tok); }
             if (j < first) continue;
             if (mm) {
                 memcpy(lg.data(), mlg.data() + (size_t) (j - first) * n_vocab, (size_t) n_vocab * 4);
                 for (int i = 0; i < n_vocab; ++i)
                     if (!std::isfinite(lg[i])) { fprintf(stderr, "g9-kld: muse chunk %d position %d: non-finite or unwritten logit at %d\n", ch, j, i); return 1; }
             } else if (pf) memcpy(lg.data(), all.data() + (size_t) (j - off) * n_vocab, (size_t) n_vocab * 4);
+            else if (fm) fm->logits_to_host(lg.data());
+            else if (gm) gm->logits_to_host(lg.data());
             else if (qm) qm->logits_to_host(lg.data());
             else if (im) im->logits_to_host(lg.data());
             if (nm && std::any_of(lg.begin(), lg.end(), [](float x) { return !std::isfinite(x); })) {
@@ -148,6 +171,7 @@ int main(int argc, char ** argv) {
                 if (i == 0 || lpb > pmax) { pmax = lpb; imax_b = i; }
                 if (lpb > -16.f) kld += expf(lpb) * (lpb - lg[i] + mx + lse);
             }
+            if (getenv("G9_KLD_SHOW") && kld > atof(getenv("G9_KLD_SHOW"))) printf("  pos %d kld %.4f top ours %d (%.3f) base %d (%.3f)\n", j, kld, imax, expf(lg[imax] - mx - lse), imax_b, expf(pmax));
             klds.push_back(kld);
             c_kld += kld; c_same += imax == imax_b;
             s_nll += nll; s_nll_base += nll_base;

@@ -15,6 +15,40 @@ sys.path.insert(0, HERE)
 import attach_fixtures as fx   # noqa: E402
 def chk(name, ok, info=""): print("%s A.harness.%s %s" % ("PASS" if ok else "FAIL", name, str(info)[:160].replace("\n", " | ")), flush=True)
 
+def approval_checks():
+    import io
+    from contextlib import redirect_stdout
+    from unittest.mock import Mock, patch
+
+    for label, rewrite, allow in (("long", False, False), ("rewritten", True, True)):
+        h = core.Harness({"url": "unused"})
+        tools.register(h)
+        command = "sample " + "word " * 90 + "end"
+        effective = command + "\nsecond line\x1b" if rewrite else command
+        if rewrite:
+            h.on("before_tool", lambda *_: {"args": {"command": effective}})
+        run = h.tools["run_command"]["fn"] = Mock(return_value="ok")
+        output, prompts = io.StringIO(), []
+
+        def answer(question):
+            prompts.append((output.getvalue(), run.call_count))
+            return allow
+
+        call = {"function": {"name": "run_command", "arguments": json.dumps({"command": command})}}
+        with redirect_stdout(output), patch.object(tools, "ask_yes", answer):
+            result = h.run_tool(call)
+        shown = len(prompts) == 1 and prompts[0][1] == 0 and json.dumps(effective) in prompts[0][0]
+        honored = (result == "ok" and run.call_count == 1 and run.call_args.kwargs == {"command": effective}
+                   if allow else result.startswith("denied:") and not run.called)
+        yield label, shown and honored
+
+
+approval = list(approval_checks())
+for label, ok in approval:
+    chk("approval." + label, ok)
+if sys.argv[1:] == ["--approval-only"]:
+    sys.exit(0 if all(ok for _, ok in approval) else 1)
+
 work = tempfile.mkdtemp()
 if os.environ.get("RH_CMD"): CMD = shlex.split(os.environ["RH_CMD"])
 else:
@@ -231,6 +265,9 @@ chk("edit-with-diff", "-beta comes second" in o and "+gamma comes second" in o a
 o, rc = run("-p", 'CALL:edit_file:{"path": "notes.md", "old": "gamma", "new": "delta"}')
 with open(os.path.join(proj, "notes.md")) as fh: body = fh.read()
 chk("edit-denied-in-p", "↳ denied" in o and "gamma" in body, o)
+o, rc = run("-p", 'CALL:run_command:{"command":"touch denial-canary.txt"}')
+chk("run-denied-in-p", "denied" in o and not os.path.lexists(os.path.join(proj,"denial-canary.txt")),o)
+
 o, rc = run(stdin="/greet Bob\n/help\n/quit\n")
 chk("prompt-file", "echo: Say hi to Bob twice" in o and "greet someone" in o and "/shout" in o, o[-300:])
 o, rc = run(stdin="first question\n/quit\n")

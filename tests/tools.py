@@ -170,8 +170,9 @@ for ti, task in enumerate(TASKS):
                     except Exception: a = {}
                     msgs.append({"role": "tool", "tool_call_id": "c%d_%d" % (turn, i), "content": run_tool(c[0], a)})
                 if p: break
+            else:  # Only exhausted by tool calls. A final answer on turn ten is valid.
+                probs.append("still calling after 10 turns")
             if ncall == 0 and not probs: probs.append("agent made no call at all")
-            if turns >= 10: probs.append("still calling after 10 turns")
             if not probs and not content.strip(): probs.append("ended with an empty reply")
             rec("loop", "task%d" % ti, temp, seed, think, False, probs, [], [["turns", str(turns)], ["calls", str(ncall)]], content, fin)
 json.dump(res, open(out, "w"), ensure_ascii=False)

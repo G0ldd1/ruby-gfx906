@@ -102,7 +102,10 @@ MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, con
     MtpHead h = resolve_file(model_path, f, c, arg);
     // Qwen3.8-27B (dense qwen35, 64 layers, n_embd 5120): gap 2 at depth >= 3. Measured on UD-IQ3_XXS, 5 prompts:
     // --mtp 3 with gap 2 beat every fixed depth on every prompt (+1.0 to +4.4 %), greedy text identical
-    if (!c.moe && !c.qwen4 && c.n_layer == 64 && c.n_embd == 5120) h.def_gap = 2.0f;
+    // --mtp auto there is depth 3 (with that gap), not 1: built-in head and the Q4_0 head file alike, one card, 150 W,
+    // greedy 256 tokens (scratch/27b1c/sweep-v2-*, 17 Dec): chat 50.0 -> 49.4, code 51.5 -> 59.6, edit 54.9 -> 68.5 tok/s
+    // against depth 1, same text. --mtp 1 keeps depth 1
+    if (!c.moe && !c.qwen4 && c.n_layer == 64 && c.n_embd == 5120) { h.def_gap = 2.0f; h.def_depth = 3; }
     // Qwen4: --mtp auto is depth 2 with spec_ctl.h's controller (depth 1 or 2 by acceptance, plus prompt lookup); measured
     // vs fixed depth 1 on 6 workloads (scratch/q4brink/spec s4): -0.3 % (chat with thinking) to +27 % (proofreading)
     if (c.qwen4) h.def_depth = 2;

@@ -271,9 +271,11 @@ common_peg_parser analyze_tools::build_func_parser(common_chat_peg_builder & p, 
         // Laguna (v4): the model may emit whitespace between the last </arg_value> and
         // </tool_call> even though the template renders them tight. Tolerate optional
         // leading space in the close lookahead so the tool call still closes.
-        auto close_peek = arguments.tolerate_intertag_whitespace
-                              ? p.peek(p.space() + p.literal(format.per_call_end))
-                              : p.peek(p.literal(format.per_call_end));
+        // g9: always. The tool-call grammar built from this parser lets space through before per_call_end
+        // (wrapped_call puts p.space() there), and with tool_choice required the model follows that grammar:
+        // Flint wrote "</arg_value>\n</tool_call>", which the strict peek turned into an unparsed reply.
+        (void) arguments.tolerate_intertag_whitespace;
+        auto close_peek = p.peek(p.space() + p.literal(format.per_call_end));
         func_parser = func_parser + p.tool_close(close_peek);
     } else {
         func_parser = func_parser + p.tool_close(p.space());  // force this to process tool closing callbacks in mapper

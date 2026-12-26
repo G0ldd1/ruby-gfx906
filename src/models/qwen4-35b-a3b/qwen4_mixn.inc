@@ -87,7 +87,7 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
         float pv[ks], pi[ks];
 #pragma unroll
         for (int q = 0; q < ks; ++q) pv[q] = q0[q * ps + tid];
-        const bool in = tid < Q4_HC;
+        const bool in = tid < Q4_HC && (NT != 2 || b == 0);
         if (in) {
 #pragma unroll
             for (int q = 0; q < ks; ++q) pi[q] = q0[q * ps + Q4_RK + tid];
@@ -96,7 +96,7 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
 #pragma unroll
         for (int q = 0; q < ks; ++q) a += pv[q];
         const float v = a * (1.0f / (float) Q4_HC);
-        q8_1_store_f(v / (1.0f + expf(-v)), yl8 + t * (Q4_RK / 32), tid);
+        q8_1_store_f(v / (1.0f + expf(-v)), (NT == 2 ? (block_q8_1 *)yg : yl8) + t * (Q4_RK / 32), tid);
         if (in) {
             float e = 0.0f;
 #pragma unroll
@@ -104,10 +104,20 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
             inj_new[t * Q4_HC + tid] = e * (1.0f / (float) Q4_HC);
         }
     };
-    if (b >= 60 - NT) lo(59 - b);
-    hcfn_bar();
-    if (!up) return;
-    for (int k = tid; k < NT * NY; k += 256) yg[k] = ((const int *) yl8)[k];
+    if constexpr (NT == 2) {
+        // The second grid barrier already published every down partial.
+        // Rebuild the two rank vectors in each consuming block's LDS,
+        // trading L2 reads for one grid barrier and the global Q8 staging.
+        // Only block zero writes the next layer's injection weights.
+        if (!up) return;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) lo(t);
+    } else {
+        if (b >= 60 - NT) lo(59 - b);
+        hcfn_bar();
+        if (!up) return;
+        for (int k = tid; k < NT * NY; k += 256) yg[k] = ((const int *) yl8)[k];
+    }
     float sc[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) sc[t] = scb[t * Q4_HC + wave];
