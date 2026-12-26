@@ -43,3 +43,4 @@ CLAUDE.local.md
 scripts/local.env
 kcheck/
 __pycache__/
+*.local
