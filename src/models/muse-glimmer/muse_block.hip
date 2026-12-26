@@ -1243,7 +1243,7 @@ static void b_validate(const MuseBlockCtx & bc) {
     if (!bc.c || !bc.w || !bc.gemm || !bc.st) throw std::runtime_error("muse-block: incomplete context (config, weights, gemm and stream are all required)");
     if (bc.layer < 0) throw std::runtime_error("muse-block: no layer selected");
     if (bc.T <= 0) throw std::runtime_error("muse-block: no tokens in this batch");
-    if (!bc.pos_host) throw std::runtime_error("muse-block: no absolute position vector; rotary cannot run without it (BL-34)");
+    if (!bc.pos_host) throw std::runtime_error("muse-block: no absolute position vector; rotary cannot run without it");
     if (bc.rope_mode != "consecutive-pairs" && bc.rope_mode != "halves")
         throw std::runtime_error(std::string(muse_blk_gap_rope_mode) + ": got " + bc.rope_mode);
     const MuseConfig & c = *bc.c;

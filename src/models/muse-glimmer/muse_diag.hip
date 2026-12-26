@@ -498,7 +498,7 @@ static HeadOut run_head(DiagReport & R, DiagStageReporter & rep, Gemm & gemm, We
         ho.note += ", finite values " + std::to_string(V) + " of " + std::to_string(V) +
                    ", non-finite 0; logit_scale " + std::to_string(c.logit_scale) + ", softcap " +
                    std::to_string(cap) + (cap != 0.0f ? " applied after scaling" : " not applied");
-        ho.note += "; this step's row was selected on the device (BL-117/S09 opt-in): top1 and the runner-up came"
+        ho.note += "; this step's row was selected on the device (opt-in greedy selector): top1 and the runner-up came"
                    " from one bounded scan of the final capped row, " + std::to_string(muse_sel_d2h_bytes()) +
                    " bytes read back instead of " + std::to_string(lbytes) + "; the device row is kept in full for"
                    " the scoring and diagnostic paths, which never take this route; row tables and the whole-run"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Craft one negative drafter/target for the BL-118.3 binding test: read a GGUF, change one thing, write a copy.
+"""Craft one negative drafter/target for the Muse DFlash sidecar binding tests: read a GGUF, change one thing, write a copy.
 The header's value-type field is int32 in the files this repo ships. Only the metadata (KV section and tensor
 table) is parsed and rewritten; the data section is streamed through, so a 12 GB target costs no more memory
 than a 1 GB drafter. Tensor offsets are relative to data_start, and emit re-pads the header, so KV edits stay

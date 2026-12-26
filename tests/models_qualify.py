@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BL-127.3 qualification gate: one named variant of one model family, trusted pins, fail-closed
+"""Model qualification gate: one named variant of one model family, trusted pins, fail-closed
 evidence.
 
 Decides whether ONE named quant variant of the Cascade-3-30B-A3B or NemoChonk-Nano-95B-A7B family
@@ -9,14 +9,14 @@ Every check prints PASS, FAIL or BLOCKED with a reason; BLOCKED never PASSes.
 
 Usage
 -----
-    python tests/bl127_models_qualify.py --family {cascade3,nemochonk} \
+    python tests/models_qualify.py --family {cascade3,nemochonk} \
         --check {identity,kld,perf,longctx,server,sidecar,all} \
         --variant <variant> --trusted-pin <TSV> [--manifest <TSV>] \
         [--sidecar-variant <variant>] \
         [--kld-obs <json>] [--perf-obs <json>] [--longctx-obs <json>] \
         [--server-obs <json>] [--sidecar-obs <json>]
 
-    python tests/bl127_models_qualify.py --scan-pin-inventory <dir> [--trusted-pin <TSV>]
+    python tests/models_qualify.py --scan-pin-inventory <dir> [--trusted-pin <TSV>]
 
 Paths are ordinary filesystem paths and may contain spaces; the working directory is irrelevant.
 Only the Python standard library is imported. Exit status is 0 only when every selected check
@@ -92,7 +92,6 @@ TOP1_FLOOR_DEFAULT = 0.90
 MIN_POSITIONS = 8
 MIN_POSITIONS_FULL = 255
 MIN_CTX_CEILING = 8192
-PENDING_VALUES = ("PENDING-BL50", "PENDING-SELECTOR-ADMISSION", "EXCLUDED-text-only")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -152,7 +151,7 @@ def load_tsv(path, what, allow_pending):
         if not nbytes.isdigit() or int(nbytes) <= 0:
             errs.append("line %d: bytes not positive int: %r" % (ln, nbytes))
             continue
-        ok_sha = bool(SHA_RE.match(sha)) or (allow_pending and sha in PENDING_VALUES)
+        ok_sha = bool(SHA_RE.match(sha)) or (allow_pending and (sha.startswith("PENDING-") or sha == "EXCLUDED-text-only"))
         if not ok_sha:
             errs.append("line %d: sha invalid (want 64-hex%s): %r"
                         % (ln, " or PENDING-*" if allow_pending else "", sha[:32]))
@@ -464,7 +463,7 @@ def _hash_and_size(path):
 
 
 def build_parser():
-    ap = argparse.ArgumentParser(description="BL-127.3 fail-closed qualification gate for Cascade-3 and NemoChonk (one admitted variant)")
+    ap = argparse.ArgumentParser(description="Fail-closed qualification gate for Cascade-3 and NemoChonk (one admitted variant)")
     ap.add_argument("--family", choices=FAMILIES, help="model family; selects KLD defaults and sidecar applicability")
     ap.add_argument("--check", default="all", choices=list(CHECKS) + ["all"])
     ap.add_argument("--variant", help="the variant being qualified; it must have a trusted-pin row")

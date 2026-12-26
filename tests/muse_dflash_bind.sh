@@ -1,5 +1,5 @@
 #!/bin/bash
-# BL-118.3 CPU tests for the Muse DFlash-2 sidecar binding: both real drafter pairs bind with the published
+# CPU tests for the Muse DFlash-2 sidecar binding: both real drafter pairs bind with the published
 # geometry and a weight charge an independent reader computes from the file and from ggml.h; a mislabelled or
 # edited file is refused with the reason. No GPU, no device access. Run from anywhere; paths absolute.
 set -u
@@ -14,7 +14,7 @@ META_DRAFTER=$MG/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 META_TARGET=$MG/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 MMPROJ=$MG/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf
 QWEN_DFLASH=$(ls "$M"/*/dflash-*[Qq]wen*.gguf "$M"/*[Qq]wen*/dflash-*.gguf 2>/dev/null | head -1)
-WORK=$(mktemp -d /tmp/bl118.XXXXXX)
+WORK=$(mktemp -d /tmp/muse-dflash-bind.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
 PASS=0 FAIL=0 SKIP=0
 
@@ -35,10 +35,10 @@ G() { # G <desc> <re> <text>
   else FAIL=$((FAIL + 1)); echo "FAIL: $1 (no /$2/ in the binding's output)"; fi
 }
 
-NE() { python3 "$ROOT/tests/bl118_neg_edit.py" "$@"; }
+NE() { python3 "$ROOT/tests/muse_dflash_neg_edit.py" "$@"; }
 
 for f in "$BIN" "$ISTA_DRAFTER" "$ISTA_TARGET" "$META_DRAFTER" "$META_TARGET" "$MMPROJ"; do
-  [[ -f $f ]] || { echo "BL-118.3: missing $f" >&2; exit 2; }
+  [[ -f $f ]] || { echo "Muse DFlash binding: missing $f" >&2; exit 2; }
 done
 
 T "ista pair binds" 0 'bound:' "$BIN" "$ISTA_DRAFTER" "$ISTA_TARGET"
@@ -147,5 +147,5 @@ else
   S "no Qwen dflash GGUF under $M"
 fi
 
-echo "BL-118.3 binding tests: $PASS passed, $FAIL failed, $SKIP skipped"
+echo "Muse DFlash binding tests: $PASS passed, $FAIL failed, $SKIP skipped"
 [[ $FAIL == 0 ]]

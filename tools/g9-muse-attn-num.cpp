@@ -323,7 +323,7 @@ static std::vector<double> make_block(int nkv) {
 
 // ============================ --cpu : validate the oracle itself =====================================
 static int run_cpu() {
-    printf("=== BL-118.2 CPU oracle validation (no GPU, no model) ===\n\n");
+    printf("=== Muse attention CPU oracle validation (no GPU, no model) ===\n\n");
 
     // --- 1. the window predicate, against hand-derived expectations ---------------------------------
     // Each expectation is derived from the rule qp - WIN < kp < qp + WIN applied to the row's own
@@ -551,7 +551,7 @@ static int run_cpu() {
 
 // ============================ default : real muse_feed / muse_attn ===================================
 static int run_gpu(const std::string & model) {
-    printf("=== BL-118.2 device parity: real muse_feed / muse_attn vs the double oracle ===\n\n");
+    printf("=== Muse attention device parity: real muse_feed / muse_attn vs the double oracle ===\n\n");
     printf("model: %s\n\n", model.c_str());
 
     g9::DflashMuse m(model, DflashMuse::NVOC);

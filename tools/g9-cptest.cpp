@@ -132,7 +132,7 @@ static std::string gate(const MuseConfig & c, int T, int steps, int cap) {
 
 int main() {
     const MuseConfig c = cfg();
-    printf("g9-cptest: BL-115 r8 bounded chunked-prefill decisions, host-only, exact\n");
+    printf("g9-cptest: bounded chunked-prefill decisions, host-only, exact\n");
     printf("fixture file shape: 39 windowed + 13 full, window 2048, kvd 256 -> 1024 B/row f16 K+V, vocab 65536,\n"
            "trained context 4096; staging admission 512 rows (the cap the route fixes; it never moves here).\n");
 
@@ -295,7 +295,7 @@ int main() {
                "    q=2047 -> sliding rows 0..2047 (2048);     q=2048 -> sliding rows 1..2048;\n"
                "    q=2049 -> sliding rows 2..2049;            q=2055 -> sliding rows 8..2055;\n"
                "    q=4095 -> sliding rows 2048..4095 (last legal row at the 4096 ceiling; full layers 0..4095).\n");
-        ok("W4 pins MUSE_SEQ_CAP_MAX == 524288 (BL-129.6 fused ceiling)",
+        ok("W4 pins MUSE_SEQ_CAP_MAX == 524288 (512K fused ceiling)",
                      MUSE_SEQ_CAP_MAX == 524288, std::to_string(MUSE_SEQ_CAP_MAX));
         {   const std::string m = gate(c, 4097, 1, 4096);
             ok("W5 a 4097-row SEQUENCE is refused by the production gate before any sizing (P3's 4097 case)",

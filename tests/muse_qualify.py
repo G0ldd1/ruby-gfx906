@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BL-127 qualification gate: one admitted pair, trusted receipts, fail-closed evidence.
+"""Muse qualification gate: one admitted pair, trusted receipts, fail-closed evidence.
 
 Decides whether ONE named target variant plus its drafter may be qualified, from evidence files
 handed in on the command line. It reads no live repository, model, base or service, and it writes
@@ -7,7 +7,7 @@ nothing. Every check prints PASS, FAIL or BLOCKED with a reason; BLOCKED never P
 
 Usage
 -----
-    python tests/bl127_qualify.py --check {identity,kld,decode,pp8192,inventory,results.csv,prefix,longctx,behavior,cliapi,rollback,all} \
+    python tests/muse_qualify.py --check {identity,kld,decode,pp8192,inventory,results.csv,prefix,longctx,behavior,cliapi,rollback,all} \
         --pair <variant> --draft <drafter-variant> \
         --manifest <TSV> --records <kld.records.json> --repo <repo root> \
         --trusted-pin <TSV> [--receipt <verification.json>] [--kld-obs <scores.json>] \
@@ -42,7 +42,7 @@ Inputs
     and draft digests, the metric, prompt_tokens, the elapsed field for its lane, power_w and the
     fresh/prefix state.
 --prefix-obs / --longctx-obs / --behavior-obs / --cliapi-obs / --rollback-obs
-     One JSON observation document per check (BL-127.2). Each must carry variant equal to
+     One JSON observation document per check. Each must carry variant equal to
      --pair, an explicit synthetic=false, and target_sha256 equal to the trusted-pin digest
      of --pair; behavior and rollback additionally require draft_sha256 equal to the
      trusted-pin digest of --draft. target_sha256 accepts the historical target_model_sha256
@@ -73,7 +73,7 @@ no release credit; the variant still needs the checks that remain BLOCKED.
 
 BLOCKED before grading, not FAIL
 --------------------------------
-prefix, longctx, behavior, cliapi and rollback grade --*-obs evidence files (BL-127.2). On
+prefix, longctx, behavior, cliapi and rollback grade --*-obs evidence files. On
 --check all, a check whose evidence file was not given reports BLOCKED with its BLOCKED_CHECKS
 reason: missing evidence blocks, it never silently passes, and a check given a missing, unreadable
 or defective file FAILs with the specific reason.
@@ -117,13 +117,13 @@ EXPECTED = {
                   "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91", "kld.records.json"),
     "META-DRAFT": ("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", 1883980192,
                    "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2", "tests/gguf_scan.py CORPUS_EXPECT (=approved.tsv)"),
-    "GSQ-DRAFT": ("dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf", 1645665280, None, "PENDING-BL50 (declared c3e5501f... unverified)"),
+    "GSQ-DRAFT": ("dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf", 1645665280, None, "PENDING-PIN (declared c3e5501f... unverified)"),
     "GSQ-RCO-IQ3_XXS": ("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf", 12627774976,
                         "744d7b43e7b256047920671588dc3e6ad6fb23b99f5cc68e512cfc856c620762",
                         "approved.tsv ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF rev 50d3ef7c (M176-R04)"),
-    "GSQ-RCO-IQ2_S": ("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf", 11805729024, None, "PENDING-BL50"),
-    "GSQ-RCO-IQ2_XS": ("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf", 10989277440, None, "PENDING-BL50"),
-    "GSQ-RCO-IQ3_S": ("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf", 13442362880, None, "PENDING-BL50"),
+    "GSQ-RCO-IQ2_S": ("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf", 11805729024, None, "PENDING-PIN"),
+    "GSQ-RCO-IQ2_XS": ("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf", 10989277440, None, "PENDING-PIN"),
+    "GSQ-RCO-IQ3_S": ("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf", 13442362880, None, "PENDING-PIN"),
 }
 EXCLUDED = {"mmproj-Muse-Glimmer-1.5-30B-BF16.gguf": 3852786720,
             "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf": 2055298080,
@@ -216,7 +216,7 @@ def load_tsv(path):
             if not nbytes.isdigit() or int(nbytes) <= 0:
                 errs.append("line %d: bytes not positive int: %r" % (ln, nbytes))
                 continue
-            if sha not in ("PENDING-BL50", "PENDING-SELECTOR-ADMISSION", "EXCLUDED-text-only") and not SHA_RE.match(sha):
+            if not (sha.startswith("PENDING-") or sha == "EXCLUDED-text-only" or SHA_RE.match(sha)):
                 errs.append("line %d: sha invalid (want 64-hex or PENDING-*): %r" % (ln, sha[:32]))
                 continue
             rows.append((variant, fn, int(nbytes), sha, ln))
@@ -354,9 +354,9 @@ def check_identity_single(rows, pair, draft, pins):
     if draft not in EXPECTED:
         return ("FAIL", "identity: unknown --draft %r" % (draft,))
     if EXPECTED[pair][2] is None:
-        return ("BLOCKED", "identity: pair %s PENDING-BL50; GSQ admission pending, no checks skipped" % pair)
+        return ("BLOCKED", "identity: pair %s PENDING-PIN; GSQ admission pending, no checks skipped" % pair)
     if EXPECTED[draft][2] is None:
-        return ("BLOCKED", "identity: draft %s PENDING-BL50; GSQ admission pending, no checks skipped" % draft)
+        return ("BLOCKED", "identity: draft %s PENDING-PIN; GSQ admission pending, no checks skipped" % draft)
     if rows is None:
         return ("FAIL", "identity: manifest unreadable")
     by_v = {r[0]: r for r in rows}
@@ -409,7 +409,7 @@ def check_kld_single(records, gate, receipt, kld_scores, pair, pins, g_err=(), r
     if rec is None:
         return ("BLOCKED", "kld: no record for %s (GSQ admission pending; no base transfer)" % row)
     if EXPECTED.get(pair, ("", 0, None))[2] is None:
-        return ("BLOCKED", "kld: pair %s PENDING-BL50 (no admitted expected sha); refused before identity comparison, no base transfer" % pair)
+        return ("BLOCKED", "kld: pair %s PENDING-PIN (no admitted expected sha); refused before identity comparison, no base transfer" % pair)
     g_row = gate.get(row) if gate else None
     g_base, bound = (g_row if (isinstance(g_row, tuple) and len(g_row) == 2) else (None, None))
     probs = []
@@ -495,7 +495,7 @@ def check_decode_single(obs, pair, draft, pins):
     if obs is None:
         return ("FAIL", "decode: observations unreadable")
     if EXPECTED.get(pair, ("", 0, None))[2] is None:
-        return ("BLOCKED", "decode: pair %s PENDING-BL50; no checks skipped" % pair)
+        return ("BLOCKED", "decode: pair %s PENDING-PIN; no checks skipped" % pair)
     if obs.get("synthetic") is True:
         return ("FAIL", "decode: refused: synthetic=true (synthetic rate arithmetic is not release evidence)")
     if obs.get("variant") != pair:
@@ -516,9 +516,9 @@ def check_decode_single(obs, pair, draft, pins):
         return ("FAIL", "decode: greedy agreement must be exactly 100.0, got %r" % (obs.get("greedy_agreement_pct"),))
     e_t, e_d = EXPECTED[pair][2], EXPECTED[draft][2]
     if e_t is None:
-        return ("BLOCKED", "decode: pair %s PENDING-BL50; no checks skipped" % pair)
+        return ("BLOCKED", "decode: pair %s PENDING-PIN; no checks skipped" % pair)
     if e_d is None:
-        return ("BLOCKED", "decode: draft %s PENDING-BL50; no checks skipped" % draft)
+        return ("BLOCKED", "decode: draft %s PENDING-PIN; no checks skipped" % draft)
     for k, want in (("target_model_sha256", e_t), ("draft_model_sha256", e_d)):
         v = obs.get(k)
         if not isinstance(v, str) or not SHA_RE.match(v):
@@ -542,7 +542,7 @@ def check_pp8192_single(obs, pair, pins):
     if obs is None:
         return ("FAIL", "pp8192: observations unreadable")
     if EXPECTED.get(pair, ("", 0, None))[2] is None:
-        return ("BLOCKED", "pp8192: pair %s PENDING-BL50; no checks skipped" % pair)
+        return ("BLOCKED", "pp8192: pair %s PENDING-PIN; no checks skipped" % pair)
     if obs.get("synthetic") is True:
         return ("FAIL", "pp8192: refused: synthetic=true (synthetic rate arithmetic is not release evidence)")
     if obs.get("variant") != pair:
@@ -607,17 +607,17 @@ def _digest(obs, modern, legacy):
 
 def _identity_blocked(pair, draft, pins, name, needs_draft):
     """BLOCKED before grading when an admitted digest is absent, mirroring the decode/pp8192
-    contract: a PENDING-BL50 variant, or a --pair/--draft with no admitted trusted-pin row, is
+    contract: a PENDING-PIN variant, or a --pair/--draft with no admitted trusted-pin row, is
     never graded and no comparison against the absent digest is attempted."""
     if EXPECTED.get(pair, ("", 0, None))[2] is None:
-        return ("BLOCKED", "%s: pair %s PENDING-BL50; GSQ admission pending, no checks skipped" % (name, pair))
+        return ("BLOCKED", "%s: pair %s PENDING-PIN; GSQ admission pending, no checks skipped" % (name, pair))
     if pins is None:
         return ("BLOCKED", "%s: pair %s has no admitted digest in the trusted pin (it did not load); refused before grading" % (name, pair))
     if pair not in pins:
         return ("BLOCKED", "%s: pair %s has no admitted digest in the trusted pin; refused before grading" % (name, pair))
     if needs_draft:
         if EXPECTED.get(draft, ("", 0, None))[2] is None:
-            return ("BLOCKED", "%s: draft %s PENDING-BL50; GSQ admission pending, no checks skipped" % (name, draft))
+            return ("BLOCKED", "%s: draft %s PENDING-PIN; GSQ admission pending, no checks skipped" % (name, draft))
         if draft not in pins:
             return ("BLOCKED", "%s: draft %s has no admitted digest in the trusted pin; refused before grading" % (name, draft))
     return None
@@ -655,7 +655,7 @@ def _identity_graded(obs, pair, draft, pins, name, needs_draft):
 
 
 def _obs_preflight(obs, pair, draft, pins, name, needs_draft):
-    """Shared opening for the five BL-127.2 checks: unreadable evidence FAILs, a missing admitted
+    """Shared opening for the observation checks: unreadable evidence FAILs, a missing admitted
     digest BLOCKs, and the document must name this pair, carry an explicit synthetic=false, and
     bind the pinned digests. Returns a (verdict, reason) tuple to return, or None to grade on."""
     if obs is None:
@@ -980,9 +980,9 @@ def check_results_single(rows, obs, pair, draft, pins, r_err=(), o_err=(), p_err
     if draft in ROW_FOR:
         return ("FAIL", "results: --draft %r is not a drafter role (targets are not drafts)" % (draft,))
     if EXPECTED[pair][2] is None:
-        return ("BLOCKED", "results: pair %s PENDING-BL50 (no admitted expected sha); refused before row grading" % pair)
+        return ("BLOCKED", "results: pair %s PENDING-PIN (no admitted expected sha); refused before row grading" % pair)
     if EXPECTED[draft][2] is None:
-        return ("BLOCKED", "results: draft %s PENDING-BL50 (no admitted expected sha); refused before row grading" % draft)
+        return ("BLOCKED", "results: draft %s PENDING-PIN (no admitted expected sha); refused before row grading" % draft)
     # The trusted pin is required, not optional. load_pin returns None for a missing, unreadable,
     # malformed or duplicate pin file, and grading rows against EXPECTED alone would then pass on
     # evidence nobody pinned. Name the loader's own reason so the failure is actionable.
@@ -1144,7 +1144,7 @@ def check_results_single(rows, obs, pair, draft, pins, r_err=(), o_err=(), p_err
 
 
 def main():
-    ap = argparse.ArgumentParser(description="BL-127 isolated qual harness v4 (single admitted pair)")
+    ap = argparse.ArgumentParser(description="Muse qualification gate (single admitted pair)")
     ap.add_argument("--check", default="all", choices=["identity", "kld", "decode", "pp8192", "inventory", "all", "prefix", "longctx", "behavior", "cliapi", "rollback", "results.csv"])
     ap.add_argument("--pair", required=True)
     ap.add_argument("--draft", required=True)

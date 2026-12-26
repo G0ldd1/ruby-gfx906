@@ -405,13 +405,13 @@ int main() {
     const int NL = (int) swa.size();
     const long long Q8_ROW = KVD + (KVD / 32) * 2, F16_ROW = (long long) KVD * 2;
     const MuseKvPlanes QQ{MuseKvKind::q8_0, MuseKvKind::q8_0}, FQ{MuseKvKind::f16, MuseKvKind::q8_0};
-    printf("g9-kvq8test: BL-116 quantized KV runtime, geometry ring %d admit %d bound %d kvd %d (q8_0 row %lld B, "
+    printf("g9-kvq8test: quantized KV runtime, geometry ring %d admit %d bound %d kvd %d (q8_0 row %lld B, "
            "f16 row %lld B)\n", WA, ADMIT, SEQ, KVD, Q8_ROW, F16_ROW);
 
     // ---- S: the selection surface ----------------------------------------------------------------------------
     {   // S1: unset is f16/f16 and nothing about it is quantized - the state every accepted route runs in.
         const MuseKvPlanes d;
-        ok("S1 an unset selection is f16/f16, reports no quantized plane, and names itself f16 (every BL-115 route is "
+        ok("S1 an unset selection is f16/f16, reports no quantized plane, and names itself f16 (every existing f16 route is "
            "this state)",
            d.k == MuseKvKind::f16 && d.v == MuseKvKind::f16 && !d.quantized() &&
                std::strcmp(muse_kv_kind_name(d.k), "f16") == 0, "it reports a quantized plane");
@@ -590,7 +590,7 @@ int main() {
                q8.staging_b == ws * r8 + ws * r8,
            "retained_k=" + std::to_string(q8.retained_k_b) + " want " + std::to_string(ret_q8) +
            " staging=" + std::to_string(q8.staging_b));
-        ok("B2b the SAME geometry with both planes f16 lands on the accepted BL-115 figures: 512 B/row, retained K + V, "
+        ok("B2b the SAME geometry with both planes f16 lands on the accepted f16 figures: 512 B/row, retained K + V, "
            "one shared staging charge of 2 x ws x kvd x 2 - the accepted totals survive the per-plane split",
            f16.k_row_bytes == r16 && f16.retained_k_b == ret_f16 && f16.retained_b == 2 * ret_f16 &&
                f16.staging_b == 2 * ws * kvd * 2 && f16.retained_b > q8.retained_b,
