@@ -65,7 +65,7 @@ const int MUSE_BLOCKS_FULL = 52;
 // whether that fits the card is answered by muse_check_room inside MuseModel::run and muse_diagnostic BEFORE
 // anything is allocated. Two steps of the pinned file's own 2048 window: a bounded extension, not a leap to some
 // other model's 32K or 512K.
-const int MUSE_SEQ_CAP_MAX = 4096;
+const int MUSE_SEQ_CAP_MAX = 8192;
 
 struct MuseConfig;   // config.h: the free ceiling helper below reads its trained-context field; no include here (pimpl header)
 struct DevBuf;       // core/device.h: the batch residual selector below takes it by reference; no include here

@@ -382,7 +382,7 @@ static long long first_diff(const std::vector<uint8_t> & a, const std::vector<ui
 
 static MuseConfig file_cfg() {   // the accepted g9-cptest file shape: 39 windowed + 13 full, window 2048, kvd 256
     MuseConfig c;
-    c.n_layer = 52; c.n_embd = 4096; c.n_ff = 12288; c.n_vocab = 65536; c.n_ctx_train = 4096;
+    c.n_layer = 52; c.n_embd = 4096; c.n_ff = 12288; c.n_vocab = 65536; c.n_ctx_train = 8192;
     c.n_head = 32; c.n_head_kv = 2; c.head_dim = 128;
     c.is_swa.assign(52, false);
     for (int l = 0; l < 52; l += 4)
@@ -766,9 +766,9 @@ int main() {
             const std::string m1 = gate(c, MUSE_SEQ_CAP_MAX, 1, MUSE_SEQ_CAP_MAX);        // 4097 keys
             const std::string m2 = gate(c, MUSE_SEQ_CAP_MAX + 1, 1, MUSE_SEQ_CAP_MAX);    // a 4097-row sequence
             const std::string m3 = gate(c, MUSE_SEQ_CAP_MAX - 1, 1, MUSE_SEQ_CAP_MAX);    // exactly at the bound
-            ok("B2f the 4096 ceiling is pinned, one past it still refuses before the KV is sized, a sequence exactly "
+            ok("B2f the 8192 ceiling is pinned, one past it still refuses before the KV is sized, a sequence exactly "
                "at it is admitted, and the gate has no plane parameter for a selection to widen",
-               MUSE_SEQ_CAP_MAX == 4096 && named(m1, muse_blk_gap_window) &&
+               MUSE_SEQ_CAP_MAX == 8192 && named(m1, muse_blk_gap_window) &&
                    named(m2, "before the KV is sized") && m3.empty(),
                "gate(4097 keys)=" + m1 + " | gate(4097 rows)=" + m2 + " | gate(4096 keys)=" + m3);
         }
