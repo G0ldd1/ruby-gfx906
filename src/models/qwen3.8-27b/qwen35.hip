@@ -3835,7 +3835,7 @@ Qwen35::~Qwen35() {
         if (mpin_[g]) (void) hipHostFree(mpin_[g]);
         if (mpev_[g]) (void) hipEventDestroy(mpev_[g]);
     }
-    for (int g = 0; g < 2; ++g) {
+    for (int g = 0; g < GMAX; ++g) {
         if (gtk_[g]) (void) hipHostFree(gtk_[g]);
         if (gin_[g]) (void) hipHostFree(gin_[g]);
         if (gev_[g]) (void) hipEventDestroy(gev_[g]);
@@ -5966,7 +5966,7 @@ const float * Qwen35::up_rows(const float * rows, int n) {
 
 void Qwen35::decode_batch_begin(int g, const int * slots, const int32_t * toks, int B, int K) {
     if (ts_) throw std::runtime_error("qwen35: decode_batch_begin with tensor split");
-    if (g < 0 || g > 1 || B < 1 || B > BMAX || K < 1 || K > 64 || B * K > 512) throw std::runtime_error("qwen35: decode_batch_begin arguments");
+    if (g < 0 || g >= GMAX || B < 1 || B > BMAX || K < 1 || K > 64 || B * K > 512) throw std::runtime_error("qwen35: decode_batch_begin arguments");
     if (!gev_[g]) {   // on the home card (current between calls)
         glog_[g].alloc((size_t) BMAX * c_.n_vocab * 4);
         G9_CK(hipHostMalloc((void **) &gtk_[g], 1024 * 4, hipHostMallocDefault));
@@ -5992,7 +5992,7 @@ void Qwen35::decode_batch_begin(int g, const int * slots, const int32_t * toks, 
 }
 
 const float * Qwen35::decode_batch_end(int g, int32_t * ids, float * vals) {
-    if (g < 0 || g > 1 || !gB_[g]) throw std::runtime_error("qwen35: decode_batch_end without a begin");
+    if (g < 0 || g >= GMAX || !gB_[g]) throw std::runtime_error("qwen35: decode_batch_end without a begin");
     G9_CK(hipEventSynchronize(gev_[g]));
     wait_check();
     memcpy(vals, gtk_[g], (size_t) gB_[g] * gK_[g] * 4); memcpy(ids, gtk_[g] + 512, (size_t) gB_[g] * gK_[g] * 4);

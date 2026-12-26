@@ -58,15 +58,28 @@ docker run ... -e G9_SPLIT=2,1,0:14,27 ...      # or say where: layers 0-13 on c
   those the ones with the most even weights. The log names them (`fit: layer split: cuts 14,27 chosen`).
 - The state crosses once at each cut, through host memory as with two cards. Each cut has its own buffer, so the chunks
   of a long prompt can be on different cards at the same time.
+- With several requests at once there are as many groups of requests in flight as there are cards (two cards: two, as
+  before). `G9_SPLIT_PIPE=0` turns that off.
 - What a two-card layer split refuses, three and four cards refuse too (the DFlash2 drafter, `--cards`, the other splits).
 - Chats that write at the same time do not draft with MTP in flight: that is for two cards, and three and four take the
   rounds of `G9_PIPE_MTP=0`. One Qwen4 chat that writes with MTP starts early as with two cards: the first card starts on
   the next drafts while the others still check the last ones (`G9_PNXT_A=0`: off).
 - `ruby` (its planner, `ruby serve`, `ruby run`) sets up two cards only; for three or four, start the container or
   g9-server with `G9_SPLIT` yourself.
-- **Not measured yet.** Three and four cards have not been run on real cards at the time of writing: no speeds, and the
-  byte-for-byte equality with one card that the release gate checks for two cards has not been checked for more. Each
-  extra cut adds one more trip through host memory for every token; what that costs a single chat is not measured.
+
+Measured on four MI50 32 GB, 2027-01-01, same session, 225 W power cap, no peer-to-peer copies. Qwen4-35B-A3B UD-Q4_K_XL, 120 s
+idle before each configuration, one warm-up, then two runs (both shown where they differ):
+
+| | One card | Two cards | Three cards | Four cards |
+|---|---|---|---|---|
+| Reading, pp512 | 2,598 / 2,609 tok/s | 2,573 / 2,568 | 2,512 / 2,529 | 2,481 / 2,493 |
+| Reading, pp8192 | 2,546 / 2,545 tok/s | 4,105 / 4,113 | 4,746 / 4,745 | 5,141 / 5,140 |
+| Writing, one chat, MTP | 163 / 162 tok/s | 149 / 148 | 149 / 150 | 144 / 148 |
+| 32 requests from 8 clients, `--slots 8`, MTP | 31 s | 30 s | 26 s | 24 s |
+| First 351-token prompt of a fresh process | 1.4 s | 2.3 to 2.6 s | 2.9 to 3.2 s | 3.7 to 4.0 s |
+
+Greedy replies, `--check-n` and the server's replies (alone and eight at once) were identical to one card on all of them. So
+three and four cards are for a model or context that does not fit two, and for long prompts; one chat does not write faster.
 
 Measured on two MI50 32 GB, 2026-12-09, same session, cool cards, current power cap. Qwen4-35B-A3B UD-Q4_K_XL:
 

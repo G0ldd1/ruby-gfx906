@@ -87,11 +87,12 @@ public:
     // slots[b]. Per column the arithmetic is decode()'s (the multi-column matvecs are bit-identical per column).
     static constexpr int BMAX = 8;
     const float * decode_batch(const int * slots, const int32_t * toks, int B);
-    // two groups of slots in flight (layer split: the far card runs one group's next step while the home card finishes
-    // the other's). begin queues group g's step (g 0 / 1; B 1..BMAX slots, decode() for B = 1, else decode_batch()) and
+    // groups of slots in flight (layer split: the far card runs one group's next step while the home card finishes
+    // the other's; as many groups as cards, split_cards()). begin queues group g's step (g 0 .. GMAX - 1; B 1..BMAX slots, decode() for B = 1, else decode_batch()) and
     // its top K (1..64, B K <= 512) into g's own logits and host buffers; end waits for it: ids / vals [B][K], returns
     // its logits rows (valid until g's next begin). The same arithmetic as decode_batch() a column. Nothing else may run
-    // on the model between a begin and its end except the other group's begin / end.
+    // on the model between a begin and its end except the other groups' begin / end.
+    static constexpr int GMAX = 4;
     void decode_batch_begin(int g, const int * slots, const int32_t * toks, int B, int K);
     const float * decode_batch_end(int g, int32_t * ids, float * vals);
     // one decode step; token >= 0 looks up the embedding, else embd (n_embd floats, host) is the input row.
@@ -105,6 +106,7 @@ public:
     // layer split (G9_SPLIT=far,home:K): layers [0, K) on card far, the rest and the head on card home; 0: one card.
     // Three and four cards (G9_SPLIT=a,b,c[,d]:K1,K2[,K3]): the first cut
     int split() const { return split_; }
+    int split_cards() const { return split_ ? nst_ : 0; }   // the cards of the layer split (0: none)
     // two-card tensor split (G9_TSPLIT=a,b; tsplit.inc): this object is card a's half and drives card b's. 0 / 1 rank
     bool tsplit() const { return ts_ != nullptr; }
     bool rsplit() const { return rs_; }
@@ -359,10 +361,10 @@ private:
     DevBuf xn_, q8_, t_, qkv_, z_, beta_, alpha_, co_, g_, b_, go_, gn_, qg_, kk_, vv_, q_, gate_, ao_, fg_, fu_, fh_, logits_, scores_;
     std::vector<float> hrow_;
     // decode_batch_begin / _end: per group its logits rows, pinned top-K (512 values, 512 ids) and input rows, its event
-    DevBuf glog_[2], gh_[2];               // gh_: its MTP h rows
-    float * gtk_[2] = {nullptr, nullptr}, * gin_[2] = {nullptr, nullptr};
-    hipEvent_t gev_[2] = {nullptr, nullptr};
-    int gB_[2] = {0, 0}, gK_[2] = {0, 0}, gq_ = -1;   // gq_: the group being queued (its input rows go through gin_)
+    DevBuf glog_[GMAX], gh_[GMAX];         // gh_: its MTP h rows
+    float * gtk_[GMAX] = {}, * gin_[GMAX] = {};
+    hipEvent_t gev_[GMAX] = {};
+    int gB_[GMAX] = {}, gK_[GMAX] = {}, gq_ = -1;   // gq_: the group being queued (its input rows go through gin_)
     const float * up_rows(const float * rows, int n);   // rows for an upload: gin_[gq_] (pinned) while a group is queued
     void topk_enqueue(const float * src, int64_t stride, int nrows, int K, float * host, int nv = 0);
     // the MTP head's input rows (host) into mtpe_: more than NMAX (a prefill chunk's pairs) through a ring of pinned buffers
