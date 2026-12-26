@@ -146,7 +146,9 @@ class Build:
                "--group-add", "video", "--group-add", str(Path("/dev/kfd").stat().st_gid), "--security-opt", "seccomp=unconfined",
                "--ulimit", "core=0", "--user", "%d:%d" % (os.getuid(), os.getgid()), "-e", "HOME=/tmp",
                "-v", "%s:%s:ro" % (LLMS, LLMS), "-v", "%s:%s" % (out, out), "-w", str(self.tree)]
-        for m in [*mounts, *{x.parent: 0 for x in args if isinstance(x, Path) and x.is_relative_to("/mnt")}]:      # a model outside LLMS
+        # An adapter directory can be both explicit and inferred from a GGUF argument.
+        inferred = [x.parent for x in args if isinstance(x, Path) and x.is_relative_to("/mnt")]
+        for m in dict.fromkeys([*map(Path, mounts), *inferred]):
             cmd += ["--mount", "type=bind,source=%s,target=%s,readonly" % (m, m)]
         for k, v in env.items():
             cmd += ["-e", "%s=%s" % (k, v)]
