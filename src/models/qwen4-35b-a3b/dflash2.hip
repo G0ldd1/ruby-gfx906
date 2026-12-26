@@ -250,6 +250,111 @@ __global__ void __launch_bounds__(128) k_df_merge(const float * __restrict__ par
     q8_lane(o / l, q + (size_t) row * (NH * HD / 32), h * HD + d);
 }
 
+// ---- the Muse attention component kernels (Review 167 DRAFT-6). Nothing here shares code or buffer with the
+// Qwen kernels above - those keep their own geometry untouched. Determinism is a requirement, not a nicety: each
+// warp walks its keys in one fixed ascending order (history rows, then block rows) and the online-softmax
+// reduction is fixed-order, so a given input gives a bit-identical output run to run.
+__global__ void __launch_bounds__(32) k_dm_feed(float * __restrict__ ring, const float * __restrict__ kv, int row) {
+    // grid (NL*NKV*2): one position's K/V rows into ring row (pos % WIN); one warp per ring row
+    const int g = blockIdx.x, lane = threadIdx.x;                                    // g = (layer*NKV + kv)*2 + (V?1:0)
+    const size_t dst = (size_t) g * DflashMuse::WIN * DflashMuse::HD + (size_t) row * DflashMuse::HD;
+    reinterpret_cast<float4 *>(ring + dst)[lane] =
+        reinterpret_cast<const float4 *>(kv + (size_t) g * DflashMuse::HD)[lane];     // HD / 4 = 32 lanes of float4
+}
+
+__global__ void __launch_bounds__(32) k_dm_attn(const float * __restrict__ q, const float * __restrict__ kb,
+                                                const float * __restrict__ vb, const float * __restrict__ ring,
+                                                float * __restrict__ out, int lo, int hi, int pos, int layer) {
+    // grid (T*NH): one warp per (block row r, query head h); the KV head is the GQA group's
+    const int r = blockIdx.x / DflashMuse::NH, h = blockIdx.x % DflashMuse::NH, lane = threadIdx.x;
+    const int kv = h / (DflashMuse::NH / DflashMuse::NKV), qp = pos + r;              // this row's ABSOLUTE position
+    const float4 q4 = reinterpret_cast<const float4 *>(q + ((size_t) r * DflashMuse::NH + h) * DflashMuse::HD)[lane];
+    const float * K = ring + ((size_t) layer * DflashMuse::NKV + kv) * 2 * DflashMuse::WIN * DflashMuse::HD;
+    const float * Vr = K + DflashMuse::WIN * DflashMuse::HD;
+    float m = -INFINITY, l = 0.0f, o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    const int nh = hi - lo;
+    // The window's two edges, computed WIDE: they are the only arithmetic in this kernel that could reach the top of the
+    // int range, so keeping them 64-bit means the strict test cannot wrap whatever the caller passes (Review 168
+    // DRAFT-8.3). The entries also bound pos by DflashMuse::MAX_POS, so qp itself stays well inside an int.
+    const long long lo_e = (long long) qp - DflashMuse::WIN, hi_e = (long long) qp + DflashMuse::WIN;
+    for (int i = 0; i < nh + DflashMuse::T; ++i) {                                    // history rows first, then the block
+        const bool hist = i < nh;
+        const int kp = hist ? lo + i : pos + (i - nh);                                // the key's absolute position
+        if (!(lo_e < kp && kp < hi_e)) continue;                                       // STRICT per-query window
+        const float4 k4 = hist ? reinterpret_cast<const float4 *>(K + (size_t) (kp % DflashMuse::WIN) * DflashMuse::HD)[lane]
+                               : reinterpret_cast<const float4 *>(kb + ((size_t) (i - nh) * DflashMuse::NKV + kv) * DflashMuse::HD)[lane];
+        float s = q4.x * k4.x + q4.y * k4.y + q4.z * k4.z + q4.w * k4.w;              // no scale factor: the full pass applies its own
+        // The butterfly and the broadcast run in an EXPLICIT 32-lane subgroup (Review 168 DRAFT-8.2). On a wave64 part
+        // (gfx900 / gfx906) warpSize is 64, so the DEFAULT width of these intrinsics would span this block's 32 lanes
+        // plus the wave's 32 inactive ones - a CUDA-shaped assumption, not a HIP guarantee. Width 32 pins the subgroup
+        // to lanes 0..31, which is exactly this kernel's 32-thread block, on wave32 and wave64 alike.
+        for (int b2 = 16; b2; b2 >>= 1) s += __shfl_xor(s, b2, 32);   // fixed-order butterfly
+        s = __shfl(s, 0, 32);                                         // the score is warp-uniform
+        const float4 v4 = hist ? reinterpret_cast<const float4 *>(Vr + (size_t) (kp % DflashMuse::WIN) * DflashMuse::HD)[lane]
+                               : reinterpret_cast<const float4 *>(vb + ((size_t) (i - nh) * DflashMuse::NKV + kv) * DflashMuse::HD)[lane];
+        const float mn = fmaxf(m, s), a = expf(m - mn), w = expf(s - mn);             // online softmax over visible keys only
+        l = l * a + w; o0 = o0 * a + w * v4.x; o1 = o1 * a + w * v4.y; o2 = o2 * a + w * v4.z; o3 = o3 * a + w * v4.w;
+        m = mn;
+    }                                                                                 // >= T keys always visible (|r - i| <= 15 < WIN): l >= 1
+    reinterpret_cast<float4 *>(out + ((size_t) r * DflashMuse::NH + h) * DflashMuse::HD)[lane] =
+        make_float4(o0 / l, o1 / l, o2 / l, o3 / l);
+}
+
+// ---- the Muse entries' validation, in ONE place, used by every entry before any byte moves (Review 168 DRAFT-8.3) ----
+// NOTE on names: the aliases at the top of this file are DFlash2's - the Qwen drafter's geometry, T 8, NH 16, NKV 2.
+// The Muse component is T 16, NH 32, NKV 8, so every size in the muse_* entries below and in the k_dm_* kernels above
+// is spelled DflashMuse::. A bare alias there silently sizes a buffer or a grid to the Qwen drafter instead.
+constexpr int MAX_POS = DflashMuse::MAX_POS;
+
+[[noreturn]] static void refuse(const std::string & why) { throw std::runtime_error("dflash-muse: " + why); }
+
+// pos is an absolute position from the caller. Checked here, once, rather than at each site that uses it: k_dm_attn
+// computes pos + (T - 1) and that + WIN in a signed int, so one bound covers all three additions.
+static void dm_check_pos(const char * act, int pos) {
+    if (pos < 0) refuse(std::string(act) + " position " + std::to_string(pos) + " is negative");
+    if (pos > MAX_POS)
+        refuse(std::string(act) + " position " + std::to_string(pos) + " is above " + std::to_string(MAX_POS) +
+               ", the largest anchor whose block row and window edges stay inside a signed int");
+}
+
+// The slot-level rules both entries share: the claim must be ordered, inside the high-water mark, and not the residue
+// of a failed device write. Each refusal says WHICH rule it hit, so a caller can tell them apart by the message.
+static void dm_check_slot(const char * act, const MuseState & s) {
+    if (!s.ring.p) refuse(std::string(act) + " on a slot whose ring is not allocated (call muse_reset)");
+    if (s.poisoned)
+        refuse("the slot is poisoned: a device write failed part way through it, so its ring bytes cannot be trusted - muse_reset before feeding or drafting again");
+    // D9.1 (Review R10 review 3, F1): ring_busy is checked HERE, on the slot, and not only through the engine's
+    // staging_busy_. The two are not interchangeable. staging_busy_ belongs to ONE engine, so it says nothing about
+    // a slot that arrives from somewhere else: hand a busy slot to a second DflashMuse and that engine's flag is
+    // clear, its staging check would pass, and it would write a ring a first engine's kernel may still be reading or
+    // writing. ring_busy travels WITH the slot, so every engine that is handed it reaches the same refusal. The only
+    // way past this is a muse_reset whose drain SUCCEEDED, which is what proves the access complete.
+    if (s.ring_busy)
+        refuse(std::string(act) + " refused: a device access to this slot's ring was never proven complete, so a kernel may still be reading or writing it - muse_reset drains the device and clears this only after that drain succeeds");
+    if (s.lo > s.hi || s.hi > s.cap)
+        refuse("the slot's state lo " + std::to_string(s.lo) + " hi " + std::to_string(s.hi) + " cap " + std::to_string(s.cap) +
+               " is not consistent: lo <= hi <= cap is required");
+}
+
+// D9.1: hipGetLastError() CLEARS whatever the calling thread had pending, so an entry that launches first and
+// checks afterwards collects an error from EARLIER work and reports it as its own launch failure - a wrong cause,
+// and it can mask this entry's real one. Draining at the door is what makes the attribution correct: an error
+// found here belongs to whatever ran before this call. Nothing has been issued yet, so this is a PROVEN pre-issue
+// rejection - no ring byte, no counter and no staging buffer has changed, and a retry is legitimate.
+static void dm_refuse_prior_error(const char * act, DflashMuse::FaultHook hook) {
+    const hipError_t prior = hipGetLastError();
+    // The seam stands in for a pending error. A real one cannot be provoked deterministically from a test: the
+    // call that would raise it and the guard that observes it are separated by other HIP calls, and
+    // hipGetLastError() CLEARS the state, so an induction proves the induction rather than the guard.
+    const bool injected = hook != nullptr && hook("prior.error") != 0;
+    if (prior == hipSuccess && !injected) return;
+    const std::string cause = prior != hipSuccess
+        ? std::string(hipGetErrorString(prior))
+        : std::string("an error the test seam reported as pending from earlier work");
+    refuse(std::string(act) + " refused before issuing anything: a device error was already pending from earlier work (" +
+           cause + "). This entry launched nothing and changed no state, so the cause is the earlier work");
+}
+
 } // namespace
 
 static std::string B(int l, const char * s) { return "blk." + std::to_string(l) + "." + s; }
@@ -424,6 +529,329 @@ void DFlash2::walk(int z, int32_t last, const int32_t * ids, const float * vals,
         out[r] = last = ids[r * TOP + b];
         conf[r] = 1.0f / tot;
     }
+}
+
+// ----------------------------------------------------------------------------------------- Muse drafter (Review 165 SEL-1)
+//
+// Facts read from the approved file itself (1,883,980,192 bytes, gguf v3, 81 tensors; the tensor table dump lives in
+// the working tree as muse-tensor-inventory.txt): 36 Q4_K matrices (fc.weight plus 7 per layer: q, k, v, output,
+// gate, up, down), 13 BF16 (selector_hidden, the two selector tables, and attn / ffn conv projections 6656 x 1664 =
+// 2 convs x kernel 2 x 416 groups each), 32 F32 (norms: attn, ffn, q, k per layer, plus enc.output_norm - the fc's
+// hidden norm - and output_norm, the block's final norm; and 10 conv bases, 6656 x 2 x 2). Metadata: block_size 16,
+// embedding 6656, FFN 19968, NH 32, NKV 8, key_length 128, sliding_window 2048, causal 0, conv kernel 2 / group 16,
+// selector rank 256 / top-k 16, rope 500000, eps 1e-5, target_layers [2, 14, 26, 38, 50] (order kept), mask token
+// 201818. Every check below compares the file against this - a file that is merely Muse-shaped refuses, and so does
+// any tensor this branch did not classify by name, type, extents and row bytes.
+DflashMuse::DflashMuse(const std::string & path, int n_vocab) : nv_(n_vocab) {
+    GGUFFile f;
+    f.open(path);
+    auto need = [&](bool ok_, const char * what) { if (!ok_) throw std::runtime_error("dflash-muse: " + path + ": " + what); };
+    need(n_vocab == NVOC, "the approved drafter's vocabulary is not 202048");
+    need(f.arch() == "dflash" && f.find("selector_hidden.weight") && f.find(B(0, "attn_conv_proj.weight")), "not a DFlash2 drafter");
+    need(f.get_int(".block_size") == T && f.get_int(".embedding_length") == E && f.get_int(".feed_forward_length") == F &&
+         f.get_int(".attention.head_count") == NH && f.get_int(".attention.head_count_kv") == NKV && f.get_int(".block_count") == NL &&
+         f.get_int(".attention.key_length") == HD && f.get_int(".attention.sliding_window") == WIN &&
+         f.get_int(".selector_rank") == RK && f.get_int(".selector_top_k") == TOP && f.get_int(".conv_kernel_size") == 2 &&
+         f.get_int(".conv_group_size") == GRP, "shapes other than the Muse Glimmer drafter's (T 16, E 6656, F 19968, NH 32, NKV 8, rank 256, top-16, window 2048)");
+    need(f.get_int(".attention.causal", -1) == 0, "a Muse drafter's block rows see each other (.attention.causal is 0)");
+    // Review 165 SEL-1.2: the metadata the loader commits to is verified against the approved file, not assumed -
+    // the five taps IN ORDER, the mask id, eps, the rope base; the selector table dimensions are the two chk
+    // lines below (rank x vocabulary, pinned by nv_ == NVOC at the door) and the 81-tensor count its own set test.
+    const auto tl = f.get_int_arr(".target_layers");
+    need(tl.size() == NTAP && (int) tl[0] == 2 && (int) tl[1] == 14 && (int) tl[2] == 26 && (int) tl[3] == 38 &&
+         (int) tl[4] == 50, "the five target layers, in the approved order 2 14 26 38 50");
+    for (int i = 0; i < NTAP; ++i) tap_[i] = (int) tl[i];   // the verified values themselves, so the run's own line reports what the file carries
+    mask_ = (int) f.get_int("tokenizer.ggml.mask_token_id");
+    need(mask_ == 201818, "the approved file's mask token id is not 201818");
+    eps_ = (float) f.get_f(".attention.layer_norm_rms_epsilon");
+    base_ = (float) f.get_f(".rope.freq_base");
+    need(eps_ == 1e-5f, "the approved file's RMS epsilon is not 1e-5");
+    need(base_ == 500000.0f, "the approved file's rope frequency base is not 500000");
+    // Every tensor classified exactly: name, type, both extents and the byte total against ggml_row_size of the
+    // loaded type (so a Q4_K row count that is not a whole number of 256-row superblocks cannot slip past).
+    std::vector<std::string> seen;
+    auto chk = [&](const std::string & n, ggml_type ty, int64_t e0, int64_t rows) {
+        const TensorInfo & t = f.at(n);
+        if (!(t.type == ty && t.ne[0] == e0 && t.ne[1] == rows && t.nbytes == ggml_row_size(ty, e0) * (size_t) rows))
+            throw std::runtime_error("dflash-muse: " + path + ": " + n + ": the file says type " + std::to_string((int) t.type) +
+                                     " ne [" + std::to_string(t.ne[0]) + ", " + std::to_string(t.ne[1]) + "] nbytes " + std::to_string(t.nbytes) +
+                                     "; this branch requires type " + std::to_string((int) ty) +
+                                     " ne [" + std::to_string(e0) + ", " + std::to_string(rows) + "] nbytes " + std::to_string(ggml_row_size(ty, e0) * (size_t) rows));
+        seen.push_back(n);
+    };
+    auto chk3 = [&](const char * n, int64_t e0) {                    // a conv base: F32 e0 x 2 x 2 (both convolutions, kernel 2)
+        const TensorInfo & t = f.at(n);
+        need(t.type == GGML_TYPE_F32 && t.n_dims == 3 && t.ne[0] == e0 && t.ne[1] == 2 && t.ne[2] == 2 && t.nbytes == (size_t) e0 * 2 * 2 * 4, n);
+        seen.push_back(n);
+    };
+    chk("fc.weight", GGML_TYPE_Q4_K, (int64_t) NTAP * E, E);     // stored transposed vs the attn/ffn matrices: the approved file's own table says 33280 x 6656
+    chk("enc.output_norm.weight", GGML_TYPE_F32, E, 1);
+    chk("output_norm.weight", GGML_TYPE_F32, E, 1);
+    chk("selector_hidden.weight", GGML_TYPE_BF16, E, RK);
+    chk("selector_predecessor.weight", GGML_TYPE_BF16, RK, nv_);     // BOTH selector tables: rank 256 rows over the pinned 202048-word vocabulary
+    chk("selector_successor.weight", GGML_TYPE_BF16, RK, nv_);
+    for (int l = 0; l < NL; ++l) {
+        chk(B(l, "attn_q.weight"), GGML_TYPE_Q4_K, E, (int64_t) NH * HD);
+        chk(B(l, "attn_k.weight"), GGML_TYPE_Q4_K, E, (int64_t) NKV * HD);
+        chk(B(l, "attn_v.weight"), GGML_TYPE_Q4_K, E, (int64_t) NKV * HD);
+        chk(B(l, "attn_output.weight"), GGML_TYPE_Q4_K, (int64_t) NH * HD, E);
+        chk(B(l, "attn_norm.weight"), GGML_TYPE_F32, E, 1);
+        chk(B(l, "attn_q_norm.weight"), GGML_TYPE_F32, HD, 1);
+        chk(B(l, "attn_k_norm.weight"), GGML_TYPE_F32, HD, 1);
+        chk(B(l, "attn_conv_proj.weight"), GGML_TYPE_BF16, E, 4 * E / GRP);
+        chk3(B(l, "attn_conv_base").c_str(), E);
+        chk(B(l, "ffn_conv_proj.weight"), GGML_TYPE_BF16, E, 4 * E / GRP);
+        chk3(B(l, "ffn_conv_base").c_str(), E);
+        chk(B(l, "ffn_norm.weight"), GGML_TYPE_F32, E, 1);
+        chk(B(l, "ffn_gate.weight"), GGML_TYPE_Q4_K, E, F);
+        chk(B(l, "ffn_up.weight"), GGML_TYPE_Q4_K, E, F);
+        chk(B(l, "ffn_down.weight"), GGML_TYPE_Q4_K, F, E);     // stored as 19968 x 6656: the down matrix is transposed vs gate/up
+    }
+    for (const TensorInfo & t : f.tensors()) {
+        bool known = false;
+        for (const std::string & s : seen) if (s == t.name) { known = true; break; }
+        need(known, "a tensor this branch does not classify");
+    }
+    need(seen.size() == f.tensors().size() && seen.size() == 81, "all 81 tensors classified exactly once");
+    const TensorInfo & pr = f.at("selector_predecessor.weight"), & su = f.at("selector_successor.weight");
+    sel_ = std::make_shared<std::vector<uint8_t>>(pr.nbytes + su.nbytes);
+    memcpy(sel_->data(), f.data(pr), pr.nbytes);
+    memcpy(sel_->data() + pr.nbytes, f.data(su), su.nbytes);
+    // The pass over the card: the engine's own loader, the same v4 staging the target model's Q4_K / BF16 matrices
+    // take. Norms go to fp32 vectors (n_dims <= 2, not matrices); conv bases are 3-d and ride cb_, as Qwen's do.
+    w_.load(f, [](const TensorInfo & t) { return t.type == GGML_TYPE_Q4_K || t.type == GGML_TYPE_BF16; },
+            [](const TensorInfo & t) { return t.name == "selector_predecessor.weight" || t.name == "selector_successor.weight" ||
+                                               t.name.find("conv_base") != std::string::npos; }, false);
+    cb_ = std::make_shared<DevBuf>((size_t) NL * 2 * 4 * E * 4);
+    for (int l = 0; l < NL; ++l)
+        for (int k = 0; k < 2; ++k) {
+            const TensorInfo & t = f.at(B(l, k ? "ffn_conv_base" : "attn_conv_base"));
+            G9_CK(hipMemcpy(cb_->as<float>() + ((size_t) l * 2 + k) * 4 * E, f.data(t), t.nbytes, hipMemcpyHostToDevice));
+        }
+    fprintf(stderr, "dflash-muse: %s: %.2f GB on the card (Q4_K and BF16 matrices through the v4 loader), both selector tables (%.0f MB, BF16) staged host-side for the walk, mask token %d, taps at layers %d %d %d %d %d\n",
+            path.c_str(), w_.bytes() / 1e9, (double) (pr.nbytes + su.nbytes) / 1e6, mask_, tap_[0], tap_[1], tap_[2], tap_[3], tap_[4]);
+}
+
+void DflashMuse::walk(int32_t last, const float * g, const int32_t * ids, const float * vals, int32_t * out, float * conf) const {
+    // The same term structure as DFlash2::walk - predecessor row scaled by the gate row, dotted against each
+    // successor candidate, softmax around the argmax - over BF16 rows through ggml's own trait conversion (no vendor
+    // type; a bf16 is an f32's high half, and ggml's to_float says so). The reference's selector loop
+    // (dflash2_ref.py draft()) computes sc = unary + B[cand] @ (A[pred] * hp) with the same A, B rows; the pinned
+    // g9-dflash2-selparity case file carries both sides of that identity.
+    //
+    // Review 165 SEL-1.1: nothing indexes a table through an unvalidated id. The anchor, every candidate at every
+    // step and the finite gate rows / unary logits are checked BEFORE the row is read (this entry is callable from
+    // outside the tool, so the guards live here, not only in the case-file reader).
+    const size_t rb = ggml_row_size(GGML_TYPE_BF16, RK);
+    const uint8_t * pr = sel_->data(), * su = pr + rb * nv_;
+    const auto deq = ggml_get_type_traits(GGML_TYPE_BF16)->to_float;
+    float p[RK], s[RK];
+    if (!(last >= 0 && last < nv_)) throw std::runtime_error("dflash-muse: walk: the anchor id is not a vocabulary id");
+    for (int r = 0; r < P; ++r) {
+        const float * gr = g + (size_t) r * RK;
+        for (int i = 0; i < RK; ++i)
+            if (!std::isfinite(gr[i])) throw std::runtime_error("dflash-muse: walk: a gate row is not finite");
+        for (int c = 0; c < TOP; ++c) {
+            const int32_t cid = ids[r * TOP + c];
+            if (!(cid >= 0 && cid < nv_)) throw std::runtime_error("dflash-muse: walk: a candidate id is not a vocabulary id");
+            if (!std::isfinite(vals[r * TOP + c])) throw std::runtime_error("dflash-muse: walk: a unary logit is not finite");
+        }
+        deq(pr + rb * last, p, RK);
+        for (int i = 0; i < RK; ++i) p[i] *= gr[i];
+        float sc[TOP], mx = -INFINITY, tot = 0.0f; int b = 0;
+        for (int c = 0; c < TOP; ++c) {
+            deq(su + rb * ids[r * TOP + c], s, RK);
+            float v = 0.0f;
+            for (int i = 0; i < RK; ++i) v += p[i] * s[i];
+            sc[c] = vals[r * TOP + c] + v;
+            if (sc[c] > mx) { mx = sc[c]; b = c; }
+        }
+        for (int c = 0; c < TOP; ++c) tot += expf(sc[c] - mx);
+        out[r] = last = ids[r * TOP + b];
+        conf[r] = 1.0f / tot;
+    }
+}
+
+// ---- DflashMuse attention entries (Review 167 DRAFT-6, corrected under Review 168 DRAFT-8.3, then D9.1): validate
+// FIRST, then stage, launch, complete, publish. The two halves of that sentence carry different promises, and D9.1
+// exists because the code used to state them the same way.
+//   BEFORE the issue point - argument checks, the slot and staging rules, the staging copies - a rejection throws
+//   with nothing issued, so lo / hi / cap and every ring byte are exactly what the caller left and the output buffer
+//   really is untouched. Those claims are PROVEN and a retry after one is legitimate.
+//   AT OR AFTER the issue point - the launch, its status, the completion barrier and the read-back - an error cannot
+//   say whether the work landed. The counters are a count of rows, not a per-row validity mask, so they cannot
+//   express "half-written". Such a failure quarantines and never claims the state is untouched.
+// A DEVICE failure that may have landed part way also poisons the slot, because there the ring itself is at risk;
+// muse_reset is the only way back, and it must drain first. Sizes here are DflashMuse:: on purpose: the file-scope
+// aliases are DFlash2's (Qwen) geometry and would size these buffers and grids to the wrong component.
+// D9.1: the staging buffers are members of this object, so EVERY MuseState slot shares them. A launch whose
+// completion was never proven leaves them held by work that may still be running, and a second slot staging into
+// the same bytes would corrupt it. The FIRST reason is kept: a later refusal must not displace the cause that
+// explains the quarantine.
+void DflashMuse::dm_quarantine_staging(const char * why) const {
+    // Ownership is recorded FIRST. This runs after a kernel has been issued, so nothing that can throw may run
+    // before the flag is set: a bad_alloc escaping here would leave a launched kernel with no quarantine, which
+    // is the exact state this mechanism exists to prevent. A bool store cannot throw, and the cause is a pointer
+    // to a string literal, so neither line can allocate. The first cause wins.
+    staging_busy_ = true;
+    if (!staging_busy_why_) staging_busy_why_ = why;
+}
+
+void DflashMuse::dm_check_staging(const char * act) const {
+    if (staging_busy_)
+        refuse(std::string(act) + " refused: the shared staging buffers are still held by a launch whose completion was never proven (" +
+               (staging_busy_why_ ? staging_busy_why_ : "an unrecorded cause") +
+               "). muse_reset drains the device and clears this only after that drain succeeds");
+}
+
+DflashMuse::~DflashMuse() {
+    // D9.1 fail-closed retention. If a launch's completion was never proven, a kernel may still be reading
+    // mq_ / mkb_ / mvb_ / mkv_ or writing mout_. Freeing them would be a use-after-free, so each pointer is
+    // DETACHED without hipFree: ~DevBuf then sees a null pointer and releases nothing, the device memory stays
+    // allocated for the life of the process, and the condition is reported. This never throws and never leaves a
+    // dangling pointer. Leaking is the safe direction; freeing bytes a live kernel touches is not.
+    if (staging_busy_) {
+        std::fprintf(stderr,
+                     "dflash-muse: the engine was destroyed while a launch was unproven (%s); the shared staging "
+                     "buffers are RETAINED, not freed\n",
+                     staging_busy_why_ ? staging_busy_why_ : "an unrecorded cause");
+        mq_.p = nullptr;   mq_.n = 0;
+        mkb_.p = nullptr;  mkb_.n = 0;
+        mvb_.p = nullptr;  mvb_.n = 0;
+        mkv_.p = nullptr;  mkv_.n = 0;
+        mout_.p = nullptr; mout_.n = 0;
+    }
+}
+
+void DflashMuse::muse_reset(MuseState & s) const {
+    // A reset is the only way out of a quarantine, so it must not open a claim over bytes a pending write may
+    // still land in. The staging buffers are shared by every slot, so the question is not only "is this slot
+    // poisoned" but "may ANY write still be in flight". A successful device synchronize is the proof; a failed one
+    // proves nothing, so the slot stays unavailable and nothing is reused rather than guessing.
+    if (s.poisoned || s.ring_busy || staging_busy_) {
+        if (dm_fault("reset.drain") || hipDeviceSynchronize() != hipSuccess)
+            // refuse() throws, so nothing below runs: the quarantine stays set, the slot stays poisoned, and no
+            // buffer is freed or handed back. A failed drain proves nothing, so it may not clear anything.
+            refuse(std::string("muse_reset cannot clear the quarantine: the device did not drain, so a write may still be in flight (") +
+                   (staging_busy_why_ ? staging_busy_why_ : "an unrecorded cause") +
+                   "). The slot stays unavailable and the shared staging buffers are not reused");
+        staging_busy_ = false;                                       // only a drain that SUCCEEDED may clear it
+        staging_busy_why_ = nullptr;
+        s.ring_busy = false;                                         // the drain proved this slot's access complete
+    }
+    if (!s.ring.p) s.ring.alloc(ring_bytes());
+    s.lo = s.hi = s.cap = 0;                                      // prior bytes become unreachable, not trusted: reads span [lo, hi) only
+    s.poisoned = false;                                           // a reset is the only way out of a poisoned slot: it opens a claim over rows this slot writes again
+}
+
+void DflashMuse::muse_feed(MuseState & s, int pos, const float * kv) {
+    if (!kv) refuse("muse_feed got no K/V rows");
+    dm_refuse_prior_error("muse_feed", fault_hook_);
+    dm_check_slot("muse_feed", s);
+    dm_check_pos("muse_feed", pos);
+    dm_check_staging("muse_feed");
+    int lo;                                                       // the state's new lo, computed before ANYTHING moves
+    if (pos == s.hi) {
+        const int ncap = pos + 1;                                 // in range: dm_check_pos bounds pos by MAX_POS
+        lo = std::max(s.lo, ncap > DflashMuse::WIN ? ncap - DflashMuse::WIN : 0);   // append: lo rides the band floor, never backwards
+    } else if (pos < s.hi) {
+        const int floor_ = s.cap > DflashMuse::WIN ? s.cap - DflashMuse::WIN : 0;
+        const int oldest = pos > DflashMuse::WIN - 1 ? pos - (DflashMuse::WIN - 1) : 0;   // one row of conservatism below what an anchor at pos + 1 queries
+        if (oldest < floor_)
+            refuse("a rewind to position " + std::to_string(pos) + " would query ring rows below " + std::to_string(floor_) +
+                   ", which the feed through position " + std::to_string(s.cap - 1) + " overwrote; a rewind cannot restore those bytes - re-feed the gap");
+        lo = std::max({s.lo, floor_, s.hi - DflashMuse::WIN});    // rows past the rollback are gone; overwritten rows never count as keys
+    } else
+        refuse("muse_feed jumps from " + std::to_string(s.hi) + " to " + std::to_string(pos) + ", leaving position " + std::to_string(s.hi) +
+               ".." + std::to_string(pos - 1) + " unfed (a Muse history must be contiguous) - re-feed from " + std::to_string(s.hi));
+    if (!mkv_.p) mkv_.alloc((size_t) DflashMuse::NL * DflashMuse::NKV * 2 * DflashMuse::HD * 4);
+    // Staging lands in this class's own buffer, so a failure here has NOT touched the ring: the slot stays usable.
+    // The hook is consulted first and short-circuits the copy, so an injected failure leaves mkv_ unwritten exactly
+    // as a real copy failure would. With a NULL hook this line is production, byte for byte.
+    if (dm_fault("feed.staging") ||
+        hipMemcpy(mkv_.p, kv, (size_t) DflashMuse::NL * DflashMuse::NKV * 2 * DflashMuse::HD * 4, hipMemcpyHostToDevice) != hipSuccess)
+        refuse("muse_feed staging failed: the ring was not written and the slot's state is unchanged");
+    // The claim is opened BEFORE the write is issued, not after. Nothing may run between the issue and the record,
+    // so there is no window in which a kernel is in flight and nothing records it. Fail-closed by construction
+    // rather than by care: dm_quarantine_staging stores a bool and a literal pointer, so it cannot throw.
+    // ring_busy says the same thing at the SLOT level, which is what makes ~MuseState able to decide safely.
+    s.ring_busy = true;
+    dm_quarantine_staging("muse_feed has a ring write in flight whose completion is not yet proven");
+    k_dm_feed<<<DflashMuse::NL * DflashMuse::NKV * 2, 32>>>((float *) s.ring.p, (const float *) mkv_.p, pos % DflashMuse::WIN);
+    // The write is ISSUED from here, so every failure below is at or after the issue point: it cannot say whether
+    // the row landed, and it must not claim the ring is untouched. mkv_ is held too - it is a member of this
+    // object, shared by every slot, and the kernel may still be reading it.
+    if (dm_fault("feed.launch") || hipGetLastError() != hipSuccess) {
+        s.poisoned = true;
+        refuse("muse_feed kernel launch reported an error AFTER the write was issued: the ring row may be partial and mkv_ may still be in use, so the slot is poisoned and the staging buffers are held (muse_reset to recover)");
+    }
+    // Publish only a COMPLETED write. muse_feed returns to a caller that may draft on its very next call, so lo / hi /
+    // cap must never describe a row whose write is still in flight. From here the row could be half-written - which the
+    // counters cannot express - so the slot is poisoned and muse_reset is the only way back.
+    if (dm_fault("feed.sync") || hipDeviceSynchronize() != hipSuccess) {
+        s.poisoned = true;
+        refuse("muse_feed did not complete: the ring row may be partial, so the slot is poisoned and the staging buffers are held (muse_reset to start clean)");
+    }
+    staging_busy_ = false;                                        // proven complete: the row landed and mkv_ is free again
+    staging_busy_why_ = nullptr;
+    s.ring_busy = false;                                          // and this slot's ring is no longer being written
+    s.lo = lo; s.hi = pos + 1;
+    if (s.hi > s.cap) s.cap = s.hi;                               // the high-water mark never moves back
+}
+
+void DflashMuse::muse_attn(MuseState & s, int layer, int pos, const float * q, const float * kb, const float * vb, float * out) {
+    if (!q || !kb || !vb || !out) refuse("muse_attn got a null buffer");
+    if (layer < 0 || layer >= DflashMuse::NL) refuse("muse_attn layer must be 0.." + std::to_string(DflashMuse::NL - 1));
+    dm_refuse_prior_error("muse_attn", fault_hook_);
+    dm_check_slot("muse_attn", s);
+    dm_check_pos("muse_attn", pos);
+    dm_check_staging("muse_attn");
+    if (s.cap < pos || s.hi != pos)                               // one refusal for one rule: the ring must END at the anchor
+        refuse("the ring ends at " + std::to_string(s.hi) + " of a slot fed through position " + std::to_string(s.cap) + ", not at the block anchor " +
+               std::to_string(pos) + " - feed up to the anchor or rewind to it first");
+    const int floor_ = s.cap > DflashMuse::WIN ? s.cap - DflashMuse::WIN : 0;
+    const int oldest = pos > DflashMuse::WIN - 1 ? pos - (DflashMuse::WIN - 1) : 0;   // the FIRST block row's oldest required key; later rows need more, not less
+    if (s.lo < floor_ || s.lo > oldest)
+        refuse("the ring interval [" + std::to_string(s.lo) + ", " + std::to_string(s.hi) + ") of a slot fed through position " + std::to_string(s.cap) +
+               " cannot draft at position " + std::to_string(pos) + ": the block needs every key from " + std::to_string(oldest) +
+               " and the ring retains from " + std::to_string(floor_) + " - " +
+               (s.lo < floor_ ? std::string("lo reaches a row the wrap overwrote (stale)") : std::string("lo starts above the oldest needed key (a gap of missing keys")) +
+               "); re-feed the history and draft again");
+    const size_t qb = (size_t) DflashMuse::T * DflashMuse::NH * DflashMuse::HD * 4, kvb = (size_t) DflashMuse::T * DflashMuse::NKV * DflashMuse::HD * 4;
+    // D9.1 defensive hardening ONLY, not a defect fix. DevBuf::alloc is fatal on every failure path - OOM exits
+    // through out_of_vram and any other HIP error aborts through G9_CK - so a partially allocated set cannot
+    // actually be observed and no recovery path through it is reachable. The condition is written per buffer
+    // because one condition should describe four allocations, and because it costs nothing if the state never
+    // arises. mkv_ is deliberately NOT folded in: it belongs to muse_feed's staging and is guarded there.
+    if (!mq_.p || !mkb_.p || !mvb_.p || !mout_.p) { mq_.alloc(qb); mkb_.alloc(kvb); mvb_.alloc(kvb); mout_.alloc(qb); }
+    // Staging lands in this class's own buffers, BEFORE anything is issued, so a failure here has NOT touched the
+    // ring and the output buffer is genuinely untouched. This claim is proven; the ones below it are not.
+    if (dm_fault("attn.staging") ||
+        hipMemcpy(mq_.p, q, qb, hipMemcpyHostToDevice) != hipSuccess || hipMemcpy(mkb_.p, kb, kvb, hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemcpy(mvb_.p, vb, kvb, hipMemcpyHostToDevice) != hipSuccess)
+        refuse("muse_attn staging failed: the ring was not written and the output buffer is untouched");
+    // The claim is opened BEFORE the kernel is issued, for the same reason as in muse_feed: nothing may run
+    // between the issue and the record, so no window exists in which a kernel is in flight and unrecorded.
+    // ring_busy is set even though this entry never WRITES the ring: k_dm_attn READS it, and a kernel reading
+    // bytes that are freed underneath it is the same use-after-free as one writing them.
+    s.ring_busy = true;
+    dm_quarantine_staging("muse_attn has an attention kernel in flight whose completion is not yet proven");
+    k_dm_attn<<<DflashMuse::T * DflashMuse::NH, 32>>>((const float *) mq_.p, (const float *) mkb_.p, (const float *) mvb_.p,
+                                                      (const float *) s.ring.p, (float *) mout_.p, s.lo, s.hi, pos, layer);
+    // The kernel is ISSUED from here. This entry never writes the ring, so the slot and its counters stay untouched
+    // and the slot is deliberately NOT poisoned - but the shared staging buffers ARE held, because a kernel may
+    // still be reading mq_ / mkb_ / mvb_ and writing mout_, and every slot shares them. Quarantining at the
+    // ownership level that is actually affected, not at the slot's.
+    if (dm_fault("attn.launch") || hipGetLastError() != hipSuccess)
+        refuse("muse_attn kernel launch reported an error AFTER the kernel was issued: the output buffer may be partial and the shared staging buffers may still be in use, so they are held until a drain proves completion. This entry never writes the ring, so the slot's ring and counters are untouched");
+    // The blocking read-back is this entry's completion barrier. A failure here can leave the CALLER's out buffer
+    // partial - a different promise from muse_feed's: this entry never writes the ring, so the slot and its counters
+    // are untouched and it is deliberately NOT poisoned.
+    if (dm_fault("attn.readback") || hipMemcpy(out, mout_.p, qb, hipMemcpyDeviceToHost) != hipSuccess)
+        refuse("muse_attn read-back failed: the output buffer may be partial and must NOT be treated as a valid result - this entry never writes the ring, so the slot's ring and counters are untouched, but the shared staging buffers are held until a drain proves completion");
+    staging_busy_ = false;                                        // proven complete: the read-back returned and the staging buffers are free
+    staging_busy_why_ = nullptr;
+    s.ring_busy = false;                                          // and this slot's ring is no longer being read
 }
 
 } // namespace g9

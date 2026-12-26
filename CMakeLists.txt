@@ -110,7 +110,8 @@ g9_tool(g9-kvtest)   # BL-115: the bounded f16 KV cache against its published-ru
 g9_tool(g9-cptest)   # BL-115: the bounded chunked-prefill schedule and byte accounting against published-rule literals (host-only, no model, no card)
 g9_tool(g9-kv52test)   # BL-115/M176-S07: the all-layer 39+13 pattern walk at the real window - seam, second wrap, floor, accounting (device rows, no model)
 g9_tool(g9-kvq8test)
-g9_tool(g9-greedsel-test)   # BL-116: the quantized (`q8_0`) KV planes - selection, per-plane admission, and every packed byte compared against the accepted codec (synthetic, no model)
+g9_tool(g9-greedsel-test)
+g9_tool(g9-muse-attn)   # BL-116: the quantized (`q8_0`) KV planes - selection, per-plane admission, and every packed byte compared against the accepted codec (synthetic, no model)
 g9_tool(g9-kld llama-common)
 g9_tool(g9-gen g9text)
 g9_tool(g9-muse-diag)   # the parity ladder on its own; the generation path's two opt-ins are g9-gen --muse-greedy and g9-server --experimental-muse
