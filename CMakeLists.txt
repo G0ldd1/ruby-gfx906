@@ -113,6 +113,7 @@ g9_tool(g9-kv52test)   # BL-115/M176-S07: the all-layer 39+13 pattern walk at th
 g9_tool(g9-kvq8test)   # BL-116: the quantized (`q8_0`) KV planes - selection, per-plane admission, and every packed byte compared against the accepted codec (synthetic, no model)
 g9_tool(g9-greedsel-test)
 g9_tool(g9-muse-attn)   # BL-118.1: Muse DFlash-2 attention failure recovery and staging quarantine
+g9_tool(g9-muse-attn-num)   # BL-118.2: numerical parity for the Muse attention component against a double-precision CPU reference; --cpu validates the oracle with no GPU and no model
 g9_tool(g9-muse-dflash-bind)   # BL-118.3: the sidecar binding check and the VRAM charge of one drafter-target pair (metadata only, no card)
 g9_tool(g9-kld llama-common)
 g9_tool(g9-gen g9text)
