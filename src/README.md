@@ -7,7 +7,7 @@
 | [`models/inkling-2-mini/`](models/inkling-2-mini) | Inkling 2 Mini forward pass: convs, depth attention, MoE |
 | [`models/flint/`](models/flint), [`models/clef/`](models/clef) | The experimental Flint 40B and Clef-2 |
 | [`models/qwen3-embed/`](models/qwen3-embed) | Qwen3 embedding and reranker models |
-| [`kernels/`](kernels) | Shared GPU kernels: decode matvecs for the GGUF quant types (`mv.hip`, `mv_row.inc`, `mv_fast.inc`), MoE expert kernels (`mv_mmq.inc`), int8 prefill GEMMs (`gemm.hip`) |
+| [`kernels/`](kernels) | Shared GPU kernels: decode matvecs for the GGUF quant types (`mv.hip` picks and launches them; `mv_row.inc`, `mv_fast.inc`, `mv_generic.cuh`, built by type in `mv/`), MoE expert kernels (`mv_mmq.inc`), int8 prefill GEMMs (`gemm.hip`) |
 | [`core/`](core) | GGUF reader, model config, lossless weight repacking, memory fit check and planner, state checkpoints, device helpers |
 | [`engine/`](engine) | The plug-in point for engines written for one model file ([docs](../docs/engine-slot.md)) |
 | [`text/`](text) | Tokenizer, chat templates and sampler (through llama.cpp's CPU code), and the CPU image encoder |

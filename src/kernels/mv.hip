@@ -1,139 +1,22 @@
-// Generic v4 matvec: one lane per row, split-K over the waves of a block, LDS reduce (no float atomics: gfx906 has
-// none, they become CAS loops). The per-block arithmetic is ggml-cuda's vec_dot_*_q8_1 (vecdotq.cuh, vendored,
-// MIT), so the result is llama.cpp's MMVQ math up to float summation order. Fast per-type kernels (LDS grids,
-// v_perm sign decode) replace these for the hot types; this one is the exact-math baseline and the fallback.
-#include "common.cuh"
-#include "vecdotq.cuh"
-#include "mv.h"
+// The matvecs' dispatch: layouts, the tune table, which kernel runs and with how many waves. The kernels are in mv_generic.cuh,
+// mv_fast.cuh, mv_mmq.cuh and mv_row.cuh, built by quant type in mv/*.hip and launched here through the shims of mv_common.cuh.
+// Only the q8_1 quantiser and the fp32 matvecs are compiled in this unit.
+#include "mv_common.cuh"
 #include "ids2_static.h"
-#include "ink_group_options.h"
 #include "device.h"
 #include "r19.h"
 #include "mv_kq.h"
 #include "mv_share.h"
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace g9 {
 
 bool DevMat::quant() const {
     return !(L.type == GGML_TYPE_F32 || L.type == GGML_TYPE_F16 || L.type == GGML_TYPE_BF16);
-}
-
-template <ggml_type T> struct QT;
-#define G9_QT(T, BLK, VD, VDR) template <> struct QT<T> { \
-    static constexpr int bs = sizeof(BLK); static constexpr int qk = ggml_cuda_type_traits<T>::qk; \
-    static constexpr int qi = ggml_cuda_type_traits<T>::qi; static constexpr int vdr = VDR; \
-    static __device__ __forceinline__ float vd(const void * x, const block_q8_1 * y, int iqs) { return VD(x, y, 0, iqs); } };
-G9_QT(GGML_TYPE_Q4_0,    block_q4_0,    vec_dot_q4_0_q8_1,    VDR_Q4_0_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_Q4_1,    block_q4_1,    vec_dot_q4_1_q8_1,    VDR_Q4_1_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_Q5_0,    block_q5_0,    vec_dot_q5_0_q8_1,    VDR_Q5_0_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_Q5_1,    block_q5_1,    vec_dot_q5_1_q8_1,    VDR_Q5_1_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_Q8_0,    block_q8_0,    vec_dot_q8_0_q8_1,    VDR_Q8_0_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_Q1_0,    block_q1_0,    vec_dot_q1_0_q8_1,    VDR_Q1_0_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_Q2_0,    block_q2_0,    vec_dot_q2_0_q8_1,    VDR_Q2_0_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_MXFP4,   block_mxfp4,   vec_dot_mxfp4_q8_1,   VDR_MXFP4_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_NVFP4,   block_nvfp4,   vec_dot_nvfp4_q8_1,   VDR_NVFP4_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_Q2_K,    block_q2_K,    vec_dot_q2_K_q8_1,    VDR_Q2_K_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_Q3_K,    block_q3_K,    vec_dot_q3_K_q8_1,    VDR_Q3_K_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_Q4_K,    block_q4_K,    vec_dot_q4_K_q8_1,    VDR_Q4_K_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_Q5_K,    block_q5_K,    vec_dot_q5_K_q8_1,    VDR_Q5_K_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_Q6_K,    block_q6_K,    vec_dot_q6_K_q8_1,    VDR_Q6_K_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_IQ2_XXS, block_iq2_xxs, vec_dot_iq2_xxs_q8_1, VDR_IQ2_XXS_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_IQ2_XS,  block_iq2_xs,  vec_dot_iq2_xs_q8_1,  VDR_IQ2_XS_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_IQ2_S,   block_iq2_s,   vec_dot_iq2_s_q8_1,   VDR_IQ2_S_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_IQ3_XXS, block_iq3_xxs, vec_dot_iq3_xxs_q8_1, VDR_IQ3_XXS_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_IQ3_S,   block_iq3_s,   vec_dot_iq3_s_q8_1,   VDR_IQ3_S_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_IQ1_S,   block_iq1_s,   vec_dot_iq1_s_q8_1,   VDR_IQ1_S_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_IQ1_M,   block_iq1_m,   vec_dot_iq1_m_q8_1,   VDR_IQ1_M_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_IQ4_NL,  block_iq4_nl,  vec_dot_iq4_nl_q8_1,  VDR_IQ4_NL_Q8_1_MMVQ)
-G9_QT(GGML_TYPE_IQ4_XS,  block_iq4_xs,  vec_dot_iq4_xs_q8_1,  VDR_IQ4_XS_Q8_1_MMVQ)
-
-static constexpr int g_of(int bs) { return bs % 4 == 0 ? 1 : bs % 2 == 0 ? 2 : 4; }
-
-typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
-#define GAS __attribute__((address_space(1)))
-
-// load one superblock's W words for this lane (full superblock: quads then dwords)
-template <int W>
-static __device__ __forceinline__ void load_sb(const uint8_t * sb, int lane, uint32_t (&wv)[W]) {
-    constexpr int Q = W / 4, R = W % 4;
-#pragma unroll
-    for (int q = 0; q < Q; ++q) {
-        const u32x4 v = __builtin_nontemporal_load((const GAS u32x4 *) (sb + q * 1024) + lane);
-        wv[4 * q + 0] = v.x; wv[4 * q + 1] = v.y; wv[4 * q + 2] = v.z; wv[4 * q + 3] = v.w;
-    }
-#pragma unroll
-    for (int r = 0; r < R; ++r) wv[4 * Q + r] = __builtin_nontemporal_load((const GAS uint32_t *) (sb + Q * 1024 + r * 256) + lane);
-}
-
-template <ggml_type T>
-static __device__ __forceinline__ float block_dot(const void * x, const block_q8_1 * y) {
-    float s = 0.0f;
-#pragma unroll
-    for (int kqs = 0; kqs < QT<T>::qi; kqs += QT<T>::vdr) s += QT<T>::vd(x, y, kqs);
-    return s;
-}
-
-template <ggml_type T, int NT>
-static __device__ __forceinline__ void mv_q8_body(const uint8_t * __restrict__ Wm, const block_q8_1 * __restrict__ y, int64_t ystride,
-        float * __restrict__ out, int64_t ostride, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes, int64_t pstride) {
-    constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4, BPQ = QT<T>::qk / QK8_1;
-    extern __shared__ float red[];
-    const int S = blockDim.x / 64;
-    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64;
-    const int wg = blockIdx.y * S + wave, SG = S * gridDim.y;   // split-K over blockIdx.y too (partials)
-    const uint8_t * base = Wm + (size_t) blockIdx.x * rg_bytes;
-    float acc[NT];
-#pragma unroll
-    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
-    for (int j = wg; j < nsb_full; j += SG) {
-        uint32_t wv[W];
-        load_sb<W>(base + (size_t) j * W * 256, lane, wv);
-#pragma unroll
-        for (int b = 0; b < G; ++b)
-#pragma unroll
-            for (int t = 0; t < NT; ++t) acc[t] += block_dot<T>((const uint8_t *) wv + b * BS, y + t * ystride + (int64_t) (j * G + b) * BPQ);
-    }
-    if (rem && wg == nsb_full % SG) {
-        const int j = nsb_full;
-        uint32_t wv[W];
-        const uint8_t * sb = base + (size_t) j * W * 256;
-#pragma unroll
-        for (int w = 0; w < W; ++w) wv[w] = w < W_tail ? ((const GAS uint32_t *) (sb + w * 256))[lane] : 0u;
-#pragma unroll
-        for (int b = 0; b < G - 1; ++b)
-            if (b < rem)
-#pragma unroll
-                for (int t = 0; t < NT; ++t) acc[t] += block_dot<T>((const uint8_t *) wv + b * BS, y + t * ystride + (int64_t) (j * G + b) * BPQ);
-    }
-#pragma unroll
-    for (int t = 0; t < NT; ++t) red[(t * S + wave) * 64 + lane] = acc[t];
-    __syncthreads();
-    if (wave == 0) {
-        const int row = blockIdx.x * 64 + lane;
-#pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            float s = 0.0f;
-            for (int w = 0; w < S; ++w) s += red[(t * S + w) * 64 + lane];
-            if (row < N) out[blockIdx.y * pstride + t * ostride + row] = s;
-        }
-    }
-}
-
-template <ggml_type T, int NT>
-__global__ void __launch_bounds__(512) k_mv_q8(const uint8_t * __restrict__ Wm, const block_q8_1 * __restrict__ y, int64_t ystride,
-        float * __restrict__ out, int64_t ostride, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes, int64_t pstride) {
-    mv_q8_body<T, NT>(Wm, y, ystride, out, ostride, N, nsb_full, rem, W_tail, rg_bytes, pstride);
-}
-
-// MoE decode: the selected experts in one launch, blockIdx.z = the slot, its matrix ids[z] (read on the device)
-template <ggml_type T>
-__global__ void __launch_bounds__(512) k_mv_q8_ids(const uint8_t * __restrict__ W0, size_t mat_bytes, const int * __restrict__ ids,
-        const block_q8_1 * __restrict__ y, int64_t yz, float * __restrict__ out, int64_t oz, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
-    const int z = blockIdx.z;
-    mv_q8_body<T, 1>(W0 + (size_t) ids[z] * mat_bytes, y + z * yz, 0, out + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
 }
 
 template <ggml_type T> struct FT;
@@ -207,17 +90,28 @@ __global__ void k_quantize_q8_1(const float * __restrict__ x, block_q8_1 * __res
     if (k % QK8_1 == 0) b->ds = make_half2(d, d * sum);
 }
 
+static std::vector<const void *> & mv_units() { static std::vector<const void *> v; return v; }
+void mv_unit_add(const void * kernel) { mv_units().push_back(kernel); }
+void mv_units_load() {   // once a card, the current one. Asking for a kernel's attributes loads its code object; an error shows at the launch
+    static std::once_flag once[64];
+    int d = 0;
+    if (hipGetDevice(&d) != hipSuccess) return;
+    std::call_once(once[d & 63], [] {
+        for (const void * k : mv_units()) { hipFuncAttributes a{}; (void) hipFuncGetAttributes(&a, k); }
+    });
+}
+
 void quantize_q8_1(const float * x, void * y, int64_t K, int nt, hipStream_t s) {
+    mv_units_load();
     const int64_t n = K * nt;
     k_quantize_q8_1<<<(unsigned) ((n + 255) / 256), 256, r19_lds(n == 16384 ? 8 : 0, 256, 0), s>>>(x, (block_q8_1 *) y, K, n);
 }
 
+// only which types they cover (Fast<T>::ok, RowOk<T>::ok, the R4 types): launch through mvk_*, a kernel named here is built again
 #include "mv_fast.inc"
-#include "mv_mmq.inc"
-#include "mmq_kq.inc"
 #include "mv_row.inc"
 
-static bool g_generic = getenv("G9_GENERIC") != nullptr;
+bool g_generic = getenv("G9_GENERIC") != nullptr;
 void mv_force_generic(bool on) { g_generic = on; }
 
 // ---- tune table (tune_get / tune_set / tune_load in mv.h): -1 = unset (the built-in rule)
@@ -301,7 +195,7 @@ std::string tune_dump() {
     return s;
 }
 
-static int waves_for(const V4Layout & L) {
+int waves_for(const V4Layout & L) {
     static const int64_t target = getenv("G9_WAVES") ? atoi(getenv("G9_WAVES")) : 960;   // total waves per matvec
     const int64_t want = (target + L.rgf() - 1) / L.rgf();
     int64_t S = std::min<int64_t>(8, std::max<int64_t>(1, want));
@@ -415,10 +309,10 @@ static void launch_q8(const DevMat & Wd, int64_t m, const void * y, int64_t ys, 
             if constexpr (T == GGML_TYPE_Q8_0)
                 if (S == 8 && ks == 1 && m == 0 && r22_proj(Wd, y, ys, out, os, NT, s)) return;
             if (NT == 1 || nt_old)
-                k_mv_fast<T, NT><<<dim3((unsigned) L.n_rg, ks), 64 * S, sm, s>>>(Wd.mat(m), (const block_q8_1 *) y, ys, out, os,
+                mvk_fast<T, NT>(dim3((unsigned) L.n_rg, ks), 64 * S, sm, s, Wd.mat(m), (const block_q8_1 *) y, ys, out, os,
                     (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ps);
             else {
-#define G9_FN(V) k_mv_fastn<T, NT, V><<<dim3((unsigned) L.n_rg, ks), 64 * S, sm, s>>>(Wd.mat(m), (const block_q8_1 *) y, ys, out, os,                     (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ps)
+#define G9_FN(V) mvk_fastn<T, NT, V>(dim3((unsigned) L.n_rg, ks), 64 * S, sm, s, Wd.mat(m), (const block_q8_1 *) y, ys, out, os,                     (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ps)
                 if (NT > 4 || fv == 0) G9_FN(0);
                 else if constexpr (NT <= 4) { if (fv == 1) G9_FN(1); else if (fv == 2) G9_FN(2); else if (fv == 3) G9_FN(3); else G9_FN(4); }
 #undef G9_FN
@@ -426,7 +320,7 @@ static void launch_q8(const DevMat & Wd, int64_t m, const void * y, int64_t ys, 
             return;
         }
     }
-    k_mv_q8<T, NT><<<dim3((unsigned) L.n_rg, ks), 64 * S, NT * S * 64 * sizeof(float), s>>>(Wd.mat(m), (const block_q8_1 *) y, ys, out, os,
+    mvk_q8<T, NT>(dim3((unsigned) L.n_rg, ks), 64 * S, NT * S * 64 * sizeof(float), s, Wd.mat(m), (const block_q8_1 *) y, ys, out, os,
         (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ps);
 }
 
@@ -449,7 +343,7 @@ static void dispatch_row(const DevMat & W, int64_t m, const void * y, int64_t ys
     const V4Layout & L = W.L;
     bool ran = false;
     switch (r4_ptype(L)) {
-#define C(T) case T: ran = row_launch<T, NC>(W.mat(m), (const block_q8_1 *) y, out, (int) L.K, (int) L.N, L.row_bytes, ys, os, s); break;
+#define C(T) case T: ran = mvk_row<T, NC>(W.mat(m), (const block_q8_1 *) y, out, (int) L.K, (int) L.N, L.row_bytes, ys, os, s); break;
         C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_IQ4_XS) C(GGML_TYPE_Q6_K) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_Q3_K)
         C(GGML_TYPE_IQ3_S) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ2_XXS)
         C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K) C(G9_R4X) C(G9_R4S) C(G9_R42) C(G9_R42H) C(GGML_TYPE_IQ1_S)
@@ -473,11 +367,12 @@ bool mv_q8_glu_ok(const DevMat & up, const DevMat & gate) {
 }
 
 bool mv_q8_glu(const DevMat & up, const DevMat & gate, const void * y, float * out, hipStream_t s) {
+    mv_units_load();
     static const bool off = getenv("G9_NO_GLU") != nullptr;
     const V4Layout & L = up.L;
     if (off || !L.row || !gate.L.row || gate.L.type != L.type || gate.L.r4 != L.r4 || gate.L.K != L.K || gate.L.N != L.N) return false;
     switch (r4_ptype(L)) {
-#define C(T) case T: return row_launch_glu<T>(up.mat(0), gate.mat(0), (const block_q8_1 *) y, out, (int) L.K, (int) L.N, L.row_bytes, s);
+#define C(T) case T: return mvk_row_glu<T>(up.mat(0), gate.mat(0), (const block_q8_1 *) y, out, (int) L.K, (int) L.N, L.row_bytes, s);
         C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_IQ4_XS) C(GGML_TYPE_Q6_K) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_Q3_K)
         C(GGML_TYPE_IQ3_S) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ2_XXS)
         C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K) C(G9_R4X) C(G9_R4S) C(G9_R42) C(G9_R42H) C(GGML_TYPE_IQ1_S)
@@ -499,21 +394,12 @@ static void dispatch_q8(const DevMat & W, int64_t m, const void * y, int64_t ys,
     }
 }
 
-// Column counts the v4 path may launch at once, as a bit mask (bit c = c columns). The per-type fast kernels take
-// 1/2/3/4/8. The generic k_mv_q8 (K-quants and the other types without a fast kernel) spills at high column counts:
-// Q4_K / Q5_K at 3 columns spill ~470 B a lane and run 13-14x the one-column time (2 + 1 launches: ~2.8x). A count is
-// allowed when its scratch is at most G9_V4_SPILL bytes (default 256) over the one-column kernel's; the rest split.
-template <ggml_type T, int NT> static int q8_scratch() {
-    static const int r = [] { hipFuncAttributes a{};
-        return hipFuncGetAttributes(&a, (const void *) k_mv_q8<T, NT>) == hipSuccess ? (int) a.localSizeBytes : 0; }();
-    return r;
-}
 template <ggml_type T> static int q8_nt_mask() {
     if constexpr (Fast<T>::ok) { if (!g_generic) return 0x11E; }
     static const int m = [] {
         static const int lim = getenv("G9_V4_SPILL") ? atoi(getenv("G9_V4_SPILL")) : 256;
-        const int s1 = q8_scratch<T, 1>();
-        const int sc[4] = {q8_scratch<T, 2>(), q8_scratch<T, 3>(), q8_scratch<T, 4>(), q8_scratch<T, 8>()}, nc[4] = {2, 3, 4, 8};
+        const int s1 = mvk_q8_scratch<T, 1>();
+        const int sc[4] = {mvk_q8_scratch<T, 2>(), mvk_q8_scratch<T, 3>(), mvk_q8_scratch<T, 4>(), mvk_q8_scratch<T, 8>()}, nc[4] = {2, 3, 4, 8};
         int r = 2;
         for (int i = 0; i < 4; ++i) if (lim < 0 || sc[i] <= s1 + lim) r |= 1 << nc[i];
         if (getenv("G9_V4_SPILL_LOG")) fprintf(stderr, "v4 columns: type %s scratch 1/2/3/4/8 = %d/%d/%d/%d/%d -> mask 0x%x\n",
@@ -552,7 +438,7 @@ static bool mv_wide(const DevMat & W, int64_t m, const block_q8_1 * y, int64_t y
     const V4Layout & L = W.L;
     if (!on || g_generic) return false;
     if (L.row) return L.type == GGML_TYPE_Q6_K && !L.r4 && (L.K / 32 + 255) / 256 == 1 &&
-                      row_launch<GGML_TYPE_Q6_K, NT>(W.mat(m), y, out, (int) L.K, (int) L.N, L.row_bytes, ys, os, s);
+                      mvk_row<GGML_TYPE_Q6_K, NT>(W.mat(m), y, out, (int) L.K, (int) L.N, L.row_bytes, ys, os, s);
     if (L.type != GGML_TYPE_Q8_0) return false;
     launch_q8<GGML_TYPE_Q8_0, NT>(W, m, y, ys, out, os, ks, ps, s);
     return true;
@@ -561,6 +447,7 @@ static bool mv_wide(const DevMat & W, int64_t m, const block_q8_1 * y, int64_t y
 #include "mv_wide.inc"
 
 void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s, int ks, int64_t ps) {
+    mv_units_load();
     const block_q8_1 * yb = (const block_q8_1 *) y;
     if (!g_generic && !W.L.row && mv_kq(W, m, y, ys, out, os, nt, waves_for(W.L), ks, ps, s)) return;   // G9_MV_KQ
     if (nt == 5 && mv_wide<5>(W, m, yb, ys, out, os, s, ks, ps)) return;
@@ -595,6 +482,7 @@ void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out,
 }
 
 void mv_f32(const DevMat & W, int64_t m, const float * x, int64_t xs, float * out, int64_t os, int nt, hipStream_t s) {
+    mv_units_load();
     while (nt > 0) {
         const int c = nt >= 4 ? 4 : nt >= 2 ? 2 : 1;
         if (c == 4) dispatch_f<4>(W, m, x, xs, out, os, s);
@@ -602,84 +490,6 @@ void mv_f32(const DevMat & W, int64_t m, const float * x, int64_t xs, float * ou
         else dispatch_f<1>(W, m, x, xs, out, os, s);
         x += c * xs; out += c * os; nt -= c;
     }
-}
-
-template <ggml_type T>
-__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_fast_ids(const uint8_t * __restrict__ W0, size_t mat_bytes,
-        const int * __restrict__ ids, const block_q8_1 * __restrict__ y, int64_t yz, float * __restrict__ out, int64_t oz, int N, int nsb_full, int rem,
-        int W_tail, size_t rg_bytes) {
-    const int z = blockIdx.z;
-    mv_fast_body<T, 1, 0>(W0 + (size_t) ids[z] * mat_bytes, y + z * yz, 0, out + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
-}
-
-// two expert matrices of one type and layout (MoE gate and up) in one launch: blockIdx.z < nz the first, else the second
-template <ggml_type T>
-__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_fast_ids2(const uint8_t * __restrict__ Wa,
-        const uint8_t * __restrict__ Wb, size_t mat_bytes, const int * __restrict__ ids, int nz, const block_q8_1 * __restrict__ y, int64_t yz,
-        float * __restrict__ oa, float * __restrict__ ob, int64_t oz, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
-    const bool b = (int) blockIdx.z >= nz;
-    const int z = b ? blockIdx.z - nz : blockIdx.z;
-    mv_fast_body<T, 1, 0>((b ? Wb : Wa) + (size_t) ids[z] * mat_bytes, y + z * yz, 0, (b ? ob : oa) + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
-}
-template <ggml_type T>
-__global__ void __launch_bounds__(512) k_mv_q8_ids2(const uint8_t * __restrict__ Wa, const uint8_t * __restrict__ Wb, size_t mat_bytes,
-        const int * __restrict__ ids, int nz, const block_q8_1 * __restrict__ y, int64_t yz, float * __restrict__ oa, float * __restrict__ ob,
-        int64_t oz, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
-    const bool b = (int) blockIdx.z >= nz;
-    const int z = b ? blockIdx.z - nz : blockIdx.z;
-    mv_q8_body<T, 1>((b ? Wb : Wa) + (size_t) ids[z] * mat_bytes, y + z * yz, 0, (b ? ob : oa) + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
-}
-
-template <ggml_type T>
-__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_fast_pair(const uint8_t * __restrict__ W0,
-        const uint8_t * __restrict__ W1, const block_q8_1 * __restrict__ y0, const block_q8_1 * __restrict__ y1, float * __restrict__ o0,
-        float * __restrict__ o1, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
-    const bool b = blockIdx.z != 0;
-    mv_fast_body<T, 1, 0>(b ? W1 : W0, b ? y1 : y0, 0, b ? o1 : o0, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
-}
-
-struct QuadArgs { const uint8_t * W[4]; const block_q8_1 * y[4]; float * o[4]; int N[4]; int nrg[4]; F32Jobs f; int64_t ys[4]; };
-// z >= 4: the fp32 jobs, RB = blockDim / 256 rows a block; each row's 256 threads sum as k_mv_f32_multi (thread t:
-// k = t, t + 256, .. in 9-stride batches, one FMA chain; then the wave sums, then the 4 waves in order)
-__device__ __forceinline__ void quad_f32(const F32Jobs & f, int z) {
-    __shared__ float sh[8];
-    const int RB = blockDim.x >> 8, h = threadIdx.x >> 8, t = threadIdx.x & 255, nr = f.n0[f.nj], nc = f.nt > 1 ? f.nt : 1;
-    const int r0 = ((z - 4) * (int) gridDim.x + (int) blockIdx.x) * RB;
-    if (r0 >= nr * nc) return;   // the whole block
-    const int ra = r0 + h, col = ra / nr, rg = ra - col * nr;   // nt columns: rows nr apart a column
-    const bool ok = ra < nr * nc;
-    int i = 0;
-    float s = 0.0f;
-    if (ok) {
-        while (i + 1 < f.nj && rg >= f.n0[i + 1]) ++i;
-        const float * __restrict__ w = f.W[i] + (int64_t) (rg - f.n0[i]) * f.K, * __restrict__ x = f.x[i] + (int64_t) col * f.K;
-        const int n = f.K;
-        for (int k0 = t; k0 < n; k0 += 9 * 256) {
-            float va[9], vb[9];
-#pragma unroll
-            for (int u = 0; u < 9; ++u) { const int k = k0 + u * 256; va[u] = k < n ? w[k] : 0.0f; vb[u] = k < n ? x[k] : 0.0f; }
-#pragma unroll
-            for (int u = 0; u < 9; ++u) if (k0 + u * 256 < n) s = fmaf(va[u], vb[u], s);   // mv.hip is built without contraction: the FMA of inkling.hip's strided_dot by hand
-        }
-    }
-#pragma unroll
-    for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
-    if ((threadIdx.x & 63) == 0) sh[threadIdx.x >> 6] = s;
-    __syncthreads();
-    if (t == 0 && ok) {
-        float a = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) a += sh[4 * h + j];
-        f.y[i][(int64_t) col * (f.n0[i + 1] - f.n0[i]) + rg - f.n0[i]] = a;
-    }
-}
-template <ggml_type T, int NT = 1>
-__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_fast_quad(QuadArgs a, int nsb_full, int rem,
-        int W_tail, size_t rg_bytes) {
-    const int z = blockIdx.z;
-    if (z >= 4) { quad_f32(a.f, z); return; }
-    if ((int) blockIdx.x >= a.nrg[z]) return;   // the whole block: past this matrix's row groups
-    mv_fast_body<T, NT, 0>(a.W[z], a.y[z], NT > 1 ? a.ys[z] : 0, a.o[z], NT > 1 ? a.N[z] : 0, a.N[z], nsb_full, rem, W_tail, rg_bytes, 0);
 }
 
 template <ggml_type T>
@@ -708,14 +518,14 @@ static bool launch_quad(const DevMat * const W[4], const void * const y[4], floa
         const size_t sm = (size_t) nt * S * 64 * sizeof(float);
         const int nsb = (int) L.nsb_full;
         switch (nt) {
-            case 1: k_mv_fast_quad<T, 1><<<g, 64 * S, sm, s>>>(a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
-            case 2: k_mv_fast_quad<T, 2><<<g, 64 * S, sm, s>>>(a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
-            case 3: k_mv_fast_quad<T, 3><<<g, 64 * S, sm, s>>>(a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
-            case 4: k_mv_fast_quad<T, 4><<<g, 64 * S, sm, s>>>(a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
-            case 5: k_mv_fast_quad<T, 5><<<g, 64 * S, sm, s>>>(a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
-            case 6: k_mv_fast_quad<T, 6><<<g, 64 * S, sm, s>>>(a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
-            case 7: k_mv_fast_quad<T, 7><<<g, 64 * S, sm, s>>>(a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
-            default: k_mv_fast_quad<T, 8><<<g, 64 * S, sm, s>>>(a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
+            case 1: mvk_fast_quad<T, 1>(g, 64 * S, sm, s, a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
+            case 2: mvk_fast_quad<T, 2>(g, 64 * S, sm, s, a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
+            case 3: mvk_fast_quad<T, 3>(g, 64 * S, sm, s, a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
+            case 4: mvk_fast_quad<T, 4>(g, 64 * S, sm, s, a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
+            case 5: mvk_fast_quad<T, 5>(g, 64 * S, sm, s, a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
+            case 6: mvk_fast_quad<T, 6>(g, 64 * S, sm, s, a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
+            case 7: mvk_fast_quad<T, 7>(g, 64 * S, sm, s, a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
+            default: mvk_fast_quad<T, 8>(g, 64 * S, sm, s, a, nsb, L.rem, L.W_tail, L.rg_bytes); break;
         }
         return true;
     }
@@ -728,7 +538,7 @@ static bool launch_pair(const DevMat & A, const void * ya, float * oa, const Dev
         const V4Layout & L = A.L;
         const int S = waves_for(L);
         const int cap = T == GGML_TYPE_Q8_0 && S == 8 && L.N == 512 && L.n_rg == 8 ? 12 : 0;
-        k_mv_fast_pair<T><<<dim3((unsigned) L.n_rg, 1, 2), 64 * S, r19_lds(cap, 64 * S, 0, S * 64 * sizeof(float)), s>>>(A.mat(0), B.mat(0), (const block_q8_1 *) ya,
+        mvk_fast_pair<T>(dim3((unsigned) L.n_rg, 1, 2), 64 * S, r19_lds(cap, 64 * S, 0, S * 64 * sizeof(float)), s, A.mat(0), B.mat(0), (const block_q8_1 *) ya,
             (const block_q8_1 *) yb, oa, ob, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes);
         return true;
     }
@@ -736,6 +546,7 @@ static bool launch_pair(const DevMat & A, const void * ya, float * oa, const Dev
 }
 
 bool mv_q8_pair(const DevMat & A, const void * ya, float * oa, const DevMat & B, const void * yb, float * ob, hipStream_t s) {
+    mv_units_load();
     static const bool off = getenv("G9_PAIR") && atoi(getenv("G9_PAIR")) == 0;
     if (off || g_generic || !A.quant() || !B.quant() || A.L.row || B.L.row) return false;
     const V4Layout & a = A.L, & b = B.L;
@@ -753,6 +564,7 @@ bool mv_q8_pair(const DevMat & A, const void * ya, float * oa, const DevMat & B,
 }
 
 bool mv_q8_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s, const F32Jobs * f, int nt) {
+    mv_units_load();
     static const bool off = getenv("G9_PAIR") && atoi(getenv("G9_PAIR")) == 0;
     if (off || g_generic) return false;
     const V4Layout & a = W[0]->L;
@@ -773,22 +585,6 @@ bool mv_q8_quad(const DevMat * const W[4], const void * const y[4], float * cons
     }
 }
 
-// MoE prefill: items (expert, first row) of NT rows each, blockIdx.z = the item
-template <ggml_type T, int NT>
-__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FASTN_WPE))) k_mv_fastn_items(const uint8_t * __restrict__ W0,
-        size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os, int N,
-        int nsb_full, int rem, int W_tail, size_t rg_bytes) {
-    const int2 it = items[blockIdx.z];
-    mv_fast_body<T, NT, 0>(W0 + (size_t) it.x * mat_bytes, y + (int64_t) it.y * ys, ys, out + (int64_t) it.y * os, os, N, nsb_full, rem, W_tail, rg_bytes, 0);
-}
-
-template <ggml_type T, int NT>
-__global__ void __launch_bounds__(512) k_mv_q8_items(const uint8_t * __restrict__ W0, size_t mat_bytes, const int2 * __restrict__ items,
-        const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
-    const int2 it = items[blockIdx.z];
-    mv_q8_body<T, NT>(W0 + (size_t) it.x * mat_bytes, y + (int64_t) it.y * ys, ys, out + (int64_t) it.y * os, os, N, nsb_full, rem, W_tail, rg_bytes, 0);
-}
-
 template <ggml_type T> static int items_nt() {
     if constexpr (Fast<T>::ok) { if (!g_generic) return 8; }
     const int m = q8_nt_mask<T>();
@@ -802,12 +598,12 @@ static void launch_items(const DevMat & W, const int2 * it, int n, const block_q
     const dim3 grid((unsigned) L.n_rg, 1, (unsigned) n);
 #define G9_IA W.d, L.mat_bytes, it, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes
     if constexpr (Fast<T>::ok) {
-        if (!g_generic) { k_mv_fastn_items<T, 8><<<grid, 64 * S, 8 * S * 64 * sizeof(float), s>>>(G9_IA); return; }
+        if (!g_generic) { mvk_fastn_items<T, 8>(grid, 64 * S, 8 * S * 64 * sizeof(float), s, G9_IA); return; }
     }
-    if (nt == 8) k_mv_q8_items<T, 8><<<grid, 64 * S, 8 * S * 64 * sizeof(float), s>>>(G9_IA);
-    else if (nt == 4) k_mv_q8_items<T, 4><<<grid, 64 * S, 4 * S * 64 * sizeof(float), s>>>(G9_IA);
-    else if (nt == 2) k_mv_q8_items<T, 2><<<grid, 64 * S, 2 * S * 64 * sizeof(float), s>>>(G9_IA);
-    else k_mv_q8_items<T, 1><<<grid, 64 * S, 1 * S * 64 * sizeof(float), s>>>(G9_IA);
+    if (nt == 8) mvk_q8_items<T, 8>(grid, 64 * S, 8 * S * 64 * sizeof(float), s, G9_IA);
+    else if (nt == 4) mvk_q8_items<T, 4>(grid, 64 * S, 4 * S * 64 * sizeof(float), s, G9_IA);
+    else if (nt == 2) mvk_q8_items<T, 2>(grid, 64 * S, 2 * S * 64 * sizeof(float), s, G9_IA);
+    else mvk_q8_items<T, 1>(grid, 64 * S, 1 * S * 64 * sizeof(float), s, G9_IA);
 #undef G9_IA
 }
 
@@ -817,6 +613,7 @@ static void launch_items(const DevMat & W, const int2 * it, int n, const block_q
     C(GGML_TYPE_IQ1_M) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_IQ4_XS)
 
 int mv_q8_items_nt(const DevMat & W) {
+    mv_units_load();
     if (W.L.row || !W.quant()) return 0;
     switch (W.L.type) {
 #define C(T) case T: return items_nt<T>();
@@ -827,6 +624,7 @@ int mv_q8_items_nt(const DevMat & W) {
 }
 
 bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+    mv_units_load();
     if (W.L.row || !W.quant() || n < 1) return false;
     const int2 * it = (const int2 *) items;
     const block_q8_1 * yb = (const block_q8_1 *) y;
@@ -860,121 +658,38 @@ int mv_mmq_cols(const DevMat & W) {
     return nc;
 }
 
-template <ggml_type T, bool R11 = false>
-static void launch_mmqk(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
-    const V4Layout & L = W.L;
-    static const int kq_env = getenv("G9_MMQ_KQ") ? atoi(getenv("G9_MMQ_KQ")) : 0;
-    const int tk = tune_get(TUNE_MMQ_K, L.type, L.N, L.K);
-    if constexpr (!R11 && (T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K))
-    if ((tk >= 0 ? tk : kq_env) == 1 && L.rem == 0) {   // k_mmq_kq: 128-row tiles, 256 threads (no partial superblock)
-        for (int i0 = 0; i0 < n; i0 += 65535) {
-            const dim3 grid((unsigned) (L.n_rg + 1) / 2, (unsigned) std::min(65535, n - i0)), blk(64, KQ_NW);
-#define G9_KA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.n_rg, (int) L.nsb_full, L.rg_bytes
-            if (nc == 8) k_mmq_kq<T, 8><<<grid, blk, 0, s>>>(G9_KA);
-            else if (nc == 16) k_mmq_kq<T, 16><<<grid, blk, 0, s>>>(G9_KA);
-            else if (nc == 64) k_mmq_kq<T, 64><<<grid, blk, 0, s>>>(G9_KA);
-            else k_mmq_kq<T, 32><<<grid, blk, 0, s>>>(G9_KA);
-#undef G9_KA
-        }
-        return;
-    }
-    if (mv_mmqk_share(L, W.d, nc, (const int *) it, n, y, ys, out, os, s)) return;   // G9_MMQK_SHARE
-    const int waves = mmqk_iq3<T> ? waves_for(L) : 1;
-    const size_t red = mmqk_iq3<T> ? 8 * waves * 64 * sizeof(float) : 0;
-    for (int i0 = 0; i0 < n; i0 += 65535) {   // grid y <= 65535
-        const dim3 grid((unsigned) L.n_rg, (unsigned) std::min(65535, n - i0));
-#define G9_MA_BASE W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes
-#define G9_MA G9_MA_BASE, L.rem
-        // G9_MMQK_TB (K-quants + IQ4_XS, NC 8 / 16, plus streamed IQ4_XS NC 32): the activation words of TB tokens loaded behind one wait (default 4; 1: one
-        // a token). Qwen4 35B pp ABBA vs 1: 512 +4.4 %, 1024 +3.5 %, 4K +2.8 %, 16K +1.2 %, 32K +1.6 %; bit-identical
-        static const int tb = getenv("G9_MMQK_TB") ? atoi(getenv("G9_MMQK_TB")) : 4;
-        static const bool iq4_str = getenv("G9_IQ4_STREAM") && !strcmp(getenv("G9_IQ4_STREAM"), "1");
-        if constexpr (T == GGML_TYPE_IQ4_XS && !R11) {
-            if (iq4_str && !L.rem && (nc == 16 || nc == 32) && (tb == 2 || tb == 4)) {
-                if (tb == 4 && nc == 16)      k_mmqk_iq4xs<16, 4><<<grid, 64, 0, s>>>(G9_MA_BASE);
-                else if (tb == 2 && nc == 16) k_mmqk_iq4xs<16, 2><<<grid, 64, 0, s>>>(G9_MA_BASE);
-                else                          k_mmqk_iq4xs<32, 2><<<grid, 64, 0, s>>>(G9_MA_BASE);
-                continue;
-            }
-        }
-        if constexpr (T == GGML_TYPE_Q2_K || T == GGML_TYPE_Q3_K) {
-            if (tb == 4 && nc == 16)      k_mmqk_items<T, 16, 4, false><<<grid, 64, 0, s>>>(G9_MA);
-            else if (nc == 32)            k_mmqk_items<T, 32, 1, false><<<grid, 64, 0, s>>>(G9_MA);
-            else                          k_mmqk_items<T, 16, 1, false><<<grid, 64, 0, s>>>(G9_MA);
-            continue;
-        }
-        constexpr bool kq3 = T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K;
-        const bool kq_tb = kq3 || (iq4_str && T == GGML_TYPE_IQ4_XS);
-        if (kq3 && tb == 2 && nc == 8) k_mmqk_items<T, 8, kq3 ? 2 : 1, R11><<<grid, 64 * waves, red, s>>>(G9_MA);
-        else if (kq3 && tb == 4 && nc == 8) k_mmqk_items<T, 8, kq3 ? 4 : 1, R11><<<grid, 64 * waves, red, s>>>(G9_MA);
-        else if (kq3 && tb == 2 && nc == 16) k_mmqk_items<T, 16, kq3 ? 2 : 1, R11><<<grid, 64 * waves, red, s>>>(G9_MA);
-        else if (kq_tb && tb == 4 && nc == 16) k_mmqk_items<T, 16, (kq3 || T == GGML_TYPE_IQ4_XS) ? 4 : 1, R11><<<grid, 64 * waves, red, s>>>(G9_MA);
-        else if (nc == 8) k_mmqk_items<T, 8, 1, R11><<<grid, 64 * waves, red, s>>>(G9_MA);
-        else if (nc == 16) k_mmqk_items<T, 16, 1, R11><<<grid, 64 * waves, red, s>>>(G9_MA);
-        else if (nc == 64) k_mmqk_items<T, 64, 1, R11><<<grid, 64 * waves, red, s>>>(G9_MA);
-        else k_mmqk_items<T, 32, 1, R11><<<grid, 64 * waves, red, s>>>(G9_MA);
-#undef G9_MA_BASE
-#undef G9_MA
-    }
-}
-
-template <ggml_type T>
-static void launch_mmq(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
-    const V4Layout & L = W.L;
-    for (int i0 = 0; i0 < n; i0 += 65535) {   // grid y <= 65535
-        const dim3 grid((unsigned) L.n_rg, (unsigned) std::min(65535, n - i0));
-#define G9_MA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes
-        if (nc == 8) k_mmq_items<T, 8><<<grid, 64, 0, s>>>(G9_MA);
-        else if (nc == 16) k_mmq_items<T, 16><<<grid, 64, 0, s>>>(G9_MA);
-        else if (nc == 64) k_mmq_items<T, 64><<<grid, 64, 0, s>>>(G9_MA);
-        else k_mmq_items<T, 32><<<grid, 64, 0, s>>>(G9_MA);
-#undef G9_MA_BASE
-#undef G9_MA
-    }
-}
-
 bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+    mv_units_load();
     const int nc = mv_mmq_cols(W);
     if (!nc || n < 1) return false;
     const int2 * it = (const int2 *) items;
     const block_q8_1 * yb = (const block_q8_1 *) y;
     if (W.L.r11) {
         switch (W.L.type) {
-            case GGML_TYPE_Q4_K: launch_mmqk<GGML_TYPE_Q4_K, true>(W, nc, it, n, yb, ys, out, os, s); return true;
-            case GGML_TYPE_Q5_K: launch_mmqk<GGML_TYPE_Q5_K, true>(W, nc, it, n, yb, ys, out, os, s); return true;
-            case GGML_TYPE_Q6_K: launch_mmqk<GGML_TYPE_Q6_K, true>(W, nc, it, n, yb, ys, out, os, s); return true;
+            case GGML_TYPE_Q4_K: mvk_mmqk<GGML_TYPE_Q4_K, true>(W, nc, it, n, yb, ys, out, os, s); return true;
+            case GGML_TYPE_Q5_K: mvk_mmqk<GGML_TYPE_Q5_K, true>(W, nc, it, n, yb, ys, out, os, s); return true;
+            case GGML_TYPE_Q6_K: mvk_mmqk<GGML_TYPE_Q6_K, true>(W, nc, it, n, yb, ys, out, os, s); return true;
             default: return false;
         }
     }
     switch (W.L.type) {
-        case GGML_TYPE_NVFP4: launch_mmq<GGML_TYPE_NVFP4>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_Q8_0:  launch_mmq<GGML_TYPE_Q8_0>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_Q2_K:  launch_mmqk<GGML_TYPE_Q2_K>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_Q3_K:  launch_mmqk<GGML_TYPE_Q3_K>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_Q4_K:  launch_mmqk<GGML_TYPE_Q4_K>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_Q5_K:  launch_mmqk<GGML_TYPE_Q5_K>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_Q6_K:  launch_mmqk<GGML_TYPE_Q6_K>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_IQ4_XS: launch_mmqk<GGML_TYPE_IQ4_XS>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_IQ3_XXS: launch_mmqk<GGML_TYPE_IQ3_XXS>(W, nc, it, n, yb, ys, out, os, s); return true;
-        case GGML_TYPE_IQ3_S: launch_mmqk<GGML_TYPE_IQ3_S>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_NVFP4: mvk_mmq<GGML_TYPE_NVFP4>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_Q8_0:  mvk_mmq<GGML_TYPE_Q8_0>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_Q2_K:  mvk_mmqk<GGML_TYPE_Q2_K>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_Q3_K:  mvk_mmqk<GGML_TYPE_Q3_K>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_Q4_K:  mvk_mmqk<GGML_TYPE_Q4_K>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_Q5_K:  mvk_mmqk<GGML_TYPE_Q5_K>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_Q6_K:  mvk_mmqk<GGML_TYPE_Q6_K>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_IQ4_XS: mvk_mmqk<GGML_TYPE_IQ4_XS>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_IQ3_XXS: mvk_mmqk<GGML_TYPE_IQ3_XXS>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_IQ3_S: mvk_mmqk<GGML_TYPE_IQ3_S>(W, nc, it, n, yb, ys, out, os, s); return true;
         default: return false;
     }
 }
 
-static int ids_waves(const V4Layout & L);
-
-// Fold the V4 descriptor into the launch. HIP still owns the entire argument lifetime.
-__global__ void __launch_bounds__(512) k_q6_static_pair(const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb,
-        const int * __restrict__ ids, int nz, const block_q8_1 * __restrict__ y, float * __restrict__ oa, float * __restrict__ ob) {
-    const bool b = (int) blockIdx.z >= nz;
-    const int z = b ? blockIdx.z - nz : blockIdx.z;
-    mv_q8_body<GGML_TYPE_Q6_K, 1>((b ? wb : wa) + (size_t) ids[z] * ids2_static::matrix_bytes,
-        y + z * ids2_static::input_step(nz), 0, (b ? ob : oa) + z * ids2_static::rows, 0,
-        ids2_static::rows, ids2_static::blocks, 0, 0, ids2_static::group_bytes, 0);
-}
-
 bool mv_q6_static_pair(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y,
                        int64_t yz, float * oa, float * ob, int64_t oz, hipStream_t s) {
+    mv_units_load();
     if (g_generic || Fast<GGML_TYPE_Q6_K>::ok || !A.quant() || !B.quant() ||
         !ids2_static::eligible(A.L, B.L, nz, yz, oz)) return false;
     if (getenv("G9_IDS2") || getenv("G9_IDS_S") || getenv("G9_IDS_SS") || getenv("G9_IDS_RULE") ||
@@ -983,7 +698,7 @@ bool mv_q6_static_pair(const DevMat & A, const DevMat & B, const int * ids, int 
     if (!s || hipStreamIsCapturing(s, &status) != hipSuccess || status != hipStreamCaptureStatusNone) return false;
     const int waves = ids_waves(A.L);
     const dim3 grid(8, 1, (unsigned) (2 * nz));
-    k_q6_static_pair<<<grid, 64 * waves, waves * 64 * sizeof(float), s>>>(
+    mvk_q6_static_pair(grid, 64 * waves, waves * 64 * sizeof(float), s,
         A.d, B.d, ids, nz, (const block_q8_1 *) y, oa, ob);
     return true;
 }
@@ -991,6 +706,7 @@ bool mv_q6_static_pair(const DevMat & A, const DevMat & B, const int * ids, int 
 
 bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y, int64_t yz, float * oa, float * ob, int64_t oz,
                 hipStream_t s) {
+    mv_units_load();
     const V4Layout & L = A.L;
     static const bool off = getenv("G9_IDS2") && atoi(getenv("G9_IDS2")) == 0;
     if (off || L.row || B.L.row || !A.quant() || nz < 1 || A.L.type != B.L.type || A.L.N != B.L.N || A.L.K != B.L.K ||
@@ -999,7 +715,7 @@ bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, con
     const dim3 grid((unsigned) L.n_rg, 1, (unsigned) (2 * nz));
     const block_q8_1 * yb = (const block_q8_1 *) y;
     switch (L.type) {
-#define C(T) case T:         if constexpr (Fast<T>::ok) { if (!g_generic) { k_mv_fast_ids2<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(A.d, B.d, L.mat_bytes, ids, nz,             yb, yz, oa, ob, oz, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes); return true; } }         k_mv_q8_ids2<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(A.d, B.d, L.mat_bytes, ids, nz, yb, yz, oa, ob, oz, (int) L.N, (int) L.nsb_full,             L.rem, L.W_tail, L.rg_bytes); return true;
+#define C(T) case T:         if constexpr (Fast<T>::ok) { if (!g_generic) { mvk_fast_ids2<T>(grid, 64 * S, S * 64 * sizeof(float), s, A.d, B.d, L.mat_bytes, ids, nz,             yb, yz, oa, ob, oz, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes); return true; } }         mvk_q8_ids2<T>(grid, 64 * S, S * 64 * sizeof(float), s, A.d, B.d, L.mat_bytes, ids, nz, yb, yz, oa, ob, oz, (int) L.N, (int) L.nsb_full,             L.rem, L.W_tail, L.rg_bytes); return true;
         C(GGML_TYPE_Q4_0) C(GGML_TYPE_Q4_1) C(GGML_TYPE_Q5_0) C(GGML_TYPE_Q5_1) C(GGML_TYPE_Q8_0) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0)
         C(GGML_TYPE_MXFP4) C(GGML_TYPE_NVFP4) C(GGML_TYPE_Q2_K) C(GGML_TYPE_Q3_K) C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_Q6_K)
         C(GGML_TYPE_IQ2_XXS) C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ3_S) C(GGML_TYPE_IQ1_S)
@@ -1009,7 +725,7 @@ bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, con
     }
 }
 
-static int ids_waves(const V4Layout & L) {
+int ids_waves(const V4Layout & L) {
     // exploration: waves a block (1..8) for the grouped kernels; G9_IDS_SL / G9_IDS_SS only for >= 9 / < 9 superblocks a row
     static const int ids_s = getenv("G9_IDS_S") ? atoi(getenv("G9_IDS_S")) : 0;
     static const int ids_sl = getenv("G9_IDS_SL") ? atoi(getenv("G9_IDS_SL")) : ids_s, ids_ss = getenv("G9_IDS_SS") ? atoi(getenv("G9_IDS_SS")) : ids_s;
@@ -1065,6 +781,7 @@ __global__ void __launch_bounds__(384) k_mv_iq4_gu(const uint8_t * __restrict__ 
 }
 
 bool mv_iq4_gu(const DevMat & gate, const DevMat & up, const int * ids, int nt, const void * y, void * hq, hipStream_t s) {
+    mv_units_load();
     auto fits = [](const V4Layout & l) {
         return l.type == GGML_TYPE_IQ4_XS && !l.row && !l.r11 && !l.r4 && l.cut == 1 &&
                l.K == 2048 && l.N == 512 && l.n_mat == 256 && l.g == 1 && l.W == 34 &&
@@ -1078,182 +795,14 @@ bool mv_iq4_gu(const DevMat & gate, const DevMat & up, const int * ids, int nt, 
     return true;
 }
 
-template <ggml_type T>
-__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_gate8(const uint8_t * __restrict__ W0, size_t mat_bytes,
-        const int * __restrict__ ids, const block_q8_1 * __restrict__ y, int64_t yz, float * __restrict__ out, int64_t oz, int N, int nsb_full, int rem,
-        int W_tail, size_t rg_bytes) {
-    const int z = blockIdx.z;
-    mv_fast_body<T, 1, 0>(W0 + (size_t) ids[z] * mat_bytes, y + (z / 8) * yz, 0, out + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
-}
-
-// Groups of 3/4 can have irregular column distances. One destination per
-// original selection, in the same split-K order as the pair kernel.
-template<ggml_type T, int Count>
-static __device__ __forceinline__ void ink_columns(const uint8_t * mat, size_t group, int code,
-        const block_q8_1 * y, int pitch, int shift, float * out, int N, int full, int rem, int tail) {
-    constexpr int BS=QT<T>::bs, G=g_of(BS), W=G*BS/4, BPQ=QT<T>::qk/QK8_1;
-    const int S=blockDim.x/64, lane=threadIdx.x%64;
-    const int wave=__builtin_amdgcn_readfirstlane(threadIdx.x/64);
-    extern __shared__ float red[];
-    __shared__ uint32_t lds[Fast<T>::lds_words > 0 ? Fast<T>::lds_words : 1];
-    Fast<T>::init(lds);
-    __syncthreads();
-    const uint8_t * base=mat+size_t(blockIdx.x)*group;
-    int dst[Count];
-    const CAS int * in[Count];
-    float acc[Count]={};
-#pragma unroll
-    for(int k=0;k<Count;k++) {
-        dst[k]=k ? ((code >> (7*k)) & 127)-1 : int(blockIdx.z);
-        in[k]=(const CAS int *)(y+(dst[k]>>shift)*pitch);
-    }
-    auto consume=[&](const uint32_t * words,int j) {
-#pragma unroll
-        for(int k=0;k<Count;k++) {
-            float tmp[1]={acc[k]};
-            fast_sb<T,1,0,0,G,BS,BPQ,W>(words,in[k],0,(int64_t)j*G*BPQ,tmp,lds);
-            acc[k]=tmp[0];
-            // Limit live Q8 activation loads to a pair at a time on gfx906.
-            if constexpr (T == GGML_TYPE_Q8_0 && Count == 4) {
-                if (k == 1) __builtin_amdgcn_sched_barrier(0);
-            }
-        }
-    };
-    uint32_t wa[W];
-    for(int j=wave;j<full;j+=S) {
-        load_words<W,0,W>(base+size_t(j)*W*256,lane,wa);
-        consume(wa,j);
-    }
-    if(rem && wave==full%S) {
-        const auto * sb=base+size_t(full)*W*256;
-#pragma unroll
-        for(int j=0;j<W;j++)wa[j]=j<tail?((const GAS uint32_t *)(sb+j*256))[lane]:0u;
-#pragma unroll
-        for(int k=0;k<Count;k++)
-            fast_blocks_tail<T,0,G,BS,BPQ>(wa,in[k]+int64_t(full)*G*BPQ*9,acc[k],lds,rem);
-    }
-#pragma unroll
-    for(int k=0;k<Count;k++)red[(k*S+wave)*64+lane]=acc[k];
-    __syncthreads();
-    if(!wave) {
-        const int row=blockIdx.x*64+lane;
-#pragma unroll
-        for(int k=0;k<Count;k++) {
-            float sum=0;
-            for(int j=0;j<S;j++)sum+=red[(k*S+j)*64+lane];
-            if(row<N)out[dst[k]*N+row]=sum;
-        }
-    }
-}
-
-template<ggml_type T>
-__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(T == GGML_TYPE_NVFP4 ? 6 : G9_FASTN_WPE)))
-k_ink_groups(const uint8_t * w,size_t bytes,const int * plan,const block_q8_1 * y,int pitch,int shift,
-             float * out,int N,int full,int rem,int tail,size_t group) {
-    const int a=blockIdx.z,code=plan[a];
-    if(code<0)return;
-    const auto * mat=w+size_t(code & 127)*bytes;
-    if(code>>21) {
-        ink_columns<T,4>(mat,group,code,y,pitch,shift,out,N,full,rem,tail);
-        return;
-    }
-    if(code>>14) {
-        ink_columns<T,3>(mat,group,code,y,pitch,shift,out,N,full,rem,tail);
-        return;
-    }
-    if(code>>7)ink_columns<T,2>(mat,group,code,y,pitch,shift,out,N,full,rem,tail);
-    else mv_fast_body<T,1,0>(mat,y+(a>>shift)*pitch,0,out+a*N,0,N,full,rem,tail,group,0);
-}
-
-// The routing and projection launches must agree on the maximum group.
-// A three-way match is legal in the four-column kernel.
-static int ink_group_limit(int writers) {
-    static const int limit = ink_group_override();
-    if (limit == 2 || limit == 4) return limit;
-    return writers <= 2 ? 2 : 4;
-}
-
-// The eight picks from each writer occupy a contiguous range of lanes.
-// Intersect seven ballots to find lanes with equal 7-bit expert IDs.
-// Each leader records the expert and up to three 1-based lane numbers.
-// Followers do no work. Reduction still walks each writer's picks in order.
-__global__ void k_ink_plan(const int * ids, int n, int * plan, int limit) {
-    const int i = threadIdx.x, id = i < n ? ids[i] : 0;
-    uint64_t peers = __ballot(i < n);
-#pragma unroll
-    for (int b = 0; b < 7; ++b) {
-        const bool bit = (id >> b) & 1;
-        const uint64_t mask = __ballot(bit);
-        peers &= bit ? mask : ~mask;
-    }
-    if (i >= n) return;
-    const uint64_t lower = (uint64_t(1) << i) - 1;
-    uint64_t above = peers & ~(lower | (uint64_t(1) << i));
-    if (__builtin_popcountll(peers & lower) % limit) { plan[i]=-1; return; }
-    int code=id;
-#pragma unroll
-    for (int k=1;k<4;k++) {
-        if (k<limit && above) {
-            code|=(1+__builtin_ctzll(above))<<(7*k);
-            above&=above-1;
-        }
-    }
-    plan[i]=code;
-}
-
-void ink_plan_groups(const int * ids, int n, int * plan, hipStream_t s) {
-    k_ink_plan<<<1, 64, 0, s>>>(ids, n, plan, ink_group_limit(n/8));
-}
-
-// A block takes the same branch in all waves. The same split-K and
-// reduction as mv_q8_ids apply to both outputs. No resort or scatter.
-template <ggml_type T>
-__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(T == GGML_TYPE_NVFP4 ? 6 : G9_FASTN_WPE)))
-k_ink_mv_pairs(const uint8_t * __restrict__ w, size_t bytes, const int * plan,
-               const block_q8_1 * y, int pitch, int shift, float * out, int N,
-               int full, int rem, int tail, size_t group) {
-    const int a = blockIdx.z, code = plan[a];
-    if (code < 0) return;
-    const int b = (code >> 7) - 1;
-    const auto * W = w + size_t(code & 127) * bytes;
-    const auto * x = y + (a >> shift) * pitch;
-    float * dst = out + a * N;
-    if (b < 0)
-        mv_fast_body<T,1,0>(W,x,0,dst,0,N,full,rem,tail,group,0);
-    else
-        mv_fast_body<T,2,0>(W,x,((b >> shift) - (a >> shift)) * pitch,
-                             dst,(b - a) * N,N,full,rem,tail,group,0);
-}
-
-bool ink_mv_grouped(const DevMat & W, const int * plan, int writers, bool gate,
-                  const void * y, float * out, hipStream_t s) {
-    const auto & L = W.L;
-    if (L.row || g_generic || writers < 2 || writers > 8) return false;
-    const int S = ids_waves(L);
-    auto launch = [&](auto tag) {
-        const dim3 grid((unsigned)L.n_rg,1,(unsigned)writers*8);
-        if (ink_group_limit(writers)==4) {
-            k_ink_groups<decltype(tag)::value><<<grid,64*S,4*S*64*sizeof(float),s>>>(
-                W.d,L.mat_bytes,plan,(const block_q8_1 *)y,L.K/QK8,gate?3:0,out,
-                L.N,L.nsb_full,L.rem,L.W_tail,L.rg_bytes);
-        }
-        else k_ink_mv_pairs<decltype(tag)::value><<<grid,64*S,2*S*64*sizeof(float),s>>>(
-            W.d,L.mat_bytes,plan,(const block_q8_1 *)y,L.K/QK8,gate?3:0,out,
-            L.N,L.nsb_full,L.rem,L.W_tail,L.rg_bytes);
-    };
-    if (L.type == GGML_TYPE_NVFP4) launch(std::integral_constant<ggml_type,GGML_TYPE_NVFP4>{});
-    else if (L.type == GGML_TYPE_Q8_0) launch(std::integral_constant<ggml_type,GGML_TYPE_Q8_0>{});
-    else return false;
-    return true;
-}
-
 bool mv_q8_gate8(const DevMat & W, const int * ids, int rows, const void * y, float * out, hipStream_t s) {
+    mv_units_load();
     const V4Layout & L = W.L;
     if (L.row || g_generic || rows < 2 || rows > 4) return false;
     const int S = ids_waves(L);
     const dim3 grid((unsigned) L.n_rg, 1, (unsigned) (8 * rows));
     auto launch = [&](auto tag) {
-        k_mv_gate8<decltype(tag)::value><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(
+        mvk_gate8<decltype(tag)::value>(grid, 64 * S, S * 64 * sizeof(float), s,
             W.d, L.mat_bytes, ids, (const block_q8_1 *) y, L.K / QK8, out, L.N,
             (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes);
     };
@@ -1264,6 +813,7 @@ bool mv_q8_gate8(const DevMat & W, const int * ids, int rows, const void * y, fl
 }
 
 bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s) {
+    mv_units_load();
     const V4Layout & L = W.L;
     if (L.row || !W.quant() || nz < 1) return false;
     const int S = ids_waves(L);
@@ -1273,9 +823,9 @@ bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_
     const block_q8_1 * yb = (const block_q8_1 *) y;
     switch (L.type) {
 #define C(T) case T: \
-        if constexpr (Fast<T>::ok) { if (!g_generic) { k_mv_fast_ids<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(W.d, L.mat_bytes, ids, yb, yz, out, oz, \
+        if constexpr (Fast<T>::ok) { if (!g_generic) { mvk_fast_ids<T>(grid, 64 * S, S * 64 * sizeof(float), s, W.d, L.mat_bytes, ids, yb, yz, out, oz, \
             (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes); return true; } } \
-        k_mv_q8_ids<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(W.d, L.mat_bytes, ids, yb, yz, out, oz, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, \
+        mvk_q8_ids<T>(grid, 64 * S, S * 64 * sizeof(float), s, W.d, L.mat_bytes, ids, yb, yz, out, oz, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, \
             L.rg_bytes); return true;
         C(GGML_TYPE_Q4_0) C(GGML_TYPE_Q4_1) C(GGML_TYPE_Q5_0) C(GGML_TYPE_Q5_1) C(GGML_TYPE_Q8_0) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0)
         C(GGML_TYPE_MXFP4) C(GGML_TYPE_NVFP4) C(GGML_TYPE_Q2_K) C(GGML_TYPE_Q3_K) C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_Q6_K)
@@ -1285,9 +835,5 @@ bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_
         default: return false;
     }
 }
-
-#define G9_RS_FOLD_MV_TU
-#include "../models/qwen4-35b-a3b/rs_fold.inc"   // G9_RS_FOLD: the row split join folded into k_mv_fast
-#undef G9_RS_FOLD_MV_TU
 
 } // namespace g9

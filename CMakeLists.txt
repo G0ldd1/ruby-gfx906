@@ -55,13 +55,26 @@ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
 set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/adapter_stack.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp src/core/launch_vram.cpp)
-foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/mv.hip src/kernels/gemm.hip src/core/model.cpp
+foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/gemm.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
           src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
         list(APPEND G9_SOURCES ${f})
     endif()
 endforeach()
+# the matvecs: mv.hip (the dispatch) and their kernels by family and quant type, so that they compile in parallel. A kernel is
+# instantiated in exactly one of these (src/kernels/mv_common.cuh).
+set(G9_MV_UNITS src/kernels/mv.hip src/kernels/mv_wide.hip src/kernels/mv_ink.hip src/kernels/mv_rs_fold.hip)
+foreach(u
+    generic_small generic_k245 generic_iq1 generic_iq2_x generic_iq2_s generic_iq3_s generic_iq3_xxs generic_q3_k
+    generic_q3_k_moe generic_q6_k generic_q6_k_moe fast_iq3_xxs fast_iq3_xxs_moe fast_iq3_s fast_iq3_s_moe fast_iq2_s
+    fast_iq2_s_moe fast_iq2_xxs fast_iq2_xxs_moe fast_iq2_xs fast_iq2_xs_moe fast_wide fast_iq4_xs fast_small mmq_small
+    mmq_iq3 mmq_q4_k mmq_q5_k mmq_q6_k mmq_q6_k_r11 row_iq4_nl row_iq4_xs row_r4x row_r4s row_4bit_n row_r42 row_r42h
+    row_q2_k row_q3_k row_q4_k row_q5_k row_q6_k row_iq1_s row_iq2_s row_iq2_xxs row_iq2_xs row_iq3_xxs row_iq3_s
+    row_q1_0_q2_0)
+    list(APPEND G9_MV_UNITS src/kernels/mv/mv_${u}.hip)
+endforeach()
+list(APPEND G9_SOURCES ${G9_MV_UNITS})
 list(APPEND G9_SOURCES src/kernels/mv_r19.hip)
 list(APPEND G9_SOURCES src/kernels/mv_r22.hip)
 list(APPEND G9_SOURCES src/kernels/mv_qgrid.hip)
@@ -78,7 +91,7 @@ target_include_directories(g9core PRIVATE ${LCPP}/ggml/src ${LCPP}/ggml/src/ggml
 target_compile_definitions(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:GGML_USE_HIP>)
 target_compile_options(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-result -Wno-unused-function -Wno-pass-failed>)
 # no fma contraction in the matvecs: fast and generic kernels must give bit-identical results
-set_source_files_properties(src/kernels/mv.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+set_source_files_properties(${G9_MV_UNITS} PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 # Glimmer: decode() and forward_n() columns must match bit for bit on every target (g9-gen --check-n)
 set_source_files_properties(src/models/muse-glimmer/glimmer.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 # k_gl_w4 (Glimmer's verify / decode with G9_GL_W4=1 and the DFlash-2 drafter): the same bits whichever caller, any launch width

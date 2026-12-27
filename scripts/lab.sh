@@ -7,6 +7,8 @@
 #   lab.sh co SRC.hip [OUT.co] [LIKE]  device code object of SRC with the engine's compile flags for LIKE (an engine
 #                                      source; default SRC itself when it is one, else src/kernels/mv.hip), nice 19.
 #                                      Rebuilding an engine source unchanged gives the no-op swap (swapall OUT.co).
+#                                      The matvec kernels are in src/kernels/mv/*.hip (by type), mv_wide.hip, mv_ink.hip and
+#                                      mv_rs_fold.hip; mv.hip itself has only the q8_1 quantiser and the fp32 matvecs.
 #   lab.sh syms FILE.co [PATTERN]      the kernels a code object defines (mangled, then demangled)
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
