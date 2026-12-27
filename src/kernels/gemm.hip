@@ -1006,6 +1006,7 @@ __global__ void k_mmq_red(const float * __restrict__ part, int ks, int N, int T,
 }
 
 #include "mmq_pf.inc"   // G9_PF_MMQ: k_mmq<1, true, true> with the next k-slice in flight
+#include "mmq_sg.inc"   // G9_MMQ_SG: the big Q8_0 v4 prompt GEMMs with the activations in SGPRs, no LDS
 
 // V3: wr [N][nsb + 1] from wsd [N][nsb]: wr[s] = D'(s - 1) / D'(s) (wr[0] = 1), wr[nsb] = D'(nsb - 1); D' = the last
 // nonzero D (zero superblocks have zero sub-scales, so any D' works for them)
@@ -1664,7 +1665,12 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         for (int j = 0; j < g.n && pf; ++j)
             pf = q8.c0[j] % 128 == 0 && (uint64_t) q8.rg_bytes[j] * (uint64_t) ((g.w[j]->L.N + 63) / 64) < ((uint64_t) 1 << 32);
         static const bool pfasm = !(getenv("G9_PF_ASM") && !strcmp(getenv("G9_PF_ASM"), "0"));   // k_mmq_pf's hand-scheduled loop
-        if (pf && pfasm && K % 128 == 0) k_mmq_pf<true><<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
+        // k_mmq_sg: same bits as k_mmq_pf, less energy per output (faster at the power cap); N >= 2048 and no split-K, where
+        // its 32-token x 256-row blocks fill the card
+        static const bool sgon = !(getenv("G9_MMQ_SG") && !strcmp(getenv("G9_MMQ_SG"), "0"));
+        if (pf && pfasm && sgon && K % 128 == 0 && N >= 2048 && ks == 1)
+            k_mmq_sg<<<dim3((unsigned) ((nt + 31) / 32), (unsigned) ((N + 255) / 256)), 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, kc, part, q8);
+        else if (pf && pfasm && K % 128 == 0) k_mmq_pf<true><<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
         else if (pf) k_mmq_pf<false><<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
         else k_mmq<1, true, true><<<grk, 256, 0, st_>>>(nullptr, nullptr, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
     } else if (g.sp == 2) {
