@@ -60,3 +60,5 @@ These commands preview the selected operation. A rollback needs a retained, stop
 ## CPU checks
 
 Run `python3 -IB tests/console224_test.py` for the HTTP and CLI fixtures. With Playwright and Chromium already available, run `python3 -B tests/console224_browser.py` for desktop and phone layouts. Set `RUBY_BROWSER` to a local Chromium executable if necessary. The fixture reports **Simulation** and uses no GPU. The browser suite is separate from the default CPU checks.
+
+With the CPU testbed already built, run `python3 -IB tests/testbed/console_bridge.py`. It connects the console to the real Python router and the native HTTP server with a scripted engine. It checks streamed replies, first-token timing, counters, redaction, listener isolation and strict schema errors. The testbed reads a local GGUF header and starts no model inference.

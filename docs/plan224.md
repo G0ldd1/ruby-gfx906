@@ -58,6 +58,12 @@ ruby compare my-model --profile proposed.json --vram 16 --apply
 
 Comparison shows changes in allowlisted settings and their sources. It recognizes the supported launch flags, common renamed options, inherited environment overrides and an oversized client context. A profile apply requires an existing matching GGUF, a supplied capacity and successful fit validation. It previews the changes, asks for confirmation, and keeps the previous registry as a backup. The comparison omits raw arguments, paths, author comments, keys and arbitrary environment values.
 
+## Moving existing profiles
+
+Use `ruby configure --kv tq4` for a supported Qwen model. The basic `pull` and `add` commands retain their existing KV choices. Portable TQ4 profiles require a supported single-card or layer layout. The importer checks the local GGUF before calculating the fit. Host KV, extra launch arguments and custom head or adapter paths require a local configuration.
+
+Docker command previews include the MTP head selected at registration. Keep the head inside the mounted models directory. If the head lives elsewhere, use the native command or change the deployment's mounts yourself.
+
 ## CPU evidence
 
 `python3 -B tests/plan224_test.py` exercises the pure and CLI entry points with synthetic capacities and temporary GGUFs. The fixture suite does not qualify a deployment.
