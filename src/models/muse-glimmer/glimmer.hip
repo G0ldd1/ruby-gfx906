@@ -723,8 +723,8 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     const int rk = comm_ ? rank_ : -1;
     std::function<TensorSlice(const TensorInfo &)> cut;
     if (comm_) cut = [&](const TensorInfo & t) { return glimmer_ts_slice(c0, t); };
-    const bool iq2_row = env_int("G9_GL_IQ2_ROW", 1) != 0;
-    const bool iq3_lm_v4 = env_int("G9_GL_IQ3_LM_V4", 1) != 0;
+    const bool iq2_row = env_int("G9_GL_IQ2_ROW", 0) != 0;
+    const bool iq3_lm_v4 = env_int("G9_GL_IQ3_LM_V4", 0) != 0;
     std::function<V4Layout(const TensorInfo &)> lfn;
     if (use_v4 || iq2_row || iq3_lm_v4) {
         lfn = [use_v4, iq2_row, iq3_lm_v4](const TensorInfo & t) {
