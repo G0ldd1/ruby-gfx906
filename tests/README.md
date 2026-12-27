@@ -27,8 +27,12 @@ non-zero if anything failed. No tag without a green SUMMARY in the release notes
 need node and the OpenAI and Anthropic JS SDKs (`G9_TEST_NODE`, `G9_TEST_OPENAI`, `G9_TEST_ANTHROPIC`).
 
 Two files decide which models the gate serves. `tests/models.conf` lists them: six today (qwen38, qwen4, inkling, qwen35-9b, qwen35-4b,
-flint). `tests/gate.conf` gives each one its projector, KLD base and bound — and carries one entry that `models.conf` does not,
-`muse-glimmer-ud-iq2xxs`, whose bound of 0.002657 is blessed but which no layer serves. Add the model to `models.conf` for that to change.
+flint). `tests/gate.conf` gives each one its projector, KLD base and bound — and carries two entries that `models.conf` does not,
+`muse-glimmer-ud-iq2xxs` (bound 0.003022) and `muse-glimmer-int4-q4k` (bound 0.001816). Both bounds are blessed from a `b89fff6` measurement
+against the pinned four-chunk base, and no layer serves either model, so no gate run applies them today. Add a model to `models.conf` for that
+to change. A bound is headroom on one measured mean (`--bless` prints mean × 1.05 + 0.0002), so it moves when a fork changes the numerics: the
+`muse-glimmer-ud-iq2xxs` bound rose from 0.002657 because that quant's decode KLD moved from 0.002498 to 0.002688 at `b89fff6`, for the reason
+given in [models/README.md](../models/README.md).
 `tests/models.local` and `tests/gate.local` replace either file without being committed.
 
 Rules:

@@ -26,7 +26,8 @@ Of the models on this page, `muse-glimmer`, `nemotron-cascade3` and `nemochonk` 
 
 [Ruby 2.2.0 measurements](../bench/2.2.0.md) cover five models, including quality checks for Inkling.
 The first four rows below are Ruby 2.2.2 against upstream llama.cpp at 150 W, and the pages they link to have older measurements, with their
-dates. The last four are this branch (`b89fff6` and `f95844f`) on one MI50 with no llama.cpp baseline, so only Ruby's own number is shown;
+dates. The next two are this branch at `b89fff6` on one MI50 against same-day `llama-bench` at `a08d6ab` on the same card. The last two, at
+`f95844f`, have no llama.cpp baseline, so only Ruby's own number is shown;
 [`bench/results.csv`](../bench/results.csv) holds the runs behind them.
 
 | Model | Decode, Ruby vs llama.cpp | Folder |
@@ -35,8 +36,8 @@ dates. The last four are this branch (`b89fff6` and `f95844f`) on one MI50 with 
 | Qwen4-35B-A3B (UD-Q4_K_XL; 7 quants on its page) | 139 vs 69.4 tok/s (2.0×); 257 with MTP (3.7×) | [qwen4-35b-a3b](qwen4-35b-a3b) |
 | Qwen3.8-27B (UD-IQ3_XXS) | 36.7 vs 18.9 tok/s (1.9×); 58.8 with MTP (3.1×) | [qwen3.8-27b](qwen3.8-27b) |
 | Inkling 2 Mini (UD-Q4_K_XL) | 92.4 vs 42.2 tok/s (2.2×) | [inkling-2-mini](inkling-2-mini) |
-| Muse Glimmer 1.5 30B (INT4-Q4_K) | 38.7 tok/s; 53.1 prose and 66.6 code with DFlash-2 | [source](../src/models/muse-glimmer) |
-| Muse Glimmer 1.5 30B (UD-IQ2_XXS) | 38.7 tok/s; 39.6 prose and 44.1 code with DFlash-2 | [source](../src/models/muse-glimmer) |
+| Muse Glimmer 1.5 30B (INT4-Q4_K) | 39.4 vs 29.6 tok/s (1.3×); 55.8 prose and 67.5 code with DFlash-2 | [source](../src/models/muse-glimmer) |
+| Muse Glimmer 1.5 30B (UD-IQ2_XXS) | 39.2 vs 19.5 tok/s (2.0×); 44.1 code with DFlash-2 (prose 35.7, slower than bare) | [source](../src/models/muse-glimmer) |
 | Nemotron-Labs-Cascade-3-30B-A3B (IQ4_NL) | 150.1 tok/s; 600.5 at pp2048 | [source](../src/models/nemotron-cascade3) |
 | NemoChonk-Nano-95B-A7B (UD-IQ2_XXS) | 73.2 tok/s; 93.1 with MTP | [source](../src/models/nemochonk) |
 
@@ -63,12 +64,18 @@ Decode feeds one token at a time, prefill a whole prompt at once.
 | Qwen3.8-27B | Huihui abliterated UD-DW-Q4_K_M | 0.00045 (99.2 %) | 0.00047 (98.7 %) | | |
 | Inkling 2 Mini | [unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | 0.00589 (97.2 %) | 0.00541 (97.1 %) | 0.00278 (99.1 %) | 0.00284 (99.2 %) |
 | Inkling 2 Mini | [GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) | 0.00532 (96.4 %) | 0.00479 (96.8 %) | | |
-| Muse Glimmer 1.5 30B | UD-IQ2_XXS | 0.002340 (97.8 %) | | | |
+| Muse Glimmer 1.5 30B | INT4-Q4_K | 0.001539 (98.4 %) | 0.001616 (98.1 %) | | |
+| Muse Glimmer 1.5 30B | UD-IQ2_XXS | 0.002688 (97.7 %) | 0.002619 (97.7 %) | | |
 | NemoChonk-Nano-95B-A7B | UD-IQ2_XXS | 0.003119 (98.1 %) | | | |
 
-Short context is 4 × 512 tokens; 128K is one 131,072-token window, scored at its end. Muse Glimmer's row is the blessed gate row in
-[`tests/gate.conf`](../tests/gate.conf), which sets its bound at 0.002657; NemoChonk's is the same four-chunk fixture and passes its family's
-0.05 bound. Nemotron-Labs-Cascade-3 is not in the table because its checks are not comparable: they ran on `g9-cascade3-test` over one
+Short context is 4 × 512 tokens; 128K is one 131,072-token window, scored at its end. Both Muse Glimmer rows are the blessed gate rows in
+[`tests/gate.conf`](../tests/gate.conf), which sets their bounds at 0.001816 and 0.003022; NemoChonk's is the same four-chunk fixture and passes
+its family's 0.05 bound. Both Muse rows were measured at `b89fff6` on the same frozen base as before, and the `UD-IQ2_XXS` decode figure is
+7.6 % above what upstream `Glimmer` measured on that base (0.002498). The cause is measured, not assumed: rerunning the same leg with
+`G9_GL_IQ2_ROW=0 G9_GL_IQ3_LM_V4=0` returns 0.002498 and loads 11.39 GB instead of 11.25 GB, so the whole difference is the two weight-layout
+switches that read IQ2 and IQ3 matrices over several columns at a time. That trade buys 140 MB of VRAM and 4.7 % to 6.3 % on quantized
+multi-column verify, and leaves the same file's prefill KLD unchanged at 0.002619. Nemotron-Labs-Cascade-3 is not in the table because its
+checks are not comparable: they ran on `g9-cascade3-test` over one
 545-token prompt with 8 top-1 positions scored, and read 0.005419 against a llama.cpp CPU reference at `5db20ea` and 0.012367 at `f95844f`.
 Both sit inside its 0.02 bound, but on a far smaller sample than any row above.
 

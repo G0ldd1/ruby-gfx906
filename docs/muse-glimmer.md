@@ -38,7 +38,7 @@ For image requests, use a base64 `data:` URL in an `image_url` content part. Gli
 - Ruby runs one inference sequence at a time and queues concurrent requests. The KV cache defaults to f16; `--kv f16|f16-q8_0|q8_0` (or `G9_KV`) trades a little quality for VRAM, about 23% smaller in `f16-q8_0` and 47% smaller in `q8_0`.
 - On two cards, add `-e G9_TSPLIT=0,1` before the image name. These are visible HIP device indices. This splits the model tensors across both cards. The drafter stays on the first card and the projector uses system RAM.
 - The selected layout must fit the model, KV cache and working buffers, plus the drafter if enabled. With `CTX` omitted, the server starts from 32,768 tokens and lowers the context to fit available VRAM. An explicit context that exceeds available VRAM produces a fit error.
-- The entrypoint passes `MODEL` as the positional GGUF, `CTX` as `--ctx`, and `MMPROJ` as `--mmproj`. `--dflash-file` takes an explicit container path. DFlash-2 adapts its draft depth between 3 and 15 tokens per cycle by default, with a compact body and head. Set `MTP=0` to disable DFlash-2.
+- The entrypoint passes `MODEL` as the positional GGUF, `CTX` as `--ctx`, and `MMPROJ` as `--mmproj`. `--dflash-file` takes an explicit container path. DFlash-2 adapts its draft depth between 3 and 15 tokens per cycle by default, with a compact body and head. Set `MTP=0` to disable DFlash-2. Leave it off for prose on a small quantization: on `UD-IQ2_XXS` that drafter accepts under one token a pass and costs about 9 % at temperature 0, where on `INT4-Q4_K` it gains 42 %.
 - ATEM renders chat and tool calls. Tool calls and JSON schemas are prompt-driven, with no grammar enforcement for `tool_choice: required` or `response_format`.
 
 ## Optional settings
@@ -55,7 +55,7 @@ Pass these with `-e` in Docker.
 | `G9_KV` | f16 | KV cache format: `f16`, `f16-q8_0` or `q8_0`. Same choice as `--kv` |
 | `G9_GL_GRAPH` | 1 | HIP graph capture and replay for decode and speculative verify. `G9_GRAPH=0` turns graphs off for every engine |
 | `G9_GL_GWARM` | 1 | Graph warmup steps run before capture |
-| `G9_GL_IQ2_ROW` | 1 | ROW layout for the medium IQ2_S and IQ2_XS matrices, where it beats v4 |
+| `G9_GL_IQ2_ROW` | 1 | ROW layout for the medium IQ2_S and IQ2_XS matrices, where it beats v4. Set it and `G9_GL_IQ3_LM_V4` to 0 together for upstream `Glimmer` numerics: that pair is what raises `UD-IQ2_XXS` decode KLD from 0.002498 to 0.002688, and it returns 140 MB of VRAM and 4.7 % to 6.3 % on quantized multi-column verify |
 | `G9_GL_IQ3_LM_V4` | 1 | v4 layout for the large IQ3_S lm_head, where it beats ROW and saves VRAM |
 | `G9_DFL_COMPACT` | 1 | Compact DFlash-2 body and head, packing only the drafted rows |
 | `G9_DFL_ADAPT` | 1 | Adaptive DFlash-2 depth between 3 and 15. `0` fixes it at 15 |

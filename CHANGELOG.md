@@ -24,6 +24,33 @@ so none of them is lost:
 `INT4-Q4_K` (14.92 GB) runs 38.7 bare on `f16` KV and 38.9–39.2 on `q8_0` KV, 53.1 prose and 66.6 code with adaptive DFlash-2 on `f16` KV,
 and 314.9 at pp512 and 283.8 at pp8192. `UD-IQ2_XXS` (11.25 GB) runs 38.7 bare, 39.6 prose and 44.1 code with DFlash-2, and 354.5 at pp512
 and 319.2 at pp8192. `g9-gen --check-n` finds no difference between the `forward_n` columns and `decode`.
+
+Measured against the same code one commit earlier — upstream `Glimmer` at `f1cfe90`, same card, same session, `--temp 0` throughout — the port
+moves three things and leaves the rest alone. Prefill is unchanged to within 0.02 % on both files at both prompt lengths. Bare decode is 2.2 % to
+2.6 % faster, and the mechanism is in the source rather than inferred: `f1cfe90` replayed no graph here, while this build captures the decode
+step through `DGraphs` (`G9_GL_GRAPH`, on by default). Quantized KV cache is new on this path, so it has no before-side: `f1cfe90` accepted
+`--kv` and ignored it, which is why its `q8_0` rows read the same as its `f16` rows. At `b89fff6` quantized KV costs 1.0 % of decode speed on
+`INT4-Q4_K` and nothing measurable on `UD-IQ2_XXS`, and 4.4 % of that file's mean KLD (0.001606 against 0.001539), at 6.2× headroom under the
+gate. Everything else in DFlash-2 is draft depth, not the verify engine: hold both builds at `--dflash-n-max 15` and the files separate again by
+only 2.1 % and 2.5 % on `INT4-Q4_K` and 4.7 % and 6.3 % on `UD-IQ2_XXS`, the same size as the bare-decode gain, while depth itself is worth a
+factor of 2.0 to 2.5. Of those four matched-depth pairs only the `UD-IQ2_XXS` pair accepts identically on both builds, so the `INT4-Q4_K` pair
+carries a token-acceptance change about as large as its speed change and is not a clean engine figure.
+
+Two quality notes. Mean KLD against the pinned four-chunk base is 0.001539 on `INT4-Q4_K`, identical to `f1cfe90`, and 0.002688 on
+`UD-IQ2_XXS`, 7.6 % above that build's 0.002498: `G9_GL_IQ2_ROW=0 G9_GL_IQ3_LM_V4=0` reproduces 0.002498 exactly, so the difference is the two
+weight-layout switches, which trade that much divergence for 140 MB of VRAM and the wider verify, and both sides pass the gate with 3.7× to spare
+([model notes](models/README.md)). The gate bound for `muse-glimmer-ud-iq2xxs` was re-blessed from 0.002657 to 0.003022, and
+`muse-glimmer-int4-q4k` has a bound of its own for the first time, 0.001816. Neither model is in `tests/models.conf`, so no gate run applies
+either bound yet.
+
+Same-day `llama.cpp` (`a08d6ab`, build `b13723`) on the same card gives the files their first baseline there, measured under the same idle
+protocol — one discarded warm-up, two measured runs. It gives 29.6 decode and 296.2 at pp512 on `INT4-Q4_K`, and 19.5 and 303.3 on
+`UD-IQ2_XXS`, so Ruby decodes 1.3× and 1.4× faster on `INT4-Q4_K` and 2.0× and 2.1× on `UD-IQ2_XXS` (`f16` then `q8_0` KV). Prefill at 512 tokens is 1.1× on `INT4-Q4_K` (+7.2 %) and 1.2× on
+`UD-IQ2_XXS` (+16.8 %), and at 8192 the two separate: `INT4-Q4_K` keeps only 2.6 % there, inside the noise floors, while `UD-IQ2_XXS` keeps
+11.7 %. The advantage is therefore widest where each token costs least, and it holds at long context only on the smaller file.
+DFlash-2's gain is also quant-dependent, and one published figure had the sign wrong — the `UD-IQ2_XXS` prose figure two paragraphs above: at
+`--temp 0`, adaptive depth on that quant's prose runs 35.7 against 39.15 bare, a 9 % loss rather than the 2 % gain that figure reads as, while the
+same depth on `INT4-Q4_K` prose runs 55.8 against 39.4. See [benchmarks](bench/README.md).
 [Settings](docs/env.md) · [Model notes](models/README.md) · [Source](src/models/muse-glimmer)
 
 ### New runtimes: Nemotron Cascade-3 and NemoChonk (`8a9d40c`, `251e236`, `f95844f`, `67def43`)
