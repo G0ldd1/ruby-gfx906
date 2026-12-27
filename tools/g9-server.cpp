@@ -82,6 +82,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <list>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -4090,10 +4091,40 @@ int main(int argc, char ** argv) {
     // first other message's text changed; the boundary is where the two token lists part (inside that message's header,
     // the same for every conversation with this system prompt and tools). 0 when there is nothing before that message,
     // or under 256 tokens.
+    // sys_boundary renders the whole conversation again and tokenizes it (130 ms at 100K tokens) to find one
+    // boundary that depends only on the system messages, the tools, the first other message and the settings. The
+    // answer is kept under exactly those (G9_SYS_CACHE=0: off) and reused when the prompt's tokens up to just past the
+    // boundary are also the same as when it was found, so it is the boundary the render would give.
+    struct SysHit { std::string key; std::vector<int32_t> head; int b; };
+    static std::mutex sys_mu;
+    static std::list<SysHit> sys_lru;
+    static const bool sys_cache = !getenv("G9_SYS_CACHE") || atoi(getenv("G9_SYS_CACHE")) != 0;
     auto sys_boundary = [&](common_chat_templates_inputs in, const std::vector<int32_t> & toks) -> int {
         size_t i = 0;
         while (i < in.messages.size() && (in.messages[i].role == "system" || in.messages[i].role == "developer")) ++i;
         if (i >= in.messages.size() || (i == 0 && in.tools.empty())) return 0;
+        std::string key;
+        if (sys_cache) {
+            for (size_t k = 0; k <= i; ++k) { key += in.messages[k].to_json_oaicompat().dump(); key += '\x1e'; }
+            for (const auto & t : in.tools) { key += t.name; key += '\x1f'; key += t.description; key += '\x1f'; key += t.parameters; key += t.defer_loading ? "1" : "0"; key += '\x1e'; }
+            char fl[64];
+            snprintf(fl, sizeof fl, "%d%d%d%d%d%d%d", (int) in.add_generation_prompt, (int) in.continue_final_message, (int) in.tool_choice,
+                     (int) in.parallel_tool_calls, (int) in.reasoning_format, (int) in.enable_thinking, (int) in.force_pure_content);
+            key += fl;
+            for (const auto & kv : in.chat_template_kwargs) { key += kv.first; key += '='; key += kv.second; key += '\x1e'; }
+            const std::time_t tt = std::chrono::system_clock::to_time_t(in.now);
+            std::tm tm{}; localtime_r(&tt, &tm);
+            char day[16]; strftime(day, sizeof day, "%Y-%m-%d", &tm);
+            key += day; key += in.grammar; key += in.json_schema;
+            std::lock_guard<std::mutex> lk(sys_mu);
+            for (auto it = sys_lru.begin(); it != sys_lru.end(); ++it) {
+                if (it->key != key || toks.size() < it->head.size() || !std::equal(it->head.begin(), it->head.end(), toks.begin())) continue;
+                sys_lru.splice(sys_lru.begin(), sys_lru, it);
+                const int b = sys_lru.front().b;
+                if (getenv("G9_SYS_CHECKPOINT_LOG")) fprintf(stderr, "g9-server: sys checkpoint at %d of %zu tokens (kept)\n", b, toks.size());
+                return b >= 256 && b < (int) toks.size() - 1 ? b : 0;
+            }
+        }
         common_chat_msg & mm = in.messages[i];
         if (!mm.content.empty()) mm.content.insert(0, "~#");
         else if (!mm.content_parts.empty()) mm.content_parts[0].text.insert(0, "~#");
@@ -4105,6 +4136,11 @@ int main(int argc, char ** argv) {
         if (getenv("G9_SYS_CHECKPOINT_LOG"))
             fprintf(stderr, "g9-server: sys checkpoint at %d of %zu tokens (%.1f ms)\n", b, toks.size(),
                     std::chrono::duration<double, std::milli>(clk::now() - t0).count());
+        if (sys_cache && (size_t) b < toks.size()) {   // kept with the prompt's tokens through the first one that differs
+            std::lock_guard<std::mutex> lk(sys_mu);
+            sys_lru.push_front(SysHit{key, std::vector<int32_t>(toks.begin(), toks.begin() + b + 1), b});
+            if (sys_lru.size() > 16) sys_lru.pop_back();
+        }
         return b >= 256 && b < (int) toks.size() - 1 ? b : 0;
     };
     // An OpenAI request's tools (Chat or Responses); names: the Responses tools that are not plain functions.
