@@ -54,7 +54,7 @@ add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
 set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
-set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/adapter_stack.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp)
+set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/adapter_stack.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp src/core/launch_vram.cpp)
 foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/mv.hip src/kernels/gemm.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
           src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip)
@@ -92,7 +92,8 @@ set_source_files_properties(src/kernels/mv_share.hip PROPERTIES COMPILE_OPTIONS 
 find_package(hip REQUIRED)
 find_package(rocblas REQUIRED)   # prefill GEMM (gemm.hip)
 target_link_libraries(g9core PRIVATE vendor::hash)
-target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host roc::rocblas OpenMP::OpenMP_CXX)
+find_library(G9_HSA_RUNTIME hsa-runtime64 HINTS ${hip_LIB_INSTALL_DIR} REQUIRED)   # launch_vram.cpp
+target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host roc::rocblas OpenMP::OpenMP_CXX ${G9_HSA_RUNTIME} ${CMAKE_DL_LIBS})
 
 # Standalone identity check. The test includes qwen35.hip to exercise the real model kernels.
 add_executable(q6x_test EXCLUDE_FROM_ALL tools/q6x_test.hip)

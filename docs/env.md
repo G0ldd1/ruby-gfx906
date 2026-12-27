@@ -317,6 +317,15 @@ See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
 | `G9_PIPE_STEPS` | `16` | Decode steps one pipelined call runs before it returns (half as many checks a group with `G9_PIPE_MTP`). | Tuning. | debug |
 | `G9_MOE_DEV` | on for the files `G9_FAST` covers and with a layer split, off otherwise | Qwen4 MoE prefill can group expert rows on the device to avoid a readback per layer. Set `0` to disable or `1` to request it for supported layouts. Row split always uses the shared row order, even with `G9_MOE_DEV=1`. | A/B only. | default |
 
+## Launch cost (gfx906, any model)
+
+Off by default and read once. The results do not change.
+
+| Variable | Default | What it does | When to use it | Status |
+|---|---|---|---|---|
+| `G9_R23_KARG` | 0 | Copies each launch's arguments to CPU-visible VRAM before the doorbell. | 1 turns it on. | opt-in |
+| `G9_R23_CODE` | 0 | A stub in front of each kernel loads its code with a few wide reads. | 1 turns it on. | opt-in |
+
 ## Loading
 
 | Variable | Default | What it does | When to change | Status |
