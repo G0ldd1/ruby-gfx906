@@ -64,7 +64,7 @@ def check(port):
     para = "long text used to occupy context and test GPU release after client abort"
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
     try:
-        long_text = para * 800 if check_kept_prefix else para * 9000 + " a" * 45000
+        long_text = para * 800 if check_kept_prefix else para * 6000 + " a" * 30000   # about 108K tokens: under the 131072 context
         body = prompt(prefix + long_text, True)
         conn.request("POST", route, json.dumps(body), {"Content-Type": "application/json"})
         deadline = time.monotonic() + 45
