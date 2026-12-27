@@ -114,6 +114,21 @@ void run(const fs::path & files) {
     const auto infinity = files / "infinite";
     peft(infinity, "base_model.model.layers.3.self_attn.q_proj", 4, 2, false, false, true);
 
+    // Rank 0 releases mapped pages after upload. Rank 1 must still see all replacement bytes.
+    const auto pages = files / "pages.gguf";
+    constexpr size_t count = 256 * 128;
+    gguf(pages, "qwen35", false, {{q,256,128,GGML_TYPE_F32,std::vector<float>(count, 1.0f)}});
+    GGUFFile split;
+    split.open(pages);
+    const auto & tensor = split.at(q);
+    split.discard_pages(tensor);
+    need(at(split, q, count / 2) == 1, "file-backed weight changed on reread");
+    const std::vector<uint8_t> replacement(count * sizeof(float), 0x5a);
+    split.replace(q, GGML_TYPE_F32, std::vector<uint8_t>(replacement));
+    need(tensor.own && tensor.nbytes == replacement.size(), "expected owned replacement");
+    split.discard_pages(tensor);
+    need(!memcmp(split.data(tensor), replacement.data(), replacement.size()), "discard corrupted adapter weight");
+
     GGUFFile stacked;
     stacked.open(q4);
     const std::vector<AdapterSpec> specs = {{p, 0.5f}, {adapter, -0.25f}, {alias, 1}};

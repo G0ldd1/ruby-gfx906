@@ -309,11 +309,6 @@ public:
         slot_bytes_ = align_ + ((rb_ + align_ - 1u) & ~(align_ - 1u));
         const int cache_mb = getenv("G9_PLE_CACHE_MB") ? std::max(0, atoi(getenv("G9_PLE_CACHE_MB"))) : 512;
         cache_ = std::make_unique<PleRowCache>(rb_, (size_t) cache_mb << 20);
-        // Advise kernel not to keep the 21.8 GB mmap resident in page cache when streaming directly
-        if (direct_ && mmap_base_ && tensor_bytes_ >= 4096u) {
-            const uintptr_t a = (uintptr_t) mmap_base_, a0 = a & ~(uintptr_t) 4095u;
-            (void) madvise((void *) a0, (a + tensor_bytes_ - a0) & ~(size_t) 4095u, MADV_DONTNEED);
-        }
         PleIoUring probe_ring;
         const bool want_uring = !getenv("G9_PLE_URING") || atoi(getenv("G9_PLE_URING")) != 0;
         use_uring_ = want_uring && probe_ring.init(64);
@@ -332,6 +327,7 @@ public:
     }
 
     bool ok() const { return fd_ >= 0; }
+    bool direct() const { return direct_; }
     int fd() const { return fd_; }
     size_t tensor_off() const { return tensor_off_; }
     size_t rb() const { return rb_; }

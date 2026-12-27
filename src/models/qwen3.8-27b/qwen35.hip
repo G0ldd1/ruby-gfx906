@@ -2975,6 +2975,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             const GGUFFile & pff = pf_ ? *pf_ : f;
             ple_io_ = std::make_shared<PleDirect>(pff.file_path(*pemb_t_), pemb_t_->offset, pemb_t_->nbytes,
                                                   ggml_row_size(pemb_t_->type, c.ple_dim), pff.data(*pemb_t_));
+            if (ple_io_->direct()) pff.discard_pages(*pemb_t_);
             if (ple_io_->ok()) ple_ctx_ = std::make_unique<PleDirect::IoCtx>(*ple_io_, 256);
             else ple_io_.reset();
         }

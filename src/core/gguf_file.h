@@ -73,6 +73,8 @@ public:
     const TensorInfo * find(const std::string & name) const;
     const TensorInfo & at(const std::string & name) const;              // throws if missing
     const uint8_t * data(const TensorInfo & t) const { return t.own ? t.own : (t.file ? extra_[t.file - 1].map : map_) + t.offset; }
+    // Release only full file-backed pages. A later split rank can still need the same tensor.
+    void discard_pages(const TensorInfo & t) const;
     // other bytes, in another type if given, for one matrix or array of the same shape (LoRA adapters: adapter.h)
     void replace(const std::string & name, ggml_type type, std::vector<uint8_t> && bytes);
     bool replaced() const { return !own_.empty(); }
