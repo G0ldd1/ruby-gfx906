@@ -144,6 +144,7 @@ g9_tool(g9-device-test)   # the device eligibility rule and the record's failure
 g9_tool(g9-clef-test)
 target_include_directories(g9-clef-test PRIVATE ${LCPP}/vendor)
 g9_tool(g9-loader-test)   # CPU only: crafted / truncated / corrupted GGUF headers, split parts, load checks (tests/lib.sh UNIT)
+g9_tool(g9-ggufscan llama-common vendor::hash)   # CPU only: the GGUF checks of the loader on their own (tests/gguf_scan.py)
 g9_tool(g9-checkpoint-test)
 g9_tool(g9-repack-test)
 g9_tool(g9-mvtest)
