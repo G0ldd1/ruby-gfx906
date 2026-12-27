@@ -807,6 +807,26 @@ def chat__json_schema():
 
 
 @check
+def chat__json_schema_strict_preflight():
+    for api in (APIS["chat"], APIS["responses"]):
+        for flag in ("true", True):
+            k = key()
+            E.say(k, '{"x":1}')
+            f = {"name": "strict", "strict": flag, "schema": {"type": "object"}}
+            extra = ({"response_format": {"type": "json_schema", "json_schema": f}} if api is APIS["chat"] else
+                     {"text": {"format": dict(f, type="json_schema")}})
+            path = "/v1/chat/completions" if api is APIS["chat"] else "/v1/responses"
+            status, content, data = S.raw("POST", path, api.body([("user", k)], stream=True, **extra))
+            if flag is True:
+                eq(status, 200)
+                eq(E.log(k)[0]["grammar"], True)
+            else:
+                eq(status, 400, "reject invalid strict before opening stream")
+                eq("strict" in data.decode(), True)
+                eq(E.log(k), [])
+
+
+@check
 def chat__json_schema_beside_tools():
     schema = {"type": "object", "properties": {"path": {"type": "string"}, "n": {"type": "integer"}}, "required": ["path", "n"], "additionalProperties": False}
     chat = {"response_format": {"type": "json_schema", "json_schema": {"name": "p", "schema": schema}}, "tools": [{"type": "function", "function": {"name": "read", "parameters": READ}}]}

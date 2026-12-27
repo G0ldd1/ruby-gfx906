@@ -639,7 +639,11 @@ inline json responses_to_oai(json b, json * names = nullptr, bool late_system = 
         if (!tx.is_object()) throw bad_request("text must be an object");
         const json f = tx.contains("format") ? tx.at("format") : json();
         const std::string ty = resp_str(f, "type");
-        if (ty == "json_schema") o["response_format"] = json{{"type", "json_schema"}, {"json_schema", {{"name", resp_str(f, "name")}, {"schema", need(f, "schema", "text.format")}}}};
+        if (ty == "json_schema") {
+            json spec = {{"name", resp_str(f, "name")}, {"schema", need(f, "schema", "text.format")}};
+            if (f.contains("strict")) spec["strict"] = f.at("strict");
+            o["response_format"] = json{{"type", "json_schema"}, {"json_schema", spec}};
+        }
         else if (ty == "json_object") o["response_format"] = json{{"type", "json_object"}};
         else if (!f.is_null() && ty != "text") throw bad_request("text.format.type must be text, json_object or json_schema");
     }
@@ -832,6 +836,10 @@ inline json response_schema(const json & rf) {
     if (t == "json_schema") {
         const json & js = need(rf, "json_schema", "response_format");
         if (!js.is_object()) throw bad_request("response_format.json_schema must be an object");
+        if (js.contains("strict") && !js.at("strict").is_null() && !js.at("strict").is_boolean())
+            throw bad_request("response_format.json_schema.strict must be a boolean");
+        if (js.contains("strict") && js.at("strict") == true && !js.contains("schema"))
+            throw bad_request("strict response_format needs a schema");
         if (!js.contains("schema")) return json{{"type", "object"}};
         if (!js.at("schema").is_object()) throw bad_request("response_format.json_schema.schema must be an object");
         return js.at("schema");

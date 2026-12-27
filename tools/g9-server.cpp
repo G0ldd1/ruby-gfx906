@@ -4072,7 +4072,12 @@ int main(int argc, char ** argv) {
             body["tools"] = keep;
             body["tool_choice"] = "required";
         }
-        const json schema = g9api::response_schema(body.contains("response_format") ? body["response_format"] : json());
+        const json & format = body.contains("response_format") ? body.at("response_format") : json();
+        const json schema = g9api::response_schema(format);
+        const bool strict_answer = !schema.is_null() && format.value("type", "") == "json_schema" &&
+            format.at("json_schema").contains("strict") && format.at("json_schema").at("strict") == true;
+        if (strict_answer && glim)
+            throw std::invalid_argument("strict JSON Schema requires grammar enforcement. Glimmer supports prompt guidance only");
         if (glim) {   // Muse Glimmer: its own renderer and reply parser (src/text/glimmer_chat), no Jinja
             namespace gl = g9::glimmer;
             const json msgs = body.at("messages");
@@ -4349,6 +4354,12 @@ int main(int argc, char ** argv) {
             auto one = [&](const char * t) { const auto v = tx.tokenize(t, false, true); return v.size() == 1 ? v[0] : -1; };
             g.ink_call = one("<|content_invoke_tool_json|>"); g.ink_text = one("<|content_text|>"); g.ink_think = one("<|content_thinking|>");
             if (g.ink_call < 0 || g.ink_text < 0 || g.ink_think < 0) throw std::runtime_error("internal: Inkling's block tokens not found");
+        }
+        if (strict_answer) {
+            // Fail before SSE headers even when the sampler would otherwise allow unconstrained text.
+            Sampler probe(g.sp, tx.n_vocab());
+            if (!g.grammar || !probe.set_tool_grammar(tx, *g.grammar))
+                throw std::invalid_argument("strict JSON Schema grammar could not be loaded. Simplify the schema");
         }
         if (strict) {
             // The sampler tolerates a grammar that did not compile: look here whether there is one to hold the model to.
