@@ -60,7 +60,7 @@ RUN python3 /tmp/ruby_harness/build_pyz.py /usr/local/share/ruby/ruby-harness.py
     && chmod +x /usr/local/bin/ruby-entrypoint \
     && ln -s ruby-entrypoint /usr/local/bin/ruby-harness && ln -s ruby-entrypoint /usr/local/bin/chat
 # model management (docs/models.md): ruby pull / list / add / remove / serve; the tools (docs/utilities.md): ruby inspect ...
-COPY scripts/ruby.py scripts/ruby_router.py scripts/ruby_models_api.py models/manifest.json /usr/local/lib/ruby/
+COPY scripts/ruby.py scripts/ruby_router.py scripts/ruby_ops.py scripts/ruby_models_api.py models/manifest.json /usr/local/lib/ruby/
 COPY scripts/ruby_kit /usr/local/lib/ruby/ruby_kit
 RUN chmod +x /usr/local/lib/ruby/ruby.py && ln -s /usr/local/lib/ruby/ruby.py /usr/local/bin/ruby
 

@@ -148,6 +148,7 @@ def start(router, inference, handler, port, *, read=None, simulated=False):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), Console)
     srv.endpoint = ("127.0.0.1" if host == "0.0.0.0" else host, api_port)
     srv.hosts = {"%s:%s" % (h, srv.server_port) for h in ("127.0.0.1", "localhost")}
+    router.ops.collect_timings = True
     srv.router, srv.key = router, handler.api_key
     srv.admin = handler.models_admin_key if handler.models_admin_enabled else None
     srv.monitor = Monitor(router, **({"read": read} if read else {}))

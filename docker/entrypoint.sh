@@ -34,7 +34,8 @@ fi
 
 # ---- model management (docs/models.md): docker run ... IMAGE pull MODEL | list | add | remove | serve
 case "${1:-}" in
-    pull|list|add|remove|serve|inspect|configure|doctor|client|bench|catalog|top|transcript|profile) exec python3 /usr/local/lib/ruby/ruby.py "$@" ;;
+    --version) exec python3 /usr/local/lib/ruby/ruby.py "$@" ;;
+    pull|list|add|remove|serve|inspect|configure|doctor|client|bench|catalog|top|transcript|profile|plan|compare|library|update) exec python3 /usr/local/lib/ruby/ruby.py "$@" ;;
 esac
 # ---- end model management
 

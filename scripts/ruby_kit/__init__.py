@@ -5,7 +5,8 @@ Standard library only. Files, server replies and profiles are untrusted input: b
 import importlib
 
 COMMANDS = {"inspect": "inspector", "configure": "configure", "doctor": "doctor", "client": "clients", "bench": "bench", "catalog": "catalog",
-            "top": "top", "transcript": "transcript", "profile": "tuning"}
+            "top": "top", "transcript": "transcript", "profile": "tuning", "plan": "plan224",
+            "library": "library", "compare": "profiles", "update": "update"}
 
 
 def add_commands(sub, common):

@@ -1024,7 +1024,6 @@ def main(argv=None):
         sys.path.insert(0, HERE)
     try:                                              # the tools (docs/utilities.md); the commands above work without them
         import ruby_kit
-        ruby_kit.COMMANDS.update(plan="plan224", library="library", compare="profiles")
         ruby_kit.add_commands(sub, common)
     except ImportError as e:
         ruby_kit = None
