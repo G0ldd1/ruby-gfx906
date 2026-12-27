@@ -129,6 +129,8 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_ATTN_PF_Q8` | 0 | Prompts of up to 4,096 tokens on a `q8_0` or `tq4` KV cache: `1` unpacks the keys and values to fp16 and runs the f16 attention on them (about 2 MB on Qwen4). This changes the numbers. Checked on `q8_0`: on 12K tokens it stayed inside my limits (KLD 0.0180 against 0.0183). Experimental on `tq4`, where it went over them (0.0280 against 0.0273). `0`: one launch a token. | A/B. | experimental |
 | `G9_ATTN2_Q4` | 0 | Qwen4 with a `q8_0` KV cache, one token at a time in short contexts: `1` uses the int8 attention kernel of Qwen3.8-27B. No speed figure yet. | A/B. | experimental |
 | `G9_QSA_SC` | `1` | Qwen4 prompts past 2K: the indexer scores without LDS (same bits). `0`: the kernel decoding uses. With host KV, against `0`: 1 % faster at 43K tokens, 2 to 3 % at 77K and 117K. | Comparing the two. | debug |
+| `G9_QSA_FAST` | 1 | Qwen4 sparse-attention selection (decode, MTP verify, prompt groups): k_qsa_topk2 and k_qs_score instead of k_qsa_topk and k_qsa_score, exact equivalents (the same picks, the same bits). Rows of more than 32K blocks keep k_qsa_topk; inside a Q4 HIP graph (positions on the card) and with `G9_QSA_SC_C`, and for prompt groups with `G9_QSA_TK=1`, the kernels those choose run instead. `0`: the old kernels. | A/B. | default |
+| `G9_QSA_AUDIT` | unset | With `G9_QSA_FAST`: also runs the old selection kernels every step and counts differing scores and list entries (stderr). Slow. | Checking. | debug |
 
 ## Prefill (GEMM path)
 
