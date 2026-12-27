@@ -43,7 +43,7 @@ if [ -n "${G9_SKIP_BUILD:-}" ] || bash scripts/build.sh $UNIT > "$OUT/A-build.lo
   done
 else res A.build FAIL "build failed (A-build.log)"; fi
 # Host-only fixtures run against this exact tree, without inference devices or outside services.
-for suite in kit_test plan224_test update224_test console224_test ops224_router_test api81_management_test; do
+for suite in kit_test plan224_test update224_test console224_test ops224_router_test api81_management_test api81_smoke_test profile224_test; do
   if timeout 120 python3 -IB "$T/$suite.py" > "$OUT/A-$suite.txt" 2>&1; then
     res "A.$suite" PASS "$(grep '^Ran ' "$OUT/A-$suite.txt" | tail -1)"
   else
