@@ -48,6 +48,7 @@ EMBED_PATHS = {"/v1/embeddings", "/embeddings"}
 RERANK_PATHS = {"/v1/rerank", "/rerank", "/v1/reranking", "/reranking"}
 CHAT_PATHS = {"/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions", "/v1/messages",
               "/api/chat", "/api/generate"}
+CONSOLE_ROUTES = {"overview", "support", "action", "plan", "play"}
 WANT = {"embed": "an embedding", "rerank": "a reranker", "chat": "a chat"}
 # The Gemini API names its model in the path. google-genai for Python uses /v1 for the calls when it is given only a base_url
 GEMINI = re.compile(r"/v1(?:beta)?/models/([^/:]{1,256})(:[A-Za-z]+)?$")
@@ -63,6 +64,12 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
        "transfer-encoding", "upgrade", "content-length", "host", "authorization", "x-api-key", "x-goog-api-key",
        "x-ruby-model-admin-key", "x-ruby-request-id", "x-ruby-strict-mode", "x-ruby-require-strict",
        "x-ruby-error-code", "x-ruby-remedy"}
+
+
+def console_route(path):
+    prefix = "/ruby/v1/"
+    decoded = urllib.parse.unquote(path)
+    return decoded.startswith(prefix) and decoded[len(prefix):].partition("/")[0] in CONSOLE_ROUTES
 
 
 def log(msg):
@@ -315,8 +322,8 @@ class Router:
             info = ruby_models_api.record(self, b)
             return (200, info) if info["state"] == "ready" else (503, None)
 
-    def acquire(self, name, req=None):
-        """the ready backend for name, with a request counted on it; loads (and unloads others) as needed."""
+    def acquire(self, name, req=None, *, ready_only=False):
+        """Lease a ready backend. Inference can load or evict unless ready_only is set."""
         b = self.backends[name]
         wait_s = self.queue_timeout if req is not None and self.ops.queue_enabled else self.queue_timeout + self.load_timeout
         deadline = time.monotonic() + wait_s
@@ -334,6 +341,9 @@ class Router:
                     raise ruby_ops.RequestError(409, "model_switching", "This model is switching.",
                                                 "Wait for the switch to finish and retry.")
                 self._check_exit(b)
+                if ready_only and b.state != "ready":
+                    raise ruby_ops.RequestError(503, "model_not_ready", "The requested model is not ready.",
+                                                "Check the model state or explicitly load it before reading diagnostics.")
                 eligible = self.ops.eligible(req, b)
                 if eligible and b.state == "ready":
                     b.inflight += 1
@@ -885,8 +895,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return True
 
     def handle_expect_100(self):
-        if ruby_models_api.model_route(urllib.parse.urlsplit(self.path).path):
-            return True         # it never reads a body: its final answer takes the place of "100 Continue"
+        path = urllib.parse.urlsplit(self.path).path
+        if console_route(path) or ruby_models_api.model_route(path):
+            return True         # the final answer takes the place of "100 Continue"
         if self.command in ("POST", "PUT", "DELETE") and not self.accept_body():
             return False
         return super().handle_expect_100()
@@ -950,11 +961,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # ---------------------------------------------------------------------------------------------------- routes
 
+    def console_not_found(self):
+        # The inference port never consumes console payloads or forwards them upstream.
+        self.close_connection = True
+        return self.send_json(404, {"error": {"message": "No such endpoint.",
+                                              "type": "not_found_error", "code": 404}}, no_store=True)
+
     def do_HEAD(self):
         self.do_GET()
 
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
+        if console_route(u.path):
+            return self.console_not_found()
         # API81 management owns this subtree. Never forward it to a backend.
         if ruby_models_api.model_route(u.path):
             return ruby_models_api.serve(self, u)
@@ -1002,6 +1021,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urllib.parse.urlsplit(self.path)
+        if console_route(u.path):
+            return self.console_not_found()
         # API81 management owns this subtree and checks its own requests. Never forward it to a backend.
         if ruby_models_api.model_route(u.path):
             return ruby_models_api.serve(self, u)
@@ -1122,7 +1143,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         try:
             req = R.ops.begin(R, name)
-            b = R.acquire(name, req)
+            b = R.acquire(name, req, ready_only=self.command in ("GET", "HEAD"))
             up = http.client.HTTPConnection("127.0.0.1", b.port, timeout=self.request_timeout)
             hdr = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
             hdr["Content-Length"] = str(len(body))
