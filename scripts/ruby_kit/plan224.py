@@ -203,11 +203,17 @@ def plan(payload):
         host += values["host_kv_kib"] * settings["ctx"] * settings["slots"] / (1 << 20)
     if host is None:
         warnings.append("Host memory is unknown. Check lookup table and projector requirements separately.")
-    draft_gib = values["draft_gib"] if settings["mtp"] else 0
+    draft_gib = values["draft_gib"]
+    total_weights = values["weights_gib"]
+    if draft_gib is not None and draft_gib > total_weights:
+        return unavailable("Draft weights must be included in the total weight budget.", False)
+    trunk_weights = total_weights - (draft_gib or 0)
+    if not settings["mtp"]:
+        draft_gib = 0
     adapter_gib = values["adapter_gib"] if settings["adapter"] != "none" else 0
-    uncertain = draft_gib is None or adapter_gib is None or layout in ("row", "tensor")
+    uncertain = adapter_gib is None or layout in ("row", "tensor")
     if draft_gib is None:
-        warnings.append("MTP allocation is unknown. Supply draft facts or explicitly turn MTP off.")
+        warnings.append("MTP weights are included in the supplied total. Their separate share is unknown.")
     if adapter_gib is None:
         warnings.append("Adapter allocation is unknown. Inspect its weights on the host.")
     if layout in ("row", "tensor"):
@@ -228,7 +234,7 @@ def plan(payload):
     extras = (draft_gib or 0, values["projector_gib"] or 0, adapter_gib or 0)
     results = []
     for option in options:
-        rows, active = estimate(cards, settings, values["weights_gib"], cache, work, extras, option)
+        rows, active = estimate(cards, settings, trunk_weights, cache, work, extras, option)
         result = evaluate(rows, dict(settings, layout=option), active, warnings, host, tradeoff=tradeoff)
         results.append(result)
         if result["fits"]:

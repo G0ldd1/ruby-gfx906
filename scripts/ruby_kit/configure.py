@@ -370,7 +370,7 @@ def run_settings(a, rb):
     """The explicit configuration path. No launch happens here."""
     import json
 
-    from . import library, plan224
+    from . import gguf, library, plan224
 
     if a.no_vision and a.mmproj or a.layout and (a.split or a.one_card):
         raise KitError("Use just one layout flag and one vision selection.")
@@ -379,8 +379,13 @@ def run_settings(a, rb):
     if a.json and (a.save or a.write):
         raise KitError("Use --json for preview. Use --save or --write in a separate command.")
     mdir = rb.models_dir(a.models_dir)
-    path = find(a.model, a, rb)
-    loaded = planner.Loaded(path).need_chat()
+    try:
+        path = find(a.model, a, rb)
+        loaded = planner.Loaded(path).need_chat()
+    except (KitError, gguf.GGUFError, OSError):
+        if a.json:
+            raise KitError("The selected GGUF is missing, incomplete or unsupported. Run ruby library for file details.") from None
+        raise
     entry = rb.load_registry(rb.registry_path(mdir, a.registry))["models"].get(a.model, {})
     env = entry.get("env") or {}
     _, _, catalog = library.matching_catalog(rb, path)
@@ -390,11 +395,17 @@ def run_settings(a, rb):
         if a.mmproj or entry.get("mmproj"):
             raise KitError("The nominated vision projector is missing. Restore it or choose --no-vision.")
         mm = None
-    if entry.get("mtp_head"):
+    if entry.get("mtp_head") and not a.no_mtp and a.mtp != 0:
         head_path = expected["MTP head"]
-        loaded.head = library.companion(head_path, "MTP head", loaded)
+        try:
+            loaded.head = library.companion(head_path, "MTP head", loaded)
+        except (gguf.GGUFError, OSError):
+            raise KitError("The registered MTP GGUF is missing or malformed. Restore it or use --no-mtp.") from None
     if env.get("G9_PLE"):
-        table = library.companion(expected["lookup table"], "lookup table", loaded)
+        try:
+            table = library.companion(expected["lookup table"], "lookup table", loaded)
+        except (gguf.GGUFError, OSError):
+            raise KitError("The registered lookup GGUF is missing or malformed.") from None
         loaded.lookup = table.by_name[fit.PLE]
     if loaded.c.family == "qwen" and loaded.c.qwen4 and loaded.c.ple_layer >= 0 and not loaded.host_ram:
         raise KitError("The Qwen4 lookup table is missing. Restore the model shards or register a compatible lookup GGUF.")
@@ -404,7 +415,12 @@ def run_settings(a, rb):
     if a.free_now and (a.vram or os.environ.get("RUBY_VRAM")):
         raise KitError("--free-now needs actual card observations; omit it with --vram.")
     notes = cards_now(cards, True) if a.free_now else []
-    f, result = selected(a, loaded, cards, mm)
+    try:
+        f, result = selected(a, loaded, cards, mm)
+    except (gguf.GGUFError, OSError):
+        if a.json:
+            raise KitError("A selected companion GGUF is missing, unreadable or malformed.") from None
+        raise
     if loaded.head_note:
         result["warnings"].append("Review the local MTP head selection in ruby library.")
     if a.save and f.split:
@@ -412,6 +428,10 @@ def run_settings(a, rb):
     result["warnings"].extend(notes)
     if expected.get("projector") and not mm and not a.no_vision:
         result["warnings"].append("The catalog projector is missing. This preview is for text-only use.")
+    if entry.get("args") or set(env) - {"G9_PLE", "G9_KV", "G9_KV_HOST", "G9_SPLIT", "G9_VISION_GPU"}:
+        result["warnings"].append("The saved entry contains additional launch settings. Inspect their sources with ruby compare.")
+        if a.save == a.model:
+            raise KitError("Save this plan under another model ID to preserve the existing custom settings.")
     if a.json:
         print(json.dumps(result, indent=2, allow_nan=False))
     else:
@@ -429,7 +449,7 @@ def run_settings(a, rb):
         raise KitError("Use a valid registered ID with --save.")
     cli_env = {"G9_KV": s["kv"], "G9_KV_HOST": "1" if s["kv_host"] else "0"}
     if env.get("G9_PLE"):
-        cli_env["G9_PLE"] = os.path.abspath(expected["lookup table"])
+        cli_env["G9_PLE"] = env["G9_PLE"]
     if s["layout"] == "row":
         cli_env["G9_RSPLIT"] = "0,1"
     elif s["layout"] == "tensor":
@@ -468,7 +488,8 @@ def run_settings(a, rb):
     print("  " + " ".join([key + "=" + shlex.quote(str(value)) for key, value in command_env.items()]) +
           " " + shlex.join(["g9-server", *args, "--alias", name]))
     # A standalone Docker launcher mounts the directory containing the primary GGUF.
-    companions = [mm, cli_env.get("G9_PLE"), cli_env.get("G9_ADAPTER"), loaded.head.path if loaded.head and s["mtp"] else None]
+    companions = [mm, expected.get("lookup table"), cli_env.get("G9_ADAPTER"),
+                  loaded.head.path if loaded.head and s["mtp"] else None]
     outside = any(p and os.path.dirname(os.path.realpath(p)) != os.path.realpath(os.path.dirname(path)) for p in companions)
     if loaded.head and s["mtp"]:
         auto, _ = fit.find_head(loaded.m, loaded.c)

@@ -31,7 +31,12 @@ def companion(path, kind, loaded):
     elif kind == "lookup table":
         table = model.by_name.get(fit.PLE)
         want = loaded.m.get(".embedding_length_per_layer_input", 0)
-        if not table or (want and table.ne[0] != want):
+        offsets = loaded.m.meta.get(loaded.m.key(".ple.head_offsets"), [])
+        sizes = loaded.m.meta.get(loaded.m.key(".ple.head_vocab_sizes"), [])
+        rows = 0
+        if isinstance(offsets, list) and isinstance(sizes, list):
+            rows = max((off + size for off, size in zip(offsets, sizes) if type(off) is int and type(size) is int), default=0)
+        if not table or table.ne[2:] != (1, 1) or (want and table.ne[0] != want) or table.ne[1] < rows:
             raise KitError("The lookup GGUF lacks a compatible per-layer embedding table.")
     elif kind == "MTP head":
         if loaded.c.family != "qwen":
@@ -97,8 +102,10 @@ def audit(path, expected):
             continue
         try:
             companion(file, kind, model)
-        except (KitError, gguf.GGUFError, OSError) as error:
+        except KitError as error:
             row.update(status="incompatible", reason=clean(error))
+        except (gguf.GGUFError, OSError):
+            row.update(status="incompatible", reason="The companion GGUF is unreadable or malformed.")
         else:
             row["status"] = "present"
     paths = {os.path.realpath(file.path): file.size for file in model.m.files}
@@ -118,8 +125,9 @@ def inventory(mdir, models, rb, selected=None):
         _, _, catalog = matching_catalog(rb, path)
         try:
             _, info = audit(path, companion_paths(path, entry, catalog, rb, mdir))
-        except (KitError, gguf.GGUFError, OSError) as error:
-            info = {"files": [], "problems": [clean(error)], "storage_bytes": None}
+        except (KitError, gguf.GGUFError, OSError):
+            info = {"files": [], "problems": ["The registered GGUF is missing, unreadable or malformed."],
+                    "storage_bytes": None}
         result.append(dict(info, model=name))
     return result
 
@@ -147,10 +155,6 @@ def install_preview(a, rb, mdir, registry):
         command.append("--no-mtp-head")
     if a.vram:
         command += ["--vram", a.vram]
-    if a.models_dir:
-        command += ["--models-dir", a.models_dir]
-    if a.registry:
-        command += ["--registry", a.registry]
     return {"model": key, "quant": install["quant"], "files": files, "download_bytes": sum(f["download_bytes"] for f in files),
             "storage_bytes": sum(f["expected_bytes"] for f in files), "install_argv": command,
             "note": "Preview only. The pull command verifies model files before registering them."}
@@ -200,7 +204,7 @@ def register(a, rb, mdir, registry, registry_path):
             e["mtp_file"] = head
             e["mtp_head"] = head
         if installed.get("lookup table"):
-            e["env"] = {"G9_PLE": installed["lookup table"]}
+            e["env"] = {"G9_PLE": os.path.abspath(rb.model_path(mdir, installed["lookup table"]))}
             table = companion(rb.model_path(mdir, installed["lookup table"]), "lookup table", model)
             e["host_ram_gb"] = table.by_name[fit.PLE].nbytes / GB
         e["vram"] = (catalog["quants"][quant]["vram"] if quant else rb.generic_vram(model.m.size - model.host_ram, e["arch"]))

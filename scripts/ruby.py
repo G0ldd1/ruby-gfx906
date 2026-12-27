@@ -468,12 +468,11 @@ def server_args(e, mdir, host="0.0.0.0", port=8080):
         a += ["--slots", str(e["slots"])]
     if e.get("mmproj"):
         a += ["--mmproj", model_path(mdir, e["mmproj"])]
-    if e.get("mtp_file"):
+    extra = [str(x) for x in e.get("args", [])]
+    if e.get("mtp_file") and not any(arg == "--mtp-file" or arg.startswith("--mtp-file=") for arg in extra):
         a += ["--mtp-file", model_path(mdir, e["mtp_file"])]
-    a += [str(x) for x in e.get("args", [])]
+    a += extra
     env = dict(e.get("env", {}))
-    if env.get("G9_PLE"):
-        env["G9_PLE"] = model_path(mdir, env["G9_PLE"])
     if e.get("split"):
         env.setdefault("G9_SPLIT", "1,0")
     return a, env
