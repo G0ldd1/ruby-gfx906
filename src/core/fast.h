@@ -63,6 +63,9 @@ struct FastSwitch { const char * name, * value; };
 //   Q5_K_XL 188.9 -> 200.7 tok/s with exactly these four. Q4_K_XL 223.1 -> 242.3 with these four and R5, R6.
 // R11 packs the experts, so R3 and R9 only run on layers it leaves alone. The R12 to R23 paths are aberthondeleo's PRs 58, 67, 68, 70, 71 and 72.
 // The five smaller UD files in fast_layout.h: same replies too; their speed is measured in the release's final comparison.
+// G9_MMQ_SWZ=0: the prompt GEMMs' blocks in (row tile, token tile) order. With the token tiles fastest the resident blocks
+// write the same 128 columns at one row stride and camp on a few HBM channels: the hc up projection (N 8192, K 256) took
+// 1010 us, 401 us without; pp8192 2121 -> 2295 tok/s on Q4_K_XL at 190 W. Block order only, the same bits.
 // Left out: R5 and R6 (a Q5 rewrite stalled once with both on, cause unknown), G9_Q6_FUSE (changes replies), G9_Q6_STATIC_PAIR (needs an empty tune).
 inline std::vector<FastSwitch> fast_switches() {
     return {{"G9_R3_MOE", "3"}, {"G9_R8_FUSE", "1"}, {"G9_R9_VER", "1"}, {"G9_R11_PACK", "1"}, {"G9_R12_DOWN", "1"},
@@ -71,7 +74,8 @@ inline std::vector<FastSwitch> fast_switches() {
             {"G9_R22_SEG", "1"}, {"G9_R23_QGRID", "1"}, {"G9_R23_TAIL4", "1"},
             // aberthondeleo's PRs 66, 69 and 76, one card, 25 Dec, same text: Q5 without drafts 118.2 -> 135.8 tok/s, Q4 138.4 -> 142.1, Q4 with drafts 196.0 -> 205.8
             {"G9_R27_HC", "1"}, {"G9_R25_ASM", "1"}, {"G9_Q6_EXACT", "1"},
-            {"G9_MOE_DEV", "1"}};   // prompts: expert rows grouped on the card, 24K tokens in one run each: Q5 1261 -> 1546, Q4 1292 -> 1488 tok/s, same text
+            {"G9_MOE_DEV", "1"},    // prompts: expert rows grouped on the card, 24K tokens in one run each: Q5 1261 -> 1546, Q4 1292 -> 1488 tok/s, same text
+            {"G9_MMQ_SWZ", "0"}};
 }
 
 // Call before the first kernel and before the weights are loaded: the switches are read once. Returns what was turned on.
