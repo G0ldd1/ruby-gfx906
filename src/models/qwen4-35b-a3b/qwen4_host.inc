@@ -128,6 +128,28 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         return;
     }
     const bool pn = !slow && E % 256 == 0 && E <= 16 * 256;
+    // G9_HC_PQ (prompt chunks, the down GEMM on Gemm's int8 path): the norm writes the down GEMM's int8 rows and the scales,
+    // k_hc_mix computes the norms again from R and writes the next GEMM's int8 rows of x; hxn is not written (qwen4.inc)
+    static const bool pq_on = !getenv("G9_HC_PQ") || atoi(getenv("G9_HC_PQ")) != 0;
+    if (pq_on && pn && E == 8 * 256 && nt > mv_cols_ && gemm_ && !gemm_->xjoin && !rs_ && dq_supported(Wd.L.type) && Gemm::int8_path(Wd) &&
+        dq_supported(Wu.L.type) && Wd.L.K == HW && Wu.L.K == RK && Wu.L.N == HW && (size_t) nt * c.hc <= hxn_.n / 4) {
+        int8_t * xq; float * xd, * xs;
+        float * scs = hxn_.as<float>();   // [nt][hc]
+        gemm_->qx_for(nt, HW, &xq, &xd, &xs);
+        k_hc_post_norm_pq<256, 8><<<dim3(c.hc, nt), 256, 0, st_>>>(R, bo, q4_inj(), Vv(p + "norm.weight"), scs, xq, xd, xs, c.eps);
+        gemm_->preq(hxn_.as<float>(), nt, HW);
+        q8_src_ = nullptr;
+        mv(dn, hxn_.as<float>(), HW, hli_.as<float>(), nt);   // reads the int8 rows above, not hxn
+        k_hc_lo<<<nt, 256, 0, st_>>>(hli_.as<float>(), NL, RK, c.hc, hlo2_.as<float>(), inject ? q4_inj() : nullptr);
+        mv(p + "up.weight", hlo2_.as<float>(), RK, hgate_.as<float>(), nt);
+        const bool xi8 = E % 128 == 0;
+        if (xi8) gemm_->qx_for(nt, E, &xq, &xd, &xs);
+        k_hc_mix_pq<<<dim3(E / 2048, nt), 256, 0, st_>>>(R, scs, Vv(p + "norm.weight"), hgate_.as<float>(), E, c.hc, xn_.as<float>(),
+            (block_q8_1 *) q8_.p, xi8 ? xq : nullptr, xd, xs);
+        if (xi8) gemm_->preq(xn_.as<float>(), nt, E);
+        q8_src_ = xn_.as<float>();
+        return;
+    }
     if (pn) k_hc_post_norm<256><<<dim3(c.hc, nt), 256, 0, st_>>>(R, bo, q4_inj(), Vv(p + "norm.weight"), hxn_.as<float>(),
                                                                nt <= mv_cols_ ? (block_q8_1 *) q8_.p : nullptr, E, c.eps);
     else {

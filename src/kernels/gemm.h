@@ -64,6 +64,11 @@ public:
     int xj_kd = 0;
     static bool int8_path(const DevMat & W);
     void low_rank(const LowRankMul & m, const float * x, int nt);   // a prefill chunk: fp32 GEMMs
+    // G9_HC_PQ: a kernel before the GEMM can write x's int8 rows itself. qx_for gives their places for nt rows of K
+    // (run_i8's buffers and layout: xq [nt][K], xd [nt][K / 32], xs [nt][K / 16]); preq(x, nt, K) then has the next
+    // run_i8, if it is on exactly that x (ldx K, nt rows, no xjoin), skip its k_qx. Any other run_i8 drops it.
+    void qx_for(int nt, int64_t K, int8_t ** xq, float ** xd, float ** xs);
+    void preq(const float * x, int nt, int64_t K) { pq_x_ = x; pq_nt_ = nt; pq_K_ = K; }
     void set_stream(hipStream_t s);   // the old one must be idle
     // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over a KV cache (kv_type: 0 f16, 1 q8_0):
     // ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
@@ -101,6 +106,9 @@ private:
     int pos_ = 0;
     bool off_ = false, pipe_ = true;
     bool prof_ = false;
+    const float * pq_x_ = nullptr;   // preq
+    int pq_nt_ = 0;
+    int64_t pq_K_ = 0;
 };
 
 } // namespace g9

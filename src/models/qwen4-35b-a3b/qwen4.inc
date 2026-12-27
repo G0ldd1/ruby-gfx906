@@ -381,6 +381,111 @@ __global__ void __launch_bounds__(256) k_moe_route2(const float * __restrict__ l
 }
 
 #include "qwen4_dec.inc"
+
+// ---------------------------------------------------------------- prompt chunks: the mixer's int8 GEMM inputs in place
+// G9_HC_PQ (default 1; 0: as before). A prompt chunk's mixer ran k_hc_post_norm (R, and the norms hxn: hc E floats a
+// token), then Gemm's k_qx read hxn back to make the down GEMM's int8 rows, k_hc_mix read hxn again with the gate, and
+// k_qx read the mixer's output to make the next GEMM's int8 rows. Now k_hc_post_norm_pq writes the down GEMM's int8
+// rows itself and each (token, stream)'s scale, and k_hc_mix_pq computes the norms again from R (sc v w, the same two
+// products in the same order) and writes the next GEMM's int8 rows of its output. hxn is not written. The same values
+// everywhere (k_qx's math; max and integer sums are order-free), so the same bits. Isolated, a 1968-token chunk:
+// post_norm + k_qx + mix + k_qx 787 -> 576 us a mixer (two mixers a layer).
+
+// k_qx's output (xq int8 [T][K], xd [T][K / 32], xs [T][K / 16]) for 8 consecutive values y = elements e .. e + 7 (e % 8
+// == 0) of the flat [T][K] array, from the 4 lanes 4 b .. 4 b + 3 of a wave holding one 32-block: amax / 127, round(y / d),
+// the two 16-sums times d (DPP quad_perm xor 1 / xor 2; all 4 lanes active)
+static __device__ __forceinline__ void qx_store8(const float (&y)[8], int8_t * __restrict__ xq, float * __restrict__ xd, float * __restrict__ xs, int64_t e) {
+    float amax = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) amax = fmaxf(amax, fabsf(y[k]));
+    amax = fmaxf(amax, __int_as_float(q4_dppi<0xB1>(__float_as_int(amax))));
+    amax = fmaxf(amax, __int_as_float(q4_dppi<0x4E>(__float_as_int(amax))));
+    const float d = amax / 127.0f;
+    uint32_t pk[2] = {0u, 0u};
+    int sum = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int q = amax == 0.0f ? 0 : (int) roundf(y[k] / d);
+        sum += q;
+        pk[k / 4] |= (uint32_t) (uint8_t) (int8_t) q << (8 * (k % 4));
+    }
+    sum += q4_dppi<0xB1>(sum);   // lanes 4 b, 4 b + 1: values 0 .. 15 of the block; 4 b + 2, 4 b + 3: 16 .. 31
+    *(uint2 *) (xq + e) = make_uint2(pk[0], pk[1]);
+    const int64_t b = e / 32;
+    const int r = (int) ((e / 8) % 4);
+    if (r == 0) { xd[b] = d; xs[2 * b] = d * (float) sum; }
+    else if (r == 2) xs[2 * b + 1] = d * (float) sum;
+}
+
+// k_hc_post_norm (no q8_1) for E = NJ BS: the norms go out as the down GEMM's int8 rows (row t: K = hc E, stream s at
+// s E; through LDS, 8 consecutive values a thread) and sc of (t, s) to scs[t hc + s], in place of y. The loops are
+// unrolled (all loads first): the products and sums are k_hc_post_norm's, written out (fma where it contracts them).
+template <int BS, int NJ>
+__global__ void __launch_bounds__(BS) k_hc_post_norm_pq(float * __restrict__ R, const float * __restrict__ bo, const float * __restrict__ inj,
+        const float * __restrict__ w, float * __restrict__ scs, int8_t * __restrict__ xq, float * __restrict__ xd, float * __restrict__ xs,
+        float eps) {
+    constexpr int E = NJ * BS;
+    __shared__ float sh[BS / 64];
+    __shared__ float lo[E];
+    const int s = blockIdx.x, t = blockIdx.y, hc = gridDim.x;
+    const int64_t r = ((int64_t) t * hc + s) * E;
+    float * xr = R + r;
+    const float * wr = w + (int64_t) s * E;
+    float v[NJ];
+    const float wi = bo ? 2.0f * (1.0f / (1.0f + expf(-inj[t * hc + s]))) : 0.0f;
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < NJ; ++j) {
+        const int i = j * BS + threadIdx.x;
+        float x = xr[i];
+        if (bo) { x = __fmaf_rn(bo[(int64_t) t * E + i], wi, x); xr[i] = x; }
+        v[j] = x; ss = __fmaf_rn(x, x, ss);
+    }
+    ss = block_sum<BS>(ss, sh);
+    const float sc = rsqrtf(ss / E + eps);
+    if (threadIdx.x == 0) scs[t * hc + s] = sc;
+#pragma unroll
+    for (int j = 0; j < NJ; ++j) { const int i = j * BS + threadIdx.x; lo[i] = sc * v[j] * wr[i]; }
+    __syncthreads();
+    for (int c = threadIdx.x; c < E / 8; c += BS) {
+        float y[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) y[k] = lo[c * 8 + k];
+        qx_store8(y, xq, xd, xs, r + c * 8);
+    }
+}
+
+// k_hc_mix with each norm computed again from R (k_hc_post_norm's sc v w), 8 consecutive elements a thread (each
+// element's sums are its own, so the same bits), q8_1 as before and, xq non-null, the output's int8 rows (K = E) for
+// the next GEMM on x. Grid (E / 2048, nt), block 256; E % 2048 == 0.
+__global__ void __launch_bounds__(256) k_hc_mix_pq(const float * __restrict__ R, const float * __restrict__ scs, const float * __restrict__ w,
+                            const float * __restrict__ g, int E, int hc, float * __restrict__ x, block_q8_1 * __restrict__ q,
+                            int8_t * __restrict__ xq, float * __restrict__ xd, float * __restrict__ xs) {
+    const int i0 = (blockIdx.x * 256 + threadIdx.x) * 8, t = blockIdx.y;
+    const int64_t b = (int64_t) t * hc * E + i0;
+    float a[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) a[k] = 0.0f;
+    for (int s = 0; s < hc; ++s) {
+        const float sc = scs[t * hc + s];
+        const float4 * gp = (const float4 *) (g + b + (int64_t) s * E), * rp = (const float4 *) (R + b + (int64_t) s * E),
+                     * wp = (const float4 *) (w + (int64_t) s * E + i0);
+        const float4 g0 = gp[0], g1 = gp[1], r0 = rp[0], r1 = rp[1], w0 = wp[0], w1 = wp[1];
+        const float gg[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w}, rr[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w},
+                    ww[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float xn = sc * rr[k] * ww[k];
+            a[k] = __fmaf_rn(xn, 1.0f / (1.0f + expf(-gg[k])), a[k]);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) a[k] *= 1.0f / (float) hc;
+    float4 * xo = (float4 *) (x + (int64_t) t * E + i0);
+    xo[0] = make_float4(a[0], a[1], a[2], a[3]); xo[1] = make_float4(a[4], a[5], a[6], a[7]);
+    q8_1_store8(a, q + (int64_t) t * (E / 32), i0 / 8);
+    if (xq) qx_store8(a, xq, xd, xs, (int64_t) t * E + i0);
+}
 #include "qwen4_slots.inc"   // q4-slotsmax: decode_batch B > 1 kernels
 #include "qwen4_r3.inc"      // small-width expert reuse (G9_R3_MOE)
 #include "qwen4_r5.inc"      // dedicated route blocks and parallel top-8 (G9_R5_ROUTER)
