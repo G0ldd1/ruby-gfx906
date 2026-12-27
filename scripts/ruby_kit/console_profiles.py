@@ -3,10 +3,10 @@
 import hmac
 import json
 import os
-from pathlib import Path
 
 import ruby
 from . import configure, gguf
+from .console_install import locations, InstallError
 from .common import KitError
 
 
@@ -41,7 +41,7 @@ def prepare(router, original, plan):
         raise ValueError
     if (
         original.get("args")
-        or original.get("mtp_file")
+        or (original.get("mtp_file") and original["mtp_file"] != original.get("mtp_head"))
         or set(original.get("env") or {}) - {"G9_PLE", "G9_SPLIT"}
     ):
         raise ValueError
@@ -66,6 +66,7 @@ def prepare(router, original, plan):
     if (
         model.head
         and s["mtp"]
+        and not original.get("mtp_file")
         and (not auto_head or os.path.realpath(auto_head.path) != os.path.realpath(model.head.path))
     ):
         raise ValueError
@@ -107,7 +108,7 @@ def handle(server, body):
     if not server.management_lock.acquire(blocking=False):
         return error(409, "busy", "A library change is in progress. Try again shortly.")
     try:
-        path = Path(router.registry_path)
+        _, path = locations(server)
         if path.is_symlink() or not path.is_file():
             return error(409, "unavailable", "Check the registry on the host before saving.")
         raw = path.read_bytes()
@@ -144,6 +145,8 @@ def handle(server, body):
         if original != proposed:
             configure.save_entry(ruby, str(path), registry, name, proposed)
         return 200, dict(saved=summary(proposed), restart=summary(active) != summary(proposed))
+    except InstallError as e:
+        return e.status, e.payload
     except (
         OSError,
         ValueError,

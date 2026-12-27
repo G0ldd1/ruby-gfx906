@@ -60,7 +60,7 @@ async function refresh(force=false){
  }finally{loading=false}
 }
 function logout(){
- chat.reset();profiles.reset();installReset();session++;auth={};inspection='';data=selected=active=confirmAction=null;
+ chat.reset();profiles.reset();installReset();filters={model:'',state:'',id:''};session++;auth={};inspection='';data=selected=active=confirmAction=null;
  $('dialog').close();v.replaceChildren();notice('');$('#shell').hidden=true;$('#connect').hidden=false;
  $('#login').reset();$('#error').textContent='';$('#login input').focus();
 }
@@ -123,20 +123,44 @@ function modelTable(full){
   full?(m.type==='chat'?btn('configure','Plan',m.id):'')+(data.admin?' '+btn('files','Files',m.id):'')+(data.admin&&m.type==='chat'&&m.state==='ready'&&(!data.ops.selected||data.ops.selected===m.id)&&data.models.some(x=>x.type==='chat'&&x.id!==m.id)? ' '+btn('switch','Switch',m.id):''):fmt(m.decode_tps,1)+' tok/s'
  ])),full?'':'<a href="#Models">Manage models</a>')+'</div>';
 }
+let filters={model:'',state:'',id:''};
 function requests(){
  const ops=data.ops;
  if(!ops)return panel('Request controls',empty('Connect with the model admin key to see individual requests. Aggregate activity is shown in Overview.'));
- const rows=ops.requests.map(q=>[esc(q.id.slice(0,8)),esc(q.model),tag(q.state),fmt(q.age_s,1)+'s',fmt(q.queue_ms)+' ms',
+ const matches=q=>(!filters.model||q.model===filters.model)&&(!filters.state||q.state===filters.state)&&q.id.startsWith(filters.id.toLowerCase());
+ const recent=ops.recent.filter(matches);
+ const controls='<div class="fields filters"><label>Model<select id="filterModel">'+opts([['','All models'],...data.models.map(m=>[m.id,m.id])],filters.model)+'</select></label>'+
+  '<label>State<select id="filterState">'+opts([['','All states'],...['running','queued','responding','cancelling','cancelled','finished'].map(s=>[s,s])],filters.state)+'</select></label>'+
+  '<label>Request ID<input id="filterId" placeholder="Starts with…" maxlength="32" value="'+esc(filters.id)+'"></label></div>';
+ const rows=ops.requests.filter(matches).map(q=>[esc(q.id.slice(0,8)),esc(q.model),tag(q.state),fmt(q.age_s,1)+'s',fmt(q.queue_ms)+' ms',
  (q.state==='queued'&&ops.queue_enabled&&!q.priority?btn('promote','Prioritise',q.id)+' ':'')+btn('cancel','Cancel',q.id)]);
- return panel('Current requests',rows.length?table(['ID','Model','State','Age','Queued','Action'],rows):empty('No requests in progress.'),
- '<small>'+fmt(ops.requests_total)+' total</small>')+panel('Recent requests',ops.recent.length?
- table(['Model','State','Queue','First byte','First token','Prompt','Decode','Reused','Draft accepted'],ops.recent.slice(-24).reverse().map(q=>{
+ return controls+'<div class="stack" id="requestRows">'+panel('Current requests',rows.length?table(['ID','Model','State','Age','Queued','Action'],rows):empty('No requests in progress.'),
+ '<small>'+fmt(ops.requests_total)+' total</small>')+panel('Recent requests',recent.length?
+ table(['ID','Model','State','Queue','First byte','First token','Prompt','Decode','Reused','Draft accepted'],recent.slice(-24).reverse().map(q=>{
   const t=q.timings||{},d=t.draft?.mtp||{};
-  return [esc(q.model),tag(q.state),fmt(q.queue_ms)+' ms',fmt(q.first_byte_ms)+' ms',fmt(q.first_token_ms)+' ms',fmt(t.prompt_ms)+' ms',fmt(t.predicted_ms)+' ms',fmt(t.cache_n),d.drafted?fmt(100*d.accepted/d.drafted,1)+'%':'—'];
- })):empty('Completed requests will appear here.'));
+  return [esc(q.id.slice(0,8)),esc(q.model),tag(q.state),fmt(q.queue_ms)+' ms',fmt(q.first_byte_ms)+' ms',fmt(q.first_token_ms)+' ms',fmt(t.prompt_ms)+' ms',fmt(t.predicted_ms)+' ms',fmt(t.cache_n),d.drafted?fmt(100*d.accepted/d.drafted,1)+'%':'—'];
+ })):empty('No matching completed requests.'))+'</div>';
 }
+function updateRequests(){
+ const box=$('#requestRows');
+ if(!box)return;
+ const fresh=document.createElement('template');
+ fresh.innerHTML=requests();
+ const content=fresh.content.querySelector('#requestRows');
+ if(content)box.replaceChildren(...content.childNodes);
+}
+document.addEventListener('input',e=>{
+ if(!e.target.closest('.filters'))return;
+ filters={model:$('#filterModel').value,state:$('#filterState').value,id:$('#filterId').value.trim()};
+ updateRequests();
+});
 function performance(m){
- return speed(m)+panel('Cache and drafting','<div class="metrics">'+metric('Tokens read',fmt(m.read))+metric('Tokens reused',fmt(m.reused))+metric('Requested depth',fmt(m.requested_mtp))+metric('Reported depth',fmt(m.mtp))+'</div><p>Counts cover the current backend lifetime. A dash means the server has no reading.</p>'+m.advice.map(a=>'<p>'+esc(a)+'</p>').join(''));
+ const samples=(data.ops?.recent||[]).filter(q=>q.model===m.id&&q.generation===data.ops.generations[m.id]&&q.state==='finished');
+ const drafts=samples.map(q=>q.timings?.draft?.mtp).filter(d=>d?.drafted>0&&Number.isFinite(d.accepted));
+ const drafted=drafts.reduce((a,d)=>a+d.drafted,0);
+ const accepted=drafts.reduce((a,d)=>a+d.accepted,0);
+ const detail=drafted?'<p>Draft acceptance <strong>'+fmt(100*accepted/drafted,1)+'%</strong> · '+fmt(accepted)+' of '+fmt(drafted)+' draft tokens across '+fmt(drafts.length)+' recent replies.</p>':'';
+ return speed(m)+panel('Cache and drafting','<div class="metrics">'+metric('Tokens read',fmt(m.read))+metric('Tokens reused',fmt(m.reused))+metric('Requested depth',fmt(m.requested_mtp))+metric('Reported depth',fmt(m.mtp))+'</div>'+detail+'<p>Counts cover the current backend lifetime. A dash means the server has no reading.</p>'+m.advice.map(a=>'<p>'+esc(a)+'</p>').join(''));
 }
 let fitNumber=0;
 function invalidatePlan(){
@@ -220,11 +244,12 @@ function render(force){
   }
   $('header h1').focus({preventScroll:true});
  }
+ if(!changed&&p==='Requests'&&$('#requestRows')&&data.ops){updateRequests();return}
  if(!changed&&['Settings','Playground','Diagnostics'].includes(p)&&data.models.length)return;
  const m=data.models.find(m=>m.id===selected);
  const installer=data.admin&&(p==='Models'||!m)?installPanel():'';
- if(!changed&&p==='Models'&&$('#installPanel')){
-  if(m)$('#registry').innerHTML=modelTable(true)+inspection;
+ if(!changed&&$('#installPanel')&&(p==='Models'||!m)){
+  if(m&&$('#registry'))$('#registry').innerHTML=modelTable(true)+inspection;
   void installTick();
   return;
  }
@@ -247,7 +272,16 @@ function confirmOperation(action,id){
  let payload={action,id};
  form.querySelector('h2').textContent=switching?'Switch from '+id+'?':action==='cancel'?'Cancel request?':'Prioritise request?';
  form.querySelector('p').innerHTML=switching?'Active requests finish before replacement. Cached conversations may be lost.<br><br><label>New model<select name="target">'+opts(data.models.filter(m=>m.id!==id&&m.type==='chat').map(m=>[m.id,m.id]))+'</select></label>':'Request '+esc(id.slice(0,8))+' will be '+(action==='cancel'?'stopped.':'moved up the waiting list.');
- if(switching)payload={action,model:id,generation:data.ops.generations[id]};
+ if(switching){
+  payload={action,model:id,generation:data.ops.generations[id]};
+  const extra=document.createElement('small');
+  form.querySelector('p').append(extra);
+  const show=()=>{
+   const from=data.models.find(x=>x.id===id), to=data.models.find(x=>x.id===form.elements.target.value);
+   extra.textContent=fmt(from?.inflight)+' active on '+id+' · Target '+to.state+' · '+fmt(to.slots)+' slots · '+fmt(to.ctx)+' context per slot.';
+  };
+  form.elements.target.onchange=show;show();
+ }
  confirmAction=async ()=>{
    if(switching)payload.target=form.elements.target.value;
    const stamp=session;

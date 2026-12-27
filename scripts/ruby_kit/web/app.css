@@ -113,6 +113,8 @@ main{padding:20px 14px 36px}h1{font-size:24px}header{margin-bottom:18px;gap:8px}
 #turnNote:empty{display:none}
 #play{margin-top:18px}
 #play small{flex:1 1 240px}
+.filters{grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr))}
+#confirm small{display:block;margin-top:12px}
 .dot.ok{background:var(--mint)}
 .dot.warning{background:#c0761d}
 .dot.sample{background:var(--violet)}

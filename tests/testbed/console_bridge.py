@@ -97,6 +97,48 @@ with Server(key=False) as child:
         assert send(api.server_port, "/ruby/v1/overview")[0] == 404
         assert send(api.server_port, "/ruby/unload", {"model": "missing"})[0] == 404
         print("PASS owner key on legacy manual route, listener isolation and report redaction")
+        for route in ("profiles", "doctor", "install", "turn", "stop"):
+            assert send(api.server_port, "/ruby/v1/" + route, {})[0] == 404, route
+
+        def ticket():
+            status, raw = send(ui.server_port, "/ruby/v1/turn", {})
+            assert status == 200
+            return json.loads(raw)["ticket"]
+
+        child.engine.say("followup224", "again")
+        follow = dict(
+            body,
+            ticket=ticket(),
+            messages=body["messages"]
+            + [dict(role="assistant", content="ready"), dict(role="user", content="followup224")],
+        )
+        st, raw = send(ui.server_port, "/ruby/v1/play", follow)
+        assert st == 200 and b"[DONE]" in raw
+        prompt = child.engine.log("followup224")[-1]["prompt"]
+        assert "checkstream" in prompt and "ready" in prompt
+        assert send(ui.server_port, "/ruby/v1/play", follow)[0] == 409
+        print("PASS native server saw both turns, rejects replayed ticket on console")
+        held = child.engine.say("stopturn224", "do not finish", hold_prefill=True)
+        pending = dict(body, ticket=ticket(), messages=[dict(role="user", content="stopturn224")])
+        results = []
+        waiting = threading.Thread(
+            target=lambda: results.append(send(ui.server_port, "/ruby/v1/play", pending))
+        )
+        waiting.start()
+        try:
+            child.engine.wait("stopturn224", "prefill-held")
+            assert send(ui.server_port, "/ruby/v1/stop", {"ticket": pending["ticket"]})[0] == 200
+            child.engine.wait("stopturn224", "cancelled", timeout=4)
+            waiting.join(4)
+            assert results and b"[DONE]" not in results[0][1]
+        finally:
+            child.engine.release(held)
+            waiting.join(3)
+        child.engine.say("afterstop224", "recovered")
+        after = dict(body, ticket=ticket(), messages=[dict(role="user", content="afterstop224")])
+        st, raw = send(ui.server_port, "/ruby/v1/play", after)
+        assert st == 200 and b"[DONE]" in raw
+        print("PASS stop reached held native prompt and next request completed")
         body["response_format"] = {
             "type": "json_schema",
             "json_schema": {"name": "test", "strict": "true", "schema": {"type": "object"}},
