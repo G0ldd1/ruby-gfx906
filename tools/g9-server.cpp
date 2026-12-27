@@ -2143,7 +2143,9 @@ private:
         rd_->chunk_done = [this] { mark_read(rd_slot_, rd_->n_past()); g_pf.mark(pf_off_ + rd_slot_, rd_->n_past()); };
         rd_->yield_want = [this] {   // between two layers
             gone_mid(rd_slot_);
+            rd_pace_.wait();
             rd_->set_cus(rd_share_ ? rd_cus_ : 0);
+            rd_pace_.mark(rd_->stream());
             rd_left_ = rd_total_ - std::min(rd_total_, (size_t) rd_->n_past());
             return false;
         };
@@ -2335,6 +2337,22 @@ private:
     std::atomic<size_t> rd_left_{0};
     size_t rd_fr_ = 0;                     // VRAM free before the reader was made (0 once its use has been logged)
     std::atomic<bool> rd_share_{false};    // other slots decode: it keeps to rd_cus_
+    // The reader queues at most two layers ahead of the card. Expert rows grouped on the card (G9_MOE_DEV) need no readback a
+    // layer, so without this a whole chunk was queued at once: a slot that began to write just after it waited behind up to
+    // a chunk's work on every CU (pauses of 0.3 to 1.3 s with 4 slots), and set_cus came too late for it.
+    struct ReadPace {
+        hipEvent_t ev[2] = {};
+        bool set[2] = {};
+        unsigned k = 0;
+        void wait() { if (set[k & 1]) G9_CK(hipEventSynchronize(ev[k & 1])); }   // the mark of two layers ago
+        void mark(hipStream_t st) {
+            const unsigned i = k & 1;
+            if (!ev[i]) G9_CK(hipEventCreateWithFlags(&ev[i], hipEventDisableTiming));
+            G9_CK(hipEventRecord(ev[i], st));
+            set[i] = true; ++k;
+        }
+        ~ReadPace() { for (hipEvent_t e : ev) if (e) (void) hipEventDestroy(e); }
+    } rd_pace_;                            // the reader's thread only
     const bool prof_ = getenv("G9_SRV_PROF") != nullptr;   // step profile in the request log (syncs after decode)
     int pf_steps_ = 0, pf_cols_ = 0;
     double pf_dec_ = 0, pf_pick_ = 0, pf_emit_ = 0;
