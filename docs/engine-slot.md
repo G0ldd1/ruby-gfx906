@@ -3,7 +3,7 @@
 An engine written for one model file on one kind of card can run behind Ruby's server. Ruby keeps the APIs, chat templates, tool
 calls, sampling, stop strings, slots, queue and streaming. The engine only runs the model.
 
-No engine uses this yet. It has been tested on the CPU with a made-up one, not on a card.
+No engine uses this yet. It has been tested on the CPU with a made-up one, not yet on a card.
 
 ## What the server does
 
@@ -19,7 +19,7 @@ runs. If none does, or loading fails, Ruby's own engine runs as always, and the 
 
 `G9_ENGINE` sets the same as `--engine`.
 
-A plugged-in engine is not used with `--mmproj`, `--adapter`, `--dflash`, `--chat-resume`, `--sys-checkpoint`, `--edit-checkpoint`, two
+A plugged-in engine is not used with `--mmproj`, `--adapter`, `--lora`, `--kv tq4`, `--dflash`, `--chat-resume`, `--sys-checkpoint`, `--edit-checkpoint`, two
 or more cards, or `G9_KV_HOST`. It is for Qwen and Flint files so far: a model Ruby cannot read at all needs its configuration added first.
 
 ## What an engine writes

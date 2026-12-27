@@ -1,4 +1,4 @@
-// PEFT/GGUF stack loading, adapted from Glukhov Oleg's #96 loader (62775b41).
+// PEFT/GGUF stack loading, adapted from @glock2how's #96 loader (62775b41).
 // Use Ruby's existing weight replacement and dense low-rank evaluator.
 #include "adapter.h"
 

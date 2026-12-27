@@ -28,7 +28,8 @@ def model_row(rb, key, m, mdir):
             "quants": [quant_row(rb, m, n, q, mdir) for n, q in m["quants"].items()],
             "picks": {t: {"quant": x.get("quant"), "why": x.get("why")} for t, x in m["tiers"].items()},
             "mtp": "separate head file" if m.get("mtp_head") else "none" if m.get("mtp") == 0 or m.get("type", "chat") != "chat" else "built in",
-            "mtp_head": extra(m.get("mtp_head")), "projector": extra(m.get("mmproj")), "adapters": [], "repo": m["repo"]}
+            "mtp_head": extra(m.get("mtp_head")), "projector": extra(m.get("mmproj")), "images": bool(m.get("mmproj") or m.get("images")), "images_note": m.get("images"),
+            "lora": m.get("arch") in ("qwen", "qwen4"), "adapters": [], "repo": m["repo"]}
 
 
 def run(a, rb):
@@ -48,13 +49,13 @@ def run(a, rb):
         for r in rows:
             q = [x["quant"] for x in r["quants"]]
             print("%-16s %-22s %-7s %-26s %-16s %s" % (r["id"], r["title"], r["type"], q[0] + (" to %s (%d)" % (q[-1], len(q)) if len(q) > 1 else ""),
-                                                      "head file" if r["mtp_head"] else r["mtp"], "yes" if r["projector"] else "no"))
+                                                      "head file" if r["mtp_head"] else r["mtp"], "yes" if r["images"] else "no"))
         print("\nruby catalog NAME: its quants and what fits; ruby pull NAME: download the pick for these cards")
         return 0
     r = rows[0]
     print("%s (%s), %s" % (r["title"], r["id"], r["repo"]))
     labels = list(r["quants"][0]["max_context"]) if r["type"] == "chat" else []
-    print("\n  %-15s %9s %9s  %s HERE  SPEED (one MI50 32 GB)" % ("QUANT", "DOWNLOAD", "ON GPU", "".join("%-13s" % x for x in labels)))
+    print("\n  %-15s %9s %9s  %s HERE  SPEED (Ruby 2.2.2, one MI50 32 GB at 150 W)" % ("QUANT", "DOWNLOAD", "ON GPU", "".join("%-13s" % x for x in labels)))
     for q in r["quants"]:
         def cell(c):
             return "%s / %s" % tuple(k(c[x]) if c[x] else "no" for x in ("f16", "q8_0"))
@@ -67,10 +68,10 @@ def run(a, rb):
         print("    %-5s %s" % (t.replace("x", " x "), x["quant"] or "nothing: " + (x["why"] or "")))
     h, p = r["mtp_head"], r["projector"]
     print("  MTP head: " + ("%s (%s)" % (h["file"], rb.human(h["size_bytes"])) if h else r["mtp"]))
-    print("  images: " + ("%s (%s), runs on the CPU" % (p["file"], rb.human(p["size_bytes"])) if p else "no projector"))
+    print("  images: " + ("%s (%s), runs on the CPU" % (p["file"], rb.human(p["size_bytes"])) if p else r["images_note"] or "no"))
     if r["type"] == "chat":
         print("  requests at once: up to %d" % r["most_slots"])
-        print("  LoRA adapters: none; Ruby cannot load them yet")
+        print("  LoRA adapters: " + ("yes, --adapter FILE.gguf or --lora (docs/adapters.md)" if r["lora"] else "no"))
     return 0
 
 

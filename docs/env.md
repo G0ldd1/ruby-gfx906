@@ -50,7 +50,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 
 ## Faster Qwen4 kernels
 
-`G9_FAST` is on by default since 2.2.2. It turns on a set of faster decode kernels for seven Qwen4-35B-A3B files on one card: UD-Q4_K_XL and UD-Q5_K_XL, and since the next release UD-Q4_K_M, UD-IQ4_XS, UD-Q3_K_XL, UD-IQ3_XXS and UD-IQ2_M. Ruby recognises them by their metadata and tensors, not by name.
+`G9_FAST` is on by default since 2.2.2. It turns on a set of faster decode kernels for seven Qwen4-35B-A3B files: UD-Q4_K_XL and UD-Q5_K_XL, and since 2.2.3 UD-Q4_K_M, UD-IQ4_XS, UD-Q3_K_XL, UD-IQ3_XXS and UD-IQ2_M. Ruby recognises them by their metadata and tensors, not by name.
 
 | `G9_FAST` | What happens |
 |---|---|
@@ -59,7 +59,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 
 It stays off:
 
-- on a layer, tensor or row split, and with `--cards`
+- on a row split and with `--cards`. On a layer split most of the set is on (`G9_FAST_SPLIT`)
 - with `--dflash`, `G9_TUNE=FILE`, `G9_PLE`, `G9_MOE_LOOP`, `G9_MOE_FUSE` or `G9_MOE_MMQ`
 - with a separate MTP head other than [the 1207 Q8_0 file](mtp-head.md), which Ruby checks by its SHA-256 at load
 - when too little VRAM is free. Q5 with its built-in MTP head can need 204 MiB more
@@ -88,7 +88,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
-| `G9_KV` | f16 | `q8_0` stores the KV cache as q8_0 (half the memory; needs head_dim 256 and GQA ≤ 8). Same as the `kv_q8` option. | Very long contexts (262K fits either way on 32 GB, but q8_0 leaves room). | opt-in |
+| `G9_KV` | f16 | The KV cache format on the Qwen models (same as `--kv`). `q8_0` takes about half the memory. `tq4` (4-bit, since 2.2.3) takes about a quarter: use it only when you need the room, because it is less exact. | A long context, or several slots on a small card. | opt-in |
 | `G9_ATTNQ_Q8` | unset | With a q8_0 KV cache: MTP verify runs the query tokens through one multi-query attention launch instead of one launch a token. With k_attn_split2 it is slower: UD MTP 1 at 131K 28.5 -> 27.6, at 258K 21.8 -> 20.5 tok/s (same output). | Comparing the two verify paths. | debug |
 | `G9_ATTN2` | 2 | Qwen attention (gqa 6): `2` k_attn_split2: V read 4 dims a lane, K . q by dot2 (f16 KV) / dot4 with int8 q (q8_0 KV); decode, MTP verify, --check-n, prefill groups and parallel slots share its per-row math (bit-identical). `0`: the old kernels. UD at 258K: f16 15.0 -> 18.8, q8_0 11.9 -> 20.6 tok/s; MTP 1 on q8_0 11.6 -> 21.8. | Comparing against the old kernels. | debug |
 | `G9_ATTN_NCH` | 256 | Qwen attention: the most KV chunks one head is split into (1..1024; chunk length is a multiple of 32). UD at 258K tg64 (before the combine rework): 128 chunks 19.0 / 20.8, 256 18.9 / 20.6, 512 17.6 / 19.1, 1024 15.4 / 16.4 tok/s (f16 / q8_0 KV); other values change the summation order, so the text can differ from the default. | Tuning the split. | debug |
@@ -123,12 +123,11 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_MV_Q4KN` | 1 | Q4_K in the v4 layout: two columns a launch with one decode of the weights (same numbers). `0`: off. | A/B only. | default |
 | `G9_HC_FN` | 3 | Qwen4 draft checks of 2 up to this many columns: the hyper-connection mixer in one launch that reads each weight once (same numbers). `0`: off (norm, down and up launches). Above 3 columns the launches are faster. | A/B only. | default |
 | `G9_QSA_QG` | `64` | Qwen4 QSA prefill: query tokens scored and selected per group. | Tuning prefill memory. | debug |
-| `G9_KV` | `f16` | Qwen3.8 / Qwen4 KV cache format: `f16` (512 B/head), `q8_0` (272 B/head, ~2× smaller), or `tq4` (136 B/head, ~4× smaller than `f16`, ~2× smaller than `q8_0`: orthonormal Walsh-Hadamard 256-pt rotation + 16-level symmetric Gaussian Lloyd-Max codebook with per-64 unbiased least-squares scales, decoded via `v_perm_b32` + `v_dot4_i32_i8` on `gfx906`). Same as `--kv f16|q8_0|tq4`. | Context / VRAM trade-off. | new |
-| `G9_QSA_RD` | `512` (`0` on `q8_0`/`tq4` unless G9_QSA_RD_Q8=1) | Qwen4 prompts past 2K: queries a launch of the attention kernels without partials (same bits on f16; `k_qs_e2_{q8,tq4}` / `k_qs_v2_{q8,tq4}` on `q8_0`/`tq4`). `0`: fall back to `k_attn_sel` + `k_attn_combine`. On `q8_0`/`tq4`, opt-in `256` keeps `qpart_` inside the existing partial buffer (0 extra VRAM). | Comparing the two. | debug |
-| `G9_QSA_RD_Q8` | `0` | Qwen4 prompts past 2K, `q8_0` / `tq4` KV: enable `k_qs_e2_{q8,tq4}` / `k_qs_v2_{q8,tq4}` (no partials, no LDS). `0`: fall back to `k_attn_sel` + `k_attn_combine`. | A/B and rollback. | new |
-| `G9_QSA_Q8_DOT4` | `0` | Qwen4 `k_qs_e2_{q8,tq4}`: `1` quantizes query groups to `q8_0` (`k_qs_q2q8`) and uses `v_dot4_i32_i8` (`sdot4`) on `gfx906`; `0` keeps FP32 `q` × `int8` `K` (same math as `k_attn_sel`). | A/B and exact-parity checks. | new |
-| `G9_ATTN_PF_Q8` | `0` | Dense prefill chunks (`nt > NMAX`, `pbase + nt <= 4096`) on `q8_0` / `tq4` KV: dequantize K/V per KV head to fp16 scratch (~2 MB on Qwen4) and run `Gemm::attn` (rocBLAS) instead of per-token split launches (`tq4` runs one fused inverse FWHT-256 + gate kernel after `Gemm::attn`). `0`: old per-token loop. | A/B and rollback. | new |
-| `G9_ATTN2_Q4` | `0` | Qwen4 (`gqa 8`) dense single-token decode on `q8_0` KV: `1` enables `k_attn_split2<8, true, 1, 1>` (`sdot4` + 4-dim V). | Opt-in A/B. | experimental |
+| `G9_QSA_RD` | `512` (`0` on `q8_0` and `tq4`) | Qwen4 prompts past 2K tokens: queries a launch of the attention kernels that keep no partial results (same numbers on f16). `0`: the older pair of kernels. | Comparing the two. | debug |
+| `G9_QSA_RD_Q8` | 0 | `1`: the same kernels on a `q8_0` or `tq4` KV cache. Checked on `q8_0`: on 12K tokens it stayed inside my limits against the same KV type without it (KLD 0.0178 against 0.0183). Experimental on `tq4`, where it went over them (0.0279 against 0.0273). | A/B. | experimental |
+| `G9_QSA_Q8_DOT4` | 0 | With `G9_QSA_RD_Q8`: `1` also stores the queries in 8 bits and uses the int8 dot product. This changes the numbers, and it went over my quality limits on both KV types. | A/B. | experimental |
+| `G9_ATTN_PF_Q8` | 0 | Prompts of up to 4,096 tokens on a `q8_0` or `tq4` KV cache: `1` unpacks the keys and values to fp16 and runs the f16 attention on them (about 2 MB on Qwen4). This changes the numbers. Checked on `q8_0`: on 12K tokens it stayed inside my limits (KLD 0.0180 against 0.0183). Experimental on `tq4`, where it went over them (0.0280 against 0.0273). `0`: one launch a token. | A/B. | experimental |
+| `G9_ATTN2_Q4` | 0 | Qwen4 with a `q8_0` KV cache, one token at a time in short contexts: `1` uses the int8 attention kernel of Qwen3.8-27B. | A/B. | experimental |
 | `G9_QSA_SC` | `1` | Qwen4 prompts past 2K: the indexer scores without LDS (same bits). `0`: the kernel decoding uses. With host KV, against `0`: 1 % faster at 43K tokens, 2 to 3 % at 77K and 117K. | Comparing the two. | debug |
 
 ## Prefill (GEMM path)
@@ -239,7 +238,10 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_GL_PASS_REWIND` | 1 | A Muse Glimmer prompt that shares part of the last one goes on from the start of the read pass the change falls in, so its reply is a fresh read's. `0`: from the change itself. | Up to one read pass (512 tokens) less to read after an edit; the last places of the logits then differ. | default |
 | `G9_GL_CKPT_MIN` | 512 | Shortest prompt, in tokens, whose end gets a Muse Glimmer checkpoint. | Tuning memory use. | default |
 | `G9_GL_CKPT_VRAM` | 0 | How many Muse Glimmer checkpoints stay in VRAM, one card only. | Spare VRAM. | experimental |
-| `G9_CHAT_RESUME_MB` | 0 (off) | g9-server, Qwen models (same as `--chat-resume MB`): pinned host RAM, in MiB, for conversations a slot lets go. When a request leaves a slot's conversation, the slot's checkpoints past the shared part (normally the end of that conversation's last prompt) are copied to host RAM with the KV rows they need. A later request that continues the conversation restores them on any slot instead of reading the whole conversation again. The least recently used conversation goes first when the budget is spent; pinned memory is taken in 32 MiB chunks as needed and kept (at most the budget). Each kept conversation costs its KV rows plus one recurrent state a checkpoint (the server logs both sizes). For example about 1.4 GB for a 16K-token Qwen3.8-27B conversation and about 0.8 GB for a 26K-token Qwen4 one; size the budget for the number of chats you switch between, since the oldest is dropped first. Off with `G9_KV_HOST=1`, a split over two cards (layer split: see `G9_SPLIT_RESUME`) or image prompts. On one card, restoring a text checkpoint preserves the saved prefix. Layer-split resume can change replies slightly. Before 2.2.2, a Qwen4 slot that had read an image stopped saving text chats until a restart ([#82](https://github.com/G0ldd1/ruby-gfx906/pull/82)). | Several chats (or agents) taking turns on fewer slots. | opt-in |
+| `G9_GL_W4_DOT4` | 1 | Muse Glimmer decode and draft checks: the kernel that multiplies four int8 pairs in one step (same sums). `0`: the 2.2.2 kernel. | A/B. | default |
+| `G9_GL_BATCH_COLS` | the most the engine takes | Muse Glimmer with several slots: the most columns (chats and their drafts) in one shared pass. | Tuning. | debug |
+| `G9_GL_BATCH_Q8_ATTN` | 0 | Muse Glimmer, one card: `1` lets chats share a pass on files with Q8_0 attention and Q4_K feed-forward matrices, such as Q4_K_M. Without it, such a file gives each chat a pass in turn. | Several chats on the Q4_K_M file. | experimental |
+| `G9_CHAT_RESUME_MB` | 0 (off) | g9-server, Qwen models and, since 2.2.3, Muse Glimmer (same as `--chat-resume MB`): pinned host RAM, in MiB, for conversations a slot lets go. When a request leaves a slot's conversation, the slot's checkpoints past the shared part (normally the end of that conversation's last prompt) are copied to host RAM with the KV rows they need. A later request that continues the conversation restores them on any slot instead of reading the whole conversation again. The least recently used conversation goes first when the budget is spent; pinned memory is taken in 32 MiB chunks as needed and kept (at most the budget). Each kept conversation costs its KV rows plus one recurrent state a checkpoint (the server logs both sizes). For example about 1.4 GB for a 16K-token Qwen3.8-27B conversation and about 0.8 GB for a 26K-token Qwen4 one; size the budget for the number of chats you switch between, since the oldest is dropped first. Off with `G9_KV_HOST=1`, a split over two cards (layer split: see `G9_SPLIT_RESUME`) or image prompts. On one card, restoring a text checkpoint preserves the saved prefix. Layer-split resume can change replies slightly. Before 2.2.2, a Qwen4 slot that had read an image stopped saving text chats until a restart ([#82](https://github.com/G0ldd1/ruby-gfx906/pull/82)). | Several chats (or agents) taking turns on fewer slots. | opt-in |
 | `G9_CHAT_RESUME_MIN` | 512 | g9-server with `G9_CHAT_RESUME_MB`: keep a conversation only when its checkpoint holds at least this many tokens past what the new request shares with it (short ones are cheap to read again). | Tuning. | experimental |
 | `G9_SYS_CHECKPOINT_LOG` | unset | g9-server with `G9_SYS_CHECKPOINT`: log where each prompt's system part ends and how long finding it took. | Checking the boundary. | debug |
 | `G9_WARMUP` | 1 | g9-server (Qwen models): a dummy prefill at load, so the first request pays no one-time kernel loading. `0` skips it. | Faster load. | default |
@@ -264,11 +266,13 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_PEN_ONCE` | 1 | Sampler: the penalties count each reply token once. `0`: as 2.1.2, which counted it twice (`frequency_penalty` twice as strong, `repeat_last_n` half as long). | A/B. | default |
 | `G9_PEN_MTP` | 0 | Qwen server requests with penalties use plain decode and full logits by default. Set to 1 to allow MTP and a checked top-k shortcut with full-row fallback. | Experimental penalty handling. | opt-in |
 | `G9_PEN_DRAFT` | 0 | Set to 1 alongside `G9_PEN_MTP=1` to apply penalties when choosing draft tokens. Has no effect on its own. | Experimental draft selection. | opt-in |
-| `G9_VISION_GPU` | unset (CPU) | g9-server with `--mmproj` (Qwen4, Qwen3.8): where the image and video encoder runs. Unset or `0`: the CPU (the 2.0 default). `1`: always the GPU (needs a build with `-DGGML_HIP=ON`, as the Docker image is; 2-9x faster per image, but its replies are worded differently from the CPU encoder's and it is not yet checked numerically). `auto`: the GPU when, after the model is loaded, the free VRAM holds the projector file plus about 2 GB, else the CPU with a note in the log. Muse Glimmer: `1` runs its image encoder on the first card, or on the CPU when there is no room; `auto` is the CPU. See [qwen4-vision.md](qwen4-vision.md). | GPU: time to first token on an image 4 to 15 times shorter (MI50, 512² to 1080p). | default |
+| `G9_VISION_GPU` | unset (CPU) | g9-server with `--mmproj` (Qwen, Muse Glimmer): where the image and video encoder runs. Unset or `0`: the CPU (the 2.0 default). `1`: always the GPU (needs a build with `-DGGML_HIP=ON`, as the Docker image is; 2-9x faster per image, but its replies are worded differently from the CPU encoder's and it is not yet checked numerically). `auto`: the GPU when, after the model is loaded, the free VRAM holds the projector file plus about 2 GB, else the CPU with a note in the log. Muse Glimmer: `1` runs its image encoder on the first card, or on the CPU when there is no room; `auto` is the CPU. See [qwen4-vision.md](qwen4-vision.md). | GPU: time to first token on an image 4 to 15 times shorter (MI50, 512² to 1080p). | default |
 | `G9_CHAT_TEMPLATE` | unset | Override the model's embedded Jinja chat template (same as `--chat-template` / Docker `CHAT_TEMPLATE`). Accepts a file path, inline Jinja, or a llama.cpp built-in template name. | Overriding the GGUF chat template without rewriting the model file. | opt-in |
 | `G9_CHAT_TEMPLATE_FILE` | unset | Path to an external Jinja chat template file (same as `--chat-template-file` / Docker `CHAT_TEMPLATE_FILE`). Takes precedence over `G9_CHAT_TEMPLATE`; fails fast at startup if unreadable. | External `.jinja` templates such as Qwen4 Sharp. | opt-in |
 | `G9_CHAT_TEMPLATE_KWARGS` | unset | Default JSON object merged into `chat_template_kwargs` on every request (same as `--chat-template-kwargs` / Docker `CHAT_TEMPLATE_KWARGS`), e.g. `{"terse":false}`. Per-request `chat_template_kwargs` override individual keys. | Configuring template switches like `terse`, `preserve_thinking`, or `escape_special_tokens`. | opt-in |
 | `G9_VISION_FA72` | unset | With the encoder on the GPU: gfx906 Flash Attention kernel for the encoder's head size 72 on large images (4096+ patches). | A few % off image encoding. | opt-in |
+| `G9_VISION_RESIDENT` | automatic | Muse Glimmer with `G9_VISION_GPU=1`: `1` keeps the whole image encoder in VRAM, `0` copies it layer by layer for each image. By itself it stays in VRAM when there is room. | Little free VRAM. | opt-in |
+| `G9_VISION_SPARE_MB` | 1024 | With it: VRAM, in MiB, that has to stay free for the encoder to stay loaded. | Tuning. | debug |
 | `G9_NO_TOPK` | unset | Sampler: no GPU top-k shortcut (the full vocabulary goes to the host). | Sampler correctness checks. | debug |
 
 ## Two GPUs
@@ -363,6 +367,23 @@ for other workgroups on the same grid.
 `G9_Q6_STATIC_PAIR=1` requests a fixed-layout HIP launch (off by default). It requires an explicitly empty `G9_TUNE` (Docker `-e G9_TUNE=`). Leaving it unset does not enable the launch.
 
 Only single-slot Qwen4 on one card qualifies, without a split, shared decode, a parallel reader or DFlash. Layers 32–39 must have separate, unpacked gate and up matrices in the standard Q6_K V4 layout (2,048 inputs, 512 outputs, 256 experts, eight selected per token). The launch handles 1–8 tokens. Other layouts, incompatible strides, tuning overrides and stream capture use the regular path.
+
+## Added in 2.2.3, off by default
+
+Set one at a time and compare your own replies and speeds before you keep it.
+
+| Variable | Default | What it does | From |
+|---|---|---|---|
+| `G9_PNXT_A` | off | Qwen4 on a layer split, one reply writing: `2` starts checking the next drafts on the first card while the second still checks the last ones. Same replies | @urani-dev, [#86](https://github.com/G0ldd1/ruby-gfx906/discussions/86) |
+| `G9_PNXT_A_GAP`, `G9_PNXT_C_GAP` | 2.0 | With it: how sure the draft head has to be to start early, and to add another draft | |
+| `G9_PNXT_A_HIT` | 0.25 | With it: no early start while fewer than this share of them turn out right. `0`: always | |
+| `G9_PLE_IO` | off | Qwen4: `direct` reads the n-gram table from the SSD past the page cache, so it doesn't fill the system RAM. Not used together with `G9_PLE_LOCK=1` | @glock2how, [#94](https://github.com/G0ldd1/ruby-gfx906/pull/94) |
+| `G9_PLE_CACHE_MB` | 512 | With it: RAM for rows that were read before, in MiB | |
+| `G9_PLE_THREADS`, `G9_PLE_URING` | 8, 1 | With it: reading threads (1 to 16), and io_uring (`0`: plain reads) | |
+| `G9_Q4_GRAPH`, `G9_MTP_GRAPH` | off | `1`: records the launches of a Qwen4 decode step, or of the MTP head, once and replays them as a HIP graph. The text was the same in 8 of 8 test runs, with short and long prompts and MTP on | #94 |
+| `G9_SUFFIX` | off | Qwen4: `1` finds repeated text for prompt lookup with an index. `G9_SUFFIX_MIN` (4) is the shortest match, and `G9_SUFFIX_SKIP_MTP=1` leaves the MTP head out on a long one | #94 |
+| `G9_IQ4_FUSE` | off | Qwen4 UD-IQ4_XS, one card, one chat: `1` runs the expert steps in one combined kernel. The output is bit-identical to the normal path | #94 |
+| `G9_MMQ_K32`, `G9_GDN_PRE3_BF`, `G9_QSA_SC_C`, `G9_TOPK_FAST`, `G9_QSA_TQ4_FAST` | off | Other Qwen4 kernels: Q3_K and Q2_K experts, the recurrent layers, block scores, top-k, and block reads on a `tq4` cache | #94 |
 
 ## Kept only for A/B tests
 

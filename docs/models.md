@@ -18,7 +18,7 @@ files are yours, and `ruby list` works while a server holds port 8080. `ruby ser
 
 From a clone of this repo, `python3 scripts/ruby.py` does the same with `~/models` (or `--models-dir`).
 
-To see what fits before you start, set up a coding agent, check an installation or measure speed, see [the tools](utilities.md).
+To see what fits before you start, set up a coding agent, check an installation or measure speed, see [the other `ruby` commands](utilities.md).
 
 ## Experimental models from local files
 
@@ -78,6 +78,8 @@ too:
 ruby add mymodel My-Finetune-Q4_K_M.gguf --ctx 32768      # also --mmproj, --kv, --slots, --mtp, --split, --env
 ruby remove mymodel                                        # forgets it; the files stay
 ```
+
+`--env` sets any [server setting](env.md) for that model, such as a [LoRA adapter](adapters.md): `--env G9_ADAPTER=/models/my-adapter.gguf`.
 
 ## Serve several models
 

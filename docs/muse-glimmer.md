@@ -3,24 +3,24 @@
 | File | Role |
 | --- | --- |
 | `Muse-Glimmer-1.5-30B-Q4_K_M.gguf` | Required text model |
-| `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` | Optional CPU projector for still images |
+| `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` | Optional projector for still images |
 | `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` | Optional DFlash-2 drafter |
 
 The model and projector are from [ggml-org](https://huggingface.co/ggml-org/Muse-Glimmer-1.5-30B-GGUF). The drafter is from [Unsloth](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF).
 
 ## Docker example
 
-Pull the 2.2.2 image before starting the server. This example expects the three GGUFs in `~/models` and exposes the API on loopback. It starts at a 4,096-token context on a card with enough free VRAM.
+This example expects the three GGUFs in `~/models` and exposes the API on loopback. It starts at a 4,096-token context on a card with enough free VRAM.
 
 ```bash
-docker pull ghcr.io/g0ldd1/ruby-gfx906:2.2.2
+docker pull ghcr.io/g0ldd1/ruby-gfx906:2.2.3
 docker run --pull=never --device=/dev/kfd --device=/dev/dri --group-add video \
   --group-add "$(getent group render | cut -d: -f3)" --security-opt seccomp=unconfined \
   -p 127.0.0.1:8080:8080 -v ~/models:/models:ro \
   -e MODEL=Muse-Glimmer-1.5-30B-Q4_K_M.gguf -e CTX=4096 \
   -e MMPROJ=mmproj-Muse-Glimmer-1.5-30B-BF16.gguf \
   -e 'ARGS=--dflash-file /models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf' \
-  ghcr.io/g0ldd1/ruby-gfx906:2.2.2
+  ghcr.io/g0ldd1/ruby-gfx906:2.2.3
 ```
 
 In a second terminal, send a text request. The default API model ID is the GGUF basename.
@@ -31,14 +31,30 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"Muse-Glimmer-1.5-30B-Q4_K_M.gguf","messages":[{"role":"user","content":"What causes the seasons?"}],"max_tokens":256,"enable_thinking":false}'
 ```
 
-For image requests, use a base64 `data:` URL in an `image_url` content part. Glimmer accepts still images only. Omit `MMPROJ` for text-only serving, and omit `ARGS` to leave out the drafter.
+For image requests, use a base64 `data:` URL in an `image_url` content part. Glimmer accepts still images only, up to 16,384 pixels a side and 100 million pixels in all. Omit `MMPROJ` for text-only serving, and omit `ARGS` to leave out the drafter.
+
+## Images on the GPU
+
+The image encoder runs on the CPU by default. `-e G9_VISION_GPU=1` runs it on the first card. If the card has no room for it, the log says so and
+images go through the CPU as before. With a little less room, the encoder is copied to the card layer by layer for each image. An image that was sent before
+isn't encoded again.
+
+The CPU is slow at this. On my server one 448x448 picture took about 50 seconds, and a small test picture took 105 to 130 seconds. Sending the same
+picture again is immediate, because it comes from the cache.
+
+## Going back in a chat
+
+Ruby keeps checkpoints of a chat in system RAM, up to 4 GB for all slots (`G9_CKPT_HOST_MB`). When you edit or regenerate an earlier message, it goes on from the last checkpoint
+before the change and doesn't read the whole chat again. `--chat-resume MB` (Docker: `-e G9_CHAT_RESUME_MB=4096`) also keeps chats that lost
+their slot to another one.
 
 ## Runtime limits
 
 - Ruby runs one chat at a time by default and queues concurrent requests. `--slots N` (up to 8) keeps N chats, each with
   its own KV cache of `--ctx` tokens, so memory for the cache grows with N. Chats that write at the same time share each
-  decode pass, and a chat's reply is the one it would get alone. The KV cache uses f16.
-- On two cards, add `-e G9_TSPLIT=0,1` before the image name. These are visible HIP device indices. This splits the model tensors across both cards. The drafter stays on the first card and the projector uses system RAM.
+  decode pass, and a chat's reply is the one it would get alone. Files with Q8_0 attention, such as Q4_K_M, give each chat a pass in turn
+  unless you set `G9_GL_BATCH_Q8_ATTN=1` on one card. The KV cache uses f16.
+- On two cards, add `-e G9_TSPLIT=0,1` before the image name. These are visible HIP device indices. This splits the model tensors across both cards. The drafter stays on the first card.
 - The selected layout must fit the model, KV cache and working buffers, plus the drafter if enabled. With `CTX` omitted, the server starts from 32,768 tokens and lowers the context to fit available VRAM. An explicit context that exceeds available VRAM produces a fit error.
 - The entrypoint passes `MODEL` as the positional GGUF, `CTX` as `--ctx`, and `MMPROJ` as `--mmproj`. `--dflash-file` takes an explicit container path. DFlash-2 drafts up to 15 tokens per cycle by default. Set `MTP=0` to disable DFlash-2.
 - ATEM renders chat and tool calls. Tool calls and JSON schemas are prompt-driven, with no grammar enforcement for `tool_choice: required` or `response_format`.
@@ -51,6 +67,7 @@ Pass these with `-e` in Docker.
 |---|---|---|
 | `G9_GL_DATE` | Today | The date in the system prompt, fixed when the server starts. Empty leaves it out |
 | `G9_GL_SPEC` | 2 | Drafting: `0` none, `1` prompt lookup only, `2` lookup and DFlash-2 |
+| `G9_GL_W4_DOT4` | 1 | The faster decode kernel. Same replies. `0` is the one from 2.2.2 |
 | `G9_GL_DRAFT_ADAPT` | 1 | With a DFlash-2 drafter: check only the drafts that are expected to pay for their time, and decode plainly for a few passes when drafting doesn't pay. Replies are the same. `0` checks every draft |
 | `G9_GL_BATCH` | 1 with `--slots` above 1 | Chats that write at the same time share each decode pass. `0` gives each chat a pass in turn |
 | `G9_GL_DEC_SHARE` | 35 | With several slots: the share of GPU time, in percent, that writing chats keep while another chat's prompt is read |
@@ -64,4 +81,4 @@ Pass these with `-e` in Docker.
 
 `--dflash-n-max N` in `ARGS` sets the most DFlash-2 drafts a cycle, from 1 to 15.
 
-Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the Glimmer engine and tensor split (#60), DFlash-2 (#61), ATEM chat (#62), and CPU vision support (#63).
+Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the Glimmer engine and tensor split (#60), DFlash-2 (#61), ATEM chat (#62), CPU vision support (#63), accuracy tests (#89), checkpoints and chat resume (#90), images on the GPU (#91), and tool call and lookup fixes (#98, #99). Thanks to [@randomdreft](https://github.com/randomdreft) for the faster kernel (#100), adaptive drafts (#101), several chats at once (#102) and the two-card prompt pipeline (#103).

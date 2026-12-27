@@ -161,7 +161,7 @@ def _qwen(m, c):
             c.idx_dim = m.dim(".attention.indexer.key_length", most=4096)
             r = m.meta.get(m.key(".attention.compress_ratios"))
             c.idx_pool = max([int(x) for x in (r if isinstance(r, list) else [r]) if isinstance(x, (int, float))] or [0])
-    c.slots_max = 8 if c.qwen4 else 4
+    c.slots_max = 8     # one card or a layer split; the tensor split (G9_TSPLIT) takes 4
     c.kv_q8, c.can_split = True, True
 
 

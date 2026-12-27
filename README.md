@@ -25,7 +25,7 @@
 </p>
 
 **Ruby** is an inference engine for the AMD Instinct MI50 and MI60, Radeon VII and Radeon Pro VII (gfx906). It runs Qwen, Muse Glimmer and
-Inkling GGUF files with its own GPU kernels, and ships as a Docker image that speaks the OpenAI, Ollama and Anthropic APIs.
+Inkling GGUF files with its own GPU kernels, and ships as a Docker image that speaks the OpenAI, Ollama, Anthropic and Gemini APIs.
 
 <p>
 <picture>
@@ -37,7 +37,7 @@ Inkling GGUF files with its own GPU kernels, and ships as a Docker image that sp
 UD-Q4_K_XL, one chat on an MI50 32 GB. Ruby 2.2.2 ran at 150 W with its [MTP head](docs/mtp-head.md). llama.cpp ran without one, at 190 W and with other prompts, on 9 December.
 [Settings and all six tasks](bench/2.2.2.md)
 
-**New in 2.2.2:** faster Qwen4 by default, Muse Glimmer 1.5 30B, and fixes. [What changed](CHANGELOG.md#222)
+**New in 2.2.3:** works with Codex and Gemini apps, nine `ruby` commands for setup, LoRA adapters, and several Muse Glimmer chats at once. [What changed](CHANGELOG.md#223)
 
 ## Models
 
@@ -92,7 +92,7 @@ Ruby 2.2.2, one MI50 at 150 W. Flint missed the quality target and can repeat to
 | **Q4_K_M** | 19.25 GB | **31.6 (1.3×)** | 29.2 (1.2×) ¹ | **309 (1.1×)** | 0.000675 |
 
 Ruby 2.2.2, one MI50 at 150 W. ¹ The optional DFlash-2 drafter (1.88 GB), average of six tasks of up to 400 tokens. It helps when text repeats: rewriting a file ran at 122 tok/s, but prose fell to 15, so leave it off for normal chat. On two cards, set `G9_TSPLIT=0,1`.
-Still images need the 3.85 GB BF16 projector, which runs on the CPU. [Docker example and limits](docs/muse-glimmer.md)
+Still images need the 3.85 GB BF16 projector. [Docker example and limits](docs/muse-glimmer.md)
 
 Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the engine, DFlash-2, ATEM chat and vision contributions (#60–63).
 
@@ -176,7 +176,7 @@ docker run --rm -it --name ruby \
 Then chat with it in a second terminal with `docker exec -it ruby ruby-harness`, or point any OpenAI client at `http://127.0.0.1:8080/v1`.
 
 - [Full quickstart](docs/quickstart.md): Qwen4-35B-A3B, 16 GB cards, every setting, and building it yourself
-- [App setup](docs/clients.md): Open WebUI, SillyTavern, pi, Claude Code and the OpenAI SDK
+- [App setup](docs/clients.md): Open WebUI, SillyTavern, pi, Codex, Claude Code, opencode, Gemini CLI and the SDKs
 
 I develop and test on MI50 32 GB cards, and a user runs two Radeon Pro VII 16 GB. The MI60 and Radeon VII have the same chip but are untested.
 
@@ -200,8 +200,10 @@ Ruby 2.2.2 and upstream llama.cpp on the same MI50 32 GB and the same files, at 
 - **Several chats at once:** up to 8 on one card, each with its own context
 - **Long context:** up to 262K, or 1M on Qwen4-35B-A3B with enough system RAM
 - **Tools and JSON:** tool calls, thinking and structured output, plus embeddings and reranking
-- **Your apps:** OpenAI, Ollama and Anthropic APIs, so Open WebUI, SillyTavern and Claude Code [just connect](docs/clients.md)
+- **Your apps:** OpenAI, Ollama, Anthropic and Gemini APIs, so Open WebUI, SillyTavern, Codex and Claude Code [connect to it](docs/clients.md)
 - **The right file:** [`ruby pull`](docs/models.md) picks one for your card, and Ruby checks that it fits before loading
+- **Help with setup:** [`ruby`](docs/utilities.md) shows what fits your cards, sets up your coding agent and finds problems
+- **LoRA adapters:** [add one](docs/adapters.md) to a Qwen model while it loads
 - **A terminal chat:** [Ruby-Harness](harness/README.md) works with files, pictures and commands, and asks before it changes anything
 
 ## Two GPUs
@@ -224,8 +226,10 @@ Two MI50 32 GB at 190 W with Ruby 2.1.3. Everything here is optional; without it
 
 ## Docs
 
-- **Use it:** [models](docs/models.md) · [settings](docs/env.md) · [API](docs/api.md) · [apps](docs/clients.md) · [fine-tunes](docs/fine-tunes.md)
+- **Use it:** [models](docs/models.md) · [`ruby` commands](docs/utilities.md) · [apps](docs/clients.md) · [API](docs/api.md) · [settings](docs/env.md)
+- **Make it yours:** [LoRA adapters](docs/adapters.md) · [chat templates](docs/chat-templates.md) · [fine-tunes](docs/fine-tunes.md) · [plug in an engine](docs/engine-slot.md)
 - **Understand it:** [how Ruby runs a model](docs/architecture.md) · [quality against llama.cpp](models/README.md#quality) · [benchmarks](bench/README.md)
+- **Everything:** [all the docs](docs/README.md)
 - **Keep up:** [known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24) · [changelog](CHANGELOG.md) · [releases](https://github.com/G0ldd1/ruby-gfx906/releases)
 
 ## Help and feedback
