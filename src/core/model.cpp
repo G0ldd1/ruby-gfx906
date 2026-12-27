@@ -21,6 +21,8 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
                    const std::function<bool(const TensorInfo &)> & skip, bool verbose,
                    const std::function<TensorSlice(const TensorInfo &)> & slice, int part, const std::set<std::string> & r11,
                    const std::function<V4Layout(const TensorInfo &)> & layout_fn) {
+    std::string gap_why;
+    if (!kernels_match_device(gap_why)) throw std::runtime_error("load: " + gap_why);
     auto t0 = std::chrono::steady_clock::now();
     struct Item { const TensorInfo * t; bool mat; V4Layout L; size_t off, bytes; bool deq = false; TensorSlice cut; TensorInfo sh; };
     std::vector<Item> items;

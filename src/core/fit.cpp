@@ -21,6 +21,12 @@ static double gb(size_t b) { return b / 1e9; }
 // audit 2 (split) switches: 0 gives 2.1.2's behaviour
 static bool fit_sw(const char * name, bool def) { const char * e = getenv(name); return e && *e ? atoi(e) != 0 : def; }
 
+// the same device eligibility the weight loader enforces: a plan is only for a card this build can run on
+static void fit_device_eligible(int dev) {
+    std::string why;
+    if (!kernels_match_device(dev, why)) throw std::runtime_error("fit: " + why);
+}
+
 size_t FitPlan::need(int n_ctx, int n_slots) const {
     return weights + fixed + (size_t) n_ctx * per_token_all + (size_t) n_slots * (per_slot + (size_t) n_ctx * per_token);
 }
@@ -56,6 +62,7 @@ FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv
 FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv_type, int ckpt_per_slot, const std::string & mtp_path,
                       int lo, int hi, bool head, int dev) {
     FitPlan p = fit_qwen_est(f, c, load_mtp, kv_type, ckpt_per_slot, mtp_path, lo, hi, head);
+    fit_device_eligible(dev);
     int prev = -1;
     if (dev >= 0) { G9_CK(hipGetDevice(&prev)); G9_CK(hipSetDevice(dev)); }
     p.free = device_free_bytes();
@@ -305,6 +312,7 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
     const size_t mx = std::max({(size_t) c.n_head[0] * D, (size_t) 2 * E, 2 * F});
     p.fixed = (size_t) c.n_vocab * 4 + (size_t) (2 * c.n_eval + 8) * T * E * 4 + rows * (2 * F + E) * 4 +
               (size_t) 8 * T * mx * 4 + (size_t) 11 * T * E * 4 + (size_t) T * std::max(c.rel_extent, c.n_swa) * c.n_head[0] * 4 + SPARE + MISC;
+    fit_device_eligible(-1);
     p.free = device_free_bytes();
     p.total = device_total_bytes();
     p.ink = true;
