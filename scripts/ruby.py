@@ -968,6 +968,7 @@ def main(argv=None):
     except (AttributeError, ValueError):
         pass
     ap = argparse.ArgumentParser(prog="ruby", description="Ruby: models (pull, list, add, remove, serve) and tools")
+    ap.add_argument("--version", action="version", version="Ruby " + os.environ.get("RUBY_VERSION", "2.2.4-dev"))
     sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
 
     def common(p):
@@ -1014,6 +1015,7 @@ def main(argv=None):
     p.add_argument("--preload", action="append", default=[], help="load this model at start (repeatable)")
     p.add_argument("--idle-unload", type=float, default=float(os.environ.get("RUBY_IDLE_UNLOAD_MIN", "0")),
                    help="unload a model idle this many minutes (default 0: only when the VRAM is needed)")
+    p.add_argument("--console-port", type=int, default=0, help="optional authenticated loopback web console port")
     p.add_argument("--server-bin", default=os.environ.get("RUBY_SERVER_BIN", "g9-server"))
     if HERE not in sys.path:
         sys.path.insert(0, HERE)

@@ -71,12 +71,33 @@ def lines(cur, old):
     return out
 
 
+def summary(snapshot, model=None):
+    out = ["MODEL                         STATE          ACTIVE       READ    DECODE   REUSED"]
+    def val(x):
+        return "%.1f" % x if type(x) in (float, int) else "—"
+    for row in snapshot.get("models", []):
+        if model and row["id"] != model:
+            continue
+        out.append("%-29s %-13s %6s %10s %9s %8s" % (clean(row["id"], 29), clean(row["state"], 13),
+                   row["inflight"], val(row.get("prefill_tps")), val(row.get("decode_tps")), val(row.get("reused"))))
+        out.extend("  " + clean(t, 160) for t in row.get("advice", []))
+    if model and len(out) == 1:
+        raise KitError("no such model in the console inventory")
+    return out + ["Read and decode in tok/s. Reused is the cumulative token count."]
+
+
 def run(a, rb):
     S = Server(a.url, a.key_env)
-    old = sample(S)
+    multi = a.all or a.model
+    def read():
+        return S.json("/ruby/v1/overview") if multi else sample(S)
+
+    def render(cur, old):
+        return summary(cur, a.model) if multi else lines(cur, old)
+    old = read()
     if a.once:
         time.sleep(a.interval)
-        print("\n".join(lines(sample(S), old)))
+        print("\n".join(render(read(), old)))
         return 0
     if not sys.stdout.isatty():
         raise KitError("not a terminal: use --once")
@@ -84,8 +105,8 @@ def run(a, rb):
         while True:
             time.sleep(a.interval)
             try:
-                cur = sample(S)
-                text = lines(cur, old)
+                cur = read()
+                text = render(cur, old)
                 old = cur
             except KitError as e:
                 text = [str(e), "trying again ..."]
@@ -106,5 +127,8 @@ def seconds(s):
 def add(sub, common):
     p = sub.add_parser("top", help="what a server is doing now: slots, speeds, VRAM, temperature")
     add_server_args(p)
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--model", help="select one model from --url pointing to the Ruby console")
+    group.add_argument("--all", action="store_true", help="monitor all models with --url pointing to the Ruby console")
     p.add_argument("--interval", type=seconds, default=1.0, metavar="S", help="seconds between readings (default 1)")
     p.add_argument("--once", action="store_true", help="print one reading and stop")

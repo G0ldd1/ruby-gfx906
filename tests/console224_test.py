@@ -1,0 +1,136 @@
+"""Offline integration fixture and tests. No GPU or real model files."""
+import contextlib
+import http.client
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import ruby_router as rr
+from ruby_kit import console, monitor, top
+from unittest.mock import Mock
+
+
+@contextlib.contextmanager
+def fixture():
+    with tempfile.TemporaryDirectory() as td:
+        registry = {"models": {
+            "qwen4-35b": {"file": "35.gguf", "model": "qwen4", "title": "Qwen4 35B", "mtp": 4, "quant": "Q4_K_XL", "slots": 4, "ctx": 65536, "mmproj": "vision.gguf"},
+            "qwen3.8-27b": {"file": "27.gguf", "model": "qwen38", "quant": "Q4_K_M", "slots": 2, "ctx": 32768},
+            "glimmer-30b": {"file": "glimmer.gguf", "model": "glimmer", "quant": "Q4_K_M", "slots": 1, "ctx": 32768},
+            "inkling-2": {"file": "ink.gguf", "model": "inkling", "quant": "IQ3_S", "slots": 1, "ctx": 8192}}}
+        r = rr.Router(registry, td, [{"label": "AMD Instinct MI50", "vram": 32 << 30, "index": n} for n in range(2)], "unused", td)
+        for n, b in enumerate(list(r.backends.values())[:2]):
+            b.proc = Mock()
+            b.proc.poll.return_value = None
+            b.state, b.loaded_at, b.cards, b.need = "ready", 123 + n, [n], 23.8 - n * 3
+            b.inflight = 2 - n
+        calls = []
+        def sample(port):
+            i = port - r.backends["qwen4-35b"].port
+            calls.append(i)
+            n = len(calls) // 2
+            return dict(read=28020+n*75, generated=8503+n*(127-i*40), reused=18300, running=2-i,
+                        waiting=i, mtp=4-i, errors=0, finished=134 + n, sensors=[
+                            dict(vram_used=int((22.4-i*4.7)*(1<<30)), vram_total=32<<30, busy_percent=87-i*24, edge_c=61-i*6)])
+        class TestHandler(rr.Handler):
+            api_key = "fixture-user"
+            models_admin_key = "fixture-admin"
+            models_admin_enabled = True
+            router = r
+            def do_POST(self):
+                if self.path != "/v1/chat/completions" or not self.authorized():
+                    return self.error(403, "denied")
+                if not self.accept_body():
+                    return
+                data = json.loads(self.read_body())
+                assert data["model"] in r.backends
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for word in ("Simulated", " reply"):
+                    self.wfile.write(("data: " + json.dumps({"choices":[{"delta":{"content":word}}]}) + "\n\n").encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+        api = rr.Server(("127.0.0.1", 0), TestHandler)
+        threading.Thread(target=api.serve_forever, daemon=True).start()
+        srv = console.start(r, api, TestHandler, 0, read=sample, simulated=True)
+        try:
+            yield srv, calls
+        finally:
+            for s in (api, srv):
+                s.shutdown()
+                s.server_close()
+
+
+class TestConsole(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fixture = fixture()
+        cls.srv, cls.calls = cls.fixture.__enter__()
+        cls.url = "http://127.0.0.1:%s" % cls.srv.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.fixture.__exit__(None, None, None)
+
+    def request(self, path="overview", token="fixture-user", body=None, origin=None, admin=False):
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=4)
+        headers = {"Authorization":"Bearer " + token, "Content-Type":"application/json", "Origin":origin or self.url}
+        if admin:
+            headers["X-Ruby-Model-Admin-Key"] = "fixture-admin"
+        try:
+            c.request("POST" if body is not None else "GET", "/ruby/v1/" + path, json.dumps(body) if body is not None else None, headers)
+            r = c.getresponse()
+            return r.status, r.read()
+        finally:
+            c.close()
+
+    def test_permission(self):
+        self.assertEqual(self.request(token="invalid")[0], 401)
+        self.assertEqual(self.request("action", body={"action":"cancel"})[0], 403)
+        self.assertEqual(self.request("action", body={}, origin="http://other.invalid", admin=True)[0], 403)
+        self.assertNotIn("ops", json.loads(self.request()[1]))
+        self.assertEqual(self.request("../app.js")[0], 404)
+
+    def test_play(self):
+        self.assertEqual(self.request("play", body={"model":"qwen4-35b","stream":True})[0], 200)
+        self.assertEqual(self.request("play", body={"model":"qwen4-35b","url":"file:///somewhere"})[0], 400)
+
+    def test_redaction(self):
+        m = {"state":"ready", "name":"secret", "inflight":"secret", "cards":["secret"], "error":"secret"}
+        out = monitor.report({"models":[m], "cards":[{"label":"secret", "vram":"secret"}]})
+        self.assertNotIn("secret", json.dumps(out))
+        self.assertEqual(out["models"][0]["card_count"], 1)
+        data = self.request("support")[1]
+        for value in (b"qwen", b"fixture", b"gguf"):
+            self.assertNotIn(value, data)
+
+    def test_backend_identity(self):
+        clock = [100]
+        m = monitor.Monitor(self.srv.router, self.srv.monitor.read, lambda: clock[0])
+        a = m.snapshot()
+        self.assertIs(m.snapshot(), a)
+        self.assertEqual(len(a["cards"]), 2)
+        self.assertIsNone(a["models"][0]["decode_tps"])
+        clock[0] += 2
+        b = m.snapshot()
+        self.assertEqual(b["models"][0]["decode_tps"], 63.5)
+        self.assertEqual(b["models"][1]["decode_tps"], 43.5)
+        self.assertNotIn("qwen4", str(top.summary(b, "qwen3.8-27b")))
+        self.srv.router.backends["qwen4-35b"].loaded_at += 1
+        clock[0] += 1
+        c = m.snapshot()
+        self.assertIsNone(c["models"][0]["decode_tps"])
+        self.assertEqual(len(c["models"][0]["history"]), 1)
+        self.assertIsNotNone(c["models"][1]["decode_tps"])
+        self.assertNotIn(2, self.calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

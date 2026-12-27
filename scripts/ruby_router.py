@@ -830,6 +830,11 @@ def serve(a):
         Handler.api_key, Handler.models_admin_key, os.environ.get("RUBY_MODEL_ADMIN") == "1")
     Handler.request_timeout = float(os.environ.get("RUBY_REQUEST_TIMEOUT", "3600"))
     srv = Server((a.host, a.port), Handler)
+    console = None
+    if getattr(a, "console_port", 0):
+        from ruby_kit.console import start
+        console = start(R, srv, Handler, a.console_port)
+        log("console listening at http://127.0.0.1:%d/" % console.server_port)
 
     def stop(*_):
         log("stopping")
@@ -853,6 +858,9 @@ def serve(a):
     try:
         srv.serve_forever()
     finally:
+        if console:
+            console.shutdown()
+            console.server_close()
         R.shutdown()
         log("stopped")
     return 0

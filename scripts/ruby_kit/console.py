@@ -1,0 +1,157 @@
+"""An optional, loopback-only console. The inference listener does not serve these routes."""
+import hmac
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import threading
+
+from .monitor import Monitor, report
+
+ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
+          "/app.css": ("app.css", "text/css"), "/gem.svg": ("gem.svg", "image/svg+xml")}
+ROOT = Path(__file__).with_name("web")
+
+
+def matches(sent, expected):
+    return bool(expected and sent and hmac.compare_digest(sent.encode(), expected.encode()))
+
+
+class Console(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass  # no secrets or prompts in logs
+
+    def headers_for(self, status, kind, size=None):
+        self.send_response(status)
+        self.send_header("Content-Type", kind + "; charset=utf-8")
+        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        if size is not None:
+            self.send_header("Content-Length", str(size))
+        self.end_headers()
+
+    def reply(self, code, data):
+        body = json.dumps(data, allow_nan=False).encode()
+        self.headers_for(code, "application/json", len(body))
+        self.wfile.write(body)
+
+    def fail(self, code, tag, message):
+        self.reply(code, {"error": {"code": tag, "message": message}})
+
+    def guard(self, post=False):
+        host = self.headers.get("Host")
+        if host not in self.server.hosts or self.headers.get("Origin", "http://" + str(host)) != "http://" + str(host):
+            self.fail(403, "origin", "Open the console on its own loopback address.")
+            return False
+        if post and (self.headers.get("Origin") != "http://" + host or self.headers.get_content_type() != "application/json"):
+            self.fail(403, "origin", "Actions require same-origin JSON.")
+            return False
+        if not post and self.path in ASSETS:
+            return True
+        if not matches(self.headers.get("Authorization"), "Bearer " + self.server.key):
+            self.fail(401, "unauthorised", "Connect using the Ruby server API key.")
+            return False
+        return True
+
+    def admin(self):
+        return matches(self.headers.get("X-Ruby-Model-Admin-Key"), self.server.admin)
+
+    def do_GET(self):
+        if not self.guard():
+            return
+        if self.path in ASSETS:
+            name, typ = ASSETS[self.path]
+            body = (ROOT / name).read_bytes()
+            self.headers_for(200, typ, len(body))
+            self.wfile.write(body)
+        elif self.path == "/ruby/v1/overview":
+            view = dict(self.server.monitor.snapshot(), version=self.server.version,
+                        admin=self.admin(), controls=bool(self.server.admin), source=self.server.source)
+            if self.admin():
+                import ruby_ops
+                view["ops"] = ruby_ops.snapshot(self.server.router)
+            self.reply(200, view)
+        elif self.path == "/ruby/v1/support":
+            self.reply(200, report(self.server.monitor.snapshot()))
+        else:
+            self.fail(404, "not_found", "Unknown console route.")
+
+    def do_POST(self):
+        if not self.guard(True):
+            return
+        try:
+            if "Transfer-Encoding" in self.headers or len(self.headers.get_all("Content-Length", [])) != 1:
+                raise ValueError
+            n = int(self.headers["Content-Length"])
+            if not 0 < n <= (6 << 20 if self.path == "/ruby/v1/play" else 16384):
+                return self.fail(413, "size", "Request exceeds the console size limit.")
+            body = json.loads(self.rfile.read(n), parse_constant=lambda _: None)
+            if not isinstance(body, dict):
+                raise ValueError
+        except (ValueError, RecursionError, OSError):
+            return self.fail(400, "invalid_request", "Expected a JSON object.")
+        if self.path == "/ruby/v1/action":
+            if not self.admin():
+                return self.fail(403, "forbidden", "Connect with the separate model admin key.")
+            import ruby_ops
+            try:
+                result = ruby_ops.action(self.server.router, body)
+            except (ValueError, RuntimeError, KeyError, TypeError):
+                return self.fail(409, "conflict", "The operation could not complete. Refresh and check model state.")
+            return self.reply(200, result)
+        if self.path == "/ruby/v1/plan":
+            from .plan224 import plan
+            try:
+                if (not isinstance(body.get("cards"), list) or not 1 <= len(body["cards"]) <= 2 or
+                        any(type(x) not in (int, float) or not 0 < x <= 512 for x in body["cards"])):
+                    raise ValueError
+                return self.reply(200, plan(body))
+            except (ValueError, TypeError, KeyError, OverflowError, ArithmeticError, AttributeError):
+                return self.fail(400, "invalid_plan", "Check the model, layout and memory budget.")
+        if self.path == "/ruby/v1/play":
+            return self.play(body)
+        self.fail(404, "not_found", "Unknown console route.")
+
+    def play(self, body):
+        # Only this fixed route on our own listener. No client-supplied destinations or headers.
+        allowed = {"model", "messages", "max_tokens", "temperature", "tools", "response_format", "stream"}
+        if set(body) - allowed or not isinstance(body.get("model"), str) or body["model"] not in self.server.router.backends:
+            return self.fail(400, "invalid_chat", "Select a registered chat model.")
+        h = http.client.HTTPConnection(*self.server.endpoint, timeout=300)
+        sent = False
+        try:
+            h.request("POST", "/v1/chat/completions", json.dumps(body).encode(),
+                      {"Content-Type": "application/json", "Authorization": "Bearer " + self.server.key})
+            res = h.getresponse()
+            typ = "text/event-stream" if res.getheader("Content-Type", "").startswith("text/event-stream") else "application/json"
+            self.headers_for(res.status, typ)
+            sent = True
+            while True:
+                data = res.read1(65536)
+                if not data:
+                    break
+                self.wfile.write(data)
+        except (OSError, http.client.HTTPException):
+            if not sent:
+                self.fail(502, "unavailable", "The router did not respond.")
+        finally:
+            h.close()
+
+
+def start(router, inference, handler, port, *, read=None, simulated=False):
+    if not handler.api_key:
+        raise ValueError("Set API_KEY or API_KEY_FILE to enable the console")
+    host, api_port = inference.server_address[:2]
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), Console)
+    srv.endpoint = ("127.0.0.1" if host == "0.0.0.0" else host, api_port)
+    srv.hosts = {"%s:%s" % (h, srv.server_port) for h in ("127.0.0.1", "localhost")}
+    srv.router, srv.key = router, handler.api_key
+    srv.admin = handler.models_admin_key if handler.models_admin_enabled else None
+    srv.monitor = Monitor(router, **({"read": read} if read else {}))
+    srv.source = "simulation" if simulated else "router"
+    srv.version = os.getenv("RUBY_VERSION", "2.2.4-dev")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv

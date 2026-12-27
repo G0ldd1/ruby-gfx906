@@ -255,6 +255,17 @@ def diag(R, d):
 def run(a, rb):
     R = Report()
     S = Server(a.url, a.key_env)
+    if a.support:
+        from .monitor import report
+        data = report(S.json("/ruby/v1/overview"))
+        text = json.dumps(data, indent=2, allow_nan=False)
+        if a.support == "-":
+            print(text)
+        else:
+            with open(a.support, "x", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as dest:
+                dest.write(text + "\n")
+            print("Saved a local report. Review it before sharing.")
+        return 0
     reg = rpath = None
     if not a.server_only:
         cards = machine(R, rb, a.vram)
@@ -298,4 +309,6 @@ def add(sub, common):
     p.add_argument("--fix", action="store_true", help="offer to fix what is safe in ruby-models.json (a copy is kept)")
     p.add_argument("--yes", action="store_true", help="do not ask")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--support", nargs="?", const="-", metavar="FILE",
+                   help="preview a redacted console report or save to a new file. Use the console --url")
     common(p)
