@@ -14,6 +14,9 @@ Local changes:
   the required ones, and the whole call fails otherwise). It also reads Python `True` / `False`, values that hold a
   `</parameter>` line and a `<tool_call>` named in the thinking, and its grammar takes each argument once. Test: `tools/g9-q4fuzz`.
 - `common/chat-auto-parser-generator.cpp`: a space before `</tool_call>` is accepted.
+- `common/chat.cpp`, `common/parsers/parsers.h`, `common/parsers/qwen3-coder.cpp`, `common/chat-auto-parser-generator.cpp`:
+  `common_chat_template_generation_prompt_given` reuses the prompt just rendered as the render with the generation
+  prompt, so a request renders the conversation twice, not three times (same generation prompt).
 - `common/json-schema-to-grammar.cpp`: exponents and long integers are kept, and the work spent on a `pattern` is limited.
 - `tools/mtmd/mtmd-helper.cpp`, `mtmd-helper.h`, `mtmd-helper-video-ffmpeg.cpp`: the media decoder opens only the supported
   formats, and a still image never goes to the video decoder (2.2.1).
