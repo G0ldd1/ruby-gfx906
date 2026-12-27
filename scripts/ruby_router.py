@@ -116,7 +116,7 @@ class Backend:
 
 
 class Router:
-    def __init__(self, reg, mdir, cards, server_bin, log_dir, idle_unload_s=0):
+    def __init__(self, reg, mdir, cards, server_bin, log_dir, idle_unload_s=0, *, console_managed=False):
         self.mdir, self.cards, self.server_bin, self.log_dir = mdir, cards, server_bin, log_dir
         self.idle_unload_s = idle_unload_s
         self.cond = threading.Condition()
@@ -135,7 +135,7 @@ class Router:
                 if a:
                     self.alias.setdefault(a.lower(), name)
         self.order = list(reg["models"])
-        self.ops = ruby_ops.Operations(self.order)
+        self.ops = ruby_ops.Operations(self.order, console_managed=console_managed)
         chat = [n for n in self.order if self.typ(n) == "chat"]
         self.default = os.environ.get("RUBY_DEFAULT_MODEL") or (chat[0] if chat else None)
         self.embed_idle_s = float(os.environ.get("RUBY_EMBED_IDLE_MIN", "15")) * 60
@@ -356,11 +356,13 @@ class Router:
                             req.queue_ms = round((time.monotonic() - req.created) * 1000, 3)
                     return b
                 if b.state in ("failed", "quarantined"):
-                    if req is not None and (b.state == "quarantined" or
-                                            (b.failure_code == "backend_exited" and not self.ops.auto_restart)):
+                    exited = b.failure_code == "backend_exited"
+                    if req is not None and (b.state == "quarantined" or (exited and not self.ops.auto_restart)):
                         raise self._recovery_error(b, "The model backend requires operator recovery.",
                                                    "Check the saved launch and ask the operator to reload the model.")
-                    if b.proc or loading_own_model or (req is not None and time.monotonic() < b.retry_at):
+                    immediate = exited and self.ops.restart_immediately
+                    backing_off = req is not None and not immediate and time.monotonic() < b.retry_at
+                    if b.proc or loading_own_model or backing_off:
                         raise self._recovery_error(b, "The model backend failed or is waiting to recover.",
                                                    "Wait for recovery or ask the operator to check the saved launch.")
                 if not eligible or b.state in ("loading", "stopping", "ready") or self.busy or b.inflight:
@@ -1272,7 +1274,8 @@ def serve(a):
     if kf:
         with open(kf) as f:
             key = f.read().strip()
-    R = Router(reg, mdir, cards, a.server_bin, os.environ.get("RUBY_LOG_DIR", "/tmp/ruby-serve"), a.idle_unload * 60)
+    R = Router(reg, mdir, cards, a.server_bin, os.environ.get("RUBY_LOG_DIR", "/tmp/ruby-serve"),
+               a.idle_unload * 60, console_managed=bool(getattr(a, "console_port", None)))
     Handler.router, Handler.api_key = R, key or None
     Handler.models_admin_key = os.environ.get("RUBY_MODEL_ADMIN_KEY")
     Handler.models_admin_enabled = ruby_models_api.admin_enabled(

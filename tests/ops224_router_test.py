@@ -47,6 +47,10 @@ class Upstream(Handler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.requests.append((self.path, body, self.headers.get("Authorization")))
         prompt = body.get("prompt")
+        if prompt == "crash":
+            self.on_crash()
+            self.close_connection = True
+            return
         if prompt in ("hold", "hold_stream"):
             if prompt == "hold_stream":
                 self.send_response(200)
@@ -102,8 +106,8 @@ class RouterOps(unittest.TestCase):
         if directory is None:
             directory = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, {"RUBY_ADMISSION_QUEUE": "1",
-                                                "RUBY_ADMISSION_QUEUE_LIMIT": "2",
-                                                "RUBY_AUTO_RESTART": "0"}))
+                                                "RUBY_ADMISSION_QUEUE_LIMIT": "2"}))
+        os.environ.pop("RUBY_AUTO_RESTART", None)
         self.entered, self.resume = threading.Event(), threading.Event()
         self.launches = []
         self.failed_launches = set()
@@ -310,7 +314,39 @@ class RouterOps(unittest.TestCase):
         with pending.getresponse() as response:
             response.read()
 
+    def test_default_reloads_after_exit_on_next_new_request_without_replay(self):
+        self.assertEqual(self.chat("old")[0], 200)
+        backend = self.router.backends["old"]
+        generation = self.snapshot()["generations"]["old"]
+
+        def crash(_handler):
+            backend.proc.returncode = 1
+
+        self.upstream["old"].on_crash = crash
+        self.assertEqual(self.chat("old", prompt="crash")[0], 502)
+        self.assertEqual(self.launches, ["old"])
+        self.assertEqual(self.chat("old", prompt="new request")[0], 200)
+        self.assertEqual(self.launches, ["old", "old"])
+        self.assertNotEqual(self.snapshot()["generations"]["old"], generation)
+        self.assertEqual([body["prompt"] for _, body, _ in self.incoming], ["ok", "crash", "new request"])
+        backend.proc.returncode = 2
+        self.assertEqual(self.chat("old")[0], 200)
+        backend.proc.returncode = 3
+        self.assertEqual(self.chat("old")[0], 503)
+        self.assertEqual(self.snapshot()["models"]["old"]["state"], "quarantined")
+        self.assertEqual(self.launches, ["old", "old", "old"])
+
+    def test_console_recovery_defaults_to_manual(self):
+        self.router.ops = ruby_ops.Operations(self.router.order, console_managed=True)
+        self.assertFalse(self.snapshot()["auto_restart"])
+        self.assertEqual(self.chat("old")[0], 200)
+        self.router.backends["old"].proc.returncode = 1
+        self.assertEqual(self.chat("old")[0], 503)
+        self.assertEqual(self.launches, ["old"])
+
     def test_dead_process_opt_in_backoff_and_quarantine(self):
+        with patch.dict(os.environ, {"RUBY_AUTO_RESTART": "0"}):
+            self.router.ops = ruby_ops.Operations(self.router.order)
         self.assertEqual(self.chat("old")[0], 200)
         original = self.snapshot()["generations"]["old"]
         b = self.router.backends["old"]
@@ -320,7 +356,11 @@ class RouterOps(unittest.TestCase):
         self.assertEqual(json.loads(data)["error"]["ruby_code"], "backend_exited")
         self.assertNotEqual(self.snapshot()["generations"]["old"], original)
         self.assertEqual(self.launches, ["old"])
-        self.router.ops.auto_restart = True
+        with patch.dict(os.environ, {"RUBY_AUTO_RESTART": "1"}):
+            bounded = ruby_ops.Operations(self.router.order, console_managed=True)
+        self.assertTrue(bounded.auto_restart)
+        self.assertFalse(bounded.restart_immediately)
+        self.router.ops.auto_restart = bounded.auto_restart
         self.assertEqual(self.chat("old")[0], 503)
         with self.router.cond:
             b.retry_at = 0
