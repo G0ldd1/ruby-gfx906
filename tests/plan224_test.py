@@ -108,6 +108,48 @@ class PurePlan(unittest.TestCase):
         self.assertIsNone(plan224.plan(dict(BASE, model_facts=dict(BASE["model_facts"], arch="qwen4exp"),
                                            kv_host=True))["fits"])
 
+    def test_qwen4_quantized_cache_keeps_indexer_and_shared_bytes(self):
+        # Values from the existing Qwen4 GGUF fixture, MTP off. F16 stores
+        # 20,480 KV bytes and 3,264 indexer bytes per slot-token plus 64 shared.
+        facts = {"arch": "qwen4exp", "work_gib": 1, "host_base_gib": 0,
+                 "kv_kib": 23744 / 1024, "kv_indexer_kib": 3264 / 1024, "kv_shared_kib": 64 / 1024}
+        for kv, weights, old_gib, expected_gib in (
+            ("q8_0", 8, 6.149, 6.9140625), ("tq4", 11, 3.074, 4.2578125)
+        ):
+            with self.subTest(kv=kv):
+                uniform = (facts["kv_kib"] * 4 + facts["kv_shared_kib"]) * (0.53 if kv == "q8_0" else 0.265) / 8
+                self.assertAlmostEqual(uniform, old_gib, places=3)
+                payload = dict(BASE, model="qwen4", ctx=131072, slots=4, weights_gib=weights, kv=kv, model_facts={})
+                self.assertLess(weights + facts["work_gib"] + plan224.STARTUP + uniform, 16 - plan224.RESERVE)
+                incomplete = {k: v for k, v in facts.items() if k != "kv_indexer_kib"}
+                without_breakdown = plan224.plan(dict(payload, model_facts=incomplete))
+                self.assertIsNone(plan224.plan(payload)["fits"])
+                self.assertIsNone(without_breakdown["fits"])
+                self.assertIsNone(without_breakdown["cards"][0]["kv_gib"])
+                result = plan224.plan(dict(payload, model_facts=facts))
+                self.assertEqual(result["cards"][0]["kv_gib"], expected_gib)
+                self.assertIs(result["fits"], False)
+                result = plan224.plan(dict(payload, cards=[32], model_facts=facts))
+                self.assertIs(result["fits"], True)
+                split = plan224.plan(dict(payload, cards=[16, 16], layout="layer", model_facts=facts))
+                shared_gib = facts["kv_shared_kib"] * payload["ctx"] / (1 << 20)
+                self.assertAlmostEqual(sum(row["kv_gib"] for row in split["cards"]), expected_gib + shared_gib)
+
+    def test_qwen4_rejects_inconsistent_indexer_facts(self):
+        payload = dict(BASE, model="qwen4", kv="q8_0")
+        self.assertIsNone(plan224.plan(dict(payload, model_facts={"kv_kib": 26, "kv_indexer_kib": 3}))["fits"])
+        impossible = dict(payload, model_facts={"kv_kib": 26, "kv_indexer_kib": 27, "kv_shared_kib": 0})
+        self.assertFalse(plan224.plan(impossible)["fits"])
+        self.assertTrue(plan224.plan(dict(payload, kv="f16"))["fits"])
+
+    def test_host_kv_uses_remaining_device_rows_at_selected_format(self):
+        payload = dict(BASE, model="qwen4", ctx=65536, slots=2, kv="tq4", kv_host=True)
+        facts = {"host_base_gib": 4, "host_kv_kib": 16, "host_kv_work_gib": 2, "kv_shared_kib": 0.125}
+        self.assertIsNone(plan224.plan(dict(payload, model_facts=facts))["fits"])
+        result = plan224.plan(dict(payload, model_facts=dict(facts, host_kv_device_kib=2)))
+        self.assertAlmostEqual(result["cards"][0]["kv_gib"], (2 * 2 + 0.125) / 16)
+        self.assertAlmostEqual(result["host_gib"], 6)
+
     def test_legacy_zero_free_card(self):
         card = {"vram": 16 * plan224.GIB, "free": 0, "index": 0}
         self.assertEqual(planner.free(card), 0)
@@ -334,8 +376,19 @@ class Fixtures(unittest.TestCase):
         changes = {change["key"]: change for change in comparison["changes"]}
         self.assertEqual(changes["ctx"]["after"]["value"], 16384)
         self.cli("compare", "fixture", "--profile", file, "--apply", "--yes")
-        self.assertEqual(json.loads(self.registry.read_text())["models"]["fixture"]["ctx"], 16384)
+        entry = json.loads(self.registry.read_text())["models"]["fixture"]
+        self.assertEqual(entry["ctx"], 16384)
+        self.assertNotIn("env", entry)
+        self.protected_load("fixture", 200)
         self.assertTrue(any(self.dir.glob("ruby-models.json.ruby-backup-*")))
+
+        data["env"]["G9_SPEC_ADAPT"] = "1"
+        file.write_text(json.dumps(data), encoding="utf-8")
+        output = self.cli("compare", "fixture", "--profile", file, "--apply", "--yes")
+        entry = json.loads(self.registry.read_text())["models"]["fixture"]
+        self.assertEqual(entry["env"], {"G9_SPEC_ADAPT": "1"})
+        self.assertIn("Protected cold load is unavailable", output)
+        self.protected_load("fixture", 501)
 
     def test_missing_companion_roles(self):
         loaded = planner.Loaded(str(self.model)).need_chat()

@@ -140,10 +140,9 @@ def save_entry(rb, rpath, reg, name, e):
     write_file(rpath, json.dumps(reg, indent=2) + "\n", 0o644)
 
 
-def saved_launch(entry, loaded, auto_head):
-    """Keep only the overrides needed by the registry launch in this environment."""
-    entry = dict(entry)
-    env = dict(entry.get("env", {}))
+def saved_environment(entry, loaded):
+    """Keep only the environment overrides needed by a registry launch."""
+    env = dict(entry.get("env") or {})
     if env.get("G9_KV") in ("q8_0", "tq4") or os.environ.get("G9_KV") not in ("q8_0", "tq4"):
         env.pop("G9_KV", None)  # the non-default KV types are already explicit server arguments
     if env.get("G9_KV_HOST") == "0" and os.environ.get("G9_KV_HOST", "") in ("", "0"):
@@ -153,6 +152,13 @@ def saved_launch(entry, loaded, auto_head):
         del env["G9_VISION_GPU"]
     if entry.get("split") and env.get("G9_SPLIT") == "1,0":
         del env["G9_SPLIT"]  # ruby serve supplies this order for layer splits
+    return env
+
+
+def saved_launch(entry, loaded, auto_head):
+    """Remove redundant overrides and keep explicit companion selection."""
+    entry = dict(entry)
+    env = saved_environment(entry, loaded)
     if env:
         entry["env"] = env
     else:
@@ -177,7 +183,7 @@ def print_cold_load_limit(entry):
         requirements.append("custom launch arguments")
     if requirements:
         print("Protected cold load is unavailable for this entry because it requires %s. "
-              "Use the standalone launch preview." % ", ".join(requirements))
+              "Use a standalone launch from ruby configure." % ", ".join(requirements))
 
 
 def parse_mtp(value):

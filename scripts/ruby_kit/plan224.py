@@ -111,7 +111,7 @@ def evaluate(rows, settings, active, warnings, host, quality="estimated", tradeo
             "limiting_card": limit, "active_cards": active, "confidence": quality, "tradeoff": tradeoff}
 
 
-def estimate(cards, settings, weights, cache, work, extras, layout):
+def estimate(cards, weights, cache, shared_cache, work, extras, layout):
     order = sorted(range(len(cards)), key=lambda i: -cards[i])
     if layout == "single":
         active, fractions = order[:1], [1]
@@ -128,12 +128,19 @@ def estimate(cards, settings, weights, cache, work, extras, layout):
     rows = [card_row(i, capacity, 0, 0, 0, 0, 0, 0) for i, capacity in enumerate(cards)]
     for rank, (i, ratio) in enumerate(zip(active, fractions)):
         draft, projector, adapter = extras if rank == 0 else (0, 0, 0)
-        rows[i] = card_row(i, cards[i], weights * ratio, cache * ratio, work, draft, projector, adapter)
+        rows[i] = card_row(i, cards[i], weights * ratio, cache * ratio + shared_cache, work, draft, projector, adapter)
     return rows, active
 
 
 def plan(payload):
-    """Return JSON data only. Model facts are supplied as values by the caller."""
+    """Return JSON data only. Model facts are supplied as values by the caller.
+
+    For quantized Qwen4, provide an explicit F16 kv_kib per slot-token,
+    its unquantized kv_indexer_kib subset, and kv_shared_kib per context
+    token outside that total. Use zero for a known absent allocation.
+    With host KV, host_kv_device_kib describes the remaining device
+    allocation per slot-token, excluding the shared term and fixed ring.
+    """
     rows, settings, tradeoff = [], {}, None
 
     def unavailable(message, fits=None):
@@ -162,12 +169,15 @@ def plan(payload):
     numeric = (("weights_gib", payload.get("weights_gib"), 2048),
                ("work_gib", facts.get("work_gib", None if work_gb is None else work_gb * 1e9 / GIB), 2048),
                ("kv_kib", facts.get("kv_kib", kv_kib), 1 << 20),
+               ("kv_indexer_kib", facts.get("kv_indexer_kib"), 1 << 20),
+               ("kv_shared_kib", facts.get("kv_shared_kib"), 1 << 20),
                ("draft_gib", facts.get("draft_gib"), 2048),
                ("projector_gib", facts.get("projector_gib", 0), 2048),
                ("projector_host_gib", facts.get("projector_host_gib", 0), 2048),
                ("adapter_gib", facts.get("adapter_gib"), 2048),
                ("host_base_gib", facts.get("host_base_gib"), 2048),
                ("host_kv_kib", facts.get("host_kv_kib"), 1 << 20),
+               ("host_kv_device_kib", facts.get("host_kv_device_kib"), 1 << 20),
                ("host_kv_work_gib", facts.get("host_kv_work_gib"), 2048))
     if any(value is not None and not number(value, 0, maximum) for _, value, maximum in numeric):
         return unavailable("Memory facts must be finite non-negative numbers within the documented ranges.", False)
@@ -187,20 +197,39 @@ def plan(payload):
     layout = settings["layout"]
     if layout not in ("single", "auto") and len(cards) < 2:
         return unavailable("This layout needs two cards. Add a second budget or choose single.", False)
-    if not arch or any(values[key] is None for key in ("weights_gib", "work_gib", "kv_kib")):
+    if not arch or any(values[key] is None for key in ("weights_gib", "work_gib")):
         return unavailable("Memory or architecture facts are missing. Inspect the registered model and retry.")
+    cache_kib, indexer_kib, shared_kib = (values[key] for key in ("kv_kib", "kv_indexer_kib", "kv_shared_kib"))
+    if indexer_kib is not None and cache_kib is not None and indexer_kib > cache_kib:
+        return unavailable("The unquantized indexer must be included in the F16 per-slot cache fact.", False)
+    kv = settings["kv"]
     host = values["host_base_gib"]
     if host is not None:
         host += values["projector_host_gib"] or 0
     warnings = ["Planning estimate. Confirm peak allocations and selected paths on the target deployment."]
     if layout in ("row", "tensor"):
         warnings.append("Split weights include rank-specific or replicated tensors. A half-weight approximation cannot establish fit.")
-    if settings["kv"] == "tq4":
+    if kv == "tq4":
         warnings.append("TQ4 saves cache memory and can change model output.")
     if settings["kv_host"]:
-        if host is None or values["host_kv_kib"] is None or values["host_kv_work_gib"] is None:
-            return unavailable("Host KV needs pinned RAM and a GPU ring. Supply both host KV memory facts.")
+        if host is None or shared_kib is None or any(values[key] is None for key in (
+            "host_kv_kib", "host_kv_device_kib", "host_kv_work_gib"
+        )):
+            return unavailable("Host KV needs separate host rows, remaining device rows, shared cache and GPU ring facts.")
+        cache_kib = values["host_kv_device_kib"]
         host += values["host_kv_kib"] * settings["ctx"] * settings["slots"] / (1 << 20)
+    elif kv != "f16" and (arch == "qwen4exp" or indexer_kib is not None):
+        if facts.get("kv_kib") is None or indexer_kib is None or shared_kib is None:
+            return unavailable("Quantized indexed KV needs explicit F16, unquantized indexer and shared cache facts "
+                               "(kv_kib, kv_indexer_kib, kv_shared_kib).")
+        # Supported quantized Qwen heads have width 256. Scale K/V rows
+        # only. The indexer retains its own representation in both modes.
+        scale = {"q8_0": 272 / 512, "tq4": 136 / 512}[kv]
+        cache_kib = (cache_kib - indexer_kib) * scale + indexer_kib
+    elif cache_kib is None:
+        return unavailable("The model's F16 cache fact is missing. Inspect the registered model and retry.")
+    else:
+        cache_kib *= {"f16": 1, "q8_0": 0.53, "tq4": 0.265}[kv]
     if host is None:
         warnings.append("Host memory is unknown. Check lookup table and projector requirements separately.")
     draft_gib = values["draft_gib"]
@@ -222,11 +251,10 @@ def plan(payload):
         largest = "MTP weights" if draft_gib is None else "adapter weights"
     else:
         largest = "work buffers and temporary allocations"
-    scaled = {"f16": 1, "q8_0": 0.53, "tq4": 0.265}[settings["kv"]]
-    cache = values["kv_kib"] * scaled * settings["ctx"] * settings["slots"] / (1 << 20)
+    cache = cache_kib * settings["slots"] * settings["ctx"] / (1 << 20)
+    shared_cache = (shared_kib or 0) * settings["ctx"] / (1 << 20)
     work = values["work_gib"] + STARTUP
     if settings["kv_host"]:
-        cache = max(0, cache - values["host_kv_kib"] * settings["ctx"] * settings["slots"] / (1 << 20))
         work += values["host_kv_work_gib"]
     options = [layout] if layout != "auto" else ["single"]
     if layout == "auto" and len(cards) > 1 and arch in QWEN and not settings["kv_host"] and settings["adapter"] != "lora":
@@ -234,7 +262,7 @@ def plan(payload):
     extras = (draft_gib or 0, values["projector_gib"] or 0, adapter_gib or 0)
     results = []
     for option in options:
-        rows, active = estimate(cards, settings, trunk_weights, cache, work, extras, option)
+        rows, active = estimate(cards, trunk_weights, cache, shared_cache, work, extras, option)
         result = evaluate(rows, dict(settings, layout=option), active, warnings, host, tradeoff=tradeoff)
         results.append(result)
         if result["fits"]:

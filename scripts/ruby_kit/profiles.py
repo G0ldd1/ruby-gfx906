@@ -6,7 +6,7 @@ import re
 
 from . import plan224, tuning
 from .common import KitError, confirm
-from .configure import save_entry
+from .configure import print_cold_load_limit, save_entry, saved_environment
 
 OPTIONS = {"--ctx": "ctx", "--slots": "slots", "--kv": "kv", "--mtp": "mtp"}
 LAYOUT_ENV = {"G9_SPLIT": "layer", "G9_RSPLIT": "row", "G9_TSPLIT": "tensor"}
@@ -191,9 +191,15 @@ def run(a, rb):
     updated["env"] = dict(profile["env"], G9_KV=settings["kv"], G9_KV_HOST="0")
     if fitted.split:
         updated["env"]["G9_SPLIT"] = fitted.split
+    env = saved_environment(updated, loaded)
+    if env:
+        updated["env"] = env
+    else:
+        del updated["env"]
     updated["vram"] = planner.registry_vram(fitted, settings["ctx"], rb.need_gb)
     save_entry(rb, registry_path, registry, a.before, updated)
     print("Profile applied. The previous registry was saved as a backup.")
+    print_cold_load_limit(updated)
     return 0
 
 
