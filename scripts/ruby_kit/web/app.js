@@ -54,7 +54,7 @@ async function refresh(force=false){
   render(force);
  }catch(e){
   if(stamp!==session)return;
-  if(!data){$('#error').textContent=e.message;auth={};}
+  if(!data){$('#error').textContent=e.message;auth={};$('#login input').focus();}
   else if(e.status===401){logout();$('#error').textContent=e.message;}
   else{$('#status').innerHTML=tag('offline')+' · last sample '+new Date(data.observed_at*1000).toLocaleTimeString();}
  }finally{loading=false}
@@ -76,7 +76,9 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()}
 setInterval(()=>refresh(),2000);
 
 function graph(samples,kind,id){
- const rows=(samples||[]).slice(-60), scale=Math.max(1,...rows.map(p=>p[kind]||0));
+ const rows=(samples||[]).slice(-60);
+ while(rows.length && rows[0][kind]==null)rows.shift();
+ const scale=Math.max(1,...rows.map(p=>p[kind]||0));
  if(rows.filter(p=>p[kind]!=null).length<2)return empty('Waiting for two consecutive readings.');
  const max=Math.ceil(scale/4)*4, left=42, width=matchMedia('(max-width:600px)').matches?310:590, w=width-52, bottom=117;
  const color=kind===1?'#bd2452':'#7752af';
@@ -93,7 +95,7 @@ function graph(samples,kind,id){
  };
  rows.forEach(([t,...vals],i)=>{
   const val=vals[kind-1];if(val==null){flush();return}
-  points.push([left+i*w/(rows.length-1),bottom-104*val/max]);
+  points.push([left+(t-rows[0][0])*w/Math.max(.01,rows.at(-1)[0]-rows[0][0]),bottom-104*val/max]);
  });flush();
  const secs=Math.round(rows.at(-1)[0]-rows[0][0]);
  return '<svg class="chart" role="img" aria-label="'+(kind===1?'Generation':'Prompt reading')+' in tokens per second over '+secs+' seconds" viewBox="0 0 '+width+' 148" preserveAspectRatio="none"><defs><linearGradient id="'+id+'" x1="0" x2="0" y1="0" y2="1"><stop stop-color="'+color+'" stop-opacity=".22"/><stop offset="1" stop-color="'+color+'" stop-opacity=".015"/></linearGradient></defs>'+grid+paths+'<text class="axis" x="42" y="140">'+secs+'s ago</text><text class="axis" x="'+(width-10)+'" y="140" text-anchor="end">Now</text></svg>';

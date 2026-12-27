@@ -49,6 +49,8 @@ def probe(port):
 
 def advice(row):
     notes = []
+    if row.get("state") == "quarantined":
+        notes.append("Repeated backend failures. Check the saved launch before manually reloading this model.")
     if row.get("state") == "failed":
         notes.append("Load failed. Check local files, context and free memory with ruby doctor.")
     if row.get("state") != "ready":
@@ -167,7 +169,7 @@ def report(snapshot):
         record = numbers(model, ("slots", "ctx", "mtp", "inflight", "running", "waiting", "errors", "finished",
                                  "generated", "read", "reused", "prefill_tps", "decode_tps"))
         state = model.get("state")
-        record["state"] = state if state in ("unloaded", "loading", "ready", "failed", "stopping", "draining") else "unknown"
+        record["state"] = state if state in ("unloaded", "loading", "ready", "failed", "stopping", "draining", "offline", "quarantined", "changed") else "unknown"
         record["card_count"] = len(model.get("cards", []))
         models.append(record)
     return {"schema_version": 1, "models": models, "cards": [

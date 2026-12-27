@@ -1,5 +1,7 @@
 """Optional offline browser tests. Install nothing here. Set RUBY_BROWSER to a local Chromium if needed."""
 import os
+import math
+import time
 from pathlib import Path
 import sys
 from playwright.sync_api import sync_playwright, expect
@@ -8,12 +10,27 @@ from console224_test import fixture
 
 def run():
     with fixture() as (srv, calls), sync_playwright() as pw:
+        # A short simulated trace makes both lines and gaps visible without spending a
+        # minute waiting for the browser. Never seed a production monitor.
+        monitor = srv.monitor
+        monitor.snapshot()
+        with monitor.lock:
+            for counters, samples in monitor.prev.values():
+                end = time.time()
+                samples.clear()
+                for i in range(40):
+                    decode = 61 + 10*math.sin(i/4) + 3*math.cos(i*1.5) - (19 if i in (10,11,30) else 0)
+                    samples.append([end-2*(40-i), round(decode,1), 38+(i%4)*4])
+            monitor.last -= 2
         browser = pw.chromium.launch(executable_path=os.getenv("RUBY_BROWSER") or None)
         for w,h in ((1366,840),(390,844)):
             p = browser.new_page(viewport={"width":w,"height":h})
             errors = []
             p.on("pageerror", lambda e: errors.append(str(e)))
             p.goto("http://127.0.0.1:%s/" % srv.server_port)
+            p.fill('[name=key]', 'wrong')
+            p.press('[name=key]', 'Enter')
+            expect(p.locator('#error')).to_contain_text('API key')
             p.fill('[name=key]', 'fixture-user')
             p.click('#login button')
             expect(p.locator('header h1')).to_have_text('Overview')
@@ -22,6 +39,12 @@ def run():
             expect(p.locator('.chart')).to_be_visible(timeout=9000)
             if len(sys.argv)>1:
                 p.screenshot(path=str(Path(sys.argv[1]) / ("console-%s.png" % w)),full_page=True)
+            p.route('**/ruby/v1/overview', lambda route: route.abort())
+            p.click('[data-act=refresh]')
+            expect(p.locator('#status')).to_contain_text('offline')
+            p.unroute('**/ruby/v1/overview')
+            p.click('[data-act=refresh]')
+            expect(p.locator('#status')).to_contain_text('simulation')
             p.select_option('#model','qwen3.8-27b')
             p.click('[data-act=refresh]')
             expect(p.locator('#model')).to_have_value('qwen3.8-27b')
