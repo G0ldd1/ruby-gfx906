@@ -93,6 +93,28 @@ class Console(http.server.BaseHTTPRequestHandler):
                 raise ValueError
         except (ValueError, RecursionError, OSError):
             return self.fail(400, "invalid_request", "Expected a JSON object.")
+        if self.path == "/ruby/v1/library":
+            if not self.admin():
+                return self.fail(403, "forbidden", "File inspection requires the model admin key.")
+            model = body.get("model")
+            router = self.server.router
+            if set(body) != {"model"} or not isinstance(model, str) or model not in router.backends:
+                return self.fail(400, "invalid_model", "Select a registered model.")
+            if not self.server.inspection.acquire(blocking=False):
+                return self.fail(409, "busy", "A file check is in progress.")
+            try:
+                import ruby
+                from . import library
+                from .common import KitError
+                row = library.inventory(router.mdir, {model: router.backends[model].entry}, ruby)[0]
+                # File names, model metadata, diagnostic text and paths stay on the host.
+                files = [{k: f[k] for k in ("role", "status", "bytes")} for f in row["files"]]
+                return self.reply(200, {"files": files, "storage_bytes": row["storage_bytes"],
+                                        "problems": len(row["problems"])})
+            except (KitError, OSError, ValueError, KeyError, TypeError, OverflowError, IndexError):
+                return self.fail(422, "inspection_failed", "Check the files on the host with ruby library list.")
+            finally:
+                self.server.inspection.release()
         if self.path == "/ruby/v1/action":
             if not self.admin():
                 return self.fail(403, "forbidden", "Connect with the separate model admin key.")
@@ -149,6 +171,7 @@ def start(router, inference, handler, port, *, read=None, simulated=False):
     srv.endpoint = ("127.0.0.1" if host == "0.0.0.0" else host, api_port)
     srv.hosts = {"%s:%s" % (h, srv.server_port) for h in ("127.0.0.1", "localhost")}
     router.ops.collect_timings = True
+    srv.inspection = threading.Lock()
     srv.router, srv.key = router, handler.api_key
     srv.admin = handler.models_admin_key if handler.models_admin_enabled else None
     srv.monitor = Monitor(router, **({"read": read} if read else {}))

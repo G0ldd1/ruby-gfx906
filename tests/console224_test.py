@@ -122,6 +122,15 @@ class TestConsole(unittest.TestCase):
             finally:
                 c.close()
 
+    def test_inspect_registered_files(self):
+        self.assertEqual(self.request("library", body={"model": "qwen4-35b"})[0], 403)
+        self.assertEqual(self.request("library", body={"model": "../unknown"}, admin=True)[0], 400)
+        code, data = self.request("library", body={"model": "qwen4-35b"}, admin=True)
+        self.assertEqual(code, 200, data)
+        self.assertEqual(json.loads(data), {"files": [], "storage_bytes": None, "problems": 1})
+        self.assertNotIn(b"gguf", data)
+        self.assertNotIn(b"fixture", data)
+
     def test_stream(self):
         req = ruby_ops.Request("id", "model", "gen", time.monotonic())
         obs = ruby_ops.StreamTimings()

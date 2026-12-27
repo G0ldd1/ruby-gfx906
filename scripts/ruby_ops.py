@@ -126,7 +126,7 @@ def snapshot(router):
         return {"schema_version": 1, "requests": requests, "requests_total": len(ops.requests),
                 "recent": deepcopy(list(ops.recent)),
                 "generations": dict(ops.generations), "models": models, "default": router.default,
-                "queue_enabled": ops.queue_enabled, "auto_restart": ops.auto_restart,
+                "selected": ops.selected, "queue_enabled": ops.queue_enabled, "auto_restart": ops.auto_restart,
                 "transition": list(ops.transition) if ops.transition else None}
 
 

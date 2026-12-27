@@ -26,7 +26,7 @@ const table = (labels,rows) => '<div class="scroll"><table><thead><tr>'+labels.m
 const btn = (action,name,value='')=>'<button type="button" data-act="'+action+'" data-id="'+esc(value)+'">'+name+'</button>';
 const metric = (label,n,unit='')=>'<div class="metric"><span>'+label+'</span><b>'+esc(n)+' <i>'+unit+'</i></b></div>';
 const v= $('#view');
-let auth={},data,selected,active,session=0,loading=false,aborter,confirmAction;
+let auth={},data,selected,active,session=0,loading=false,aborter,confirmAction,inspection='';
 const notice = t=>$('#notice').textContent=t;
 const page = ()=>pages.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'Overview';
 async function api(path, body, signal) {
@@ -60,7 +60,7 @@ async function refresh(force=false){
  }finally{loading=false}
 }
 function logout(){
- session++;auth={};data=selected=active=confirmAction=null;aborter?.abort();
+ session++;auth={};inspection='';data=selected=active=confirmAction=null;aborter?.abort();
  $('dialog').close();v.replaceChildren();notice('');$('#shell').hidden=true;$('#connect').hidden=false;
  $('#login').reset();$('#error').textContent='';$('#login input').focus();
 }
@@ -118,7 +118,7 @@ function speed(m){
 function modelTable(full){
  return '<div class="models">'+panel(full?'Model library':'Models',table(['Model','Quant','State','Cards','Context','Slots',full?'Manage':'Generation'],data.models.map(m=>[
   esc(m.id),esc(m.quant||'—'),tag(m.state),m.cards.length?m.cards.map(n=>'GPU '+fmt(n)).join(', '):'—',fmt(m.ctx),fmt(m.slots),
-  full?btn('configure','Plan',m.id)+(data.admin&&m.type==='chat'&&m.state==='ready'&&data.models.some(x=>x.type==='chat'&&x.id!==m.id)? ' '+btn('switch','Switch',m.id):''):fmt(m.decode_tps,1)+' tok/s'
+  full?(m.type==='chat'?btn('configure','Plan',m.id):'')+(data.admin?' '+btn('files','Files',m.id):'')+(data.admin&&m.type==='chat'&&m.state==='ready'&&(!data.ops.selected||data.ops.selected===m.id)&&data.models.some(x=>x.type==='chat'&&x.id!==m.id)? ' '+btn('switch','Switch',m.id):''):fmt(m.decode_tps,1)+' tok/s'
  ])),full?'':'<a href="#Models">Manage models</a>')+'</div>';
 }
 function requests(){
@@ -165,6 +165,7 @@ async function plan(form){
  const title=result.fits==null?'More information needed':result.fits?'Estimated to fit':'Does not fit this configuration';
  $('#result').innerHTML=panel(title,
  '<p>'+esc(result.tradeoff)+'</p>'+table(['Card','Budget','Weights','KV','Buffers','Free'],result.cards.map(c=>['GPU '+fmt(c.index),...['budget_gib','weights_gib','kv_gib','work_gib','free_gib'].map(k=>fmt(c[k],2)+' GiB')]))+
+ '<p>Estimated host allocations '+(result.host_gib==null?'unknown':fmt(result.host_gib,2)+' GiB')+'. '+(result.limiting_card==null?'':'Limiting card is GPU '+fmt(result.limiting_card)+'.')+'</p>'+
  '<dl><dt>Active settings</dt><dd>'+esc(row.id)+' · '+fmt(row.ctx)+' tokens · '+fmt(row.slots)+' slots</dd><dt>Proposed settings</dt><dd>'+esc(result.settings.layout)+' · '+fmt(result.settings.ctx)+' tokens · '+fmt(result.settings.slots)+' slots</dd></dl>'+
  result.warnings.map(w=>'<p>'+esc(w)+'</p>').join('')+
  '<p>'+btn('saveplan','Download plan')+'</p>');
@@ -246,7 +247,7 @@ function render(force){
  if(!m){v.innerHTML=panel('Add your first model','<p>Register a local GGUF on the host with <code>ruby add NAME FILE</code>, then restart the router.</p>');return}
  const views={
   Overview:()=>'<div class="grid">'+speed(m)+hardware()+'</div>'+modelTable(false),
-  Models:()=>modelTable(true)+panel('Local library','<p>Add a GGUF through <code>ruby add NAME FILE</code> on the host. Preview downloads with <code>ruby pull MODEL --dry-run</code>.</p>'),
+  Models:()=>modelTable(true)+inspection+panel('Local library','<p>Add a GGUF through <code>ruby add NAME FILE</code> on the host. Preview downloads with <code>ruby pull MODEL --dry-run</code>.</p>'),
   Requests:requests,Performance:()=>performance(m),Settings:()=>settings(m),Playground:playground,Diagnostics:diagnostics
  };
  v.innerHTML=views[p]();
@@ -289,9 +290,22 @@ document.addEventListener('click',async e=>{
  const button=e.target.closest('[data-act]');if(!button)return;
  const {act,id}=button.dataset;
  try{
-  if(act==='refresh'){notice('');await refresh(true)}
+  if(act==='refresh'){inspection='';notice('');await refresh(true)}
   if(act==='logout')logout();
   if(act==='chart'){chartType=chartType===1?2:1;render(true)}
+  if(act==='files'){
+   const stamp=session;
+   notice('Checking registered files...');
+   const info=await api('library',{model:id});
+   if(stamp!==session||active!=='Models')return;
+   notice('');
+   const tableRows=info.files.map(f=>[esc(f.role),esc(f.status),fmt(f.bytes/2**30,3)+' GiB']);
+   inspection=panel('Files for '+esc(id),tableRows.length?
+     table(['Role','Status','On disk'],tableRows)+'<p>Total on disk '+fmt(info.storage_bytes/2**30,2)+' GiB.</p>':
+     empty('The model file is missing or unreadable.'),
+     info.problems?'<small>Check the host with ruby library list</small>':'');
+   render(true);
+  }
   if(act==='configure'){selected=id;location.hash='Settings'}
   if(act==='stop')aborter?.abort();
   if(act==='dismiss')$('dialog').close();

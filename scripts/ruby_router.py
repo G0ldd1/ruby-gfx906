@@ -49,7 +49,7 @@ EMBED_PATHS = {"/v1/embeddings", "/embeddings"}
 RERANK_PATHS = {"/v1/rerank", "/rerank", "/v1/reranking", "/reranking"}
 CHAT_PATHS = {"/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions", "/v1/messages",
               "/api/chat", "/api/generate"}
-CONSOLE_ROUTES = {"overview", "support", "action", "plan", "play"}
+CONSOLE_ROUTES = {"library", "overview", "support", "action", "plan", "play"}
 WANT = {"embed": "an embedding", "rerank": "a reranker", "chat": "a chat"}
 # The Gemini API names its model in the path. google-genai for Python uses /v1 for the calls when it is given only a base_url
 GEMINI = re.compile(r"/v1(?:beta)?/models/([^/:]{1,256})(:[A-Za-z]+)?$")
@@ -1259,7 +1259,7 @@ def serve(a):
     mdir = ruby.models_dir(a.models_dir)
     rpath = ruby.registry_path(mdir, a.registry)
     reg = ruby.load_registry(rpath)
-    if not reg["models"]:
+    if not reg["models"] and not getattr(a, "console_port", 0):
         ruby.die("no models recorded in %s: run `ruby pull MODEL` (or `ruby add NAME FILE`) first" % rpath)
     for n, e in reg["models"].items():
         if not os.path.isfile(ruby.model_path(mdir, e["file"])):

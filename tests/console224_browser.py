@@ -52,6 +52,8 @@ def run():
             p.fill('[name=admin]', 'fixture-admin')
             p.click('#login button')
             p.click('nav a[href="#Models"]')
+            p.click('[data-act=files][data-id="'+src+'"]')
+            expect(p.locator('#view')).to_contain_text('missing or unreadable')
             p.click('[data-act=switch][data-id="'+src+'"]')
             p.select_option('#confirm [name=target]', dst)
             p.click('#confirm .primary')
