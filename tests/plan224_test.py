@@ -13,8 +13,9 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import ruby
 from ruby_kit import fit, library, plan224, planner, profiles
-from ruby_kit.common import KitError  # noqa: E402
+from ruby_kit.common import KitError
 
 BASE = {
     "model": "fixture", "cards": [16], "weights_gib": 8, "ctx": 8192, "slots": 1, "mtp": 0,
@@ -121,6 +122,24 @@ class PurePlan(unittest.TestCase):
         self.assertNotIn(secret, text)
 
 
+class LaunchCompatibility(unittest.TestCase):
+    def test_preserve_relative_lookup_and_single_existing_head_argument(self):
+        entry = {"file": "model.gguf", "mtp_file": "new-head.gguf",
+                 "args": ["--mtp-file", "legacy-head.gguf", "--adapter", "private/ad.gguf"],
+                 "env": {"G9_PLE": "./relative/lookup.gguf", "G9_SPLIT": "0,1"}, "split": True}
+        argv, env = ruby.server_args(entry, "models")
+        self.assertEqual(env["G9_PLE"], "./relative/lookup.gguf")
+        self.assertEqual(env["G9_SPLIT"], "0,1")
+        self.assertEqual(argv.count("--mtp-file"), 1)
+        self.assertIn("legacy-head.gguf", argv)
+        self.assertEqual(argv.count("--adapter"), 1)
+        self.assertNotIn("--split", argv)
+        self.assertNotIn("G9_ADAPTER", env)
+        managed, _ = ruby.server_args(dict(entry, args=[]), "models")
+        self.assertEqual(managed.count("--mtp-file"), 1)
+        self.assertEqual(managed[-1], os.path.join("models", "new-head.gguf"))
+
+
 class Fixtures(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -189,6 +208,38 @@ class Fixtures(unittest.TestCase):
         preview = json.loads(self.cli("library", "install-preview", "qwen4", "--no-vision"))
         self.assertGreater(preview["download_bytes"], 0)
         self.assertIn("--no-vision", preview["install_argv"])
+        self.assertNotIn(str(self.dir), json.dumps(preview))
+        self.assertNotIn(str(self.dir), json.dumps(listing))
+
+    def test_structured_output_hides_secrets_and_paths(self):
+        self.cli("library", "register", self.model, "--name", "fixture")
+        registry = json.loads(self.registry.read_text())
+        value = "sk-fixture-secret-1234"
+        registry["models"]["fixture"]["args"] = ["--api-key", value, "--api-key-file", str(self.dir / "credentials")]
+        self.registry.write_text(json.dumps(registry), encoding="utf-8")
+        for actual in (self.cli("compare", "defaults", "fixture", "--json"),
+                       self.cli("configure", "fixture", "--json"), self.cli("library", "list")):
+            self.assertNotIn(value, actual)
+            self.assertNotIn(str(self.dir), actual)
+        self.registry.write_text(json.dumps({"models": {"missing": {"file": str(self.dir / "private.gguf")}}}),
+                                 encoding="utf-8")
+        actual = self.cli("library", "list", "missing")
+        self.assertNotIn(str(self.dir), actual)
+        self.assertNotIn("private.gguf", actual)
+
+    def test_standalone_adapter_and_layer_use_one_selector_each(self):
+        adapter = self.dir / "adapter.gguf"
+        target = "blk.0.attn_q.weight"
+        gguf_file(adapter, {"general.architecture": "qwen35", "general.type": "adapter", "adapter.type": "lora"},
+                  {target + ".lora_a": (32, 2), target + ".lora_b": (2, 32)})
+        output = self.cli("configure", self.model, "--layout", "layer", "--adapter", adapter)
+        native = output.split("Native launch preview", 1)[1].split("Docker launch preview", 1)[0]
+        self.assertEqual(native.count("G9_ADAPTER="), 1)
+        self.assertEqual(native.count("G9_SPLIT="), 1)
+        self.assertNotIn(" --adapter ", native)
+        self.assertNotIn(" --split ", native)
+        self.assertNotIn("G9_TSPLIT=", native)
+        self.assertNotIn("G9_RSPLIT=", native)
 
     def test_profile_round_trip_and_backup(self):
         self.cli("configure", self.model, "--preset", "chat", "--save", "fixture")

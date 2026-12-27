@@ -23,7 +23,16 @@ class Loaded:
         self.c, self.head, self.head_note, self.problems = None, None, "", []
         for p in self.m.missing:
             self.problems.append("%s is missing: this model needs all its parts in one folder" % os.path.basename(p))
+        total = self.m.meta.get("split.count", 1)
         for f in self.m.files:
+            filename = os.path.basename(f.path)
+            part = gguf.PART.search(filename)
+            arch = f.meta.get("general.architecture", self.m.arch)
+            if part and total > 1 and (
+                arch != self.m.arch or f.meta.get("split.count", total) != total
+                or f.meta.get("split.no", int(part[1]) - 1) != int(part[1]) - 1
+            ):
+                self.problems.append("%s has incompatible shard metadata" % filename)
             if f.short:
                 self.problems.append("%s ends %.1f MB early: an incomplete download" % (os.path.basename(f.path), f.short / 1e6))
         if self.kind != "chat":

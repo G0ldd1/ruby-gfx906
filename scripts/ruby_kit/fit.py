@@ -417,8 +417,10 @@ def find_head(m, c):
         try:
             h = gguf.Model(p)
             why = head_mismatch(h, m, c)
-        except (GGUFError, OSError) as e:
-            why = str(e)
+        except GGUFError:
+            why = "malformed GGUF metadata"
+        except OSError:
+            why = "the file is unreadable"
         if why:
             notes.append("%s does not fit this model: %s" % (n, why))
         else:
