@@ -975,7 +975,11 @@ __global__ void __launch_bounds__(256) k_gdn_pf_pre2(int nt, const block_q8_1 * 
 // busy). blockIdx.y: 0 alpha / beta, 1 the q / k vectors (a wave a vector: lane ln has channels ln and ln + 64, so the
 // l2norm sums are pre2's step 3 as they were), 2 / 3 the two halves of the v channels. Every output is pre2's sum in
 // pre2's order (bit-identical). The block holding token nt - 1 writes the new window of its channels.
-template <int SV, int TQ, int FMT = 0>
+// AB (G9_GDN_PRE3_AB, default 1): part 0 copies the block's q8_1 rows to LDS once and reads each alpha / beta weight row
+// once for its TQ tokens, their dots side by side (it was one dot at a time, a weight and an x load each: 80 % of the
+// kernel's time in a part alone). Each dot's lane values and shuffle tree are as before: the same bits
+// (isolated, 2048 tokens: 806 -> 425 us; 1443: 577 -> 318 us).
+template <int SV, int TQ, int FMT = 0, bool AB = false>   // AB: Q8_0 (FMT 0) only
 __global__ void __launch_bounds__(256) k_gdn_pf_pre3(int nt, const block_q8_1 * __restrict__ xq, const float * __restrict__ xf,
         const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt,
         const float * __restrict__ sa, const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin,
@@ -1012,7 +1016,47 @@ __global__ void __launch_bounds__(256) k_gdn_pf_pre3(int nt, const block_q8_1 * 
             }
     };
     if (part == 0) {   // 1. alpha (d even) / beta (d odd) of head d / 2, every token of the block
-        if constexpr (FMT == 0) {
+        if constexpr (FMT == 0 && AB) {
+            __shared__ int xl[AB ? TQ * 64 * 9 : 1];   // the block's q8_1 rows (nbE <= 64 blocks of 9 ints)
+            const int * src = (const int *) (xq + (int64_t) tk0 * nbE);
+            for (int i = t; i < ntq * nbE * 9; i += 256) xl[i] = src[i];
+            __syncthreads();
+            for (int d = wv; d < 2 * H; d += 4) {
+                const int h = d / 2;
+                float p[TQ];
+#pragma unroll
+                for (int j = 0; j < TQ; ++j) p[j] = 0.0f;
+                if (ln < nbE) {
+                    const uint8_t * w = (d & 1 ? wb : wa) + (int64_t) h * rowb + (int64_t) ln * 34;
+                    __half_raw hr; hr.x = *(const uint16_t *) w;
+                    const float d8_0 = __half2float(__half(hr));
+                    int wq[8];
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) wq[k] = *(const int *) (w + 2 + 4 * k);
+#pragma unroll
+                    for (int j = 0; j < TQ; ++j)
+                        if (j < ntq) {
+                            const block_q8_1 & xb = *(const block_q8_1 *) (xl + (j * nbE + ln) * 9);
+                            int sumi = 0;
+#pragma unroll
+                            for (int k = 0; k < 8; ++k) sumi = __builtin_amdgcn_sdot4(wq[k], *(const int *) (xb.qs + 4 * k), sumi, false);
+                            p[j] = d8_0 * __low2float(xb.ds) * (float) sumi;
+                        }
+                }
+#pragma unroll
+                for (int o = 32; o > 0; o >>= 1)
+#pragma unroll
+                    for (int j = 0; j < TQ; ++j) p[j] += __shfl_xor(p[j], o, 64);
+                if (ln < TQ && ln < ntq) {   // lane j writes token j's value
+                    float pj = p[0];
+#pragma unroll
+                    for (int j = 1; j < TQ; ++j) if (ln == j) pj = p[j];
+                    float * g = gs + ((int64_t) (tk0 + ln) * H + h) * 2;
+                    if (!(d & 1)) { const float x = pj + dt[h]; const float sp = x > 20.0f ? x : log1pf(expf(x)); g[0] = sp * sa[h]; }
+                    else g[1] = 1.0f / (1.0f + expf(-pj));
+                }
+            }
+        } else if constexpr (FMT == 0) {
             for (int j = 0; j < ntq; ++j) {
                 const int tk = tk0 + j;
                 for (int d = wv; d < 2 * H; d += 4) {
@@ -4316,7 +4360,8 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
         static const bool pre3 = !getenv("G9_GDN_PRE3") || atoi(getenv("G9_GDN_PRE3")) != 0;
         static const bool pre3_bf = getenv("G9_GDN_PRE3_BF") && !strcmp(getenv("G9_GDN_PRE3_BF"), "1");
         if (pre2 && pre3 && (fq8 || (pre3_bf && (fbf || ff32))) && E / 32 <= 64 && c.ssm_conv <= 8) {
-            auto * k3 = ff32 ? k_gdn_pf_pre3<128, 8, 2> : fbf ? k_gdn_pf_pre3<128, 8, 1> : k_gdn_pf_pre3<128, 8, 0>;
+            static const bool pre3ab = !getenv("G9_GDN_PRE3_AB") || atoi(getenv("G9_GDN_PRE3_AB")) != 0;
+            auto * k3 = ff32 ? k_gdn_pf_pre3<128, 8, 2> : fbf ? k_gdn_pf_pre3<128, 8, 1> : pre3ab ? k_gdn_pf_pre3<128, 8, 0, true> : k_gdn_pf_pre3<128, 8, 0>;
             k3<<<dim3((nt + 7) / 8, 4), 256, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0),
                 E / 32, (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), c.conv_dim(),
                 cs + pin * half, Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, KD, qs, ks, vs, gs, Hk, H, c.eps, cs + (pin ^ 1) * half);
