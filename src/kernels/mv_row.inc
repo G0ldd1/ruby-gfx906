@@ -1314,7 +1314,7 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_persist(const void *
 
 // rows a block for 1 column, by type and shape (isolated kernel benchmark, MI50): more rows share the activations in registers,
 // but long rows (the down projections, 3 chunks a thread) run out of registers above 3
-static int pick_r(ggml_type type, bool gate, bool bias, int ncols_x, int nrows_x) {
+static constexpr int pick_r(ggml_type type, bool gate, bool bias, int ncols_x, int nrows_x) {
     if (nrows_x < 4096 || ncols_x > 8192 && !bias) return 2;
     switch (type) {
         case GGML_TYPE_IQ4_XS: return bias ? 3 : gate ? 4 : nrows_x >= 8192 ? 8 : 4;
@@ -1468,6 +1468,8 @@ static bool row_launch1(const uint8_t * vx, const uint8_t * vgate, const block_q
     const int nch = K / 256 * 8;
     const int cpt = (nch + 255) / 256;
     if (cpt * NC > 8) return false;
+    constexpr bool c1 = GATE && R > 2;   // gate + up: pick_r gives more than 2 rows only up to K 8192, one chunk a thread
+    if (c1 && cpt > 1) return false;
     const int tpb = ((nch + cpt - 1) / cpt + 7) / 8 * 8;
     static const int pb = getenv("G9_ROW_PERSIST") ? atoi(getenv("G9_ROW_PERSIST")) : 0;
     const dim3 grid(pb > 0 ? std::min((N + R - 1) / R, 60 * pb) : (N + R - 1) / R),
@@ -1480,9 +1482,9 @@ static bool row_launch1(const uint8_t * vx, const uint8_t * vgate, const block_q
                                                                                    (int) row_bytes, (int) ys, (int) os)
     switch (cpt) {
         case 1: G9_L1(1); break;
-        case 2: if constexpr (NC <= 4 && !(R == 8 && NC > 1)) { G9_L1(2); } break;
-        case 3: if constexpr (NC <= 2 && !(R == 8 && NC > 1)) { G9_L1(3); } break;
-        default: if constexpr (NC <= 2 && !(R == 8 && NC > 1)) { G9_L1(4); } break;
+        case 2: if constexpr (NC <= 4 && !(R == 8 && NC > 1) && !c1) { G9_L1(2); } break;
+        case 3: if constexpr (NC <= 2 && !(R == 8 && NC > 1) && !c1) { G9_L1(3); } break;
+        default: if constexpr (NC <= 2 && !(R == 8 && NC > 1) && !c1) { G9_L1(4); } break;
     }
 #undef G9_L1
     return true;
@@ -1559,12 +1561,9 @@ static bool row_launch_glu(const uint8_t * vup, const uint8_t * vgate, const blo
                            hipStream_t s) {
     if constexpr (!RowOk<T>::ok) { return false; }
     else {
-        const int r = fk::pick_r(T, true, false, K, N);
-        switch (r) {
-            case 8: return row_launch1<T, 1, true, 8>(vup, vgate, y, dst, K, N, rb, K / 32, N, s);
-            case 4: return row_launch1<T, 1, true, 4>(vup, vgate, y, dst, K, N, rb, K / 32, N, s);
-            case 3: return row_launch1<T, 1, true, 3>(vup, vgate, y, dst, K, N, rb, K / 32, N, s);
-            default: return row_launch1<T, 1, true, 2>(vup, vgate, y, dst, K, N, rb, K / 32, N, s);
-        }
+        constexpr int R = fk::pick_r(T, true, false, 8192, 1 << 30);   // the type's rows a block; few rows or a long K: 2
+        if constexpr (R != 2)
+            if (fk::pick_r(T, true, false, K, N) == R) return row_launch1<T, 1, true, R>(vup, vgate, y, dst, K, N, rb, K / 32, N, s);
+        return row_launch1<T, 1, true, 2>(vup, vgate, y, dst, K, N, rb, K / 32, N, s);
     }
 }

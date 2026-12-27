@@ -120,10 +120,10 @@ template <ggml_type T> void mvk_gate8 G9_MVK_IDS {
 
 #define G9_INST_FAST(T, NT) template void mvk_fast<T, NT> G9_MVK_MV;
 #define G9_INST_FASTN(T, NT, V) template void mvk_fastn<T, NT, V> G9_MVK_MV;
-// 1 to 4 columns: every G9_FASTN_V variant
+// 2 to 4 columns (one is k_mv_fast): every G9_FASTN_V variant
 #define G9_INST_FASTN_ALL(T, NT) G9_INST_FASTN(T, NT, 0) G9_INST_FASTN(T, NT, 1) G9_INST_FASTN(T, NT, 2) G9_INST_FASTN(T, NT, 3) G9_INST_FASTN(T, NT, 4)
 #define G9_INST_FAST_DENSE(T) G9_INST_FAST(T, 1) G9_INST_FAST(T, 2) G9_INST_FAST(T, 3) G9_INST_FAST(T, 4) G9_INST_FAST(T, 8) \
-    G9_INST_FASTN_ALL(T, 1) G9_INST_FASTN_ALL(T, 2) G9_INST_FASTN_ALL(T, 3) G9_INST_FASTN_ALL(T, 4) G9_INST_FASTN(T, 8, 0)
+    G9_INST_FASTN_ALL(T, 2) G9_INST_FASTN_ALL(T, 3) G9_INST_FASTN_ALL(T, 4) G9_INST_FASTN(T, 8, 0)
 #define G9_INST_FAST_QUAD(T, NT) template void mvk_fast_quad<T, NT> G9_MVK_QUAD;
 // the MoE decode launches, the prefill items, the pair and the quad
 #define G9_INST_FAST_MOE(T) template void mvk_fast_ids<T> G9_MVK_IDS; template void mvk_fast_ids2<T> G9_MVK_IDS2; \

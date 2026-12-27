@@ -309,7 +309,7 @@ static void launch_q8(const DevMat & Wd, int64_t m, const void * y, int64_t ys, 
             if (NT == 1 || nt_old)
                 mvk_fast<T, NT>(dim3((unsigned) L.n_rg, ks), 64 * S, sm, s, Wd.mat(m), (const block_q8_1 *) y, ys, out, os,
                     (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ps);
-            else {
+            else if constexpr (NT > 1) {
 #define G9_FN(V) mvk_fastn<T, NT, V>(dim3((unsigned) L.n_rg, ks), 64 * S, sm, s, Wd.mat(m), (const block_q8_1 *) y, ys, out, os,                     (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ps)
                 if (NT > 4 || fv == 0) G9_FN(0);
                 else if constexpr (NT <= 4) { if (fv == 1) G9_FN(1); else if (fv == 2) G9_FN(2); else if (fv == 3) G9_FN(3); else G9_FN(4); }
