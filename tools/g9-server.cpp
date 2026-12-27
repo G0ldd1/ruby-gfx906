@@ -3645,6 +3645,7 @@ int main(int argc, char ** argv) {
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
+        if (arch == Arch::QWEN35) kv_type = qwen_kv_type(kv_type);
         if (!adapter_specs.empty()) {
             if (arch != Arch::QWEN35) throw std::runtime_error("lora: Qwen models only");
             fit_extra = adapter_stack_budget(ff, adapter_specs);
@@ -3665,6 +3666,8 @@ int main(int argc, char ** argv) {
             std::string not_for = !mmproj.empty() ? "--mmproj" : ad && *ad && strcmp(ad, "off") ? "--adapter" : many ? "--cards of two or more" : !dflash_path.empty() ? "--dflash" :
                                   edit_checkpoint ? "--edit-checkpoint" : sys_checkpoint ? "--sys-checkpoint" : chat_resume_mb > 0 ? "--chat-resume" : "";
             for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_KV_HOST"}) if (const char * e = getenv(v); not_for.empty() && e && *e && strcmp(e, "0")) not_for = v;
+            // The plug-in sees the unmodified GGUF. Only the native engine applies the stack.
+            if (not_for.empty() && !adapter_specs.empty()) not_for = "--lora";
             // The plug-in ABI can only request f16 or q8_0.
             if (not_for.empty() && kv_type == 2) not_for = "--kv tq4";
             g9plug::Want w;

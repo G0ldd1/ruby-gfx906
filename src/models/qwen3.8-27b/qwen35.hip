@@ -2989,8 +2989,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         }
     }
     const int hd = c.head_dim;
-    const char * kv_env = getenv("G9_KV");
-    kv_type_ = o.kv_type ? o.kv_type : (o.kv_q8 ? KV_Q8 : (kv_env && !strcmp(kv_env, "tq4") ? KV_TQ4 : (kv_env && !strcmp(kv_env, "q8_0") ? KV_Q8 : KV_F16)));
+    kv_type_ = qwen_kv_type(o.kv_type ? o.kv_type : (int) o.kv_q8);
     kvq8_ = kv_type_ == KV_Q8;
     if (kv_type_ != KV_F16 && (c.head_dim != 256 || c.n_head / c.n_head_kv > 8))
         throw std::runtime_error("qwen35: q8_0/tq4 KV needs head_dim 256, gqa <= 8");

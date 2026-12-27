@@ -32,6 +32,14 @@ int FitPlan::max_ctx(int n_slots) const {
     return (int) std::min<size_t>(((free - base) / per) / 1024 * 1024, 1 << 22);
 }
 
+int qwen_kv_type(int kv_type) {
+    if (kv_type) return kv_type;
+    const char * e = getenv("G9_KV");
+    if (e && !strcmp(e, "tq4")) return 2;
+    if (e && !strcmp(e, "q8_0")) return 1;
+    return 0;
+}
+
 static size_t mat_bytes(const TensorInfo & t) {
     size_t b;
     const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3]);   // as Weights::load
@@ -85,12 +93,7 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, in
         for (auto & t : m.tensors()) if (t.name.rfind(pre, 0) == 0) p.weights += mat_bytes(t);
         n_attn += 1;
     }
-    if (kv_type == 0) {
-        if (const char * ke = getenv("G9_KV"); ke) {
-            if (!strcmp(ke, "tq4")) kv_type = 2;
-            else if (!strcmp(ke, "q8_0")) kv_type = 1;
-        }
-    }
+    kv_type = qwen_kv_type(kv_type);
     const bool kv_quant = kv_type != 0;
     const size_t rb = kv_type == 2 ? (size_t) (8 + c.head_dim / 2) : (kv_type == 1 ? (size_t) (16 + c.head_dim) : (size_t) (2 * c.head_dim));
     p.per_token = (size_t) n_attn * 2 * c.n_head_kv * rb;

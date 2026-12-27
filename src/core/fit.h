@@ -20,6 +20,10 @@ struct FitPlan {
     int max_ctx(int n_slots) const;   // largest context (a multiple of 1024) that fits; 0: not even the weights fit
 };
 
+// Resolve the Qwen KV format before choosing an engine, estimating memory or loading weights.
+// As in the native loader, a nonzero format takes precedence over G9_KV.
+int qwen_kv_type(int kv_type);
+
 // ckpt_per_slot: recurrent-state checkpoints a slot keeps in VRAM (g9-server); mtp_path: a separate MTP GGUF (--mtp-file)
 // kv_type: 0 = f16, 1 = q8_0, 2 = tq4 (bool kv_q8 converts implicitly to 0/1)
 FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv_type, int ckpt_per_slot, const std::string & mtp_path = "");

@@ -158,6 +158,7 @@ private:
 
 static g9plug::Offer check(const g9plug::Want & w) {
     if (!getenv("G9_TOY")) return {"G9_TOY is not set"};
+    if (word("require-q8") && !w.kv_q8) return {"expected a q8_0 KV request"};
     if (word("nofit")) return {"this file is not the one it was written for"};
     if (w.card.isa != "gfx906") return {"it needs a gfx906 card"};
     return {"", w.ctx_given ? w.n_ctx : std::min(w.n_ctx, 8192)};

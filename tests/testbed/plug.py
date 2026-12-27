@@ -191,9 +191,43 @@ def ruby_runs_when_no_engine_does():
 
 
 @check
+def plugin_start_options():
+    # A real, shape-compatible LoRA reaches the engine choice after adapter_stack_budget.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from kit_test import gguf, write_gguf
+    m = gguf.Model(A.model)
+    target = next(t for t in m.tensors if t.name.startswith("blk.") and t.name.endswith(".attn_output.weight"))
+    k, n = target.ne[:2]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("G9_", "RUBY_"))}
+    with tempfile.TemporaryDirectory() as d:
+        node = Path(d) / "class/kfd/kfd/topology/nodes/0"
+        node.mkdir(parents=True)
+        (node / "properties").write_text("simd_count 240\ngfx_target_version 90006\nlocation_id 0\ndomain 0\n")
+        env.update(G9_TOY_SYS=d, ROCR_VISIBLE_DEVICES="0", HIP_VISIBLE_DEVICES="0")
+        adapter = write_gguf(str(Path(d) / "test.gguf"),
+                             {"general.architecture": m.arch, "general.type": "adapter", "adapter.type": "lora"},
+                             [(target.name + ".lora_a", "F32", (k, 2)), (target.name + ".lora_b", "F32", (2, n))])
+
+        def probe(args, reason=None, **options):
+            toy = "saves" if reason else "saves,require-q8"
+            p = subprocess.run([A.bin, A.model, "--control-port", str(free_port()), "--slots", "2", "--ctx", "4096", "--engine-check", *args],
+                               env=dict(env, G9_TOY=toy, **options), capture_output=True, text=True, timeout=60)
+            eq(p.returncode, 2 if reason else 0, str((args, options)) + p.stderr[-500:])
+            if reason: assert "not with " + reason in p.stderr, p.stderr
+
+        probe([], "--kv tq4", G9_KV="tq4")
+        probe(["--lora", adapter], "--lora")
+        probe(["--engine", "toy", "--lora-scaled", adapter, "0.5"], "--lora")
+        probe([], "--lora", G9_LORA=f"{adapter},{adapter}:0.25")
+        probe([], G9_KV="q8_0")
+        probe(["--kv", "q8_0"], G9_KV="tq4")
+
+
+@check
 def the_checks_find_every_fault():
     env = {k: v for k, v in os.environ.items() if not k.startswith(("G9_", "RUBY_"))}
-    p = subprocess.run([A.bin, A.model, "--kv", "tq4", "--engine-check"], env=dict(env, G9_TOY="saves"), capture_output=True, text=True, timeout=60)
+    p = subprocess.run([A.bin, A.model, "--control-port", str(free_port()), "--kv", "tq4", "--engine-check"],
+                       env=dict(env, G9_TOY="saves"), capture_output=True, text=True, timeout=60)
     eq(p.returncode, 2, p.stderr[-400:])
     assert "not with --kv tq4" in p.stderr, p.stderr
     want = {"saves": None, "keep": None, "saves,batch": None, "plain": None, "break=draft": "right drafts", "break=commit": "wrong drafts", "break=save": "save and load",
