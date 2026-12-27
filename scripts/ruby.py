@@ -269,7 +269,7 @@ def usable_gb(card):
 # ----------------------------------------------------------------------------------------------------------- VRAM estimate
 
 def kv_gb(vram, ctx, kv):
-    return ctx * vram["kv_kib"] * 1024 * (0.53 if kv == "q8_0" else 1.0) / GB
+    return ctx * vram["kv_kib"] * 1024 * {"q8_0": 0.53, "tq4": 0.265}.get(kv, 1.0) / GB
 
 
 def need_gb(vram, ctx, kv, split=False, slots=1):
@@ -462,13 +462,16 @@ def server_args(e, mdir, host="0.0.0.0", port=8080):
     a = [model_path(mdir, e["file"]), "--host", host, "--port", str(port), "--mtp", str(entry_mtp(e))]
     if e.get("ctx"):
         a += ["--ctx", str(e["ctx"])]
-    if e.get("kv") == "q8_0":
-        a += ["--kv", "q8_0"]
+    if e.get("kv") in ("q8_0", "tq4"):
+        a += ["--kv", e["kv"]]
     if e.get("slots", 1) > 1:
         a += ["--slots", str(e["slots"])]
     if e.get("mmproj"):
         a += ["--mmproj", model_path(mdir, e["mmproj"])]
-    a += [str(x) for x in e.get("args", [])]
+    extra = [str(x) for x in e.get("args", [])]
+    if e.get("mtp_file") and not any(arg == "--mtp-file" or arg.startswith("--mtp-file=") for arg in extra):
+        a += ["--mtp-file", model_path(mdir, e["mtp_file"])]
+    a += extra
     env = dict(e.get("env", {}))
     if e.get("split"):
         env.setdefault("G9_SPLIT", "1,0")
@@ -507,8 +510,8 @@ def docker_command(e, name, mdir="/models", devs=None):
     s += " -e MODEL=%s" % q(rel(e["file"]))
     if e.get("ctx"):
         s += " -e CTX=%d" % e["ctx"]
-    if e.get("kv") == "q8_0":
-        s += " -e KV=q8_0"
+    if e.get("kv") in ("q8_0", "tq4"):
+        s += " -e KV=" + e["kv"]
     s += " -e MTP=%s" % entry_mtp(e)               # printed even when auto (the image default), as in 2.1.2
     if e.get("slots", 1) > 1:
         s += " -e SLOTS=%d" % e["slots"]
@@ -530,8 +533,8 @@ def docker_command_212(e, name):
     s = DOCKER_RUN + "  -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=%s" % e["file"]
     if e.get("ctx"):
         s += " -e CTX=%d" % e["ctx"]
-    if e.get("kv") == "q8_0":
-        s += " -e KV=q8_0"
+    if e.get("kv") in ("q8_0", "tq4"):
+        s += " -e KV=" + e["kv"]
     if e.get("mtp", 1) != 1:
         s += " -e MTP=%s" % e.get("mtp", 1)
     if e.get("mmproj"):
@@ -1021,6 +1024,7 @@ def main(argv=None):
         sys.path.insert(0, HERE)
     try:                                              # the tools (docs/utilities.md); the commands above work without them
         import ruby_kit
+        ruby_kit.COMMANDS.update(plan="plan224", library="library", compare="profiles")
         ruby_kit.add_commands(sub, common)
     except ImportError as e:
         ruby_kit = None

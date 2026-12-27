@@ -1,0 +1,219 @@
+"""GPU-free unit and CLI fixtures for the Ruby 2.2.4 planner."""
+
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from ruby_kit import fit, library, plan224, planner, profiles
+from ruby_kit.common import KitError  # noqa: E402
+
+BASE = {
+    "model": "fixture", "cards": [16], "weights_gib": 8, "ctx": 8192, "slots": 1, "mtp": 0,
+    "model_facts": {"arch": "qwen35", "work_gib": 1, "kv_kib": 64, "host_base_gib": 0},
+}
+
+
+def gguf_file(path, metadata, tensors):
+    def string(value):
+        raw = value.encode()
+        return struct.pack("<Q", len(raw)) + raw
+
+    header = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(metadata))
+    for key, val in metadata.items():
+        header += string(key)
+        header += struct.pack("<II", 4, val) if isinstance(val, int) else struct.pack("<I", 8) + string(val)
+    data = b""
+    for name, dims in tensors.items():
+        header += string(name) + struct.pack("<I", len(dims))
+        header += struct.pack("<" + "Q" * len(dims), *dims) + struct.pack("<IQ", 0, len(data))
+        size = 4
+        for d in dims:
+            size *= d
+        data += bytes((size + 31) // 32 * 32)
+    path.write_bytes(header + bytes(-len(header) % 32) + data)
+
+
+def model_file(path, shards=1):
+    dims = {"context_length": 262144, "embedding_length": 32, "block_count": 2, "feed_forward_length": 64,
+            "attention.head_count": 4, "attention.head_count_kv": 2, "attention.key_length": 256,
+            "ssm.conv_kernel": 4, "ssm.inner_size": 32, "ssm.state_size": 16, "ssm.time_step_rank": 4,
+            "ssm.group_count": 2, "full_attention_interval": 1}
+    meta = {"general.architecture": "qwen35", **{"qwen35." + key: val for key, val in dims.items()}}
+    if shards > 1:
+        meta.update({"split.count": shards, "split.no": 0})
+    tensors = {"token_embd.weight": (32, 32)}
+    for layer in (0, 1):
+        tensors.update({"blk.%d.%s.weight" % (layer, name): (32, 32) for name in
+                        ("attn_q", "attn_k", "attn_output", "ffn_up", "ffn_down")})
+    gguf_file(path, meta, tensors)
+
+
+class PurePlan(unittest.TestCase):
+    def test_card_capacity_boundary(self):
+        trial = plan224.plan(BASE)
+        edge = trial["cards"][0]["used_gib"] + plan224.RESERVE
+        for delta, passed in [(-0.000001, False), (0, True), (0.000001, True)]:
+            with self.subTest(delta=delta):
+                result = plan224.plan(dict(BASE, cards=[edge + delta]))
+                self.assertIs(result["fits"], passed)
+                card = result["cards"][0]
+                self.assertAlmostEqual(card["capacity_gib"], card["budget_gib"] + card["reserved_gib"])
+                self.assertAlmostEqual(card["used_gib"], card["weights_gib"] + card["kv_gib"] + card["work_gib"])
+                self.assertEqual(result["limiting_card"], 0)
+
+    def test_pair_uneven_and_unused_card(self):
+        result = plan224.plan(dict(BASE, cards=[16, 32], weights_gib=34))
+        self.assertTrue(result["fits"])
+        self.assertEqual(result["settings"]["layout"], "layer")
+        self.assertGreater(result["cards"][1]["weights_gib"], result["cards"][0]["weights_gib"])
+        result = plan224.plan(dict(BASE, cards=[16, 32]))
+        self.assertEqual(result["active_cards"], [1])
+        self.assertEqual(result["cards"][0]["used_gib"], 0)
+
+    def test_presets_and_explicit_overrides(self):
+        for preset, (ctx, slots, _) in plan224.PRESETS.items():
+            payload = {**BASE, "preset": preset}
+            payload.pop("ctx")
+            payload.pop("slots")
+            chosen = plan224.plan(payload)["settings"]
+            self.assertEqual((chosen["ctx"], chosen["slots"]), (ctx, slots))
+        result = plan224.plan(dict(BASE, preset="agents", slots=1, mtp=False, kv="tq4"))
+        self.assertEqual(result["settings"]["mtp"], 0)
+        self.assertEqual(result["settings"]["slots"], 1)
+        self.assertLess(result["cards"][0]["kv_gib"], plan224.plan(BASE)["cards"][0]["kv_gib"])
+
+    def test_unsupported_and_unknown(self):
+        with patch("builtins.open", side_effect=AssertionError("plan must not open files")):
+            self.assertIsNone(plan224.plan(dict(BASE, model_facts={}))["fits"])
+            self.assertFalse(plan224.plan(dict(BASE, layout="row", cards=[16, 16]))["fits"])
+            self.assertIsNone(plan224.plan(dict(BASE, layout="tensor", cards=[16, 16]))["fits"])
+            self.assertFalse(plan224.plan(dict(BASE, model="../private"))["fits"])
+            self.assertFalse(plan224.plan(dict(BASE, slots=True))["fits"])
+        for cards in ([float("nan")], [float("inf")], [10**300], [], [True]):
+            self.assertFalse(plan224.plan(dict(BASE, cards=cards))["fits"])
+        self.assertIsNone(plan224.plan(dict(BASE, model_facts=dict(BASE["model_facts"], arch="qwen4exp"),
+                                           kv_host=True))["fits"])
+
+    def test_legacy_zero_free_card(self):
+        card = {"vram": 16 * plan224.GIB, "free": 0, "index": 0}
+        self.assertEqual(planner.free(card), 0)
+
+    def test_source_comparison_and_secret_removal(self):
+        secret = "secret-value-12345678"
+        actual = profiles.snapshot({"ctx": 8192, "slots": 2, "split": True,
+                                    "args": ["--ctx", "16384", "--api-key", secret, "--parallel", "3"],
+                                    "env": {"API_KEY": secret}}, {"G9_KV": "tq4", "API_KEY": secret}, 32768)
+        diff = profiles.compare(profiles.snapshot(), actual)
+        text = json.dumps(diff)
+        self.assertIn("Rename --parallel", text)
+        self.assertIn("process environment", text)
+        self.assertIn("launch arguments", text)
+        self.assertIn("client window exceeds", text)
+        self.assertNotIn(secret, text)
+
+
+class Fixtures(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.model = self.dir / "fixture.gguf"
+        self.registry = self.dir / "ruby-models.json"
+        model_file(self.model)
+        keep = ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP")
+        self.env = {k: os.environ[k] for k in keep if k in os.environ}
+        self.env["PYTHONUTF8"] = "1"
+
+    def cli(self, *args, payload=None, code=0):
+        command = [sys.executable, "-B", str(ROOT / "scripts" / "ruby.py"), *map(str, args)]
+        if args[0] != "plan":
+            command += ["--models-dir", str(self.dir), "--registry", str(self.registry), "--vram", "16,16"]
+        result = subprocess.run(command, input=payload, cwd=self.dir, env=self.env,
+                                capture_output=True, text=True, timeout=10, encoding="utf-8")
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_plan_cli_matches_pure(self):
+        actual = self.cli("plan", payload=json.dumps(BASE))
+        self.assertEqual(json.loads(actual), plan224.plan(BASE))
+
+    def test_configure_uses_per_slot_kv_and_serializes(self):
+        one = json.loads(self.cli("configure", self.model, "--json", "--preset", "chat", "--layout", "single"))
+        two = json.loads(self.cli("configure", self.model, "--json", "--preset", "chat", "--slots", 2, "--layout", "single"))
+        self.assertTrue(one["fits"])
+        self.assertGreater(two["cards"][0]["kv_gib"], one["cards"][0]["kv_gib"])
+        self.assertEqual(two["settings"]["slots"], 2)
+        split = json.loads(self.cli("configure", self.model, "--json", "--layout", "layer", "--kv", "tq4"))
+        self.assertTrue(split["fits"])
+        self.assertEqual(split["settings"]["first_home_layer"], 1)
+        self.assertEqual(split["active_cards"], [0, 1])
+        command = self.cli("configure", self.model, "--kv", "tq4", "--save", "fixture")
+        self.assertIn("KV=tq4", command)
+        self.assertEqual(json.loads(self.registry.read_text())["models"]["fixture"]["kv"], "tq4")
+
+    def test_configure_metadata_boundaries(self):
+        loaded = planner.Loaded(str(self.model)).need_chat()
+        cards = [{"index": 0, "vram": 16 * plan224.GIB, "free": 16 * plan224.GIB}]
+        p = fit.plan(loaded.m, loaded.c, "tq4")
+        boundary = p.need(8192)
+        for delta, fits in ((-1, False), (0, True), (1, True)):
+            cards[0]["free"] = boundary + delta
+            result = planner.one_card(loaded, cards[0], "tq4", False)
+            self.assertEqual(result.max_ctx >= 8192, fits)
+
+    def test_library_shards_projector_registration_and_install_preview(self):
+        shard = self.dir / "shards-00001-of-00002.gguf"
+        model_file(shard, shards=2)
+        _, info = library.audit(str(shard), {})
+        self.assertEqual(info["files"][1]["status"], "missing")
+        wrong = self.dir / "wrong.gguf"
+        gguf_file(wrong, {"general.architecture": "clip", "clip.vision.projector_type": "qwen2vl"}, {"mm.2.weight": (32, 64)})
+        self.cli("library", "register", self.model, "--name", "fixture", "--mmproj", wrong, code=1)
+        self.assertFalse(self.registry.exists())
+        good = self.dir / "good.gguf"
+        gguf_file(good, {"general.architecture": "clip", "clip.vision.projector_type": "qwen2vl"}, {"mm.2.weight": (32, 32)})
+        data = json.loads(self.cli("library", "register", self.model, "--name", "fixture", "--mmproj", good))
+        self.assertTrue(data["registered"])
+        self.assertEqual(data["storage_bytes"], self.model.stat().st_size + good.stat().st_size)
+        listing = json.loads(self.cli("library", "list", "fixture"))
+        self.assertEqual(listing["models"][0]["files"][-1]["status"], "present")
+        preview = json.loads(self.cli("library", "install-preview", "qwen4", "--no-vision"))
+        self.assertGreater(preview["download_bytes"], 0)
+        self.assertIn("--no-vision", preview["install_argv"])
+
+    def test_profile_round_trip_and_backup(self):
+        self.cli("configure", self.model, "--preset", "chat", "--save", "fixture")
+        data = json.loads(self.cli("profile", "export", "fixture"))
+        data["settings"]["ctx"] = 16384
+        file = self.dir / "desired.json"
+        file.write_text(json.dumps(data), encoding="utf-8")
+        comparison = json.loads(self.cli("compare", "fixture", "--profile", file, "--json"))
+        changes = {change["key"]: change for change in comparison["changes"]}
+        self.assertEqual(changes["ctx"]["after"]["value"], 16384)
+        self.cli("compare", "fixture", "--profile", file, "--apply", "--yes")
+        self.assertEqual(json.loads(self.registry.read_text())["models"]["fixture"]["ctx"], 16384)
+        self.assertTrue(any(self.dir.glob("ruby-models.json.ruby-backup-*")))
+
+    def test_missing_companion_roles(self):
+        loaded = planner.Loaded(str(self.model)).need_chat()
+        fake = self.dir / "head.gguf"
+        gguf_file(fake, {"general.architecture": "qwen35"}, {"bad.weight": (32, 32)})
+        with self.assertRaisesRegex(KitError, "MTP head is incompatible"):
+            library.companion(str(fake), "MTP head", loaded)
+        with self.assertRaisesRegex(KitError, "compatible per-layer embedding"):
+            library.companion(str(fake), "lookup table", loaded)
+        _, info = library.audit(str(self.model), {"MTP head": str(fake), "projector": str(self.dir / "missing.gguf")})
+        self.assertEqual([row["status"] for row in info["files"]], ["present", "incompatible", "missing"])
+
+
+if __name__ == "__main__":
+    unittest.main()
