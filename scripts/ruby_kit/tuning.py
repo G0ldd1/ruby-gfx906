@@ -25,6 +25,7 @@ ENV = {
     "G9_R9_VER": (0, 1, True, "qwen4", "optional kernel"),
 }
 FIELDS = {"ruby_profile", "model", "cards_gb", "settings", "env", "about"}
+TQ4_LAYOUT_OVERRIDES = ("G9_RSPLIT", "G9_TSPLIT", "G9_ADAPTER", "G9_PLE")
 
 
 def number(v, lo, hi, whole):
@@ -49,13 +50,15 @@ def check(d):
         bad("model wants file, arch and size_bytes")
     if not isinstance(m["file"], str) or not re.fullmatch(r"[A-Za-z0-9][\w.+-]{0,199}\.gguf", m["file"]):
         bad("model.file is not a plain GGUF file name")
-    if m["arch"] not in fit.FAMILY or number(m["size_bytes"], 1, 1 << 42, True) is None:
+    if not isinstance(m["arch"], str) or m["arch"] not in fit.FAMILY or number(m["size_bytes"], 1, 1 << 42, True) is None:
         bad("model.arch or model.size_bytes")
     if not isinstance(s, dict) or set(s) != {"ctx", "kv", "slots", "mtp", "split"}:
         bad("settings wants ctx, kv, slots, mtp and split")
-    if number(s["ctx"], fit.MIN_CTX, 1 << 21, True) is None or s["kv"] not in ("f16", "q8_0") or number(s["slots"], 1, 8, True) is None or \
+    if number(s["ctx"], fit.MIN_CTX, 1 << 21, True) is None or s["kv"] not in ("f16", "q8_0", "tq4") or number(s["slots"], 1, 8, True) is None or \
             not isinstance(s["split"], bool) or not (s["mtp"] == "auto" or number(s["mtp"], 0, 8, True) is not None):
         bad("a value in settings is out of range")
+    if s["kv"] == "tq4" and fit.FAMILY[m["arch"]] != "qwen":
+        bad("TQ4 KV requires Qwen. Choose f16 for this model.")
     if not isinstance(env, dict):
         bad("env is not an object")
     out = {}
@@ -87,6 +90,20 @@ def load(path):
     return check(d)
 
 
+def validate_tq4(loaded):
+    c = loaded.c
+    if c.family != "qwen":
+        raise KitError("TQ4 KV requires Qwen. Choose f16 for this model.")
+    if c.D != 256 or c.H > 8 * c.HK:
+        raise KitError("TQ4 KV needs 256-wide heads and at most eight query heads per KV head. Choose f16.")
+
+
+def tq4_overrides(env):
+    paths_and_layout = [key for key in TQ4_LAYOUT_OVERRIDES if env.get(key)]
+    memory_modes = [key for key in ("G9_KV_HOST", "G9_VISION_GPU") if env.get(key) not in (None, "", "0")]
+    return paths_and_layout + memory_modes
+
+
 def place(d, a, rb):
     """the profile on this machine: (Loaded, Fit, notes). KitError when the file is not here, differs, or does not fit."""
     mdir = rb.models_dir(a.models_dir)
@@ -101,6 +118,15 @@ def place(d, a, rb):
     if not cards:
         raise KitError("no gfx906 card found (--vram 32 checks it for another machine)")
     s = d["settings"]
+    if s["kv"] == "tq4":
+        validate_tq4(L)
+        if s["mtp"] not in (0, "auto") and not L.mtp:
+            raise KitError("The TQ4 profile requires an MTP head. Restore the compatible head or set MTP off.")
+        overrides = tq4_overrides(os.environ)
+        if os.environ.get("G9_SPLIT"):
+            overrides.append("G9_SPLIT")
+        if overrides:
+            raise KitError("Clear inherited %s before checking a portable TQ4 layout." % ", ".join(overrides))
     f, _ = planner.pick(L, cards, s["ctx"], kv=s["kv"], slots=s["slots"], split=s["split"], mtp=None if s["mtp"] == "auto" or s["mtp"] else False)
     if s["mtp"] and L.mtp and not f.mtp:
         raise KitError("with the MTP head it does not fit at %d tokens" % s["ctx"])
@@ -125,8 +151,14 @@ def run(a, rb):
         if not e or e.get("type", "chat") != "chat":
             raise KitError("no recorded chat model %r in %s" % (a.what, rpath))
         L = planner.Loaded(rb.model_path(mdir, e["file"])).need_chat()
-        env = {x: v for x, v in (e.get("env") or {}).items() if x in ENV}
-        left = sorted(x for x in (e.get("env") or {}) if x not in ENV and x != "G9_SPLIT") + (["args"] if e.get("args") else [])
+        saved_env = e.get("env") or {}
+        if e.get("kv") == "tq4":
+            validate_tq4(L)
+            if (tq4_overrides(saved_env) or e.get("args") or e.get("mtp_file")
+                    or saved_env.get("G9_SPLIT") and not e.get("split")):
+                raise KitError("TQ4 profiles require single-card or layer placement without host KV or custom launch arguments.")
+        env = {x: v for x, v in saved_env.items() if x in ENV}
+        left = sorted(x for x in saved_env if x not in ENV and x != "G9_SPLIT") + (["args"] if e.get("args") else [])
         ctx = e.get("ctx") or planner.pick(L, rb.detect_cards(a.vram), rb.AUTO_CTX, kv=e.get("kv"), slots=e.get("slots") or 1, split=bool(e.get("split")))[1]
         d = check({"ruby_profile": 1, "model": {"file": os.path.basename(e["file"]), "arch": L.m.arch, "size_bytes": L.m.size},
                    "cards_gb": [round(c["vram"] / 2**30) for c in rb.detect_cards(a.vram)],
