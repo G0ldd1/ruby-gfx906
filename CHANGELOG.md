@@ -56,7 +56,7 @@ Off by default:
 
 - **`G9_PNXT_A=2`** starts the next step early on a layer split. Thanks to urani-dev ([#86](https://github.com/G0ldd1/ruby-gfx906/discussions/86)).
 - **`G9_PEN_MTP=1`** keeps MTP for requests with penalties. Thanks to aberthondeleo for [#64](https://github.com/G0ldd1/ruby-gfx906/pull/64).
-- **`--kv tq4`** is a 4-bit KV cache, about a quarter the size of f16. It changes replies. Thanks to glock2how for [#94](https://github.com/G0ldd1/ruby-gfx906/pull/94), which also adds [experimental Q8 attention kernels, a combined expert kernel for UD-IQ4_XS, HIP graphs, an index for prompt lookup and n-gram loading past the page cache](docs/env.md#added-in-223-off-by-default).
+- **`--kv tq4`** is a 4-bit KV cache, about a quarter the size of f16. It changes replies. Thanks to glock2how for [#94](https://github.com/G0ldd1/ruby-gfx906/pull/94), which also adds [Q8 attention kernels, checked on `q8_0` and experimental on `tq4`, a combined expert kernel for UD-IQ4_XS, HIP graphs, an index for prompt lookup and n-gram loading past the page cache](docs/env.md#added-in-223-off-by-default).
 - **`G9_TOOL_CHECKPOINT=1`** lets Qwen3.5 and Qwen3.8 read only what is new after a tool call. The next reply can differ slightly, so it stays off.
 - **`G9_DRAFT_SHORTLIST=1`**, **`G9_QSA_TK=1`** and **`G9_PLE_PIPE=1`** are experiments for drafting and long prompts. [Settings](docs/env.md)
 
