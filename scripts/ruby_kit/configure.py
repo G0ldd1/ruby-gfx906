@@ -129,6 +129,7 @@ def run(a, rb):
             return 1
         save_entry(rb, rpath, reg, a.save, e)
         print("Recorded as %r in %s; ruby serve serves it." % (a.save, rpath))
+        print_cold_load_limit(e)
     return 0
 
 
@@ -137,6 +138,46 @@ def save_entry(rb, rpath, reg, name, e):
     import json
     reg["models"][name] = e
     write_file(rpath, json.dumps(reg, indent=2) + "\n", 0o644)
+
+
+def saved_launch(entry, loaded, auto_head):
+    """Keep only the overrides needed by the registry launch in this environment."""
+    entry = dict(entry)
+    env = dict(entry.get("env", {}))
+    if env.get("G9_KV") in ("q8_0", "tq4") or os.environ.get("G9_KV") not in ("q8_0", "tq4"):
+        env.pop("G9_KV", None)  # the non-default KV types are already explicit server arguments
+    if env.get("G9_KV_HOST") == "0" and os.environ.get("G9_KV_HOST", "") in ("", "0"):
+        del env["G9_KV_HOST"]
+    if (env.get("G9_VISION_GPU") == "0" and loaded.c.family == "qwen"
+            and os.environ.get("G9_VISION_GPU", "") in ("", "0")):
+        del env["G9_VISION_GPU"]
+    if entry.get("split") and env.get("G9_SPLIT") == "1,0":
+        del env["G9_SPLIT"]  # ruby serve supplies this order for layer splits
+    if env:
+        entry["env"] = env
+    else:
+        entry.pop("env", None)
+
+    args = list(entry.get("args") or ())
+    head = entry.pop("mtp_file", None)
+    if head and (auto_head is None or os.path.realpath(auto_head.path) != os.path.realpath(head)):
+        # Explicit head selection is a custom launch argument and follows the
+        # same conservative admission rule as other custom arguments.
+        args.extend(["--mtp-file", head])
+    if args:
+        entry["args"] = args
+    else:
+        entry.pop("args", None)
+    return entry
+
+
+def print_cold_load_limit(entry):
+    requirements = sorted(entry.get("env") or {})
+    if entry.get("args"):
+        requirements.append("custom launch arguments")
+    if requirements:
+        print("Protected cold load is unavailable for this entry because it requires %s. "
+              "Use the standalone launch preview." % ", ".join(requirements))
 
 
 def parse_mtp(value):
@@ -386,6 +427,7 @@ def run_settings(a, rb):
         if a.json:
             raise KitError("The selected GGUF is missing, incomplete or unsupported. Run ruby library for file details.") from None
         raise
+    auto_head = loaded.head
     entry = rb.load_registry(rb.registry_path(mdir, a.registry))["models"].get(a.model, {})
     env = entry.get("env") or {}
     _, _, catalog = library.matching_catalog(rb, path)
@@ -463,6 +505,8 @@ def run_settings(a, rb):
     def entry_in(directory, docker=False):
         e = entry_for(loaded, f, s["ctx"], rb, directory, mm)
         e.update(mtp=s["mtp"], env=dict(e.get("env", {}), **cli_env))
+        if s["mtp"] == 1:
+            e["source"] = "added"  # entry_mtp preserves an explicit depth of 1 for this source
         if s["layout"] == "layer":
             e["env"]["G9_SPLIT"] = f.split if a.save and not docker else f.split + ":" + str(f.K)
         if loaded.head and s["mtp"]:
@@ -492,8 +536,7 @@ def run_settings(a, rb):
                   loaded.head.path if loaded.head and s["mtp"] else None]
     outside = any(p and os.path.dirname(os.path.realpath(p)) != os.path.realpath(os.path.dirname(path)) for p in companions)
     if loaded.head and s["mtp"]:
-        auto, _ = fit.find_head(loaded.m, loaded.c)
-        outside |= auto is None or os.path.realpath(auto.path) != os.path.realpath(loaded.head.path)
+        outside |= auto_head is None or os.path.realpath(auto_head.path) != os.path.realpath(loaded.head.path)
     if outside and a.write:
         raise KitError("Put the companion files beside the model before writing a Docker launcher.")
     if outside:
@@ -511,6 +554,8 @@ def run_settings(a, rb):
         registry = rb.load_registry(rpath)
         if a.save in registry["models"] and not confirm("Replace the saved entry and keep a backup?", a.yes):
             return 1
-        save_entry(rb, rpath, registry, a.save, native)
+        saved = saved_launch(native, loaded, auto_head)
+        save_entry(rb, rpath, registry, a.save, saved)
         print("Recorded " + a.save)
+        print_cold_load_limit(saved)
     return 0
