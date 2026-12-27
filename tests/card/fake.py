@@ -115,7 +115,7 @@ else:
             pen = any(q.get(k) for k in ("presence_penalty", "frequency_penalty"))
             said = q["messages"][-1]["content"]
             text = answer(said if isinstance(said, str) else json.dumps(said), q["max_tokens"]) + ("?" if two and bad("slots") or left[0] and bad("stale") else "")
-            t = {} if pen and (not on("G9_PEN_MTP") or WRONG == "nomtp") else {"draft_accepted_per_cycle": 1.5}
+            t = {} if pen and (E.get("G9_PEN_MTP") == "0" or WRONG == "nomtp") else {"draft_accepted_per_cycle": 1.5}
             if "G9_LOOKUP_TRAIL" in E:
                 n = 900 if on("G9_LOOKUP_TRAIL") and not bad("nocopy") else 500
                 t.update(predicted_per_second=n / 3, draft={"lookup": {"cycles": n // 6, "drafted": n + 50, "accepted": n}})

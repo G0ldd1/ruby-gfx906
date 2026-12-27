@@ -36,8 +36,8 @@ docker run ... -e G9_SPLIT=1,0:22 ...       # or say where: layers 0-21 on card 
   `G9_SPLIT_PIPE=0` turns that off. Prefill of long prompts also keeps both cards busy.
 - Since 2.2.3, Qwen4 uses most of the [faster kernels](env.md#faster-qwen4-kernels) on a layer split too (`G9_FAST_SPLIT=0`: off), and chats that write at the same
   time keep drafting with MTP (`G9_PIPE_MTP=0`: off).
-- `G9_PNXT_A=2` lets the first card start on the next drafts while the second still checks the last ones. It is for one Qwen4 chat with MTP, off by default, and the
-  replies are the same. Thanks to @urani-dev ([#86](https://github.com/G0ldd1/ruby-gfx906/discussions/86)).
+- While one Qwen4 chat writes with MTP, the first card starts on the next drafts while the second still checks the last ones. The replies are the same
+  (`G9_PNXT_A=0`: off). Thanks to @urani-dev ([#86](https://github.com/G0ldd1/ruby-gfx906/discussions/86)).
 - [`--adapter`](adapters.md) works on a layer split. `--lora` needs one card.
 - The layer split makes no peer-to-peer copies: state goes through host memory, so it works on boards where one card has a
   small (16 GB) BAR.

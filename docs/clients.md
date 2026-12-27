@@ -205,7 +205,7 @@ What the server supports:
 | Tool calls (`tools`, `tool_choice`, streamed or not, tool results sent back) | Yes |
 | `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Yes (defaults 0.6 / 0.95 / 20 / 0) |
 | `max_tokens`, `max_completion_tokens`, `stop` | Yes |
-| `presence_penalty`, `frequency_penalty`, `repeat_penalty` | Yes, off by default. On Qwen, a request with one is written without MTP unless the server has `G9_PEN_MTP=1` |
+| `presence_penalty`, `frequency_penalty`, `repeat_penalty` | Yes, off by default. On Qwen, MTP stays on for a request with one |
 | Images (`image_url` content parts, data URLs) | Yes, when the server is started with `--mmproj` |
 | Video (`video_url` content parts) | Yes, on the Qwen models with `--mmproj` ([docs/video.md](video.md)) |
 | Fields sent as `null`, and fields Ruby doesn't use (`n`, `user`, `logit_bias`, `metadata`) | Ignored safely |

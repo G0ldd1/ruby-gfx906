@@ -184,7 +184,7 @@ public:
         // batched decode: on with several slots (G9_GL_BATCH=1: with one slot too, =0: the turns), columns a pass G9_GL_BATCH_COLS
         const int want_batch = getenv("G9_GL_BATCH") ? atoi(getenv("G9_GL_BATCH")) : (o.n_slots > 1 ? 1 : 0);
         if (want_batch) o.n_batch = std::max(Glimmer::NMAX, std::min(Glimmer::BMAX, getenv("G9_GL_BATCH_COLS") ? atoi(getenv("G9_GL_BATCH_COLS")) : Glimmer::BMAX));
-        if (const char * e = getenv("G9_GL_DEC_SHARE")) share_ = std::max(0, std::min(100, atoi(e)));
+        if (const char * e = getenv("G9_DECODE_SHARE")) share_ = std::min(0.95, std::max(0.0, atof(e)));
         m_ = std::make_unique<Glimmer>(f_, mc_.glim, o);
         dev_ = m_->home_device();
         G9_CK(hipSetDevice(dev_));
@@ -799,11 +799,11 @@ private:
         double P[Glimmer::NMAX];
         double draft_ms = 0;
     };
-    // a prompt chunk of chunk_ms was just read: wait until the decoding slots have had share_ % of that time since (or none decodes)
+    // a prompt chunk of chunk_ms was just read: wait until the decoding slots have had share_ of that time since (or none decodes)
     void share_wait(double chunk_ms, const std::atomic<bool> * gone) {
-        if (share_ <= 0 || share_ >= 100) return;
+        if (share_ <= 0) return;
         std::unique_lock<std::mutex> lk(bm_);
-        const double until = dec_ms_ + chunk_ms * share_ / (100 - share_);
+        const double until = dec_ms_ + chunk_ms * share_ / (1 - share_);
         while (!bstop_ && dec_ready_ > 0 && dec_ms_ < until && !(gone && gone->load(std::memory_order_relaxed)))
             scv_.wait_for(lk, std::chrono::milliseconds(20));
     }
@@ -1014,10 +1014,15 @@ private:
             segs[(size_t) i] = {p.d->S->id, 1 + p.nd};
             in.insert(in.end(), p.in, p.in + 1 + p.nd);
             C += 1 + p.nd;
-            if (p.d->tkK < 1) timed = false;
+            if (p.d->tkK < 1) timed = false;   // whole rows are read back: the pass is timed on its own, without them
         }
         const auto tv = clk::now();
         m.forward_multi(segs.data(), n, in.data());
+        double fwd_ms = 0;
+        if (!timed) {
+            G9_CK(hipStreamSynchronize(m.stream()));
+            fwd_ms = std::chrono::duration<double, std::milli>(clk::now() - tv).count();
+        }
         // readback: one argmax for all rows when a greedy slot is there; a sampling slot's top-k (or rows) below
         std::vector<int32_t> ids;
         bool any_greedy = false;
@@ -1062,7 +1067,7 @@ private:
             p.a = a;
             keep[(size_t) i] = 1 + a;
         }
-        const double pass_ms = std::chrono::duration<double, std::milli>(clk::now() - tv).count();
+        const double pass_ms = timed ? std::chrono::duration<double, std::milli>(clk::now() - tv).count() : fwd_ms;
         m.commit_multi(keep.data());
         // each slot's accepted rows into its own drafter context
         if (dft_) {
@@ -1105,7 +1110,7 @@ private:
         if (adapt_) {
             double ctx = 0;
             for (const Part & p : part) ctx += (1 + p.nd) * (p.np * 1e-3);
-            if (timed) cost_.seen(C, pass_ms, ctx);
+            cost_.seen(C, pass_ms, ctx);
             brate_.seen(tokens, cyc_ms);
         }
         ++bpasses_; bcols_ += C; bslots_ += n;
@@ -1311,7 +1316,7 @@ private:
     double draft_ms_ = 0;                // a DFlash-2 draft
     // batched decode
     bool batch_ = false;                 // G9_GL_BATCH
-    int share_ = 35;                     // G9_GL_DEC_SHARE: % of the GPU's time the decoding slots keep while a prompt is read
+    double share_ = 0.35;                // G9_DECODE_SHARE: the share of the GPU's time the decoding slots keep while a prompt is read
     int backlog_ = 256;                  // tokens a slot may be ahead of its client
     std::thread bth_;
     std::mutex bm_;                      // dec_, each Dec's shared part, dec_ms_, dec_ready_
@@ -1326,8 +1331,8 @@ private:
     long bpasses_ = 0, bcols_ = 0, bslots_ = 0;
 };
 
-// --mmproj with a Muse Glimmer projector (clip.vision.projector_type muse-glimmer-1.5): GlimmerVisionEncoder on the CPU, or with
-// G9_VISION_GPU=1 its tower on the home card (glimmer_vision_gpu.inc; the CPU when the card has no room), an
+// --mmproj with a Muse Glimmer projector (clip.vision.projector_type muse-glimmer-1.5): GlimmerVisionEncoder, its tower on the
+// home card (glimmer_vision_gpu.inc) when that has the room, else on the CPU; G9_VISION_GPU=0: always the CPU. An
 // encoder cache keyed by the image file's SHA-256 (G9_GL_VCACHE_MB, default 1024: Claude Code sends every image of a chat
 // with every turn). Encoding is serialised (each call already uses every OpenMP thread).
 struct GlimmerImages {
@@ -1341,7 +1346,7 @@ struct GlimmerImages {
         if (const char * e = getenv("G9_GL_IMAGE_MAX_TOKENS")) o.max_tokens = std::max(16, std::min(4096, atoi(e)));
         enc = std::make_unique<g9::GlimmerVisionEncoder>(path, o);
         std::string where = "CPU";
-        if (getenv("G9_VISION_GPU") && atoi(getenv("G9_VISION_GPU")) != 0) {   // made after the engine: the first card's room is what is left
+        if (!getenv("G9_VISION_GPU") || strcmp(getenv("G9_VISION_GPU"), "0") != 0) {   // made after the engine: the first card's room is what is left
             const char * ts = getenv("G9_TSPLIT");
             where = "";
             if (enc->enable_gpu(ts && *ts ? atoi(ts) : 0, where)) where = "GPU: " + where;

@@ -35,8 +35,8 @@ For image requests, use a base64 `data:` URL in an `image_url` content part. Gli
 
 ## Images on the GPU
 
-The image encoder runs on the CPU by default. `-e G9_VISION_GPU=1` runs it on the first card. If the card has no room for it, the log says so and
-images go through the CPU as before. With a little less room, the encoder is copied to the card layer by layer for each image. An image that was sent before
+The image encoder runs on the first card and takes about 4 GB there. If the card has no room for it, the log says so and
+images go through the CPU. `-e G9_VISION_GPU=0` always uses the CPU, whose results can differ slightly. With a little less room, the encoder is copied to the card layer by layer for each image. An image that was sent before
 isn't encoded again.
 
 The CPU is slow at this. On my server one 448x448 picture took about 50 seconds, and a small test picture took 105 to 130 seconds. Sending the same
@@ -70,7 +70,7 @@ Pass these with `-e` in Docker.
 | `G9_GL_W4_DOT4` | 1 | The faster decode kernel. Same replies. `0` is the one from 2.2.2 |
 | `G9_GL_DRAFT_ADAPT` | 1 | With a DFlash-2 drafter: check only the drafts that are expected to pay for their time, and decode plainly for a few passes when drafting doesn't pay. Replies are the same. `0` checks every draft |
 | `G9_GL_BATCH` | 1 with `--slots` above 1 | Chats that write at the same time share each decode pass. `0` gives each chat a pass in turn |
-| `G9_GL_DEC_SHARE` | 35 | With several slots: the share of GPU time, in percent, that writing chats keep while another chat's prompt is read |
+| `G9_DECODE_SHARE` | 0.35 | With several slots: the share of GPU time, 0 to 0.95, that writing chats keep while another chat's prompt is read |
 | `G9_GL_SLOT_KEEP` | 50 | A new request takes over a slot's chat when it keeps at least this percentage of that slot's tokens. `0` always takes the slot with the longest shared start |
 | `G9_GL_DRAFT_CARRY` | 1 | With several chats writing: a chat whose drafter is paused reuses its last DFlash-2 draft for more drafts |
 | `G9_GL_PF_PIPE` | 0 (off) | Two cards only (`G9_TSPLIT`): prompts of at least this many tokens are read as a pipeline, the first card running the lower half of the layers of each piece while the second runs the upper half of the piece before. Faster for long prompts, and the result is the same. Each card then also holds the other card's half of its layers, about 4.8 GB more on each for the UD-Q4_K_XL file, loaded at the first long prompt. Without that room the server says so and reads prompts as before |
@@ -81,4 +81,4 @@ Pass these with `-e` in Docker.
 
 `--dflash-n-max N` in `ARGS` sets the most DFlash-2 drafts a cycle, from 1 to 15.
 
-Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the Glimmer engine and tensor split (#60), DFlash-2 (#61), ATEM chat (#62), CPU vision support (#63), accuracy tests (#89), checkpoints and chat resume (#90), images on the GPU (#91), and tool call and lookup fixes (#98, #99). Thanks to [@randomdreft](https://github.com/randomdreft) for the faster kernel (#100), adaptive drafts (#101), several chats at once (#102) and the two-card prompt pipeline (#103).
+Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the Glimmer engine and tensor split (#60), DFlash-2 (#61), ATEM chat (#62), CPU vision support (#63), accuracy tests (#89), checkpoints and chat resume (#90), images on the GPU (#91, #106), and tool call and lookup fixes (#98, #99). Thanks to [@randomdreft](https://github.com/randomdreft) for the faster kernel (#100), adaptive drafts (#101), several chats at once (#102) and the two-card prompt pipeline (#103).

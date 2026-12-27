@@ -70,12 +70,12 @@ def features(quant, extra=()):
             Arm("off", dict(G9_FAST=0), ("/k_q4_gu</", "/k_q4_down</"), ("k_q4_r11_", "k_q4_r9_", "k_q4_r8_", "k_q4_r19_", "k_q4_r20_", *plain)),
             Arm("on", {}, fast, plain, log=FAST),
             Arm("on-unpacked", dict(G9_R11_PACK=0), ("k_q4_r9_gu", "k_q4_down_tile"), ("k_q4_r11_", *plain), log=FAST)], True),
-        "penalty": Feature(64, "G9_PEN_MTP", dict(G9_FAST=0, G9_R6_HC=0), [Arm("unset", {}, mtp=False)] + [
+        "penalty": Feature(64, "G9_PEN_MTP", dict(G9_FAST=0, G9_R6_HC=0), [Arm("unset", {}, mtp=True)] + [
             Arm(m + d, dict(G9_PEN_MTP=m, G9_PEN_DRAFT=d), mtp=m == "1") for m in "01" for d in "01"])}
     packed = quant == "q4m"         # only Q4_K_M has layers R11 can pack (gate/up Q4_K or Q5_K, down Q5_K or Q6_K)
     down = "k_q4_r25_down" if "r25" in extra or fast_env().get("G9_R25_ASM") == "1" else "k_q4_r11_down"
     f["quant"] = Feature(None, FAST, dict(G9_FAST=0), [
-        Arm("off", {}, (), (*("k_q4_r%d_" % n for n in (8, 9, 11, 19, 20, 25, 27)), *plain)),
+        Arm("off", dict(G9_PEN_MTP=0), (), (*("k_q4_r%d_" % n for n in (8, 9, 11, 19, 20, 25, 27)), *plain)),
         Arm("on", {**fast_env(), **{k: v for x in extra for k, v in (dict(G9_PEN_MTP=1, G9_PEN_DRAFT=1) if x == "penalty" else f[x].arms[1].env).items()}},
             fast[2:] + (("k_q4_r11_gu", down) if packed else ()), plain if packed else (*plain, "k_q4_r11_", "k_q4_r25_down"))])
     # everything together, on top of the defaults. No pins: setting G9_MOE_FUSE or G9_MOE_MMQ would switch the defaults off
@@ -83,7 +83,7 @@ def features(quant, extra=()):
     env = {**{k: v for x in stack for k, v in x.env.items()}, "G9_PEN_MTP": 1, "G9_PEN_DRAFT": 1}
     must = tuple(dict.fromkeys(m for m in fast + tuple(m for x in stack for m in x.must) if m != "k_q4_r11_down"))     # R25 takes over that kernel
     f["combined"] = Feature("all", ("k_q4_r27_hc", "k_q4_r25_down", "k_q6x_router", FAST, "G9_PEN_MTP"), {}, [
-        Arm("off", {}, fast, ("k_q4_r27_hc", "k_q4_r25_down", "k_q6x_", *plain), log=FAST),
+        Arm("off", dict(G9_PEN_MTP=0), fast, ("k_q4_r27_hc", "k_q4_r25_down", "k_q6x_", *plain), log=FAST),
         Arm("on", env, must, tuple(dict.fromkeys(plain + tuple(m for x in stack for m in x.must_not))),
             tuple(e for x in stack for e in x.equal), {k: v for x in stack for k, v in x.widths.items()}, True, FAST)], True)
     return f
