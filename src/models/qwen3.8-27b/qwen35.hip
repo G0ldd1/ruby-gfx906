@@ -1266,6 +1266,90 @@ __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict
     for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[r];
 }
 
+// G9_GDN_SCAN2 (default 1): k_gdn_pf_scan_c<128, 256, 8, true> (prefill) with fewer instructions a token step. The same
+// lanes, values, products and sums in the same order, so the same bits (isolated, 2048 tokens: 2.87 -> 2.33 ms):
+//  - exp(g) once per token when the chunk is staged (lg[t][0] holds expf(g)), not by all 256 threads every step
+//  - k and q staged lane-major (lane lc's 8 values side by side: 2 ds_read_b128 each where there were 4 ds_read2_b32)
+//  - row16_sum's adds with the DPP read folded into the add (v_add_f32_dpp, no v_mov_b32_dpp before it)
+//  - a whole chunk's 8 steps unrolled (the state no longer moves between registers after every step)
+static __device__ __forceinline__ float row16_sum_f(float v) {
+    v = v + __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x128, 0xF, 0xF, true));
+    v = v + __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x124, 0xF, 0xF, true));
+    v = v + __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x122, 0xF, 0xF, true));
+    v = v + __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x121, 0xF, 0xF, true));
+    return v;
+}
+template <int SV, int TB, int TC>
+__global__ void __launch_bounds__(TB) k_gdn_pf_scan_c2(int nt, float * __restrict__ S, const float * __restrict__ qs,
+        const float * __restrict__ ks, const float * __restrict__ vs, const float * __restrict__ gs, float * __restrict__ so,
+        int Hk, int H, float scale) {
+    constexpr int LPC = 16, RPL = SV / LPC, CPP = TB / LPC, NKQ = TC * SV / TB;
+    static_assert(TC * SV % TB == 0 && TC * CPP <= TB && 2 * TC <= TB && RPL == 8, "scan_c2 staging");
+    __shared__ __attribute__((aligned(16))) float lk[TC][SV], lq[TC][SV];
+    __shared__ float lv[TC][CPP], lg[TC][2];
+    const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, lc = t % LPC, cb = blockIdx.y * CPP, col = cb + t / LPC;
+    float m[RPL];
+    {
+        const float * row = S + ((int64_t) h * SV + col) * SV;
+#pragma unroll
+        for (int r = 0; r < RPL; ++r) m[r] = row[r * LPC + lc];
+    }
+    float rk[NKQ], rq[NKQ], rv = 0.0f, rg = 0.0f;
+    auto fetch = [&](int c0) {
+#pragma unroll
+        for (int u = 0; u < NKQ; ++u) {
+            const int i = t + TB * u, tk = c0 + i / SV;
+            const int64_t o = ((int64_t) tk * Hk + hk) * SV + i % SV;
+            rk[u] = tk < nt ? ks[o] : 0.0f;
+            rq[u] = tk < nt ? qs[o] : 0.0f;
+        }
+        if (t < TC * CPP) { const int tk = c0 + t / CPP; rv = tk < nt ? vs[((int64_t) tk * H + h) * SV + cb + t % CPP] : 0.0f; }
+        if (t < 2 * TC) { const int tk = c0 + t / 2; rg = tk < nt ? gs[((int64_t) tk * H + h) * 2 + t % 2] : 0.0f; }
+    };
+    fetch(0);
+    float * sop = so + (int64_t) h * SV + col;
+    const int64_t sostep = (int64_t) H * SV;
+    for (int c0 = 0; c0 < nt; c0 += TC) {
+        __syncthreads();   // the previous chunk's LDS reads are done
+#pragma unroll
+        for (int u = 0; u < NKQ; ++u) {
+            const int i = t + TB * u, e = i % SV, p = (e % LPC) * RPL + e / LPC;   // element r LPC + lc goes to lc RPL + r
+            lk[i / SV][p] = rk[u]; lq[i / SV][p] = rq[u];
+        }
+        if (t < TC * CPP) lv[t / CPP][t % CPP] = rv;
+        if (t < 2 * TC) lg[t / 2][t % 2] = t % 2 ? rg : expf(rg);
+        __syncthreads();
+        if (c0 + TC < nt) fetch(c0 + TC);
+        auto step = [&](const int tt) {
+            float k[RPL], q[RPL];
+            const float4 k0 = *(const float4 *) &lk[tt][lc * RPL], k1 = *(const float4 *) &lk[tt][lc * RPL + 4];
+            const float4 q0 = *(const float4 *) &lq[tt][lc * RPL], q1 = *(const float4 *) &lq[tt][lc * RPL + 4];
+            k[0] = k0.x; k[1] = k0.y; k[2] = k0.z; k[3] = k0.w; k[4] = k1.x; k[5] = k1.y; k[6] = k1.z; k[7] = k1.w;
+            q[0] = q0.x; q[1] = q0.y; q[2] = q0.z; q[3] = q0.w; q[4] = q1.x; q[5] = q1.y; q[6] = q1.z; q[7] = q1.w;
+            const float v = lv[tt][t / LPC], eg = lg[tt][0], be = lg[tt][1];
+            float kv = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) kv += m[r] * k[r];
+            kv = row16_sum_f(kv);
+            const float delta = (v - eg * kv) * be;
+            float at = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) { m[r] = eg * m[r] + k[r] * delta; at += m[r] * q[r]; }
+            at = row16_sum_f(at);
+            if (lc == 0) sop[(int64_t) (c0 + tt) * sostep] = at * scale;
+        };
+        const int n = min(TC, nt - c0);
+        if (n == TC) {
+#pragma unroll
+            for (int tt = 0; tt < TC; ++tt) step(tt);
+        } else
+            for (int tt = 0; tt < n; ++tt) step(tt);
+    }
+    float * row = S + ((int64_t) h * SV + col) * SV;
+#pragma unroll
+    for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[r];
+}
+
 // post: step 5 of k_gdn_head_n (gated rms norm + q8_1) for block (h, tk); SV threads
 template <int SV, bool Fixed = false>
 __global__ void __launch_bounds__(SV) k_gdn_pf_post(const float * __restrict__ so, const float * __restrict__ z,
@@ -4251,6 +4335,7 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
         const float isq = 1.0f / sqrtf((float) SV);
         static const bool dpp = !getenv("G9_GDN_DPP") || atoi(getenv("G9_GDN_DPP")) != 0;   // 0: __shfl_xor sums
         static const bool sopt = !getenv("G9_GDN_SOPT") || atoi(getenv("G9_GDN_SOPT")) != 0;   // 0: scan_c with k / q in token order in LDS
+        static const bool scan2 = !getenv("G9_GDN_SCAN2") || atoi(getenv("G9_GDN_SCAN2")) != 0;   // k_gdn_pf_scan_c2: same bits, fewer instructions
         float * S0 = ssm_[il].as<float>();
         // capture_state inside this chunk: the scan in two launches, the state copied out in between (the scan reads and writes S
         // as floats and takes the tokens one by one, so the split changes no bit)
@@ -4262,6 +4347,7 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
             qs += (size_t) cut * KD; ks += (size_t) cut * KD; vs += (size_t) cut * HS; gs += (size_t) cut * H * 2; so += (size_t) cut * HS;
         }
         if (stb == 512) k_gdn_pf_scan_c<128, 512, 16, true><<<dim3(H, 4), 512, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
+        else if (stb == 256 && dpp && scan2) k_gdn_pf_scan_c2<128, 256, 8><<<dim3(H, 8), 256, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
         else if (stb == 256 && dpp && sopt) k_gdn_pf_scan_c<128, 256, 8, true, false, 0, true><<<dim3(H, 8), 256, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
         else if (stb == 256 && dpp) k_gdn_pf_scan_c<128, 256, 8, true><<<dim3(H, 8), 256, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
         else if (stb == 256) k_gdn_pf_scan_c<128, 256, 8, false><<<dim3(H, 8), 256, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
