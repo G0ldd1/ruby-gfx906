@@ -4,6 +4,8 @@
     "each GPU tier (1x16, 1x32, 2x16, 2x32 GB cards). Sizes and sha256 are Hugging Face's LFS metadata at the pinned",
     "revision. vram: what Ruby's fit check reported loading the quant (weights_gb, buffers_gb) and its KV cache in KiB",
     "a token with MTP on and an f16 cache (kv_kib); the router plans with these. Tiers are tried biggest first.",
+    "speed: Ruby 2.2.2 on one MI50 32 GB at 150 W, as in the README; - where there is no such figure.",
+    "images: for a model whose projector ruby pull does not fetch, where it is.",
     "host_ram_gb: system RAM the model needs besides the GPU (Qwen4's per-layer embeddings).",
     "type: chat, or embed / rerank (g9-server --embed / --rerank: /v1/embeddings, /v1/rerank). Their vram numbers are estimates from the file size."
   ],
@@ -25,31 +27,31 @@
                    "size": 915170816, "sha256": "da9dd83a653cb3cc92aa60e8dee2feacc6ac3ea6204912f5480c2b093f8ae265",
                    "why": "Qwen's 2026-12-07 MTP update (Qwen/Qwen4-35B-A3B@e45bb95, blk.40, Q8_0); g9-server loads it from the model's folder (--mtp auto: depth 3, gap 4)"},
       "quants": {
-        "UD-IQ2_M": {"speed": "80.7 tok/s, 111.2 with MTP", "vram": {"weights_gb": 15.1, "buffers_gb": 2.4, "kv_kib": 26},
+        "UD-IQ2_M": {"speed": "79.2 tok/s, 162 with MTP", "vram": {"weights_gb": 15.1, "buffers_gb": 2.4, "kv_kib": 26},
           "files": [
             {"path": "UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf", "size": 15092736096, "sha256": "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38"},
             {"path": "UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf", "size": 11520258240, "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4", "host": true}]},
-        "UD-IQ3_XXS": {"speed": "104.4 tok/s, 133.3 with MTP", "vram": {"weights_gb": 17.0, "buffers_gb": 2.4, "kv_kib": 26},
+        "UD-IQ3_XXS": {"speed": "104 tok/s, 197 with MTP", "vram": {"weights_gb": 17.0, "buffers_gb": 2.4, "kv_kib": 26},
           "files": [
             {"path": "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", "size": 17214963808, "sha256": "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"},
             {"path": "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf", "size": 11520258240, "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4", "host": true}]},
-        "UD-Q3_K_XL": {"speed": "99.9 tok/s, 138.1 with MTP", "vram": {"weights_gb": 19.1, "buffers_gb": 2.4, "kv_kib": 26},
+        "UD-Q3_K_XL": {"speed": "106 tok/s, 203 with MTP", "vram": {"weights_gb": 19.1, "buffers_gb": 2.4, "kv_kib": 26},
           "files": [
             {"path": "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf", "size": 19360743520, "sha256": "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967"},
             {"path": "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf", "size": 11520258240, "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4", "host": true}]},
-        "UD-IQ4_XS": {"speed": "87.7 tok/s, 122.6 with MTP", "vram": {"weights_gb": 20.2, "buffers_gb": 2.4, "kv_kib": 26},
+        "UD-IQ4_XS": {"speed": "85.7 tok/s, 165 with MTP", "vram": {"weights_gb": 20.2, "buffers_gb": 2.4, "kv_kib": 26},
           "files": [
             {"path": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "size": 20516282464, "sha256": "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"},
             {"path": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", "size": 11520258240, "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4", "host": true}]},
-        "UD-Q4_K_M": {"speed": "121.3 tok/s, 152.5 with MTP", "vram": {"weights_gb": 23.4, "buffers_gb": 2.4, "kv_kib": 26},
+        "UD-Q4_K_M": {"speed": "119 tok/s, 215 with MTP", "vram": {"weights_gb": 23.4, "buffers_gb": 2.4, "kv_kib": 26},
           "files": [
             {"path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "size": 23664328800, "sha256": "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"},
             {"path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", "size": 11520258240, "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4", "host": true}]},
-        "UD-Q4_K_XL": {"speed": "127.2 tok/s, 160.9 with MTP (the headline quant)", "vram": {"weights_gb": 24.5, "buffers_gb": 2.4, "kv_kib": 26},
+        "UD-Q4_K_XL": {"speed": "139 tok/s, 257 with MTP", "vram": {"weights_gb": 24.5, "buffers_gb": 2.4, "kv_kib": 26},
           "files": [
             {"path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "size": 24719106144, "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"},
             {"path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", "size": 11520258240, "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4", "host": true}]},
-        "UD-Q5_K_XL": {"speed": "109.9 tok/s, 132.7 with MTP", "vram": {"weights_gb": 27.4, "buffers_gb": 2.4, "kv_kib": 26}, "host_ram_gb": 16,
+        "UD-Q5_K_XL": {"speed": "119 tok/s, 208 with MTP", "vram": {"weights_gb": 27.4, "buffers_gb": 2.4, "kv_kib": 26}, "host_ram_gb": 16,
           "files": [
             {"path": "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf", "size": 27838636640, "sha256": "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a"},
             {"path": "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf", "size": 15360344256, "sha256": "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e", "host": true}]}
@@ -72,14 +74,14 @@
       "repo": "unsloth/Qwen3.8-27B-GGUF",
       "revision": "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",
       "arch": "qwen",
-      "slots_max": 4,
-      "notes": "Text and images, MTP in the file; up to 4 requests decoded together (SLOTS).",
+      "slots_max": 8,
+      "notes": "Text and images, MTP in the file; up to 8 requests at once (SLOTS), 4 on a tensor split.",
       "mmproj": {"path": "mmproj-BF16.gguf", "name": "mmproj-Qwen3.8-27B-BF16.gguf", "size": 931146432,
                  "sha256": "83ee4f4f205fa514161778c41df1ea14144faa0f713510893b63c2395f5c2d53"},
       "quants": {
-        "UD-IQ3_XXS": {"speed": "38.9 tok/s, 57.6 with MTP (the headline)", "vram": {"weights_gb": 11.9, "buffers_gb": 3.8, "kv_kib": 68},
+        "UD-IQ3_XXS": {"speed": "36.7 tok/s, 58.8 with MTP", "vram": {"weights_gb": 11.9, "buffers_gb": 3.8, "kv_kib": 68},
           "files": [{"path": "Qwen3.8-27B-UD-IQ3_XXS.gguf", "size": 10934860704, "sha256": "c0b7c3038681ed2e3040456c1dd45f9858b6c2290bed172c70388a94874f3eee"}]},
-        "UD-Q4_K_M": {"speed": "35.5 tok/s, 45.0 with MTP", "vram": {"weights_gb": 17.4, "buffers_gb": 3.8, "kv_kib": 68},
+        "UD-Q4_K_M": {"speed": "-", "vram": {"weights_gb": 17.4, "buffers_gb": 3.8, "kv_kib": 68},
           "files": [{"path": "Qwen3.8-27B-UD-Q4_K_M.gguf", "size": 16564259744, "sha256": "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529"}]}
       },
       "tiers": {
@@ -102,11 +104,12 @@
       "arch": "inkling",
       "slots_max": 8,
       "mtp": 0,
-      "notes": "Text only in Ruby for now; no MTP head; one request at a time.",
+      "images": "mmproj-BF16.gguf from the same page (ruby pull does not fetch it), runs on the CPU",
+      "notes": "Text and still images; no MTP head; up to 8 requests at once (SLOTS).",
       "quants": {
-        "UD-Q4_K_XL": {"speed": "84.1 tok/s (the headline)", "vram": {"weights_gb": 17.2, "buffers_gb": 4.1, "kv_kib": 32},
+        "UD-Q4_K_XL": {"speed": "92.4 tok/s", "vram": {"weights_gb": 17.2, "buffers_gb": 4.1, "kv_kib": 32},
           "files": [{"path": "Inkling-2-Mini-UD-Q4_K_XL.gguf", "size": 17629760736, "sha256": "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3"}]},
-        "GSQ-RCO-IQ3_S": {"speed": "78.1 tok/s", "repo": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF", "revision": "f0da1097633dd7c2f5733e4077cff861be122245",
+        "GSQ-RCO-IQ3_S": {"speed": "80.5 tok/s", "repo": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF", "revision": "f0da1097633dd7c2f5733e4077cff861be122245",
           "vram": {"weights_gb": 11.2, "buffers_gb": 4.1, "kv_kib": 32},
           "files": [{"path": "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf", "size": 11425259648, "sha256": "8a3515374c3cd9b65a1677b17e805bb1e32df8e98756e5f0d2fe1837d62aa4cb"}]}
       },

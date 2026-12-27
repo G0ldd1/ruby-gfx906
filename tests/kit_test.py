@@ -469,7 +469,7 @@ class Configure(Case):
         rc, out = self.plan("dense.gguf", "16", "--ctx", "200000")
         self.assertEqual(rc, 1)
         self.assertRegex(out, r"--ctx 200000 does not fit: the most here is \d+")
-        self.assertEqual(self.plan("dense.gguf", "32", "--slots", "5")[0], 1)
+        self.assertEqual(self.plan("dense.gguf", "32", "--slots", "8")[0], 0)     # one card or a layer split takes 8
 
     def test_the_router_plans_with_the_same_fit(self):
         """a saved entry fits by ruby serve's own sum, and one step more of context does not when the card was full."""

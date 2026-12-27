@@ -39,6 +39,9 @@ The image encoder runs on the CPU by default. `-e G9_VISION_GPU=1` runs it on th
 images go through the CPU as before. With a little less room, the encoder is copied to the card layer by layer for each image. An image that was sent before
 isn't encoded again.
 
+The CPU is slow at this. On my server one 448x448 picture took about 50 seconds, and a small test picture took 105 to 130 seconds. Sending the same
+picture again is immediate, because it comes from the cache.
+
 ## Going back in a chat
 
 Ruby keeps checkpoints of a chat in system RAM, up to 4 GB for all slots (`G9_CKPT_HOST_MB`). When you edit or regenerate an earlier message, it goes on from the last checkpoint

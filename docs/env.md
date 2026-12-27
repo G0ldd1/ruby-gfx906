@@ -124,9 +124,9 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_HC_FN` | 3 | Qwen4 draft checks of 2 up to this many columns: the hyper-connection mixer in one launch that reads each weight once (same numbers). `0`: off (norm, down and up launches). Above 3 columns the launches are faster. | A/B only. | default |
 | `G9_QSA_QG` | `64` | Qwen4 QSA prefill: query tokens scored and selected per group. | Tuning prefill memory. | debug |
 | `G9_QSA_RD` | `512` (`0` on `q8_0` and `tq4`) | Qwen4 prompts past 2K tokens: queries a launch of the attention kernels that keep no partial results (same numbers on f16). `0`: the older pair of kernels. | Comparing the two. | debug |
-| `G9_QSA_RD_Q8` | 0 | `1`: the same kernels on a `q8_0` or `tq4` KV cache. | A/B. | experimental |
-| `G9_QSA_Q8_DOT4` | 0 | With `G9_QSA_RD_Q8`: `1` also stores the queries in 8 bits and uses the int8 dot product. The numbers differ slightly. | A/B. | experimental |
-| `G9_ATTN_PF_Q8` | 0 | Prompts of up to 4,096 tokens on a `q8_0` or `tq4` KV cache: `1` unpacks the keys and values to fp16 and runs the f16 attention on them (about 2 MB on Qwen4). `0`: one launch a token. | A/B. | experimental |
+| `G9_QSA_RD_Q8` | 0 | `1`: the same kernels on a `q8_0` or `tq4` KV cache. It passed my quality check on both. | A/B. | experimental |
+| `G9_QSA_Q8_DOT4` | 0 | With `G9_QSA_RD_Q8`: `1` also stores the queries in 8 bits and uses the int8 dot product. This changes the numbers. My first quality check of this and `G9_ATTN_PF_Q8`, on 4K tokens, went over my limits: against the same KV type without them, KLD rose by 0.0002 and the first choice matched 0.2 to 0.8 points less often. | A/B. | experimental |
+| `G9_ATTN_PF_Q8` | 0 | Prompts of up to 4,096 tokens on a `q8_0` or `tq4` KV cache: `1` unpacks the keys and values to fp16 and runs the f16 attention on them (about 2 MB on Qwen4). This changes the numbers, and the first quality check went over my limits (see `G9_QSA_Q8_DOT4`). `0`: one launch a token. | A/B. | experimental |
 | `G9_ATTN2_Q4` | 0 | Qwen4 with a `q8_0` KV cache, one token at a time in short contexts: `1` uses the int8 attention kernel of Qwen3.8-27B. | A/B. | experimental |
 | `G9_QSA_SC` | `1` | Qwen4 prompts past 2K: the indexer scores without LDS (same bits). `0`: the kernel decoding uses. With host KV, against `0`: 1 % faster at 43K tokens, 2 to 3 % at 77K and 117K. | Comparing the two. | debug |
 

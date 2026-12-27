@@ -680,7 +680,7 @@ def print_plan(p, mdir, reg):
     print("Model: %s %s (picked for %s GB cards; this machine: %s)" % (
         p["title"], p["quant"], p["tier"].replace("x", " x "), p["machine_tier"].replace("x", " x ")))
     print("  why: " + p["why"])
-    print("  speed on one MI50 32 GB: " + p["qd"].get("speed", "?"))
+    print("  speed on one MI50 32 GB (Ruby 2.2.2, 150 W): " + {"-": "not measured"}.get(p["qd"].get("speed", "-"), p["qd"].get("speed")))
     if p["type"] != "chat":
         print("  type: %s model (g9-server --%s; /v1/%s)" % (KIND[p["type"]], p["type"], "embeddings" if p["type"] == "embed" else "rerank"))
         print("  layout: one card (card %d); small, so ruby serve keeps it beside a chat model" % p["cards"][0])

@@ -77,8 +77,8 @@ qwen3.8-27b      Qwen3.8-27B            chat    UD-IQ3_XXS to UD-Q4_K_M (2) buil
 ```
 
 Models that run from a local file only, such as [Muse Glimmer](muse-glimmer.md), [Qwen3.5](../models/qwen3.5/README.md),
-[Flint](../models/flint/README.md) and [Clef-2](../models/clef-2/README.md), aren't in this list. For current speeds, use the
-[README](../README.md#models): the ones here can be older.
+[Flint](../models/flint/README.md) and [Clef-2](../models/clef-2/README.md), aren't in this list. The speeds are the 2.2.2
+ones from the [README](../README.md#models). A `-` means I have no such figure for that file.
 
 ## inspect
 
