@@ -760,7 +760,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         detail = {"message": str(error), "code": error.status, "ruby_code": error.code,
                   "request_id": request_id, "remedy": error.remedy}
         if gemini:
-            detail["status"] = {400: "INVALID_ARGUMENT", 401: "UNAUTHENTICATED", 404: "NOT_FOUND",
+            detail["status"] = {400: "INVALID_ARGUMENT", 413: "INVALID_ARGUMENT", 401: "UNAUTHENTICATED", 404: "NOT_FOUND",
                                 429: "RESOURCE_EXHAUSTED", 501: "UNIMPLEMENTED"}.get(error.status, "UNAVAILABLE")
         else:
             detail["type"] = {400: "invalid_request_error", 401: "authentication_error", 404: "not_found_error",
@@ -1009,7 +1009,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         strict = ruby_ops.strict_requested(j)
         if fim:
             self.path = "/v1/completions"
-        self.proxy(n, body, native_fim=u.path == "/infill", strict=strict)
+        if strict or u.path == "/infill":
+            self.proxy(n, body, native_fim=u.path == "/infill", strict=strict)
+        else:
+            self.proxy(n, body)
 
     # ---------------------------------------------------------------------------------------------------- proxy
 
