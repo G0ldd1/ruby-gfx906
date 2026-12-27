@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -809,6 +810,16 @@ class Command(Case):
             line = re.search(r"^\s*(pull\|\S+)\) exec python3", f.read(), re.M)[1].split("|")
         from ruby_kit import COMMANDS
         self.assertEqual(sorted(line), sorted(["pull", "list", "add", "remove", "serve", *COMMANDS]))
+
+
+
+class Engines(unittest.TestCase):
+    SHIPPED = []   # engines written for one model that this release has: none, only the place to plug one in (docs/engine-slot.md)
+
+    def test_only_the_named_engines_ship(self):
+        root = Path(__file__).resolve().parents[1] / "engines"
+        self.assertEqual(sorted(p.name for p in root.iterdir() if p.is_dir()), self.SHIPPED)
+        self.assertTrue((root.parent / "src/engine/engine.h").is_file())
 
 
 if __name__ == "__main__":

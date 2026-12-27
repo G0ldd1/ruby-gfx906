@@ -217,7 +217,7 @@ public:
     void pipe_far(int g, const int * slots, int S, const int32_t * toks, int C);
     void pipe_home(int g);
     void pipe_drop();                      // after an error: waits for both cards and forgets the passes
-    void drop_n() { last_n_ = 0; px_pend_ = px_rdy_ = false; }         // after an error between forward_n and commit: forget the forward_n
+    void drop_n();                                                     // after an error between forward_n and commit: forget the forward_n, on both cards
     const float * prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits = nullptr);
     // an image: n = nx * ny embedding rows (host, n_embd floats each, row-major over the grid) at KV rows n_past ..
     // n_past + n - 1, M-RoPE positions (p, p + row, p + col, 0) with p = n_past + pos_off; then pos_off += max(nx, ny)

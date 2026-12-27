@@ -10,6 +10,7 @@
 #include "flint_spec.h"
 #include "glimmer.h"
 #include "glimmer_chat.h"
+#include "g9-accept.h"
 #include "../src/models/muse-glimmer/dflash2.h"
 #include <sys/stat.h>
 #include "text.h"
@@ -347,8 +348,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                 defer_tap = (dft != nullptr);
                 m.forward_n(in.data(), 1 + nd);
                 m.argmax_rows(1 + nd, ids.data());
-                int a = 0;
-                while (a < nd && ids[a] == in[1 + a]) ++a;   // drafts 0 .. a - 1 verified
+                const int a = greedy_accepted(ids.data(), in.data(), nd, is_end);   // drafts 0 .. a - 1 verified
                 m.commit(1 + a);
                 defer_tap = false;
                 if (dft) dft->ingest(dctx, m.tap_buffer(), 1 + a, m.tap_pos0());

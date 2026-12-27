@@ -154,6 +154,8 @@ int main(int argc, char ** argv) {
             {1920, 1080, 1024, 28, 1176, 672},   // 42x24 = 1008 <= 1024
             {100, 3000, 1024, 28, 112, 3024},    // 4x108 = 432 tokens: the aspect ratio picks the rounding
             {640, 480, 256, 56, 672, 504},       // video frame: 12x9, exact 4:3
+            {57344, 14, 1024, 28, 28672, 28},    // a strip: no grid of its shape fits, and the cap still holds
+            {14, 57344, 1024, 28, 28, 28672},
         };
         for (const Case & c : cases) {
             int ow, oh;

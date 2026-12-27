@@ -31,7 +31,7 @@ SHA = {   # the files the tests are written for
 HEAD_LOG = "qwen35: MTP head: "
 OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 ROW = struct.Struct("<184sQII24I")
-BAD_LOG = re.compile(r"hipError|HSA_STATUS_ERROR|Segmentation fault|terminate called|a GPU kernel waited longer than|out of (?:GPU )?memory", re.I)
+BAD_LOG = re.compile(r"hipError|HSA_STATUS_ERROR|Segmentation fault|terminate called|a GPU kernel waited longer than|(?:waited|waits in a feed-forward kernel took) 30 s|out of (?:GPU )?memory", re.I)
 
 
 class Stall(Exception):

@@ -46,6 +46,15 @@ else
       fi
     else res S.qwen4.row-abort.start FAIL "row-split forward_n server did not come up"; fi
     srv_stop qwen4-S-row-abort
+    # the same on the default prompt route, 20 times: the test above reads with forward_n only
+    if srv_start qwen4-S-row-abort-pf "$(dirname "$M")" "$(basename "$M")" $env G9_RSPLIT=0,1 \
+      CTX=131072 SLOTS=4 MTP=2 KV=q8_0 ALIAS=qwen4-35b-a3b; then
+      n=0
+      for i in $(seq 20); do python3 -I "$T/row_abort.py" "$PORT" --same >> "$OUT/S-row-abort-pf.txt" 2>&1 || break; n=$i; done
+      if [ "$n" = 20 ]; then res S.qwen4.row-abort-pf PASS "20 of 20: slot released, same replies before and after (S-row-abort-pf.txt)"
+      else res S.qwen4.row-abort-pf FAIL "round $((n + 1)) of 20 failed (S-row-abort-pf.txt)"; fi
+    else res S.qwen4.row-abort-pf.start FAIL "row-split server did not come up"; fi
+    srv_stop qwen4-S-row-abort-pf
     gpu_clean "after qwen4 S row abort" || true
   fi
 fi

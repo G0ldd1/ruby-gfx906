@@ -49,6 +49,17 @@ def check(port):
             call(route, prompt([{"type": "text", "text": "Describe this image."},
                                 {"type": "image_url", "image_url": {"url": url}}], False), timeout=120)
     check_kept_prefix = "--forward-n" in sys.argv
+    # --same: short, middle and long questions answered before the client leaves must get the same replies after it, greedy
+    asks = [("Say OK.", 4), ("Name three colours and say why you like each.", 48), ("word " * 700 + "\nWhat was that? Answer in one sentence.", 48)]
+
+    def answers():
+        got = []
+        for text, n in asks:
+            call(route, prompt("Unrelated " + str(len(got)) + ": say no.", False), timeout=60)
+            reply = call(route, {**prompt(text, False), "temperature": 0, "max_tokens": n}, timeout=90)
+            got.append((reply["choices"][0]["message"], reply["usage"]["completion_tokens"]))
+        return got
+    before = answers() if "--same" in sys.argv else None
     prefix = "Reply with only OK.\n\n"
     para = "long text used to occupy context and test GPU release after client abort"
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
@@ -86,6 +97,12 @@ def check(port):
     result = call(route, prompt("Say OK.", False), timeout=50)
     if not result.get("choices") or result["usage"]["completion_tokens"] <= 0:
         raise RuntimeError("No follow-up generation")
+    if before is not None:
+        after = answers()
+        for (text, _), x, y in zip(asks, before, after):
+            if x != y:
+                raise RuntimeError(f"Reply changed after the client left ({len(text)} characters): {x} then {y}")
+        print("PASS same replies before and after", flush=True)
     print("PASS follow-up generated tokens", flush=True)
 
 

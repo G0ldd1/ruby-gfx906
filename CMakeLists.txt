@@ -280,6 +280,12 @@ if (G9_GLIMMER_TESTS)
     target_link_libraries(test_turn PRIVATE Threads::Threads)
     set_target_properties(test_turn PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
+# CPU only, no model: greedy acceptance, the image cache and size check, the two-card wait message
+add_executable(g9-release-units EXCLUDE_FROM_ALL tests/release_units.cpp)
+target_include_directories(g9-release-units PRIVATE tools src/models/qwen3.8-27b)
+find_package(Threads REQUIRED)
+target_link_libraries(g9-release-units PRIVATE Threads::Threads)
+set_target_properties(g9-release-units PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 # CPU only, no model: the sampler with penalties on the top logits against the full row
 add_executable(g9-sampler-test EXCLUDE_FROM_ALL tools/g9-sampler-test.cpp src/text/text.cpp)
 target_link_libraries(g9-sampler-test PRIVATE llama-common)

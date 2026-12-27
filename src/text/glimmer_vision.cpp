@@ -1142,6 +1142,8 @@ void GlimmerVisionEncoder::grid_size(int img_w, int img_h, int patch_hw, int max
     if (best_nph < 0) {
         best_nph = std::max(1, (int) std::lround(i_nph));
         best_npw = std::max(1, (int) std::lround(i_npw));
+        // a strip thinner than half a patch: one row or column of patches, and still at most max_tokens
+        if ((long long) best_nph * best_npw > max_tokens) (best_npw > best_nph ? best_npw : best_nph) = std::max(1, max_tokens / std::min(best_nph, best_npw));
     }
     out_w = best_npw * patch_hw;
     out_h = best_nph * patch_hw;

@@ -3340,6 +3340,8 @@ private:
     std::thread th_;
 };
 
+#include "g9-accept.h"
+#include "g9-image-cache.h"
 #include "g9-server-glimmer.inc"   // Muse Glimmer 1.5: GlimmerEngine (DFlash-2 + lookup drafts), GlimmerImages (--mmproj)
 
 // GET /metrics (Prometheus text). llama.cpp's metric names where one exists, so dashboards made for llama-server
@@ -3789,7 +3791,7 @@ int main(int argc, char ** argv) {
     std::unique_ptr<Vision> vis;   // --mmproj: image input; encoding is serialised (one mtmd context)
     std::mutex vis_mu;
     const bool glim = arch == Arch::GLIMMER;
-    std::unique_ptr<GlimmerImages> gvis;   // Muse Glimmer --mmproj: its own CPU encoder (GlimmerVisionEncoder), not mtmd
+    std::unique_ptr<GlimmerImages> gvis;   // Muse Glimmer --mmproj: its own encoder (GlimmerVisionEncoder), not mtmd
     if (!mmproj.empty() && glim) {
         if (!GlimmerImages::is_glimmer(mmproj)) {
             fprintf(stderr, "g9-server: --mmproj %s: projector type \"%s\", not muse-glimmer-1.5\n", mmproj.c_str(),
@@ -4123,7 +4125,7 @@ int main(int argc, char ** argv) {
                 }
                 p.toks.swap(out);
                 g.enc_hits = hits;
-                fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (Muse Glimmer CPU encoder, %.0f ms encoding), %zu prompt tokens\n",
+                fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (Muse Glimmer encoder, %.0f ms encoding), %zu prompt tokens\n",
                         npatch, npatch == 1 ? "" : "s", hits, std::chrono::duration<double, std::milli>(clk::now() - te).count(), enc_ms, p.toks.size());
             }
             if (body.value("logprobs", false)) {

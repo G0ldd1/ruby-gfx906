@@ -720,7 +720,7 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     A.ids = msel_.as<int>(); A.wts = (float *) (A.ids + (size_t) mnb_ * K); A.sg = A.wts + (size_t) mnb_ * K;
     A.hq = (block_q8_1 *) mhq_.p; A.shq = (block_q8_1 *) q8b_.p; A.out = t_.as<float>();
     A.bar = rs_bar_.as<unsigned>(); A.card = r; A.two = 1;
-    A.mine = C.rb[r][r]; A.other = C.rb[r][r ^ 1]; A.fm = C.rf[r][r]; A.fo = C.rf[r][r ^ 1]; A.err = C.derr[r]; A.lim = C.limit[r];
+    A.mine = C.rb[r][r]; A.other = C.rb[r][r ^ 1]; A.fm = C.rf[r][r]; A.fo = C.rf[r][r ^ 1]; A.err = C.derr[r] + 1; A.lim = C.limit[r];
     A.scale = c.expert_weights_scale;
     static const bool tag = !getenv("G9_RS_TAG") || atoi(getenv("G9_RS_TAG"));   // both ranks run in this process: always the same form
     if (tag) A.two |= rs::RS_TAG;

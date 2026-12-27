@@ -2645,12 +2645,18 @@ struct DevScope {   // run allocations on card d (-1: the current card), then sw
 };
 }
 
+#include "ts_wait.h"
 #include "tsplit.inc"
 #include "../qwen4-35b-a3b/qwen4_rsplit.inc"
 #include "../qwen4-35b-a3b/rs_mtp.inc"
 #include "../qwen4-35b-a3b/rs_fold.inc"
 
 bool Qwen35::ts_fan() const { return ts_ && !ts_->inside; }
+
+void Qwen35::drop_n() {   // no launch: ts_run has waited for the other card's thread before an error comes out of it
+    last_n_ = 0; px_pend_ = px_rdy_ = false;
+    if (ts_fan() && ts_->peer) ts_->peer->drop_n();
+}
 
 template <class F> auto Qwen35::ts_run(F f) {
     TsGroup & g = *ts_;

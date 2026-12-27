@@ -668,7 +668,7 @@ public:
                 int32_t next;
                 if (greedy) {
                     m.argmax_rows(1 + nd, ids.data());
-                    while (a < nd && ids[a] == in[1 + a]) ++a;
+                    a = greedy_accepted(ids.data(), in.data(), nd, glimmer_end);
                     next = ids[a];
                     for (int j = 0; j < a; ++j) smp.accept(in[1 + j]);
                     smp.accept(next);
@@ -1032,7 +1032,7 @@ private:
             int a = 0;
             if (D.greedy) {
                 const int32_t * id = ids.data() + p.col0;
-                while (a < p.nd && id[a] == p.in[1 + a]) ++a;
+                a = greedy_accepted(id, p.in, p.nd, glimmer_end);
                 next[(size_t) i] = id[a];
                 for (int j = 0; j < a; ++j) smp.accept(p.in[1 + j]);
                 smp.accept(id[a]);
@@ -1332,11 +1332,8 @@ private:
 // with every turn). Encoding is serialised (each call already uses every OpenMP thread).
 struct GlimmerImages {
     std::unique_ptr<g9::GlimmerVisionEncoder> enc;
-    std::mutex mu;
-    struct Ent { std::shared_ptr<const std::vector<float>> rows; int n = 0; };
-    std::list<std::string> lru;
-    std::unordered_map<std::string, std::pair<Ent, std::list<std::string>::iterator>> cache;
-    size_t held = 0, cap = (size_t) (getenv("G9_GL_VCACHE_MB") ? std::max(0, atoi(getenv("G9_GL_VCACHE_MB"))) : 1024) << 20;
+    using Ent = ImageCache::Ent;
+    ImageCache cache{(size_t) (getenv("G9_GL_VCACHE_MB") ? std::max(0, atoi(getenv("G9_GL_VCACHE_MB"))) : 1024) << 20};
 
     explicit GlimmerImages(const std::string & path) {
         g9::GlimmerVisionEncoder::Options o;
@@ -1380,14 +1377,13 @@ struct GlimmerImages {
     // the rows of an image file (cached), its SHA-256; hit: from the cache
     Ent rows(const std::string & file, std::string & id, bool & hit, double & ms) {
         id = hash_sha256_hex(file.data(), file.size());
-        std::lock_guard<std::mutex> lk(mu);
-        if (auto it = cache.find(id); it != cache.end()) {
-            lru.splice(lru.begin(), lru, it->second.second);
-            hit = true;
-            return it->second.first;
-        }
-        hit = false;
+        return cache.get(id, hit, [&] { return encode(file, ms); });
+    }
+    Ent encode(const std::string & file, double & ms) {
         int w = 0, h = 0, ch = 0;
+        if (!stbi_info_from_memory((const unsigned char *) file.data(), (int) file.size(), &w, &h, &ch))
+            throw std::invalid_argument(std::string("cannot decode an image: ") + (stbi_failure_reason() ? stbi_failure_reason() : "unknown format"));
+        check_image_size(w, h);
         unsigned char * px = stbi_load_from_memory((const unsigned char *) file.data(), (int) file.size(), &w, &h, &ch, 3);
         if (!px) throw std::invalid_argument(std::string("cannot decode an image: ") + (stbi_failure_reason() ? stbi_failure_reason() : "unknown format"));
         const auto t0 = clk::now();
@@ -1399,18 +1395,6 @@ struct GlimmerImages {
         e.n = o.n_tokens;
         e.rows = std::make_shared<const std::vector<float>>(std::move(o.embd));
         fprintf(stderr, "g9-server: Muse Glimmer image %dx%d -> %dx%d px, %d rows (%dx%d), encoded in %.0f ms (%s)\n", w, h, o.in_w, o.in_h, o.n_tokens, o.nx, o.ny, ms, o.gpu ? "GPU" : "CPU");
-        const size_t b = e.rows->size() * 4;
-        if (cap > 0 && b <= cap) {
-            lru.push_front(id);
-            cache[id] = {e, lru.begin()};
-            held += b;
-            while (held > cap && !lru.empty()) {
-                auto it = cache.find(lru.back());
-                held -= it->second.first.rows->size() * 4;
-                cache.erase(it);
-                lru.pop_back();
-            }
-        }
         return e;
     }
 };
