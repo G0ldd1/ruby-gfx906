@@ -240,3 +240,22 @@ def plan(payload):
     elif not result["fits"]:
         warnings.append("Choose a smaller quant, fewer slots, a shorter context or a supported two-card layout.")
     return result
+
+
+def add(sub, common):
+    p = sub.add_parser("plan", help="estimate placement for a JSON request from standard input")
+    p.epilog = "Input and output use GiB. See docs/plan224.md for the contract."
+
+
+def run(args, rb):
+    import json
+    import sys
+
+    raw = sys.stdin.read(65537)
+    try:
+        payload = json.loads(raw) if len(raw) <= 65536 else None
+    except (ValueError, RecursionError):
+        payload = None
+    result = plan(payload)
+    print(json.dumps(result, indent=2, allow_nan=False))
+    return 0 if result["fits"] is not False else 1
