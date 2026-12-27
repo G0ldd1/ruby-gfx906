@@ -12,6 +12,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import ruby_router as rr
+import ruby_ops
 from ruby_kit import console, monitor, top
 from unittest.mock import Mock
 
@@ -45,6 +46,8 @@ def fixture():
             models_admin_enabled = True
             router = r
             def do_POST(self):
+                if self.path in ("/ruby/load", "/ruby/unload"):
+                    return super().do_POST()
                 if self.path != "/v1/chat/completions" or not self.authorized():
                     return self.error(403, "denied")
                 if not self.accept_body():
@@ -98,6 +101,40 @@ class TestConsole(unittest.TestCase):
         self.assertEqual(self.request("action", body={}, origin="http://other.invalid", admin=True)[0], 403)
         self.assertNotIn("ops", json.loads(self.request()[1]))
         self.assertEqual(self.request("../app.js")[0], 404)
+
+    def test_admin_switch(self):
+        overview = json.loads(self.request(admin=True)[1])
+        body = dict(action="switch", model="qwen4-35b", target="qwen3.8-27b",
+                    generation=overview["ops"]["generations"]["qwen4-35b"])
+        self.assertEqual(self.request("action", body=body)[0], 403)
+        status, data = self.request("action", body=body, admin=True)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(json.loads(data)["outcome"], "switched")
+        self.assertEqual(self.request("action", body=body, admin=True)[0], 409)
+
+    def test_legacy_actions_require_admin(self):
+        for verb in ("load", "unload"):
+            c = http.client.HTTPConnection(*self.srv.endpoint, timeout=4)
+            try:
+                c.request("POST", "/ruby/"+verb, json.dumps({"model":"qwen4-35b"}),
+                          {"Authorization":"Bearer fixture-user","Content-Type":"application/json"})
+                self.assertEqual(c.getresponse().status, 403)
+            finally:
+                c.close()
+
+    def test_stream(self):
+        req = ruby_ops.Request("id", "model", "gen", time.monotonic())
+        obs = ruby_ops.StreamTimings()
+        cond = threading.Condition()
+        obs.feed(b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\ndata: {"cho', req, cond)
+        self.assertIsNone(req.first_token_ms)
+        obs.feed(b'ices":[{"delta":{"content":"private"}}]}\r\n\r\n', req, cond)
+        self.assertIsNotNone(req.first_token_ms)
+        obs.feed(b'data: {"timings":{"predicted_n":3,"extra":"private"}}\n\n', req, cond)
+        self.assertEqual(req.timings, {"predicted_n":3})
+        self.assertNotIn("private", str(ruby_ops.request_row(req, time.monotonic())))
+        obs.feed(b'data: '+b'a'*70000, req, cond)
+        self.assertFalse(obs.partial)
 
     def test_play(self):
         self.assertEqual(self.request("play", body={"model":"qwen4-35b","stream":True})[0], 200)

@@ -25,6 +25,7 @@ busy models to free the cards, default 600), RUBY_REQUEST_TIMEOUT (s of silence 
 RUBY_LOG_DIR (backend logs, default /tmp/ruby-serve), RUBY_DEFAULT_MODEL.
 """
 from contextlib import closing
+import hmac
 import http.client
 import http.server
 import json
@@ -785,7 +786,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         k = a[7:] if a.startswith("Bearer ") else self.headers.get("x-api-key", "")
         if is_gemini(urllib.parse.urlsplit(self.path).path):    # the header Google's SDKs send, there only
             k = self.headers.get("x-goog-api-key", k)
-        import hmac
         return hmac.compare_digest(k.encode(), self.api_key.encode())
 
     def reject_body(self, status, msg, typ="invalid_request_error"):
@@ -973,6 +973,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.operational_error(ruby_ops.RequestError(
                     400, "invalid_fim", str(e), "Check the editor's FIM request fields."))
         if u.path in ("/ruby/load", "/ruby/unload"):
+            if self.models_admin_enabled or getattr(self, "console_enabled", False):
+                key = self.headers.get("X-Ruby-Model-Admin-Key", "")
+                if not self.models_admin_enabled or not hmac.compare_digest(key.encode(), self.models_admin_key.encode()):
+                    return self.error(403, "model administration requires a separate admin key", "permission_error")
             n = R.resolve(model)
             if not n:
                 return self.error(404, "no such model %r" % model)
@@ -1103,7 +1107,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     req.downstream = self.connection
                 headers(response)
                 chunks = ruby_ops.native_fim_stream(response) if native else iter(lambda: response.read1(65536), b"")
+                observe = None
+                if (R.ops.collect_timings and response.status == 200 and
+                        urllib.parse.urlsplit(self.path).path in ("/v1/chat/completions", "/chat/completions")):
+                    observe = ruby_ops.StreamTimings()
                 for chunk in chunks:
+                    if observe:
+                        observe.feed(chunk, req, R.cond)
                     if cancelled():
                         raise error_for_cancel()
                     self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
@@ -1182,7 +1192,8 @@ def serve(a):
     Handler.request_timeout = float(os.environ.get("RUBY_REQUEST_TIMEOUT", "3600"))
     srv = Server((a.host, a.port), Handler)
     console = None
-    if getattr(a, "console_port", 0):
+    Handler.console_enabled = bool(getattr(a, "console_port", 0))
+    if Handler.console_enabled:
         from ruby_kit.console import start
         console = start(R, srv, Handler, a.console_port)
         log("console listening at http://127.0.0.1:%d/" % console.server_port)

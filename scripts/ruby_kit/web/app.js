@@ -128,9 +128,9 @@ function requests(){
  (q.state==='queued'&&ops.queue_enabled&&!q.priority?btn('promote','Prioritise',q.id)+' ':'')+btn('cancel','Cancel',q.id)]);
  return panel('Current requests',rows.length?table(['ID','Model','State','Age','Queued','Action'],rows):empty('No requests in progress.'),
  '<small>'+fmt(ops.requests_total)+' total</small>')+panel('Recent requests',ops.recent.length?
- table(['Model','State','Queue','First byte','Prompt','Decode','Reused','Draft accepted'],ops.recent.slice(-24).reverse().map(q=>{
+ table(['Model','State','Queue','First byte','First token','Prompt','Decode','Reused','Draft accepted'],ops.recent.slice(-24).reverse().map(q=>{
   const t=q.timings||{},d=t.draft?.mtp||{};
-  return [esc(q.model),tag(q.state),fmt(q.queue_ms)+' ms',fmt(q.first_byte_ms)+' ms',fmt(t.prompt_ms)+' ms',fmt(t.predicted_ms)+' ms',fmt(t.cache_n),d.drafted?fmt(100*d.accepted/d.drafted,1)+'%':'—'];
+  return [esc(q.model),tag(q.state),fmt(q.queue_ms)+' ms',fmt(q.first_byte_ms)+' ms',fmt(q.first_token_ms)+' ms',fmt(t.prompt_ms)+' ms',fmt(t.predicted_ms)+' ms',fmt(t.cache_n),d.drafted?fmt(100*d.accepted/d.drafted,1)+'%':'—'];
  })):empty('Completed requests will appear here.'));
 }
 function performance(m){
@@ -264,7 +264,7 @@ function confirmOperation(action,id){
    const r=await api('action',payload);
    if(stamp!==session)return;
    if(r.outcome==='switched')selected=r.target;
-   notice(r.code? r.outcome+' · '+r.code.replaceAll('_',' '):'Request updated.');
+   notice(r.code? r.outcome+' · '+r.code.replaceAll('_',' '):r.outcome==='switched'?'Default model changed to '+r.target+'.':'Request updated.');
    await refresh(true);
  };
  $('dialog').showModal();

@@ -47,8 +47,19 @@ def run():
             p.click('[data-act=logout]')
             expect(p.locator('#login')).to_be_visible()
             assert p.evaluate("!localStorage.length && !sessionStorage.length")
+            src, dst = ("qwen4-35b", "qwen3.8-27b") if w>500 else ("qwen3.8-27b", "qwen4-35b")
+            p.fill('[name=key]', 'fixture-user')
+            p.fill('[name=admin]', 'fixture-admin')
+            p.click('#login button')
+            p.click('nav a[href="#Models"]')
+            p.click('[data-act=switch][data-id="'+src+'"]')
+            p.select_option('#confirm [name=target]', dst)
+            p.click('#confirm .primary')
+            expect(p.locator('#notice')).to_contain_text('Default model changed to '+dst)
+            assert srv.router.default == dst
+            p.click('[data-act=logout]')
             assert not errors,errors
-            print("PASS",w,"all seven views, model selection, chat, planning, report, logout")
+            print("PASS",w,"all seven views, model selection, chat, planning, report, logout, admin switch")
             p.close()
         browser.close()
 

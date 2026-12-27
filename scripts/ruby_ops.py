@@ -33,6 +33,7 @@ class Request:
     cancelled: bool = False
     queue_ms: float = None
     first_byte_ms: float = None
+    first_token_ms: float = None
     timings: dict = field(default_factory=dict)
 
 
@@ -101,7 +102,7 @@ def request_row(req, now):
             "state": "cancelling" if req.cancelled else req.state,
             "age_s": round(now - req.created, 3), "priority": req.priority,
             "queue_ms": req.queue_ms, "first_byte_ms": req.first_byte_ms,
-            "timings": deepcopy(req.timings)}
+            "first_token_ms": req.first_token_ms, "timings": deepcopy(req.timings)}
 
 
 def snapshot(router):
@@ -199,6 +200,42 @@ def chat_timings(data):
     if draft_data:
         out["draft"] = draft_data
     return out
+
+
+class StreamTimings:
+    """Observe complete SSE lines without delaying forwarding or retaining any message text."""
+    def __init__(self):
+        self.partial = b""
+        self.skip = False
+
+    def feed(self, chunk, req, condition):
+        lines = (self.partial + chunk).split(b"\n")
+        self.partial = lines.pop()
+        for line in lines:
+            if self.skip:
+                self.skip = False
+                continue
+            if not line.startswith(b"data:") or len(line) > 65536:
+                continue
+            if req.first_token_ms is not None and b'"timings"' not in line:
+                continue
+            raw = line[5:].strip()
+            try:
+                event = json.loads(raw)
+                choices = event.get("choices")
+                delta = choices[0].get("delta") if choices else None
+                output = delta and any(delta.get(k) for k in ("content", "reasoning_content", "tool_calls"))
+                timings = chat_timings(raw) if "timings" in event else None
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError, IndexError):
+                continue
+            with condition:
+                if output and req.first_token_ms is None:
+                    req.first_token_ms = round((time.monotonic() - req.created) * 1000, 3)
+                if timings:
+                    req.timings = timings
+        if len(self.partial) > 65536:
+            self.skip = True
+            self.partial = b""
 
 
 FIM_ALIASES = {"/infill", "/fim/completions", "/v1/fim/completions"}
