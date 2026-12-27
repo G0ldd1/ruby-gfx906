@@ -179,6 +179,15 @@ class Fixtures(unittest.TestCase):
         self.assertIn("KV=tq4", command)
         self.assertEqual(json.loads(self.registry.read_text())["models"]["fixture"]["kv"], "tq4")
 
+    def test_qwen_part_legacy_kv_flag_matches_explicit_format(self):
+        loaded = planner.Loaded(str(self.model)).need_chat()
+        model, config = loaded.m, loaded.c
+        for old, new in ((False, "f16"), (True, "q8_0")):
+            legacy = fit.qwen_part(model, config, q8=old, ckpt=0, mtp=False, head=None,
+                                   lo=0, hi=config.n_layer, home=True)
+            specific = fit.qwen_part(model, config, new, 0, False, None, 0, config.n_layer, True)
+            self.assertEqual(legacy.need(8192), specific.need(8192))
+
     def test_configure_metadata_boundaries(self):
         loaded = planner.Loaded(str(self.model)).need_chat()
         cards = [{"index": 0, "vram": 16 * plan224.GIB, "free": 16 * plan224.GIB}]
