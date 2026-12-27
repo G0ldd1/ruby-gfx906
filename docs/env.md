@@ -174,6 +174,12 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_INK_DA_MIN` | 384 | Decode steps with at most this many keys run k_attn (as fast or faster there in the engine: short prompt 84.4 vs 83.3, 319-token prompt 81.1 vs 81.0 tok/s). | Tuning. | default |
 | `G9_INK_MMQ_CHECK` | unset | Each MMQ launch again through the items kernel; prints the max difference a launch (syncs). | Checking MMQ on a new file or type (expected: rounding only, ~1e-6 relative). | debug |
 
+## Muse Glimmer
+
+| Variable | Default | What it does | When to use it | Status |
+|---|---|---|---|---|
+| `G9_DFL_COMPACT` | 1 | Compact DFlash-2 body and head, packing only the drafted rows. | A/B. | default |
+
 ## Generation tools (g9-gen, g9-server)
 
 | Variable | Default | What it does | When to use it | Status |

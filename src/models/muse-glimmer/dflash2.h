@@ -303,13 +303,14 @@ public:
     // the rows that are projected. Returns the rows skipped at the front (only the last CAP rows reach the ring).
     static int ingest_plan(DFlash2Ctx & ctx, int & n, int & pos0);
 
-    // queue the draft of the block at pos (pos >= ctx.hi; == in the normal round): the anchor id_last there, MASK after
-    void draft_queue(DFlash2Ctx & ctx, int32_t id_last, int pos);
+    // queue the draft of the block at pos (pos >= ctx.hi; == in the normal round): the anchor id_last there, MASK after.
+    // n_draft (> 0): run the draft head (and optional compact body) for only n_draft positions (1 .. P); <= 0 uses opt_.n_max.
+    void draft_queue(DFlash2Ctx & ctx, int32_t id_last, int pos, int n_draft = -1);
     // wait for the stream, walk the lattice: up to n_max tokens into out (conf: the selector's probability of each)
     int draft_finish(int32_t * out, float * conf = nullptr, int n_max = -1, float p_min = -1.0f);
-    int draft(DFlash2Ctx & ctx, int32_t id_last, int pos, int32_t * out, float * conf = nullptr) {
-        draft_queue(ctx, id_last, pos);
-        return draft_finish(out, conf);
+    int draft(DFlash2Ctx & ctx, int32_t id_last, int pos, int32_t * out, float * conf = nullptr, int n_draft = -1) {
+        draft_queue(ctx, id_last, pos, n_draft);
+        return draft_finish(out, conf, n_draft);
     }
     // after draft_finish: the lattice of the last draft (host), for debugging / probabilistic walks
     const dfl2::LatticeRow * lattice() const { return lat_h_; }
@@ -355,7 +356,7 @@ private:
     DevBuf gate_;
     float * erow_h_ = nullptr;               // pinned: the anchor's embedding row
     dfl2::LatticeRow * lat_h_ = nullptr;     // pinned: the lattice of the last draft
-    int last_anchor_ = -1, pending_ = 0;
+    int last_anchor_ = -1, pending_ = 0, last_nr_ = dfl2::P;
 };
 
 } // namespace g9
