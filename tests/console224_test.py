@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import sys
+import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -94,6 +96,59 @@ class TestConsole(unittest.TestCase):
             return r.status, r.read()
         finally:
             c.close()
+
+    def test_command_line(self):
+        cli = Path(__file__).resolve().parents[1] / "scripts" / "ruby.py"
+        env = dict(os.environ, RUBY_API_KEY="fixture-user")
+        def call(*args):
+            return subprocess.check_output([sys.executable, "-IB", str(cli), *args, "--url", self.url],
+                                           env=env, timeout=10)
+        summary = call("top", "--once", "--model", "qwen3.8-27b")
+        self.assertIn(b"qwen3.8-27b", summary)
+        self.assertNotIn(b"qwen4-35b", summary)
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "report.json"
+            call("doctor", "--support", str(target))
+            result = target.read_bytes()
+            self.assertEqual(json.loads(result)["schema_version"], 1)
+            for secret in (b"fixture", b"qwen", b"gguf"):
+                self.assertNotIn(secret, result)
+
+    def test_empty_registry(self):
+        cli = Path(__file__).resolve().parents[1] / "scripts" / "ruby.py"
+        with tempfile.TemporaryDirectory() as folder:
+            env = {k: v for k, v in os.environ.items() if k in ("PATH", "SYSTEMROOT", "TEMP", "TMP", "HOME")}
+            env.update(API_KEY="fixture-user", RUBY_LOG_DIR=folder, RUBY_MODELS=folder, RUBY_VRAM="16")
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            args = [sys.executable, "-IB", str(cli), "serve", "--host", "127.0.0.1", "--port", "0"]
+            off = subprocess.run(args, env=env, capture_output=True, timeout=8)
+            self.assertIn(b"no models recorded", off.stderr)
+            with subprocess.Popen(args+["--console-port", str(port)], env=env, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE) as proc:
+                try:
+                    deadline = time.monotonic() + 6
+                    while True:
+                        h = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                        try:
+                            h.request("GET", "/ruby/v1/overview", headers={"Authorization":"Bearer fixture-user"})
+                            with h.getresponse() as r:
+                                self.assertEqual(r.status, 200)
+                                self.assertEqual(json.loads(r.read())["models"], [])
+                            break
+                        except OSError:
+                            if proc.poll() is not None:
+                                self.fail(proc.stderr.read().decode())
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(.05)
+                        finally:
+                            h.close()
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                    proc.wait(5)
 
     def test_permission(self):
         self.assertEqual(self.request(token="invalid")[0], 401)
