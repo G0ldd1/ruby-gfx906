@@ -843,7 +843,18 @@ bool GlimmerVisionEncoder::Impl::run_gpu(const float * f0, const float * f1, con
     return true;
 }
 
+// G9_VISION_DUAL=1: a second card takes part; off unless asked for
+static bool vision_dual() { const char * e = getenv("G9_VISION_DUAL"); return e && atoi(e) != 0; }
+
 bool GlimmerVisionEncoder::enable_gpu(int dev, std::string & info) {
+    int a = -1, b = -1, dev1 = -1;
+    if (const char * ts = getenv("G9_TSPLIT"); ts && sscanf(ts, "%d,%d", &a, &b) == 2 && a != b) dev1 = dev == a ? b : dev == b ? a : -1;
+    const bool on = enable_gpu(dev, dev1, info);
+    if (on && dev1 < 0 && vision_dual()) info += " (one card: G9_VISION_DUAL=1 takes the second one from G9_TSPLIT=a,b)";
+    return on;
+}
+bool GlimmerVisionEncoder::enable_gpu(int dev0, int dev1, std::string & info) {
+    if (!vision_dual()) dev1 = -1;
     if (!glimmer_vision_gpu_make) { info = "this program has no GPU encoder"; return false; }
     const Impl & I = *impl_;
     GlimmerVisionGpuDesc d;
@@ -857,7 +868,7 @@ bool GlimmerVisionEncoder::enable_gpu(int dev, std::string & info) {
         d.layers.push_back({m(L.q), m(L.k), m(L.v), m(L.o), m(L.up), m(L.down), L.bq, L.bk, L.bv, L.bo, L.bup, L.bdown, L.ln1_w, L.ln1_b, L.ln2_w, L.ln2_b});
     d.mm0 = m(I.mm0); d.mm1 = m(I.mm1); d.mm2 = m(I.mm2);
     d.pre_w = I.pre_ln_w; d.pre_b = I.pre_ln_b; d.post_w = I.post_ln_w; d.post_b = I.post_ln_b;
-    impl_->gpu = glimmer_vision_gpu_make(d, dev, info);
+    impl_->gpu = glimmer_vision_gpu_make(d, dev0, dev1, info);
     if (impl_->gpu) info = impl_->gpu->info();
     return impl_->gpu != nullptr;
 }

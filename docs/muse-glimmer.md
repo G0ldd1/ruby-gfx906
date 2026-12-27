@@ -36,7 +36,7 @@ For image requests, use a base64 `data:` URL in an `image_url` content part. Gli
 ## Runtime limits
 
 - Ruby runs one inference sequence at a time and queues concurrent requests. The KV cache uses f16.
-- On two cards, add `-e G9_TSPLIT=0,1` before the image name. These are visible HIP device indices. This splits the model tensors across both cards. The drafter stays on the first card and the projector uses system RAM.
+- On two cards, add `-e G9_TSPLIT=0,1` before the image name. These are visible HIP device indices. This splits the model tensors across both cards. The drafter stays on the first card and the projector uses system RAM, unless you move it to the GPU (see below).
 - The selected layout must fit the model, KV cache and working buffers, plus the drafter if enabled. With `CTX` omitted, the server starts from 32,768 tokens and lowers the context to fit available VRAM. An explicit context that exceeds available VRAM produces a fit error.
 - The entrypoint passes `MODEL` as the positional GGUF, `CTX` as `--ctx`, and `MMPROJ` as `--mmproj`. `--dflash-file` takes an explicit container path. DFlash-2 drafts up to 15 tokens per cycle by default. Set `MTP=0` to disable DFlash-2.
 - ATEM renders chat and tool calls. Tool calls and JSON schemas are prompt-driven, with no grammar enforcement for `tool_choice: required` or `response_format`.
@@ -52,6 +52,28 @@ Pass these with `-e` in Docker.
 | `G9_GL_IMAGE_MAX_TOKENS` | 1024 | Most tokens for one image, 16 to 4096. Fewer is faster and less detailed |
 | `G9_GL_VTHREADS` | Automatic | CPU threads for the image encoder |
 | `G9_GL_VCACHE_MB` | 1024 | System RAM, in MiB, for encoded images, so a repeated image isn't encoded again |
+
+### Image encoder on the GPU
+
+The image encoder runs on the CPU by default.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `G9_VISION_GPU` | 0 | `1` runs the image encoder on the first card. If the card has no room, the server says so and uses the CPU |
+| `G9_VISION_DUAL` | 0 | `1` shares larger images between the two cards of `G9_TSPLIT=a,b`. Needs `G9_VISION_GPU=1` |
+| `G9_VISION_RESIDENT` | Automatic | `1` keeps the encoder's weights in VRAM (3.9 GB), `0` streams them for every image |
+| `G9_VISION_SPARE_MB` | 1024 | VRAM, in MiB, to leave free when choosing whether to keep the weights in VRAM |
+| `G9_VISION_PROF` | 0 | `1` logs where each image's encoding time went. This slows encoding a little |
+
+With `G9_VISION_DUAL=1`, each card encodes about half of the image and the cards swap keys and values before every global attention layer. They copy directly between cards when both can reach each other's memory, and through system RAM otherwise or with `G9_RS_P2P=0`. Images under 1,024 patches (about 256 image tokens) stay on the first card. So does everything if the second card has no room; the startup log says which cards are in use.
+
+```bash
+-e G9_TSPLIT=0,1 -e G9_VISION_GPU=1 -e G9_VISION_DUAL=1
+```
+
+On two MI25 cards, an 896x896 image took 1.54 s instead of 2.81 s on one.
+
+The context fit doesn't reserve VRAM for the encoder. If it ends up on the CPU, or on one card, lower `CTX`.
 
 `--dflash-n-max N` in `ARGS` sets the most DFlash-2 drafts a cycle, from 1 to 15.
 
