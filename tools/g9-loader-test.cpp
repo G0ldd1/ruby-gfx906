@@ -10,6 +10,7 @@
 #include "model.h"
 #include "mtp_head.h"
 #include "qwen35.h"
+#include "gemm.h"                             // dq_supported / dq8_supported
 #include <functional>
 #include <algorithm>
 #include <cstdio>
@@ -92,6 +93,17 @@ static int try_open(const std::string & p) {   // 0 opened (and every tensor ins
 }
 
 int main(int argc, char ** argv) {
+    // g9-loader-test --load FILE: does this engine accept the file at load time? The answer is printed, and the exit
+    // status is 0 for LOADED and 1 for REFUSED. tests/gguf_scan.py compares it with g9-ggufscan's verdict on the
+    // same bytes, so the standalone scan and the load path cannot drift apart.
+    if (argc >= 3 && !strcmp(argv[1], "--load")) {
+        try {
+            GGUFFile f;
+            f.open(argv[2]);
+            printf("LOADED %s: %zu tensors, %d file(s)\n", argv[2], f.tensors().size(), f.n_files());
+            return 0;
+        } catch (const std::exception & e) { printf("REFUSED %s: %s\n", argv[2], e.what()); return 1; }
+    }
     char tpl[] = "/tmp/g9-loader-test-XXXXXX";
     if (!mkdtemp(tpl)) { printf("FAIL mkdtemp\n"); return 1; }
     g_dir = tpl;
@@ -237,7 +249,19 @@ int main(int argc, char ** argv) {
         check(matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_IQ2_S, 4096, 1)).empty(), "IQ2_S dense: kernels");
         check(matrix_kernel_gap(mk("blk.0.ffn_gate_exps.weight", GGML_TYPE_IQ1_M, 512, 256)).empty(), "IQ1_M experts: kernels");
         check(matrix_kernel_gap(mk("blk.0.ffn_gate_exps.weight", GGML_TYPE_Q2_0, 512, 256)).empty(), "Q2_0 experts: kernels");
-        check(!matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_Q2_0, 4096, 1)).empty(), "Q2_0 dense: no prefill kernel");
+        check(matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_Q2_0, 4096, 1)).empty(), "Q2_0 dense: the dequantiser exists");
+        check(dq_supported(GGML_TYPE_Q2_0), "Q2_0: dq_f16 / dq_group accept it");
+        check(!dq8_supported(GGML_TYPE_Q2_0), "Q2_0: the int8 gather route stays closed");
+        check(!matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_Q2_0, 4096, 1), qwen35_prefill_route).empty(),
+              "Q2_0 dense: Qwen's own route still refuses it at load");
+        check(matrix_kernel_gap(mk("blk.0.ffn_gate_exps.weight", GGML_TYPE_Q2_0, 512, 256), qwen35_prefill_route).empty(),
+              "Q2_0 experts: exempt under the Qwen table too");
+        check(matrix_kernel_gap(mk("output.weight", GGML_TYPE_Q2_0, 248320, 1), qwen35_prefill_route).empty(),
+              "Q2_0 output.weight: exempt under the Qwen table too");
+        check(matrix_kernel_gap(mk("token_embd.weight", GGML_TYPE_Q2_0, 248320, 1), qwen35_prefill_route).empty(),
+              "Q2_0 token_embd.weight: exempt under the Qwen table too");
+        check(matrix_kernel_gap(mk("blk.0.ssm_beta_alpha.weight", GGML_TYPE_Q4_K, 64, 1), qwen35_prefill_route).empty(),
+              "GDN alpha / beta: raw rows exempt under the Qwen table too");
         check(!matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_MXFP4, 4096, 1)).empty(), "MXFP4 dense: no prefill kernel");
         check(!matrix_kernel_gap(mk("blk.0.ffn_gate_exps.weight", GGML_TYPE_BF16, 512, 256)).empty(), "BF16 experts: no grouped kernel");
         check(!matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_Q8_K, 4096, 1)).empty(), "Q8_K: no kernel");

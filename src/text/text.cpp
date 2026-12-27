@@ -10,10 +10,12 @@
 #include <cstdio>
 #include <cctype>
 #include "gguf.h"
+#include "gguf_file.h"
 
 namespace g9 {
 
 Text::Text(const std::string & path) {
+    gguf_validate(path);   // the vocabulary and the chat template come from this file: the same policy as GGUFFile
     static bool inited = false;
     if (!inited) { llama_backend_init(); llama_log_set([](ggml_log_level l, const char * t, void *) { if (l >= GGML_LOG_LEVEL_WARN) fputs(t, stderr); }, nullptr); inited = true; }
     llama_model_params mp = llama_model_default_params();
