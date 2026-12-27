@@ -3,6 +3,10 @@
 #include "llama.h"
 #include "common.h"
 #include "prompt_runs.h"
+#include <cstring>
+#include <list>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <algorithm>
 #include <cmath>
@@ -323,6 +327,101 @@ common_chat_msg Text::inkling_parse(const std::string & text, bool tools, bool p
 // across a part's edge never happened: the function name in a tool call of the history read '=' 'bash' where the
 // tokenizer gives '=b' 'ash' (checked against the Hugging Face tokenizer, Qwen3.8-Flash-Next). G9_PROMPT_WHOLE=0: every
 // part on its own, as before.
+// G9_TOK_CACHE (default 16 runs, 0 off): a chat prompt is the conversation so far plus the new turns, and tokenizing
+// all of it again was most of a follow-up's time before its read (80K tokens: 42-60 ms of a 1-token read's ~75 ms
+// prepare). The last N runs tokenized with parse_special are kept; a run sharing a prefix with one reuses that one's
+// tokens up to a control token (<|im_end|>, <|im_start|> ..) that starts at least S bytes before the texts differ (S:
+// one more than the longest special token text), and only the text from there is tokenized. Exact: llama.cpp splits
+// the text at every special token before BPE (tokenizer_st_partition) and each piece between them is tokenized on its
+// own, so the tokens before a control token depend only on the text before it, which is the same; a special token that
+// overlapped the cut in one text and not the other would have to reach past where they differ, longer than S. A run is kept only when its tokens' pieces add up to its text byte for byte (BPE vocab, no
+// whitespace stripped around a special token, no EOS added), so a token's byte offset in it is known.
+// G9_TOK_CACHE_CHECK=1: every cached result is compared with a whole tokenization (mismatches print; the whole one is used).
+namespace {
+struct TokRun { bool first; std::string text; std::vector<int32_t> toks; };
+struct TokCache {
+    std::mutex mu;
+    std::list<TokRun> runs;              // most recent first
+    std::vector<int32_t> len;            // piece bytes a token (special = true)
+    std::vector<uint8_t> ctl;            // control token
+    size_t safe = 0;                     // the longest text of a token the pre-split looks for, + 1
+    long hits = 0, miss = 0;
+};
+}
+static std::vector<int32_t> tok_cached(const llama_vocab * vocab, const std::string & s, bool first) {
+    static const int cap = getenv("G9_TOK_CACHE") ? atoi(getenv("G9_TOK_CACHE")) : 16;
+    static const bool check = getenv("G9_TOK_CACHE_CHECK") && atoi(getenv("G9_TOK_CACHE_CHECK")) != 0;
+    if (cap <= 0 || llama_vocab_type(vocab) != LLAMA_VOCAB_TYPE_BPE || llama_vocab_get_add_eos(vocab) || s.size() < 4096)
+        return common_tokenize(vocab, s, first, true);
+    static TokCache tc;
+    const int b0 = first && llama_vocab_get_add_bos(vocab) ? 1 : 0;   // a BOS first: not in the text
+    std::vector<int32_t> head;
+    size_t cut = 0;
+    {
+        std::lock_guard<std::mutex> lk(tc.mu);
+        if (tc.len.empty()) {
+            const int n = llama_vocab_n_tokens(vocab);
+            tc.len.resize(n); tc.ctl.resize(n);
+            for (int id = 0; id < n; ++id) {
+                tc.len[id] = (int32_t) common_token_to_piece(vocab, id, true).size();
+                const int a = llama_vocab_get_attr(vocab, id);
+                tc.ctl[id] = (a & LLAMA_TOKEN_ATTR_CONTROL) ? 1 : 0;
+                if (a & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN))
+                    if (const char * x = llama_vocab_get_text(vocab, id)) tc.safe = std::max(tc.safe, strlen(x) + 1);
+            }
+        }
+        auto best = tc.runs.end();
+        size_t blcp = 0;
+        for (auto it = tc.runs.begin(); it != tc.runs.end(); ++it) {
+            if (it->first != first) continue;
+            const size_t m = std::min(it->text.size(), s.size());
+            if (m <= blcp || memcmp(it->text.data(), s.data(), std::min<size_t>(m, 256)) != 0) continue;
+            const size_t l = (size_t) (std::mismatch(s.begin(), s.begin() + m, it->text.begin()).first - s.begin());
+            if (l > blcp) { blcp = l; best = it; }
+        }
+        const size_t SAFE = tc.safe;
+        if (best != tc.runs.end() && blcp >= SAFE) {
+            // the last control token of the kept run that starts at or before blcp - SAFE
+            const std::vector<int32_t> & t = best->toks;
+            size_t off = 0, ci = 0, coff = 0;
+            for (size_t i = b0; i < t.size() && off + SAFE <= blcp; off += tc.len[t[i]], ++i)
+                if (tc.ctl[t[i]]) { ci = i; coff = off; }
+            if (ci > 0 && coff > 0 && memcmp(best->text.data() + coff, common_token_to_piece(vocab, t[ci], true).data(), tc.len[t[ci]]) == 0) {
+                head.assign(t.begin(), t.begin() + ci);
+                cut = coff;
+            }
+            tc.runs.splice(tc.runs.begin(), tc.runs, best);
+        }
+        if (cut) ++tc.hits; else ++tc.miss;
+    }
+    std::vector<int32_t> out;
+    if (cut) {
+        out = std::move(head);
+        const auto tail = common_tokenize(vocab, s.substr(cut), false, true);
+        out.insert(out.end(), tail.begin(), tail.end());
+        if (check) {
+            auto whole = common_tokenize(vocab, s, first, true);
+            if (whole != out) {
+                fprintf(stderr, "g9 tok cache: MISMATCH (%zu chars, cut at %zu: %zu tokens vs %zu whole); the whole tokenization is used\n",
+                        s.size(), cut, out.size(), whole.size());
+                out = std::move(whole);
+            } else fprintf(stderr, "g9 tok cache: check ok (%zu chars, %zu tokens, %zu of them reused)\n", s.size(), out.size(), out.size() - tail.size());
+        }
+    } else out = common_tokenize(vocab, s, first, true);
+    // keep the run if its pieces cover its text exactly
+    size_t sum = 0;
+    for (size_t i = b0; i < out.size(); ++i) sum += (size_t) tc.len[out[i]];
+    if (sum == s.size()) {
+        std::lock_guard<std::mutex> lk(tc.mu);
+        if (!tc.runs.empty() && tc.runs.front().first == first && s.compare(0, tc.runs.front().text.size(), tc.runs.front().text) == 0 &&
+            tc.runs.front().text.size() <= s.size())
+            tc.runs.pop_front();   // this run extends the one it reused: keep only the longer
+        tc.runs.push_front(TokRun{first, s, out});
+        while ((int) tc.runs.size() > cap) tc.runs.pop_back();
+    }
+    return out;
+}
+
 std::vector<int32_t> Text::prompt_tokens(const common_chat_params & p) const {
     std::vector<int32_t> out;
     bool first = true;
@@ -331,7 +430,7 @@ std::vector<int32_t> Text::prompt_tokens(const common_chat_params & p) const {
             if (first && llama_vocab_get_add_bos(vocab_)) out.push_back(llama_vocab_bos(vocab_));
             out.insert(out.end(), plain->begin(), plain->end());
         } else {
-            auto t = common_tokenize(vocab_, s, first, parse);
+            auto t = parse ? tok_cached(vocab_, s, first) : common_tokenize(vocab_, s, first, parse);
             out.insert(out.end(), t.begin(), t.end());
         }
         first = false;
