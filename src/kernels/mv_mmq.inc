@@ -1,4 +1,4 @@
-// MoE prefill MMQ (Inkling expert matrices). Included by mv.hip after mv_fast.inc (uses its helpers).
+// MoE prefill MMQ (Inkling expert matrices). Included by mv_mmq.cuh after mv_fast.inc (uses its helpers).
 //
 // One item = (expert e, first row r0, rows nr <= NC) of the rows gathered by expert (inkling.hip). One wave a block,
 // one lane a weight row (a v4 64-row group, blockIdx.x), so a lane's weights are its own registers as in the matvecs.
@@ -294,8 +294,8 @@ template <> struct Mmqk<GGML_TYPE_IQ4_XS> {
 
 // codebook-grid types: the grid sits in LDS (k_mmqk_items loads it), decode takes it as lds
 template <ggml_type T> constexpr int mmqk_lds = 0;
-template <> constexpr int mmqk_lds<GGML_TYPE_IQ3_XXS> = 256;
-template <> constexpr int mmqk_lds<GGML_TYPE_IQ3_S> = 512;
+template <> inline constexpr int mmqk_lds<GGML_TYPE_IQ3_XXS> = 256;
+template <> inline constexpr int mmqk_lds<GGML_TYPE_IQ3_S> = 512;
 
 // IQ3_XXS (98 bytes): d (half) @0, qs[64] @2 (grid indices, 8 a sub-block), aux32[8] @66 (4 x 7 sign bits + 4-bit ls).
 // Sub-block j: 8 grid words (4 weights each), signs from aux_j; scale d (ls + 0.5) / 2 (ggml dequant). No mins.

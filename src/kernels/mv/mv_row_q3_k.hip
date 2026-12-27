@@ -1,0 +1,11 @@
+// ROW matvecs: Q3_K
+#include "../mv_row.cuh"
+
+namespace g9 {
+G9_INST_ROW(GGML_TYPE_Q3_K, 1)
+G9_INST_ROW(GGML_TYPE_Q3_K, 2)
+G9_INST_ROW(GGML_TYPE_Q3_K, 3)
+G9_INST_ROW(GGML_TYPE_Q3_K, 4)
+G9_INST_ROW(GGML_TYPE_Q3_K, 5)
+G9_INST_ROW_GLU(GGML_TYPE_Q3_K)
+} // namespace g9

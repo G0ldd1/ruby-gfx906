@@ -1,0 +1,11 @@
+// Generic v4 matvecs: Q2_K, Q4_K, Q5_K
+#include "../mv_generic.cuh"
+
+namespace g9 {
+G9_INST_GEN_DENSE(GGML_TYPE_Q2_K)
+G9_INST_GEN_MOE(GGML_TYPE_Q2_K)
+G9_INST_GEN_DENSE(GGML_TYPE_Q4_K)
+G9_INST_GEN_MOE(GGML_TYPE_Q4_K)
+G9_INST_GEN_DENSE(GGML_TYPE_Q5_K)
+G9_INST_GEN_MOE(GGML_TYPE_Q5_K)
+} // namespace g9
