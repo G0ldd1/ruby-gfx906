@@ -35,7 +35,7 @@ const bool want_karg = env("G9_R23_KARG", 0) == 1, want_code = env("G9_R23_CODE"
 struct Kernel { uint32_t args = 0, size = 0; uint64_t entry = 0, stub = 0, owner = 0; };
 struct Card { hsa_agent_t gpu{}; hsa_amd_hdp_flush_t hdp{}; int render = -1; char * pool = nullptr; size_t pool_size = 0, pool_used = 0; };
 Card cards[4]; int n_cards = 0;   // every gfx906 the process sees; more than four: the others keep HIP's own path
-struct Queue { hsa_queue_t * q; uint64_t bell, next, slots; char * cpu, * gpu; bool tried; uint64_t * filled; Card * card; };   // q null: free; its window waits for the next queue of that size on that card
+struct Queue { hsa_queue_t * q; uint64_t bell, next, slots; char * cpu, * gpu; bool tried; uint64_t * filled, * fence; uint64_t last_fence; Card * card; };   // q null: free; its window waits for the next queue of that size on that card
 Queue queues[16]{}; std::atomic<int> n_queues{0}; std::mutex mu;
 std::unordered_map<uint64_t, Kernel> & kernels() { static auto * m = new std::unordered_map<uint64_t, Kernel>; return *m; }   // never destroyed: HIP still launches from late destructors
 long n_all = 0, n_vram = 0, n_stub = 0;
@@ -47,7 +47,7 @@ bool fail(const char * w) { fprintf(stderr, "r23: %s failed, launch arguments st
 bool window(Queue & q) {
     if (q.cpu) return true;   // kept from a destroyed queue
     Card & cd = *q.card; hsa_agent_t gpu = cd.gpu; auto & hdp = cd.hdp; int & render = cd.render;
-    q.tried = true; q.slots = 2ull * q.q->size; const size_t bytes = q.slots * SLOT;   // a slot is reused two queue lengths later: its launch is long done
+    q.tried = true; q.slots = 2ull * q.q->size; const size_t bytes = q.slots * SLOT;   // reused two queue lengths later, and only when the launch is known to be done (doorbell)
     if (!hdp.HDP_MEM_FLUSH_CNTL && (hsa_agent_get_info(gpu, (hsa_agent_info_t) HSA_AMD_AGENT_INFO_HDP_FLUSH, &hdp) || !hdp.HDP_MEM_FLUSH_CNTL)) return fail("HDP flush register");
     if (render < 0) {
         uint32_t bdf = 0, dom = 0; hsa_agent_get_info(gpu, (hsa_agent_info_t) HSA_AMD_AGENT_INFO_BDFID, &bdf); hsa_agent_get_info(gpu, (hsa_agent_info_t) HSA_AMD_AGENT_INFO_DOMAIN, &dom);
@@ -152,9 +152,18 @@ void doorbell(hsa_signal_t s, int64_t v) {
         auto fits = [&](const hsa_kernel_dispatch_packet_t * p, const Kernel & k) { return want_karg && p->kernarg_address && (uintptr_t) p->kernarg_address % 16 == 0 && k.args && k.args <= SLOT; };
         if (want_karg && !q.tried) window(q);
         // Two passes. Another thread can publish a packet between them, so only the packets copied by the first are redirected by the second.
-        if (q.cpu && !q.filled && !(q.filled = (uint64_t *) calloc(q.slots, 8))) q.cpu = nullptr;   // never freed: HIP still launches from late destructors
+        if (q.cpu && !q.filled && (!(q.filled = (uint64_t *) calloc(q.slots, 8)) || !(q.fence = (uint64_t *) calloc(q.slots, 8)))) q.cpu = nullptr;   // never freed: HIP still launches from late destructors
+        // When packet `at` is written, the card has taken packet at - size (the queue has no other free place). A packet with the barrier
+        // bit is taken only after all before it are done, so one in (at - slots, at - size] means the slot's last launch, at - slots, is
+        // done too. fence[i]: 1 + the last such packet up to i. Without one the arguments stay where HIP put them.
+        if (q.cpu) for (uint64_t at = from; (int64_t) at <= v; ++at) {
+            const uint16_t h = __atomic_load_n(&((hsa_kernel_dispatch_packet_t *) q.q->base_address + (at & (q.q->size - 1)))->header, __ATOMIC_ACQUIRE);
+            if ((h & 255) != HSA_PACKET_TYPE_INVALID && (h >> HSA_PACKET_HEADER_BARRIER & 1)) q.last_fence = at + 1;
+            q.fence[at % q.slots] = q.last_fence;
+        }
+        auto done = [&](uint64_t at) { return at < q.slots || q.fence[(at - q.q->size) % q.slots] > at - q.slots + 1; };
         if (q.cpu) each([&](hsa_kernel_dispatch_packet_t * p, const Kernel & k, uint64_t at) {
-            if (!fits(p, k)) return;
+            if (!fits(p, k) || !done(at)) return;
             q.filled[at % q.slots] = at + 1; __m128i * d = (__m128i *) (q.cpu + at % q.slots * SLOT); const __m128i * a = (const __m128i *) p->kernarg_address; any = true;
             for (uint32_t n = 0; n < (k.args + 15) / 16; ++n) _mm_stream_si128(d + n, _mm_loadu_si128(a + n));
         });
@@ -177,7 +186,7 @@ G9_HSA hsa_status_t hsa_queue_create(hsa_agent_t a, uint32_t size, hsa_queue_typ
         std::lock_guard<std::mutex> g(mu); Card * cd = card_of(a); if (!cd) return r;
         int at = -1; for (int i = 0; i < 16; ++i) if (!queues[i].q && (!queues[i].cpu || (queues[i].card == cd && queues[i].slots == 2ull * (*q)->size))) { at = i; break; }
         if (at < 0) return r;   // more than 16 queues: the others keep HIP's own path
-        Queue & x = queues[at]; if (!x.cpu) x.tried = false; x.card = cd; x.q = *q; x.next = 0; if (x.filled) memset(x.filled, 0, x.slots * 8); __atomic_store_n(&x.bell, (*q)->doorbell_signal.handle, __ATOMIC_RELAXED); if (at >= n_queues) n_queues = at + 1;
+        Queue & x = queues[at]; if (!x.cpu) x.tried = false; x.card = cd; x.q = *q; x.next = 0; x.last_fence = 0; if (x.filled) { memset(x.filled, 0, x.slots * 8); memset(x.fence, 0, x.slots * 8); } __atomic_store_n(&x.bell, (*q)->doorbell_signal.handle, __ATOMIC_RELAXED); if (at >= n_queues) n_queues = at + 1;
         static const int once = atexit(report); (void) once;
     }
     return r;
