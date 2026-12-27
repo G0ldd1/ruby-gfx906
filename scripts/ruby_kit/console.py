@@ -68,7 +68,7 @@ class Console(http.server.BaseHTTPRequestHandler):
             self.headers_for(200, typ, len(body))
             self.wfile.write(body)
         elif self.path == "/ruby/v1/overview":
-            view = dict(self.server.monitor.snapshot(), version=self.server.version,
+            view = dict(self.server.monitor.snapshot(), version=self.server.version, inference_port=self.server.endpoint[1],
                         admin=self.admin(), controls=bool(self.server.admin), source=self.server.source)
             if self.admin():
                 import ruby_ops

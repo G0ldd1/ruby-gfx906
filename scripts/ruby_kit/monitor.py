@@ -95,6 +95,17 @@ class Monitor:
                            family=b.entry.get("model") or b.entry.get("arch"),
                            vision=bool(b.entry.get("mmproj")), requested_mtp=counter(b.entry.get("mtp")),
                            generation=gen, decode_tps=None, prefill_tps=None)
+                spec = b.entry.get("vram") or {}
+                row["weights_gib"] = (round(spec["weights_gb"] * 1e9 / 2**30, 3)
+                                      if counter(spec.get("weights_gb")) is not None else None)
+                facts = {}
+                if counter(spec.get("buffers_gb")) is not None:
+                    facts["work_gib"] = spec["buffers_gb"] * 1e9 / 2**30
+                if counter(spec.get("kv_kib")) is not None:
+                    facts["kv_kib"] = spec["kv_kib"]
+                if b.entry.get("mtp_head") or b.entry.get("mtp_file"):
+                    facts["draft"] = "external"
+                row["facts"] = facts
                 if b.state == "ready" and b.proc and b.proc.poll() is None:
                     live[name] = (b.port, b.proc, gen)
                 rows.append(row)

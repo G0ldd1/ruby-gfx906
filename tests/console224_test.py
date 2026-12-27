@@ -26,6 +26,7 @@ def fixture():
             "inkling-2": {"file": "ink.gguf", "model": "inkling", "quant": "IQ3_S", "slots": 1, "ctx": 8192}}}
         r = rr.Router(registry, td, [{"label": "AMD Instinct MI50", "vram": 32 << 30, "index": n} for n in range(2)], "unused", td)
         for n, b in enumerate(list(r.backends.values())[:2]):
+            b.entry["vram"] = {"weights_gb": 20.7, "buffers_gb": 2.4, "kv_kib": 26}
             b.proc = Mock()
             b.proc.poll.return_value = None
             b.state, b.loaded_at, b.cards, b.need = "ready", 123 + n, [n], 23.8 - n * 3
