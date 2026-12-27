@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased (fork)
+## Unreleased
 
-Work on this branch since [2.2.2](#222). Speeds are one MI50 (GPU-2) in tokens a second, measured by the runs recorded in
+Changes since [2.2.2](#222), not yet released. Speeds are one MI50 (GPU-2) in tokens a second, measured by the runs recorded in
 [`bench/results.csv`](bench/results.csv).
 
 ### One Glimmer engine (`b89fff6`)

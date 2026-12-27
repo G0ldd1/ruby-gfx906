@@ -40,8 +40,8 @@ UD-Q4_K_XL, one chat on an MI50 32 GB. Ruby 2.2.2 ran at 150 W with its [MTP hea
 
 **New in 2.2.2:** faster Qwen4 by default, Muse Glimmer 1.5 30B, and fixes. [What changed](CHANGELOG.md#222)
 
-**This branch carries more than 2.2.2:** one Glimmer engine instead of two, with quantized KV, HIP-graph decode and adaptive DFlash-2, and
-the new Nemotron-Labs-Cascade-3-30B-A3B and NemoChonk-Nano-95B-A7B runtimes. [Unreleased changes](CHANGELOG.md#unreleased-fork)
+**Not yet released:** one Glimmer engine instead of two, with quantized KV, HIP-graph decode and adaptive DFlash-2, and
+the new Nemotron-Labs-Cascade-3-30B-A3B and NemoChonk-Nano-95B-A7B runtimes. [Unreleased changes](CHANGELOG.md#unreleased)
 
 ## Models
 

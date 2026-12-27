@@ -18,7 +18,7 @@ Both are built into `g9-server` but neither is in [`manifest.json`](manifest.jso
 model folder and pass its path.
 
 Of the models on this page, `muse-glimmer`, `nemotron-cascade3` and `nemochonk` have no folder here. Their notes are in
-[`docs/muse-glimmer.md`](../docs/muse-glimmer.md), [the changelog](../CHANGELOG.md#unreleased-fork) and their own source folders
+[`docs/muse-glimmer.md`](../docs/muse-glimmer.md), [the changelog](../CHANGELOG.md#unreleased) and their own source folders
 ([`src/models/muse-glimmer/`](../src/models/muse-glimmer), [`src/models/nemotron-cascade3/`](../src/models/nemotron-cascade3),
 [`src/models/nemochonk/`](../src/models/nemochonk)).
 
@@ -26,7 +26,7 @@ Of the models on this page, `muse-glimmer`, `nemotron-cascade3` and `nemochonk` 
 
 [Ruby 2.2.0 measurements](../bench/2.2.0.md) cover five models, including quality checks for Inkling.
 The first four rows below are Ruby 2.2.2 against upstream llama.cpp at 150 W, and the pages they link to have older measurements, with their
-dates. The next two are this branch at `b89fff6` on one MI50 against same-day `llama-bench` at `a08d6ab` on the same card. The last two, at
+dates. The next two are at `b89fff6` on one MI50 against same-day `llama-bench` at `a08d6ab` on the same card. The last two, at
 `f95844f`, have no llama.cpp baseline, so only Ruby's own number is shown;
 [`bench/results.csv`](../bench/results.csv) holds the runs behind them.
 
