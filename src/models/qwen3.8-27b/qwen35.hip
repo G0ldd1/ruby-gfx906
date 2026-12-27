@@ -185,7 +185,7 @@ __global__ void k_gdn_gates(const float * __restrict__ alpha, const float * __re
 
 // ggml_gated_delta_net, one token, ggml-cuda's decode layout and formula (gated_delta_net_cuda, !KDA):
 // state M[h][col][i] (= S[i][col]); 16 lanes own one column, 8 values each; 4 columns per wave, 4 waves per block.
-//   kv = M[col]·k; delta = (v[col] - exp(g) kv) beta; M[col] = exp(g) M[col] + k delta; out[col] = (M[col]·q) scale
+//   kv = M[col]Â·k; delta = (v[col] - exp(g) kv) beta; M[col] = exp(g) M[col] + k delta; out[col] = (M[col]Â·q) scale
 template <int SV>
 __global__ void __launch_bounds__(256) k_gdn_step(float * __restrict__ S, const float * __restrict__ qc, const float * __restrict__ kc,
                                                   const float * __restrict__ vc, const float * __restrict__ g, const float * __restrict__ beta,
@@ -2400,12 +2400,17 @@ static QwenConfig qwen_slice(const GGUFFile & f, const QwenConfig & c) {
     QwenConfig s = c;
     s.n_layer = (int) pick.size();
     s.n_layer_all = s.n_layer + (c.n_layer_all - c.n_layer);
-    s.is_recr.clear();
-    for (int b : pick) s.is_recr.push_back(c.is_recr[b]);
-    for (int i = c.n_layer; i < c.n_layer_all; ++i) s.is_recr.push_back(c.is_recr[i]);
+    s.role.clear();
+    for (int b : pick) s.role.push_back(c.role[b]);
+    for (int i = c.n_layer; i < c.n_layer_all; ++i) s.role.push_back(c.role[i]);
+    s.n_head_l.clear(); s.n_head_kv_l.clear();          // head counts travel with the same pick and nextn order
+    for (int b : pick) { s.n_head_l.push_back(c.n_head_at(b)); s.n_head_kv_l.push_back(c.n_head_kv_at(b)); }
+    for (int i = c.n_layer; i < c.n_layer_all; ++i) { s.n_head_l.push_back(c.n_head_at(i)); s.n_head_kv_l.push_back(c.n_head_kv_at(i)); }
+    s.n_head = *std::max_element(s.n_head_l.begin(), s.n_head_l.end());
+    s.n_head_kv = *std::max_element(s.n_head_kv_l.begin(), s.n_head_kv_l.end());
     s_lmap = pick; s_lorig = c.n_layer;
     fprintf(stderr, "G9_LAYERS: %d of %d trunk layers (", s.n_layer, c.n_layer);
-    for (size_t i = 0; i < pick.size(); ++i) fprintf(stderr, "%s%d%s", i ? " " : "", pick[i], c.is_recr[pick[i]] ? "" : "a");
+    for (size_t i = 0; i < pick.size(); ++i) fprintf(stderr, "%s%d%s", i ? " " : "", pick[i], c.is_recr(pick[i]) ? "" : "a");
     fprintf(stderr, "; a = attention)\n");
     return s;
 }
@@ -2674,7 +2679,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     }
     if (c.qwen4) {
         for (int il = 0; il < c.n_layer; ++il) {   // merged GDN tensors -> the names layer_gdn* read (row views, no copy)
-            if (!c.is_recr[il]) continue;
+            if (!c.is_recr(il)) continue;
             Weights & W = split_ && il < split_ ? wf_ : w_;
             W.add_row_view(L(il, "attn_qkv_gate.weight"), L(il, "attn_qkv.weight"), 0, c.conv_dim());
             W.add_row_view(L(il, "attn_qkv_gate.weight"), L(il, "attn_gate.weight"), c.conv_dim(), c.ssm_inner);
@@ -2750,7 +2755,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     }
     for (int il = 0; il < c.n_layer_all; ++il) {
         DevScope ds(owner(il));
-        if (!c.is_recr[il]) {
+        if (!c.is_recr(il)) {
             if (il >= c.n_layer && (!o.load_mtp || drafter)) continue;   // drafter: its KV is allocated with mw_
             kv_k_[il].alloc(kvr * c.n_head_kv * kv_rb_);
             kv_v_[il].alloc(kvr * c.n_head_kv * kv_rb_);
@@ -2821,7 +2826,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     {   // forward_n / commit scratch: per recurrent layer k / v / gates and the qkv rows of NMAX tokens
         const size_t SV = c.ssm_state, H = c.ssm_v_heads, Hk = c.ssm_k_heads;
         gsv_per_ = NM * (Hk * SV + H * SV + 2 * H); qkvs_per_ = NM * (c.conv_dim() + (c.qwen4 ? c.ssm_inner : 0));
-        for (int il = 0; il < c.n_layer; ++il) n_recr_ += c.is_recr[il] ? 1 : 0;
+        for (int il = 0; il < c.n_layer; ++il) n_recr_ += c.is_recr(il) ? 1 : 0;
         gsv_.alloc(gsv_per_ * n_recr_ * 4); qkvs_.alloc(qkvs_per_ * n_recr_ * 4);
         nr_home_ = build_commit_table(ssm_, conv_, cl_, split_, c.n_layer);
     }
@@ -2914,7 +2919,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         pm_ = p.pm_ = std::min(pm_, p.pm_);   // both ranks must cut a prompt into the same chunks
         // the merged GDN matvec decides once and writes a tune entry: do it before two threads read the table
         for (int il = 0; il < c.n_layer; ++il)
-            if (c.is_recr[il]) { G9_CK(hipSetDevice(ts_dev_)); (void) q4_qkvz_mat(il); G9_CK(hipSetDevice(p.ts_dev_)); (void) p.q4_qkvz_mat(il); break; }
+            if (c.is_recr(il)) { G9_CK(hipSetDevice(ts_dev_)); (void) q4_qkvz_mat(il); G9_CK(hipSetDevice(p.ts_dev_)); (void) p.q4_qkvz_mat(il); break; }
         G9_CK(hipSetDevice(ts_dev_));
         static const bool bal = rs_ && (getenv("G9_RS_BAL") && atoi(getenv("G9_RS_BAL")) != 0);   // tsplit.inc: TsWorker
         ts_->worker = std::make_unique<TsWorker>(p.ts_dev_, bal);
@@ -2929,7 +2934,7 @@ int Qwen35::build_commit_table(const std::vector<DevBuf> & ssm, const std::vecto
     std::vector<GdnCommitL> tab;
     int r = 0;
     for (int il = 0; il < c.n_layer; ++il) {
-        if (!c.is_recr[il]) continue;
+        if (!c.is_recr(il)) continue;
         float * g = gsv_.as<float>() + gsv_per_ * r;   // forward_n scratch: shared by the slots
         if (il >= lo && il < hi)
             tab.push_back({ssm[il].as<float>(), conv[il].as<float>(), qkvs_.as<float>() + qkvs_per_ * r, g, g + NM * Hk * SV, g + NM * (Hk * SV + H * SV)});
@@ -3718,7 +3723,7 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C, const float *
     const QwenConfig & c = c_;
     const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
     int r = 0;
-    for (int i = 0; i < il; ++i) r += c.is_recr[i] ? 1 : 0;
+    for (int i = 0; i < il; ++i) r += c.is_recr(i) ? 1 : 0;
     float * qkvs = qkvs_.as<float>() + qkvs_per_ * r, * g = gsv_.as<float>() + gsv_per_ * r;
     // G9_GDN_NB=1: k_gdn_head_nb (the token-independent steps batched): measured slower than k_gdn_head_n on qwen4, opt-in
     static const bool nb = getenv("G9_GDN_NB") && atoi(getenv("G9_GDN_NB")) != 0;
@@ -3964,7 +3969,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
             if (il) pf_yield(true);
             if (split_ && il == split_) { hop_x(pend, P); pend = nullptr; gemm_->begin(); }
             norm_q8(pend, Vv(L(il, "attn_norm.weight")), P);
-            if (c.is_recr[il]) layer_gdn_pf(il, P); else layer_attn(il, pos4, P, n_past_);
+            if (c.is_recr(il)) layer_gdn_pf(il, P); else layer_attn(il, pos4, P, n_past_);
             ts_sum(t_.as<float>(), (size_t) P * E);
             norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), P);
             layer_ffn(il, P);
@@ -4055,7 +4060,7 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
         for (int il = 0; il < c.n_layer; ++il) {
             if (split_ && il == split_) { hop_x(pend, P); pend = nullptr; gemm_->begin(); }
             norm_q8(pend, Vv(L(il, "attn_norm.weight")), P);
-            if (c.is_recr[il]) layer_gdn_pf(il, P); else layer_attn(il, pos4, P, n_past_);
+            if (c.is_recr(il)) layer_gdn_pf(il, P); else layer_attn(il, pos4, P, n_past_);
             ts_sum(t_.as<float>(), (size_t) P * E);
             norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), P);
             layer_ffn(il, P);
@@ -4104,7 +4109,7 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
     for (int il = 0; il < c.n_layer; ++il) {
         if (split_ && il == split_) { hop_x(pend, 1); pend = nullptr; }
         norm_q8(pend, Vv(L(il, "attn_norm.weight")));
-        if (c.is_recr[il]) layer_gdn(il); else layer_attn(il, pos4, 1, n_past_);
+        if (c.is_recr(il)) layer_gdn(il); else layer_attn(il, pos4, 1, n_past_);
         ts_sum(t_.as<float>(), E);
         norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")));
         layer_ffn(il);
@@ -4140,7 +4145,7 @@ const float * Qwen35::decode_batch(const int * slots, const int32_t * toks, int 
     for (int il = 0; il < c.n_layer; ++il) {
         if (split_ && il == split_) { hop_x(pend, B); pend = nullptr; }
         norm_q8(pend, Vv(L(il, "attn_norm.weight")), B);
-        if (c.is_recr[il]) layer_gdn_b(il, slots, B); else layer_attn_b(il, slots, B);
+        if (c.is_recr(il)) layer_gdn_b(il, slots, B); else layer_attn_b(il, slots, B);
         ts_sum(t_.as<float>(), (size_t) B * E);
         norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), B);
         layer_ffn(il, B);
@@ -4229,7 +4234,7 @@ void Qwen35::forward_n(const int32_t * toks, int n) {
     for (int il = 0; il < c.n_layer; ++il) {
         if (split_ && il == split_) { hop_x(pend, n); pend = nullptr; }
         norm_q8(pend, Vv(L(il, "attn_norm.weight")), n);
-        if (c.is_recr[il]) layer_gdn_n(il, n); else layer_attn(il, pos4, n, n_past_);
+        if (c.is_recr(il)) layer_gdn_n(il, n); else layer_attn(il, pos4, n, n_past_);
         ts_sum(t_.as<float>(), (size_t) n * E);
         norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), n);
         layer_ffn(il, n);
@@ -4257,7 +4262,7 @@ void Qwen35::bench_depth(int n) {
 std::vector<StateRegion> Qwen35::state_regions() {
     std::vector<StateRegion> r;
     for (int il = 0; il < c_.n_layer; ++il)
-        if (c_.is_recr[il]) {   // layer split: the far card's layers are copied on its stream (host checkpoints, no peer copy)
+        if (c_.is_recr(il)) {   // layer split: the far card's layers are copied on its stream (host checkpoints, no peer copy)
             hipStream_t s = split_ && il < split_ ? far_st() : nullptr;
             r.push_back({ssm_[il].p, ssm_[il].n, s}); r.push_back({conv_[il].p, conv_[il].n, s});
         }
@@ -4300,7 +4305,7 @@ void Qwen35::commit_col(int s, int col, int a) {
         const size_t SV = c.ssm_state, Hv = c.ssm_v_heads, Hk = c.ssm_k_heads, NM = std::max((int) NMAX, (int) VMAX);
         std::vector<GdnCommitL> tab;
         for (int il = 0, r = 0; il < c.n_layer; ++il) {
-            if (!c.is_recr[il]) continue;
+            if (!c.is_recr(il)) continue;
             float * g = gsv_.as<float>() + gsv_per_ * r;
             tab.push_back({ssm_[il].as<float>(), conv_[il].as<float>(), qkvs_.as<float>() + qkvs_per_ * r + col * qst_, g + col * Hk * SV,
                            g + NM * Hk * SV + col * Hv * SV, g + NM * (Hk * SV + Hv * SV) + (size_t) col * 2 * Hv});

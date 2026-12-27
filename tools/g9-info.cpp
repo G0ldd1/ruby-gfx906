@@ -14,6 +14,8 @@
 // No GPU needed.
 #include "gguf_file.h"
 #include "config.h"
+#include "../src/models/nemotron-cascade3/cascade.h"
+#include "planner.h"
 #include "repack.h"
 #include "model.h"
 #include "mv.h"
@@ -39,7 +41,8 @@ static int block_of(const std::string & n) {   // blk.<i>. -> i, else -1
 static bool engine_mat(const ModelConfig & mc, const TensorInfo & t) {
     if (mc.arch == Arch::QWEN35) return qwen35_is_mat(t, mc.qwen.qwen4);
     if (mc.arch == Arch::GLIMMER) return glimmer_is_mat(t);
-    return inkling_is_mat(t);
+    if (mc.arch == Arch::INKLING) return inkling_is_mat(t);
+    return false;
 }
 
 static void layouts(const GGUFFile & f, const ModelConfig & mc) {
@@ -130,7 +133,15 @@ int main(int argc, char ** argv) {
     try {
         GGUFFile f;
         f.open(argv[1]);
-        if (lays) { layouts(f, load_config(f)); return 0; }
+        if (lays) {
+            ModelConfig lm = load_config(f);
+            if (lm.arch == Arch::NEMOTRON) {
+                printf("%s: tensor layouts are not classified (%s)\n", f.arch().c_str(),
+                       Cascade::matches(lm) ? "Cascade-3 uses packed projections and native embedding rows" : "unknown Nemotron geometry");
+                return 0;
+            }
+            layouts(f, lm); return 0;
+        }
         printf("%s\n  arch %s, %zu tensors, %.2f GB\n", f.path().c_str(), f.arch().c_str(), f.tensors().size(), f.file_size() / 1e9);
         for (auto & m : f.missing_files()) printf("  not found: %s (the Qwen4 n-gram table is looked for at load: G9_PLE)\n", m.c_str());
         if (keys) for (auto & k : f.keys()) if (k.rfind("tokenizer.", 0) != 0) printf("  %s = %s\n", k.c_str(), f.describe(k).c_str());
@@ -162,8 +173,15 @@ int main(int argc, char ** argv) {
         for (auto & [k, v] : hist) printf(" %s %.1f%% (%d)", k.c_str(), 100.0 * v.first / total, v.second);
         printf("\n  matrices without a v4 layout: %.3f GB\n", unsup / 1e9);
         printf("  matrices without a decode or prefill kernel: %.3f GB%s\n", gap / 1e9, gap ? " (Qwen: the load stops, G9_LOAD_CHECK; else the first prompt fails)" : "");
-        if (fit && qwen) fit_report(argv[1], f, mc.qwen, fit_gb);
-        if (fit && mc.arch == Arch::GLIMMER) fit_report_glimmer(f, mc.glim, fit_gb);
+        if (fit) {
+            if (Cascade::matches(mc)) {
+                std::vector<const TensorInfo *> tensors;
+                auto bytes = Cascade::validate(f, mc, tensors);
+                auto plan = plan_memory(mc, bytes, size_t(fit_gb * 1e9), 0, 1, KvType::F16, 0);
+                printf("  %s\n", plan.summary().c_str());
+            } else if (qwen || mc.arch == Arch::NEMOTRON) fit_report(argv[1], f, mc.qwen, fit_gb);
+            else if (mc.arch == Arch::GLIMMER) fit_report_glimmer(f, mc.glim, fit_gb);
+        }
     } catch (std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
         return 1;

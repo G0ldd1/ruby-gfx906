@@ -34,6 +34,7 @@
 #include "config.h"
 #include "qwen35.h"
 #include "inkling.h"
+#include "../src/models/nemotron-cascade3/cascade.h"
 #include "flint.h"
 #include "flint_spec.h"
 #include "text.h"
@@ -2091,6 +2092,74 @@ private:
     std::vector<Card> C_;
 };
 
+class CascadeEngine final : public GenEngine {
+    std::mutex mu;
+    std::unique_ptr<Cascade> model;
+    int ctx, dev;
+public:
+    CascadeEngine(const std::string &path, int n, int card) : ctx(n), dev(card) {
+        G9_CK(hipSetDevice(dev));
+        tx = std::make_unique<Text>(path);
+        GGUFFile f;
+        f.open(path);
+        model = std::make_unique<Cascade>(f, ctx);
+    }
+    int n_slots() const override { return 1; }
+    int n_embd() const override { return 2688; }
+    GenOut generate(const std::vector<int32_t> &T, const GenReq &r,
+                    const std::function<bool(const std::string &, bool)> &on_text) override {
+        std::lock_guard<std::mutex> lk(mu);
+        G9_CK(hipSetDevice(dev));
+        if (!r.imgs.empty() || T.empty() || T.size() >= size_t(ctx))
+            throw std::runtime_error("Cascade needs a text prompt shorter than context");
+        GenOut out;
+        out.n_prompt = T.size();
+        out.finish = "length";
+        auto start = clk::now();
+        model->reset();
+        if (!model->prefill(T, [&] { return r.gone && r.gone->load(std::memory_order_relaxed); })) {
+            out.finish = "cancelled";
+            return out;
+        }
+        std::vector<float> lg(model->n_vocab());
+        model->logits_to_host(lg.data());
+        Sampler smp(r.sp, model->n_vocab());
+        for (auto id : T) smp.accept(id);
+        smp.begin_reply();
+        if (r.grammar) smp.set_tool_grammar(*tx, *r.grammar);
+        auto ready = clk::now();
+        out.t_prompt = std::chrono::duration<double>(ready - start).count();
+        size_t hold = 0;
+        for (auto &s : r.stop) if (!s.empty()) hold = std::max(hold, s.size()-1);
+        while (out.n_gen < std::min(r.max_tokens, ctx - out.n_prompt)) {
+            int id = smp.sample(lg.data());
+            smp.accept(id);
+            if (tx->is_eog(id)) { out.finish = "stop"; break; }
+            if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), lg.size(), id, r.logprobs));
+            ++out.n_gen;
+            out.text += tx->piece(id, true);
+            for (auto &s : r.stop) {
+                auto i = out.text.find(s);
+                if (!s.empty() && i != std::string::npos) {
+                    out.text.resize(i);
+                    out.stop_word = s;
+                    out.finish = "stop";
+                    break;
+                }
+            }
+            if (out.finish == "stop") break;
+            auto safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), hold)));
+            if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; break; }
+            if (out.n_gen == std::min(r.max_tokens, ctx - out.n_prompt)) break;
+            model->decode(id);
+            model->logits_to_host(lg.data());
+        }
+        out.t_gen = std::chrono::duration<double>(clk::now() - ready).count();
+        if (out.finish != "cancelled") on_text(out.text, true);
+        return out;
+    }
+};
+
 class InkEngine : public GenEngine {
 public:
     InkEngine(const std::string & path, int n_ctx, bool kv_q8, int dev = 0) : n_ctx_(n_ctx), dev_(dev) {
@@ -3072,7 +3141,7 @@ static int ink_card(const std::string & cards_arg) {
 }
 
 int clef_main(int argc, char ** argv);
-int main(int argc, char ** argv) {
+static int run(int argc, char ** argv) {
     if (argc>1 && std::string(argv[1])=="--clef") return clef_main(argc,argv);
     std::string cards_arg = getenv("G9_CARDS") ? getenv("G9_CARDS") : "";   // --cards A,B
     g9diag::log_init();   // stderr unchanged; its last 200 lines kept for /v1/diag
@@ -3160,6 +3229,7 @@ int main(int argc, char ** argv) {
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
     // embedding / reranker models first: the chat model's fit check then sees the VRAM they hold
     try { rag.load(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
+    bool cascade = false;
     bool small_schema_room = false, tool_checkpoint = false;
     bool vision_prefix = false;
     Arch arch = Arch::QWEN35;
@@ -3171,6 +3241,13 @@ int main(int argc, char ** argv) {
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
+        cascade = Cascade::matches(mc);
+        if (cascade) {
+            ink_dev = ink_card(cards_arg);
+            if (n_slots != 1 || kv_q8 || mtp_d > 0 || !mmproj.empty() || !dflash_path.empty())
+                throw std::runtime_error("Cascade supports one text slot, F16 KV, no speculation");
+            mtp_d = 0;
+        }
         tool_checkpoint = arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                           getenv("G9_TOOL_CHECKPOINT") && std::string(getenv("G9_TOOL_CHECKPOINT")) == "1";
         small_schema_room = arch == Arch::QWEN35 && !mc.qwen.moe && mc.qwen.n_embd == 2560 && mc.qwen.n_layer == 32;
@@ -3178,7 +3255,7 @@ int main(int argc, char ** argv) {
         vision_prefix = !mmproj.empty() && !sys_checkpoint && !getenv("G9_SYS_CHECKPOINT") && !edit_checkpoint &&
                         n_slots == 1 && dflash_path.empty() && arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                         mc.qwen.n_layer == 32 && (mc.qwen.n_embd == 2560 || mc.qwen.n_embd == 4096);
-        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::FLINT && arch != Arch::GLIMMER) throw std::runtime_error("unsupported architecture");
+        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::FLINT && arch != Arch::GLIMMER && !cascade) throw std::runtime_error("unsupported architecture");
         if (arch == Arch::GLIMMER) {
             if (n_slots > 1) fprintf(stderr, "g9-server: Muse Glimmer runs one sequence: --slots %d is not used (requests queue)\n", n_slots);
             n_slots = 1;
@@ -3277,6 +3354,7 @@ int main(int argc, char ** argv) {
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
+        else if (cascade) engp = std::make_unique<CascadeEngine>(argv[1], n_ctx, ink_dev);
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
@@ -3306,11 +3384,12 @@ int main(int argc, char ** argv) {
         strftime(b, sizeof b, "%Y-%m-%d", &lt);
         glim_date = getenv("G9_GL_DATE") ? getenv("G9_GL_DATE") : b;
     }
-    g9diag::Diag diag({argv[1], alias, arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35", kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
+    const std::string arch_label = cascade ? "nemotron_h_moe" : arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35";
+    g9diag::Diag diag({argv[1], alias, arch_label, kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });
 
-    const std::string arch_name = arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35";
+    const std::string arch_name = arch_label;
     const int64_t model_bytes = file_size(argv[1]);
     std::string digest;   // Ollama lists a sha256 digest: a stable stand-in from the path and size (no hashing of GBs)
     {
@@ -4231,4 +4310,15 @@ int main(int argc, char ** argv) {
     svr.set_socket_options([](auto s) { int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *) &one, sizeof one); });
     if (!svr.listen(host, port)) { fprintf(stderr, "g9-server: cannot listen on %s:%d\n", host.c_str(), port); return 1; }
     return 0;
+}
+
+
+// An unsupported or metadata-only model must be reported and exit 1, never end the process on an uncaught throw.
+int main(int argc, char ** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "g9-server: %s\n", e.what());
+        return 1;
+    }
 }

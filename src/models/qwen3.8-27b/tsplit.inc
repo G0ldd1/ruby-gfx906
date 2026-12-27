@@ -291,7 +291,7 @@ static TensorSlice ts_slice(const QwenConfig & c, const TensorInfo & t) {
     if (n == "attn_q.weight") return {1, 2 * c.n_head * hd};
     if (n == "attn_k.weight" || n == "attn_v.weight") return {1, c.n_head_kv * hd};
     if (n == "attn_output.weight") return {0, c.n_head * hd};
-    if (c.is_recr[il]) {
+    if (c.is_recr(il)) {
         if (n == "attn_qkv_gate.weight" || n == "attn_qkv.weight" || n == "attn_gate.weight" || n == "ssm_conv1d.weight") return {1, kd};
         if (n == "ssm_beta_alpha.weight" || n == "ssm_beta.weight" || n == "ssm_alpha.weight") return {1, hk};
         if (n == "ssm_dt.bias" || n == "ssm_a") return {0, hk};

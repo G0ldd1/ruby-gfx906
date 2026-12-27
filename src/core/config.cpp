@@ -29,21 +29,64 @@ QwenConfig rs_config(const QwenConfig & c0) {
 
 int QwenConfig::n_attn_layers() const {
     int n = 0;
-    for (int i = 0; i < n_layer; ++i) n += !is_recr[i];
+    for (int i = 0; i < n_layer; ++i) n += is_attn(i);
     return n;
 }
 
+int QwenConfig::n_recr_layers() const {
+    int n = 0;
+    for (int i = 0; i < n_layer; ++i) n += is_recr(i);
+    return n;
+}
+
+int QwenConfig::n_ffn_only_layers() const {
+    int n = 0;
+    for (int i = 0; i < n_layer; ++i) n += is_ffn_only(i);
+    return n;
+}
+
+std::string QwenConfig::recr_text() const {
+    // GDN: head_v_dim == state, so the shipped wording stays as it is. Mamba2 / GDP: the two differ, so say which is which.
+    if (recr_form == RecurrentForm::Gdn)
+        return std::to_string(n_recr_layers()) + " layers, " + std::to_string(ssm_v_heads) + " v / " +
+               std::to_string(ssm_k_heads) + " k heads x " + std::to_string(ssm_state);
+    return std::to_string(n_recr_layers()) + " layers, " + std::to_string(ssm_v_heads) + " heads x " +
+           std::to_string(head_v_dim()) + " wide, state " + std::to_string(ssm_state);
+}
+
+size_t QwenConfig::recr_state_one() const {
+    // one Recurrent layer's delta state, fp32; the same product for GDN, Mamba2 (64 x 64 x 128) and GDP (24 x 64 x 128)
+    return (size_t) ssm_v_heads * head_v_dim() * ssm_state * 4;
+}
+
+size_t QwenConfig::conv_state_one() const {
+    return (size_t) (ssm_conv - 1) * conv_dim() * 4;
+}
+
+int QwenConfig::kv_heads_total(int lo, int hi) const {
+    int n = 0;
+    for (int i = lo; i < hi; ++i) if (is_attn(i)) n += n_head_kv_at(i);
+    return n;
+}
+
+bool QwenConfig::kv_heads_uniform(int lo, int hi) const {
+    int v = -1;
+    for (int i = lo; i < hi; ++i) {
+        if (!is_attn(i)) continue;
+        if (v < 0) v = n_head_kv_at(i);
+        else if (n_head_kv_at(i) != v) return false;
+    }
+    return true;
+}
+
 size_t QwenConfig::gdn_state_bytes() const {
-    size_t n_recr = 0;
-    for (int i = 0; i < n_layer; ++i) n_recr += is_recr[i];
-    const size_t ssm = (size_t) ssm_v_heads * head_v_dim() * ssm_state * 4;
-    const size_t conv = (size_t) (ssm_conv - 1) * conv_dim() * 4;
-    return n_recr * (ssm + conv);
+    return (size_t) n_recr_layers() * (recr_state_one() + conv_state_one());
 }
 
 size_t QwenConfig::kv_bytes_per_token(int kx2, int vx2) const {
-    const size_t per = (size_t) n_head_kv * head_dim;
-    return (size_t) n_attn_layers() * per * (kx2 + vx2) / 2;
+    size_t per = 0;
+    for (int i = 0; i < n_layer; ++i) if (is_attn(i)) per += (size_t) n_head_kv_at(i) * head_dim;
+    return per * (kx2 + vx2) / 2;
 }
 
 size_t QwenConfig::moe_row_bytes() const {
@@ -68,6 +111,32 @@ static int count_blocks(const GGUFFile & f) {
     int n = b.empty() ? 0 : *b.rbegin() + 1;
     need((int) b.size() == n, "block indices are not contiguous");
     return n;
+}
+
+// A per-block integer array, read strictly: the file's own type decides whether it is an array (a one-element array
+// stays an array), the length must equal the block count the caller expects, and every entry is range-checked before
+// it narrows to int. A scalar is broadcast to the block count, which is what the shipped arches store.
+static std::vector<int> block_ints(const GGUFFile & f, const char * key, size_t want, const char * what,
+                                   int64_t lo, int64_t hi) {
+    if (!f.has(key)) throw std::runtime_error(std::string("config: missing ") + what);
+    std::vector<int64_t> raw;
+    if (f.is_array(key)) {
+        raw = f.get_int_arr(key, want);                       // throws when the array length is not want
+        if (raw.size() != want)
+            throw std::runtime_error(std::string("config: ") + what + " has " + std::to_string(raw.size()) +
+                                     " entries, the model has " + std::to_string(want) + " blocks");
+    } else {
+        raw.assign(want, f.get_int(key));
+    }
+    std::vector<int> out;
+    out.reserve(want);
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] < lo || raw[i] > hi)
+            throw std::runtime_error(std::string("config: ") + what + " entry " + std::to_string(i) + " = " +
+                                     std::to_string(raw[i]) + " outside [" + std::to_string(lo) + ", " + std::to_string(hi) + "]");
+        out.push_back((int) raw[i]);
+    }
+    return out;
 }
 
 static QwenConfig load_qwen(const GGUFFile & f) {
@@ -95,9 +164,17 @@ static QwenConfig load_qwen(const GGUFFile & f) {
         c.n_ff = (int) f.get_int(".feed_forward_length");
     }
     c.n_ctx_train = (int) f.get_int(".context_length");
-    c.n_head = (int) f.get_int(".attention.head_count");
-    c.n_head_kv = (int) f.get_int(".attention.head_count_kv");
+    {   // head counts: a scalar broadcast over blocks (the shipped arches) or one entry per block. The file's own
+        // kind decides, so a one-element array is an array and not a scalar. The scalars carry the widest block,
+        // which is what the buffer budgets consume; every arithmetic below uses the per-block values.
+        c.n_head_l = block_ints(f, ".attention.head_count", (size_t) c.n_layer_all, "attention.head_count", 1, 4096);
+        c.n_head_kv_l = block_ints(f, ".attention.head_count_kv", (size_t) c.n_layer_all, "attention.head_count_kv", 1, 4096);
+        c.n_head = *std::max_element(c.n_head_l.begin(), c.n_head_l.end());
+        c.n_head_kv = *std::max_element(c.n_head_kv_l.begin(), c.n_head_kv_l.end());
+    }
     need2(c.n_head > 0 && c.n_head_kv > 0 && c.n_head % c.n_head_kv == 0, "attention head counts");
+    for (int i = 0; i < c.n_layer_all; ++i)   // divisibility per block: a global maximum proves nothing about a layer
+        need2(c.n_head_at(i) % c.n_head_kv_at(i) == 0, "per-block head_count % head_count_kv");
     c.head_dim = (int) f.get_int(".attention.key_length", c.n_embd / c.n_head);
     need((int) f.get_int(".attention.value_length", c.head_dim) == c.head_dim, "key_length != value_length");
     c.eps = (float) f.get_f(".attention.layer_norm_rms_epsilon");
@@ -117,15 +194,16 @@ static QwenConfig load_qwen(const GGUFFile & f) {
     c.ssm_k_heads = (int) f.get_int(".ssm.group_count");
     need2(c.ssm_v_heads > 0 && c.ssm_k_heads > 0 && c.ssm_state > 0 && c.ssm_conv >= 1, "ssm head counts / state / conv kernel");
     need(c.ssm_inner % c.ssm_v_heads == 0, "ssm inner % v heads");
-    need(c.head_v_dim() == c.ssm_state, "head_v_dim != state size (ggml_gated_delta_net needs S_k == S_v)");
+    if (c.recr_form == RecurrentForm::Gdn)   // only GDN runs ggml_gated_delta_net; Mamba2 and GDP differ by design
+        need(c.head_v_dim() == c.ssm_state, "head_v_dim != state size (ggml_gated_delta_net needs S_k == S_v)");
     need(c.ssm_v_heads % c.ssm_k_heads == 0, "v heads % k heads");
-    c.is_recr.assign(c.n_layer_all, false);
+    c.role.assign(c.n_layer_all, LayerRole::Attention);
     if (f.has(".attention.recurrent_layers")) {
         auto r = f.get_int_arr(".attention.recurrent_layers", c.n_layer_all);
-        for (int i = 0; i < c.n_layer_all; ++i) c.is_recr[i] = r[i] != 0;
+        for (int i = 0; i < c.n_layer_all; ++i) if (r[i] != 0) c.role[i] = LayerRole::Recurrent;
     } else {
         const int iv = (int) f.get_int(".full_attention_interval", 4);
-        for (int i = 0; i < c.n_layer_all; ++i) c.is_recr[i] = i < c.n_layer && (i + 1) % iv != 0;
+        for (int i = 0; i < c.n_layer_all; ++i) if (i < c.n_layer && (i + 1) % iv != 0) c.role[i] = LayerRole::Recurrent;
     }
     const TensorInfo & emb = f.at("token_embd.weight");
     need(emb.ne[0] == c.n_embd, "token_embd width");
@@ -164,14 +242,14 @@ static QwenConfig load_qwen(const GGUFFile & f) {
     // shape checks against the tensor table
     for (int il = 0; il < c.n_layer; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
-        if (c.is_recr[il] && c.qwen4) {   // merged qkv | z and beta | alpha (split into row views at load)
+        if (c.is_recr(il) && c.qwen4) {   // merged qkv | z and beta | alpha (split into row views at load)
             const TensorInfo & qz = f.at(p + "attn_qkv_gate.weight");
             need(qz.ne[0] == c.n_embd && qz.ne[1] == c.conv_dim() + c.ssm_inner, p + "attn_qkv_gate shape");
             need(c.conv_dim() % 64 == 0, "conv_dim % 64 (attn_qkv_gate split at a v4 row group)");
             need(f.at(p + "ssm_beta_alpha.weight").ne[1] == 2 * c.ssm_v_heads, p + "ssm_beta_alpha shape");
             need(f.at(p + "ssm_conv1d.weight").ne[0] == c.ssm_conv, p + "conv kernel");
             need(f.at(p + "ssm_out.weight").ne[0] == c.ssm_inner, p + "ssm_out shape");
-        } else if (c.is_recr[il]) {
+        } else if (c.is_recr(il)) {
             const TensorInfo & qkv = f.at(p + "attn_qkv.weight");
             need(qkv.ne[0] == c.n_embd && qkv.ne[1] == c.conv_dim(), p + "attn_qkv shape");
             need(f.at(p + "attn_gate.weight").ne[1] == c.ssm_inner, p + "attn_gate shape");
@@ -246,6 +324,131 @@ std::vector<int> InklingConfig::eval_block() const {
         for (int b = loop_start; b < loop_end; ++b) r.push_back(b);
     for (int b = loop_end; b < n_block; ++b) r.push_back(b);
     return r;
+}
+
+// Nemotron-H metadata also covers files outside the Cascade runtime contract. Without a
+// hybrid_override_pattern key, the mixer of a block is decided by what its tensors are, then cross-checked against
+// the per-block head arrays, before any zero count is used.
+static QwenConfig load_nemotron(const GGUFFile & f) {
+    QwenConfig c;
+    c.n_layer_all = (int) f.get_int(".block_count");
+    c.n_nextn = (int) f.get_int(".nextn_predict_layers", 0);
+    need2(c.n_layer_all >= 1 && c.n_layer_all <= 4096 && c.n_nextn == 0, "nemotron_h_moe block_count / nextn_predict_layers");
+    c.n_layer = c.n_layer_all;
+    c.n_embd = (int) f.get_int(".embedding_length");
+    c.n_ctx_train = (int) f.get_int(".context_length");
+    c.n_vocab = (int) f.get_int(".vocab_size");
+    need2(c.n_embd >= 64 && c.n_embd <= (1 << 16) && c.n_vocab >= 2 && c.n_vocab <= (1 << 21) &&
+          c.n_ctx_train >= 8 && c.n_ctx_train <= (1 << 30), "embedding_length / vocab_size / context_length range");
+    c.eps = (float) f.get_f(".attention.layer_norm_rms_epsilon", 1e-5);
+    c.rope_base = (float) f.get_f(".rope.freq_base", 10000.0);
+
+    c.n_head_l = block_ints(f, ".attention.head_count", (size_t) c.n_layer_all, "attention.head_count", 0, 4096);
+    c.n_head_kv_l = block_ints(f, ".attention.head_count_kv", (size_t) c.n_layer_all, "attention.head_count_kv", 0, 4096);
+    c.head_dim = (int) f.get_int(".attention.key_length");
+    need2(c.head_dim >= 8 && c.head_dim <= 4096, "attention.key_length");
+    c.n_head = *std::max_element(c.n_head_l.begin(), c.n_head_l.end());
+    c.n_head_kv = *std::max_element(c.n_head_kv_l.begin(), c.n_head_kv_l.end());
+
+    // Mamba2 sizes: the files give time_step_rank as the head count (as the Qwen GDN readers do), group_count as the
+    // group count, and ssm_size = heads x d_state as a cross-check rather than a second source of truth.
+    c.ssm_conv = (int) f.get_int(".ssm.conv_kernel");
+    c.ssm_inner = (int) f.get_int(".ssm.inner_size");
+    c.ssm_state = (int) f.get_int(".ssm.state_size");
+    c.ssm_v_heads = (int) f.get_int(".ssm.time_step_rank");
+    c.ssm_k_heads = (int) f.get_int(".ssm.group_count");
+    // These files carry no ssm.ssm_size: the head count is ssm.time_step_rank and the head width is inner / heads.
+    // What the arithmetic depends on is confirmed against the tensors below, not against another metadata key.
+    need2(c.ssm_conv >= 1 && c.ssm_conv <= 64 && c.ssm_state >= 1 && c.ssm_state <= 4096 &&
+          c.ssm_inner >= 1 && c.ssm_inner <= (1 << 20) && c.ssm_v_heads >= 1 && c.ssm_v_heads <= (1 << 16) &&
+          c.ssm_k_heads >= 1 && c.ssm_k_heads <= 4096, "ssm.* sizes");
+    need2(c.ssm_inner % c.ssm_v_heads == 0, "ssm inner % heads");
+    need2(c.ssm_v_heads % c.ssm_k_heads == 0, "ssm heads % group_count");
+
+    c.moe = true;
+    c.moe_routing_declared = false;   // no gating function or renormalisation key in these files
+    c.n_expert = (int) f.get_int(".expert_count");
+    c.n_expert_used = (int) f.get_int(".expert_used_count");
+    c.expert_ff = (int) f.get_int(".expert_feed_forward_length");
+    c.shexp_ff = (int) f.get_int(".expert_shared_feed_forward_length", 0);
+    c.n_shexp = (int) f.get_int(".expert_shared_count", 0);
+    c.exp_weights_norm = f.get_int(".expert_weights_norm", 0) != 0;   // get_int reads a bool metadata value
+    c.exp_weights_scale = (float) f.get_f(".expert_weights_scale", 0.0);
+    const int64_t rdims = f.has(".rope.dimension_count") ? f.get_int(".rope.dimension_count") : c.head_dim;
+    need2(rdims >= 2 && rdims <= (1 << 20) && rdims <= (int64_t) c.head_dim && rdims % 2 == 0,
+          "rope.dimension_count: 2 <= value <= attention.key_length, even, checked before narrowing");
+    c.rope_dims = (int) rdims;
+    c.attn_scale = 1.0f / std::sqrt(float(c.head_dim));
+    need2(c.n_shexp >= 0 && c.n_shexp <= 64, "expert_shared_count");
+    std::vector<int> ffl = block_ints(f, ".feed_forward_length", (size_t) c.n_layer_all, "feed_forward_length", 0, (1 << 20));
+    c.n_ff = *std::max_element(ffl.begin(), ffl.end());
+    need2(c.n_expert >= 1 && c.n_expert <= 65536 && c.n_expert_used >= 0 && c.n_expert_used <= c.n_expert &&
+          c.expert_ff >= 1 && c.expert_ff <= (1 << 20) && c.shexp_ff >= 0 && c.shexp_ff <= (1 << 20) &&
+          c.n_ff >= 0 && c.n_ff <= (1 << 20), "expert counts and widths");
+
+    // roles from the tensors
+    c.recr_form = RecurrentForm::Mamba2;
+    c.role.assign(c.n_layer_all, LayerRole::FfnOnly);
+    int n_attn = 0, n_recr = 0, n_ffn = 0;
+    for (int i = 0; i < c.n_layer; ++i) {
+        const std::string p = "blk." + std::to_string(i) + ".";
+        const bool ssm = f.find(p + "ssm_in.weight") != nullptr;
+        const bool attn = f.find(p + "attn_q.weight") != nullptr;
+        const bool routed = f.find(p + "ffn_gate_inp.weight") != nullptr;
+        const bool ex_up = f.find(p + "ffn_up_exps.weight") != nullptr;
+        const bool ex_down = f.find(p + "ffn_down_exps.weight") != nullptr;
+        const bool sh_up = f.find(p + "ffn_up_shexp.weight") != nullptr;
+        const bool sh_down = f.find(p + "ffn_down_shexp.weight") != nullptr;
+        const bool ffn_family = routed || ex_up || ex_down || sh_up || sh_down ||
+                                f.find(p + "ffn_up.weight") != nullptr || f.find(p + "ffn_gate.weight") != nullptr;
+        if (ssm || attn)   // in this schema a mixer block carries no FFN tensors at all, and the reverse
+            need2(!ffn_family, "a block that carries a mixer family and an FFN family: nemotron_h_moe keeps them in separate blocks");
+        need2(!(ssm && attn), "a block with both ssm_in and attn_q (a mixed mixer is not supported)");
+        if (ssm) { c.role[i] = LayerRole::Recurrent; ++n_recr; }
+        else if (attn) { c.role[i] = LayerRole::Attention; ++n_attn; }
+        else {
+            need2(routed || ex_up || ex_down, "a block with neither a mixer family nor an FFN family: its role cannot be derived");
+            need2(routed && ex_up && ex_down,
+                  "an FFN block without the router and both expert projections: the role needs complete evidence");
+            if (c.n_shexp > 0)
+                need2(sh_up && sh_down,
+                      "expert_shared_count promises a shared expert but this block has no shared-expert tensors");
+            const TensorInfo * rb = f.find(p + "exp_probs_b.bias");
+            need2(rb != nullptr, "an FFN block without its own router bias tensor (blk.N.exp_probs_b.bias)");
+            need2(rb->ne[0] == (int64_t) c.n_expert, "router bias width vs expert_count");
+            ++c.n_router_bias;
+            c.role[i] = LayerRole::FfnOnly; ++n_ffn;
+        }
+        need2((ffl[i] > 0) == routed, "feed_forward_length vs the MoE tensors");
+    }
+    // cross-check the derived roles against the head arrays, then validate the shapes that arithmetic depends on
+    for (int i = 0; i < c.n_layer; ++i) {
+        const std::string p = "blk." + std::to_string(i) + ".";
+        if (c.is_attn(i)) {
+            need2(c.n_head_at(i) > 0 && c.n_head_kv_at(i) > 0, "an Attention block without head counts");
+            need2(c.n_head_at(i) % c.n_head_kv_at(i) == 0, "per-block head_count % head_count_kv");
+            const TensorInfo * q = f.find(p + "attn_q.weight"), * k = f.find(p + "attn_k.weight"), * v = f.find(p + "attn_v.weight");
+            need2(q && k && v, "an Attention block missing q / k / v");
+            need2(q->ne[1] == (int64_t) c.n_head_at(i) * c.head_dim, "attn_q rows vs head_count x key_length");
+            need2(k->ne[1] == (int64_t) c.n_head_kv_at(i) * c.head_dim && v->ne[1] == k->ne[1], "attn_k / attn_v rows vs head_count_kv x key_length");
+        } else {
+            need2(c.n_head_kv_at(i) == 0, "a non-Attention block carrying kv heads");
+        }
+        if (c.is_recr(i)) {
+            const TensorInfo * in = f.find(p + "ssm_in.weight"), * cv = f.find(p + "ssm_conv1d.weight"), * out = f.find(p + "ssm_out.weight");
+            need2(in && cv && out, "a Recurrent block missing ssm_in / ssm_conv1d / ssm_out");
+            need2(cv->ne[0] == c.ssm_conv && cv->ne[1] == (int64_t) c.conv_dim(), "ssm_conv1d shape vs conv_kernel and the derived conv dim");
+            need2(in->ne[1] == (int64_t) c.ssm_inner + c.conv_dim() + c.ssm_v_heads, "ssm_in rows vs inner + BCx + dt rank");
+            need2(out->ne[0] == (int64_t) c.ssm_inner, "ssm_out columns vs ssm.inner_size");
+        }
+    }
+    need2(n_attn + n_recr + n_ffn == c.n_layer, "role census");
+    if (const TensorInfo * e = f.find("token_embd.weight"))     // the vocabulary the weights can actually address
+        need2(e->ne[1] >= c.n_vocab, "token_embd rows vs vocab_size");
+    else
+        need2(false, "token_embd.weight missing");
+    c.kind_label = "nemotron_h_moe";
+    return c;
 }
 
 static InklingConfig load_inkling(const GGUFFile & f) {
@@ -444,6 +647,9 @@ ModelConfig load_config(const GGUFFile & f) {
     } else if (f.arch() == "inkling2" || f.arch() == "inkling2_loop") {
         m.arch = Arch::INKLING;
         m.ink = load_inkling(f);
+    } else if (f.arch() == "nemotron_h_moe") {
+        m.arch = Arch::NEMOTRON;
+        m.qwen = load_nemotron(f);
     } else if (f.arch() == "flint") {
         m.arch = Arch::FLINT;
         m.flint = load_flint(f);
@@ -457,27 +663,48 @@ ModelConfig load_config(const GGUFFile & f) {
     return m;
 }
 
+// A CLI tool that handles only some architectures: an unsupported file is a clean rejection, not a crash.
+ModelConfig load_config_or_exit(const GGUFFile & f, const char * who) {
+    try {
+        return load_config(f);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "%s: %s\n", who, e.what());
+        fflush(stderr);
+        exit(1);
+    }
+}
 std::string ModelConfig::summary() const {
     std::ostringstream o;
-    if (arch == Arch::QWEN35) {
+    if (qwen.n_layer_all > 0) {
         const auto & c = qwen;
-        o << (c.qwen4 ? "qwen4exp: " : c.moe ? "qwen35moe: " : "qwen35: ") << c.n_layer << " layers (+" << c.n_nextn << " nextn, mtp " << (c.has_mtp ? "present" : "absent") << ")"
+        o << (c.kind_label.empty() ? (c.qwen4 ? "qwen4exp: " : c.moe ? "qwen35moe: " : "qwen35: ") : c.kind_label + ": ") << c.n_layer << " layers (+" << c.n_nextn << " nextn, mtp " << (c.has_mtp ? "present" : "absent") << ")"
           << ", embd " << c.n_embd << ", ff " << c.n_ff << ", vocab " << c.n_vocab << ", ctx " << c.n_ctx_train << "\n"
           << "  attention: " << c.n_attn_layers() << " layers, " << c.n_head << " q / " << c.n_head_kv << " kv heads x " << c.head_dim
-          << ", rope " << c.rope_dims << " dims base " << c.rope_base << " sections [" << c.rope_sections[0] << "," << c.rope_sections[1]
+          << (arch == Arch::NEMOTRON ? ", no RoPE applied, GGUF rope " : ", rope ") << c.rope_dims << " dims base " << c.rope_base << " sections [" << c.rope_sections[0] << "," << c.rope_sections[1]
           << "," << c.rope_sections[2] << "," << c.rope_sections[3] << "], scale " << c.attn_scale << "\n"
-          << "  gdn: " << (c.n_layer - c.n_attn_layers()) << " layers, " << c.ssm_v_heads << " v / " << c.ssm_k_heads << " k heads x "
-          << c.ssm_state << ", conv " << c.ssm_conv << " x " << c.conv_dim() << "\n"
-          << (c.moe ? "  moe: " + std::to_string(c.n_expert) + " experts, top " + std::to_string(c.n_expert_used) +
-                      " (softmax, renormalised), expert ff " + std::to_string(c.expert_ff) + ", shared expert ff " +
-                      std::to_string(c.shexp_ff) + " (sigmoid gate)\n" : std::string())
+          << "  " << (c.recr_form == RecurrentForm::Gdn ? "gdn" : c.recr_form == RecurrentForm::Mamba2 ? "mamba2" : "gdp")
+          << ": " << c.recr_text() << ", conv " << c.ssm_conv << " x " << c.conv_dim() << "\n"
+          << (c.n_ffn_only_layers() ? "  ffn-only: " + std::to_string(c.n_ffn_only_layers()) + " layers (the routed experts are the mixer)\n" : std::string())
+          << (c.moe ? (!c.moe_routing_declared
+                        ? "  moe: " + std::to_string(c.n_expert) + " experts, top " + std::to_string(c.n_expert_used) +
+                          ", expert ff " + std::to_string(c.expert_ff) + ", " + std::to_string(c.n_shexp) +
+                          " shared expert(s) ff " + std::to_string(c.shexp_ff) + ", expert weights " +
+                          (c.exp_weights_norm ? "normalised" : "not normalised") + ", scale " +
+                          std::to_string(c.exp_weights_scale) + ", router bias on " + std::to_string(c.n_router_bias) +
+                          " of " + std::to_string(c.n_ffn_only_layers()) + " FFN blocks, " +
+                          std::to_string(c.n_expert) + " wide each" +
+                          " (the file states no gating function, Cascade uses sigmoid and squared ReLU)\n"
+                        : "  moe: " + std::to_string(c.n_expert) + " experts, top " + std::to_string(c.n_expert_used) +
+                          " (softmax, renormalised), expert ff " + std::to_string(c.expert_ff) +
+                          ", shared expert ff " + std::to_string(c.shexp_ff) + " (sigmoid gate)\n")
+                    : std::string())
           << (c.qwen4 ? "  qwen4: " + std::to_string(c.hc) + " hc streams (rank " + std::to_string(c.hc_rank) + "), ple at blk." +
                         std::to_string(c.ple_layer) + " (" + std::to_string(c.ple_heads()) + " heads x " + std::to_string(c.ple_dim) +
                         "), indexer " + std::to_string(c.idx_heads) + " x " + std::to_string(c.idx_dim) + " top " +
                         std::to_string(c.idx_topk) + " pool " + std::to_string(c.idx_pool) + "\n" : std::string())
           << "  state per sequence " << c.gdn_state_bytes() / 1e6 << " MB, f16 KV " << c.kv_bytes_per_token(4, 4) / 1024.0 << " KiB/token"
           << ", eps " << c.eps << "\n  attention blocks:";
-        for (int i = 0; i < c.n_layer_all; ++i) if (!c.is_recr[i]) o << " " << i;
+        for (int i = 0; i < c.n_layer_all; ++i) if (c.is_attn(i)) o << " " << i;
     } else if (arch == Arch::FLINT) {
         const auto & c = flint;
         o << "flint: " << c.n_layer << " layers (" << c.n_dense_lead << " dense), embd " << c.n_embd << ", vocab " << c.n_vocab << ", ctx " << c.n_ctx_train

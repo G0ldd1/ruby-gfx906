@@ -171,7 +171,7 @@ static int argmax(const float * v, int n) {
 
 static double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0 : v[v.size() / 2]; }
 
-int main(int argc, char ** argv) {
+static int run(int argc, char ** argv) {
     if (argc < 2) { fprintf(stderr, "usage: g9-lab MODEL.gguf [--fifo PATH] [--idle-exit SEC] [--ctx N] [--prompt T | --prompt-file P] [--prompt-tokens N]\n"); return 1; }
     setvbuf(stdout, nullptr, _IOLBF, 0);
     std::string fifo, prompt = "The history of the Roman Empire is traditionally divided into five periods.", pfile;
@@ -187,12 +187,12 @@ int main(int argc, char ** argv) {
         else if (a == "--prompt-tokens") ptoks_max = std::stoi(next());
         else { fprintf(stderr, "g9-lab: unknown arg %s\n", a.c_str()); return 1; }
     }
-    load_kernels();
-    Text tx(argv[1]);
     GGUFFile f;
     f.open(argv[1]);
-    ModelConfig mc = load_config(f);
-    if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-lab: Qwen models only\n"); return 1; }
+    ModelConfig mc = load_config_or_exit(f, "g9-lab");
+    if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-lab: Qwen models only (this file is %s)\n", f.arch().c_str()); return 1; }
+    Text tx(argv[1]);
+    load_kernels();
     std::unique_ptr<Qwen35> mp;
     try {
         vram_limit_from_env();
@@ -473,4 +473,15 @@ int main(int argc, char ** argv) {
         printf("## done %ld\n", seq);
     }
     return 0;
+}
+
+
+// Nothing in this tool may end the process with an uncaught exception: a file it cannot run is a clean exit 1.
+int main(int argc, char ** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "g9-lab: %s\n", e.what());
+        return 1;
+    }
 }

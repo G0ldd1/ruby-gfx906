@@ -107,7 +107,7 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
         }
         hc_pre(L(il, "hc_attn_"), hres_.as<float>(), B, true, pend);
         dfl_tap(il, B);
-        if (c.is_recr[il]) q4_gdn_b(il, slots, B);
+        if (c.is_recr(il)) q4_gdn_b(il, slots, B);
         else q4_attn_b(il, slots, B);
         hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), B, true, t_.as<float>());
         layer_moe(il, B);
