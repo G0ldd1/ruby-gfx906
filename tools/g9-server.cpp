@@ -1813,6 +1813,7 @@ private:
 
     // what the decoding slots act do next, mt of them able to use MTP: one batched plain step, MTP cycles in turn, or (2
     // slots) one MTP cycle together, by the measured tokens a ms of each
+    bool reader_batch_logged_ = false;
     enum Round { PLAIN, TURNS, PAIR, RAGGED, PIPED };
     Round next_round(const std::vector<int> & act, const std::vector<int> & mt) {
         if (mt.empty()) return PLAIN;
@@ -1825,6 +1826,16 @@ private:
         if (force == PAIR) return can_pair(act, mt) ? PAIR : TURNS;
         const size_t B = act.size();
         const int h = rd_slot_ >= 0;
+        // A cold slot normally forces four serial MTP probes for every writer.
+        // While the Qwen4 reader shares the card, batch crowded rounds instead.
+        // Leave the idle-reader statistics and forced test modes alone.
+        if (h && mc_.qwen.qwen4 && mt.size() >= 4) {
+            if (!reader_batch_logged_) {
+                fprintf(stderr, "g9-server: Qwen4 batching %zu writers beside the prompt reader\n", B);
+                reader_batch_logged_ = true;
+            }
+            return PLAIN;
+        }
         const std::vector<double> & pl_ms = pl_ms_[h];
         const std::vector<int> & pl_n = pl_n_[h];
         const bool pair = can_pair(act, mt);
