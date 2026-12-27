@@ -10,6 +10,9 @@ whose headers Ruby's kernels include (`common.cuh`, `vecdotq.cuh`). The CUDA bac
 
 Local changes:
 
+- `common/jinja/parser.cpp`: accept unary plus and minus where an operand is required, including after a ternary
+  `else`. Test: `tools/g9-nemochonk-test --cpu`.
+
 - `common/parsers/qwen3-coder.cpp`: tool-call parameters are accepted in any order (upstream wants optional ones after
   the required ones, and the whole call fails otherwise). It also reads Python `True` / `False`, values that hold a
   `</parameter>` line and a `<tool_call>` named in the thinking, and its grammar takes each argument once. Test: `tools/g9-q4fuzz`.
