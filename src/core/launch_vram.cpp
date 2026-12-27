@@ -46,7 +46,7 @@ bool fail(const char * w) { fprintf(stderr, "r23: %s failed, launch arguments st
 
 bool window(Queue & q) {
     if (q.cpu) return true;   // kept from a destroyed queue
-    Card & cd = *q.card; const hsa_agent_t gpu = cd.gpu; auto & hdp = cd.hdp; int & render = cd.render;
+    Card & cd = *q.card; hsa_agent_t gpu = cd.gpu; auto & hdp = cd.hdp; int & render = cd.render;
     q.tried = true; q.slots = 2ull * q.q->size; const size_t bytes = q.slots * SLOT;   // a slot is reused two queue lengths later: its launch is long done
     if (!hdp.HDP_MEM_FLUSH_CNTL && (hsa_agent_get_info(gpu, (hsa_agent_info_t) HSA_AMD_AGENT_INFO_HDP_FLUSH, &hdp) || !hdp.HDP_MEM_FLUSH_CNTL)) return fail("HDP flush register");
     if (render < 0) {
