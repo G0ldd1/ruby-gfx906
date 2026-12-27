@@ -3941,23 +3941,30 @@ void Qwen35::layer_moe(int il, int nt) {
         return std::runtime_error(std::string("qwen35: no grouped matvec for the ") + ggml_type_name(W.L.type) + (W.L.row ? " ROW" : "") + " experts");
     };
     if (nt <= mv_cols_) {
-        // 2a. row z = t K + k: x's q8_1 row of token t (one token: q8_ itself), expert ids[z]
-        const void * y = q8_.p;
-        int64_t yz = 0;
-        if (nt > 1) { k_moe_rows<<<nz, 256, 0, st_>>>((const uint32_t *) q8_.p, nullptr, K, nwe, (uint32_t *) myq_.p); y = myq_.p; yz = E / QK8; }
-        static const bool static_pair = [] {
-            const char * flag = getenv("G9_Q6_STATIC_PAIR"), * tune = getenv("G9_TUNE");
-            return flag && std::string(flag) == "1" && tune && !*tune;
-        }();
-        const bool launched = static_pair && c.qwen4 && !mrg && !packed && !rs_ && !split_ && !ts_ && !comm_ &&
-            !o_.share && !o_.reader && o_.n_slots == 1 && o_.dflash_path.empty() && il >= 32 && il < 40 && il < c.n_layer &&
-            E == 2048 && F == 512 && NE == 256 && K == 8 && nt >= 1 && nt <= 8 &&
-            mv_q6_static_pair(Wg, Wu, ids, nz, y, yz, gp, up, GS, st_);
-        if (mrg || (!launched && !mv_q8_ids2(Wg, Wu, ids, nz, y, yz, gp, up, GS, st_))) {   // gate + up: one launch when they match
-            if (!mv_q8_ids(Wg, ids, nz, y, yz, gp, GS, st_)) throw nogk(Wg);
-            if (!mrg && !mv_q8_ids(Wu, ids, nz, y, yz, up, GS, st_)) throw nogk(Wu);
+        static const bool iq_fuse = q4_opt("G9_IQ4_FUSE") && (!getenv("G9_MOE_FUSE") || atoi(getenv("G9_MOE_FUSE")) != 0);
+        const bool fused = iq_fuse && c.qwen4 && !mrg && !packed && !moe_check_ && !split_ && !comm_ && !rs_ &&
+            !o_.share && !o_.reader && o_.n_slots == 1 && il < c.n_layer && E == 2048 && F == 512 && K == 8 && NE == 256 &&
+            Wd.L.type == GGML_TYPE_Q4_K && Wg.L.type == GGML_TYPE_IQ4_XS &&
+            mv_iq4_gu(Wg, Wu, ids, nt, q8_.p, mhq_.p, st_);
+        if (!fused) {
+            // 2a. row z = t K + k: x's q8_1 row of token t (one token: q8_ itself), expert ids[z]
+            const void * y = q8_.p;
+            int64_t yz = 0;
+            if (nt > 1) { k_moe_rows<<<nz, 256, 0, st_>>>((const uint32_t *) q8_.p, nullptr, K, nwe, (uint32_t *) myq_.p); y = myq_.p; yz = E / QK8; }
+            static const bool static_pair = [] {
+                const char * flag = getenv("G9_Q6_STATIC_PAIR"), * tune = getenv("G9_TUNE");
+                return flag && std::string(flag) == "1" && tune && !*tune;
+            }();
+            const bool launched = static_pair && c.qwen4 && !mrg && !packed && !rs_ && !split_ && !ts_ && !comm_ &&
+                !o_.share && !o_.reader && o_.n_slots == 1 && o_.dflash_path.empty() && il >= 32 && il < 40 && il < c.n_layer &&
+                E == 2048 && F == 512 && NE == 256 && K == 8 && nt >= 1 && nt <= 8 &&
+                mv_q6_static_pair(Wg, Wu, ids, nz, y, yz, gp, up, GS, st_);
+            if (mrg || (!launched && !mv_q8_ids2(Wg, Wu, ids, nz, y, yz, gp, up, GS, st_))) {   // gate + up: one launch when they match
+                if (!mv_q8_ids(Wg, ids, nz, y, yz, gp, GS, st_)) throw nogk(Wg);
+                if (!mrg && !mv_q8_ids(Wu, ids, nz, y, yz, up, GS, st_)) throw nogk(Wu);
+            }
+            k_swiglu_q8<<<dim3((F + 255) / 256, nz), 256, 0, st_>>>(gp, up, F, GS, (block_q8_1 *) mhq_.p);
         }
-        k_swiglu_q8<<<dim3((F + 255) / 256, nz), 256, 0, st_>>>(gp, up, F, GS, (block_q8_1 *) mhq_.p);
         if (!mv_q8_ids(Wd, ids, nz, mhq_.p, F / QK8, mdn_.as<float>(), E, st_)) throw nogk(Wd);
         // debug: each slot against one mv_q8 of its expert, same inputs; the first one-token step of each layer (a prompt
         // runs through prefill / forward_n, so n_past_ is never 0 here in practice)

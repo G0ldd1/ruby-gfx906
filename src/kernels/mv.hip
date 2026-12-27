@@ -1025,6 +1025,59 @@ static int ids_waves(const V4Layout & L) {
 
 int mv_q8_waves(const V4Layout & L, bool grouped) { return grouped ? ids_waves(L) : waves_for(L); }
 
+// k_quantize_q8_1's math for one value of a row (that kernel is left as it is)
+static __device__ __forceinline__ void mv_store_q8_1(float xi, block_q8_1 * row, int64_t k) {
+    float amax = fabsf(xi);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+    const float d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    int sum = q;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+    block_q8_1 * b = row + k / QK8_1;
+    b->qs[k % QK8_1] = q;
+    if (k % QK8_1 == 0) b->ds = make_half2(d, d * sum);
+}
+
+// Match k_mv_fast_ids2's order and contraction policy. Each of the two matrices
+// gets three waves: superblocks (0,3,6), (1,4,7), (2,5), then a sum in wave order.
+// Read the token directly instead of materializing eight copies with k_moe_rows.
+__global__ void __launch_bounds__(384) k_mv_iq4_gu(const uint8_t * __restrict__ gate, const uint8_t * __restrict__ up,
+        const int * __restrict__ ids, const block_q8_1 * __restrict__ y, block_q8_1 * __restrict__ hq) {
+    constexpr int W = 34, group = 8 * W * 256;
+    const int z = blockIdx.y, r = blockIdx.x;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64;
+    const uint8_t * base = (wave < 3 ? gate : up) + ((size_t) ids[z] * 8 + r) * group;
+    const CAS int * x = (const CAS int *) (y + (z / 8) * 64);
+    float a[1] = {};
+    for (int sb = wave % 3; sb < 8; sb += 3)
+        fast_blocks<GGML_TYPE_IQ4_XS, 1, 0, 0, 1, 136, 8, W>(base + sb * W * 256, lane, x, 0, sb * 8, a, nullptr);
+    __shared__ float part[6][64];
+    part[wave][lane] = a[0];
+    __syncthreads();
+    if (wave == 0) {
+        float g = 0.0f, u = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 3; ++w) { g += part[w][lane]; u += part[w + 3][lane]; }
+        mv_store_q8_1((g / (1.0f + expf(-g))) * u, hq + z * 16, r * 64 + lane);
+    }
+}
+
+bool mv_iq4_gu(const DevMat & gate, const DevMat & up, const int * ids, int nt, const void * y, void * hq, hipStream_t s) {
+    auto fits = [](const V4Layout & l) {
+        return l.type == GGML_TYPE_IQ4_XS && !l.row && !l.r11 && !l.r4 && l.cut == 1 &&
+               l.K == 2048 && l.N == 512 && l.n_mat == 256 && l.g == 1 && l.W == 34 &&
+               l.nsb_full == 8 && !l.rem && l.rg_bytes == 8 * 34 * 256 && l.mat_bytes == 8 * l.rg_bytes &&
+               l.bytes == 256 * l.mat_bytes;
+    };
+    static const bool ids2 = !getenv("G9_IDS2") || atoi(getenv("G9_IDS2")) != 0;
+    if (g_generic || g_tune_rec || !ids2 || nt < 1 || nt > 8 || !fits(gate.L) || !fits(up.L) || ids_waves(gate.L) != 3)
+        return false;
+    k_mv_iq4_gu<<<dim3(8, nt * 8), 384, 0, s>>>(gate.d, up.d, ids, (const block_q8_1 *) y, (block_q8_1 *) hq);
+    return true;
+}
+
 template <ggml_type T>
 __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_gate8(const uint8_t * __restrict__ W0, size_t mat_bytes,
         const int * __restrict__ ids, const block_q8_1 * __restrict__ y, int64_t yz, float * __restrict__ out, int64_t oz, int N, int nsb_full, int rem,

@@ -1115,6 +1115,9 @@ bool Qwen35::q4_moe(int il, int nt) {
         }
         return false;
     }
+    // The mixed IQ4_XS / Q4_K path must keep layer_moe's router, down and shared expert.
+    // Its optional routed gate/up fusion runs there, after the stock route.
+    if (tg == GGML_TYPE_IQ4_XS && td == GGML_TYPE_Q4_K) return false;
     static const bool iq_fuse = getenv("G9_IQ4_FUSE") && !strcmp(getenv("G9_IQ4_FUSE"), "1");   // 0: IQ4_XS / Q4_K-down / Q3_K / Q2_K on layer_moe
     if (e8) { if (!q8e(Wg, E, F) || !q8e(Wu, E, F) || !q8e(Wd, F, E) || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes) return false; }
     else {

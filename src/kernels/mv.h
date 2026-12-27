@@ -42,6 +42,8 @@ bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_
 // oa + z oz = A[ids[z]] . y_z, ob + z oz = B[ids[z]] . y_z. false (nothing run) otherwise or G9_IDS2=0.
 bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y, int64_t yz, float * oa, float * ob, int64_t oz,
                 hipStream_t s);
+// Qwen4 IQ4_XS gate + up + SwiGLU to q8_1. Input and output are in token and routed row order respectively.
+bool mv_iq4_gu(const DevMat & gate, const DevMat & up, const int * ids, int nt, const void * y, void * hq, hipStream_t s);
 // Only for a single-device Qwen4 gate/up pair. False leaves dispatch to mv_q8_ids2.
 bool mv_q6_static_pair(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y,
                        int64_t yz, float * oa, float * ob, int64_t oz, hipStream_t s);

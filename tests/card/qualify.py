@@ -73,7 +73,7 @@ def features(quant, extra=()):
         "penalty": Feature(64, "G9_PEN_MTP", dict(G9_FAST=0, G9_R6_HC=0), [Arm("unset", {}, mtp=False)] + [
             Arm(m + d, dict(G9_PEN_MTP=m, G9_PEN_DRAFT=d), mtp=m == "1") for m in "01" for d in "01"])}
     packed = quant == "q4m"         # only Q4_K_M has layers R11 can pack (gate/up Q4_K or Q5_K, down Q5_K or Q6_K)
-    down = "k_q4_r25_down" if "r25" in extra else "k_q4_r11_down"
+    down = "k_q4_r25_down" if "r25" in extra or fast_env().get("G9_R25_ASM") == "1" else "k_q4_r11_down"
     f["quant"] = Feature(None, FAST, dict(G9_FAST=0), [
         Arm("off", {}, (), (*("k_q4_r%d_" % n for n in (8, 9, 11, 19, 20, 25, 27)), *plain)),
         Arm("on", {**fast_env(), **{k: v for x in extra for k, v in (dict(G9_PEN_MTP=1, G9_PEN_DRAFT=1) if x == "penalty" else f[x].arms[1].env).items()}},
