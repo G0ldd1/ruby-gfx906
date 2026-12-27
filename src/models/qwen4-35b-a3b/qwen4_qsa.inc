@@ -616,6 +616,136 @@ __global__ void __launch_bounds__(256) k_attn_sel(const float * __restrict__ q, 
     if (t < G) { pm[(r0 + t) * 2] = ml[t][0]; pm[(r0 + t) * 2 + 1] = ml[t][1]; }
 }
 
+// G9_ATTN_H (default 1; 0: k_attn_sel): k_attn_sel with GS of a KV head's G query heads a block, and the queries
+// of a pass along y with the chunks along z. A head's arithmetic is k_attn_sel's, operation for operation (the heads never
+// mix before the partials), and the partials keep their layout: the same bits. Half the heads a block halves its LDS (more
+// blocks a CU) and its serial work; the queries of a verify pass, which select mostly the same blocks, now read a chunk's
+// rows one after the other and find them in L2. Isolated at 79K, fp16 cache: 1 / 3 / 5 queries 31.5 -> 25.5, 58 -> 47,
+// 81 -> 69 us with a cold L2 (bit-for-bit equal partials). Decode and verify passes only (up to 8 queries).
+template <int G, bool Q8, int GS>
+__global__ void __launch_bounds__(256) k_attn_sel_h(const float * __restrict__ q, const uint8_t * __restrict__ K, const uint8_t * __restrict__ V,
+        const int * __restrict__ sel, int ldsel, int KB, const int * __restrict__ map, int hcb, int Wb,
+        float * __restrict__ part, int n_head_kv, int rows, float scale, int n_head) {
+    constexpr int HD = 256, RB = Q8 ? 16 + HD : 2 * HD;
+    __shared__ float qs[GS][HD], sc[GS][32], ml[GS][2];
+    __shared__ int prow[32];
+    const int kvh = blockIdx.x / (G / GS), hp = blockIdx.x % (G / GS), ch = blockIdx.z, qq = blockIdx.y, t = threadIdx.x, key = t >> 3, part8 = t & 7;
+    const float * qp = q + (int64_t) qq * n_head * HD;
+    for (int i = t; i < GS * HD; i += 256) qs[i / HD][i % HD] = qp[kvh * G * HD + hp * GS * HD + i];
+    if (t < 32) {
+        const int * ls = sel + (int64_t) qq * ldsel;
+        const int nf = ls[KB], c = ch * 32 + t, e = c >> 2, r = c & 3;
+        int id = -1;
+        if (e < nf) id = ls[e];
+        else if (e == nf && r < ls[KB + 2]) id = ls[KB + 1];
+        int pr = -1;
+        if (id >= 0) pr = (!map ? id : id >= hcb ? id % Wb : Wb + map[id]) * 4 + r;
+        prow[t] = pr;
+    }
+    __syncthreads();
+    const int64_t rs = (int64_t) n_head_kv * RB;   // bytes a cache row
+    const int pr = prow[key];
+    float s[GS];
+#pragma unroll
+    for (int h = 0; h < GS; ++h) s[h] = 0.0f;
+    const uint8_t * kr = K + (int64_t) max(pr, 0) * rs + kvh * RB;   // masked keys: row 0, a valid row
+    if constexpr (!Q8) {
+        const uint4 * k4 = (const uint4 *) kr;
+        uint4 kw[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) kw[u] = k4[part8 + 8 * u];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const __half2 * h2 = (const __half2 *) &kw[u];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float2 f = __half22float2(h2[e]);
+                const int i = 8 * (part8 + 8 * u) + 2 * e;
+#pragma unroll
+                for (int h = 0; h < GS; ++h) s[h] += qs[h][i] * f.x + qs[h][i + 1] * f.y;
+            }
+        }
+    } else {
+        const uint4 * kq = (const uint4 *) (kr + 16);
+        uint4 kw[2];
+        kw[0] = kq[part8]; kw[1] = kq[part8 + 8];
+        const __half * ks = (const __half *) kr;
+        const float dd[2] = {__half2float(ks[part8 >> 1]), __half2float(ks[(part8 + 8) >> 1])};
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int8_t * qv = (const int8_t *) &kw[u];
+            float ps[GS];
+#pragma unroll
+            for (int h = 0; h < GS; ++h) ps[h] = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 16; ++e) {
+                const float f = (float) qv[e];
+                const int i = 16 * (part8 + 8 * u) + e;
+#pragma unroll
+                for (int h = 0; h < GS; ++h) ps[h] += qs[h][i] * f;
+            }
+#pragma unroll
+            for (int h = 0; h < GS; ++h) s[h] += ps[h] * dd[u];
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < GS; ++h) {
+        s[h] += __shfl_xor(s[h], 1, 64); s[h] += __shfl_xor(s[h], 2, 64); s[h] += __shfl_xor(s[h], 4, 64);
+    }
+    if (part8 == 0)
+#pragma unroll
+        for (int h = 0; h < GS; ++h) sc[h][key] = pr >= 0 ? s[h] * scale : -INFINITY;
+    __syncthreads();
+    if (t < 32 * GS) {   // the chunk's softmax statistics: half a wave a head
+        const int h = t >> 5, k = t & 31;
+        const float x = sc[h][k];
+        float mx = x;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 64));
+        const float e = x == -INFINITY ? 0.0f : expf(x - mx);
+        float sum = e;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
+        sc[h][k] = e;
+        if (k == 0) { ml[h][0] = mx; ml[h][1] = sum; }
+    }
+    __syncthreads();
+    float acc[GS];
+#pragma unroll
+    for (int h = 0; h < GS; ++h) acc[h] = 0.0f;
+    if constexpr (!Q8) {
+        __half vh[32];
+#pragma unroll
+        for (int k = 0; k < 32; ++k) vh[k] = ((const __half *) (V + (int64_t) max(prow[k], 0) * rs + kvh * RB))[t];
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const float v = __half2float(vh[k]);
+#pragma unroll
+            for (int h = 0; h < GS; ++h) acc[h] += sc[h][k] * v;
+        }
+    } else {
+        int8_t vq[32]; __half vs[32];
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const uint8_t * vr = V + (int64_t) max(prow[k], 0) * rs + kvh * RB;
+            vq[k] = (int8_t) vr[16 + t]; vs[k] = ((const __half *) vr)[t >> 5];
+        }
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const float v = __half2float(vs[k]) * (float) vq[k];
+#pragma unroll
+            for (int h = 0; h < GS; ++h) acc[h] += sc[h][k] * v;
+        }
+    }
+    const int nch = gridDim.z;
+    float * pa = part + (int64_t) ch * rows * HD;
+    float * pm = part + (int64_t) nch * rows * HD + (int64_t) ch * rows * 2;
+    const int r0 = qq * n_head + kvh * G + hp * GS;
+#pragma unroll
+    for (int h = 0; h < GS; ++h) pa[(int64_t) (r0 + h) * HD + t] = acc[h];
+    if (t < GS) { pm[(r0 + t) * 2] = ml[t][0]; pm[(r0 + t) * 2 + 1] = ml[t][1]; }
+}
+
 #include "qwen4_qsread.inc"
 
 // k_qsa_topk with the row in registers (G9_QSA_FAST, below): the same picks in the same order.
@@ -1155,6 +1285,7 @@ bool Qwen35::kvh_get(int il, int a, int n) {
 }
 
 // attention of queries [a, a + n) of the group whose lists are in qsel_ (rows q_ / gate_ / ao_ from token qt0 + a)
+static bool attn_h() { static const bool on = !getenv("G9_ATTN_H") || atoi(getenv("G9_ATTN_H")) != 0; return on; }
 void Qwen35::qsa_attn_q(int il, int qt0, int a, int n, bool r8) {
     const QwenConfig & c = c_;
     if (kvh_ && !kvh_get(il, a, n)) {
@@ -1217,6 +1348,8 @@ void Qwen35::qsa_attn_q(int il, int qt0, int a, int n, bool r8) {
     }
     else if (kvq8_) k_attn_sel<8, KV_Q8><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, qpart_.as<float>(),
                                                               c.n_head_kv, rows, c.attn_scale, nh);
+    else if (attn_h() && n <= 8) k_attn_sel_h<8, false, 4><<<dim3(c.n_head_kv * 2, n, QSA_NCH), 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb,
+                                                  qpart_.as<float>(), c.n_head_kv, rows, c.attn_scale, nh);
     else k_attn_sel<8, KV_F16><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, qpart_.as<float>(),
                                                     c.n_head_kv, rows, c.attn_scale, nh);
     // Only a whole pass can publish q8_src_. Keep nondefault wide-row launch choices in attn_combine.
