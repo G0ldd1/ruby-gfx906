@@ -28,6 +28,8 @@ def fixture():
             "glimmer-30b": {"file": "glimmer.gguf", "model": "glimmer", "quant": "Q4_K_M", "slots": 1, "ctx": 32768},
             "inkling-2": {"file": "ink.gguf", "model": "inkling", "quant": "IQ3_S", "slots": 1, "ctx": 8192}}}
         r = rr.Router(registry, td, [{"label": "AMD Instinct MI50", "vram": 32 << 30, "index": n} for n in range(2)], "unused", td)
+        r.registry_path = str(Path(td) / "ruby-models.json")
+        Path(r.registry_path).write_text(json.dumps(registry), encoding="utf-8")
         for n, b in enumerate(list(r.backends.values())[:2]):
             b.entry["vram"] = {"weights_gb": 20.7, "buffers_gb": 2.4, "kv_kib": 26}
             b.proc = Mock()
@@ -60,12 +62,14 @@ def fixture():
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                for word in ("Simulated", " reply"):
+                turns = sum(m["role"] == "user" for m in data.get("messages", []))
+                for word in ("Simulated", " reply" if turns <= 1 else " reply (turn %s)" % turns):
                     self.wfile.write(("data: " + json.dumps({"choices":[{"delta":{"content":word}}]}) + "\n\n").encode())
                 self.wfile.write(b"data: [DONE]\n\n")
         api = rr.Server(("127.0.0.1", 0), TestHandler)
         threading.Thread(target=api.serve_forever, daemon=True).start()
         srv = console.start(r, api, TestHandler, 0, read=sample, simulated=True)
+        srv.install_demo_dir = td
         try:
             yield srv, calls
         finally:
@@ -156,6 +160,23 @@ class TestConsole(unittest.TestCase):
         self.assertEqual(self.request("action", body={}, origin="http://other.invalid", admin=True)[0], 403)
         self.assertNotIn("ops", json.loads(self.request()[1]))
         self.assertEqual(self.request("../app.js")[0], 404)
+        for route in ("profiles", "install", "doctor"):
+            self.assertEqual(self.request(route, body={})[0], 403)
+            self.assertEqual(self.request(route, body={}, admin=True, origin="http://other.invalid")[0], 403)
+        for route in ("profiles", "install", "doctor", "turn", "stop"):
+            self.assertTrue(rr.console_route("/ruby/v1/" + route))
+            self.assertEqual(self.request(route, body={},token="wrong")[0],401)
+
+    def test_diagnostics(self):
+        from unittest.mock import patch
+        with patch("ruby_kit.console_doctor.card_live",side_effect=AssertionError("real sensor in demo")):
+            status,raw = self.request("doctor",body={},admin=True)
+        self.assertEqual(status,200)
+        self.assertIn(b"sample",raw)
+        self.assertIn(b"failed",raw)
+        self.assertNotIn(b"gguf",raw.lower())
+        self.assertNotIn(b"fixture",raw)
+        self.assertEqual(self.request("doctor",body={"fix":True},admin=True)[0],400)
 
     def test_admin_switch(self):
         overview = json.loads(self.request(admin=True)[1])

@@ -4,13 +4,17 @@ import http.client
 import http.server
 import json
 import os
+import secrets
 from pathlib import Path
 import threading
 
 from .monitor import Monitor, report
+from .playground import Turns
 
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
-          "/app.css": ("app.css", "text/css"), "/gem.svg": ("gem.svg", "image/svg+xml")}
+          "/app.css": ("app.css", "text/css"), "/gem.svg": ("gem.svg", "image/svg+xml"),
+          "/install.js": ("install.js", "text/javascript"), "/profiles.js": ("profiles.js", "text/javascript"),
+          "/playground.js": ("playground.js", "text/javascript")}
 ROOT = Path(__file__).with_name("web")
 
 
@@ -93,6 +97,27 @@ class Console(http.server.BaseHTTPRequestHandler):
                 raise ValueError
         except (ValueError, RecursionError, OSError):
             return self.fail(400, "invalid_request", "Expected a JSON object.")
+        if self.path == "/ruby/v1/turn" and body == {}:
+            ticket = self.server.router.play_turns.reserve()
+            if not ticket:
+                return self.fail(429, "busy", "Too many outstanding turns. Try again in a minute.")
+            return self.reply(200, {"ticket": ticket})
+        if self.path == "/ruby/v1/stop":
+            if (set(body) != {"ticket"} or not isinstance(body["ticket"], str)
+                    or not self.server.router.play_turns.finish(body["ticket"], stop=True)):
+                return self.fail(409, "stale", "This turn is no longer active.")
+            return self.reply(200, {"stopped": True})
+        if self.path in ("/ruby/v1/install", "/ruby/v1/profiles", "/ruby/v1/doctor"):
+            if not self.admin():
+                return self.fail(403, "forbidden", "Connect with the separate model admin key.")
+            if self.path == "/ruby/v1/install":
+                from .console_install import handle
+            elif self.path == "/ruby/v1/profiles":
+                from .console_profiles import handle
+            else:
+                from .console_doctor import handle
+            status, result = handle(self.server, body)
+            return self.reply(status, result)
         if self.path == "/ruby/v1/library":
             if not self.admin():
                 return self.fail(403, "forbidden", "File inspection requires the model admin key.")
@@ -158,14 +183,22 @@ class Console(http.server.BaseHTTPRequestHandler):
 
     def play(self, body):
         # Only this fixed route on our own listener. No client-supplied destinations or headers.
+        ticket = body.pop("ticket", None)
         allowed = {"model", "messages", "max_tokens", "temperature", "tools", "response_format", "stream"}
-        if set(body) - allowed or not isinstance(body.get("model"), str) or body["model"] not in self.server.router.backends:
+        if (set(body) - allowed or not isinstance(body.get("model"), str)
+                or body["model"] not in self.server.router.backends or self.server.router.typ(body["model"]) != "chat"):
             return self.fail(400, "invalid_chat", "Select a registered chat model.")
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.server.key}
+        turns = self.server.router.play_turns
+        if ticket is not None:
+            nonce = isinstance(ticket, str) and turns.claim(ticket)
+            if not nonce:
+                return self.fail(409, "stale", "This turn expired or was already used.")
+            headers["X-Ruby-Play"] = nonce
         h = http.client.HTTPConnection(*self.server.endpoint, timeout=300)
         sent = False
         try:
-            h.request("POST", "/v1/chat/completions", json.dumps(body).encode(),
-                      {"Content-Type": "application/json", "Authorization": "Bearer " + self.server.key})
+            h.request("POST", "/v1/chat/completions", json.dumps(body).encode(), headers)
             res = h.getresponse()
             typ = "text/event-stream" if res.getheader("Content-Type", "").startswith("text/event-stream") else "application/json"
             self.headers_for(res.status, typ)
@@ -180,6 +213,8 @@ class Console(http.server.BaseHTTPRequestHandler):
                 self.fail(502, "unavailable", "The router did not respond.")
         finally:
             h.close()
+            if ticket:
+                turns.finish(ticket, stop=True)
 
 
 def start(router, inference, handler, port, *, read=None, simulated=False):
@@ -190,6 +225,9 @@ def start(router, inference, handler, port, *, read=None, simulated=False):
     srv.endpoint = ("127.0.0.1" if host == "0.0.0.0" else host, api_port)
     srv.hosts = {"%s:%s" % (h, srv.server_port) for h in ("127.0.0.1", "localhost")}
     router.ops.collect_timings = True
+    router.play_turns = Turns(router)
+    srv.management_lock = threading.Lock()
+    srv.profile_key = secrets.token_bytes(32)
     srv.inspection = threading.Lock()
     srv.router, srv.key = router, handler.api_key
     srv.admin = handler.models_admin_key if handler.models_admin_enabled else None

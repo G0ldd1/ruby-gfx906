@@ -49,7 +49,8 @@ EMBED_PATHS = {"/v1/embeddings", "/embeddings"}
 RERANK_PATHS = {"/v1/rerank", "/rerank", "/v1/reranking", "/reranking"}
 CHAT_PATHS = {"/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions", "/v1/messages",
               "/api/chat", "/api/generate"}
-CONSOLE_ROUTES = {"library", "overview", "support", "action", "plan", "play"}
+CONSOLE_ROUTES = {"library", "overview", "support", "action", "plan", "play",
+                  "turn", "stop", "install", "profiles", "doctor"}
 WANT = {"embed": "an embedding", "rerank": "a reranker", "chat": "a chat"}
 # The Gemini API names its model in the path. google-genai for Python uses /v1 for the calls when it is given only a base_url
 GEMINI = re.compile(r"/v1(?:beta)?/models/([^/:]{1,256})(:[A-Za-z]+)?$")
@@ -64,7 +65,7 @@ KEYED = ("G9_RESPONSES_STATE", "G9_RESPONSES_COMPACT", "G9_RESPONSES_WS")
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
        "transfer-encoding", "upgrade", "content-length", "host", "authorization", "x-api-key", "x-goog-api-key",
        "x-ruby-model-admin-key", "x-ruby-request-id", "x-ruby-strict-mode", "x-ruby-require-strict",
-       "x-ruby-error-code", "x-ruby-remedy"}
+       "x-ruby-error-code", "x-ruby-remedy", "x-ruby-play"}
 
 
 def console_route(path):
@@ -118,6 +119,8 @@ class Backend:
 class Router:
     def __init__(self, reg, mdir, cards, server_bin, log_dir, idle_unload_s=0, *, console_managed=False):
         self.mdir, self.cards, self.server_bin, self.log_dir = mdir, cards, server_bin, log_dir
+        self.registry_path = ruby.registry_path(mdir)
+        self.play_turns = None
         self.idle_unload_s = idle_unload_s
         self.cond = threading.Condition()
         self.stopping = False
@@ -1152,6 +1155,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         try:
             req = R.ops.begin(R, name)
+            if R.play_turns and self.headers.get("X-Ruby-Play"):
+                R.play_turns.bind(self.headers["X-Ruby-Play"], req)
             b = R.acquire(name, req, ready_only=self.command in ("GET", "HEAD"))
             up = http.client.HTTPConnection("127.0.0.1", b.port, timeout=self.request_timeout)
             hdr = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
@@ -1276,6 +1281,7 @@ def serve(a):
             key = f.read().strip()
     R = Router(reg, mdir, cards, a.server_bin, os.environ.get("RUBY_LOG_DIR", "/tmp/ruby-serve"),
                a.idle_unload * 60, console_managed=bool(getattr(a, "console_port", None)))
+    R.registry_path = rpath
     Handler.router, Handler.api_key = R, key or None
     Handler.models_admin_key = os.environ.get("RUBY_MODEL_ADMIN_KEY")
     Handler.models_admin_enabled = ruby_models_api.admin_enabled(

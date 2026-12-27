@@ -35,8 +35,8 @@ rc, o = sh("""set -e
 ruby-entrypoint --version
 ruby-entrypoint serve --help | grep -q -- --console-port
 cd /usr/local/lib/ruby
-python3 -B -c 'import ruby_router, ruby_ops; from ruby_kit import console, monitor, plan224, update'
-for asset in index.html app.css app.js gem.svg; do test -s "ruby_kit/web/$asset"; done""")
+python3 -B -c 'import ruby_router, ruby_ops; from ruby_kit import console, console_doctor, console_install, console_profiles, playground, monitor, plan224, update'
+for asset in index.html app.css app.js gem.svg install.js playground.js profiles.js; do test -s "ruby_kit/web/$asset"; done""")
 say(rc == 0 and "Ruby " in o, "console", "router, web assets and CLI present" if rc == 0 else o[:100])
 rc, o = sh("ruby-entrypoint 2>&1; echo rc=$?")
 say("set MODEL" in o, "entrypoint-no-model", "explains MODEL" if "set MODEL" in o else o[:100])

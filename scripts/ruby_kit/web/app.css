@@ -95,3 +95,25 @@ main{padding:20px 14px 36px}h1{font-size:24px}header{margin-bottom:18px;gap:8px}
  .models td button{display:block;width:100%;margin-block:3px}
 }
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+.install-section+.install-section{margin-top:22px;border-top:1px solid var(--line);padding-top:18px}
+.install-section h3+button,.install-section .fields:not(:empty),.install-preview:not(:empty),.install-job:not(:empty),#checks:not(:empty){margin-top:14px}
+.install-section input[type=checkbox]{display:inline-block;vertical-align:middle;accent-color:var(--red)}
+.install-section progress{display:block;width:100%;accent-color:var(--red)}
+.install-section [role=status]:not(:empty){margin-top:12px}
+.install-actions{display:flex;align-items:end}
+.changed{color:var(--red)}
+#profile:empty,#result:empty,.install-section .fields:empty{display:none}
+#profile .scroll+p{margin-top:14px}
+#conversation{max-height:45dvh;overflow:auto;margin-block:18px;scrollbar-gutter:stable}
+#conversation:not(:has(.turn)){display:none}
+.turn,#incoming{padding:12px 16px;white-space:pre-wrap;overflow-wrap:anywhere}
+.turn.user{border-radius:12px;background:var(--wash)}
+.turn strong,#incoming strong{display:block;color:var(--red);font-size:13px;margin-bottom:4px}
+.turn.user strong{color:var(--muted)}
+#turnNote:empty{display:none}
+#play{margin-top:18px}
+#play small{flex:1 1 240px}
+.dot.ok{background:var(--mint)}
+.dot.warning{background:#c0761d}
+.dot.sample{background:var(--violet)}
+@media(max-width:730px){.install-actions button{width:100%}.turn,#incoming{padding:10px}.panel .fields label{min-width:0}}

@@ -444,6 +444,11 @@ def preview_companions(a, rb, loaded, mdir, entry):
 
 def registered_preview(rb, mdir, entry, payload):
     """Read only paths from the existing registry. Never launch, write or apply settings."""
+    return registered_fit(rb, mdir, entry, payload)[0]
+
+
+def registered_fit(rb, mdir, entry, payload):
+    """Keep the allocation and companion data private to the host for a confirmed save."""
     from types import SimpleNamespace
     from . import plan224
 
@@ -457,14 +462,15 @@ def registered_preview(rb, mdir, entry, payload):
     opts = SimpleNamespace(**settings, adapter=None, lora=None, host_gib=None, no_mtp=False,
                            no_vision=no_vision, mmproj=None, one_card=False, split=False)
     loaded = planner.Loaded(rb.model_path(mdir, entry["file"])).need_chat()
+    auto_head = loaded.head
     mm, expected = preview_companions(opts, rb, loaded, mdir, entry)
     cards = [dict(index=i, vram=int(gib * plan224.GIB)) for i, gib in enumerate(payload["cards"])]
-    _, result = selected(opts, loaded, cards, mm)
+    fit_result, result = selected(opts, loaded, cards, mm)
     if loaded.head_note or expected.get("projector") and not mm and not no_vision:
         result["warnings"].append("Check companion files in the model library.")
     if entry.get("args") or set(entry.get("env") or {}) - {"G9_PLE"}:
         result["warnings"].append("Additional launch overrides were excluded. Review the saved model with ruby compare.")
-    return result
+    return result, fit_result, loaded, auto_head, mm
 
 
 def run_settings(a, rb):

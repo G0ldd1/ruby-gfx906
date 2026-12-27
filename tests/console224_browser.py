@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 from playwright.sync_api import sync_playwright, expect
 from console224_test import fixture
+from plan224_test import model_file
 
 
 def run():
@@ -22,9 +23,11 @@ def run():
                     decode = 61 + 10*math.sin(i/4) + 3*math.cos(i*1.5) - (19 if i in (10,11,30) else 0)
                     samples.append([end-2*(40-i), round(decode,1), 38+(i%4)*4])
             monitor.last -= 2
-        browser = pw.chromium.launch(executable_path=os.getenv("RUBY_BROWSER") or None)
+        browser = pw.chromium.launch(executable_path=os.getenv("RUBY_BROWSER") or None,
+                                     args=["--disable-gpu","--disable-background-networking"])
         for w,h in ((1366,840),(390,844)):
             p = browser.new_page(viewport={"width":w,"height":h})
+            p.set_default_timeout(6500)
             errors = []
             p.on("pageerror", lambda e: errors.append(str(e)))
             p.goto("http://127.0.0.1:%s/" % srv.server_port)
@@ -58,6 +61,27 @@ def run():
                     p.fill('textarea','<img src=x>')
                     p.click('#play .primary')
                     expect(p.locator('#reply')).to_have_text('Simulated reply')
+                    p.fill('textarea','follow up')
+                    with p.expect_request("**/ruby/v1/play") as turn:
+                        p.press('textarea','Control+Enter')
+                    assert turn.value.post_data_json["messages"] == [
+                        {"role":"user","content":"<img src=x>"},
+                        {"role":"assistant","content":"Simulated reply"},
+                        {"role":"user","content":"follow up"}]
+                    expect(p.locator('#reply')).to_have_text('Simulated reply (turn 2)')
+                    assert not p.locator('#conversation img').count()
+                    p.select_option('#chatModel','qwen4-35b')
+                    expect(p.locator('#history')).to_be_empty()
+                    p.select_option('#chatModel','qwen3.8-27b')
+                    expect(p.locator('#history')).to_contain_text('follow up')
+                    p.click('[data-act=new-chat]')
+                    expect(p.locator('#history')).to_be_empty()
+                    p.route('**/ruby/v1/play',lambda route: route.fulfill(status=503,body='{}'))
+                    p.fill('textarea','keep this draft')
+                    p.click('#play .primary')
+                    expect(p.locator('#turnNote')).to_contain_text('503')
+                    expect(p.locator('textarea')).to_have_value('keep this draft')
+                    p.unroute('**/ruby/v1/play')
                 if tab=='Settings':
                     p.select_option('#planModel','qwen4-35b')
                     p.select_option('[name=mtp]','0')
@@ -75,12 +99,44 @@ def run():
             p.fill('[name=admin]', 'fixture-admin')
             p.click('#login button')
             p.click('nav a[href="#Models"]')
+            model_file(Path(srv.router.mdir) / ('sample-%d.gguf' % w))
+            p.click('[data-install-op=discover]')
+            local=p.locator('[data-install-form=register]')
+            local.locator('select[name=id]').select_option(index=1)
+            local.locator('[name=name]').fill('model-%d' % w)
+            p.click('#refresh')
+            expect(local.locator('[name=name]')).to_have_value('model-%d' % w)
+            local.locator('button').click()
+            expect(p.locator('[data-install-message=local]')).to_contain_text('Saved model-%d' % w)
+            p.click('[data-install-op=catalog]')
+            catalog=p.locator('[data-install-form=preview]')
+            catalog.locator('select[name=model]').select_option('qwen3-embedding')
+            catalog.locator('button').click()
+            expect(p.locator('.install-preview')).to_contain_text('disabled in simulation')
+            assert not p.locator('[data-install-op=download]').count()
+            assert p.evaluate("document.documentElement.scrollWidth<=window.innerWidth")
             p.click('[data-act=files][data-id="'+src+'"]')
-            expect(p.locator('#view')).to_contain_text('missing or unreadable')
+            expect(p.locator('#view')).to_contain_text('missing or unreadable' if w>500 else 'Total on disk')
             p.click('nav a[href="#Settings"]')
             expect(p.locator('[name=weights_gib]')).to_be_disabled()
             p.select_option('[name=source]','estimate')
             expect(p.locator('[name=weights_gib]')).to_be_enabled()
+            model_file(Path(srv.router.mdir)/'27.gguf')
+            p.select_option('#planModel','qwen3.8-27b')
+            p.select_option('[name=source]','file')
+            p.fill('[name=ctx]',str(8192+w))
+            p.select_option('[name=mtp]','0')
+            p.click('#plan button')
+            p.click('[data-act=save-profile]')
+            p.click('#confirm .primary')
+            expect(p.locator('#notice')).to_contain_text('Settings saved')
+            import json
+            assert json.loads(Path(srv.router.registry_path).read_bytes())['models']['qwen3.8-27b']['ctx']==8192+w
+            assert srv.router.backends['qwen3.8-27b'].entry['ctx']==32768
+            assert p.evaluate("document.documentElement.scrollWidth<=window.innerWidth")
+            p.click('nav a[href="#Diagnostics"]')
+            p.click('[data-act=doctor]')
+            expect(p.locator('#checks')).to_contain_text('No devices were checked')
             p.click('nav a[href="#Models"]')
             p.click('[data-act=switch][data-id="'+src+'"]')
             p.select_option('#confirm [name=target]', dst)
@@ -89,7 +145,7 @@ def run():
             assert srv.router.default == dst
             p.click('[data-act=logout]')
             assert not errors,errors
-            print("PASS",w,"all seven views, model selection, chat, planning, report, logout, admin switch")
+            print("PASS",w,"seven views, multi-turn, isolation, draft, registry, catalog, profile save, diagnostics, switch")
             p.close()
         browser.close()
 

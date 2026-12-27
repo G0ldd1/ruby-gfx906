@@ -26,7 +26,7 @@ const table = (labels,rows) => '<div class="scroll"><table><thead><tr>'+labels.m
 const btn = (action,name,value='')=>'<button type="button" data-act="'+action+'" data-id="'+esc(value)+'">'+name+'</button>';
 const metric = (label,n,unit='')=>'<div class="metric"><span>'+label+'</span><b>'+esc(n)+' <i>'+unit+'</i></b></div>';
 const v= $('#view');
-let auth={},data,selected,active,session=0,loading=false,aborter,confirmAction,inspection='';
+let auth={},data,selected,active,session=0,loading=false,confirmAction,inspection='';
 const notice = t=>$('#notice').textContent=t;
 const page = ()=>pages.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'Overview';
 async function api(path, body, signal) {
@@ -60,7 +60,7 @@ async function refresh(force=false){
  }finally{loading=false}
 }
 function logout(){
- session++;auth={};inspection='';data=selected=active=confirmAction=null;aborter?.abort();
+ chat.reset();profiles.reset();installReset();session++;auth={};inspection='';data=selected=active=confirmAction=null;
  $('dialog').close();v.replaceChildren();notice('');$('#shell').hidden=true;$('#connect').hidden=false;
  $('#login').reset();$('#error').textContent='';$('#login input').focus();
 }
@@ -138,6 +138,13 @@ function requests(){
 function performance(m){
  return speed(m)+panel('Cache and drafting','<div class="metrics">'+metric('Tokens read',fmt(m.read))+metric('Tokens reused',fmt(m.reused))+metric('Requested depth',fmt(m.requested_mtp))+metric('Reported depth',fmt(m.mtp))+'</div><p>Counts cover the current backend lifetime. A dash means the server has no reading.</p>'+m.advice.map(a=>'<p>'+esc(a)+'</p>').join(''));
 }
+let fitNumber=0;
+function invalidatePlan(){
+ fitNumber++;profiles.reset();
+ $('#result').replaceChildren();
+ $('#profile').replaceChildren();
+}
+document.addEventListener('input',e=>{if(e.target.closest('#plan'))invalidatePlan()});
 function settings(m){
  const capacity=data.cards.map(c=>+(c.capacity_bytes/2**30).toFixed(2)).join(', ');
  return panel('Plan a configuration','<form class="fields" id="plan">'+
@@ -151,10 +158,13 @@ function settings(m){
  '<label>Context override<input type="number" min="1" name="ctx" placeholder="From workload"></label>'+
  '<label>Slots override<input type="number" min="1" max="8" name="slots" placeholder="From workload"></label>'+
  '<label>MTP depth<select name="mtp">'+opts([['auto','Automatic'],['0','Off'],...Array.from({length:7},(_,i)=>[i+1,i+1])])+'</select></label>'+
- '<div class="full actions"><button class="primary">Check fit</button><small>Preview only. Your running model stays unchanged.</small></div></form>')+
- '<div id="result" aria-live="polite"></div>';
+ '<div class="full actions"><button class="primary">Check fit</button><small>Check the estimate before saving. Active chats stay unchanged.</small></div></form>')+
+ '<div id="result" aria-live="polite"></div><div id="profile" aria-live="polite"></div>';
 }
 async function plan(form){
+ invalidatePlan();
+ const sequence=fitNumber;
+ notice('');
  const request=Object.fromEntries(new FormData(form)), row=data.models.find(m=>m.id===request.model);
  const stamp=session;
  request.cards=request.cards.split(',').map(Number);
@@ -165,7 +175,7 @@ async function plan(form){
  else{request.model=row.family||row.id;request.model_facts=row.facts||{}}
  delete request.source;
  const result=await api('plan',request);
- if(!form.isConnected||stamp!==session)return;
+ if(!form.isConnected||stamp!==session||sequence!==fitNumber)return;
  const title=result.fits==null?'More information needed':result.fits?'Estimated to fit':'Does not fit this configuration';
  $('#result').innerHTML=panel(title,
  '<p>'+esc(result.tradeoff)+'</p>'+table(['Card','Budget','Weights','KV','Buffers','Free'],result.cards.map(c=>['GPU '+fmt(c.index),...['budget_gib','weights_gib','kv_gib','work_gib','free_gib'].map(k=>fmt(c[k],2)+' GiB')]))+
@@ -174,61 +184,25 @@ async function plan(form){
  result.warnings.map(w=>'<p>'+esc(w)+'</p>').join('')+
  '<p>'+btn('saveplan','Download plan')+'</p>');
  $('#result button').onclick=()=>saveJSON({model:row.id,request,result},'ruby-plan.json');
+ await profiles.review(form,request,result);
 }
-function playground(){
- return panel('Try a request','<form class="fields" id="play"><label>Model<select name="model" id="chatModel">'+modelOpts(selected,true)+'</select></label>'+
- '<label>Reply format<select name="format"><option>Chat</option><option>JSON object</option><option>Tool call</option></select></label>'+
- '<label class="full">Prompt<textarea name="prompt" rows="4" placeholder="Write a message" required></textarea></label>'+
- '<label class="full">Optional image · up to 4 MiB<input name="image" type="file" accept="image/png,image/jpeg,image/webp"></label>'+
- '<div class="actions full"><button class="primary">Send</button><button type="button" data-act="stop" disabled>Stop</button>'+
- '<small>One turn. Tool calls are displayed only.</small></div></form>')+
- panel('Reply','<div class="output" id="reply" role="log">Your response will appear here.</div>')+
- panel('Connect a client','<p>Run this on the machine hosting your client. Use your inference server address.</p><pre>ruby client claude --url http://127.0.0.1:'+fmtPort(data.inference_port)+'</pre>');
-}
-function fmtPort(n){return Number.isInteger(n)?n:8080}
-async function play(form){
- const values=new FormData(form), file=values.get('image'), send=form.querySelector('button'), stop=form.querySelector('[data-act="stop"]'), target=$('#reply');
- if(aborter)return;
- const control=new AbortController();aborter=control;
- send.disabled=true;stop.disabled=false;target.textContent='';
- try{
-  let content=values.get('prompt');
-  if(file?.size){
-   if(file.size>4194304||!['image/jpeg','image/png','image/webp'].includes(file.type))throw Error('Select a PNG, JPEG or WebP up to 4 MiB.');
-   if(!data.models.find(m=>m.id===values.get('model'))?.vision)throw Error('This profile has no vision projector.');
-   const url=await new Promise((ok,fail)=>{const reader=new FileReader();reader.onload=()=>ok(reader.result);reader.onerror=fail;reader.readAsDataURL(file)});
-   content=[{type:'text',text:content},{type:'image_url',image_url:{url}}];
+async function runDoctor(button){
+ const target=$('#checks'), stamp=session;
+ button.disabled=true;
+ target.textContent='Checking files and device readings…';
+ try {
+  const report=await api('doctor',{});
+  if(target.isConnected && stamp===session){
+   target.innerHTML='<dl>'+report.checks.map(row=>'<dt>'+esc(row.area)+' · '+tag(row.level)+'</dt><dd>'+esc(row.summary)+'</dd>').join('')+'</dl>';
   }
-  const request={model:values.get('model'),messages:[{role:'user',content}],max_tokens:1024,stream:true};
-  if(values.get('format')==='JSON object')request.response_format={type:'json_object'};
-  if(values.get('format')==='Tool call')request.tools=[{type:'function',function:{name:'lookup',description:'Look up a phrase',parameters:{type:'object',properties:{query:{type:'string'}},required:['query']}}}];
-  const r=await api('play',request,control.signal);
-  const reader=r.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer='',finished=false;
-  while(!finished){
-   const {value,done}=await reader.read();if(done)break;
-   buffer+=value;
-   const lines=buffer.split('\n');buffer=lines.pop();
-   for(const line of lines){
-    if(!line.startsWith('data:'))continue;
-    const chunk=line.slice(5).trim();
-    if(chunk==='[DONE]'){finished=true;break}
-    const event=JSON.parse(chunk);
-    if(event.error)throw Error(event.error.message||'Stream failed.');
-    const delta=event.choices?.[0]?.delta;
-    if(delta)target.append(document.createTextNode(delta.content||delta.reasoning_content||(delta.tool_calls?JSON.stringify(delta.tool_calls):'')));
-   }
-  }
-  if(!finished)throw Error('The stream ended early.');
-  if(!target.textContent)target.textContent='No visible content in this reply.';
- }catch(e){target.append(document.createTextNode('\n'+(control.signal.aborted?'Stopped.':e.message)))}
- finally{if(aborter===control)aborter=null;send.disabled=false;stop.disabled=true}
+ }catch(e){if(target.isConnected)target.textContent=e.message}
+ finally{button.disabled=false}
 }
 function diagnostics(){
  const notes=data.models.flatMap(m=>m.advice.map(a=>'<dt>'+esc(m.id)+'</dt><dd>'+esc(a)+'</dd>')).join('');
  return panel('Server checks','<dl><dt>Connection</dt><dd>'+esc(data.source==='simulation'?'Simulated, no GPU readings':'Connected to Ruby '+data.version)+'</dd>'+
  '<dt>Request controls</dt><dd>'+esc(data.admin?'Admin access':data.controls?'Reconnect with the model admin key for controls.':'Disabled on this server.')+'</dd>'+notes+'</dl>'+
- '<p>For local file and hardware checks, run <code>ruby doctor</code> on the server.</p>')+
+ (data.admin?'<p>'+btn('doctor','Check hardware and files')+'</p><div id="checks" aria-live="polite"></div>':'<p>Connect with the admin key for hardware and file checks or run <code>ruby doctor</code> on the server.</p>'))+
  panel('Support report','<p>Review the numeric counters before saving. Model names, prompts, files and keys are excluded. Nothing is uploaded.</p><p>'+btn('preview','Preview report')+'</p><div id="report"></div>');
 }
 function saveJSON(obj,name){
@@ -239,22 +213,34 @@ function render(force){
  const p=page(), changed=p!==active;
  if(!changed&&!force&&v.contains(document.activeElement)&&document.activeElement.matches('select,button:focus-visible'))return;
  if(changed){
-  aborter?.abort();
+  chat.stop();profiles.reset();inspection='';
   active=p;notice('');document.title=p+' · Ruby';$('header h1').textContent=p;
   for(const a of document.querySelectorAll('nav a')){
    if(a.hash==='#'+p)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');
   }
   $('header h1').focus({preventScroll:true});
  }
- if(!changed&&['Settings','Playground','Diagnostics'].includes(p))return;
+ if(!changed&&['Settings','Playground','Diagnostics'].includes(p)&&data.models.length)return;
  const m=data.models.find(m=>m.id===selected);
- if(!m){v.innerHTML=panel('Add your first model','<p>Register a local GGUF on the host with <code>ruby add NAME FILE</code>, then restart the router.</p>');return}
+ const installer=data.admin&&(p==='Models'||!m)?installPanel():'';
+ if(!changed&&p==='Models'&&$('#installPanel')){
+  if(m)$('#registry').innerHTML=modelTable(true)+inspection;
+  void installTick();
+  return;
+ }
+ if(!m&&p!=='Diagnostics'){
+  v.innerHTML=panel('Add your first model','<p>'+(data.admin?'Register a file or preview a catalog download. Restart the router after installation.':'Connect with the model admin key or use <code>ruby add NAME FILE</code> on the host.')+'</p>')+installer;
+  if(data.admin)void installTick();
+  return;
+ }
  const views={
   Overview:()=>'<div class="grid">'+speed(m)+hardware()+'</div>'+modelTable(false),
-  Models:()=>modelTable(true)+inspection+panel('Local library','<p>Add a GGUF through <code>ruby add NAME FILE</code> on the host. Preview downloads with <code>ruby pull MODEL --dry-run</code>.</p>'),
-  Requests:requests,Performance:()=>performance(m),Settings:()=>settings(m),Playground:playground,Diagnostics:diagnostics
+  Models:()=>'<div id="registry">'+modelTable(true)+inspection+'</div>'+(installer||panel('Local library','<p>Connect with the model admin key to install models. You can also use <code>ruby add</code> or <code>ruby pull</code> on the host.</p>')),
+  Requests:requests,Performance:()=>performance(m),Settings:()=>settings(m),Playground:chat.view,Diagnostics:diagnostics
  };
  v.innerHTML=views[p]();
+ if(p==='Models'&&data.admin)void installTick();
+ if(p==='Playground')chat.mount();
 }
 function confirmOperation(action,id){
  const form=$('#confirm'), switching=action==='switch';
@@ -276,18 +262,18 @@ function confirmOperation(action,id){
 }
 document.addEventListener('change',e=>{
  if(e.target.id==='model'){selected=e.target.value;render(true)}
- if(e.target.name==='source')$('#plan').elements.weights_gib.disabled=e.target.value==='file';
+ if(e.target.closest('#plan')&&e.target.name==='source')$('#plan').elements.weights_gib.disabled=e.target.value==='file';
  if(e.target.id==='planModel'){
   selected=e.target.value;
   $('#plan').elements.weights_gib.value=data.models.find(m=>m.id===selected)?.weights_gib??'';
  }
- if(e.target.closest('#plan'))$('#result').replaceChildren();
+ if(e.target.closest('#plan'))invalidatePlan();
 });
 document.addEventListener('submit',async e=>{
  e.preventDefault();
  try{
   if(e.target.id==='plan')await plan(e.target);
-  if(e.target.id==='play')await play(e.target);
+  if(e.target.id==='play')await chat.play(e.target);
   if(e.target.id==='confirm'){$('dialog').close();await confirmAction()}
  }catch(err){notice(err.message)}
 });
@@ -312,7 +298,8 @@ document.addEventListener('click',async e=>{
    render(true);
   }
   if(act==='configure'){selected=id;location.hash='Settings'}
-  if(act==='stop')aborter?.abort();
+  if(act==='stop')chat.stop();
+  if(act==='doctor')await runDoctor(button);
   if(act==='dismiss')$('dialog').close();
   if(['switch','promote','cancel'].includes(act))confirmOperation(act,id);
   if(act==='preview'){
