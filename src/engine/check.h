@@ -16,7 +16,7 @@ public:
     explicit Check(Engine & e) : e_(e), i_(e.info()) {}
 
     // prints a line a check; the number that failed
-    int run() {
+    int run(bool native = false, int max_drafts = -1) {
         e_.begin_thread();
         one("sizes", [&] {
             need(i_.n_vocab > 0 && i_.n_embd > 0 && i_.slots > 0 && i_.chunk > 0 && i_.batch > 0 && i_.drafts >= 0 && i_.top >= 0, "a size in info() is not positive");
@@ -37,6 +37,7 @@ public:
         one("going back", [&] { back(); });
         one("save and load", [&] { saves(); });
         one("other slots", [&] { slots(); });
+        if (native) one("native generation rollback", [&] { native_loop(max_drafts); });
         printf("%s: %d failed\n", bad_ ? "FAILED" : "PASSED", bad_);
         return bad_;
     }
@@ -104,6 +105,40 @@ private:
         take(r, row(0));
         go_on(s, r);
         return r;
+    }
+
+    void native_loop(int max_drafts) {
+        auto * native = dynamic_cast<NativeLoop *>(&e_);
+        need(native != nullptr, "the engine has no NativeLoop interface");
+        const int drafts = max_drafts < 0 ? i_.drafts : std::min(max_drafts, i_.drafts);
+        struct Sink final : NativeSink {
+            explicit Sink(int n) : limit(n) {}
+            bool cancelled() const override { return false; }
+            bool push(int32_t token) override {
+                if ((int) ids.size() == limit) { overrun = true; return false; }
+                ids.push_back(token);
+                return (int) ids.size() < limit;
+            }
+            const int limit;
+            std::vector<int32_t> ids;
+            bool overrun = false;
+        };
+        for (int n : {1, 3, 11}) {
+            e_.go_back(0, 0);
+            feed(0, A_, 0);
+            Sink sink(n);
+            NativeResult result;
+            const std::string at = " after " + std::to_string(n) + " tokens";
+            need(native->generate_native({0, GEN, drafts}, sink, result), "the engine declined" + at);
+            need(!sink.overrun, "the engine pushed after stop" + at);
+            need((int) sink.ids.size() == n && std::equal(sink.ids.begin(), sink.ids.end(), ref_.tok.begin()), "other greedy tokens" + at);
+            need(result.committed == n - 1, "wrong committed count" + at);
+            const Run next{0, &sink.ids.back(), 1};
+            e_.step(&next, 1, 0);
+            const auto logits = row(0);
+            e_.commit(0, 1);
+            need(equal(logits, ref_.row[n]), "next logits differ" + at);
+        }
     }
 
     void top_rows() {

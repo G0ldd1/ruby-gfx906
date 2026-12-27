@@ -5,15 +5,20 @@
 // One thread owns the engine. Each round reads one chunk of one waiting prompt (the one with least left) and then gives every
 // writing slot one step, so a long prompt never stops the other chats for more than a chunk.
 
+#include <optional>
+
 // --engine auto | off | NAME (G9_ENGINE); --engine-check: test the engine's rules (src/engine/check.h) and end
-static std::string engine_mode = getenv("G9_ENGINE") && *getenv("G9_ENGINE") ? getenv("G9_ENGINE") : "auto";
+static std::optional<std::string> engine_mode;   // command-line choice, before applying G9_ENGINE
+static const std::string engine_env_mode = getenv("G9_ENGINE") && *getenv("G9_ENGINE") ? getenv("G9_ENGINE") : "auto";
 static bool engine_check = false;
 static bool no_hip = false;   // the plugged-in engine talks to the card itself: no HIP call from the server
 
 class PlugEngine : public GenEngine {
 public:
-    PlugEngine(const std::string & path, std::unique_ptr<g9plug::Engine> e, std::string name, std::string close)
-        : e_(std::move(e)), i_(e_->info()), name_(std::move(name)), close_(std::move(close)) {
+    PlugEngine(const std::string & path, std::unique_ptr<g9plug::Engine> e, std::string name, std::string close,
+               bool native, int drafts)
+        : e_(std::move(e)), i_(e_->info()), name_(std::move(name)), close_(std::move(close)),
+          native_(native ? dynamic_cast<g9plug::NativeLoop *>(e_.get()) : nullptr), drafts_(drafts) {
         tx = std::make_unique<Text>(path);
         if (i_.n_vocab != tx->n_vocab()) throw std::runtime_error("its vocabulary is " + std::to_string(i_.n_vocab) + " tokens, the file's " + std::to_string(tx->n_vocab()));
         if (i_.slots < 1 || i_.chunk < 1 || i_.batch < 1 || i_.rows < 1 + i_.drafts || i_.rows < i_.batch) throw std::runtime_error("its sizes do not fit together");
@@ -23,7 +28,7 @@ public:
             S_[s].id = s;
             S_[s].ck = std::make_unique<Saved>(*e_, s, i_.saves ? ckpt_host_bytes() / i_.slots : 0);
             live_[s].n_ctx = i_.n_ctx;
-            live_[s].speculative = i_.drafts > 0;
+            live_[s].speculative = drafts_ > 0;
         }
         th_ = std::thread([this] { loop(); });
     }
@@ -43,7 +48,7 @@ public:
             const LiveSlot & l = live_[s];
             const bool on = l.processing.load(std::memory_order_acquire);
             const int nd = l.n_decoded.load(std::memory_order_relaxed), mt = l.max_tokens.load(std::memory_order_relaxed);
-            a.push_back({{"id", off + s}, {"id_task", on ? l.id_task.load() : 0}, {"n_ctx", i_.n_ctx}, {"speculative", i_.drafts > 0}, {"is_processing", on},
+            a.push_back({{"id", off + s}, {"id_task", on ? l.id_task.load() : 0}, {"n_ctx", i_.n_ctx}, {"speculative", drafts_ > 0}, {"is_processing", on},
                          {"n_prompt_tokens", on ? l.n_prompt_tokens.load() : 0}, {"n_prompt_tokens_cache", l.n_prompt_cache.load()},
                          {"n_prompt_tokens_processed", on ? l.n_prompt_processed.load() : 0}, {"params", {{"n_predict", mt}}},
                          {"next_token", json::array({json{{"n_decoded", on ? nd : 0}, {"n_remain", on && mt > 0 ? std::max(0, mt - nd) : -1}}})}});
@@ -163,13 +168,23 @@ private:
     // f runs the engine for these slots: when it throws, their requests end with the error and the slots start over
     template<class F> void guard(const std::vector<Slot *> & v, F f) {
         try { f(); return; }
-        catch (const std::exception & x) { for (Slot * S : v) if (S->job) fail(*S, x.what()); }
-        for (Slot * S : v) {
-            S->cur.clear(); S->ck->clear();
-            try { e_->go_back(S->id, 0); }
-            catch (const std::exception & x) { if (dead_.empty()) dead_ = "the engine " + name_ + " no longer answers (" + x.what() + "); restart the server"; }
+        catch (const std::exception & x) {
+            for (Slot * S : v) {
+                try { reset(*S); }
+                catch (const std::exception & y) {
+                    if (dead_.empty()) dead_ = "the engine " + name_ + " no longer answers (" + y.what() + "); restart the server";
+                }
+                if (S->job) fail(*S, x.what());
+            }
         }
         if (!dead_.empty()) for (Slot & S : S_) if (S.job) fail(S, dead_);
+    }
+    void reset(Slot & S) {
+        S.cur.clear();
+        S.ck->clear();
+        S.dirty = true;
+        e_->go_back(S.id, 0);
+        S.dirty = false;
     }
     void fail(Slot & S, const std::string & why) {
         S.job->err = why;
@@ -262,7 +277,84 @@ private:
             j.out.t_prompt = std::chrono::duration<double>(S.t1 - S.t0).count();
         }
         if (S.max_new <= 0) { end(S); return; }
+        if (S.first && run_native(S)) return;
         next(S, pick(S, 0));
+    }
+
+    struct LoopSink final : g9plug::NativeSink {
+        LoopSink(PlugEngine & owner, Slot & slot) : owner(owner), slot(slot) {}
+        bool cancelled() const override {
+            const Job & job = *slot.job;
+            return owner.stop_.load() || job.cancel.load() || job.gone();
+        }
+        bool push(int32_t token) override {
+            if (error) return false;
+            if (stopped) { error = "native generation pushed after stop"; return false; }
+            pushed = true;
+            if (cancelled()) { stopped = true; return false; }
+            if (token < 0 || token >= owner.i_.n_vocab) {
+                error = "native generation returned a token outside the vocabulary";
+                return false;
+            }
+            // Remember a failed callback even if the engine catches the exception from emit().
+            error = "native generation token emission failed";
+            stopped = !owner.emit(slot, token);
+            if (!stopped) kept.push_back(token);
+            error = nullptr;
+            return !stopped;
+        }
+
+        PlugEngine & owner;
+        Slot & slot;
+        std::vector<int32_t> kept;
+        bool pushed = false, stopped = false;
+        const char * error = nullptr;
+    };
+
+    // A handled request ends here. Only a clean decline may still use the ordinary picker.
+    bool run_native(Slot & S) {
+        const GenReq & r = S.job->r;
+        const auto & fim = r.fim;
+        if (!native_ || r.sp.temp != 0.0f || r.sp.penalties() || r.logprobs >= 0 || r.grammar ||
+            fim.prefix >= 0 || fim.suffix >= 0 || fim.middle >= 0 || fim.pad >= 0 ||
+            r.think_max > 0 || S.job->think_budget > 0) return false;
+
+        LoopSink sink(*this, S);
+        const g9plug::NativeRequest req{S.id, S.max_new, drafts_};
+        g9plug::NativeResult result;
+        bool handled = false;
+        try {
+            if (!sink.cancelled()) handled = native_->generate_native(req, sink, result);
+        } catch (const std::exception &) { throw; }
+        catch (...) { throw std::runtime_error("native generation threw an unknown exception"); }
+        if (sink.error) throw std::runtime_error(sink.error);
+
+        GenOut & out = S.job->out;
+        if (sink.cancelled() || out.finish == "cancelled") {
+            reset(S);
+            out.finish = "cancelled";
+            end(S);
+            return true;
+        }
+        if (!handled) {
+            if (sink.pushed || result.committed || result.cycles || result.proposed || result.accepted)
+                throw std::runtime_error("native generation declined after starting");
+            return false;
+        }
+        if (!sink.stopped) throw std::runtime_error("native generation ended before the reply stopped");
+        const int kept = (int) sink.kept.size();
+        if (result.committed != kept || result.cycles < 0 || result.cycles > kept + 1 ||
+            result.proposed < result.cycles || (int64_t) result.proposed > (int64_t) result.cycles * req.drafts ||
+            result.accepted < 0 || result.accepted > result.proposed || result.accepted > kept)
+            throw std::runtime_error("native generation returned inconsistent counts");
+
+        S.cur.insert(S.cur.end(), sink.kept.begin(), sink.kept.end());
+        out.cycles = result.cycles;
+        out.accepted = result.accepted;
+        out.by[0] = {result.cycles, result.proposed, result.accepted};
+        fprintf(stderr, "g9-server: %s, slot %d: native loop completed\n", name_.c_str(), S.id);
+        end(S);
+        return true;
     }
 
     // the sampler's token for a row of the last pass, the tool grammar's among the allowed ones when it refuses that
@@ -357,7 +449,7 @@ private:
             Slot & S = *p;
             Job & j = *S.job;
             S.d.assign(1, S.y);
-            const int room = std::min({i_.drafts, left, S.max_new - j.out.n_gen, i_.n_ctx - (int) S.cur.size() - 2});
+            const int room = std::min({drafts_, left, S.max_new - j.out.n_gen, i_.n_ctx - (int) S.cur.size() - 2});
             if (room > 0) {
                 S.d.resize(1 + room);
                 int n = std::max(0, std::min(room, e_->draft(S.id, S.y, &S.d[1], room)));
@@ -387,11 +479,14 @@ private:
                 t.more = emit(S, u);
                 if (!t.more || j.wrap) break;
             }
-            // a draft that filled the thinking's budget stays out of the state, as a token without drafts would be
-            t.keep = t.more && j.wrap ? k : 1 + k;
+            // With native generation enabled, ordinary fallback keeps the same prefix at a stop.
+            // A draft that filled the thinking budget is also left pending for close_think().
+            const bool discard_stop = native_ && !t.more;
+            t.keep = discard_stop || (t.more && j.wrap) ? k : 1 + k;
             if (t.more && j.wrap) S.y = S.d[k];
-            j.out.cycles += nd > 0; j.out.accepted += k;
-            j.out.by[0].cycles += nd > 0; j.out.by[0].tokens += nd; j.out.by[0].kept += k;
+            const int accepted = discard_stop ? k - 1 : k;
+            j.out.cycles += nd > 0; j.out.accepted += accepted;
+            j.out.by[0].cycles += nd > 0; j.out.by[0].tokens += nd; j.out.by[0].kept += accepted;
             row += 1 + nd;
             then.push_back(t);
         }
@@ -427,6 +522,8 @@ private:
     std::unique_ptr<g9plug::Engine> e_;
     const g9plug::Info i_;
     const std::string name_, close_;
+    g9plug::NativeLoop * const native_;
+    const int drafts_;
     std::vector<Slot> S_;
     std::unique_ptr<LiveSlot[]> live_;
     std::vector<float> lg_, kv_;
@@ -436,21 +533,29 @@ private:
     std::mutex qm_;
     std::condition_variable qcv_;
     std::deque<std::shared_ptr<Job>> q_;
-    bool stop_ = false;
+    std::atomic<bool> stop_{false};
     std::thread th_;
 };
 
 // The plugged-in engine for this file, card and start options, loaded, or null: Ruby's own engine runs then. not_for: a start
 // option the plug-in point has no part for, or empty.
 static std::unique_ptr<GenEngine> plug_engine(g9plug::Want w, Arch arch, int card, const std::string & not_for, int & n_ctx, int & drafts) {
-    const std::vector<g9plug::Entry> v = g9plug::to_try(engine_mode);
-    const bool named = engine_mode != "auto" && engine_mode != "off";
+    const std::string & mode = engine_mode ? *engine_mode : engine_env_mode;
+    const std::vector<g9plug::Entry> v = g9plug::to_try(mode);
+    const bool named = mode != "auto" && mode != "off";
+    const char * loop = getenv("G9_ENGINE_LOOP");
+    const bool requested = loop && strcmp(loop, "1") == 0;
+    const bool native = requested && named && engine_mode.has_value() && w.slots == 1;
+    if (engine_check && requested && !native) {
+        fprintf(stderr, "g9-server: --engine-check with G9_ENGINE_LOOP=1 requires --engine NAME and --slots 1\n");
+        return nullptr;
+    }
     const auto no = [&](const std::string & what) {
         fprintf(stderr, "g9-server: %s; Ruby's own engine runs\n", what.c_str());
         return std::unique_ptr<GenEngine>();
     };
-    if (v.empty()) return named ? no("--engine " + engine_mode + ": this build has no engine of that name") : nullptr;
-    const std::string who = named ? "engine " + engine_mode : "plugged-in engines";
+    if (v.empty()) return named ? no("--engine " + mode + ": this build has no engine of that name") : nullptr;
+    const std::string who = named ? "engine " + mode : "plugged-in engines";
     if (arch != Arch::QWEN35 && arch != Arch::FLINT) return no(who + ": not for this model family yet");
     if (!not_for.empty()) return no(who + ": not with " + not_for);
 #ifdef G9_TEST_ENGINE
@@ -473,12 +578,13 @@ static std::unique_ptr<GenEngine> plug_engine(g9plug::Want w, Arch arch, int car
             if (!m) throw std::runtime_error("it did not load");
             const g9plug::Info i = m->info();
             if (i.slots != w.slots || i.n_ctx != o.n_ctx) throw std::runtime_error("it loaded with other sizes than it offered");
-            if (engine_check) exit(g9plug::Check(*m).run() ? 1 : 0);
-            auto g = std::make_unique<PlugEngine>(w.path, std::move(m), e.name, arch == Arch::FLINT ? "</think>" : "</think>\n\n");
+            const int offered_drafts = native && w.drafts >= 0 ? std::min(w.drafts, i.drafts) : i.drafts;
+            if (engine_check) exit(g9plug::Check(*m).run(native, offered_drafts) ? 1 : 0);
+            auto g = std::make_unique<PlugEngine>(w.path, std::move(m), e.name, arch == Arch::FLINT ? "</think>" : "</think>\n\n", native, offered_drafts);
             no_hip = i.own_gpu;
-            n_ctx = o.n_ctx; drafts = i.drafts;
+            n_ctx = o.n_ctx; drafts = offered_drafts;
             fprintf(stderr, "g9-server: engine %s on card %d (%s, %s), file layout %s, loaded in %.1f s: %d x %d tokens, up to %d drafts a step (--engine off: Ruby's own)\n",
-                    e.name, w.card.id, w.card.isa.c_str(), w.card.pci.c_str(), w.print.c_str(), std::chrono::duration<double>(clk::now() - t0).count(), i.slots, i.n_ctx, i.drafts);
+                    e.name, w.card.id, w.card.isa.c_str(), w.card.pci.c_str(), w.print.c_str(), std::chrono::duration<double>(clk::now() - t0).count(), i.slots, i.n_ctx, offered_drafts);
             return g;
         } catch (const std::exception & x) { fprintf(stderr, "g9-server: %s: %s (file layout %s, card %s)\n", tag.c_str(), x.what(), w.print.c_str(), w.card.isa.c_str()); }
     }

@@ -6,7 +6,12 @@
 //     batch     several slots a step;  plain: no top(), no drafts
 //     nofit, noload, vocab, api    turns the start down, throws in load(), loads with another vocabulary, is written for another version
 //     break=X   a fault for the checks to find: draft, commit, save, slot, top, back, throw (the 40th step)
+//     native-decline, native-late-decline, native-bad-token, native-overrun, native-throw,
+//     native-bad-result, native-bad-accepted: inject a fault once, then allow recovery
+//     native-slow: pace native pushes so a client can disconnect mid-generation
+//     break=native-state: return the right tokens but corrupt the committed state
 #pragma once
+#include <chrono>
 #include <sstream>
 
 namespace toy {
@@ -23,7 +28,7 @@ static uint64_t mix(uint64_t h, uint64_t a, uint64_t b) {
     return h ^ (h >> 31);
 }
 
-class Model : public g9plug::Engine {
+class Model : public g9plug::Engine, public g9plug::NativeLoop {
 public:
     Model(const g9plug::Want & w, const g9plug::Offer & o) : tx_(w.path), S_(w.slots) {
         const int V = tx_.n_vocab();
@@ -104,6 +109,84 @@ public:
         }
         return max;
     }
+    bool generate_native(const g9plug::NativeRequest & req, g9plug::NativeSink & sink, g9plug::NativeResult & out) override {
+        here();
+        out = {};
+        const auto fault = [&](const char * name) {
+            if (native_fault_used_ || !word(name)) return false;
+            native_fault_used_ = true;
+            fprintf(stderr, "toy: %s committed=%d proposed=%d\n", name, out.committed, out.proposed);
+            return true;
+        };
+        if (fault("native-decline")) return false;
+        const bool slow = word("native-slow");
+        Slot & S = S_.at(req.slot);
+        const int limit = std::min(req.max_new, i_.n_ctx - (int) S.h.size());
+        const int depth = std::max(0, std::min(req.drafts, i_.drafts));
+        fprintf(stderr, "toy: native-start max_new=%d drafts=%d\n", req.max_new, req.drafts);
+        std::vector<float> logits(i_.n_vocab);
+        const auto pick = [&](uint64_t h) {
+            fill(h, logits.data());
+            return (int32_t) (std::max_element(logits.begin(), logits.end()) - logits.begin());
+        };
+
+        int rejected = 0, peak = 0, unoffered = 0;
+        const char * end = "limit";
+        while (out.committed < limit) {
+            if (sink.cancelled()) { end = "cancelled"; break; }
+            const int n = std::min(depth, limit - out.committed - 1);
+            const int32_t first = pick(out.committed == 0 ? rows_.at(0) : S.at());
+            const uint64_t first_row = mix(S.at(), token(first), 0);
+            int32_t batch[7] = {first};  // the pending token and at most six guesses
+            uint64_t proposal_row = first_row;
+            for (int k = 1; k <= n; ++k) {
+                const int32_t guess = pick(proposal_row);
+                // Make the fourth guess wrong, even if the true token is a control token.
+                batch[k] = k == 4 ? (guess + 1) % i_.n_vocab : guess;
+                proposal_row = mix(proposal_row, token(batch[k]), 0);
+            }
+
+            uint64_t verified[7] = {first_row};
+            int valid = 1;
+            if (n > 0) {
+                ++out.cycles;
+                out.proposed += n;
+                peak = std::max(peak, n);
+                for (; valid <= n; ++valid) {
+                    const uint64_t row = verified[valid - 1];
+                    if (batch[valid] != pick(row)) { ++rejected; break; }
+                    verified[valid] = mix(row, token(batch[valid]), 0);
+                }
+            }
+
+            int k = 0;
+            for (; k < valid; ++k) {
+                if (slow) std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                if (sink.cancelled()) { end = "cancelled"; unoffered = valid - k; break; }
+                if (!sink.push(batch[k])) {
+                    end = "push-false"; unoffered = valid - k - 1;
+                    if (fault("native-overrun")) sink.push(batch[k]);
+                    break;
+                }
+                S.h.push_back(verified[k]);
+                S.end.push_back(1);
+                ++out.committed;
+                if (k > 0) ++out.accepted;
+                if (out.committed == 1) {
+                    if (fault("native-late-decline")) return false;
+                    if (fault("native-throw")) throw std::runtime_error("toy: threw after emission");
+                    if (fault("native-bad-token")) { sink.push(i_.n_vocab); return true; }
+                }
+            }
+            if (k < valid) break;
+        }
+        if (out.committed > 0 && word("break=native-state")) S.h.back() ^= 1;
+        fprintf(stderr, "toy: native-end committed=%d cycles=%d proposed=%d accepted=%d rejected=%d peak=%d unoffered=%d end=%s\n",
+                out.committed, out.cycles, out.proposed, out.accepted, rejected, peak, unoffered, end);
+        if (fault("native-bad-result")) ++out.committed;
+        if (fault("native-bad-accepted")) out.accepted = out.committed + 1;
+        return true;
+    }
     int can_go_back(int s, int n) const override {
         const Slot & S = S_.at(s);
         if (n == (int) S.h.size()) return n;
@@ -153,6 +236,7 @@ private:
     std::vector<float> noise_;
     int32_t eog_ = -1, close_ = -1;
     long steps_ = 0;
+    bool native_fault_used_ = false;
     std::thread::id th_;
 };
 

@@ -1,7 +1,7 @@
 # Plugging an engine into Ruby
 
 An engine written for one model file on one kind of card can run behind Ruby's server. Ruby keeps the APIs, chat templates, tool
-calls, sampling, stop strings, slots, queue and streaming. The engine only runs the model.
+calls, stop strings, slots, queue and streaming. Ruby normally samples each token. A plug-in can optionally own greedy generation.
 
 No engine uses this yet. It has been tested on the CPU with a made-up one, not yet on a card.
 
@@ -60,6 +60,47 @@ Only `read`, `step`, `commit`, `logits`, `go_back` and `info` are required.
 
 An engine without HIP sets `Info::own_gpu`: the server then makes no HIP call in that process, neither before the choice nor later.
 The server and the engine share one process, so a crash in one ends both.
+
+## Optional native generation loop
+
+An engine that already selects tokens and verifies drafts internally can implement both
+`g9plug::Engine` and `g9plug::NativeLoop`. Existing engines need no changes. To try it, pass
+`--engine NAME --slots 1` on the command line and set `G9_ENGINE_LOOP=1`. Automatic selection and
+selecting an engine through `G9_ENGINE` alone keep the ordinary loop.
+
+Ruby reads the prompt as usual, including prefix reuse. After the last `read`, Ruby calls
+`generate_native(request, sink, result)` once on the engine thread. The engine selects the first token
+and runs its own decoding, drafting, verification and rollback until the reply ends. It can keep all
+logits and draft buffers on the card. Ruby needs only verified token IDs.
+
+The pilot accepts one configured slot, greedy text and no penalties, grammar, log probabilities,
+fill-in-the-middle or forced thinking budget. A request outside this scope uses the selected engine's
+ordinary `step` and `commit` calls. An engine can also decline by returning false before it changes
+state or sends a token. After generation starts, throw on error. Ruby resets the failed slot and
+never retries a partially delivered reply.
+
+1. Honour `request.max_new` and `request.drafts`. Zero drafts means plain decode. On equal logits,
+   choose the lowest token ID. Never send a rejected guess.
+2. Call `sink.push(token)` in order, including an end token. Ruby handles detokenisation, streaming,
+   stop strings, length and cancellation. Stop immediately on false. Check `sink.cancelled()` between
+   rounds, even if no token has been delivered. Do not retain the sink after the call.
+3. Keep exactly the tokens for which `push` returned true. Discard the terminal token and any remaining
+   speculative state, including the draft model's state. Set `result.committed` to that count, excluding
+   the prompt. Count only rounds that made a proposal in `cycles`, all draft tokens proposed in
+   `proposed`, and only verified drafts kept in the committed prefix in `accepted`. Return true.
+
+With the loop enabled, check the real engine using the same model and head that it will serve.
+
+```sh
+G9_ENGINE_LOOP=1 g9-server MODEL.gguf --engine NAME --slots 1 --engine-check
+```
+
+The check interrupts native generation at several lengths, compares token IDs with plain greedy
+generation and compares the next row of logits bit for bit. Logprob requests over HTTP use ordinary
+decoding, so those alone cannot validate the loop. Confirm the `native loop` log on eligible requests
+and check the next turn after cancellation, a partial draft and a changed prefix.
+Verify both zero and nonzero draft limits. Use the CPU test in
+[`tests/testbed/plug.py`](../tests/testbed/plug.py) as a reference. It cannot establish hardware speed.
 
 ## Before it is on by default
 

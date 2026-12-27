@@ -106,6 +106,22 @@ public:
     virtual void load(int slot, const void * src, size_t bytes, int n) { (void) slot; (void) src; (void) bytes; (void) n; throw std::runtime_error("no load()"); }
 };
 
+// Optional side interface, discovered by cross-cast from Engine. Engine's v1 virtual table stays unchanged.
+struct NativeRequest { int slot, max_new, drafts; };
+struct NativeResult { int committed = 0, cycles = 0, proposed = 0, accepted = 0; };
+struct NativeSink {
+    virtual bool cancelled() const = 0;
+    virtual bool push(int32_t token) = 0;
+    virtual ~NativeSink() = default;
+};
+struct NativeLoop {
+    // Called once after the final prompt read. Pick and verify greedily, breaking ties by lower token ID.
+    // Call the sink synchronously. Stop at its first false, keeping exactly the tokens it accepted with true.
+    // Decline with false only before changing state, calling push(), or setting any result counters.
+    virtual bool generate_native(const NativeRequest &, NativeSink &, NativeResult &) = 0;
+    virtual ~NativeLoop() = default;
+};
+
 struct Entry {
     const char * name;
     int api;      // g9plug::API as the engine was written for

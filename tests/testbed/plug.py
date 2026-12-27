@@ -4,7 +4,7 @@
 The made-up engine's reply depends on every token its state holds, so a reply that is the same as a fresh one means that slots, prefix
 reuse, saved states, drafts and cancellation gave it the right tokens. Behind it, the scripted engine stands for Ruby's own.
 It proves nothing about a card, about speed, or about a real engine: --engine-check and tests/engine_match.py are for that."""
-import argparse, concurrent.futures, json, os, subprocess, sys, tempfile, time, traceback
+import argparse, concurrent.futures, json, os, re, subprocess, sys, tempfile, time, traceback
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness import Server, call, free_port
@@ -39,6 +39,276 @@ def reused(j): return j["timings"]["cache_n"]
 
 KINDS = {"greedy": {}, "seeded": {"temperature": 0.9, "seed": 5, "top_k": 30}, "whole rows": {"temperature": 0.8, "seed": 6, "top_k": 0, "top_p": 0.9},
          "penalties": {"temperature": 0.7, "seed": 7, "repeat_penalty": 1.2, "presence_penalty": 0.5}, "logprobs": {"logprobs": True, "top_logprobs": 3}}
+
+
+LOOP = {"G9_ENGINE_LOOP": "1"}
+CHAT = "/v1/chat/completions"
+
+
+def native_server(mtp=4, toy="keep", enabled=True, env=None):
+    options = dict(env or {})
+    if enabled:
+        options.update(LOOP)
+    return serve(toy, "--engine", "toy", "--mtp", str(mtp), env=options)
+
+
+def native_stats(log):
+    # Toy diagnostics prove entry and the tested batch shape. The server must
+    # separately confirm successful dispatch.
+    starts = re.findall(r"^toy: native-start max_new=(\d+) drafts=(\d+)$", log, re.M)
+    ends = re.findall(r"^toy: native-end (.+)$", log, re.M)
+    assert "native loop completed" in log, log[-1500:]
+    eq((len(starts), len(ends)), (1, 1), log[-1500:])
+    stats = dict(field.split("=") for field in ends[0].split())
+    stats = {k: v if k == "end" else int(v) for k, v in stats.items()}
+    stats["max_new"], stats["drafts"] = map(int, starts[0])
+    assert 0 <= stats["peak"] <= min(stats["drafts"], max(0, stats["max_new"] - 1)), stats
+    assert 0 <= stats["accepted"] <= min(stats["proposed"], stats["committed"]), stats
+    return stats
+
+
+def same_reply(got, want, label):
+    eq(said(got), said(want), label)
+    eq(got["usage"], want["usage"], label + " usage")
+
+
+def native_pair(s, p, q, n=40, **kw):
+    want = ask(p, q, n, **kw)
+    mark = len(s.log())
+    got = ask(s, q, n, **kw)
+    stats = native_stats(s.log()[mark:])
+    same_reply(got, want, "native vs ordinary")
+    mtp = got["timings"].get("draft", {}).get("mtp")
+    if stats["cycles"]:
+        eq(mtp, {"cycles": stats["cycles"], "drafted": stats["proposed"], "accepted": stats["accepted"]},
+           "native MTP HTTP counters")
+    else:
+        eq(mtp, None, "no native drafts")
+    return got, want, stats
+
+
+def long_reply_prompt(s, n):
+    # Find a visible stop ending on token three, inside the first verified batch.
+    for k in range(16):
+        q = words(440, k)
+        reply = said(ask(s, q, n))
+        if reply[2:] != ("length", n):
+            continue
+        stop = said(ask(s, q, 3))[0].strip()
+        if stop in reply[0] and stop not in said(ask(s, q, 2))[0]:
+            return q, stop
+    raise AssertionError(f"no toy prompt with a visible {n}-token reply and a third-token stop")
+
+
+def check_prefix(s, reply, committed):
+    slot, = s.get("/slots")
+    eq(slot["is_processing"], False)
+    eq(slot["n_prompt_tokens_cache"], reply["usage"]["prompt_tokens"] + committed, "cached prefix")
+
+
+@check
+def native_loop_exact_mtp_and_stops():
+    with native_server(0, enabled=False) as plain, native_server(0) as zero, native_server() as four:
+        q, stop = long_reply_prompt(plain, 40)
+        for s, depth in ((zero, 0), (four, 4)):
+            got, _, stats = native_pair(s, plain, q)
+            check_prefix(s, got, 39)
+            eq((stats["max_new"], stats["drafts"], stats["peak"]), (40, depth, depth))
+            eq(stats["committed"], 39, "the terminal false is not committed")
+            if depth == 0:
+                eq([stats[k] for k in ("cycles", "proposed", "accepted", "rejected")], [0] * 4)
+            else:
+                assert stats["cycles"] > 0 and stats["accepted"] > 0 and stats["rejected"] > 0, stats
+                assert stats["accepted"] < stats["proposed"], stats
+        for n in (1, 2, 3):
+            got, _, stats = native_pair(four, plain, q, n)
+            eq(said(got)[2:], ("length", n))
+            eq((stats["max_new"], stats["peak"], stats["committed"]), (n, n - 1, n - 1))
+
+        got, _, stats = native_pair(four, plain, q, stop=[stop])
+        eq(said(got)[2:], ("stop", 3))
+        eq((stats["committed"], stats["accepted"], stats["unoffered"], stats["end"]), (2, 1, 1, "push-false"))
+        check_prefix(four, got, 2)
+        native_pair(four, plain, q, 7)
+
+
+@check
+def native_loop_fallbacks():
+    q = words(45)
+    schema = {"type": "object", "properties": {"mill": {"enum": ["old", "new"]}}, "required": ["mill"], "additionalProperties": False}
+    fmt = {"type": "json_schema", "json_schema": {"name": "mill", "strict": True, "schema": schema}}
+    think_room = {"G9_THINK_ROOM": "1"}
+    with native_server(env=think_room) as s, native_server(enabled=False, env=think_room) as p:
+        native_pair(s, p, q, 8)
+        for label, n, kw in (
+            ("sampling", 8, KINDS["seeded"]),
+            ("greedy penalties", 8, {"repeat_penalty": 1.3, "presence_penalty": 0.5}),
+            ("logprobs", 8, KINDS["logprobs"]),
+            ("greedy JSON grammar", 100, {"response_format": fmt}),
+            ("thinking budget", 40, {"chat_template_kwargs": {"enable_thinking": True}, "reasoning_budget_tokens": 5}),
+        ):
+            mark = len(s.log())
+            got, want = (ask(x, q, n, **kw) for x in (s, p))
+            same_reply(got, want, label)
+            assert "toy: native-start" not in s.log()[mark:], label
+            eq(got["choices"][0].get("logprobs"), want["choices"][0].get("logprobs"), label)
+            if label == "greedy JSON grammar":
+                obj = json.loads(said(got)[0])
+                assert set(obj) == {"mill"} and obj["mill"] in ("old", "new"), obj
+        # Select an ordinary run whose last token was a matching draft. In
+        # opt-in fallback the same terminal token must stay out of the cache.
+        for k in range(16):
+            prompt = words(45, k)
+            want = ask(p, prompt, 2, logprobs=True)
+            if said(want)[2:] == ("length", 2) and want["timings"]["draft"]["mtp"]["accepted"] == 1:
+                break
+        else:
+            raise AssertionError("no matching terminal draft")
+        mark = len(s.log())
+        got = ask(s, prompt, 2, logprobs=True)
+        same_reply(got, want, "terminal draft in fallback")
+        assert "toy: native-start" not in s.log()[mark:]
+        eq(got["timings"]["draft"]["mtp"]["accepted"], 0)
+        check_prefix(s, got, 1)
+
+        body = {"model": "m", "prompt": "def add(a, b):\n", "suffix": "\nprint(add(1, 2))", "max_tokens": 8, "temperature": 0}
+        mark = len(s.log())
+        got, want = (x.raw("POST", "/v1/completions", body) for x in (s, p))
+        eq(got[0], want[0], "FIM status")
+        if want[0] == 400:
+            eq(json.loads(got[2])["error"]["code"], "unsupported_fim")
+        else:
+            eq(got[0], 200)
+            j, k = (json.loads(r[2]) for r in (got, want))
+            eq((j["choices"], j["usage"]), (k["choices"], k["usage"]), "FIM fallback")
+        assert "toy: native-start" not in s.log()[mark:], "FIM hit the native loop"
+
+        for name, args, opts in (
+            ("off", ("--engine", "toy"), {}),
+            ("auto", (), {"env": LOOP}),
+            ("environment-selected", (), {"env": dict(LOOP, G9_ENGINE="toy")}),
+            ("multiple slots", ("--engine", "toy"), {"env": LOOP, "slots": 2}),
+        ):
+            with serve("keep", *args, "--mtp", "4", **opts) as f:
+                same_reply(ask(f, q, 8), ask(p, q, 8), name)
+                log = f.log()
+                assert "engine toy on card" in log and "toy: native-start" not in log, (name, log[-1000:])
+        native_pair(s, p, q, 8)
+
+
+@check
+def native_loop_reuse_and_failed_calls():
+    sysm = {"role": "system", "content": words(500, 2)}
+    first = [sysm, {"role": "user", "content": words(300, 3)}]
+    edited = [sysm, {"role": "user", "content": words(170, 3) + " the repaired mill " + words(130, 4)}]
+    shared = [sysm, {"role": "user", "content": words(300, 5)}]
+    session = {"X-Ruby-Session": "a" * 64}
+    with native_server() as s, native_server(enabled=False) as p:
+        for q, min_reuse in ((first, 0), (first, 650), (edited, 550), (shared, 350)):
+            got, want, _ = native_pair(s, p, q, 12, headers=session)
+            eq(reused(got), reused(want), "same cache coverage")
+            for reply in (got, want):
+                eq(reply["usage"]["prompt_tokens_details"]["cached_tokens"], reused(reply), "scoped cache usage")
+            assert reused(got) >= min_reuse, (min_reuse, reused(got))
+        with native_server(toy="keep,native-decline") as f:
+            same_reply(ask(f, first, 12), ask(p, first, 12), "decline before mutation")
+            assert "toy: native-decline committed=0" in f.log() and "toy: native-end" not in f.log(), f.log()
+            native_pair(f, p, first, 12)
+            native_pair(f, p, edited, 12)
+
+
+@check
+def native_loop_saved_state_and_sessions():
+    q = words(700, 1)
+    with native_server(toy="saves") as s, native_server(toy="saves", enabled=False) as p:
+        for session, warm in (("a", False), ("a", True), ("b", False), ("b", True), (None, False)):
+            headers = {"X-Ruby-Session": session * 64} if session else None
+            got, _, _ = native_pair(s, p, q, 8, headers=headers)
+            n = got["usage"]["prompt_tokens"]
+            assert n > 512, n
+            eq(reused(got), n - 1 if warm else 0, f"session {session} warm={warm}")
+            if session:
+                eq(got["usage"]["prompt_tokens_details"]["cached_tokens"], reused(got))
+
+
+@check
+def native_loop_invalid_calls():
+    faults = {"native-late-decline": "declined after starting", "native-bad-result": "inconsistent counts",
+              "native-bad-token": "outside the vocabulary", "native-overrun": "pushed after stop",
+              "native-throw": "threw after emission", "native-bad-accepted": "inconsistent counts"}
+    with native_server(enabled=False) as p:
+        q, stop = long_reply_prompt(p, 12)
+        for fault, error in faults.items():
+            with native_server(toy="keep," + fault) as s:
+                failed = ask(s, q, 12, status=500, stop=[stop])
+                assert error in failed["error"]["message"], (fault, failed)
+                log = s.log()
+                assert f"toy: {fault} " in log and "native loop completed" not in log, log[-1500:]
+                if fault == "native-bad-accepted":
+                    # Reporting 3 accepted violates only the committed bound (2 of 4).
+                    assert "native-bad-accepted committed=2 proposed=4" in log, log[-1500:]
+                got, _, _ = native_pair(s, p, q, 12)
+                eq(reused(got), 0, f"reset after {fault}")
+
+
+@check
+def native_loop_stream_and_disconnect():
+    with native_server(toy="keep,native-slow") as s, native_server(enabled=False) as p:
+        q, _ = long_reply_prompt(p, 80)
+        body = {"model": "m", "messages": [{"role": "user", "content": q}], "temperature": 0,
+                "chat_template_kwargs": {"enable_thinking": False}, "max_tokens": 16, "stream": True}
+        mark = len(s.log())
+        frames = s.stream(CHAT, body)
+        native_stats(s.log()[mark:])
+        eq(frames[-1][1], "[DONE]")
+        chunks = [x for _, x in frames if isinstance(x, dict) and x.get("choices")]
+        want = ask(p, q, 16)
+        text, reasoning = ("".join(c["choices"][0]["delta"].get(field) or "" for c in chunks)
+                           for field in ("content", "reasoning_content"))
+        eq((text, reasoning, chunks[-1]["choices"][0]["finish_reason"]), said(want)[:3], "streamed reply")
+        eq(chunks[-1]["usage"], want["usage"], "streamed usage")
+
+        mark = len(s.log())
+        with s.open(CHAT, dict(body, max_tokens=80)) as h:
+            for _, chunk in h.frames():
+                if isinstance(chunk, dict) and chunk.get("choices") and chunk["choices"][0]["delta"].get("content"):
+                    h.drop()
+                    break
+            else:
+                raise AssertionError("stream ended before sending any text")
+        deadline = time.monotonic() + 5
+        while "toy: native-end" not in s.log()[mark:] or any(x["is_processing"] for x in s.get("/slots")):
+            assert time.monotonic() < deadline, s.log()[-1500:]
+            time.sleep(0.01)
+        log = s.log()[mark:]
+        end = next(line for line in log.splitlines() if line.startswith("toy: native-end "))
+        assert re.search(r"end=(cancelled|push-false)$", end), end
+        assert int(re.search(r"committed=(\d+)", end)[1]) < 79, end
+        assert "native loop completed" not in log and "(cancelled)" in log, log[-1500:]
+        got, _, _ = native_pair(s, p, q, 16)
+        eq(reused(got), 0, "reset after disconnect")
+
+
+@check
+def native_loop_engine_check():
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("G9_", "RUBY_"))}
+    def probe(args, fault=""):
+        argv = [A.bin, A.model, "--control-port", str(free_port()), "--engine-check", "--ctx", "4096", "--mtp", "4", *args]
+        return subprocess.run(argv, env=dict(env, G9_TOY="keep" + fault, **LOOP),
+                              capture_output=True, text=True, timeout=60)
+
+    for args in (["--slots", "1"], ["--engine", "toy", "--slots", "2"]):
+        p = probe(args)
+        eq(p.returncode, 2, p.stderr[-1000:])
+        assert "requires --engine NAME and --slots 1" in p.stderr and "toy: native-start" not in p.stderr, p.stderr
+    for fault in ("", ",break=native-state"):
+        p = probe(["--engine", "toy", "--slots", "1"], fault)
+        eq(p.returncode, int(bool(fault)), p.stdout[-1500:] + p.stderr[-1500:])
+        assert "toy: native-end" in p.stderr, p.stderr[-1500:]
+        if fault:
+            assert re.search(r"^FAIL native generation rollback: next logits differ", p.stdout, re.M), p.stdout
+        else:
+            assert "native generation rollback" in p.stdout and "PASSED" in p.stdout, p.stdout
 
 
 @check
