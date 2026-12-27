@@ -383,6 +383,7 @@ template <ggml_type T> void mvk_gate8 G9_MVK_IDS {
 MMQ = r'''// The MoE prefill MMQ kernels (mv_mmq.inc, mmq_kq.inc) and their launches, for the mv/mv_mmq_*.hip units.
 #pragma once
 #include "mv_fast.cuh"   // mv_mmq.inc uses mv_fast.inc's helpers
+#include "mv_share.h"   // launch_mmqk tries mv_mmqk_share first (G9_MMQK_SHARE)
 
 namespace g9 {
 
