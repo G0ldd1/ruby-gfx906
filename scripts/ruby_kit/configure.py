@@ -3,7 +3,7 @@ import os
 import shlex
 
 from . import fit, planner
-from .common import GB, KitError, card_live, clean, confirm, k, write_file
+from .common import GB, NAME, KitError, card_live, clean, confirm, k, write_file
 from .inspector import find
 
 
@@ -60,6 +60,10 @@ def cards_now(cards, use_free):
 
 
 def run(a, rb):
+    if (a.preset or a.layout or a.kv_host or a.json or a.host_gib is not None or a.adapter or a.lora
+            or a.mtp is not None or a.kv == "tq4"):
+        return run_settings(a, rb)
+    a.slots = a.slots or 1
     mdir = rb.models_dir(a.models_dir)
     L = planner.Loaded(find(a.model, a, rb)).need_chat()
     cards = rb.detect_cards(a.vram)
@@ -69,7 +73,7 @@ def run(a, rb):
     f, ctx = planner.pick(L, cards, a.ctx, kv=a.kv, slots=a.slots, split=True if a.split else False if a.one_card else None,
                           mtp=False if a.no_mtp else None)
     mm = None if a.no_vision else os.path.abspath(os.path.expanduser(a.mmproj)) if a.mmproj else mmproj_for(L.path, rb)
-    if a.mmproj and not os.path.isfile(mm):
+    if a.mmproj and mm and not os.path.isfile(mm):
         raise KitError("%s not found" % a.mmproj)
     e = entry_for(L, f, ctx, rb, mdir, mm)
     rb.print_cards(cards)
@@ -135,16 +139,38 @@ def save_entry(rb, rpath, reg, name, e):
     write_file(rpath, json.dumps(reg, indent=2) + "\n", 0o644)
 
 
+def parse_mtp(value):
+    import argparse
+
+    if value == "auto":
+        return value
+    if value in tuple(map(str, range(8))):
+        return int(value)
+    raise argparse.ArgumentTypeError("choose auto or a depth from 0 to 7")
+
+
 def add(sub, common):
     p = sub.add_parser("configure", help="the server command that fits a model to these cards")
     p.add_argument("model", help="a GGUF, or the name of a model in the models folder")
     p.add_argument("--ctx", type=int, help="this context (default: up to 131072, what fits)")
-    p.add_argument("--slots", type=int, choices=range(1, 9), default=1, metavar="N", help="requests at once, each with the full context")
-    p.add_argument("--kv", choices=["f16", "q8_0"])
+    p.add_argument("--slots", type=int, choices=range(1, 9), metavar="N", help="requests at once, each with the full context")
+    from .plan224 import KV, LAYOUTS, PRESETS
+
+    p.add_argument("--kv", choices=KV)
+    p.add_argument("--preset", choices=PRESETS)
+    p.add_argument("--layout", choices=LAYOUTS)
+    p.add_argument("--kv-host", action="store_true", default=None)
+    p.add_argument("--host-gib", type=float, help="optional host RAM budget in GiB")
+    p.add_argument("--json", action="store_true", help="return the estimate as JSON")
+    adapters = p.add_mutually_exclusive_group()
+    adapters.add_argument("--adapter", help="single LoRA GGUF to validate")
+    adapters.add_argument("--lora", help="stacked/PEFT adapter path for a compatibility preview")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--split", action="store_true", help="only a split over two cards")
     g.add_argument("--one-card", action="store_true", help="only one card")
-    p.add_argument("--no-mtp", action="store_true")
+    mtp = p.add_mutually_exclusive_group()
+    mtp.add_argument("--no-mtp", action="store_true")
+    mtp.add_argument("--mtp", type=parse_mtp, help="auto or a draft depth from 0 to 7")
     p.add_argument("--mmproj", help="a vision projector (default: the model's own when it is in the folder)")
     p.add_argument("--no-vision", action="store_true")
     p.add_argument("--free-now", action="store_true", help="plan with the VRAM that is free now, not with idle cards")
@@ -153,3 +179,300 @@ def add(sub, common):
     p.add_argument("--write", metavar="FILE.sh", help="write the Docker command to a script")
     p.add_argument("--yes", action="store_true", help="do not ask")
     common(p)
+
+
+def selected(a, loaded, cards, mm):
+    """Plan explicit 2.2.4 settings with the engine's GGUF allocation model."""
+    from . import plan224
+
+    requested = {key: getattr(a, key) for key in ("preset", "ctx", "slots", "kv", "mtp", "layout", "kv_host")
+                 if getattr(a, key) is not None}
+    if a.no_mtp:
+        requested["mtp"] = 0
+    if a.one_card or a.split:
+        requested["layout"] = "single" if a.one_card else "layer"
+    requested["adapter"] = "gguf" if a.adapter else "lora" if a.lora else "none"
+    try:
+        settings, tradeoff = plan224.settings_for(requested)
+    except ValueError as error:
+        raise KitError(str(error)) from error
+    c, model = loaded.c, loaded.m
+    if settings["mtp"] == "auto" and not loaded.mtp:
+        settings["mtp"] = 0
+    shape = "external" if loaded.head else "built-in" if c.has_mtp else "none"
+    error = plan224.incompatible(settings, model.arch, c.slots_max, c.n_ctx_train, shape)
+    if error:
+        raise KitError(error)
+    if settings["kv"] == "q8_0" and not c.kv_q8:
+        raise KitError("This model needs f16 KV. Choose --kv f16.")
+    if settings["kv_host"] and not c.idx_pool:
+        raise KitError("Host KV needs a Qwen4 indexed-attention GGUF. Turn it off for this model.")
+    projector_size = 0
+    if mm:
+        from .library import companion
+
+        projector_size = companion(mm, "projector", loaded).size
+        if c.family == "glimmer":
+            raise KitError("Glimmer defaults to GPU vision. Preview the text-only fit with --no-vision.")
+    adapter_bytes = 0
+    if a.adapter:
+        from . import gguf
+
+        adapter = gguf.Model(a.adapter)
+        if fit.kind(adapter)[0] != "adapter" or adapter.arch != model.arch or adapter.missing or adapter.short:
+            raise KitError("Select a complete LoRA GGUF for this architecture.")
+        adapter_bytes = gguf_adapter_bytes(adapter, model)
+    if a.lora and not (os.path.isdir(a.lora) or os.path.isfile(a.lora)):
+        raise KitError("The LoRA file or directory is missing.")
+    ctx, slots, kv, mtp = (settings[key] for key in ("ctx", "slots", "kv", "mtp"))
+    layout, host = settings["layout"], settings["kv_host"]
+    if layout in ("layer", "row", "tensor") and len(cards) < 2:
+        raise KitError("This layout needs two cards. Specify two budgets or choose single.")
+
+    # Compute in bytes, check the complete boundary and only then present GiB.
+    by_index = {card["index"]: n for n, card in enumerate(cards)}
+    order = sorted(cards, key=lambda card: -planner.free(card))
+    if layout in ("row", "tensor"):
+        if layout == "tensor" and (model.arch != "qwen35" or c.n_layer != 64):
+            raise KitError("Tensor fit planning is available for Qwen3.8-27B. Choose single or use the backend fit check.")
+        f = planner.one_card(loaded, order[0], kv, bool(mtp), slots)
+        if layout == "row":
+            rank = fit.row_plan(model, c, kv, slots, bool(mtp), loaded.head if mtp else None)
+            trunk = fit.row_plan(model, c, kv, slots, False, None)
+        else:
+            # RC2's tensor startup fit runs the single-card bound on rank zero.
+            # Use that bound on both ranks and avoid claiming their actual use.
+            rank = next(iter(f.plans.values()))
+            trunk = fit.plan(model, c, kv, slots, False)
+        f.cards = sorted(card["index"] for card in order[:2])
+        f.plans = {i: rank for i in f.cards}
+        f.free = {card["index"]: planner.free(card) for card in order[:2]}
+        f.max_ctx = min(rank.max_ctx(min(f.free.values()), slots), c.n_ctx_train or 1 << 22)
+        draft_by_card = {i: rank.weights - trunk.weights for i in f.cards}
+    else:
+        split = False if layout == "single" or host or a.lora else True if layout == "layer" else None
+        choices = planner.ways(loaded, cards, kv=kv, mtp=bool(mtp), slots=slots, split=split, kv_host=host)
+        f = next((x for x in choices if x.max_ctx >= ctx), max(choices, key=lambda x: x.max_ctx))
+        layout = "layer" if f.split else "single"
+        draft_by_card = {}
+        for i, allocation in f.plans.items():
+            if not mtp:
+                draft_by_card[i] = 0
+            elif f.split:
+                home = f.cards[int(f.split.split(",")[1])]
+                if i == home:
+                    trunk = fit.qwen_part(model, c, kv, 0, False, None, f.K, c.n_layer, True, slots)
+                    draft_by_card[i] = allocation.weights - trunk.weights
+            else:
+                trunk = fit.plan(model, c, kv, slots, False, kv_host=host)
+                draft_by_card[i] = allocation.weights - trunk.weights
+
+    settings["layout"] = layout
+    if f.split:
+        settings["first_home_layer"] = f.K
+    notes = ["GGUF header estimate. Confirm peak memory and selected paths at backend startup."]
+    if layout == "tensor":
+        notes.append("The per-rank numbers are conservative whole-model bounds. Actual tensor rank allocation is unknown.")
+    if adapter_bytes and layout == "layer":
+        notes.append("The adapter's full allocation is reserved on each card as a conservative bound.")
+    if a.lora:
+        notes.append("Stacked LoRA compatibility and allocation require backend validation. No launch can be saved from this preview.")
+    if kv == "tq4":
+        notes.append("TQ4 can change model output.")
+    host_parts = {"lookup_gib": loaded.host_ram / plan224.GIB, "projector_gib": projector_size / plan224.GIB,
+                  "kv_gib": 0}
+    rows = []
+    for n, card in enumerate(cards):
+        i = card["index"]
+        capacity = card["vram"]
+        budget = planner.free(card)
+        allocation = f.plans.get(i)
+        draft = draft_by_card.get(i, 0)
+        rows.append(plan224.card_row(n, capacity / plan224.GIB,
+                                     (allocation.weights - draft) / plan224.GIB if allocation else 0,
+                                     ctx * allocation.kib(slots) / (1 << 20) if allocation else 0,
+                                     allocation.buffers(slots) / plan224.GIB if allocation else 0,
+                                     draft / plan224.GIB, 0, adapter_bytes / plan224.GIB if allocation else 0))
+        rows[-1].update(budget_gib=budget / plan224.GIB, reserved_gib=(capacity - budget) / plan224.GIB,
+                        free_gib=budget / plan224.GIB - rows[-1]["used_gib"])
+        if allocation and host:
+            host_parts["kv_gib"] += allocation.host_per_token * ctx * slots / plan224.GIB
+    if f.split:
+        # The engine stores split recurrent checkpoints on the host.
+        host_parts["checkpoint_gib"] = sum(
+            fit.qwen_part(model, c, kv, max(1, 4 // slots), False, None,
+                          lo, hi, is_home, slots).per_slot
+            - fit.qwen_part(model, c, kv, 0, False, None, lo, hi, is_home, slots).per_slot
+            for lo, hi, is_home in ((0, f.K, False), (f.K, c.n_layer, True))) * slots / plan224.GIB
+    result = plan224.evaluate(rows, settings, [by_index[i] for i in f.cards], notes, sum(host_parts.values()),
+                              quality="conservative-bound" if layout == "tensor" else "gguf-estimate", tradeoff=tradeoff)
+    result.update(host_breakdown=host_parts, largest_uncertain_allocation="temporary work buffers and backend allocations",
+                  max_context=f.max_ctx, support="estimated")
+    if result["fits"] and ctx > f.max_ctx:
+        result["fits"] = False
+        notes.append("Reduce context to %d tokens or choose a smaller quant." % f.max_ctx)
+    if a.host_gib is not None and result["host_gib"] > a.host_gib:
+        result["fits"] = False
+        notes.append("Known host allocations exceed the supplied RAM budget. Reduce context or disable host KV.")
+    if a.lora and result["fits"]:
+        result.update(fits=None, confidence="partial")
+    if result["fits"] is False and len(notes) == 1:
+        notes.append("Use a smaller quant, fewer slots, or a shorter context.")
+    return f, result
+
+
+def gguf_adapter_bytes(adapter, model):
+    """Check each standard A/B pair and size the retained low-rank weights."""
+    tensors = adapter.by_name
+    targets = {name.rsplit(".lora_", 1)[0] for name in tensors if name.endswith((".lora_a", ".lora_b"))}
+    if not targets:
+        raise KitError("The adapter has no LoRA tensor pairs.")
+    weights = 0
+    for target in sorted(targets):
+        a, b = tensors.get(target + ".lora_a"), tensors.get(target + ".lora_b")
+        base = model.by_name.get(target)
+        if not a or not b or not base or a.ne[0] != base.ne[0] or b.ne[:2] != (a.ne[1], base.ne[1]) or base.ne[2:] != (1, 1):
+            raise KitError("The LoRA tensor pair does not match a model matrix: " + clean(target, 80))
+        weights += 2 * (a.ne[0] * a.ne[1] + b.ne[0] * b.ne[1])
+    return weights
+
+
+def show_plan(result):
+    settings = result["settings"]
+    if settings:
+        print("%s · %s · %d tokens per slot · %d slots · %s KV · MTP %s" %
+              (settings["preset"], settings["layout"], settings["ctx"], settings["slots"], settings["kv"], settings["mtp"]))
+        print("  " + result["tradeoff"])
+    print("  fit: " + {True: "yes (estimate)", False: "no", None: "unknown"}[result["fits"]])
+    for row in result["cards"]:
+        if row["used_gib"] is not None:
+            print("  card %d: %.2f of %.2f GiB used, %.2f GiB free, %.2f GiB reserved" %
+                  (row["index"], row["used_gib"], row["budget_gib"], row["free_gib"], row["reserved_gib"]))
+            print("    weights %.2f, KV %.2f, draft %.2f, work %.2f, projector %.2f, adapter %.2f GiB" %
+                  tuple(row[k + "_gib"] for k in ("weights", "kv", "draft", "work", "projector", "adapter")))
+    if result["host_gib"] is not None:
+        print("  known host allocations: %.2f GiB" % result["host_gib"])
+    if result.get("limiting_card") is not None:
+        print("  limiting card: %d" % result["limiting_card"])
+    for warning in result["warnings"]:
+        print("  note: " + warning)
+
+
+def run_settings(a, rb):
+    """The explicit configuration path. No launch happens here."""
+    import json
+
+    from . import library, plan224
+
+    if a.no_vision and a.mmproj or a.layout and (a.split or a.one_card):
+        raise KitError("Use just one layout flag and one vision selection.")
+    if a.host_gib is not None and not plan224.number(a.host_gib, 0, 2048):
+        raise KitError("--host-gib requires a finite capacity between 0 and 2048 GiB.")
+    if a.json and (a.save or a.write):
+        raise KitError("Use --json for preview. Use --save or --write in a separate command.")
+    mdir = rb.models_dir(a.models_dir)
+    path = find(a.model, a, rb)
+    loaded = planner.Loaded(path).need_chat()
+    entry = rb.load_registry(rb.registry_path(mdir, a.registry))["models"].get(a.model, {})
+    env = entry.get("env") or {}
+    _, _, catalog = library.matching_catalog(rb, path)
+    expected = library.companion_paths(path, entry, catalog, rb, mdir)
+    mm = None if a.no_vision else os.path.abspath(a.mmproj) if a.mmproj else expected.get("projector")
+    if mm and not os.path.isfile(mm):
+        if a.mmproj or entry.get("mmproj"):
+            raise KitError("The nominated vision projector is missing. Restore it or choose --no-vision.")
+        mm = None
+    if entry.get("mtp_head"):
+        head_path = expected["MTP head"]
+        loaded.head = library.companion(head_path, "MTP head", loaded)
+    if env.get("G9_PLE"):
+        table = library.companion(expected["lookup table"], "lookup table", loaded)
+        loaded.lookup = table.by_name[fit.PLE]
+    if loaded.c.family == "qwen" and loaded.c.qwen4 and loaded.c.ple_layer >= 0 and not loaded.host_ram:
+        raise KitError("The Qwen4 lookup table is missing. Restore the model shards or register a compatible lookup GGUF.")
+    cards = rb.detect_cards(a.vram)
+    if not cards:
+        raise KitError("No gfx906 card found. Use --vram 16 or --vram 16,16 for a simulation.")
+    if a.free_now and (a.vram or os.environ.get("RUBY_VRAM")):
+        raise KitError("--free-now needs actual card observations; omit it with --vram.")
+    notes = cards_now(cards, True) if a.free_now else []
+    f, result = selected(a, loaded, cards, mm)
+    result["warnings"].extend(notes)
+    if expected.get("projector") and not mm and not a.no_vision:
+        result["warnings"].append("The catalog projector is missing. This preview is for text-only use.")
+    if a.json:
+        print(json.dumps(result, indent=2, allow_nan=False))
+    else:
+        show_plan(result)
+    if result["fits"] is not True:
+        return 1
+    if a.json:
+        return 0
+    s = result["settings"]
+    if a.save and (s["layout"] in ("row", "tensor") or a.adapter or a.lora):
+        raise KitError("Use --write for a standalone launcher. Router admission does not account for this layout or adapter.")
+    if not rb.switch("RUBY_DOCKER_CMD"):
+        raise KitError("Enable RUBY_DOCKER_CMD for 2.2.4 launch settings.")
+    if a.save and not NAME.fullmatch(a.save):
+        raise KitError("Use a valid registered ID with --save.")
+    cli_env = {}
+    if env.get("G9_PLE"):
+        cli_env["G9_PLE"] = os.path.abspath(expected["lookup table"])
+    if s["layout"] == "row":
+        cli_env["G9_RSPLIT"] = "0,1"
+    elif s["layout"] == "tensor":
+        cli_env["G9_TSPLIT"] = "0,1"
+    if s["kv_host"]:
+        cli_env["G9_KV_HOST"] = "1"
+    if a.adapter:
+        cli_env["G9_ADAPTER"] = os.path.abspath(a.adapter)
+    name = a.save or a.name or known(path, rb)[0] or "ruby"
+
+    def entry_in(directory, docker=False):
+        e = entry_for(loaded, f, s["ctx"], rb, directory, mm)
+        e.update(mtp=s["mtp"], env=dict(e.get("env", {}), **cli_env))
+        if s["layout"] == "layer":
+            e["env"]["G9_SPLIT"] = f.split + ":" + str(f.K)
+        if loaded.head and s["mtp"]:
+            e["mtp_head"] = loaded.head.path
+            if os.path.dirname(loaded.head.path) != os.path.dirname(path) and not docker:
+                e["args"] = ["--mtp-file", loaded.head.path]
+        if s["layout"] == "tensor":
+            e["args"] = ["--mtp-file", "none"]
+        if docker:
+            for key in ("G9_PLE", "G9_ADAPTER"):
+                if key in e["env"]:
+                    e["env"][key] = "/models/" + os.path.basename(e["env"][key])
+        return e
+
+    standalone = entry_in(os.path.dirname(path), docker=True)
+    native = entry_in(mdir)
+    command_env = native["env"].copy()
+    visible = rb.devices_env(cards, f.cards, "hip")
+    if visible:
+        command_env["HIP_VISIBLE_DEVICES"] = visible
+    args, _ = rb.server_args(native, mdir, host="127.0.0.1")
+    print("Native launch preview")
+    print("  " + " ".join([key + "=" + shlex.quote(str(value)) for key, value in command_env.items()]) +
+          " " + shlex.join(["g9-server", *args, "--alias", name]))
+    # A standalone Docker launcher mounts the directory containing the primary GGUF.
+    companions = [mm, cli_env.get("G9_PLE"), cli_env.get("G9_ADAPTER"), loaded.head.path if loaded.head and s["mtp"] else None]
+    outside = any(p and os.path.dirname(os.path.realpath(p)) != os.path.realpath(os.path.dirname(path)) for p in companions)
+    if outside and a.write:
+        raise KitError("Put the companion files beside the model before writing a Docker launcher.")
+    if not outside:
+        command = rb.docker_command(standalone, name, os.path.dirname(path), rb.devices_env(cards, f.cards))
+        print("Docker launch preview")
+        print("  " + command.replace("\n", "\n  "))
+        if a.write:
+            if os.path.exists(a.write) and not confirm("Replace the launcher and keep a backup?", a.yes):
+                return 1
+            write_file(a.write, "#!/bin/sh\nexec " + command + "\n", 0o755)
+    if a.save:
+        rpath = rb.registry_path(mdir, a.registry)
+        registry = rb.load_registry(rpath)
+        if a.save in registry["models"] and not confirm("Replace the saved entry and keep a backup?", a.yes):
+            return 1
+        save_entry(rb, rpath, registry, a.save, native)
+        print("Recorded " + a.save)
+    return 0

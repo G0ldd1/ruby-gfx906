@@ -48,7 +48,7 @@ class Loaded:
     @property
     def host_ram(self):
         """bytes of the n-gram table that stays in system memory (Qwen4)."""
-        t = self.m.by_name.get(fit.PLE)
+        t = getattr(self, "lookup", None) or self.m.by_name.get(fit.PLE)
         return t.nbytes if t else 0
 
     def need_chat(self):
