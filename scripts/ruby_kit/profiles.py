@@ -171,7 +171,7 @@ def run(a, rb):
         return 0
     if a.json or not profile or a.before not in models or a.before == "defaults":
         raise KitError("To apply a profile, compare it against a registered model and use the text preview.")
-    if right["warnings"] or current.get("args") or set(current.get("env") or {}) - tuning.ENV.keys() - {"G9_SPLIT"}:
+    if right["warnings"] or current.get("args") or set(current.get("env") or {}) - tuning.ENV.keys() - {"G9_SPLIT", "G9_KV", "G9_KV_HOST"}:
         raise KitError("Resolve inherited settings or custom launch arguments before applying.")
     if not a.vram and not os.environ.get("RUBY_VRAM"):
         raise KitError("Supply --vram with the deployment budgets to validate the fit before applying.")
@@ -188,7 +188,7 @@ def run(a, rb):
     updated = dict(current, **settings)
     if settings["mtp"] == 1:
         updated["source"] = "added"  # preserve an explicit depth under entry_mtp
-    updated["env"] = dict(profile["env"])
+    updated["env"] = dict(profile["env"], G9_KV=settings["kv"], G9_KV_HOST="0")
     if fitted.split:
         updated["env"]["G9_SPLIT"] = fitted.split
     updated["vram"] = planner.registry_vram(fitted, settings["ctx"], rb.need_gb)

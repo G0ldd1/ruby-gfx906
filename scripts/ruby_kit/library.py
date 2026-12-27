@@ -196,11 +196,13 @@ def register(a, rb, mdir, registry, registry_path):
         head = installed.get("MTP head")
         e.update(ctx=None, slots=1, kv="f16", mtp="auto" if model.mtp or head else 0,
                  split=False, mmproj=projector, host_ram_gb=model.host_ram / GB)
-        if head and not model.head:
-            e["args"] = ["--mtp-file", head]
+        if head:
+            e["mtp_file"] = head
             e["mtp_head"] = head
         if installed.get("lookup table"):
             e["env"] = {"G9_PLE": installed["lookup table"]}
+            table = companion(rb.model_path(mdir, installed["lookup table"]), "lookup table", model)
+            e["host_ram_gb"] = table.by_name[fit.PLE].nbytes / GB
         e["vram"] = (catalog["quants"][quant]["vram"] if quant else rb.generic_vram(model.m.size - model.host_ram, e["arch"]))
     else:
         e.update(embed_ctx=None, vram={"weights_gb": model.m.size / GB * 1.05 + 0.2, "buffers_gb": 1.0,

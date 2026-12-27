@@ -203,6 +203,8 @@ def selected(a, loaded, cards, mm):
     error = plan224.incompatible(settings, model.arch, c.slots_max, c.n_ctx_train, shape)
     if error:
         raise KitError(error)
+    if settings["kv"] in ("q8_0", "tq4") and c.family == "qwen" and (c.D != 256 or c.H > 8 * c.HK):
+        raise KitError("Quantised KV needs 256-wide heads and at most eight query heads per KV head. Choose f16.")
     if settings["kv"] == "q8_0" and not c.kv_q8:
         raise KitError("This model needs f16 KV. Choose --kv f16.")
     if settings["kv_host"] and not c.idx_pool:
@@ -219,7 +221,7 @@ def selected(a, loaded, cards, mm):
         from . import gguf
 
         adapter = gguf.Model(a.adapter)
-        if fit.kind(adapter)[0] != "adapter" or adapter.arch != model.arch or adapter.missing or adapter.short:
+        if (adapter.meta.get("general.type") != "adapter" or adapter.meta.get("adapter.type") != "lora" or adapter.arch != model.arch or adapter.missing or adapter.short):
             raise KitError("Select a complete LoRA GGUF for this architecture.")
         adapter_bytes = gguf_adapter_bytes(adapter, model)
     if a.lora and not (os.path.isdir(a.lora) or os.path.isfile(a.lora)):
@@ -325,15 +327,21 @@ def gguf_adapter_bytes(adapter, model):
     """Check each standard A/B pair and size the retained low-rank weights."""
     tensors = adapter.by_name
     targets = {name.rsplit(".lora_", 1)[0] for name in tensors if name.endswith((".lora_a", ".lora_b"))}
-    if not targets:
-        raise KitError("The adapter has no LoRA tensor pairs.")
+    if not targets or len(targets) * 2 != len(tensors):
+        raise KitError("The adapter must contain only complete LoRA tensor pairs.")
     weights = 0
     for target in sorted(targets):
         a, b = tensors.get(target + ".lora_a"), tensors.get(target + ".lora_b")
         base = model.by_name.get(target)
-        if not a or not b or not base or a.ne[0] != base.ne[0] or b.ne[:2] != (a.ne[1], base.ne[1]) or base.ne[2:] != (1, 1):
+        if not a or not b or not base or a.ne[0] != base.ne[0] or b.ne[:2] != (a.ne[1], base.ne[1]) or any(
+                tensor.ne[2:] != (1, 1) for tensor in (a, b, base)):
             raise KitError("The LoRA tensor pair does not match a model matrix: " + clean(target, 80))
-        weights += 2 * (a.ne[0] * a.ne[1] + b.ne[0] * b.ne[1])
+        if any(tensor.type not in (0, 1, 30) for tensor in (a, b)):
+            raise KitError("Only F32, F16 and BF16 LoRA tensors can be sized by this preview.")
+        # The backend may keep factors or merge into Q8_0. Bound both paths.
+        factors = 2 * a.ne[1] * (base.ne[0] + base.ne[1])
+        realigned = max(0, fit.layout_bytes("Q8_0", base.ne[0], base.ne[1], 1) - fit.mat_bytes(base)) if base.ne[0] % 32 == 0 else 0
+        weights += max(factors, realigned)
     return weights
 
 
@@ -397,6 +405,10 @@ def run_settings(a, rb):
         raise KitError("--free-now needs actual card observations; omit it with --vram.")
     notes = cards_now(cards, True) if a.free_now else []
     f, result = selected(a, loaded, cards, mm)
+    if loaded.head_note:
+        result["warnings"].append("Review the local MTP head selection in ruby library.")
+    if a.save and f.split:
+        result["warnings"].append("The router reserves the full estimate on each card and chooses the cut at startup.")
     result["warnings"].extend(notes)
     if expected.get("projector") and not mm and not a.no_vision:
         result["warnings"].append("The catalog projector is missing. This preview is for text-only use.")
@@ -415,28 +427,28 @@ def run_settings(a, rb):
         raise KitError("Enable RUBY_DOCKER_CMD for 2.2.4 launch settings.")
     if a.save and not NAME.fullmatch(a.save):
         raise KitError("Use a valid registered ID with --save.")
-    cli_env = {}
+    cli_env = {"G9_KV": s["kv"], "G9_KV_HOST": "1" if s["kv_host"] else "0"}
     if env.get("G9_PLE"):
         cli_env["G9_PLE"] = os.path.abspath(expected["lookup table"])
     if s["layout"] == "row":
         cli_env["G9_RSPLIT"] = "0,1"
     elif s["layout"] == "tensor":
         cli_env["G9_TSPLIT"] = "0,1"
-    if s["kv_host"]:
-        cli_env["G9_KV_HOST"] = "1"
     if a.adapter:
         cli_env["G9_ADAPTER"] = os.path.abspath(a.adapter)
+    if mm:
+        cli_env["G9_VISION_GPU"] = "0"  # the explicit plan budgets CPU vision
     name = a.save or a.name or known(path, rb)[0] or "ruby"
 
     def entry_in(directory, docker=False):
         e = entry_for(loaded, f, s["ctx"], rb, directory, mm)
         e.update(mtp=s["mtp"], env=dict(e.get("env", {}), **cli_env))
         if s["layout"] == "layer":
-            e["env"]["G9_SPLIT"] = f.split + ":" + str(f.K)
+            e["env"]["G9_SPLIT"] = f.split if a.save and not docker else f.split + ":" + str(f.K)
         if loaded.head and s["mtp"]:
             e["mtp_head"] = loaded.head.path
-            if os.path.dirname(loaded.head.path) != os.path.dirname(path) and not docker:
-                e["args"] = ["--mtp-file", loaded.head.path]
+            if not docker:
+                e["mtp_file"] = loaded.head.path
         if s["layout"] == "tensor":
             e["args"] = ["--mtp-file", "none"]
         if docker:
@@ -458,9 +470,14 @@ def run_settings(a, rb):
     # A standalone Docker launcher mounts the directory containing the primary GGUF.
     companions = [mm, cli_env.get("G9_PLE"), cli_env.get("G9_ADAPTER"), loaded.head.path if loaded.head and s["mtp"] else None]
     outside = any(p and os.path.dirname(os.path.realpath(p)) != os.path.realpath(os.path.dirname(path)) for p in companions)
+    if loaded.head and s["mtp"]:
+        auto, _ = fit.find_head(loaded.m, loaded.c)
+        outside |= auto is None or os.path.realpath(auto.path) != os.path.realpath(loaded.head.path)
     if outside and a.write:
         raise KitError("Put the companion files beside the model before writing a Docker launcher.")
-    if not outside:
+    if outside:
+        print("Docker needs the companion files beside the model and a uniquely discoverable MTP head.")
+    else:
         command = rb.docker_command(standalone, name, os.path.dirname(path), rb.devices_env(cards, f.cards))
         print("Docker launch preview")
         print("  " + command.replace("\n", "\n  "))

@@ -7,14 +7,14 @@ import struct
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from ruby_kit import fit, gguf, library, plan224, planner, profiles  # noqa: E402
+from ruby_kit import fit, library, plan224, planner, profiles
+from ruby_kit.common import KitError  # noqa: E402
 
 BASE = {
     "model": "fixture", "cards": [16], "weights_gib": 8, "ctx": 8192, "slots": 1, "mtp": 0,
@@ -131,6 +131,7 @@ class Fixtures(unittest.TestCase):
         model_file(self.model)
         keep = ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP")
         self.env = {k: os.environ[k] for k in keep if k in os.environ}
+        self.env["PYTHONUTF8"] = "1"
 
     def cli(self, *args, payload=None, code=0):
         command = [sys.executable, "-B", str(ROOT / "scripts" / "ruby.py"), *map(str, args)]
@@ -206,9 +207,9 @@ class Fixtures(unittest.TestCase):
         loaded = planner.Loaded(str(self.model)).need_chat()
         fake = self.dir / "head.gguf"
         gguf_file(fake, {"general.architecture": "qwen35"}, {"bad.weight": (32, 32)})
-        with self.assertRaisesRegex(Exception, "MTP head is incompatible"):
+        with self.assertRaisesRegex(KitError, "MTP head is incompatible"):
             library.companion(str(fake), "MTP head", loaded)
-        with self.assertRaisesRegex(Exception, "compatible per-layer embedding"):
+        with self.assertRaisesRegex(KitError, "compatible per-layer embedding"):
             library.companion(str(fake), "lookup table", loaded)
         _, info = library.audit(str(self.model), {"MTP head": str(fake), "projector": str(self.dir / "missing.gguf")})
         self.assertEqual([row["status"] for row in info["files"]], ["present", "incompatible", "missing"])
