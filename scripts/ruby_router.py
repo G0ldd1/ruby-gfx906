@@ -721,7 +721,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def handle_one_request(self):
         self.reply_request_id = None
-        super().handle_one_request()
+        try:
+            super().handle_one_request()
+        except ConnectionError:
+            self.close_connection = True
 
     def log_message(self, fmt, *a):
         if os.environ.get("RUBY_ACCESS_LOG"):
