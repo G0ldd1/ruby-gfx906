@@ -147,7 +147,7 @@ def install_preview(a, rb, mdir, registry):
         status, size = rb.file_status(file, mdir, registry)
         files.append({"file": file["name"], "status": status, "installed_bytes": size, "expected_bytes": file["size"],
                       "download_bytes": 0 if status in ("verified", "present") else
-                      file["size"] - size if status == "partial" else file["size"]})
+                      max(0, file["size"] - size) if status == "partial" else file["size"]})
     command = ["ruby", "pull", key, "--quant", install["quant"]]
     if a.no_vision:
         command.append("--no-vision")
@@ -169,7 +169,16 @@ def register(a, rb, mdir, registry, registry_path):
     key, quant, catalog = matching_catalog(rb, path)
     requested = {role: rb.model_path(mdir, value) for role, value in
                  (("projector", a.mmproj), ("MTP head", a.mtp_head), ("lookup table", a.lookup)) if value}
-    expected = dict(companion_paths(path, {}, catalog, rb, mdir), **requested)
+    expected = companion_paths(path, {}, catalog, rb, mdir)
+    if a.no_vision:
+        if a.mmproj:
+            raise KitError("Choose a projector or --no-vision.")
+        expected.pop("projector", None)
+    if a.no_mtp_head:
+        if a.mtp_head:
+            raise KitError("Choose a head or --no-mtp-head.")
+        expected.pop("MTP head", None)
+    expected.update(requested)
     model, report = audit(path, expected)
     if model.c is None and model.kind != "embed":
         raise KitError("Select a supported model GGUF.")

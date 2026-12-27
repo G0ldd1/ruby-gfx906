@@ -251,7 +251,9 @@ def plan(m, c, kv="f16", slots=1, mtp=True, head=None, kv_host=False):
     return _flint_plan(m, c) if c.family == "flint" else _glimmer_plan(m, c)
 
 
-def qwen_part(m, c, kv, ckpt, mtp, head, lo, hi, home, slots=1, kv_host=False):
+def qwen_part(m, c, q8, ckpt, mtp, head, lo, hi, home, slots=1, kv_host=False):
+    """Estimate one Qwen partition. The original q8 flag also accepts a KV format name."""
+    kv = ("q8_0" if q8 else "f16") if isinstance(q8, bool) else q8
     p = Plan()
     if not hasattr(m, "_mat"):
         m._mat = [(t.name, block(t.name), mat_bytes(t)) for t in m.tensors if t.name != PLE]
@@ -417,8 +419,10 @@ def find_head(m, c):
         try:
             h = gguf.Model(p)
             why = head_mismatch(h, m, c)
-        except (GGUFError, OSError) as e:
-            why = str(e)
+        except GGUFError:
+            why = "malformed GGUF metadata"
+        except OSError:
+            why = "the file is unreadable"
         if why:
             notes.append("%s does not fit this model: %s" % (n, why))
         else:
