@@ -280,6 +280,8 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_NO_TOPK` | unset | Sampler: no GPU top-k shortcut (the full vocabulary goes to the host). | Sampler correctness checks. | debug |
 | `G9_ARCH_TAIL` | 1 | g9-server with `G9_CHAT_RESUME_MB`: a prompt that keeps all of the slot's last prompt (but its last token) and leaves the slot's tokens only inside the reply just written does not archive the conversation to host RAM first (the client replaced that reply). `0`: archive it. | A/B. | default |
 | `G9_REUSE_LOG` | unset | g9-server: logs where a prompt leaves the slot's tokens, 16 tokens either side. It prints user text. | Diagnosing prefix reuse. | debug |
+| `G9_INPUT_QUICK` | 1 | g9-server: a user or tool message part without the text of a control token is tokenized once as part of its run, not twice more to look for literal special tokens. Same tokens. `0`: as before. | A/B. | default |
+| `G9_SYS_CACHE` | 1 | g9-server with `G9_SYS_CHECKPOINT`: the system-prompt boundary is kept (16 entries, keyed by the system messages, the tools, the first other message, the template settings and, for templates that print it, the date) and reused when the prompt's tokens up to just past it match, instead of rendering and tokenizing the conversation again every turn. `0`: found again every turn. | A/B. | default |
 
 ## Two GPUs
 
