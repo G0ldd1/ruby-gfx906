@@ -18,6 +18,7 @@
 #include "dfl_ctl.h"
 #include "vision.h"
 #include "chat.h"
+#include "nemochonk.h"
 #include <fstream>
 #include <sstream>
 #include <cstdio>
@@ -62,6 +63,33 @@ static int check_pf(const std::vector<std::vector<float>> & la, const std::vecto
     printf("check-pf: %d positions, mean KLD %.6f, max %.6f, same top %.1f %% -> %s\n", P, mean, mx, top, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
+
+// A token's piece is raw bytes: a piece can end inside a multi-byte character, and a model can emit bytes that are no
+// character at all. The completion is therefore joined first and validated as a whole, and any invalid or unfinished
+// sequence becomes U+FFFD - the handling the server applies to generated text (g9-server.cpp: utf8_ok holds back an
+// unfinished tail while more tokens can still arrive; here nothing more can arrive, so an unfinished tail is invalid).
+static std::string utf8_replaced(const std::string & s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = (unsigned char) s[i];
+        size_t need = 0;
+        if (c < 0x80) need = 1;
+        else if ((c >> 5) == 6) need = 2;
+        else if ((c >> 4) == 14) need = 3;
+        else if ((c >> 3) == 30) need = 4;
+        bool ok = need != 0 && i + need <= s.size();
+        for (size_t j = 1; ok && j < need; ++j) ok = ((unsigned char) s[i + j] & 0xC0) == 0x80;
+        if (ok && need == 3) ok = !((c == 0xE0 && (unsigned char) s[i + 1] < 0xA0) ||   // overlong
+                                    (c == 0xED && (unsigned char) s[i + 1] >= 0xA0));   // a surrogate half
+        if (ok && need == 4) ok = !((c == 0xF0 && (unsigned char) s[i + 1] < 0x90) ||   // overlong
+                                    (c == 0xF4 && (unsigned char) s[i + 1] >= 0x90));   // past U+10FFFF
+        if (ok) { out.append(s, i, need); i += need; }
+        else { out += "\xEF\xBF\xBD"; ++i; }   // U+FFFD for each byte of a sequence that is not one
+    }
+    return out;
+}
+
 
 // the tokens after the latest earlier occurrence of the last k (4 .. 2) tokens of h, at most nmax (prompt lookup)
 static int glimmer_lookup(const std::vector<int32_t> & h, int32_t * out, int nmax) {
@@ -257,7 +285,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
     return 0;
 }
 
-int main(int argc, char ** argv) {
+static int run(int argc, char ** argv) {
     if (argc < 2) { fprintf(stderr, "usage: g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] ...\n"); return 1; }
     std::string prompt = "The capital of France is";
     bool chat = false, think = true, show = false;
@@ -310,6 +338,14 @@ int main(int argc, char ** argv) {
         else if (a == "--lookup") lookup = true;   // Glimmer, greedy: prompt-lookup drafts verified by forward_n (up to 24 columns)
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
+    GGUFFile f;
+    f.open(argv[1]);
+    ModelConfig mc = load_config_or_exit(f, "g9-gen");
+    if (mc.arch != Arch::QWEN35 && mc.arch != Arch::INKLING && mc.arch != Arch::FLINT &&
+        mc.arch != Arch::GLIMMER && mc.arch != Arch::NEMOCHONK) {
+        fprintf(stderr, "g9-gen: %s cannot be run by this tool (architecture not supported)\n", f.arch().c_str());
+        return 1;
+    }
     Text tx(argv[1]);
     std::vector<int32_t> toks;
     std::string rendered;
@@ -325,9 +361,52 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "\n");
     }
 
-    GGUFFile f;
-    f.open(argv[1]);
-    ModelConfig mc = load_config(f);
+    if (mc.arch == Arch::NEMOCHONK) {
+        if ((mtp_d != -1 && mtp_d != int(!mtp_file.empty())) || mtp_gap != -1 || draft_vocab != -1 || !dflash.empty() ||
+            check_n || check_pf_ || batch || pipe || depth || pp || kv_q8 || kv_host || !image.empty() || !mmproj.empty()) {
+            fprintf(stderr, "g9-gen: NemoChonk supports one text sequence with f16 KV and optional --mtp-file PATH (depth 1)\n");
+            return 1;
+        }
+        if (n_ctx < 1 || n_gen < 0 || toks.empty() || toks.size() + size_t(n_gen) > size_t(n_ctx)) {
+            fprintf(stderr, "g9-gen: NemoChonk needs a nonempty prompt and prompt + generation within context\n");
+            return 1;
+        }
+        NemoChonk model(f, n_ctx, mtp_file);
+        Sampler sampler(sp, tx.n_vocab());
+        for (int32_t t : toks) sampler.accept(t);
+        sampler.begin_reply();
+        const auto start = clk::now();
+        const std::vector<float> * logits = &model.prefill(toks);
+        const auto prefilled = clk::now();
+        std::string completion;
+        const bool paired = model.has_draft() && sp.temp <= 0 && sampler.topk_needed() == 1 && n_gen > 2;
+        NemoGreedy greedy;
+        int generated = 0;
+        for (; generated < n_gen; ++generated) {
+            if (greedy.next < 0 && std::any_of(logits->begin(), logits->end(), [](float x) { return !std::isfinite(x); }))
+                throw std::runtime_error("NemoChonk produced non-finite logits");
+            const int32_t t = greedy.next >= 0 ? greedy.next : sampler.sample(logits->data());
+            if (getenv("G9_NEMO_TRACE")) fprintf(stderr, "token=%d\n", t);
+            if (tx.is_eog(t)) break;
+            sampler.accept(t);
+            completion += tx.piece(t);
+            if (generated + 1 < n_gen) {
+                if (paired) greedy.advance(model, t);
+                else logits = &model.decode(t);
+            }
+        }
+        const auto finished = clk::now();
+        greedy.stats.report();
+        if (!chat && !pfile) printf("%s", prompt.c_str());
+        const std::string text = utf8_replaced(completion);
+        fwrite(text.data(), 1, text.size(), stdout);
+        fputc('\n', stdout);
+        fprintf(stderr, "NemoChonk prefill %zu tokens in %.3f s, generated %d tokens in %.3f s\n", toks.size(),
+                std::chrono::duration<double>(prefilled - start).count(), generated,
+                std::chrono::duration<double>(finished - prefilled).count());
+        return 0;
+    }
+
     if (mc.arch == Arch::FLINT) {   // Flint: plain decode, the prompt in chunks of G9_FLINT_UB tokens
         if (mtp_d < 0) mtp_d = 0;
         if (mtp_d || check_n || batch || !image.empty()) { fprintf(stderr, "g9-gen: Flint runs plain decode, --pp, --depth and --check-pf only\n"); return 1; }
@@ -1017,4 +1096,15 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "\n\nprefill %zu tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", toks.size(), tp,
             toks.size() / tp, n, tg, n / tg);
     return 0;
+}
+
+
+// Nothing in this tool may end the process with an uncaught exception: a file it cannot run is a clean exit 1.
+int main(int argc, char ** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "g9-gen: %s\n", e.what());
+        return 1;
+    }
 }

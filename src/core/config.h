@@ -4,10 +4,11 @@
 #include <vector>
 #include <cstdint>
 #include "gguf_file.h"
+#include "nemochonk_config.h"
 
 namespace g9 {
 
-enum class Arch { QWEN35, INKLING, FLINT, GLIMMER };
+enum class Arch { QWEN35, INKLING, FLINT, GLIMMER, NEMOCHONK };
 
 // Qwen3.8 dense hybrid (arch "qwen35"): gated-delta-net layers + full attention every N, optional MTP (nextn) blocks.
 // Its MoE variant (arch "qwen35moe", Qwen3.6-35B-A3B): the same blocks, every FFN a routed MoE plus a shared expert.
@@ -135,11 +136,13 @@ struct ModelConfig {
     InklingConfig ink;
     FlintConfig flint;
     GlimmerConfig glim;
+    NemoChonkConfig nemo;
     std::string summary() const;
 };
 
 ModelConfig load_clef_config(const GGUFFile & f);
 ModelConfig load_config(const GGUFFile & f);   // throws on anything inconsistent
+ModelConfig load_config_or_exit(const GGUFFile & f, const char * who);   // cannot run this file: report and exit 1
 
 // the Qwen4 n-gram table t against the model: row width, and (G9_LOAD_CHECK) every row the heads can read is in the table
 void check_ple_table(const QwenConfig & c, const TensorInfo & t, const std::string & where);

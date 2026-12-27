@@ -39,7 +39,8 @@ static int block_of(const std::string & n) {   // blk.<i>. -> i, else -1
 static bool engine_mat(const ModelConfig & mc, const TensorInfo & t) {
     if (mc.arch == Arch::QWEN35) return qwen35_is_mat(t, mc.qwen.qwen4);
     if (mc.arch == Arch::GLIMMER) return glimmer_is_mat(t);
-    return inkling_is_mat(t);
+    if (mc.arch == Arch::INKLING) return inkling_is_mat(t);
+    return false;
 }
 
 static void layouts(const GGUFFile & f, const ModelConfig & mc) {
@@ -130,7 +131,24 @@ int main(int argc, char ** argv) {
     try {
         GGUFFile f;
         f.open(argv[1]);
-        if (lays) { layouts(f, load_config(f)); return 0; }
+        if (lays) {
+            ModelConfig lm = load_config(f);
+            if (lm.arch == Arch::NEMOCHONK) {
+                printf("# arch nemochonk tied 0 n_expert_used %d\n", lm.nemo.active_experts);
+                for (const auto & w : plan_nemochonk_weights(f, lm.nemo)) {
+                    const auto & t = *w.tensor;
+                    const auto & mat = w.layout;
+                    if (!mat.blck) continue;
+                    const int b = block_of(t.name);
+                    const char * role = b < 0 ? "head" : b >= lm.nemo.layers ? "mtp" : "trunk";
+                    printf("M\t%s\t%d\t%s\t%lld\t%lld\t%lld\t%d\t1\t%s\tv4\t%d\t0\n",
+                           t.name.c_str(), int(t.type), type_name(t.type), (long long) mat.K, (long long) mat.N,
+                           (long long) mat.n_mat, mat.n_mat > 1 ? lm.nemo.active_experts : 1, role, int(mat.type));
+                }
+                return 0;
+            }
+            layouts(f, lm); return 0;
+        }
         printf("%s\n  arch %s, %zu tensors, %.2f GB\n", f.path().c_str(), f.arch().c_str(), f.tensors().size(), f.file_size() / 1e9);
         for (auto & m : f.missing_files()) printf("  not found: %s (the Qwen4 n-gram table is looked for at load: G9_PLE)\n", m.c_str());
         if (keys) for (auto & k : f.keys()) if (k.rfind("tokenizer.", 0) != 0) printf("  %s = %s\n", k.c_str(), f.describe(k).c_str());
@@ -164,6 +182,12 @@ int main(int argc, char ** argv) {
         printf("  matrices without a decode or prefill kernel: %.3f GB%s\n", gap / 1e9, gap ? " (Qwen: the load stops, G9_LOAD_CHECK; else the first prompt fails)" : "");
         if (fit && qwen) fit_report(argv[1], f, mc.qwen, fit_gb);
         if (fit && mc.arch == Arch::GLIMMER) fit_report_glimmer(f, mc.glim, fit_gb);
+        if (fit && mc.arch == Arch::NEMOCHONK) {
+            const auto p = fit_nemochonk(f, mc.nemo);
+            printf("  fit: weights %zu B, recurrent state %zu B, scratch %zu B, cache and scores %zu B/token, reserve %zu B, max ctx %d\n",
+                   p.weights, p.state, p.scratch, p.cache_per_token, p.reserve,
+                   p.max_ctx(size_t(fit_gb * 1e9), mc.nemo.max_ctx));
+        }
     } catch (std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
         return 1;
