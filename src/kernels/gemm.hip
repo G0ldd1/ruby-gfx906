@@ -1573,12 +1573,20 @@ void Gemm::low_rank(const LowRankMul & m, const float * x, int nt) {
     }
 }
 
-void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt) {
-    const int64_t N = g.N(), K = g.w[0]->L.K;
+void Gemm::qx_for(int nt, int64_t K, int8_t ** xq, float ** xd, float ** xs) {
     const size_t xqb = (size_t) nt * K, xdb = (size_t) nt * (K / 32) * 4, xsb = (size_t) nt * (K / 16) * 4;
     grow(qx_, xqb + xdb + xsb + 64, st_);
-    int8_t * xq = qx_.as<int8_t>();
-    float * xd = (float *) (xq + xqb), * xs = (float *) ((uint8_t *) xd + xdb);
+    *xq = qx_.as<int8_t>();
+    *xd = (float *) (*xq + xqb); *xs = (float *) ((uint8_t *) *xd + xdb);
+}
+
+void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt) {
+    const int64_t N = g.N(), K = g.w[0]->L.K;
+    const bool pre = pq_x_ == x && pq_nt_ == nt && pq_K_ == K && ldx == K && !xjoin;   // x's int8 rows are in qx_ already
+    pq_x_ = nullptr;
+    const size_t xqb = (size_t) nt * K, xdb = (size_t) nt * (K / 32) * 4, xsb = (size_t) nt * (K / 16) * 4;
+    int8_t * xq; float * xd, * xs;
+    qx_for(nt, K, &xq, &xd, &xs);
     hipEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr;
     if (prof_) { G9_CK(hipEventCreate(&e0)); G9_CK(hipEventCreate(&e1)); G9_CK(hipEventCreate(&e2)); G9_CK(hipEventRecord(e0, st_)); }
     const int64_t nb = (int64_t) nt * (K / 32);
@@ -1591,7 +1599,7 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         xjoin(hq, xq, xj_kd / 4, nr);
         xjoin(hd, xd, xj_kd / 32, nr);
         if (g.mn) xjoin(hs, xs, xj_kd / 16, nr);
-    } else
+    } else if (!pre)
     k_qx<<<(unsigned) ((nb + 255) / 256), 256, 0, st_>>>(x, ldx, K, nb, xq, xd, g.mn ? xs : nullptr);
     const int i = pos_++;
     cur_.push_back(g);
