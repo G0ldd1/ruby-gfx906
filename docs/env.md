@@ -382,7 +382,7 @@ Set one at a time and compare your own replies and speeds before you keep it.
 | `G9_PLE_THREADS`, `G9_PLE_URING` | 8, 1 | With it: reading threads (1 to 16), and io_uring (`0`: plain reads) | |
 | `G9_Q4_GRAPH`, `G9_MTP_GRAPH` | off | `1`: records the launches of a Qwen4 decode step, or of the MTP head, once and replays them as a HIP graph | #94 |
 | `G9_SUFFIX` | off | Qwen4: `1` finds repeated text for prompt lookup with an index. `G9_SUFFIX_MIN` (4) is the shortest match, and `G9_SUFFIX_SKIP_MTP=1` leaves the MTP head out on a long one | #94 |
-| `G9_IQ4_FUSE`, `G9_IQ4_STREAM`, `G9_DOWN_G`, `G9_MMQ_K32`, `G9_GDN_PRE3_BF`, `G9_QSA_SC_C`, `G9_TOPK_FAST`, `G9_QSA_TQ4_FAST` | off | Other Qwen4 kernels for IQ4_XS, Q3_K and Q2_K experts, the recurrent layers, block scores and top-k. `G9_IQ4_FUSE` changed the output in my test, so leave it off | #94 |
+| `G9_MMQ_K32`, `G9_GDN_PRE3_BF`, `G9_QSA_SC_C`, `G9_TOPK_FAST`, `G9_QSA_TQ4_FAST` | off | Other Qwen4 kernels: Q3_K and Q2_K experts, the recurrent layers, block scores, top-k, and block reads on a `tq4` cache | #94 |
 
 ## Kept only for A/B tests
 
