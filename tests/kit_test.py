@@ -813,6 +813,24 @@ class Command(Case):
 
 
 
+class ImageContext(unittest.TestCase):
+    """the image is built without tests/: a target from there may only be asked for where that folder exists"""
+    def test_targets_from_tests(self):
+        with open(os.path.join(ROOT, "CMakeLists.txt")) as f:
+            lines = f.read().splitlines()
+        depth, bad = [], []
+        for line in lines:
+            code = line.strip()
+            if code.startswith("if"):
+                depth.append("/tests)" in code or "G9_GLIMMER_TESTS" in code)
+            elif code.startswith("endif"):
+                depth.pop()
+            elif code.startswith("add_executable(") and " tests/" in code and not any(depth):
+                bad.append(code)
+        self.assertEqual(bad, [])
+        self.assertEqual(depth, [])
+
+
 class Engines(unittest.TestCase):
     SHIPPED = []   # engines written for one model that this release has: none, only the place to plug one in (docs/engine-slot.md)
 
