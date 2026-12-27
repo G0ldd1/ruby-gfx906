@@ -70,13 +70,15 @@ struct GlLookGate {
 
 class GlimmerEngine : public GenEngine {
 public:
-    GlimmerEngine(const std::string & path, int n_ctx, const std::string & dflash, int dfl_n_max) : n_ctx_(n_ctx) {
+    GlimmerEngine(const std::string & path, int n_ctx, const std::string & dflash, int dfl_n_max,
+                  GlimmerKvMode kv = GlimmerKvMode::F16) : n_ctx_(n_ctx) {
         tx = std::make_unique<Text>(path);
         f_.open(path);
         mc_ = load_config(f_);
         if (mc_.arch != Arch::GLIMMER) throw std::runtime_error("internal: GlimmerEngine on another architecture");
         GlimmerOptions o;
         o.n_ctx = n_ctx;
+        o.kv = kv;
         if (const char * e = getenv("G9_PCHUNK")) o.prefill_chunk = std::max(Glimmer::NMAX + 1, atoi(e));
         m_ = std::make_unique<Glimmer>(f_, mc_.glim, o);
         dev_ = m_->home_device();

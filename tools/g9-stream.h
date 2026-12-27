@@ -100,6 +100,12 @@ struct StreamGuard {
     // optional, from a parser that knows its own delimiters (Inkling): the offset just past the last block close it
     // consumed in the reply (npos: none). Used only when the final step's parse was taken; text up to there is read.
     std::function<size_t(const std::string &)> consumed_end;
+    // optional, and asked whatever the final parse did - a reply the parser lost is exactly when it matters. The bytes of
+    // the reply that are an answer this client has not been given, given the whole reply and the content already
+    // delivered to it ("" when the reply holds none). A path that knows how its own turns are framed sets this so its
+    // control words and its private blocks can never be sent as an answer while answer bytes the parser did not read
+    // still are. Unset, the rule below is exactly what it was.
+    std::function<std::string(const std::string &, const std::string &)> missing;
 
     template <class Parse>      // parse(text, partial) -> common_chat_msg, may throw
     std::vector<common_chat_msg_diff> step(const std::string & text, bool final, Parse && parse) {
@@ -171,6 +177,24 @@ struct StreamGuard {
         if (parsed && consumed_end) {   // the parser read the reply up to its last block close: none of that is unused
             const size_t c = consumed_end(text);
             if (c != std::string::npos && c <= text.size() && from < c) from = c;
+        }
+        if (missing && prev.tool_calls.empty()) {   // this path's own turn shape reads the whole reply: what its client
+            // has is what was delivered as content, not where delivered_end last saw it - a delivered string the reply
+            // repeats would, read from its last occurrence, drop the bytes delivered in between. Nothing private is
+            // asked of it and nothing private comes back: an answer only, or nothing, and only that is logged.
+            const std::string want = missing(text, prev.content);
+            if (want.empty()) {
+                fprintf(stderr, "g9-server: the unread end of the reply holds no answer text (reply %zu byte(s)): none sent\n", text.size());
+                return;
+            }
+            if (!has_text(want, 0)) return;
+            common_chat_msg_diff t;
+            t.content_delta = want;
+            fprintf(stderr, "g9-server: the parser did not read %zu byte(s) of the reply; sent them as content: [%s]\n", want.size(),
+                    preview(want).c_str());
+            d.push_back(t);
+            prev.content += want;
+            return;
         }
         if (from >= text.size() || !has_text(text, from)) return;
         const size_t e = text.find_first_not_of(" \t\r\n", from);

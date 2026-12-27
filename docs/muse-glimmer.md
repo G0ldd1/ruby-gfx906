@@ -35,7 +35,7 @@ For image requests, use a base64 `data:` URL in an `image_url` content part. Gli
 
 ## Runtime limits
 
-- Ruby runs one inference sequence at a time and queues concurrent requests. The KV cache uses f16.
+- Ruby runs one inference sequence at a time and queues concurrent requests. The KV cache defaults to f16; `--kv f16|f16-q8_0|q8_0` (or `G9_KV`) trades a little quality for VRAM, about 23% smaller in `f16-q8_0` and 47% smaller in `q8_0`.
 - On two cards, add `-e G9_TSPLIT=0,1` before the image name. These are visible HIP device indices. This splits the model tensors across both cards. The drafter stays on the first card and the projector uses system RAM.
 - The selected layout must fit the model, KV cache and working buffers, plus the drafter if enabled. With `CTX` omitted, the server starts from 32,768 tokens and lowers the context to fit available VRAM. An explicit context that exceeds available VRAM produces a fit error.
 - The entrypoint passes `MODEL` as the positional GGUF, `CTX` as `--ctx`, and `MMPROJ` as `--mmproj`. `--dflash-file` takes an explicit container path. DFlash-2 drafts up to 15 tokens per cycle by default. Set `MTP=0` to disable DFlash-2.
@@ -52,6 +52,7 @@ Pass these with `-e` in Docker.
 | `G9_GL_IMAGE_MAX_TOKENS` | 1024 | Most tokens for one image, 16 to 4096. Fewer is faster and less detailed |
 | `G9_GL_VTHREADS` | Automatic | CPU threads for the image encoder |
 | `G9_GL_VCACHE_MB` | 1024 | System RAM, in MiB, for encoded images, so a repeated image isn't encoded again |
+| `G9_KV` | f16 | KV cache format: `f16`, `f16-q8_0` or `q8_0`. Same choice as `--kv` |
 
 `--dflash-n-max N` in `ARGS` sets the most DFlash-2 drafts a cycle, from 1 to 15.
 

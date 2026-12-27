@@ -5,7 +5,7 @@ down the same path inside the server: the model's chat template, tool calls cons
 thinking, images, and prefix reuse. A request gives the same reply whichever API it comes in through (the gate checks
 this at temperature 0).
 
-[Muse Glimmer](muse-glimmer.md) queues requests and processes one sequence at a time. It accepts still images with a CPU projector. Its tool selection and JSON output rely on the prompt. Validate the reply before using it.
+[Muse Glimmer](muse-glimmer.md) is detected from the GGUF and needs no special flag. It queues requests and processes one sequence at a time. It accepts still images with a CPU `--mmproj` projector and an optional DFlash-2 drafter through `--dflash-file`, and its KV cache takes `--kv f16|f16-q8_0|q8_0`. Its tool selection and JSON output rely on the prompt. Validate the reply before using it.
 
 Base URLs (default port 8080):
 

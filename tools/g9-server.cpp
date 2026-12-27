@@ -2989,6 +2989,7 @@ struct Prep {
     bool stream = false;
     std::function<common_chat_msg(const std::string &, bool)> parse;
     std::function<size_t(const std::string &)> consumed;   // Inkling: see StreamGuard::consumed_end
+    std::function<std::string(const std::string &, const std::string &)> missing;   // muse-glimmer: see StreamGuard::missing
 };
 struct Reply {
     common_chat_msg msg;
@@ -3011,6 +3012,7 @@ static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request *
     watch.reset();
     StreamGuard guard;
     guard.consumed_end = p.consumed;
+    guard.missing = p.missing;
     guard.step(r.o.text, true, p.parse);
     r.msg = guard.prev;
     r.msg.role = "assistant";
@@ -3020,6 +3022,7 @@ static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request *
 // streamed: each delta to on_diff (false: the client is gone, the request is cancelled); guard holds what was sent
 static GenOut run_streamed(GenEngine & eng, const Prep & p, StreamGuard & guard, const std::function<bool(const common_chat_msg_diff &)> & on_diff) {
     guard.consumed_end = p.consumed;
+    guard.missing = p.missing;
     return gen_counted(eng, p.toks, p.g, [&](const std::string & text, bool final) {
         for (auto & d : guard.step(text, final, p.parse)) if (!on_diff(d)) return false;
         return true;
@@ -3100,6 +3103,7 @@ int main(int argc, char ** argv) {
     int vocab_arg = -1, dfl_n_max = -1;
     float gap_arg = -1;
     bool think_default = true, kv_q8 = false, ctx_given = false, bmax_given = false;
+    std::string kv_arg;
     SamplerParams sp_def;   // --temp ... --repeat-last-n: what a request gets for the fields it leaves out
     g9rag::Rag rag;
     for (int i = 2; i < argc; ++i) {
@@ -3142,7 +3146,7 @@ int main(int argc, char ** argv) {
         else if (a == "--frequency-penalty") sp_def.freq_pen = std::stof(next());
         else if (a == "--repeat-penalty") sp_def.rep_pen = std::stof(next());
         else if (a == "--repeat-last-n") sp_def.pen_last_n = std::stoi(next());
-        else if (a == "--kv") kv_q8 = next() == "q8_0";
+        else if (a == "--kv") { kv_arg = next(); kv_q8 = kv_arg == "q8_0"; }
         else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
         else if (a == "--batch-max") { bmax = std::max(1, std::stoi(next())); bmax_given = true; }
         else if (a == "--mmproj") {
@@ -3199,7 +3203,8 @@ int main(int argc, char ** argv) {
                 fit_extra = (size_t) sd.st_size + DFlash2Drafter::scratch_bytes(mc.glim.n_vocab) + DFlash2Ctx::bytes() + ((size_t) 64 << 20);
             }
             const int chunk = getenv("G9_PCHUNK") ? std::max(Glimmer::NMAX + 1, atoi(getenv("G9_PCHUNK"))) : GlimmerOptions().prefill_chunk;
-            n_ctx = fit_glimmer_ctx(ff, mc.glim, chunk, dflash_path.empty() ? 0 : dfl2::NTAP, n_ctx, ctx_given, argv[1]);
+            const GlimmerKvMode gl_kv = parse_glimmer_kv(kv_arg);
+            n_ctx = fit_glimmer_ctx(ff, mc.glim, chunk, dflash_path.empty() ? 0 : dfl2::NTAP, n_ctx, ctx_given, argv[1], (int) gl_kv);
             mtp_d = dflash_path.empty() ? 0 : dfl_n_max;   // the log line's "mtp": DFlash-2 drafts a cycle
         }
         if (arch == Arch::FLINT) {
@@ -3273,7 +3278,7 @@ int main(int argc, char ** argv) {
     try {
         if (arch == Arch::QWEN35 && cards.size() > 1) engp = std::make_unique<Cards>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards);
         else
-        if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max);
+        if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max, parse_glimmer_kv(kv_arg));
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
@@ -3306,7 +3311,8 @@ int main(int argc, char ** argv) {
         strftime(b, sizeof b, "%Y-%m-%d", &lt);
         glim_date = getenv("G9_GL_DATE") ? getenv("G9_GL_DATE") : b;
     }
-    g9diag::Diag diag({argv[1], alias, arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35", kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
+    const std::string kv_label = arch == Arch::GLIMMER ? glimmer_kv_name(parse_glimmer_kv(kv_arg)) : (kv_q8 ? "q8_0" : "f16");
+    g9diag::Diag diag({argv[1], alias, arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35", kv_label, mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });
 

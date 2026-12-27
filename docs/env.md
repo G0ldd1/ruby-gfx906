@@ -85,7 +85,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
-| `G9_KV` | f16 | `q8_0` stores the KV cache as q8_0 (half the memory; needs head_dim 256 and GQA ≤ 8). Same as the `kv_q8` option. | Very long contexts (262K fits either way on 32 GB, but q8_0 leaves room). | opt-in |
+| `G9_KV` | f16 | KV cache format. Muse Glimmer takes `f16`, `f16-q8_0` or `q8_0`, the same choice as `--kv` in `g9-gen` and `g9-server`. Qwen takes `q8_0`, which needs head_dim 256 and GQA ≤ 8. | Very long contexts (262K fits either way on 32 GB, but q8_0 leaves room). | opt-in |
 | `G9_ATTNQ_Q8` | unset | With a q8_0 KV cache: MTP verify runs the query tokens through one multi-query attention launch instead of one launch a token. With k_attn_split2 it is slower: UD MTP 1 at 131K 28.5 -> 27.6, at 258K 21.8 -> 20.5 tok/s (same output). | Comparing the two verify paths. | debug |
 | `G9_ATTN2` | 2 | Qwen attention (gqa 6): `2` k_attn_split2: V read 4 dims a lane, K . q by dot2 (f16 KV) / dot4 with int8 q (q8_0 KV); decode, MTP verify, --check-n, prefill groups and parallel slots share its per-row math (bit-identical). `0`: the old kernels. UD at 258K: f16 15.0 -> 18.8, q8_0 11.9 -> 20.6 tok/s; MTP 1 on q8_0 11.6 -> 21.8. | Comparing against the old kernels. | debug |
 | `G9_ATTN_NCH` | 256 | Qwen attention: the most KV chunks one head is split into (1..1024; chunk length is a multiple of 32). UD at 258K tg64 (before the combine rework): 128 chunks 19.0 / 20.8, 256 18.9 / 20.6, 512 17.6 / 19.1, 1024 15.4 / 16.4 tok/s (f16 / q8_0 KV); other values change the summation order, so the text can differ from the default. | Tuning the split. | debug |

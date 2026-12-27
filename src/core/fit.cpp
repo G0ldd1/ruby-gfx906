@@ -1,5 +1,6 @@
 #include "fit.h"
 #include "flint.h"
+#include "glimmer.h"
 #include "glimmer_ts.h"
 #include "device.h"
 #include "mv.h"
@@ -295,7 +296,11 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
     return p;
 }
 
-FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank) {
+FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank, int kv_mode) {
+    GlimmerKvMode kvm = kv_mode == 2 ? GlimmerKvMode::Q8_0 : kv_mode == 1 ? GlimmerKvMode::F16_Q8 : GlimmerKvMode::F16;
+    if (kvm == GlimmerKvMode::F16) {
+        if (const char * e = getenv("G9_KV"); e && *e) kvm = parse_glimmer_kv(e);
+    }
     const GlimmerConfig c = rank >= 0 ? glimmer_ts_config(c0) : c0;
     const bool tied = f.find("output.weight") == nullptr;
     FitPlan p;
@@ -316,10 +321,12 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     big = std::max({2 * F * E, (2 * HQ + 2 * HK) * E, F * E});
     (void) lm;
     const size_t T = (size_t) std::max(chunk, 24), NMAX = 24;
-    const size_t row = HK * 2 * 2;   // K + V of a position, f16
+    const size_t k_rb = kvm == GlimmerKvMode::Q8_0 ? (size_t) c.n_head_kv * 136 : HK * 2;
+    const size_t v_rb = kvm != GlimmerKvMode::F16  ? (size_t) c.n_head_kv * 136 : HK * 2;
+    const size_t row = k_rb + v_rb;   // K + V of a position (f16, f16-q8_0, or q8_0)
     p.per_token = (size_t) c.n_global() * row;
     // SWA layers: a window of n_swa - 1 rows plus a pass (chunk) and the shift scratch (glimmer.hip swa_slide)
-    p.per_slot = (size_t) c.n_swa_layers() * (c.n_swa + T) * row + (size_t) c.n_swa * row;
+    p.per_slot = (size_t) c.n_swa_layers() * (c.n_swa + T) * row + (size_t) c.n_swa * std::max(k_rb, v_rb);
     // pass buffers (T rows): residual x2, xn, t, q8, q / gate / ao, k / v, ffn gate / up; logits (NMAX rows, rank 0); taps;
     // attention partials; the prefill attention budget (G9_GL_ATTN_MB, 256); the GEMM's two weight slots (int8 + scales)
     const size_t q8 = (size_t) (std::max(E, F) / 32) * 36;
@@ -329,10 +336,10 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     return p;
 }
 
-int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path) {
+int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path, int kv_mode) {
     const char * tse = getenv("G9_TSPLIT");
     if (!(tse && *tse)) {
-        FitPlan p = fit_glimmer_est(f, c, chunk, n_taps, -1);
+        FitPlan p = fit_glimmer_est(f, c, chunk, n_taps, -1, kv_mode);
         p.free = device_free_bytes();
         p.total = device_total_bytes();
         return fit_ctx(p, std::min(n_ctx, c.n_ctx_train), ctx_given, 1, model_path);
@@ -343,7 +350,7 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
     int prev = 0;
     G9_CK(hipGetDevice(&prev));
     for (int r = 0; r < 2; ++r) {
-        pr[r] = fit_glimmer_est(f, c, chunk, n_taps, r);
+        pr[r] = fit_glimmer_est(f, c, chunk, n_taps, r, kv_mode);
         G9_CK(hipSetDevice(r ? b : a));
         pr[r].free = device_free_bytes();
         pr[r].total = device_total_bytes();
