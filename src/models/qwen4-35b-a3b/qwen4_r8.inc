@@ -52,7 +52,17 @@ struct Q4R8Index {
 // including on replay after a rejected draft. In-VRAM KV only (no wrap).
 __global__ void __launch_bounds__(256) k_q4_r8_prep(const float * qg, const float * kin, const float * vin,
         const float * qn, const float * kn, float * qout, float * gate, uint8_t * kc, uint8_t * vc,
-        int nh, int nkv, int hd, float eps, RopeP rp, int p0, int p1, int p2, int p3, int q8, const int * pp, Q4R8Index ix) {
+        int nh, int nkv, int hd, float eps, RopeP rp, int p0, int p1, int p2, int p3, int q8, const int * pp, Q4R8Index ix,
+        const int * d_gp = nullptr) {
+    if (d_gp) {
+        const int pb = d_gp[0], po = d_gp[1];
+        const int64_t rb = kv_row_bytes(q8, hd);
+        kc += (size_t) pb * nkv * rb;
+        vc += (size_t) pb * nkv * rb;
+        p0 = p1 = p2 = p3 = pb + po;
+        ix.pbase = pb;
+        ix.pos_off = po;
+    }
     if ((int) blockIdx.x < nh + nkv) {
         attn_prep_body(qg, kin, vin, qn, kn, qout, gate, kc, vc, nh, nkv, hd, eps, rp, p0, p1, p2, p3, q8, pp);
         return;
@@ -161,25 +171,39 @@ __global__ void __launch_bounds__(256) k_q4_r19_prep(const float * qg, const flo
 // Dense verify uses one partial buffer and chunk count per column. A single
 // query or one QSA group uses z=0 with all of its rows packed together.
 struct Q4R8Chunks { int n[5]; };
-template <int GW>
-__global__ void __launch_bounds__(GW * 64) k_q4_r8_combine(const float * part, const float * gate, float * out,
+template <int QB, int GW, bool INV_FWHT = false>
+__global__ void __launch_bounds__(QB * GW * 64) k_q4_r8_combine(const float * part, const float * gate, float * out,
         block_q8_1 * q, int rows, Q4R8Chunks chunks, int64_t ps) {
     const int b = blockIdx.z, h = blockIdx.x, by = blockIdx.y;
     const int base = b * rows * 256;
-    const float v = attn_combine_body<1, GW>(part + b * ps, gate + base, out + base, chunks.n[b], rows, h, by);
-    // For QB=1, precisely wave 0 wrote this quarter. Each lane consumes its
-    // own FP32 result and both 32-lane groups are complete (no LDS handoff).
-    if (threadIdx.x < 64) {
-        const int i = base + h * 256 + by * 64 + threadIdx.x;
-        q8_1_store(v, q, i);
+    const float v = attn_combine_body<QB, GW, INV_FWHT>(part + b * ps, gate + base, out + base, chunks.n[b], rows, h, by);
+    if constexpr (INV_FWHT) {
+        // QB=4: threads 0..255 (4 waves) hold the 256 inverse-rotated output dims in contiguous order.
+        if (threadIdx.x < 256) {
+            const int i = base + h * 256 + threadIdx.x;
+            q8_1_store(v, q, i);
+        }
+    } else {
+        // For QB=1, precisely wave 0 wrote this quarter. Each lane consumes its
+        // own FP32 result and both 32-lane groups are complete (no LDS handoff).
+        if (threadIdx.x < 64) {
+            const int i = base + h * 256 + by * 64 + threadIdx.x;
+            q8_1_store(v, q, i);
+        }
     }
 }
 
 static void q4_r8_combine(hipStream_t st, const float * part, const float * gate, float * out, void * q,
-                          int rows, Q4R8Chunks chunks, int nz = 1, int64_t ps = 0) {
+                          int rows, Q4R8Chunks chunks, int nz = 1, int64_t ps = 0, bool inv_fwht = false) {
+    if (inv_fwht) {
+        const dim3 grid(rows, 1, nz);
+        if (rows <= 48) k_q4_r8_combine<4, 4, true><<<grid, 1024, 0, st>>>(part, gate, out, (block_q8_1 *) q, rows, chunks, ps);
+        else k_q4_r8_combine<4, 1, true><<<grid, 256, 0, st>>>(part, gate, out, (block_q8_1 *) q, rows, chunks, ps);
+        return;
+    }
     const dim3 grid(rows, 4, nz);
-    if (rows <= 48) k_q4_r8_combine<16><<<grid, 1024, 0, st>>>(part, gate, out, (block_q8_1 *) q, rows, chunks, ps);
-    else k_q4_r8_combine<4><<<grid, 256, 0, st>>>(part, gate, out, (block_q8_1 *) q, rows, chunks, ps);
+    if (rows <= 48) k_q4_r8_combine<1, 16, false><<<grid, 1024, 0, st>>>(part, gate, out, (block_q8_1 *) q, rows, chunks, ps);
+    else k_q4_r8_combine<1, 4, false><<<grid, 256, 0, st>>>(part, gate, out, (block_q8_1 *) q, rows, chunks, ps);
 }
 
 // Dense Qwen4 FP16 only, 1..8 consecutive queries over the same KV rows.

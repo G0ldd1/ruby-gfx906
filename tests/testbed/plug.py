@@ -192,6 +192,10 @@ def ruby_runs_when_no_engine_does():
 
 @check
 def the_checks_find_every_fault():
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("G9_", "RUBY_"))}
+    p = subprocess.run([A.bin, A.model, "--kv", "tq4", "--engine-check"], env=dict(env, G9_TOY="saves"), capture_output=True, text=True, timeout=60)
+    eq(p.returncode, 2, p.stderr[-400:])
+    assert "not with --kv tq4" in p.stderr, p.stderr
     want = {"saves": None, "keep": None, "saves,batch": None, "plain": None, "break=draft": "right drafts", "break=commit": "wrong drafts", "break=save": "save and load",
             "break=slot": "other slots", "break=top": "top()", "keep,break=back": "going back", "break=throw": "the same again"}
     def one(x):
