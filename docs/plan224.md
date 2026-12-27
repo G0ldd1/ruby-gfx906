@@ -25,6 +25,10 @@ Each preset supplies a per-slot context and slot count. Explicit flags override 
 
 Row, tensor and adapter plans use standalone launch previews. Saving those plans to the router needs matching admission and reservation accounting. The router reserves the larger per-card estimate on both layer-split cards and selects the actual cut at startup. An asymmetric standalone layer plan may fit where router admission refuses it.
 
+A plain `--save` entry can use the protected cold-load endpoint with both configured API keys when its local files are available and spare capacity exists. The saved registry omits redundant environment settings. It uses the normal server flags for Q8 and TQ4, the default CPU projector for Qwen, the default layer order where it matches the plan, and automatic discovery for a matching MTP head.
+
+Protected cold load refuses entries with custom launch arguments or environment settings. A required override such as host KV, an explicit lookup file, reversed layer order, or a head the backend cannot discover is kept in the saved entry. `--save` names the required settings and points to the standalone launch preview. An explicit override needed to counter the current shell's environment is also preserved. If deployment uses a different environment, compare the effective settings there before loading.
+
 Planning uses clean backend defaults and the settings shown in the preview. Compare custom arguments and inherited overrides before running a saved configuration. Allocation estimates and documented feature compatibility require actual startup and peak-memory checks on representative deployments.
 
 ## JSON contract

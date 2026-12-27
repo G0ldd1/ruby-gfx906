@@ -1,5 +1,6 @@
 """GPU-free unit and CLI fixtures for the Ruby 2.2.4 planner."""
 
+from http.client import HTTPMessage
 import json
 import os
 from pathlib import Path
@@ -9,11 +10,14 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import ruby
+import ruby_models_api
+import ruby_router
 from ruby_kit import fit, library, plan224, planner, profiles
 from ruby_kit.common import KitError
 
@@ -178,6 +182,76 @@ class Fixtures(unittest.TestCase):
         command = self.cli("configure", self.model, "--kv", "tq4", "--save", "fixture")
         self.assertIn("KV=tq4", command)
         self.assertEqual(json.loads(self.registry.read_text())["models"]["fixture"]["kv"], "tq4")
+
+    def protected_load(self, name, status, *, api_key="fixture-client", admin_key="fixture-admin"):
+        registry = json.loads(self.registry.read_text())
+        with patch.object(ruby_router.Router, "_free_port", return_value=1):
+            router = ruby_router.Router(registry, str(self.dir), ruby.detect_cards("16,16"),
+                                        "unused-test-backend", str(self.dir))
+        handler = ruby_router.Handler.__new__(ruby_router.Handler)
+        handler.router, handler.command = router, "POST"
+        handler.path = "/ruby/v1/models/" + name + "/load"
+        handler.headers = HTTPMessage()
+        handler.api_key, handler.models_admin_key = "fixture-client", "fixture-admin"
+        handler.models_admin_enabled = ruby_models_api.admin_enabled(handler.api_key, handler.models_admin_key, True)
+        if api_key:
+            handler.headers["Authorization"] = "Bearer " + api_key
+        if admin_key:
+            handler.headers["X-Ruby-Model-Admin-Key"] = admin_key
+
+        def fake_ready(backend):
+            backend.state = "ready"
+
+        with patch.object(handler, "send_json", side_effect=lambda code, data, **kwargs: code), patch.object(
+            router, "_start", side_effect=fake_ready
+        ) as start:
+            self.assertEqual(ruby_models_api.serve(handler, urlsplit(handler.path)), status)
+            self.assertEqual(start.call_count, int(status == 200))
+
+    def test_plain_planner_saves_allow_authenticated_protected_cold_load(self):
+        projector = self.dir / "vision.gguf"
+        gguf_file(projector, {"general.architecture": "clip", "clip.vision.projector_type": "qwen2vl"},
+                  {"mm.2.weight": (32, 32)})
+        for kv in ("f16", "q8_0", "tq4"):
+            with self.subTest(kv=kv):
+                self.cli("configure", self.model, "--preset", "chat", "--kv", kv, "--mmproj", projector, "--save", kv)
+                self.protected_load(kv, 401, api_key=None)
+                self.protected_load(kv, 403, admin_key=None)
+                self.protected_load(kv, 200)
+                entry = json.loads(self.registry.read_text())["models"][kv]
+                self.assertNotIn("env", entry)
+                self.assertNotIn("args", entry)
+                self.assertEqual(entry["kv"], kv)
+
+    def test_save_keeps_required_env_and_explains_protected_load_limit(self):
+        self.env["G9_KV"] = "q8_0"
+        output = self.cli("configure", self.model, "--preset", "chat", "--kv", "f16", "--save", "forced-f16")
+        entry = json.loads(self.registry.read_text())["models"]["forced-f16"]
+        self.assertEqual(entry["env"], {"G9_KV": "f16"})
+        self.assertIn("Protected cold load is unavailable", output)
+        self.assertIn("G9_KV", output)
+        self.protected_load("forced-f16", 501)
+
+    def test_save_distinguishes_discovered_and_explicit_heads(self):
+        head = self.dir / "custom-head.gguf"
+        gguf_file(head, {"general.architecture": "qwen35", "qwen35.embedding_length": 32},
+                  {"blk.2.nextn.eh_proj.weight": (32, 32)})
+        self.cli("library", "register", self.model, "--name", "source", "--mtp-head", head)
+        out = self.cli("configure", "source", "--preset", "chat", "--save", "manual-head")
+        self.assertIn("custom launch arguments", out)
+        entries = json.loads(self.registry.read_text())["models"]
+        self.assertEqual(entries["manual-head"]["args"], ["--mtp-file", str(head)])
+        self.assertNotIn("mtp_file", entries["manual-head"])
+        self.protected_load("manual-head", 501)
+
+        (self.dir / "mtp-fixture.gguf").write_bytes(head.read_bytes())
+        self.cli("configure", self.model, "--preset", "chat", "--layout", "layer", "--save", "layer-head")
+        saved = json.loads(self.registry.read_text())["models"]["layer-head"]
+        self.assertNotIn("args", saved)
+        self.assertNotIn("env", saved)
+        self.assertEqual(saved["mtp"], "auto")
+        self.assertTrue(saved["split"])
+        self.protected_load("layer-head", 200)
 
     def test_qwen_part_legacy_kv_flag_matches_explicit_format(self):
         loaded = planner.Loaded(str(self.model)).need_chat()
