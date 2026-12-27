@@ -1330,7 +1330,10 @@ void Qwen35::qsa_attn_q(int il, int qt0, int a, int n, bool r8) {
         else
         k_qs_e<11><<<dim3(3, c.n_head_kv, n), 704, 0, st_>>>(q_.as<float>() + qo, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
         k_qs_w<<<rows, 64, 0, st_>>>(ml, wd);
-        if (pfa) k_qs_v2<2><<<dim3(1, c.n_head_kv, n), 128, 0, st_>>>(V, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, wd, gate_.as<float>() + qo, ao_.as<float>() + qo, c.n_head_kv, nh);
+        static const bool vasm = !getenv("G9_QSV_ASM") || atoi(getenv("G9_QSV_ASM")) != 0;   // k_qs_v6, same bits
+        if (pfa && vasm && !map && c.n_head_kv == 2 && qsa_kb_ % 8 == 0 && qsa_kb_ >= 8)
+            k_qs_v6<<<dim3(1, c.n_head_kv, n), 128, 0, st_>>>(V, sel, qsa_ldsel_, qsa_kb_, e, wd, gate_.as<float>() + qo, ao_.as<float>() + qo, c.n_head_kv, nh);
+        else if (pfa) k_qs_v2<2><<<dim3(1, c.n_head_kv, n), 128, 0, st_>>>(V, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, wd, gate_.as<float>() + qo, ao_.as<float>() + qo, c.n_head_kv, nh);
         else
         k_qs_v<4><<<dim3(1, c.n_head_kv, n), 256, 0, st_>>>(V, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, wd, gate_.as<float>() + qo, ao_.as<float>() + qo, c.n_head_kv, nh);
         return;

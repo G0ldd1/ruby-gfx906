@@ -132,6 +132,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_QSA_FAST` | 1 | Qwen4 sparse-attention selection (decode, MTP verify, prompt groups): k_qsa_topk2 and k_qs_score instead of k_qsa_topk and k_qsa_score, exact equivalents (the same picks, the same bits). Rows of more than 32K blocks keep k_qsa_topk; inside a Q4 HIP graph (positions on the card) and with `G9_QSA_SC_C`, and for prompt groups with `G9_QSA_TK=1`, the kernels those choose run instead. `0`: the old kernels. | A/B. | default |
 | `G9_QSA_AUDIT` | unset | With `G9_QSA_FAST`: also runs the old selection kernels every step and counts differing scores and list entries (stderr). Slow. | Checking. | debug |
 | `G9_ATTN_H` | 1 | Qwen4 decode and MTP verify attention over the selected blocks: k_attn_sel_h, half a KV head's query heads a block and a verify's queries along grid y; each head's arithmetic is k_attn_sel's (same bits). `0`: k_attn_sel. | A/B. | default |
+| `G9_QSV_ASM` | 1 | Qwen4 prompt attention past 2K (`G9_PF_ATT`): k_qs_v6, k_qs_v2's chunk loop as generated asm (`src/models/qwen4-35b-a3b/qsv_asm.py`, V a chunk ahead, softmax values double-buffered). Same bits. Used without a host KV map, with 2 KV heads and KB % 8 == 0, else k_qs_v2. `0`: k_qs_v2. | A/B. | default |
 
 ## Prefill (GEMM path)
 
