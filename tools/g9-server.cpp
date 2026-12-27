@@ -2133,6 +2133,12 @@ public:
         for (auto &s : r.stop) if (!s.empty()) hold = std::max(hold, s.size()-1);
         while (out.n_gen < std::min(r.max_tokens, ctx - out.n_prompt)) {
             int id = smp.sample(lg.data());
+            if (!smp.allowed(id)) {
+                int32_t ki[64];
+                float kv[64];
+                const int n = smp.topk_allowed(lg.data(), 64, ki, kv);
+                if (n) id = smp.sample_topk(ki, kv, n);
+            }
             smp.accept(id);
             if (tx->is_eog(id)) { out.finish = "stop"; break; }
             if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), lg.size(), id, r.logprobs));
