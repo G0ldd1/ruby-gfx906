@@ -1369,6 +1369,9 @@ private:
             got_state(S, n);   // the rings and the drafter's bounds are the checkpoint's
         }
         S.cur.assign(T.begin(), T.begin() + n);
+        S.cuts = A.cuts;   // the rows are its rows, so its passes ended there too
+        S.cuts.sync(A.cur.size());
+        S.cuts.pass(pk.n);
         S.cur_imgs.clear();
         S.ck->clear();   // taken over the rows just replaced
         if (!pk.live) S.ck->save(S.cur, m.stream());   // the state is a checkpoint's again: this slot's own from here
