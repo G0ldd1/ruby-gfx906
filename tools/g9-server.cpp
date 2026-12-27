@@ -624,6 +624,7 @@ private:
         bool in_model = false;                    // ph points into the model's h_n rows (until another call)
         double mt_ms[2] = {0, 0}, mt_tok[2] = {0, 0}; int mt_n[2] = {0, 0};   // MTP cycles (alone, beside the reader): running mean time and tokens, cycles timed
         size_t mtp_n = 0;                         // leading tokens of cur whose MTP state (MTP KV, pending h) is current
+        size_t prompt_n = 0;                      // the length of the prompt the slot read last (cur past it: its reply)
         bool done = false;
         int32_t y = -1;                           // the last token emitted, not yet fed
         const float * ph = nullptr;               // MTP: the hidden state the next draft starts from
@@ -825,6 +826,19 @@ private:
         // ---- prefix reuse
         size_t L = 0;
         if (S.scope == j.r.scope) while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;   // else another session's state
+        if (getenv("G9_REUSE_LOG") && L < S.cur.size() && L > 0) {   // debug: where a new prompt leaves the slot's tokens
+            auto dump = [&](const char * nm, const std::vector<int32_t> & v) {
+                fprintf(stderr, "g9-server: slot %d: reuse %s:", s, nm);
+                for (size_t i = L >= 6 ? L - 6 : 0; i < std::min(v.size(), L + 10); ++i) {
+                    std::string pc = v[i] >= 0 ? tx->piece(v[i], true) : std::string("<img>");
+                    for (auto & ch : pc) if (ch == '\n') ch = '~';
+                    fprintf(stderr, "%s%d:'%s'", i == L ? " || " : " | ", v[i], pc.c_str());
+                }
+                fprintf(stderr, "\n");
+            };
+            fprintf(stderr, "g9-server: slot %d: reuse: prompt %d, slot holds %zu (last prompt %zu), same for %zu\n", s, N, S.cur.size(), S.prompt_n, L);
+            dump("slot", S.cur); dump("new ", T);
+        }
         if (sched_ && S.bl_ok && !S.pt.empty() && m.n_past() == (int) S.cur.size() && ((L == S.cur.size() && L < (size_t) N) || (arch_ && !S.scope))) {
             feed_pairs(s, 1, &m);   // the MTP head catches up with the reply; the h of the last token fed waits in hpend
             G9_CK(hipMemcpyAsync(m.hpend(), S.ph, (size_t) m.h_width() * 4, hipMemcpyDeviceToDevice, st));
@@ -834,7 +848,14 @@ private:
         // chat resume: the request leaves the slot's conversation, whose rows past L are about to be rewritten
         std::unique_lock<std::mutex> al(arch_mu_, std::defer_lock);   // the reader and the decoding side share the archive
         if (arch_ && (!S.scope || !j.r.scope)) al.lock();
-        if (arch_ && !S.scope && L < S.cur.size()) archive(s, S, L, m);
+        // G9_ARCH_TAIL=0 (default 1 = skip): a prompt that keeps all of the slot's last prompt and leaves it only in the
+        // reply the slot wrote (an agent's next turn whose history re-tokenizes the reply differently) does not archive the
+        // conversation: what it would keep past this prompt is that one reply, which the client has just replaced, and the
+        // copy of every KV row to host RAM (0.2-1.9 s at 50-120K tokens) sat before the first token. A later conversation
+        // on this slot still archives this one, as before.
+        static const bool arch_tail = !getenv("G9_ARCH_TAIL") || atoi(getenv("G9_ARCH_TAIL")) != 0;
+        const bool tail_only = arch_tail && S.scope == j.r.scope && S.prompt_n > 0 && L + 1 >= S.prompt_n && L < S.cur.size();
+        if (arch_ && !S.scope && L < S.cur.size() && !tail_only) archive(s, S, L, m);
         g9cache::assign(S, j.r.scope);   // another session's: all of it goes. A request that left before this changed nothing
         // restore a checkpoint when the state went past the shared prefix, covers all of T, is stale after an error, or
         // (MTP) the slot decoded plainly past mtp_n: its MTP KV has no rows for those tokens, so prefill them again
@@ -966,6 +987,7 @@ private:
         // A new request may replace an interior span while retaining all three sampled tokens.
         if (S.sfx.indexed) S.sfx.reset();
         if (S.alt_sfx.indexed) S.alt_sfx.reset();
+        S.prompt_n = T.size();
         S.mtp_n = mtp_d_ > 0 ? T.size() : 0;
         S.dirty = false;
         const float * row = m.logits_n(nl - 1);

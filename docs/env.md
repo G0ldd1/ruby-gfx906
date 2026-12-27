@@ -278,6 +278,8 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_VISION_RESIDENT` | automatic | Muse Glimmer with the encoder on the GPU: `1` keeps the whole image encoder in VRAM, `0` copies it layer by layer for each image. By itself it stays in VRAM when there is room. | Little free VRAM. | opt-in |
 | `G9_VISION_SPARE_MB` | 1024 | With it: VRAM, in MiB, that has to stay free for the encoder to stay loaded. | Tuning. | debug |
 | `G9_NO_TOPK` | unset | Sampler: no GPU top-k shortcut (the full vocabulary goes to the host). | Sampler correctness checks. | debug |
+| `G9_ARCH_TAIL` | 1 | g9-server with `G9_CHAT_RESUME_MB`: a prompt that keeps all of the slot's last prompt (but its last token) and leaves the slot's tokens only inside the reply just written does not archive the conversation to host RAM first (the client replaced that reply). `0`: archive it. | A/B. | default |
+| `G9_REUSE_LOG` | unset | g9-server: logs where a prompt leaves the slot's tokens, 16 tokens either side. It prints user text. | Diagnosing prefix reuse. | debug |
 
 ## Two GPUs
 
