@@ -91,7 +91,7 @@ Ruby reuses the part of a prompt that the slot already holds: a follow-up turn i
 reply, starts where the shared part ends. A slot holds one conversation at a time, and a Qwen model's saved state
 keeps its recurrent layers, so once another chat has used the slot the earlier chat is read again from the start.
 
-Since 2.1, `--chat-resume MB` (Docker: `-e G9_CHAT_RESUME_MB=4096`) fixes that for Qwen models: when a slot moves to
+Since 2.1, `--chat-resume MB` (Docker: `-e G9_CHAT_RESUME_MB=4096`) fixes that for the Qwen models and, since 2.2.3, Muse Glimmer: when a slot moves to
 another conversation, the one it leaves is kept within the host RAM budget (in MiB), and going back to it restores it instead of
 reading it again (a 12K-token Qwen4 chat: 13.4 s -> 0.9 s to the first word). Each kept chat costs host RAM (the
 server logs how much, e.g. about 1.4 GB for a 16K-token Qwen3.8-27B chat); the oldest goes first when the budget is

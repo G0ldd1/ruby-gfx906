@@ -3,6 +3,8 @@
 Each entry gives the symptom (usually the exact message), the cause and the fix. Messages starting with `ruby:` come
 from the Docker entrypoint; the others come from `g9-server`, `g9-gen` or `g9-info`.
 
+Start with [`ruby doctor`](utilities.md#doctor): it checks the machine, your models and the running server.
+
 Not here? Read the [FAQ](faq.md), then ask in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions)
 with the full log and the output of `g9-info` on your model file.
 
@@ -15,6 +17,7 @@ with the full log and the output of `g9-info` on your model file.
 - [The server can't be reached](#the-server-cant-be-reached)
 - [It is slower than expected](#it-is-slower-than-expected)
 - [Qwen4 stops answering](#qwen4-stops-answering)
+- [A GPU kernel gave up waiting](#a-gpu-kernel-gave-up-waiting)
 - [Extra text in a JSON reply](#extra-text-in-a-json-reply)
 - [MTP head files](#mtp-head-files)
 - [Request errors](#request-errors)
@@ -267,13 +270,27 @@ MI50 32 GB; [bench/results.csv](../bench/results.csv) records the power cap of e
 
 ## Qwen4 stops answering
 
-2.2.2 turns on [faster kernels](env.md#faster-qwen4-kernels) for Qwen4-35B-A3B UD-Q4_K_XL and UD-Q5_K_XL. If the server stops in the
+Ruby uses [faster kernels](env.md#faster-qwen4-kernels) for seven Qwen4-35B-A3B files. If the server stops in the
 middle of a reply or while it loads the model:
 
 - Save the end of the server log, then restart with `-e G9_FAST=0` (native: `G9_FAST=0` before `g9-server`).
 - Leave `G9_R5_ROUTER` and `G9_R6_HC` unset. A long rewrite stalled with both on, and I haven't found the cause.
 - Please [open an issue](https://github.com/G0ldd1/ruby-gfx906/issues) with your model file, your flags and the log, even if `G9_FAST=0`
   fixes it.
+
+## A GPU kernel gave up waiting
+
+Since 2.2.3 a wait that is stuck for 30 seconds ends with an error in place of a silent hang. The server stops, and you can start it again.
+
+| Message | What it means |
+|---|---|
+| `a GPU kernel waited longer than 30 s and gave up: NAME, card N, ...` | One card: part of a kernel never got its turn. `G9_WAIT_LIMIT` sets the seconds |
+| `exchange N waited 30 s for the other card` | Two cards: one of them was late or stopped |
+| `a group of the recurrent kernel waited 30 s for the others` | Two cards: part of a kernel on that card didn't start |
+| `N group waits in a feed-forward kernel took 30 s` | Two cards: the same, or the other card was late |
+
+Please [open an issue](https://github.com/G0ldd1/ruby-gfx906/issues) with the whole message, your model file, your flags and `dmesg` from the host. For a row split, add it to
+[#57](https://github.com/G0ldd1/ruby-gfx906/issues/57).
 
 ## Extra text in a JSON reply
 

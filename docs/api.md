@@ -5,7 +5,9 @@ down the same path inside the server: the model's chat template, tool calls cons
 thinking, images, and prefix reuse. A request gives the same reply whichever API it comes in through (the gate checks
 this at temperature 0).
 
-[Muse Glimmer](muse-glimmer.md) queues requests and processes one sequence at a time. It accepts still images with a CPU projector. Its tool selection and JSON output rely on the prompt. Validate the reply before using it.
+[Muse Glimmer](muse-glimmer.md) accepts still images. Its tool choice and JSON output rely on the prompt, so check the reply before you use it.
+
+To connect an app, start with [app setup](clients.md). This page lists what each API takes.
 
 Base URLs (default port 8080):
 
