@@ -109,7 +109,7 @@ __global__ void __launch_bounds__(256) k_q4_r8_prep(const float * qg, const floa
         const float x0 = sh[i], x1 = sh[i + half];
         r = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
     }
-    ix.ip[(int64_t) j * DI + t] = __float2half(r);
+    ix.ip[q4_ipo(j, t)] = __float2half(r);
 }
 
 // Text with FP16 KV: Q, K and the closing pool share one normalization
@@ -158,7 +158,7 @@ __global__ void __launch_bounds__(256) k_q4_r19_prep(const float * qg, const flo
         const float x0 = sh[i], x1 = sh[i + half];
         x = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
     }
-    if (index) ix.ip[(int64_t) (row / 4) * 128 + t] = __float2half(x);
+    if (index) ix.ip[q4_ipo(row / 4, t)] = __float2half(x);
     else if (query) {
         qout[q + t] = x;
         gate[q + t] = qg[2 * q + 256 + t];

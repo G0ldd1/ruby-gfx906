@@ -71,10 +71,10 @@ __global__ void __launch_bounds__(256) k_qsa_score(const float * __restrict__ qi
     __syncthreads();
     if (j >= (t0 + qb + nqt) / P) return;   // not visible to the tile's last query
     __half2 k2[DI / 2];
-    const uint4 * kp = (const uint4 *) (ip + (int64_t) j * DI);
+    const uint4 * kp = (const uint4 *) ip;
 #pragma unroll
     for (int u = 0; u < DI / 8; ++u) {
-        const uint4 w = kp[u];
+        const uint4 w = kp[q4_ipu(j, u)];
         const __half2 * h2 = (const __half2 *) &w;
 #pragma unroll
         for (int e = 0; e < 4; ++e) k2[4 * u + e] = h2[e];
@@ -113,7 +113,7 @@ __global__ void __launch_bounds__(256) k_qsa_score_c(const float * __restrict__ 
     const int sub = tid & 15, blk = tid >> 4;
     const int j = blockIdx.x * 16 + blk;
     if (j >= (t0 + nq) / P) return;   // uniform across the 16-lane subgroup
-    const uint4 kw = ((const uint4 *) (ip + (int64_t) j * DI))[sub];
+    const uint4 kw = ((const uint4 *) ip)[q4_ipu(j, sub)];   // piece-major keys (q4_ipu): piece sub of block j
     const __half2 * h2 = (const __half2 *) &kw;
     float2 f[4];
 #pragma unroll
@@ -1029,7 +1029,7 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
         if (kv_k_[il].n) {
             DevScope ds(owner(il));
             ik_[il].alloc((size_t) (o.reader ? 1 : qsa_W_) * DI * 2);    // raw keys: a ring of qsa_W_ rows (n_ctx without host KV)
-            ip_[il].alloc((o.reader ? 1 : nblk) * DI * 2);
+            ip_[il].alloc((o.reader ? 64 : q4_ip_rows(nblk)) * DI * 2);
         }
     if (!qsa_on_) return;
     if (c.idx_heads != 4 || DI != 128 || c.n_head / c.n_head_kv != 8 || c.head_dim != 256 || P != 4)
