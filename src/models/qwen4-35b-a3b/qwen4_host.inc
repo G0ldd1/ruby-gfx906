@@ -144,7 +144,11 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         mv(p + "up.weight", hlo2_.as<float>(), RK, hgate_.as<float>(), nt);
         const bool xi8 = E % 128 == 0;
         if (xi8) gemm_->qx_for(nt, E, &xq, &xd, &xs);
-        k_hc_mix_pq<<<dim3(E / 2048, nt), 256, 0, st_>>>(R, scs, Vv(p + "norm.weight"), hgate_.as<float>(), E, c.hc, xn_.as<float>(),
+        static const bool mix4 = !getenv("G9_HC_MIX4") || atoi(getenv("G9_HC_MIX4")) != 0;   // k_hc_mix_pq4, same bits
+        if (mix4 && c.hc == 4)
+            k_hc_mix_pq4<4><<<dim3(E / 2048, nt), 512, 0, st_>>>(R, scs, Vv(p + "norm.weight"), hgate_.as<float>(), E, xn_.as<float>(),
+                (block_q8_1 *) q8_.p, xi8 ? xq : nullptr, xd, xs);
+        else k_hc_mix_pq<<<dim3(E / 2048, nt), 256, 0, st_>>>(R, scs, Vv(p + "norm.weight"), hgate_.as<float>(), E, c.hc, xn_.as<float>(),
             (block_q8_1 *) q8_.p, xi8 ? xq : nullptr, xd, xs);
         if (xi8) gemm_->preq(xn_.as<float>(), nt, E);
         q8_src_ = xn_.as<float>();

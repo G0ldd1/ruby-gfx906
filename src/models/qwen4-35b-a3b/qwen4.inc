@@ -433,6 +433,7 @@ static __device__ __forceinline__ void qx_store8(const float (&y)[8], int8_t * _
 // k_hc_post_norm (no q8_1) for E = NJ BS: the norms go out as the down GEMM's int8 rows (row t: K = hc E, stream s at
 // s E; through LDS, 8 consecutive values a thread) and sc of (t, s) to scs[t hc + s], in place of y. The loops are
 // unrolled (all loads first): the products and sums are k_hc_post_norm's, written out (fma where it contracts them).
+// The norm weights, bo and inj load with x, before the block sum (they were loaded after it); same bits.
 template <int BS, int NJ>
 __global__ void __launch_bounds__(BS) k_hc_post_norm_pq(float * __restrict__ R, const float * __restrict__ bo, const float * __restrict__ inj,
         const float * __restrict__ w, float * __restrict__ scs, int8_t * __restrict__ xq, float * __restrict__ xd, float * __restrict__ xs,
@@ -444,21 +445,27 @@ __global__ void __launch_bounds__(BS) k_hc_post_norm_pq(float * __restrict__ R, 
     const int64_t r = ((int64_t) t * hc + s) * E;
     float * xr = R + r;
     const float * wr = w + (int64_t) s * E;
-    float v[NJ];
+    float v[NJ], wv[NJ], bv[NJ];
+#pragma unroll
+    for (int j = 0; j < NJ; ++j) {
+        const int i = j * BS + threadIdx.x;
+        v[j] = xr[i]; wv[j] = wr[i];
+        if (bo) bv[j] = bo[(int64_t) t * E + i];
+    }
     const float wi = bo ? 2.0f * (1.0f / (1.0f + expf(-inj[t * hc + s]))) : 0.0f;
     float ss = 0.0f;
 #pragma unroll
     for (int j = 0; j < NJ; ++j) {
         const int i = j * BS + threadIdx.x;
-        float x = xr[i];
-        if (bo) { x = __fmaf_rn(bo[(int64_t) t * E + i], wi, x); xr[i] = x; }
+        float x = v[j];
+        if (bo) { x = __fmaf_rn(bv[j], wi, x); xr[i] = x; }
         v[j] = x; ss = __fmaf_rn(x, x, ss);
     }
     ss = block_sum<BS>(ss, sh);
     const float sc = rsqrtf(ss / E + eps);
     if (threadIdx.x == 0) scs[t * hc + s] = sc;
 #pragma unroll
-    for (int j = 0; j < NJ; ++j) { const int i = j * BS + threadIdx.x; lo[i] = sc * v[j] * wr[i]; }
+    for (int j = 0; j < NJ; ++j) { const int i = j * BS + threadIdx.x; lo[i] = sc * v[j] * wv[j]; }
     __syncthreads();
     for (int c = threadIdx.x; c < E / 8; c += BS) {
         float y[8];
@@ -498,6 +505,72 @@ __global__ void __launch_bounds__(256) k_hc_mix_pq(const float * __restrict__ R,
     xo[0] = make_float4(a[0], a[1], a[2], a[3]); xo[1] = make_float4(a[4], a[5], a[6], a[7]);
     q8_1_store8(a, q + (int64_t) t * (E / 32), i0 / 8);
     if (xq) qx_store8(a, xq, xd, xs, (int64_t) t * E + i0);
+}
+// k_hc_mix_pq4: k_hc_mix_pq for HC streams known at compile time, 4 consecutive elements a thread (512 threads a 2048-slice,
+// grid (E / 2048, nt) as before): every stream's g, R and w load first (k_hc_mix_pq's loop over s loaded each stream's
+// after the previous one's sums), then the same sums in the same order. A 32-block is on 8 lanes, so the quantizers
+// take amax and the integer sums over 8 lanes (DPP xor 1 / xor 2, then xor 4); their formulas are q8_1_store8's and
+// qx_store8's (d = amax / 127, q = round(y / d), ds = (d, d sum), xs = d times the 16-sums), and max and integer sums
+// are order-free, so the same bits. 60 VGPRs. Isolated, 1999 tokens, hc 4: 300 -> 238 us.
+template <int HC>
+__global__ void __launch_bounds__(512) k_hc_mix_pq4(const float * __restrict__ R, const float * __restrict__ scs, const float * __restrict__ w,
+                            const float * __restrict__ g, int E, float * __restrict__ x, block_q8_1 * __restrict__ q,
+                            int8_t * __restrict__ xq, float * __restrict__ xd, float * __restrict__ xs) {
+    constexpr int hc = HC;
+    const int i0 = (blockIdx.x * 512 + threadIdx.x) * 4, t = blockIdx.y;
+    const int64_t b = (int64_t) t * hc * E + i0;
+    float4 G[HC], RR[HC], WW[HC];
+    float scv[HC];
+#pragma unroll
+    for (int s = 0; s < hc; ++s) {
+        G[s] = *(const float4 *) (g + b + (int64_t) s * E); RR[s] = *(const float4 *) (R + b + (int64_t) s * E);
+        WW[s] = *(const float4 *) (w + (int64_t) s * E + i0); scv[s] = scs[t * hc + s];
+    }
+    float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int s = 0; s < hc; ++s) {
+        const float sc = scv[s];
+        const float gg[4] = {G[s].x, G[s].y, G[s].z, G[s].w}, rr[4] = {RR[s].x, RR[s].y, RR[s].z, RR[s].w},
+                    ww[4] = {WW[s].x, WW[s].y, WW[s].z, WW[s].w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float xn = sc * rr[k] * ww[k];
+            a[k] = __fmaf_rn(xn, 1.0f / (1.0f + expf(-gg[k])), a[k]);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) a[k] *= 1.0f / (float) hc;
+    *(float4 *) (x + (int64_t) t * E + i0) = make_float4(a[0], a[1], a[2], a[3]);
+    float amax = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) amax = fmaxf(amax, fabsf(a[k]));
+    amax = fmaxf(amax, __int_as_float(q4_dppi<0xB1>(__float_as_int(amax))));
+    amax = fmaxf(amax, __int_as_float(q4_dppi<0x4E>(__float_as_int(amax))));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 64));
+    const float d = amax / 127.0f;
+    uint32_t pk = 0u, pk8 = 0u;
+    int sum = 0, sum8 = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int qi = amax == 0.0f ? 0 : (int) roundf(a[k] / d);    // qx_store8
+        const int8_t q8 = amax == 0.0f ? 0 : roundf(a[k] / d);      // q8_1_store8
+        sum += qi; sum8 += q8;
+        pk |= (uint32_t) (uint8_t) (int8_t) qi << (8 * k);
+        pk8 |= (uint32_t) (uint8_t) q8 << (8 * k);
+    }
+    const int l8 = threadIdx.x % 8;
+    sum8 += q4_dppi<0xB1>(sum8); sum8 += q4_dppi<0x4E>(sum8); sum8 += __shfl_xor(sum8, 4, 64);
+    block_q8_1 * qb = q + (int64_t) t * (E / 32) + i0 / 32;
+    ((uint32_t *) qb->qs)[l8] = pk8;
+    if (l8 == 0) qb->ds = make_half2(d, d * sum8);
+    if (xq) {
+        sum += q4_dppi<0xB1>(sum); sum += q4_dppi<0x4E>(sum);   // the 16-sum of lanes 4 h .. 4 h + 3
+        const int64_t e = (int64_t) t * E + i0;
+        *(uint32_t *) (xq + e) = pk;
+        const int64_t bb = e / 32;
+        if (l8 == 0) { xd[bb] = d; xs[2 * bb] = d * (float) sum; }
+        else if (l8 == 4) xs[2 * bb + 1] = d * (float) sum;
+    }
 }
 #include "qwen4_slots.inc"   // q4-slotsmax: decode_batch B > 1 kernels
 #include "qwen4_r3.inc"      // small-width expert reuse (G9_R3_MOE)
