@@ -54,14 +54,27 @@ add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
 set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
-set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/adapter_stack.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp)
-foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/mv.hip src/kernels/gemm.hip src/core/model.cpp
+set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/adapter_stack.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp src/core/launch_vram.cpp)
+foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/gemm.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
           src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
         list(APPEND G9_SOURCES ${f})
     endif()
 endforeach()
+# the matvecs: mv.hip (the dispatch) and their kernels by family and quant type, so that they compile in parallel. A kernel is
+# instantiated in exactly one of these (src/kernels/mv_common.cuh).
+set(G9_MV_UNITS src/kernels/mv.hip src/kernels/mv_wide.hip src/kernels/mv_ink.hip src/kernels/mv_rs_fold.hip)
+foreach(u
+    generic_small generic_k245 generic_iq1 generic_iq2_x generic_iq2_s generic_iq3_s generic_iq3_xxs generic_q3_k
+    generic_q3_k_moe generic_q6_k generic_q6_k_moe fast_iq3_xxs fast_iq3_xxs_moe fast_iq3_s fast_iq3_s_moe fast_iq2_s
+    fast_iq2_s_moe fast_iq2_xxs fast_iq2_xxs_moe fast_iq2_xs fast_iq2_xs_moe fast_wide fast_iq4_xs fast_small mmq_small
+    mmq_iq3 mmq_q4_k mmq_q5_k mmq_q6_k mmq_q6_k_r11 row_iq4_nl row_iq4_xs row_r4x row_r4s row_4bit_n row_r42 row_r42h
+    row_q2_k row_q3_k row_q4_k row_q5_k row_q6_k row_iq1_s row_iq2_s row_iq2_xxs row_iq2_xs row_iq3_xxs row_iq3_s
+    row_q1_0_q2_0)
+    list(APPEND G9_MV_UNITS src/kernels/mv/mv_${u}.hip)
+endforeach()
+list(APPEND G9_SOURCES ${G9_MV_UNITS})
 list(APPEND G9_SOURCES src/kernels/mv_r19.hip)
 list(APPEND G9_SOURCES src/kernels/mv_r22.hip)
 list(APPEND G9_SOURCES src/kernels/mv_qgrid.hip)
@@ -78,7 +91,7 @@ target_include_directories(g9core PRIVATE ${LCPP}/ggml/src ${LCPP}/ggml/src/ggml
 target_compile_definitions(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:GGML_USE_HIP>)
 target_compile_options(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-result -Wno-unused-function -Wno-pass-failed>)
 # no fma contraction in the matvecs: fast and generic kernels must give bit-identical results
-set_source_files_properties(src/kernels/mv.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+set_source_files_properties(${G9_MV_UNITS} PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 # Glimmer: decode() and forward_n() columns must match bit for bit on every target (g9-gen --check-n)
 set_source_files_properties(src/models/muse-glimmer/glimmer.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 # k_gl_w4 (Glimmer's verify / decode with G9_GL_W4=1 and the DFlash-2 drafter): the same bits whichever caller, any launch width
@@ -92,7 +105,8 @@ set_source_files_properties(src/kernels/mv_share.hip PROPERTIES COMPILE_OPTIONS 
 find_package(hip REQUIRED)
 find_package(rocblas REQUIRED)   # prefill GEMM (gemm.hip)
 target_link_libraries(g9core PRIVATE vendor::hash)
-target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host roc::rocblas OpenMP::OpenMP_CXX)
+find_library(G9_HSA_RUNTIME hsa-runtime64 HINTS ${hip_LIB_INSTALL_DIR} REQUIRED)   # launch_vram.cpp
+target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host roc::rocblas OpenMP::OpenMP_CXX ${G9_HSA_RUNTIME} ${CMAKE_DL_LIBS})
 
 # Standalone identity check. The test includes qwen35.hip to exercise the real model kernels.
 add_executable(q6x_test EXCLUDE_FROM_ALL tools/q6x_test.hip)
@@ -270,6 +284,12 @@ if (G9_GLIMMER_TESTS)
     target_include_directories(test_glimmer_vision PRIVATE src/text)
     target_link_libraries(test_glimmer_vision PRIVATE OpenMP::OpenMP_CXX)
     set_target_properties(test_glimmer_vision PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    # The same test with g9core, for --gpu 0 and --gpu 0,1. It calls glimmer_vision_gpu_need_bytes (G9_VISION_GPU_TEST), a strong
+    # reference that takes glimmer.hip's object out of libg9core.a: the encoder's own, glimmer_vision_gpu_make, is weak and would stay null.
+    add_executable(test_glimmer_vision_gpu tests/test_glimmer_vision.cpp)
+    target_compile_definitions(test_glimmer_vision_gpu PRIVATE G9_VISION_GPU_TEST)
+    target_link_libraries(test_glimmer_vision_gpu PRIVATE g9text)
+    set_target_properties(test_glimmer_vision_gpu PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
     add_executable(test_glimmer_api tests/test_glimmer_api.cpp src/text/glimmer_chat.cpp)
     target_link_libraries(test_glimmer_api PRIVATE llama-common)
     target_include_directories(test_glimmer_api PRIVATE src/text tools ${LCPP}/vendor)
@@ -284,6 +304,10 @@ if (G9_GLIMMER_TESTS)
     target_include_directories(test_turn PRIVATE tools)
     target_link_libraries(test_turn PRIVATE Threads::Threads)
     set_target_properties(test_turn PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    # CPU only, no model: who may take a prompt prefix from another slot of GlimmerEngine, and from which (tools/g9-share.h)
+    add_executable(test_share tests/test_share.cpp)
+    target_include_directories(test_share PRIVATE tools)
+    set_target_properties(test_share PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
 # CPU only, no model: greedy acceptance, the image cache and size check, the two-card wait message
 if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)

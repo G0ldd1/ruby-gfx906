@@ -192,6 +192,12 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_INK_DA_MIN` | 384 | Decode steps with at most this many keys run k_attn (as fast or faster there in the engine: short prompt 84.4 vs 83.3, 319-token prompt 81.1 vs 81.0 tok/s). | Tuning. | default |
 | `G9_INK_MMQ_CHECK` | unset | Each MMQ launch again through the items kernel; prints the max difference a launch (syncs). | Checking MMQ on a new file or type (expected: rounding only, ~1e-6 relative). | debug |
 
+## Muse Glimmer
+
+| Variable | Default | What it does | When to use it | Status |
+|---|---|---|---|---|
+| `G9_DFL_COMPACT` | 1 | Compact DFlash-2 body and head, packing only the drafted rows. | A/B. | default |
+
 ## Generation tools (g9-gen, g9-server)
 
 | Variable | Default | What it does | When to use it | Status |
@@ -310,6 +316,15 @@ See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
 | `G9_CARDS_SHARE` | `3000` | `--cards`: how many prompt tokens a request already running on a card counts for when the next one is placed. Higher: chats move to the free card sooner. | Tuning. | debug |
 | `G9_PIPE_STEPS` | `16` | Decode steps one pipelined call runs before it returns (half as many checks a group with `G9_PIPE_MTP`). | Tuning. | debug |
 | `G9_MOE_DEV` | on for the files `G9_FAST` covers and with a layer split, off otherwise | Qwen4 MoE prefill can group expert rows on the device to avoid a readback per layer. Set `0` to disable or `1` to request it for supported layouts. Row split always uses the shared row order, even with `G9_MOE_DEV=1`. | A/B only. | default |
+
+## Launch cost (gfx906, any model)
+
+Off by default and read once. The results do not change.
+
+| Variable | Default | What it does | When to use it | Status |
+|---|---|---|---|---|
+| `G9_R23_KARG` | 0 | Copies each launch's arguments to CPU-visible VRAM before the doorbell. | 1 turns it on. | opt-in |
+| `G9_R23_CODE` | 0 | A stub in front of each kernel loads its code with a few wide reads. | 1 turns it on. | opt-in |
 
 ## Loading
 

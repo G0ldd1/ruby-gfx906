@@ -1526,7 +1526,7 @@ static bool row_launch(const uint8_t * vx, const block_q8_1 * y, float * dst, in
                        hipStream_t s) {
     if constexpr (!RowOk<T>::ok) { return false; }
     else {
-        if (NC > 1) {   // fork: 2 rows for 2..4 columns; ruby: auto 2 / 4, G9_ROW_RNC=2/4 forces (ruby: 8 measured slower: the LDS grid fill shared by more rows)
+        if constexpr (NC > 1) {   // fork: 2 rows for 2..4 columns; ruby: auto 2 / 4, G9_ROW_RNC=2/4 forces (ruby: 8 measured slower: the LDS grid fill shared by more rows)
             static const int rnc_env = getenv("G9_ROW_RNC") ? atoi(getenv("G9_ROW_RNC")) : 0;
             if constexpr (NC == 2) {   // (ruby) 8 rows a block at cpt 1 (one chunk a thread), as the 1-column table: --mtp 1
                 // trace, Qwen UD: R4X / R4S / IQ4_XS / IQ2_XXS / Q2_K 7-22 % faster a call at N 5120-17408, slower at N 1024;
@@ -1540,14 +1540,15 @@ static bool row_launch(const uint8_t * vx, const block_q8_1 * y, float * dst, in
             const int rnc = rnc_env && rnc_env != 8 ? rnc_env : g_rnc_default ? g_rnc_default : row_rnc_auto<T, NC>(K);
             if (rnc == 4) return row_launch1<T, NC, false, 4>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
             return row_launch1<T, NC, false, 2>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
-        }
-        const int r = row_r_override() ? row_r_override() : fk::pick_r(T, false, false, K, N);
-        switch (r) {
-            case 8: return row_launch1<T, 1, false, 8>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
-            case 4: return row_launch1<T, 1, false, 4>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
-            case 3: return row_launch1<T, 1, false, 3>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
-            case 1: return row_launch1<T, 1, false, 1>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
-            default: return row_launch1<T, 1, false, 2>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
+        } else {
+            const int r = row_r_override() ? row_r_override() : fk::pick_r(T, false, false, K, N);
+            switch (r) {
+                case 8: return row_launch1<T, 1, false, 8>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
+                case 4: return row_launch1<T, 1, false, 4>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
+                case 3: return row_launch1<T, 1, false, 3>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
+                case 1: return row_launch1<T, 1, false, 1>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
+                default: return row_launch1<T, 1, false, 2>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
+            }
         }
     }
 }

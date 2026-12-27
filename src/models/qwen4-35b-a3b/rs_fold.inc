@@ -8,7 +8,7 @@
 // are 32 values each, the halves are whole blocks, so the joined q8_1 vector is the one-card one), then folds.
 // Same values in, same arithmetic: bit-identical. Off by default (G9_RS_FOLD=1: on); off is the v2 path exactly.
 //
-// Included twice: by src/kernels/mv.hip (G9_RS_FOLD_MV_TU: the kernel and its launcher, beside k_mv_fast) and by
+// Included twice: by src/kernels/mv_rs_fold.hip (G9_RS_FOLD_MV_TU: the kernel and its launcher, beside k_mv_fast) and by
 // qwen35.hip after qwen4_rsplit.inc (the host side, which owns TsComm). Both inside namespace g9.
 
 // the join's buffers for one launch (TsComm::join's, slot and flag 0 of the sequence number seq) + this rank's VRAM flag
@@ -21,7 +21,7 @@ bool mv_q8_fold_ok(const DevMat & W);   // mv_q8 with one column would launch k_
 void mv_q8_fold(const DevMat & W, const void * y, int64_t ys, float * out, int64_t os, const RsFoldArgs & J, hipStream_t s);
 
 #ifdef G9_RS_FOLD_MV_TU
-// ---------------------------------------------------------------- device side (mv.hip)
+// ---------------------------------------------------------------- device side (mv_rs_fold.hip)
 static __device__ __forceinline__ void rs_fold_join(const RsFoldArgs & J) {
     const int tid = threadIdx.x, nth = blockDim.x;
     if (blockIdx.x == 0 && blockIdx.y == 0) {   // k_rs_join's steps, one block
@@ -99,6 +99,7 @@ bool mv_q8_fold_ok(const DevMat & W) {
     }
 }
 void mv_q8_fold(const DevMat & W, const void * y, int64_t ys, float * out, int64_t os, const RsFoldArgs & J, hipStream_t s) {
+    mv_units_load();
     switch (W.L.type) {
 #define C(T) case T: rs_fold_launch<T>(W, y, ys, out, os, J, s); break;
         G9_RS_FOLD_TYPES(C)
