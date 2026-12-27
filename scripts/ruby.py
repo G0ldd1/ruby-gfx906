@@ -269,7 +269,11 @@ def usable_gb(card):
 # ----------------------------------------------------------------------------------------------------------- VRAM estimate
 
 def kv_gb(vram, ctx, kv):
-    return ctx * vram["kv_kib"] * 1024 * {"q8_0": 0.53, "tq4": 0.265}.get(kv, 1.0) / GB
+    # GGUF fits already use the actual TQ4 layout. The 0.265 factor only
+    # decodes planner.registry_vram's stored fit, with slots already included.
+    # A manifest or generic estimate has no TQ4 measurement to discount.
+    scale = {"q8_0": 0.53, "tq4": 0.265 if vram.get("fit") else 1.0}.get(kv, 1.0)
+    return ctx * vram["kv_kib"] * 1024 * scale / GB
 
 
 def need_gb(vram, ctx, kv, split=False, slots=1):
@@ -439,15 +443,19 @@ def entry_mtp(e):
     """the --mtp value for a chat entry. A `ruby pull` entry's mtp 1 is the old default (2.0 to 2.1.2 recorded 1 for every
     model without the separate head file): served as auto, as the Docker image does, so a head file in the folder gets
     its own depth and Qwen4 gets depth 2 with the speculation controller instead of a fixed 1. RUBY_MTP_AUTO=0: as
-    recorded. A number given with `ruby add --mtp N` is kept."""
+    recorded. Explicit depths from `ruby add --mtp N` and imported profiles are kept."""
     m = e.get("mtp", 1)
-    if m == 1 and e.get("source") != "added" and switch("RUBY_MTP_AUTO"):
+    if m == 1 and e.get("source") not in ("added", "profile") and switch("RUBY_MTP_AUTO"):
         return "auto"
     return m
 
 
 EMBED_FLAG = {"embed": "--embed", "rerank": "--rerank"}
 KIND = {"embed": "embedding", "rerank": "rerank"}     # g9-server's /v1/models meta.kind
+
+
+def explicit_mtp_arg(args):
+    return any(arg == "--mtp-file" or arg.startswith("--mtp-file=") for arg in args)
 
 
 def server_args(e, mdir, host="0.0.0.0", port=8080):
@@ -469,13 +477,31 @@ def server_args(e, mdir, host="0.0.0.0", port=8080):
     if e.get("mmproj"):
         a += ["--mmproj", model_path(mdir, e["mmproj"])]
     extra = [str(x) for x in e.get("args", [])]
-    if e.get("mtp_file") and not any(arg == "--mtp-file" or arg.startswith("--mtp-file=") for arg in extra):
+    if e.get("mtp_file") and not explicit_mtp_arg(extra):
         a += ["--mtp-file", model_path(mdir, e["mtp_file"])]
     a += extra
     env = dict(e.get("env", {}))
     if e.get("split"):
         env.setdefault("G9_SPLIT", "1,0")
     return a, env
+
+
+def docker_mtp_file(mdir, host_dir, head):
+    """Translate a local head to the mount. ARGS itself cannot quote whitespace."""
+    root = os.path.realpath(mdir)
+    path = os.path.realpath(model_path(mdir, head))
+    if os.path.commonpath((root, path)) != root or not os.path.isfile(path):
+        raise ValueError("The MTP head must be a file inside the mounted models directory. Use the native launch for this path.")
+    relative = os.path.relpath(path, root).replace(os.sep, "/")
+    if ":" in mdir or any(ord(char) < 32 for char in mdir + relative):
+        raise ValueError("The models directory or MTP head path cannot be rendered as a Docker mount. Use the native launch.")
+    if any(char.isspace() for char in relative):
+        if ":" in relative:
+            raise ValueError("Docker cannot bind this MTP head path. Use the native launch.")
+        container_path = "/ruby-mtp-head.gguf"
+        mount = host_dir + "/" + shlex.quote(relative + ":" + container_path + ":ro")
+        return container_path, " -v " + mount
+    return "/models/" + relative, ""
 
 
 def docker_command(e, name, mdir="/models", devs=None):
@@ -507,6 +533,11 @@ def docker_command(e, name, mdir="/models", devs=None):
         return (s + " %s \\\n  g9-server %s %s --host 0.0.0.0 --port 8080%s"
                 % (IMAGE, EMBED_FLAG[e["type"]], q("/models/" + rel(e["file"]) if not os.path.isabs(rel(e["file"])) else e["file"]),
                    " --embed-ctx %d" % e["embed_ctx"] if e.get("embed_ctx") else ""))
+    extra = [str(arg) for arg in e.get("args", [])]
+    if e.get("mtp_file") and not explicit_mtp_arg(extra):
+        head, mount = docker_mtp_file(mdir, host_dir, e["mtp_file"])
+        s += mount
+        extra += ["--mtp-file", head]
     s += " -e MODEL=%s" % q(rel(e["file"]))
     if e.get("ctx"):
         s += " -e CTX=%d" % e["ctx"]
@@ -519,8 +550,8 @@ def docker_command(e, name, mdir="/models", devs=None):
         s += " \\\n  -e MMPROJ=%s" % q(rel(e["mmproj"]))
     if env:
         s += " \\\n " + "".join(" -e %s=%s" % (k, q(str(v))) for k, v in env.items())
-    if e.get("args"):
-        s += " -e ARGS=%s" % q(" ".join(str(x) for x in e["args"]))
+    if extra:
+        s += " -e ARGS=%s" % q(" ".join(extra))
     s += " -e ALIAS=%s %s" % (q(name), IMAGE)
     return s
 
@@ -530,6 +561,8 @@ def docker_command_212(e, name):
         f = e["file"] if os.path.isabs(e["file"]) else "/models/" + e["file"]
         return (DOCKER_RUN + "  -p 127.0.0.1:8080:8080 -v ~/models:/models %s \\\n  g9-server %s %s --host 0.0.0.0 --port 8080%s"
                 % (IMAGE, EMBED_FLAG[e["type"]], f, " --embed-ctx %d" % e["embed_ctx"] if e.get("embed_ctx") else ""))
+    if e.get("mtp_file"):
+        raise ValueError("Enable RUBY_DOCKER_CMD to render an explicit MTP head for Docker, or use the native launch.")
     s = DOCKER_RUN + "  -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=%s" % e["file"]
     if e.get("ctx"):
         s += " -e CTX=%d" % e["ctx"]
@@ -749,11 +782,17 @@ def print_command(e, name, mdir, cards=None, idx=None):
         if d:
             env.setdefault("HIP_VISIBLE_DEVICES", d)
     print("Server (Docker):")
-    print("  " + (docker_command(e, name, mdir, devices_env(cards, idx) if cards and idx else None) if fixed
-                  else docker_command_212(e, name)).replace("\n", "\n  "))
+    try:
+        command = docker_command(e, name, mdir, devices_env(cards, idx) if fixed and cards and idx else None)
+    except ValueError as error:
+        print("  " + str(error))
+    else:
+        print("  " + command.replace("\n", "\n  "))
     print("Server (native build%s):" % (", this machine only: add --host 0.0.0.0 --api-key KEY for others" if fixed else ""))
-    print("  " + " ".join(["%s=%s" % kv for kv in env.items()] + ["g9-server"] + a +
-                          (["--alias", name] if e.get("type", "chat") == "chat" else [])))
+    native = ["g9-server", *a]
+    if e.get("type", "chat") == "chat":
+        native += ["--alias", name]
+    print("  " + " ".join([key + "=" + shlex.quote(str(value)) for key, value in env.items()] + [shlex.join(native)]))
     if e.get("type", "chat") != "chat":
         print("  (or beside a chat model: g9-server CHAT.gguf ... %s %s)" % (EMBED_FLAG[e["type"]], model_path(mdir, e["file"])))
     print("Several models on one endpoint: ruby serve (serves every model in %s)" % "ruby-models.json")
