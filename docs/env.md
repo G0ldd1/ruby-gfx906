@@ -160,6 +160,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_QSA_TK` | 0 | Qwen4 prompts past 2K: the blocks to read are picked from one read of each score row (same picks). `0`: three reads, `1`: one; no steady gain at 16K to 100K tokens. `2`: both, compared. | A/B. | experimental |
 | `G9_PLE_PIPE` | 0 | Qwen4 prompts: the next chunk's n-gram rows are gathered while this chunk runs (same rows); no steady gain. `0`: gathered when needed. | A/B. | experimental |
 | `G9_GDN_PF_OLD` | unset | Prefill: the old GDN recurrence kernel. | A/B. | debug |
+| `G9_GDN_SCAN2` | 1 | Qwen GDN prefill scan (state block 256, DPP on): k_gdn_pf_scan_c2, the old kernel's math in the same order in fewer instructions (exp(g) once a token, k and q staged lane-major, the DPP adds folded, a full 8-token chunk unrolled). Goes before `G9_GDN_SOPT`, which does the first two of these. Bit-identical output and state. `0`: k_gdn_pf_scan_c (with `G9_GDN_SOPT`). | A/B. | default |
 
 ## Inkling 2 Mini
 
