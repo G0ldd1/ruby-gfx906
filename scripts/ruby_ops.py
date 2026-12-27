@@ -38,7 +38,7 @@ class Request:
 
 class Operations:
     """Mutable fields are protected by the router's condition."""
-    def __init__(self, names):
+    def __init__(self, names, *, console_managed=False):
         self.requests = {}
         self.collect_timings = False
         self.recent = deque(maxlen=128)
@@ -46,7 +46,10 @@ class Operations:
         self.queue_enabled = os.environ.get("RUBY_ADMISSION_QUEUE") == "1"
         self.queue_limit = max(0, int(os.environ.get("RUBY_ADMISSION_QUEUE_LIMIT", "64")))
         self.switch_timeout = max(0, float(os.environ.get("RUBY_SWITCH_DRAIN_TIMEOUT", "60")))
-        self.auto_restart = os.environ.get("RUBY_AUTO_RESTART") == "1"
+        recovery = os.environ.get("RUBY_AUTO_RESTART")
+        # Existing inference-only launches reload on the next request after an exit.
+        self.restart_immediately = recovery is None and not console_managed
+        self.auto_restart = recovery == "1" or self.restart_immediately
         self.transition = None
         self.selected = None
 
