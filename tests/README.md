@@ -27,12 +27,7 @@ non-zero if anything failed. No tag without a green SUMMARY in the release notes
 need node and the OpenAI and Anthropic JS SDKs (`G9_TEST_NODE`, `G9_TEST_OPENAI`, `G9_TEST_ANTHROPIC`).
 
 Two files decide which models the gate serves. `tests/models.conf` lists them: six today (qwen38, qwen4, inkling, qwen35-9b, qwen35-4b,
-flint). `tests/gate.conf` gives each one its projector, KLD base and bound — and carries two entries that `models.conf` does not,
-`muse-glimmer-ud-iq2xxs` (bound 0.003022) and `muse-glimmer-int4-q4k` (bound 0.001816). Both bounds are blessed from a `b89fff6` measurement
-against the pinned four-chunk base, and no layer serves either model, so no gate run applies them today. Add a model to `models.conf` for that
-to change. A bound is headroom on one measured mean (`--bless` prints mean × 1.05 + 0.0002), so it moves when a fork changes the numerics: the
-`muse-glimmer-ud-iq2xxs` bound rose from 0.002657 because that quant's decode KLD moved from 0.002498 to 0.002688 at `b89fff6`, for the reason
-given in [models/README.md](../models/README.md).
+flint). `tests/gate.conf` gives each one its projector, KLD base and bound.
 `tests/models.local` and `tests/gate.local` replace either file without being committed.
 
 Rules:
@@ -62,7 +57,7 @@ a waiver: they are simply not wired into `release.sh` yet.
 finds first (`CMakeLists.txt`). The four `test_glimmer_*` / `test_dflash2` programs build by default; `G9_GLIMMER_TESTS=OFF` leaves them out.
 
 For the two Nemotron families, [`models_qualify.py`](models_qualify.py) is the fail-closed qualification — one admitted variant per family,
-against that family's bound (Cascade-3 0.02, NemoChonk 0.05) and its own checks. [`models_qualify_test.py`](models_qualify_test.py) tests the
+against that family's bound (0.01 mean KLD, 0.95 top-1 floor) and its own checks. [`models_qualify_test.py`](models_qualify_test.py) tests the
 qualifier itself on CPU, generating every input it needs under a temporary directory: `python -m unittest -v models_qualify_test`.
 [`nemochonk_mtp.py`](nemochonk_mtp.py) needs a card: it compares `g9-gen` greedy ids and generation times for the depth-1 MTP verifier.
 [`glimmer_server.py`](glimmer_server.py) drives a running Muse Glimmer server (with `--mmproj`) through chat, tool calls, queued requests and

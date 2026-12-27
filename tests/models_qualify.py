@@ -87,8 +87,8 @@ import sys
 
 FAMILIES = ("cascade3", "nemochonk")
 CHECKS = ("identity", "kld", "perf", "longctx", "server", "sidecar")
-KLD_MAX_DEFAULT = {"cascade3": 0.02, "nemochonk": 0.05}
-TOP1_FLOOR_DEFAULT = 0.90
+KLD_MAX_DEFAULT = {"cascade3": 0.01, "nemochonk": 0.01}
+TOP1_FLOOR_DEFAULT = 0.95
 MIN_POSITIONS = 8
 MIN_POSITIONS_FULL = 255
 MIN_CTX_CEILING = 8192

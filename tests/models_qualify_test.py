@@ -352,15 +352,19 @@ class TestM1Identity(GateCase):
 
 class TestM2Kld(GateCase):
     def test_kld_family_default_thresholds_are_real(self):
-        """mean_kld 0.03 FAILs cascade3's 0.02 default and PASSes nemochonk's 0.05 default."""
+        """mean_kld 0.015 FAILs both families' 0.01 default while 0.005 PASSes."""
         pins = {C3_VAR: (C3_FILE, C3_BYTES, C3_SHA), NEMO_VAR: (NEMO_FILE, NEMO_BYTES, NEMO_SHA)}
-        v3, r3 = Q.check_kld(ok_kld(C3_VAR, C3_SHA, mean_kld=0.03), C3_VAR, pins, None,
+        v3, r3 = Q.check_kld(ok_kld(C3_VAR, C3_SHA, mean_kld=0.015), C3_VAR, pins, None,
                              Q.KLD_MAX_DEFAULT[CASCADE], Q.TOP1_FLOOR_DEFAULT)
-        vn, rn = Q.check_kld(ok_kld(NEMO_VAR, NEMO_SHA, mean_kld=0.03), NEMO_VAR, pins, None,
+        vn, rn = Q.check_kld(ok_kld(NEMO_VAR, NEMO_SHA, mean_kld=0.015), NEMO_VAR, pins, None,
+                             Q.KLD_MAX_DEFAULT[NEMO], Q.TOP1_FLOOR_DEFAULT)
+        vp, rp = Q.check_kld(ok_kld(NEMO_VAR, NEMO_SHA, mean_kld=0.005), NEMO_VAR, pins, None,
                              Q.KLD_MAX_DEFAULT[NEMO], Q.TOP1_FLOOR_DEFAULT)
         self.assertEqual("FAIL", v3)
         self.assertIn("over max_kld", r3)
-        self.assertEqual("PASS", vn, rn)
+        self.assertEqual("FAIL", vn)
+        self.assertIn("over max_kld", rn)
+        self.assertEqual("PASS", vp, rp)
 
     def test_kld_override_lifts_the_ceiling_on_the_command_line(self):
         ev = self.tree(family=CASCADE, variant=C3_VAR, vfile=C3_FILE, vbytes=C3_BYTES, vsha=C3_SHA,
