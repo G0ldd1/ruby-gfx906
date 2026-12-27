@@ -26,7 +26,7 @@ On Responses, `strict` belongs on the tool itself (`{"type": "function", "name":
   schema, strings, booleans, numbers, integers, `null`, a type with `null`, `anyOf` below the root, and `enum`. At most ten
   levels and 512 schema nodes in a request.
 - Any other schema (`$ref`, `pattern`, `format`, number limits, `default` and so on), and any model without a tool grammar
-  for the request (Glimmer; Inkling with `tool_choice: "auto"`; `G9_TOOL_GRAMMAR=0`), runs as an ordinary tool. The server log says so
+  for the request (Inkling with `tool_choice: "auto"`; `G9_TOOL_GRAMMAR=0`), runs as an ordinary tool. The server log says so
   once a tool: `strict is not enforced for tool NAME`.
 - Calls are held until the reply has ended, as with [`G9_TOOL_BATCH`](tool-batches.md). A call that does not match gives an error and
   no call at all: HTTP 500, or an error event in a stream. A reply cut by the token limit has no calls.

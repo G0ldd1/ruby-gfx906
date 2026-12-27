@@ -57,7 +57,15 @@ their slot to another one.
 - On two cards, add `-e G9_TSPLIT=0,1` before the image name. These are visible HIP device indices. This splits the model tensors across both cards. The drafter stays on the first card.
 - The selected layout must fit the model, KV cache and working buffers, plus the drafter if enabled. With `CTX` omitted, the server starts from 32,768 tokens and lowers the context to fit available VRAM. An explicit context that exceeds available VRAM produces a fit error.
 - The entrypoint passes `MODEL` as the positional GGUF, `CTX` as `--ctx`, and `MMPROJ` as `--mmproj`. `--dflash-file` takes an explicit container path. DFlash-2 drafts up to 15 tokens per cycle by default. Set `MTP=0` to disable DFlash-2.
-- ATEM renders chat and tool calls. Tool calls and JSON schemas are prompt-driven, with no grammar enforcement for `tool_choice: required` or `response_format`.
+- ATEM renders chat and tool calls. A grammar holds the reply to them: a call names one of the request's tools and gives its required parameters (not checked for a tool with more than 6 of them), `tool_choice: required` ends in a call, and with `response_format` the answer is JSON of the schema. Reasoning stays free text. `response_format` together with tools is a 400.
+- A parameter value that itself holds ATEM markup, such as `</atem:parameter>`, can't be written in the format. The grammar is then dropped for that reply and the call comes out cut off, not altered.
+- A reply cut off by `max_tokens` can still end inside a call or inside the JSON.
+
+## Thinking budget
+
+`reasoning_budget_tokens` on a chat request, or `thinking.budget_tokens` on an Anthropic request, limits the reasoning tokens of a reply. At the limit Ruby adds a closing sentence and the model goes on to its answer or tool call. `reasoning_budget_message` replaces the sentence for one request.
+
+The sentence counts towards `max_tokens`. When too few tokens are left for it and an answer, the reasoning goes on. With at least 128 output tokens available, a request's budget is also lowered where needed to leave room for the answer. Requests for log probabilities have no budget.
 
 ## Optional settings
 
@@ -75,6 +83,9 @@ Pass these with `-e` in Docker.
 | `G9_GL_DRAFT_CARRY` | 1 | With several chats writing: a chat whose drafter is paused reuses its last DFlash-2 draft for more drafts |
 | `G9_GL_PF_PIPE` | 0 (off) | Two cards only (`G9_TSPLIT`): prompts of at least this many tokens are read as a pipeline, the first card running the lower half of the layers of each piece while the second runs the upper half of the piece before. Faster for long prompts, and the result is the same. Each card then also holds the other card's half of its layers, about 4.8 GB more on each for the UD-Q4_K_XL file, loaded at the first long prompt. Without that room the server says so and reads prompts as before |
 | `G9_GL_PF_PIPE_KEEP_MB` | 1024 | VRAM, in MiB, that must stay free on each card after the pipeline's extra weights are loaded |
+| `G9_TOOL_GRAMMAR` | 1 | `0`: tool calls without a grammar, so `tool_choice: required` isn't enforced. `response_format` keeps its grammar |
+| `G9_THINK_ROOM` | Unset | Unset: a request's own thinking budget holds. `1`: every reply also keeps room for the answer, closing the reasoning at three quarters of the output tokens, or earlier on short replies. `0`: no budgets. On Qwen, a request's budget needs `1` |
+| `G9_THINK_WRAP` | A short sentence | The sentence that closes the reasoning at its budget |
 | `G9_GL_IMAGE_MAX_TOKENS` | 1024 | Most tokens for one image, 16 to 4096. Fewer is faster and less detailed |
 | `G9_GL_VTHREADS` | Automatic | CPU threads for the image encoder |
 | `G9_GL_VCACHE_MB` | 1024 | System RAM, in MiB, for encoded images, so a repeated image isn't encoded again |
