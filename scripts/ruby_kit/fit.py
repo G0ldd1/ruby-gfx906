@@ -5,6 +5,7 @@ with the layouts of src/core/repack.cpp and pick_layout (src/kernels/mv.hip), at
 those changes, this must change with it: tests/kit_parity.py compares the two on real files.
 """
 import os
+from copy import copy
 
 from . import gguf
 from .gguf import GGUFError
@@ -244,13 +245,13 @@ def plan(m, c, kv="f16", slots=1, mtp=True, head=None, kv_host=False):
     """one card's plan, as g9-server makes it. mtp: the head is loaded (built in, or head: a separate MTP GGUF's Model)."""
     q8 = kv == "q8_0" and c.kv_q8
     if c.family == "qwen":
-        return qwen_part(m, c, q8, max(1, 4 // slots), mtp and (c.has_mtp or head is not None), head, 0, c.n_layer, True, slots, kv_host)
+        return qwen_part(m, c, kv, max(1, 4 // slots), mtp and (c.has_mtp or head is not None), head, 0, c.n_layer, True, slots, kv_host)
     if c.family == "inkling":
         return _ink_plan(m, c, q8, max(1, 4 // slots) if slots > 1 else 4)
     return _flint_plan(m, c) if c.family == "flint" else _glimmer_plan(m, c)
 
 
-def qwen_part(m, c, q8, ckpt, mtp, head, lo, hi, home, slots=1, kv_host=False):
+def qwen_part(m, c, kv, ckpt, mtp, head, lo, hi, home, slots=1, kv_host=False):
     p = Plan()
     if not hasattr(m, "_mat"):
         m._mat = [(t.name, block(t.name), mat_bytes(t)) for t in m.tensors if t.name != PLE]
@@ -272,16 +273,19 @@ def qwen_part(m, c, q8, ckpt, mtp, head, lo, hi, home, slots=1, kv_host=False):
         pre = "blk.%d." % n
         p.weights += sum(mat_bytes(t) for t in head.tensors if t.name.startswith(pre))
         n_attn += 1
-    rb = 16 + c.D if q8 else 2 * c.D
+    rb = {"f16": 2 * c.D, "q8_0": 16 + c.D, "tq4": 8 + c.D // 2}[kv]
     p.per_token = n_attn * 2 * c.HK * rb
     p.per_token_all = c.H * 4
     host_slot = 0
+    p.host_per_token = 0
     if c.qwen4 and c.idx_pool > 0:
         DI, P, H, QG, S = c.idx_dim, c.idx_pool, 2048, 64, 4096 if slots > 1 else 8192
         p.per_token += n_attn * DI * 2 // P + QG * 4 // P + (8 // P if kv_host else n_attn * DI * 2)
-        p.fixed += max(65 * QG * c.H * (c.D + 2) * 4, (0 if q8 or kv_host else 512) * c.H * 2310 * 4)
+        attention_group = (QG if kv_host else 512) if kv == "f16" else 0
+        p.fixed += max(65 * QG * c.H * (c.D + 2) * 4, attention_group * c.H * 2310 * 4)
         if kv_host:
             p.per_token -= n_attn * 2 * c.HK * rb
+            p.host_per_token = n_attn * (2 * c.HK * rb + DI * 2)
             host_slot = n_attn * ((2 * H + P * S) * 2 * c.HK * rb + 2 * H * DI * 2)
     conv_dim = 2 * c.state * c.kh + c.inner
     state = n_recr * (c.inner // c.vh * c.vh * c.state * 4 + 2 * (c.conv - 1) * conv_dim * 4)
@@ -366,17 +370,33 @@ def split_plan(m, c, free_far, free_home, kv="f16", slots=1, mtp=True, head=None
     """the layer split G9_SPLIT=far,home as the engine picks it: (K, far Plan, home Plan, most context). Qwen models only."""
     if not c.can_split:
         raise Unsupported("this model has no layer split")
-    q8, mtp = kv == "q8_0", mtp and (c.has_mtp or head is not None)
+    mtp = mtp and (c.has_mtp or head is not None)
     best = None
     for k in range(max(1, c.ple_layer + 1), c.n_layer):
-        far = qwen_part(m, c, q8, 0, mtp, head, 0, k, False, slots)
-        home = qwen_part(m, c, q8, 0, mtp, head, k, c.n_layer, True, slots)
+        far = qwen_part(m, c, kv, 0, mtp, head, 0, k, False, slots)
+        home = qwen_part(m, c, kv, 0, mtp, head, k, c.n_layer, True, slots)
         mx, diff = min(far.max_ctx(free_far, slots), home.max_ctx(free_home, slots)), abs(far.weights - home.weights)
         if best is None or mx > best[3] or (mx == best[3] and diff < best[4]):
             best = (k, far, home, mx, diff)
     if best is None:
         raise Unsupported("too few layers to split")
     return best[:4]
+
+
+def row_plan(m, c, kv, slots, mtp, head):
+    """Qwen4's conservative per-rank allocation from fit_qwen_ctx."""
+    rank = copy(c)
+    for key in ("H", "HK", "kh", "vh", "inner"):
+        count = getattr(c, key)
+        if count % 2:
+            raise Unsupported("row split needs even attention and recurrent head counts")
+        setattr(rank, key, count // 2)
+    p = plan(m, rank, kv, slots, mtp, head)
+    for t in m.tensors:
+        il = block(t.name)
+        if t.name == "output.weight" or 0 <= il < c.n_layer and "_exps.weight" in t.name:
+            p.weights -= mat_bytes(t) // 2
+    return p
 
 
 # ----------------------------------------------------------------------------------------- heads, kernels, what a file is
@@ -409,6 +429,8 @@ def find_head(m, c):
 
 
 def head_mismatch(h, m, c):
+    if h.missing or h.short:
+        return "its GGUF is incomplete"
     if h.arch != m.arch:
         return "it is for %s, the model is %s" % (h.arch or "?", m.arch)
     if h.get(".embedding_length", -1) != c.E:
@@ -476,7 +498,7 @@ def kernel_gaps(m, c):
 def kind(m):
     """what a GGUF is for Ruby: (chat | projector | mtp-head | drafter | adapter | embed | other, a sentence)."""
     if m.meta.get("general.type") == "adapter" or "adapter.type" in m.meta:
-        return "adapter", "a LoRA adapter: Ruby cannot load adapters yet"
+        return "adapter", "a LoRA adapter: pass it separately with --adapter or --lora"
     if m.arch == "clip":
         return "projector", "a vision projector: give it to a chat model with --mmproj (Docker: MMPROJ)"
     if m.arch == "dflash":

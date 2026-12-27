@@ -90,7 +90,7 @@ def two_cards(L, a, b, kv, mtp, slots=1):
 
 
 def free(card):
-    return card.get("free") or max(0, card["vram"] - int(0.2 * GB))     # as ruby pull: an idle card less 0.2 GB
+    return card.get("free", max(0, card["vram"] - int(0.2 * GB)))     # as ruby pull: an idle card less 0.2 GB
 
 
 def ways(L, cards, kv=None, mtp=None, slots=1, split=None, kv_host=False):
@@ -98,6 +98,8 @@ def ways(L, cards, kv=None, mtp=None, slots=1, split=None, kv_host=False):
     out = []
     order = sorted(cards, key=lambda c: -free(c))
     kvs = [kv] if kv else ["f16", "q8_0"] if L.c.kv_q8 else ["f16"]
+    if kv == "tq4" and L.c.family != "qwen":
+        raise KitError("TQ4 KV requires Qwen; try f16 or q8_0")
     if kv == "q8_0" and not L.c.kv_q8:
         raise KitError("this model runs with an f16 KV cache only")
     if slots > L.c.slots_max:
@@ -140,7 +142,7 @@ def pick(L, cards, ctx=None, **kw):
 def registry_vram(f, ctx, need_gb):
     """the fit as the numbers ruby serve plans with: need_gb(vram, ctx, kv, split) gives what the engine's check wants on
     the fuller card, slots included (ruby.py adds 0.3 GB of its own and scales a q8_0 cache by 0.53)."""
-    scale = 0.53 if f.kv == "q8_0" else 1.0
+    scale = {"q8_0": 0.53, "tq4": 0.265}.get(f.kv, 1.0)
     ps = list(f.plans.values())
     kib = max(p.kib(f.slots) for p in ps)
     buf = max(p.buffers(f.slots) for p in ps) / GB
