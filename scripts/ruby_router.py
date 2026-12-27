@@ -61,7 +61,8 @@ def is_gemini(path):
 KEYED = ("G9_RESPONSES_STATE", "G9_RESPONSES_COMPACT", "G9_RESPONSES_WS")
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
        "transfer-encoding", "upgrade", "content-length", "host", "authorization", "x-api-key", "x-goog-api-key",
-       "x-ruby-model-admin-key", "x-ruby-request-id", "x-ruby-strict-mode", "x-ruby-require-strict"}
+       "x-ruby-model-admin-key", "x-ruby-request-id", "x-ruby-strict-mode", "x-ruby-require-strict",
+       "x-ruby-error-code", "x-ruby-remedy"}
 
 
 def log(msg):
@@ -250,6 +251,12 @@ class Router:
         b.retry_at = time.monotonic() + min(30, 2 ** min(b.recovery_failures, 5))
         b.state = "quarantined" if b.recovery_failures >= 3 else "failed"
 
+    def _recovery_error(self, b, message, remedy):
+        if b.failure_code == "backend_file_missing":
+            return ruby_ops.RequestError(503, b.failure_code, "The backend failed to load: no such file.",
+                                         "Check the registered model files and server executable, then reload the model.")
+        return ruby_ops.RequestError(503, b.failure_code or "backend_failed", message, remedy)
+
     def _check_exit(self, b):
         """Reap a dead process by identity under cond, preserving outstanding request leases."""
         if b.state != "ready" or not b.proc or b.proc.poll() is None:
@@ -333,13 +340,11 @@ class Router:
                 if b.state in ("failed", "quarantined"):
                     if req is not None and (b.state == "quarantined" or
                                             (b.failure_code == "backend_exited" and not self.ops.auto_restart)):
-                        raise ruby_ops.RequestError(503, b.failure_code or "backend_failed",
-                                                    "The model backend requires operator recovery.",
-                                                    "Check the saved launch and ask the operator to reload the model.")
+                        raise self._recovery_error(b, "The model backend requires operator recovery.",
+                                                   "Check the saved launch and ask the operator to reload the model.")
                     if b.proc or loading_own_model or (req is not None and time.monotonic() < b.retry_at):
-                        raise ruby_ops.RequestError(503, b.failure_code or "backend_failed",
-                                                    "The model backend failed or is waiting to recover.",
-                                                    "Wait for recovery or ask the operator to check the saved launch.")
+                        raise self._recovery_error(b, "The model backend failed or is waiting to recover.",
+                                                   "Wait for recovery or ask the operator to check the saved launch.")
                 if not eligible or b.state in ("loading", "stopping", "ready") or self.busy or b.inflight:
                     pass
                 elif not self.could_ever_fit(b):
@@ -439,11 +444,12 @@ class Router:
             if b.proc.poll() is not None:
                 err = "g9-server exited with code %s while loading:\n%s" % (b.proc.returncode, self._tail(b))
                 break
-            if time.monotonic() - t0 > self.load_timeout:
-                err = "not up after %.0f s:\n%s" % (self.load_timeout, self._tail(b))
+            remaining = self.load_timeout - (time.monotonic() - t0)
+            if remaining <= 0:
+                err = "not up after %.3g s:\n%s" % (self.load_timeout, self._tail(b))
                 break
             try:
-                with closing(http.client.HTTPConnection("127.0.0.1", b.port, timeout=5)) as c:
+                with closing(http.client.HTTPConnection("127.0.0.1", b.port, timeout=min(5, remaining))) as c:
                     c.request("GET", "/health")
                     r = c.getresponse()
                     r.read(65536)
@@ -451,7 +457,7 @@ class Router:
                         break
             except (OSError, http.client.HTTPException):
                 pass
-            time.sleep(0.5)
+            time.sleep(min(0.5, max(0, self.load_timeout - (time.monotonic() - t0))))
         n_ctx = None if err else self._server_ctx(b)
         if not err and b.proc.poll() is not None:
             err = "backend exited after its health check"
@@ -464,7 +470,8 @@ class Router:
             b.n_ctx = n_ctx
             if err:
                 b.error, b.failed_at = err, time.time()
-                self._record_failure(b, "backend_start_failed")
+                code = "backend_file_missing" if "no such file" in err.lower() else "backend_start_failed"
+                self._record_failure(b, code)
                 if b.proc and b.proc.poll() is None:
                     b.state = "quarantined"
                 else:
@@ -494,6 +501,8 @@ class Router:
             return None
 
     def _tail(self, b, n=15):
+        if not b.log_path:
+            return "(no log)"
         try:
             with open(b.log_path, "rb") as f:
                 f.seek(0, 2)
@@ -720,13 +729,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # ---------------------------------------------------------------------------------------------------- replies
 
-    def send_json(self, status, obj, *, no_store=False):
+    def send_json(self, status, obj, *, no_store=False, error_info=None):
         b = json.dumps(obj).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(b)))
         if self.reply_request_id:
             self.send_header("X-Ruby-Request-ID", self.reply_request_id)
+        if error_info:
+            self.send_header("X-Ruby-Error-Code", error_info[0])
+            self.send_header("X-Ruby-Remedy", error_info[1])
         if self.close_connection:
             self.send_header("Connection", "close")
         if no_store:
@@ -751,7 +763,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             detail["type"] = {400: "invalid_request_error", 401: "authentication_error", 404: "not_found_error",
                               413: "invalid_request_error", 429: "rate_limit_error",
                               501: "not_supported_error"}.get(error.status, "server_error")
-        self.send_json(error.status, {"error": detail})
+        self.send_json(error.status, {"error": detail}, error_info=(error.code, error.remedy))
 
     def load_error(self, error, request_id=None):
         if error.status == 507:
@@ -776,14 +788,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def reject_body(self, status, msg, typ="invalid_request_error"):
         # Unread bytes must never become another request on this connection.
         self.close_connection = True
-        if is_gemini(urllib.parse.urlsplit(self.path).path):
-            self.gemini_error(status, msg)
-        else:
-            code, remedy = {
-                401: ("unauthorized", "Supply a valid API key."),
-                413: ("body_too_large", "Reduce the request body or attachments."),
-            }.get(status, ("invalid_request", "Check the request body and HTTP framing."))
-            self.operational_error(ruby_ops.RequestError(status, code, msg, remedy))
+        code, remedy = {
+            401: ("unauthorized", "Supply a valid API key."),
+            413: ("body_too_large", "Reduce the request body or attachments."),
+        }.get(status, ("invalid_request", "Check the request body and HTTP framing."))
+        self.operational_error(ruby_ops.RequestError(status, code, msg, remedy))
         return False
 
     def accept_body(self):
@@ -885,7 +894,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if u.path in ("/", "/health"):
             return self.send_json(200, {"status": "ok", "models": {n: b.state for n, b in R.backends.items()}})
         if not self.authorized():
-            return self.error(401, "invalid API key", "authentication_error")
+            return self.operational_error(ruby_ops.RequestError(
+                401, "unauthorized", "Invalid API key.", "Supply a valid API key."))
         if u.path in ("/v1/models", "/models"):
             data = [dict({"id": n, "object": "model", "created": int(R.backends[n].loaded_at or time.time()),
                           "owned_by": "ruby", "ruby": R.backends[n].info()}, **R.backends[n].context(),
@@ -974,22 +984,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.operational_error(e)
             except LoadError as e:
                 return self.load_error(e)
-        want = "embed" if u.path in EMBED_PATHS else "rerank" if u.path in RERANK_PATHS else             "chat" if fim or u.path in CHAT_PATHS else None
+        if u.path in EMBED_PATHS:
+            want = "embed"
+        elif u.path in RERANK_PATHS:
+            want = "rerank"
+        else:
+            want = "chat" if fim or u.path in CHAT_PATHS else None
         if want in ("embed", "rerank") and not any(R.typ(x) == want for x in R.order):
-            return self.error(501, "%s are not enabled: no %s model is recorded (ruby pull %s, or ruby add NAME FILE --type %s)"
-                              % ("embeddings" if want == "embed" else "reranking", ruby.KIND[want],
-                                 "qwen3-embedding" if want == "embed" else "qwen3-reranker", want), "not_supported_error")
+            return self.operational_error(ruby_ops.RequestError(
+                501, "unsupported_model_type", "%s are not enabled: no %s model is recorded."
+                % ("Embeddings" if want == "embed" else "Reranking", ruby.KIND[want]),
+                "Register a compatible model with ruby add or ruby pull."))
         n = R.resolve(model) if model else R.of_type(want or "chat")
         if not n:
-            return self.error(404, "model %r is not served here; models: %s" % (model, ", ".join(R.order)), "not_found_error")
-        if want and R.typ(n) != want:
-            return self.error(400, "%s is %s model; %s needs %s model (%s)" % (
-                n, WANT[R.typ(n)], u.path, WANT[want], ", ".join(x for x in R.order if R.typ(x) == want) or "none recorded"))
-        strict = ruby_ops.strict_requested(j)
-        if self.headers.get("X-Ruby-Require-Strict") == "1":
             return self.operational_error(ruby_ops.RequestError(
-                501, "strict_unavailable", "The router cannot certify strict schema enforcement for this backend.",
-                "Use a deployment with verified enforcement, or explicitly accept best-effort behavior."))
+                404, "model_not_found", "The requested model is not served here.", "Choose an ID from /v1/models."))
+        if want and R.typ(n) != want:
+            return self.operational_error(ruby_ops.RequestError(
+                400, "unsupported_model_type", "The selected model is %s model. This endpoint needs %s model." % (WANT[R.typ(n)], WANT[want]),
+                "Choose a compatible model from /v1/models."))
+        strict = ruby_ops.strict_requested(j)
         if fim:
             self.path = "/v1/completions"
         self.proxy(n, body, native_fim=u.path == "/infill", strict=strict)
@@ -997,12 +1011,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # ---------------------------------------------------------------------------------------------------- proxy
 
     def proxy(self, name, body, *, native_fim=False, strict=False):
+        if self.command == "POST" and self.headers.get("X-Ruby-Require-Strict") == "1":
+            return self.operational_error(ruby_ops.RequestError(
+                501, "strict_unavailable", "The router cannot certify strict schema enforcement for this backend.",
+                "Use a deployment with verified enforcement, or explicitly accept best-effort behavior."))
         R = self.router
         req = None
         b = None
         sent = False
         up = None
-        upstream_socket = None
 
         def cancelled():
             with R.cond:
@@ -1012,7 +1029,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return ruby_ops.RequestError(409, "request_cancelled", "This request was cancelled.",
                                          "Send a new request if the result is still needed.")
 
-        def headers(response, length=None):
+        def headers(response, length=None, data=b""):
             nonlocal sent
             sent = True
             self.send_response(response.status, response.reason)
@@ -1022,6 +1039,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("X-Ruby-Request-ID", req.id)
             if strict:
                 self.send_header("X-Ruby-Strict-Mode", "backend-dependent")
+            if response.status >= 400:
+                code, remedy = ruby_ops.backend_error(response.status, data)
+                self.send_header("X-Ruby-Error-Code", code)
+                self.send_header("X-Ruby-Remedy", remedy)
             if length is None:
                 self.send_header("Transfer-Encoding", "chunked")
                 self.send_header("X-Accel-Buffering", "no")
@@ -1038,13 +1059,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if native_fim:
                 hdr = {k: v for k, v in hdr.items() if k.lower() != "accept-encoding"}
             up.connect()
-            # HTTPConnection can close its socket after reading Connection: close headers.
-            # Keep a dedicated handle to shutdown the same transport even during body reads.
-            upstream_socket = up.sock.dup()
+            # The response's socket file keeps this transport alive even when http.client
+            # detaches it for a backend that sends Connection: close.
             with R.cond:
                 if req.cancelled:
                     raise error_for_cancel()
-                req.upstream = upstream_socket
+                req.upstream = up.sock
             up.request(self.command, self.path, body=body if (body or self.command != "GET") else None, headers=hdr)
             with up.getresponse() as response:
                 if R.ops.collect_timings:
@@ -1068,7 +1088,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             raise error_for_cancel()
                         req.state = "responding"
                         req.timings = timings
-                    headers(response, len(data))
+                    headers(response, len(data), data)
                     self.wfile.write(data)
                     return
                 with R.cond:
@@ -1117,10 +1137,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             with R.cond:
                 if req is not None:
+                    req.state = "responding"
                     req.upstream = None
                     req.downstream = None
-            if upstream_socket is not None:
-                upstream_socket.close()
             if up is not None:
                 up.close()
             if req is not None:

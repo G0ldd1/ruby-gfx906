@@ -258,9 +258,34 @@ def strict_requested(obj):
     text = obj.get("text")
     schemas = [response_format.get("json_schema") if isinstance(response_format, dict) else None,
                text.get("format") if isinstance(text, dict) else None]
+    def required(schema):
+        return isinstance(schema, dict) and schema.get("strict") is True
+
+    if any(map(required, schemas)):
+        return True
     tools = obj.get("tools")
-    if isinstance(tools, list):
-        for tool in tools:
-            if isinstance(tool, dict):
-                schemas.extend((tool, tool.get("function")))
-    return any(isinstance(schema, dict) and schema.get("strict") is True for schema in schemas)
+    return isinstance(tools, list) and any(required(tool) or required(tool.get("function"))
+                                           for tool in tools if isinstance(tool, dict))
+
+
+def backend_error(status, data):
+    """Metadata for errors while retaining the upstream protocol's original body."""
+    code, remedy = {
+        400: ("invalid_request", "Check the request fields and model capabilities."),
+        401: ("unauthorized", "Check the backend authentication configuration."),
+        404: ("unsupported_endpoint", "Use an endpoint supported by the selected model."),
+        413: ("body_too_large", "Reduce the request body or attachments."),
+        429: ("model_busy", "Wait for capacity and retry."),
+        501: ("unsupported", "Choose a compatible model or request option."),
+        503: ("backend_unavailable", "Check model status before starting a new request."),
+    }.get(status, ("backend_failed", "Check model status and the request before trying again."))
+    if status == 400 and len(data) <= 65536:
+        try:
+            detail = json.loads(data).get("error", {})
+            if detail.get("code") == "context_length_exceeded":
+                return "context_too_large", "Shorten the prompt or choose a larger context."
+            if detail.get("code") == "unsupported_fim":
+                return "unsupported_fim", "Select a model that supports fill-in-the-middle."
+        except (ValueError, AttributeError, RecursionError):
+            pass
+    return code, remedy
