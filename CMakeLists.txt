@@ -284,6 +284,12 @@ if (G9_GLIMMER_TESTS)
     target_include_directories(test_glimmer_vision PRIVATE src/text)
     target_link_libraries(test_glimmer_vision PRIVATE OpenMP::OpenMP_CXX)
     set_target_properties(test_glimmer_vision PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    # The same test with g9core, for --gpu 0 and --gpu 0,1. It calls glimmer_vision_gpu_need_bytes (G9_VISION_GPU_TEST), a strong
+    # reference that takes glimmer.hip's object out of libg9core.a: the encoder's own, glimmer_vision_gpu_make, is weak and would stay null.
+    add_executable(test_glimmer_vision_gpu tests/test_glimmer_vision.cpp)
+    target_compile_definitions(test_glimmer_vision_gpu PRIVATE G9_VISION_GPU_TEST)
+    target_link_libraries(test_glimmer_vision_gpu PRIVATE g9text)
+    set_target_properties(test_glimmer_vision_gpu PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
     add_executable(test_glimmer_api tests/test_glimmer_api.cpp src/text/glimmer_chat.cpp)
     target_link_libraries(test_glimmer_api PRIVATE llama-common)
     target_include_directories(test_glimmer_api PRIVATE src/text tools ${LCPP}/vendor)

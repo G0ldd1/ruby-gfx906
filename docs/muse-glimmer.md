@@ -87,6 +87,28 @@ Pass these with `-e` in Docker.
 | `G9_GL_VCACHE_MB` | 1024 | System RAM, in MiB, for encoded images, so a repeated image isn't encoded again |
 | `G9_DFL_COMPACT` | 1 | Compact DFlash-2 body and head, packing only the drafted rows |
 
+### Image encoder on the GPU
+
+The image encoder runs on the CPU by default.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `G9_VISION_GPU` | 0 | `1` runs the image encoder on the first card. If the card has no room, the server says so and uses the CPU |
+| `G9_VISION_DUAL` | 0 | `1` shares larger images between the two cards of `G9_TSPLIT=a,b`. Needs `G9_VISION_GPU=1` |
+| `G9_VISION_RESIDENT` | Automatic | `1` keeps the encoder's weights in VRAM (3.9 GB), `0` streams them for every image |
+| `G9_VISION_SPARE_MB` | 1024 | VRAM, in MiB, to leave free when choosing whether to keep the weights in VRAM |
+| `G9_VISION_PROF` | 0 | `1` logs where each image's encoding time went. This slows encoding a little |
+
+With `G9_VISION_DUAL=1`, each card encodes about half of the image and the cards swap keys and values before every global attention layer. They copy directly between cards when both can reach each other's memory, and through system RAM otherwise or with `G9_RS_P2P=0`. Images under 1,024 patches (about 256 image tokens) stay on the first card. So does everything if the second card has no room; the startup log says which cards are in use.
+
+```bash
+-e G9_TSPLIT=0,1 -e G9_VISION_GPU=1 -e G9_VISION_DUAL=1
+```
+
+On two MI25 cards, an 896x896 image took 1.54 s instead of 2.81 s on one.
+
+The context fit doesn't reserve VRAM for the encoder. If it ends up on the CPU, or on one card, lower `CTX`.
+
 `--dflash-n-max N` in `ARGS` sets the most DFlash-2 drafts a cycle, from 1 to 15.
 
 ## Sharing a prompt prefix between slots
