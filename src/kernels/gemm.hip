@@ -1663,7 +1663,9 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         bool pf = pfon && (int64_t) nt * K < ((int64_t) 1 << 31);   // k_mmq_pf: 32-bit offsets, one matrix a 128-row tile
         for (int j = 0; j < g.n && pf; ++j)
             pf = q8.c0[j] % 128 == 0 && (uint64_t) q8.rg_bytes[j] * (uint64_t) ((g.w[j]->L.N + 63) / 64) < ((uint64_t) 1 << 32);
-        if (pf) k_mmq_pf<<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
+        static const bool pfasm = !(getenv("G9_PF_ASM") && !strcmp(getenv("G9_PF_ASM"), "0"));   // k_mmq_pf's hand-scheduled loop
+        if (pf && pfasm && K % 128 == 0) k_mmq_pf<true><<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
+        else if (pf) k_mmq_pf<false><<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
         else k_mmq<1, true, true><<<grk, 256, 0, st_>>>(nullptr, nullptr, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
     } else if (g.sp == 2) {
         if (ld) k_mmq<2, true><<<grk, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
