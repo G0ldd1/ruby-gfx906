@@ -38,10 +38,18 @@ if [ -n "${G9_SKIP_BUILD:-}" ] || bash scripts/build.sh $UNIT > "$OUT/A-build.lo
     if [ ! -x build/bin/$u ]; then res A.$u FAIL "not built"; continue; fi
     case $u in   # the programs that need a model file or its chat template
       g9-grammar-test|g9-q4bool-test) args="$Q4M" ;; g9-q4tools-test) args="$OUT/qwen4.jinja $Q4M" ;; g9-q4fuzz) args="$OUT/qwen4.jinja" ;; *) args="" ;; esac
-    timeout 600 bash scripts/run.sh build/bin/$u $args > "$OUT/A-$u.log" 2>&1 < /dev/null
+    G9_CPU_TEST=1 timeout 600 bash scripts/run.sh build/bin/$u $args > "$OUT/A-$u.log" 2>&1 < /dev/null
     rc=$?; [ $rc = 0 ] && res A.$u PASS "$(tail -1 "$OUT/A-$u.log" | cut -c1-100)" || res A.$u FAIL "exit $rc (A-$u.log)"
   done
 else res A.build FAIL "build failed (A-build.log)"; fi
+# Host-only fixtures run against this exact tree, without inference devices or outside services.
+for suite in kit_test plan224_test update224_test console224_test ops224_router_test api81_management_test; do
+  if timeout 120 python3 -IB "$T/$suite.py" > "$OUT/A-$suite.txt" 2>&1; then
+    res "A.$suite" PASS "$(grep '^Ran ' "$OUT/A-$suite.txt" | tail -1)"
+  else
+    res "A.$suite" FAIL "see A-$suite.txt"
+  fi
+done
 timeout 900 python3 -I "$T/harness_unit.py" > "$OUT/A-harness.txt" 2>&1   # Ruby-Harness against stub servers (no GPU)
 grep -qE "^(PASS|FAIL) " "$OUT/A-harness.txt" || res A.harness FAIL "no result (A-harness.txt)"
 while read -r st c detail; do res "$c" "$st" "$detail"; done < <(grep -E "^(PASS|FAIL) " "$OUT/A-harness.txt")
