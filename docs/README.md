@@ -10,6 +10,9 @@ New here? Start with the [quickstart](quickstart.md). If something doesn't work,
 | [Quickstart](quickstart.md) | Your first model with Docker or a native build, and the main settings |
 | [Models](models.md) | `ruby pull`, `list`, `add` and `serve`: download models and serve several from one address |
 | [The `ruby` commands](utilities.md) | `catalog`, `inspect`, `configure`, `doctor`, `client`, `bench`, `top`, `transcript`, `profile` |
+| [Web console](console.md) | Use the local dashboard, connect an editor, review an upgrade and get a redacted support report |
+| [Planning](plan224.md) | Check local files, compare profiles and estimate memory for one or two cards |
+| [Router controls](ops224.md) | Queue limits, cancellation, model switches and recovery |
 | [Two GPUs](multi-gpu.md) | Row, tensor and layer split, or a copy on each card |
 | [All settings](env.md) | Every environment variable worth knowing |
 | [Troubleshooting](troubleshooting.md) · [FAQ](faq.md) | Messages, causes and fixes |

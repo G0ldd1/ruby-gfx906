@@ -98,7 +98,7 @@ On Qwen and Inkling, with `response_format` `{"type": "json_schema", "json_schem
 grammar made from the schema by llama.cpp's `json_schema_to_grammar`. This is the same grammar engine the tool calls
 use. `json_object` allows any JSON object. Ollama's `format` (`"json"` or a schema) maps to the same thing.
 
-- Glimmer uses the prompt for `response_format` and `tool_choice: required` and does not enforce either with a grammar.
+- Glimmer uses the prompt for ordinary `response_format` and `tool_choice: required`. A JSON schema requesting `strict: true` now returns HTTP 400 before streaming on Glimmer because it cannot enforce the grammar. Supply a schema and a boolean strict flag for constrained JSON on supported backends. The same policy applies to `text.format` in the Responses API. The separate `G9_STRICT_TOOLS` setting controls tool arguments.
 - The JSON grammar starts after `</think>`. On Qwen3.5 4B, Ruby automatically reserves room for the JSON answer when thinking is on. Set `G9_THINK_ROOM=0` to disable the reserve.
 - The schema features are llama.cpp's: types, `properties`, `required`, `additionalProperties`, `enum`, `const`,
   `items`, `minItems` / `maxItems`, string `pattern` and `format` (subset), `anyOf` / `oneOf`, `$ref` within the schema.

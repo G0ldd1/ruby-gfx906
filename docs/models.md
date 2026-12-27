@@ -111,7 +111,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
   one slot fits, the model gets the whole card and its own fit check at start decides.
 - `GET /v1/models` lists every recorded model, with its state (`unloaded`, `loading`, `ready`, `failed`) and `slots`
   under `ruby`, and its context size as `n_ctx` (missing until the first load when Ruby chooses it). `GET /health` is the router's own health. `POST /ruby/load` and `POST /ruby/unload` with
-  `{"model": NAME}` load or unload by hand; `GET /ruby/status` shows the cards and what is planned on each.
+  `{"model": NAME}` load or unload by hand (see the [management credentials](model-management-api.md) when enabling administration or the web console). `GET /ruby/status` shows the cards and what is planned on each.
 - `--preload qwen4` loads a model at start; `--idle-unload 30` unloads a model idle for 30 minutes.
 - `-e API_KEY=...`: clients must send `Authorization: Bearer KEY` (or `x-api-key: KEY`). Since 2.2.2 the key is checked before the
   request body is read, and bodies over 100 MiB get HTTP 413.
