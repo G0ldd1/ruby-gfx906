@@ -1,0 +1,142 @@
+# mmq_sg_asm.py: the k loop of k_mmq_sg (Q8_0 v4 prompt GEMM, gfx906; lane = row, activations in SGPRs, no LDS) as one
+# inline asm block. Run: python3 mmq_sg_asm.py > mmq_sg_asm.inc
+#
+# A wave: the 64 rows of one v4 row group (lane = row) x 32 tokens; it walks k in 64-k superblocks (2 Q8_0 blocks).
+# Per output (row, token) the arithmetic is k_mmq_pf's: each 32-k block's dot is one exact int32 sum s of 8
+# v_dot4_i32_i8 (int32 adds are exact, so the order inside a block cannot change s), then v_cvt_f32_i32 s,
+# v_mul_f32 t = d * sa and v_fmac_f32 acc += t * s, blocks in k order. So every output is bit-identical to k_mmq_pf.
+#
+# Why: k_mmq_pf runs at the 190 W cap (~1400 MHz). Its dot4s read both operands from VGPRs, which come from LDS (8 rows
+# x 4 tokens a thread: 384 LDS bytes per 256 dot4 per lane). Here the activation operand is an SGPR (one value for the
+# wave) and there is no LDS at all; weights go straight from memory to VGPRs and each weight word serves 32 tokens.
+# The same instructions per output cost less energy, so the card holds ~1580 MHz at the same 190 W.
+#  - weights: per superblock 17 words a lane (4 x dwordx4 + the tail word, k_mmq_pf's loads), two register sets: the
+#    next superblock's words load while this one computes; realigned in place (8 v_alignbyte + 2 v_cvt_f32_f16);
+#  - activations: a token's 64 quant bytes of the superblock are one s_load_dwordx16, its 2 scales one s_load_dwordx2;
+#    two buffers of 2 tokens: the next pair loads while this pair computes. Scalar loads return out of order, so every
+#    wait is lgkmcnt(0), placed where only the next pair's loads are outstanding;
+#  - token offsets run in SGPRs and are clamped to the tile's last token (a partial tile loads that token again; its
+#    sums are not stored); past the last superblock nothing more is loaded (weights: the offset is clamped).
+#
+# Registers: weight sets A v12..v28 (+ block 0's scale v29), B v30..v46 (+ v47); words 0..7 = block 0's quants after the
+# realign, 8 = block 1's scale (f32), 9..16 = block 1's quants. s0 v48, s1 v49, t v50, v51; acc v52..v83 (token t = v52 + t).
+# y buffers: token u's quants (x16) at YQ[b][u], its scales (x2) at YD[b][u]: buffer 0 s36..s71, buffer 1 s0..s31 and
+# s72..s75. s32-s34 are left alone (the ABI's stack, frame and base pointers, which the compiler reserves).
+import sys
+
+TB, NP = 32, 16
+SETS = ((12, 29), (30, 47))
+T0, T1, T2, T3 = 48, 49, 50, 51
+YQ = ((36, 52), (0, 16))
+YD = ((68, 70), (72, 74))
+ACC = 52
+out = []
+
+
+def e(s):
+    out.append(s)
+
+
+def V(r):
+    return "v%d" % r
+
+
+def S(r):
+    return "s%d" % r
+
+
+def wload(r):
+    e("buffer_load_dwordx4 v[%d:%d], %%[wo], %%[rw], %%[sw] offen" % (r, r + 3))
+    e("buffer_load_dwordx4 v[%d:%d], %%[wo], %%[rw], %%[sw] offen offset:1024" % (r + 4, r + 7))
+    e("buffer_load_dwordx4 v[%d:%d], %%[wo], %%[rw], %%[sw] offen offset:2048" % (r + 8, r + 11))
+    e("buffer_load_dwordx4 v[%d:%d], %%[wo], %%[rw], %%[sw] offen offset:3072" % (r + 12, r + 15))
+    e("buffer_load_dword v%d, %%[wot], %%[rw], %%[sw] offen" % (r + 16))
+
+
+def yload(b):   # the next pair: tokens at the running offsets oq / od, clamped to the tile's last token
+    for u in range(2):
+        e("s_load_dwordx16 s[%d:%d], %%[yq], %%[oq]" % (YQ[b][u], YQ[b][u] + 15))
+        e("s_load_dwordx2 s[%d:%d], %%[yd], %%[od]" % (YD[b][u], YD[b][u] + 1))
+        e("s_add_u32 %[oq], %[oq], %[kq]")
+        e("s_min_u32 %[oq], %[oq], %[oqm]")
+        e("s_add_u32 %[od], %[od], %[kd]")
+        e("s_min_u32 %[od], %[od], %[odm]")
+
+
+def next_sb():   # the next superblock's y: k offsets and clamps + 64 / + 8 bytes, back to token 0
+    e("s_add_u32 %[koq], %[koq], 64")
+    e("s_add_u32 %[oqm], %[oqm], 64")
+    e("s_add_u32 %[kod], %[kod], 8")
+    e("s_add_u32 %[odm], %[odm], 8")
+    e("s_mov_b32 %[oq], %[koq]")
+    e("s_mov_b32 %[od], %[kod]")
+
+
+def token(rx, sx, b, u, t):
+    q, d = YQ[b][u], YD[b][u]
+    for i in range(8):
+        e("v_dot4_i32_i8 %s, %s, %s, %s" % (V(T0), V(rx + i), S(q + i), "0" if i == 0 else V(T0)))
+    for i in range(8):
+        e("v_dot4_i32_i8 %s, %s, %s, %s" % (V(T1), V(rx + 9 + i), S(q + 8 + i), "0" if i == 0 else V(T1)))
+    e("v_cvt_f32_i32 %s, %s" % (V(T0), V(T0)))
+    e("v_mul_f32 %s, %s, %s" % (V(T2), S(d), V(sx)))
+    e("v_fmac_f32 %s, %s, %s" % (V(ACC + t), V(T2), V(T0)))
+    e("v_cvt_f32_i32 %s, %s" % (V(T1), V(T1)))
+    e("v_mul_f32 %s, %s, %s" % (V(T3), S(d + 1), V(rx + 8)))
+    e("v_fmac_f32 %s, %s, %s" % (V(ACC + t), V(T3), V(T1)))
+
+
+def superblock(x, last_half):
+    rx, sx = SETS[x]
+    e("s_waitcnt vmcnt(0)")   # this set's words (loaded during the previous superblock)
+    e("v_cvt_f32_f16 %s, %s" % (V(sx), V(rx)))
+    for i in range(8):
+        e("v_alignbyte_b32 %s, %s, %s, 2" % (V(rx + i), V(rx + i + 1), V(rx + i)))
+    e("v_cvt_f32_f16_sdwa %s, %s dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_1" % (V(rx + 8), V(rx + 8)))
+    e("s_add_u32 %[sw], %[sw], 0x1100")
+    e("s_min_u32 %[sw], %[sw], %[swl]")
+    wload(SETS[1 - x][0])
+    # L2 prefetch: one dword of each tile token's 64-byte activation line of the next superblock (clamped to the
+    # token's k range), so its scalar loads find the line in L2, not in HBM. Waited with the weights; v9 is never read.
+    e("v_add3_u32 %s, %%[ptb], %%[koq], 64" % V(T2))
+    e("v_min_u32 %s, %s, %%[ptm]" % (V(T2), V(T2)))
+    e("global_load_dword v9, %s, %%[yq]" % V(T2))
+    for p in range(NP):
+        b = p % 2
+        e("s_waitcnt lgkmcnt(0)")
+        if p < NP - 1:
+            yload(1 - b)
+        else:
+            next_sb()
+            if last_half:   # the tile's last superblock: no next pair
+                e("s_cmp_eq_u32 %[cnt], 2")
+                e("s_cbranch_scc1 2f")
+            yload(1 - b)
+            if last_half:
+                e("2:")
+        for u in range(2):
+            token(rx, sx, b, u, 2 * p + u)
+
+
+e("s_waitcnt vmcnt(0) lgkmcnt(0)")   # nothing of the compiler's in flight into the registers below
+wload(SETS[0][0])
+e("s_mov_b32 %[oq], %[koq]")
+e("s_mov_b32 %[od], %[kod]")
+yload(0)
+e("1:")
+superblock(0, False)
+superblock(1, True)
+e("s_sub_u32 %[cnt], %[cnt], 2")
+e("s_cmp_lg_u32 %[cnt], 0")
+e("s_cbranch_scc1 1b")
+e("s_waitcnt vmcnt(0) lgkmcnt(0)")
+
+w = sys.stdout.write
+w("// generated by mmq_sg_asm.py: %d instructions\n" % len(out))
+w("#define G9_MMQ_SG_ASM(acc) \\\n  asm volatile( \\\n")
+for l in out:
+    w('    "%s\\n" \\\n' % l)
+accs = ", ".join('"+{v%d}"(acc[%d])' % (ACC + t, t) for t in range(TB))
+w('    : %s, \\\n      [sw] "+s"(sw), [cnt] "+s"(cnt), [koq] "+s"(koq), [kod] "+s"(kod), [oqm] "+s"(oqm), [odm] "+s"(odm), [oq] "=&s"(oq), [od] "=&s"(od) \\\n' % accs)
+w('    : [wo] "v"(wo), [wot] "v"(wot), [rw] "s"(rw), [swl] "s"(swl), [kq] "s"(kq), [kd] "s"(kd), [yq] "s"(yq), [yd] "s"(yd), [ptb] "v"(ptb), [ptm] "v"(ptm) \\\n')
+w('    : %s, \\\n      %s, "scc", "memory")\n' % (", ".join('"v%d"' % r for r in [9] + list(range(12, ACC))), ", ".join('"s%d"' % r for r in sorted({r + i for bq in YQ for r in bq for i in range(16)} | {r + i for bd in YD for r in bd for i in range(2)}))))
