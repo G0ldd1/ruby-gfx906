@@ -68,11 +68,18 @@ struct GlTsComm;
 struct GlPipe;
 struct GlPipeSum;
 
+enum class GlimmerKvMode { F16 = 0, F16_Q8 = 1, Q8_0 = 2 };
+GlimmerKvMode parse_glimmer_kv(const std::string & s);
+const char * glimmer_kv_name(GlimmerKvMode m);
+GlimmerKvMode glimmer_kv_of(int kv_type);    // the programs' --kv number: 0 f16, 1 q8_0, 3 f16-q8_0 (2, tq4, is Qwen's: refused)
+GlimmerKvMode glimmer_kv_env(int kv_type);   // the same, with G9_KV when it says f16: what the model runs with
+
 struct GlimmerOptions {
     int n_ctx = 4096;
     int prefill_chunk = 512;   // tokens a prefill chunk (GEMM); G9_PCHUNK overrides
     int n_slots = 1;           // sequences, each with a KV cache of n_ctx tokens (select)
     int n_batch = 0;           // columns a forward_multi at most (0: NMAX; up to BMAX. Past NMAX: wider logits / attention scratch)
+    GlimmerKvMode kv = GlimmerKvMode::F16;   // KV cache format: f16, f16-q8_0 or q8_0 (G9_KV when f16)
 };
 
 bool glimmer_is_mat(const TensorInfo & t);   // the tensors Glimmer uploads as matrices (Weights::load is_mat)
@@ -98,6 +105,7 @@ public:
     hipStream_t peer_stream() const;                  // rank 1's stream (null when not tensor-split)
     bool tsplit() const { return comm_ != nullptr; }
     int home_device() const { return dev_; }          // rank 0's card: the logits, taps and lm head live here
+    GlimmerKvMode kv_mode() const { return kv_; }
     Gemm * gemm_ptr() { return gemm_.get(); }         // rank 0's prefill GEMM (on stream()); a drafter on this card may share it
 
     // ---- sequences: the one every other call is about. Its KV, n_past() and swa_base() are swapped in (no copy, no
@@ -270,6 +278,9 @@ private:
     int sel_ = 0;
     void alloc_kv(std::vector<DevBuf> & kc, std::vector<DevBuf> & vc);
     std::vector<DevBuf> kc_, vc_;
+    GlimmerKvMode kv_ = GlimmerKvMode::F16;
+    bool k_q8_ = false, v_q8_ = false;
+    DevBuf kv_deq_k_, kv_deq_v_;              // a prefill tile of a q8_0 cache as fp16 [BK][HD]
     // forward_multi: a column's position / ring wrap / sequence (cols_, written by each pass) and every sequence's K and V
     // by layer (kvt_ [n_layer][n_slots], fixed: select swaps the buffers' owners, not their addresses)
     DevBuf cols_, kvt_;
@@ -278,6 +289,7 @@ private:
     std::vector<MultiSeg> mseg_;              // the last forward_multi's segments (commit_multi)
     int W_ = 0, sbase_ = 0, ring_ = 0;        // ring_: gl_row's wrap base for the running pass
     int64_t kvrow_ = 0;                       // halves a KV row (n_head_kv * head_dim)
+    size_t k_rb_ = 0, v_rb_ = 0;              // bytes a KV row (K and V may differ: f16-q8_0)
 
     // pass buffers, T_ rows
     int T_ = 0;

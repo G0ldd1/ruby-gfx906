@@ -124,7 +124,7 @@ bool Glimmer::pipe_init() {
         why = "prefill chunks on the fused fp16 path";
     size_t need[2] = {0, 0}, fr[2] = {0, 0};
     if (!why) {   // room: an allocation that fails ends the process (out_of_vram), so ask first
-        const size_t rowb = (size_t) kvrow_ * 4;   // K and V of a row
+        const size_t rowb = k_rb_ + v_rb_;   // K and V of a row
         for (int i = 0; i < 2; ++i) {
             const int lo = i == 0 ? 0 : H, hi = i == 0 ? H : L;
             const Glimmer & half = i == 0 ? r1 : *this;   // the rank whose half the card gets
@@ -156,7 +156,7 @@ bool Glimmer::pipe_init() {
         for (float *& p : P->park) G9_CK(hipMalloc((void **) &p, (size_t) T_ * E * 4));
         G9_CK(hipSetDevice(dev_));
         G9_CK(hipHostMalloc((void **) &P->hx, (size_t) 2 * T_ * E * 4, hipHostMallocDefault));
-        P->hkv_n = (size_t) T_ * kvrow_ * 4 * (size_t) std::max(H, L - H);   // a chunk's rows of a stage's layers
+        P->hkv_n = (size_t) T_ * (k_rb_ + v_rb_) * (size_t) std::max(H, L - H);   // a chunk's rows of a stage's layers
         for (char *& p : P->hkv) G9_CK(hipHostMalloc((void **) &p, P->hkv_n, hipHostMallocDefault));
         GlimmerOptions so = o_;
         so.n_slots = 1; so.n_batch = 0;
@@ -214,7 +214,6 @@ void Glimmer::pipe_layers(GlPipeSum * sum, int lo, int hi, int nt, int p0, int r
 
 // the cache rows a chunk wrote in layers [lo, hi): from this object to the host (out), or from the host into `to`'s
 void Glimmer::pipe_rows(Glimmer & to, int lo, int hi, int p0, int nt, int ring, char * host, bool out) {
-    const size_t rb = (size_t) kvrow_ * 2;
     size_t o = 0;
     for (int il = lo; il < hi; ++il) {
         int row[2] = {p0, 0}, n[2] = {nt, 0};
@@ -224,8 +223,8 @@ void Glimmer::pipe_rows(Glimmer & to, int lo, int hi, int p0, int nt, int ring, 
         }
         for (int s = 0; s < 2; ++s) {
             if (n[s] <= 0) continue;
-            const size_t b = (size_t) n[s] * rb, at = (size_t) row[s] * rb;
             for (int kv = 0; kv < 2; ++kv) {
+                const size_t rb = kv ? v_rb_ : k_rb_, b = (size_t) n[s] * rb, at = (size_t) row[s] * rb;
                 const DevBuf & src = kv ? vc_[il] : kc_[il], & dst = kv ? to.vc_[il] : to.kc_[il];
                 if (out) G9_CK(hipMemcpyAsync(host + o, (const char *) src.p + at, b, hipMemcpyDeviceToHost, st_));
                 else     G9_CK(hipMemcpyAsync((char *) dst.p + at, host + o, b, hipMemcpyHostToDevice, to.st_));
@@ -237,14 +236,14 @@ void Glimmer::pipe_rows(Glimmer & to, int lo, int hi, int p0, int nt, int ring, 
 
 // rows [row, row + n) of layer il's K and V into `to`'s (the other card), through the host
 void Glimmer::pipe_move(Glimmer & to, int il, int row, int n, char * host, size_t host_n) {
-    const size_t rb = (size_t) kvrow_ * 2, step = std::max<size_t>(1, host_n / 2 / rb);
+    const size_t step = std::max<size_t>(1, host_n / (k_rb_ + v_rb_));
     for (size_t r = 0; r < (size_t) n; r += step) {
-        const size_t m = std::min(step, (size_t) n - r), b = m * rb, at = ((size_t) row + r) * rb;
+        const size_t m = std::min(step, (size_t) n - r), b = m * k_rb_, bv = m * v_rb_, at = ((size_t) row + r) * k_rb_, av = ((size_t) row + r) * v_rb_;
         G9_CK(hipMemcpyAsync(host, (const char *) kc_[il].p + at, b, hipMemcpyDeviceToHost, st_));
-        G9_CK(hipMemcpyAsync(host + b, (const char *) vc_[il].p + at, b, hipMemcpyDeviceToHost, st_));
+        G9_CK(hipMemcpyAsync(host + b, (const char *) vc_[il].p + av, bv, hipMemcpyDeviceToHost, st_));
         G9_CK(hipStreamSynchronize(st_));
         G9_CK(hipMemcpyAsync((char *) to.kc_[il].p + at, host, b, hipMemcpyHostToDevice, to.st_));
-        G9_CK(hipMemcpyAsync((char *) to.vc_[il].p + at, host + b, b, hipMemcpyHostToDevice, to.st_));
+        G9_CK(hipMemcpyAsync((char *) to.vc_[il].p + av, host + b, bv, hipMemcpyHostToDevice, to.st_));
         G9_CK(hipStreamSynchronize(to.st_));
     }
 }
