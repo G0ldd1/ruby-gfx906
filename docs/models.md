@@ -22,6 +22,8 @@ From a clone of this repo, `python3 scripts/ruby.py` does the same with `~/model
 
 - **[Flint 40B](../models/flint/README.md)** runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
 - **[Clef-2](../models/clef-2/README.md)** scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
+- **Cascade-3** (`nemotron_h_moe` in the GGUF) is a text-only MoE and Mamba-2 hybrid. Serve it from a local GGUF; its forward pass is [`src/models/nemotron-cascade3/`](../src/models/nemotron-cascade3/). It has no pull alias.
+- **NemoChonk** (`nemochonk` in the GGUF) is a text-only MoE with an optional depth-1 MTP head through `--mtp-file`. Serve it from a local GGUF; its forward pass is [`src/models/nemochonk/`](../src/models/nemochonk/). It has no pull alias.
 
 Use the linked commands with local GGUFs. These ports do not have pull aliases.
 

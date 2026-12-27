@@ -151,7 +151,7 @@ int main(int argc, char ** argv) {
             // a matrix the engine uploads (not the host-side embeddings): decode and prefill kernels (model.h)
             if (note.empty() && engine_mat(mc, t) && t.name != "per_layer_token_embd.weight" &&
                 t.name != "token_embd.weight") {
-                note = matrix_kernel_gap(t);
+                note = matrix_kernel_gap(t, qwen ? qwen35_prefill_route : nullptr);   // what this engine would actually refuse
                 if (!note.empty()) gap += t.nbytes;
             }
             if (tens || !note.empty())

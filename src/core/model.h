@@ -46,10 +46,14 @@ private:
 V4Layout weight_layout(const TensorInfo & t);
 
 // "" when the engine has a decode and a prefill kernel for matrix t as Weights::load uploads it, else why not. Experts
-// (n_mat > 1): a quantised v4 type (grouped decode, MoE prefill items); a dense matrix multiplied in prefill: a type the
-// prefill GEMM dequantises (gemm.h dq_supported). output.weight / token_embd.weight (decode-only matvecs) and the raw
-// GDN alpha / beta rows are not prefill matrices.
-std::string matrix_kernel_gap(const TensorInfo & t);
+// (n_mat > 1): a quantised v4 type (grouped decode, MoE prefill items); a dense matrix multiplied in prefill: a type on
+// the caller's prefill route. output.weight / token_embd.weight (decode-only matvecs) and the raw GDN alpha / beta rows
+// are not prefill matrices, and stay exempt whatever prefill_ok says.
+// prefill_ok is a ROUTE table, not the dequantiser's capability. gemm.h dq_supported answers what can be built; an
+// engine whose wide-batch route for a newly capable type has not been measured passes its own table (qwen35.h
+// qwen35_prefill_route) and keeps the refusal it has today. nullptr means dq_supported. Only the last line below
+// consults it; every branch above answers the same question either way.
+std::string matrix_kernel_gap(const TensorInfo & t, bool (*prefill_ok)(ggml_type) = nullptr);
 
 // one embedding row on the host, from the mmapped GGUF (ggml's dequantiser)
 void embed_row(const GGUFFile & f, const TensorInfo & emb, int64_t token, float * out);

@@ -132,7 +132,10 @@ cache with `G9_KV_HOST=1`.
 - Fix: run `g9-info MODEL.gguf`. It lists every matrix without a supported layout and ends with
   `matrices without a v4 layout: N GB`; anything above 0 means the file won't load. The next line,
   `matrices without a decode or prefill kernel: N GB`, counts matrices that would load but have no kernel for prompts
-  (a dense Q2_0 or MXFP4 matrix, say); Ruby stops the load on them with the tensor's name. Use another quant of the same
+  (a dense MXFP4 matrix has no dequantiser at all; a dense Q2_0 matrix has a dequantiser, but Qwen has not been
+  measured routing it there and keeps refusing it). The count follows the engine's own route table, so one matrix can
+  count for one engine and not another; Ruby stops the load on the ones that count for that engine, with the tensor's
+  name. Use another quant of the same
   model. The files listed in [models/README.md](../models/README.md) are the tested ones.
 
 **`config: ...`, `gguf: missing key ...`, `gguf: missing tensor ...` or `weights: missing matrix ...`**

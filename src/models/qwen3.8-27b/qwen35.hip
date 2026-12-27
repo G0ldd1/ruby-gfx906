@@ -185,7 +185,7 @@ __global__ void k_gdn_gates(const float * __restrict__ alpha, const float * __re
 
 // ggml_gated_delta_net, one token, ggml-cuda's decode layout and formula (gated_delta_net_cuda, !KDA):
 // state M[h][col][i] (= S[i][col]); 16 lanes own one column, 8 values each; 4 columns per wave, 4 waves per block.
-//   kv = M[col]·k; delta = (v[col] - exp(g) kv) beta; M[col] = exp(g) M[col] + k delta; out[col] = (M[col]·q) scale
+//   kv = M[col]Â·k; delta = (v[col] - exp(g) kv) beta; M[col] = exp(g) M[col] + k delta; out[col] = (M[col]Â·q) scale
 template <int SV>
 __global__ void __launch_bounds__(256) k_gdn_step(float * __restrict__ S, const float * __restrict__ qc, const float * __restrict__ kc,
                                                   const float * __restrict__ vc, const float * __restrict__ g, const float * __restrict__ beta,
@@ -2331,6 +2331,8 @@ __global__ void k_moe_out(const float * __restrict__ dn, int K, int n, const flo
 
 // The tensors uploaded as matrices. qwen4exp: ple_conv1d (F16 taps), the [n_embd, hc] norm gammas and the router (raw
 // fp32 rows for k_router_f32) are arrays too.
+bool qwen35_prefill_route(ggml_type t) { return dq_supported(t) && t != GGML_TYPE_Q2_0; }
+
 bool qwen35_is_mat(const TensorInfo & t, bool qwen4) {
     if (qwen4 && t.name.find("ffn_gate_inp.weight") != std::string::npos) return false;
     return t.n_dims >= 2 && t.name.find("ssm_conv1d") == std::string::npos && t.name.find("ple_conv1d") == std::string::npos &&
@@ -2636,7 +2638,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         if (!load_checks() || o.share) return;
         for (auto & t : g.tensors()) {
             if (!is_mat(t) || !used(t)) continue;
-            const std::string why = matrix_kernel_gap(t);
+            const std::string why = matrix_kernel_gap(t, qwen35_prefill_route);
             if (!why.empty()) throw std::runtime_error("qwen35: " + t.name + " (" + ggml_type_name(t.type) + ", " + g.path() + "): " + why +
                                                        " in this version (G9_LOAD_CHECK=0 loads it anyway)");
         }
@@ -3130,7 +3132,7 @@ void Qwen35::mvm(std::initializer_list<std::pair<std::string, float *>> mo, cons
         if (n == 4) break;
         W[n] = &M(p.first); out[n] = p.second;
         if (W[n]->L.K != K) throw std::runtime_error("qwen35: " + p.first + " K mismatch");
-        ok = ok && dq_supported(W[n]->L.type) && K % 32 == 0;
+        ok = ok && qwen35_prefill_route(W[n]->L.type) && K % 32 == 0;
         ++n;
     }
     if (!ok) { for (auto & p : mo) mv(p.first, x, K, p.second, nt); return; }
@@ -3142,7 +3144,7 @@ void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * ou
     if (ts_rank_ == 1 && (name == "output.weight" || name == "token_embd.weight")) return;
     const DevMat & W = M(name);
     if (W.L.K != K) throw std::runtime_error("qwen35: " + name + " K mismatch");
-    if (nt > mv_cols_ && (!gemm_ || !dq_supported(W.L.type) || W.L.K % 32)) {   // no dequant for this type: matvecs, NMAX columns a launch
+    if (nt > mv_cols_ && (!gemm_ || !qwen35_prefill_route(W.L.type) || W.L.K % 32)) {   // no dequant for this type: matvecs, NMAX columns a launch
         for (int r = 0; r < nt; r += NMAX) mv(name, x + (size_t) r * K, K, out + (size_t) r * W.L.N, std::min(NMAX, nt - r));
         return;
     }

@@ -48,11 +48,18 @@ public:
     std::function<void(const void * src, void * dst, int w, int n)> xjoin;   // n rows of w ints -> this half's places in n rows of 2 w
     int xj_kd = 0;
     static bool int8_path(const DevMat & W);
+    // Opt into the measured fused routes. The fixture can force a supported
+    // candidate to measure crossovers, including routes with no speedup.
+    void set_skinny(bool on, bool force = false) { skinny_ = on; skinny_force_ = on && force; }
     void set_stream(hipStream_t s);   // the old one must be idle
     // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over an f16 KV cache (key row stride
     // n_head_kv * hd halves): ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
+    // win 0 (the default, and every caller except the Muse sliding blocks): plain causal, exactly as every accepted
+    // route ran. win > 0: a query at position q additionally drops keys before q - win + 1, the published sliding
+    // rule (a window of W keeps W keys including the query's own). A query inside its first window has boundary 0:
+    // the same keys, in the same order, summed the same way - bit-identical, not merely equal.
     void attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
-              int n_head, int n_head_kv, int hd, float scale);
+              int n_head, int n_head_kv, int hd, float scale, int win = 0);
     double dq_ms = 0, mm_ms = 0;   // G9_GEMM_PROF=1: per-phase times (synchronising; turns the overlap off)
 private:
     struct Grp {
@@ -76,6 +83,9 @@ private:
     DevBuf part_;                  // int8 path: split-K partials [ks][T][N] (k_mmq)
     DevBuf qx_;                    // int8 path: activations (int8, scales, 16-sums)     // attention: q fp16, scores fp32, probabilities fp16, output fp32
     DevBuf qh_;                    // xjoin: this card's half of qx_
+    bool skinny_force_ = false;
+    unsigned long long skinny_dispatches_ = 0;
+    bool skinny_ = false;          // gfx906 fused float GEMV/GEMM, G9_GEMM_SKINNY=1
     DevBuf slot_[2];               // fp16 weights: prefetched (slot i & 1 for matmul i), or dequantised in place (slot 0)
     Grp slot_mat_[2];
     int slot_pos_[2] = {-1, -1};
