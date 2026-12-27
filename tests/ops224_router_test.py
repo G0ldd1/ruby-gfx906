@@ -412,6 +412,68 @@ class RouterOps(unittest.TestCase):
         self.assertEqual(result[0]["outcome"], "switched")
         self.assertEqual(self.snapshot()["models"]["side"]["state"], "ready")
 
+    def test_shutdown_reaps_a_child_published_by_an_outstanding_loader(self):
+        spawning = threading.Event()
+        publish = threading.Event()
+        stopped = threading.Event()
+        child = Process()
+
+        def delayed_spawn(backend):
+            spawning.set()
+            if not publish.wait(4):
+                raise OSError("fixture spawn barrier timed out")
+            backend.proc = child
+
+        def stop_router():
+            self.router.shutdown()
+            stopped.set()
+
+        with patch.object(self.router, "_spawn", side_effect=delayed_spawn) as spawn:
+            pending = self.connection("/v1/chat/completions", {"model": "old"})
+            self.assertTrue(spawning.wait(3))
+            thread = threading.Thread(target=stop_router, daemon=True)
+            thread.start()
+            try:
+                self.wait(lambda: getattr(self.router, "stopping", False) or stopped.is_set())
+                self.assertFalse(stopped.is_set())
+                status, _, data = self.chat("side")
+                self.assertEqual(status, 503)
+                self.assertEqual(json.loads(data)["error"]["ruby_code"], "router_stopping")
+                self.assertEqual(self.router.load_available(self.router.backends["new"]), (503, None))
+                self.assertEqual(spawn.call_count, 1)
+            finally:
+                publish.set()
+                thread.join(3)
+            self.assertTrue(stopped.is_set())
+            self.assertEqual(child.poll(), 0)
+            self.assertIsNone(self.router.backends["old"].proc)
+            self.assertFalse(self.router.busy)
+            with pending.getresponse() as response:
+                self.assertEqual(response.status, 503)
+
+    def test_shutdown_wakes_a_switch_drain_without_launching_the_target(self):
+        pending = self.connection("/v1/chat/completions", {"model": "old", "prompt": "hold"})
+        self.assertTrue(self.entered.wait(3))
+        self.router.ops.switch_timeout = 30
+        source = self.router.backends["old"].proc
+        result = []
+        transition = threading.Thread(target=lambda: result.append(self.switch("old", "new")), daemon=True)
+        transition.start()
+        self.wait(lambda: self.snapshot()["transition"] == ["old", "new"])
+        shutdown = threading.Thread(target=self.router.shutdown, daemon=True)
+        shutdown.start()
+        try:
+            shutdown.join(2)
+            self.assertFalse(shutdown.is_alive())
+            transition.join(2)
+            self.assertEqual(result[0]["code"], "router_stopping")
+            self.assertEqual(self.launches, ["old"])
+            self.assertEqual(source.poll(), 0)
+            self.assertEqual(self.router.reserved(), [0])
+        finally:
+            self.resume.set()
+            pending.close()
+
     def test_duration_allowlist_and_explicit_strict_contract(self):
         status, headers, _ = self.chat("old")
         self.assertEqual(status, 200)

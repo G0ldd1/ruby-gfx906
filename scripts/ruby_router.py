@@ -112,6 +112,8 @@ class Router:
         self.mdir, self.cards, self.server_bin, self.log_dir = mdir, cards, server_bin, log_dir
         self.idle_unload_s = idle_unload_s
         self.cond = threading.Condition()
+        self.stopping = False
+        self.shutdown_lock = threading.Lock()
         self.busy = False                 # a load or unload is under way (one at a time)
         self.backends = {}
         self.alias = {}
@@ -273,6 +275,8 @@ class Router:
 
     def _admission_result(self, b):
         """Immediate result if admission cannot or need not start. Caller holds cond."""
+        if self.stopping:
+            return 503, None
         self._check_exit(b)
         info = ruby_models_api.record(self, b)
         if self.ops.blocked(b.name):
@@ -320,6 +324,9 @@ class Router:
         while True:
             act = None
             with self.cond:
+                if self.stopping:
+                    raise ruby_ops.RequestError(503, "router_stopping", "The Ruby router is stopping.",
+                                                "Reconnect after the router has restarted.")
                 if req is not None and req.cancelled:
                     raise ruby_ops.RequestError(409, "request_cancelled", "This request was cancelled.",
                                                 "Send a new request if the result is still needed.")
@@ -394,7 +401,15 @@ class Router:
                 else:
                     if self.ops.queue_enabled:
                         deadline += self.load_timeout
-                    threading.Thread(target=self._start, args=(b,), daemon=True).start()
+                    try:
+                        threading.Thread(target=self._start, args=(b,), daemon=True).start()
+                    except RuntimeError:
+                        with self.cond:
+                            b.state, b.cards, b.need = "unloaded", [], 0.0
+                            self.busy = False
+                            self.cond.notify_all()
+                        raise ruby_ops.RequestError(503, "backend_start_failed", "Could not start the backend loader.",
+                                                    "Retry or ask the operator to check the router.") from None
 
     def release(self, b):
         with self.cond:
@@ -434,6 +449,24 @@ class Router:
                                       start_new_session=True)
 
     def _start(self, b, *, release_busy=True):
+        try:
+            self._start_reserved(b)
+        finally:
+            with self.cond:
+                if not self.stopping and b.state == "loading":
+                    self._record_failure(b, "backend_start_failed")
+                    if b.proc:
+                        b.state = "quarantined"
+                    else:
+                        b.cards, b.need = [], 0.0
+                if release_busy:
+                    self.busy = False
+                self.cond.notify_all()
+
+    def _start_reserved(self, b):
+        with self.cond:
+            if self.stopping:
+                return
         t0 = time.monotonic()
         err = None
         try:
@@ -441,6 +474,9 @@ class Router:
         except (OSError, ValueError, TypeError, KeyError, IndexError) as ex:
             err = "could not start %s: %s" % (self.server_bin, ex)
         while err is None:
+            with self.cond:
+                if self.stopping:
+                    return
             if b.proc.poll() is not None:
                 err = "g9-server exited with code %s while loading:\n%s" % (b.proc.returncode, self._tail(b))
                 break
@@ -457,7 +493,12 @@ class Router:
                         break
             except (OSError, http.client.HTTPException):
                 pass
-            time.sleep(min(0.5, max(0, self.load_timeout - (time.monotonic() - t0))))
+            with self.cond:
+                self.cond.wait_for(lambda: self.stopping,
+                                   timeout=min(0.5, max(0, self.load_timeout - (time.monotonic() - t0))))
+        with self.cond:
+            if self.stopping:
+                return
         n_ctx = None if err else self._server_ctx(b)
         if not err and b.proc.poll() is not None:
             err = "backend exited after its health check"
@@ -467,6 +508,8 @@ class Router:
             except (OSError, subprocess.SubprocessError):
                 log("%s: could not stop failed backend; retaining its reservation" % b.name)
         with self.cond:
+            if self.stopping:
+                return
             b.n_ctx = n_ctx
             if err:
                 b.error, b.failed_at = err, time.time()
@@ -481,9 +524,6 @@ class Router:
                 b.state, b.loaded_at, b.last_used = "ready", time.time(), time.time()
                 b.failure_code = None
                 log("%s ready in %.0f s (port %d)" % (b.name, time.monotonic() - t0, b.port))
-            if release_busy:
-                self.busy = False
-            self.cond.notify_all()
 
     def _server_ctx(self, b):
         """the context the started server really has (it lowers one that doesn't fit), or None if it doesn't say"""
@@ -545,10 +585,12 @@ class Router:
         with self.cond:
             if self.ops.blocked(name):
                 raise LoadError("%s is switching" % name, 409)
-            while b.state == "loading" or self.busy or b.inflight:
+            while not self.stopping and (b.state == "loading" or self.busy or b.inflight):
                 if time.time() > deadline:
                     raise LoadError("%s is busy" % name, 409)
                 self.cond.wait(1.0)
+            if self.stopping:
+                raise LoadError("The Ruby router is stopping.", 503)
             if b.state != "ready" and not b.proc:
                 if b.state in ("failed", "quarantined"):
                     b.state, b.failure_code, b.recovery_failures = "unloaded", None, 0
@@ -574,6 +616,8 @@ class Router:
         """Select a saved chat launch. A replacement may only evict the explicitly selected source."""
         ops = self.ops
         with self.cond:
+            if self.stopping:
+                raise ValueError("the router is stopping")
             if model == target or model not in self.backends or target not in self.backends:
                 raise ValueError("switch requires two distinct registered models")
             if any(self.typ(name) != "chat" for name in (model, target)):
@@ -617,11 +661,13 @@ class Router:
             if replace:
                 with self.cond:
                     deadline = time.monotonic() + ops.switch_timeout
-                    while source.inflight:
+                    while source.inflight and not self.stopping:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             return result("blocked", mode=mode, code="drain_timeout")
                         self.cond.wait(remaining)
+                    if self.stopping:
+                        return result("blocked", mode=mode, code="router_stopping")
                     if self._check_exit(source) or source.state != "ready":
                         return result("failed", mode=mode, code="source_exited")
                     previous = (list(source.cards), source.need)
@@ -634,10 +680,14 @@ class Router:
                         self._check_exit(source)
                         return result("failed", mode=mode, code="source_stop_failed")
             with self.cond:
+                if self.stopping:
+                    return result("blocked", mode=mode, code="router_stopping")
                 dest.recovery_failures = 0
                 self._reserve_load(dest, placement)
             self._start(dest, release_busy=False)
             with self.cond:
+                if self.stopping:
+                    return result("blocked", mode=mode, code="router_stopping")
                 self._check_exit(dest)
                 if dest.state == "ready":
                     return select(mode)
@@ -651,6 +701,8 @@ class Router:
                 self._reserve_load(source, previous)
             self._start(source, release_busy=False)
             with self.cond:
+                if self.stopping:
+                    return result("blocked", mode=mode, code="router_stopping")
                 self._check_exit(source)
                 recovered = source.state == "ready"
                 return result("restored" if recovered else "rollback_failed", mode=mode,
@@ -666,6 +718,8 @@ class Router:
             time.sleep(10)
             todo = []
             with self.cond:
+                if self.stopping:
+                    return
                 for b in self.backends.values():
                     if self._check_exit(b):
                         continue
@@ -680,9 +734,22 @@ class Router:
                     pass
 
     def shutdown(self):
-        for b in self.backends.values():
-            if b.proc:
-                self._kill(b)
+        with self.shutdown_lock:
+            with self.cond:
+                self.stopping = True
+                self.cond.notify_all()
+                # A lifecycle operation owns this reservation before spawning, even
+                # if its worker has yet to run. Reap only after it can no longer publish.
+                self.cond.wait_for(lambda: not self.busy)
+            for b in self.backends.values():
+                if b.proc:
+                    try:
+                        self._kill(b)
+                    except (OSError, subprocess.SubprocessError):
+                        log("%s: could not reap backend during shutdown" % b.name)
+                        continue
+                with self.cond:
+                    b.state, b.proc, b.cards, b.need = "unloaded", None, [], 0.0
 
     def ollama_tag(self, n):
         """an Ollama /api/tags entry for a recorded model, from the registry (no backend needed)."""
