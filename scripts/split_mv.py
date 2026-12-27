@@ -510,7 +510,8 @@ UNITS += [
     ('fast_small', 'fast', 'Q8_0, NVFP4, IQ4_NL',
      fast('Q8_0') + ['G9_INST_%s(GGML_TYPE_Q8_0, %s)' % x for n in (5, 6) for x in (('FAST', n), ('FASTN', '%d, 0' % n))] +
      ['G9_INST_GATE8(GGML_TYPE_Q8_0)'] + fast('NVFP4') + ['G9_INST_GATE8(GGML_TYPE_NVFP4)'] + fast('IQ4_NL')),
-    ('mmq_small', 'mmq', 'NVFP4, Q8_0, IQ4_XS', ['G9_INST_MMQ(GGML_TYPE_NVFP4)', 'G9_INST_MMQ(GGML_TYPE_Q8_0)', 'G9_INST_MMQK(GGML_TYPE_IQ4_XS, false)']),
+    ('mmq_small', 'mmq', 'NVFP4, Q8_0, IQ4_XS, Q2_K, Q3_K', ['G9_INST_MMQ(GGML_TYPE_NVFP4)', 'G9_INST_MMQ(GGML_TYPE_Q8_0)', 'G9_INST_MMQK(GGML_TYPE_IQ4_XS, false)',
+        'G9_INST_MMQK(GGML_TYPE_Q2_K, false)', 'G9_INST_MMQK(GGML_TYPE_Q3_K, false)']),
     ('mmq_iq3', 'mmq', 'IQ3_XXS, IQ3_S', ['G9_INST_MMQK(GGML_TYPE_IQ3_XXS, false)', 'G9_INST_MMQK(GGML_TYPE_IQ3_S, false)']),
     ('mmq_q4_k', 'mmq', 'Q4_K, plain and G9_R11_PACK', ['G9_INST_MMQK(GGML_TYPE_Q4_K, false)', 'G9_INST_MMQK(GGML_TYPE_Q4_K, true)']),
     ('mmq_q5_k', 'mmq', 'Q5_K, plain and G9_R11_PACK', ['G9_INST_MMQK(GGML_TYPE_Q5_K, false)', 'G9_INST_MMQK(GGML_TYPE_Q5_K, true)']),
