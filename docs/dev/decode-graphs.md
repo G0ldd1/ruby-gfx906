@@ -10,7 +10,7 @@ step. The driver then dispatches the kernels back to back.
 - **`DStep` / `DStepBuf`** is a small device struct that holds every per-token value the step reads.
 - **`G9_GRAPH=0`** turns graphs off for every engine (A/B and debugging).
 
-Inkling 2 Mini is the first user and the reference port (`src/models/inkling-2-mini/inkling.hip`, `launch_decode`).
+Inkling 2 Mini is the first user and the reference port (`src/models/inkling-2-mini/inkling.hip`, `launch_decode`). Muse Glimmer (`G9_GL_GRAPH`, on by default) uses `DGraphs` as well.
 
 ## What it buys, measured on gfx906 (MI50, ROCm 7)
 

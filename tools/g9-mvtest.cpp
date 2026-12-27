@@ -7,6 +7,7 @@
 #include "config.h"
 #include "qwen35.h"
 #include "inkling.h"
+#include "glimmer.h"
 #include "repack.h"
 #include "mv.h"
 #include "device.h"
@@ -36,7 +37,7 @@ int main(int argc, char ** argv) {
     GGUFFile f;
     f.open(argv[1]);
     const ModelConfig mc = load_config(f);
-    const bool qwen = mc.arch == Arch::QWEN35;
+    const bool qwen = mc.arch == Arch::QWEN35, glim = mc.arch == Arch::GLIMMER;
     printf("%s (nt %d)\n%-40s %-8s %14s %10s %10s %8s %8s\n", f.path().c_str(), NT, "tensor", "type", "shape", "nmse_q8", "nmse_fp", "us", "GB/s");
     std::set<std::string> seen;
     std::mt19937 rng(1234);
@@ -47,7 +48,7 @@ int main(int argc, char ** argv) {
     int bad = 0, n = 0;
     for (auto & t : f.tensors()) {
         if (t.n_dims < 2 || !v4_supported(t.type)) continue;
-        if (!(qwen ? qwen35_is_mat(t, mc.qwen.qwen4) : inkling_is_mat(t))) continue;
+        if (!(qwen ? qwen35_is_mat(t, mc.qwen.qwen4) : glim ? glimmer_is_mat(t) : inkling_is_mat(t))) continue;
         if (t.name.find("conv1d") != std::string::npos || t.name.find("_conv.") != std::string::npos) continue;   // not matmul weights
         if (!match.empty() && t.name.find(match) == std::string::npos) continue;
         const std::string key = std::string(type_name(t.type)) + std::to_string(t.ne[0]) + "x" + std::to_string(t.ne[1]);

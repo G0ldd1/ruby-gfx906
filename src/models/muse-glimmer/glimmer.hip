@@ -56,6 +56,21 @@ __device__ __forceinline__ void gl_q8_store(float v, int64_t i, gl_q8_1 * __rest
     if (i % 32 == 0) bq->ds = make_half2(d, d * sum);
 }
 
+// Graph-safe input ingestion: reads nt*E floats and GlStepMeta from mapped coherent pinned memory into device buffers
+__global__ void __launch_bounds__(256) k_gl_take_in(const float * __restrict__ pind, float * __restrict__ t, int64_t n,
+                                                    const GlStepMeta * __restrict__ hmeta, GlStepMeta * __restrict__ dmeta) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i < n) t[i] = pind[i];
+    if (i == 0 && hmeta && dmeta) *dmeta = *hmeta;
+}
+
+// Graph-safe feature tap copy: dst[r][ti * E ..] = src[r][0 .. E - 1]
+__global__ void __launch_bounds__(256) k_gl_tap(const float * __restrict__ src, float * __restrict__ dst, int E, int nj, int ti) {
+    const int64_t r = blockIdx.y;
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < E) dst[(r * nj + ti) * E + i] = src[r * E + i];
+}
+
 template <int BS>
 __device__ __forceinline__ float gl_block_sum(float v, float * sh) {
 #pragma unroll
@@ -167,7 +182,7 @@ static void launch_mix(int nt, int E, const float * xi, const void * tv, const f
 // Hq .. Hq + Hkv - 1 the kv heads.
 __global__ void __launch_bounds__(HD) k_gl_qk(float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
         const float * __restrict__ qn, const float * __restrict__ kn, __half * __restrict__ kc, __half * __restrict__ vc,
-        int Hq, int Hkv, float eps, int p0, int base, int rope, float theta_scale, int64_t kvrow) {
+        int Hq, int Hkv, float eps, int p0_arg, int base_arg, const GlStepMeta * __restrict__ dmeta, int rope, float theta_scale, int64_t kvrow) {
     __shared__ float sh[HD / 64 > 0 ? HD / 64 : 1];
     __shared__ float rr[HD];
     const int h = blockIdx.x, tk = blockIdx.y, d = threadIdx.x;
@@ -177,6 +192,8 @@ __global__ void __launch_bounds__(HD) k_gl_qk(float * __restrict__ q, const floa
     const float s = gl_block_sum<HD>(x * x, sh);
     const float r = rsqrtf(s / HD + eps);
     float y = (x * r) * (isq ? qn[d] : kn[d]);
+    const int p0 = dmeta ? dmeta->p0 : p0_arg;
+    const int base = rope ? (dmeta ? dmeta->sbase : base_arg) : 0;
     const int p = p0 + tk;
     if (rope) {
         rr[d] = y;
@@ -246,7 +263,7 @@ __host__ __device__ __forceinline__ int gl_ch(int R, int nchmax) {
 // cooperatively into LDS (2 uint4s/thread, zero duplicate loads across head groups).
 template <int G, bool F16Q>
 __global__ void __launch_bounds__(256) k_gl_attn(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V,
-        float * __restrict__ part, int p0, int base, int swa, int64_t kvrow, int Hq, int nchmax, float scale) {
+        float * __restrict__ part, int p0_arg, int base_arg, const GlStepMeta * __restrict__ dmeta, int swa, int64_t kvrow, int Hq, int nchmax, float scale) {
     static_assert(G % 2 == 0 && G <= 16, "G");
     constexpr int GH = G / 2;
     constexpr bool USE_G4 = (G >= 4);
@@ -257,6 +274,8 @@ __global__ void __launch_bounds__(256) k_gl_attn(const float * __restrict__ q, c
     __shared__ float sc[G][32], cr[G], ml[G][2];
     const int kvh = blockIdx.z, ch = blockIdx.y, nch = gridDim.y, tk = blockIdx.x;
     const int t = threadIdx.x, key = t >> 3, part8 = t & 7;
+    const int p0 = dmeta ? dmeta->p0 : p0_arg;
+    const int base = (swa > 0 && dmeta) ? dmeta->sbase : base_arg;
     const int p = p0 + tk;
     const int lo = swa > 0 ? max(0, p - swa + 1) : 0, R = p + 1 - lo;
     const int CH = gl_ch(R, nchmax);
@@ -665,6 +684,8 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     attn_f16_ = env_int("G9_GL_ATTN_F16", 1) != 0;
     pf_f16_ = env_int("G9_GL_PF_F16", 1) != 0;
     attn_dec_f16_ = env_int("G9_GL_ATTN_F16_DEC", 1) != 0;
+    graph_en_ = DGraphs::enabled() && env_int("G9_GL_GRAPH", 1) != 0;
+    gwarm_ = env_int("G9_GL_GWARM", 1);
     const char * tse = getenv("G9_TSPLIT");
     int b = -1;
     if (peer_of) {
@@ -702,12 +723,21 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     const int rk = comm_ ? rank_ : -1;
     std::function<TensorSlice(const TensorInfo &)> cut;
     if (comm_) cut = [&](const TensorInfo & t) { return glimmer_ts_slice(c0, t); };
+    const bool iq2_row = env_int("G9_GL_IQ2_ROW", 1) != 0;
+    const bool iq3_lm_v4 = env_int("G9_GL_IQ3_LM_V4", 1) != 0;
     std::function<V4Layout(const TensorInfo &)> lfn;
-    if (use_v4) {
-        // v4 layout for all Q4_K matrices: same VRAM bytes as ROW, 100% coalesced loads in k_gl_w4 and k_dq_q4kv4
-        lfn = [](const TensorInfo & t) {
-            if (t.type == GGML_TYPE_Q4_K && t.ne[2] * t.ne[3] == 1 && t.ne[0] % 256 == 0)
+    if (use_v4 || iq2_row || iq3_lm_v4) {
+        lfn = [use_v4, iq2_row, iq3_lm_v4](const TensorInfo & t) {
+            // Q4_K -> v4: same VRAM as ROW, 100% coalesced loads in k_gl_w4 and k_dq_q4kv4
+            if (use_v4 && t.type == GGML_TYPE_Q4_K && t.ne[2] * t.ne[3] == 1 && t.ne[0] % 256 == 0)
                 return v4_layout(t.type, t.ne[0], t.ne[1], 1);
+            // Large IQ3_S lm_head (output.weight, 202K rows): v4 beats R4 at both nt=1 (+12%) & nt=5 (+60%) and saves ~170 MB VRAM
+            if (iq3_lm_v4 && t.type == GGML_TYPE_IQ3_S && t.ne[2] * t.ne[3] == 1 && t.ne[1] > 65536)
+                return v4_layout(t.type, t.ne[0], t.ne[1], 1);
+            // Medium IQ2_S/IQ2_XS (e.g. attn_gate 6656x4096): ROW beats v4 at both nt=1 (+20%) & nt=5 (+71%), while large ffn_gate/up (19968) stay v4
+            if (iq2_row && (t.type == GGML_TYPE_IQ2_S || t.type == GGML_TYPE_IQ2_XS) && t.ne[2] * t.ne[3] == 1 &&
+                t.ne[0] < 2 * t.ne[1] && t.ne[1] <= 4096 && row_possible(t.type, t.ne[0], 1))
+                return row_layout(t.type, t.ne[0], t.ne[1], 1);
             return weight_layout(t);
         };
     }
@@ -739,7 +769,11 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     nchmax_ = env_int("G9_GL_NCH", comm_ ? 256 : 128);
     part_.alloc((size_t) NMAX * Hq * nchmax_ * (HD + 2) * 4);
     att_budget_ = (size_t) env_int("G9_GL_ATTN_MB", 256) << 20;
-    G9_CK(hipHostMalloc((void **) &pin_, T * E * 4, hipHostMallocDefault));
+    G9_CK(hipHostMalloc((void **) &pin_, T * E * 4, hipHostMallocMapped | hipHostMallocCoherent));
+    G9_CK(hipHostGetDevicePointer((void **) &pind_, pin_, 0));
+    G9_CK(hipHostMalloc((void **) &hmeta_, sizeof(GlStepMeta), hipHostMallocMapped | hipHostMallocCoherent));
+    G9_CK(hipHostGetDevicePointer((void **) &hmeta_d_, hmeta_, 0));
+    dmeta_.alloc(sizeof(GlStepMeta));
     G9_CK(hipEventCreateWithFlags(&pin_ev_, hipEventDisableTiming));
     G9_CK(hipEventRecord(pin_ev_, st_));
     amax_.alloc(NMAX * 4);
@@ -774,10 +808,12 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
 
 Glimmer::~Glimmer() {
     if (st_) (void) hipStreamSynchronize(st_);
+    dg_.invalidate();
     ts_.reset();   // rank 1 (its worker joined first)
     if (blas_) (void) rocblas_destroy_handle((rocblas_handle) blas_);
     gemm_.reset();
     if (pin_) (void) hipHostFree(pin_);
+    if (hmeta_) (void) hipHostFree(hmeta_);
     if (amax_h_) (void) hipHostFree(amax_h_);
     if (tkv_h_) (void) hipHostFree(tkv_h_);
     if (tki_h_) (void) hipHostFree(tki_h_);
@@ -865,6 +901,8 @@ void Glimmer::set_tap_layers(std::vector<int> layers) {
     if ((int) layers.size() > MAX_TAPS) throw std::runtime_error("glimmer: more than 8 tap layers");
     for (int il : layers) if (il < 0 || il >= c_.n_layer) throw std::runtime_error("glimmer: tap layer " + std::to_string(il) + " out of range");
     G9_CK(hipStreamSynchronize(st_));
+    dg_.invalidate();
+    gwarmed_.clear();
     taps_ = std::move(layers);
     tap_of_.assign(c_.n_layer, -1);
     for (size_t j = 0; j < taps_.size(); ++j) {
@@ -879,9 +917,9 @@ const float * Glimmer::tap_buffer() const { return tapb_.as<float>(); }
 
 void Glimmer::tap(int il, int nt) {
     if (!tap_on_ || rank_ != 0 || tap_of_[il] < 0) return;
-    const size_t E = c_.n_embd, nj = taps_.size();
-    G9_CK(hipMemcpy2DAsync(tapb_.as<float>() + (size_t) tap_of_[il] * E, nj * E * 4, xres_[cur_].as<float>(), E * 4, E * 4, nt,
-                           hipMemcpyDeviceToDevice, st_));
+    const int E = c_.n_embd, nj = (int) taps_.size();
+    k_gl_tap<<<dim3((unsigned) ((E + 255) / 256), (unsigned) nt), 256, 0, st_>>>(
+        xres_[cur_].as<float>(), tapb_.as<float>(), E, nj, tap_of_[il]);
 }
 
 // ------------------------------------------------------------------ the pass
@@ -925,10 +963,13 @@ void Glimmer::mv(const DevMat & W, const float * x, const void * xq, float * out
 void Glimmer::attn_dec(int il, int nt, int p0) {
     const GlimmerConfig & c = c_;
     const int swa = c.is_swa[il] ? c.n_swa : 0, base = swa ? sbase_ : 0, G = c.n_head / c.n_head_kv;
-    int nch = 1;
-    for (int t = 0; t < nt; ++t) {
-        const int p = p0 + t, lo = swa ? std::max(0, p - swa + 1) : 0, R = p + 1 - lo;
-        nch = std::max(nch, (R + gl_ch(R, nchmax_) - 1) / gl_ch(R, nchmax_));
+    int nch = swa ? nch_swa_ov_ : nch_glob_ov_;
+    if (nch <= 0) {
+        nch = 1;
+        for (int t = 0; t < nt; ++t) {
+            const int p = p0 + t, lo = swa ? std::max(0, p - swa + 1) : 0, R = p + 1 - lo;
+            nch = std::max(nch, (R + gl_ch(R, nchmax_) - 1) / gl_ch(R, nchmax_));
+        }
     }
     const dim3 grid(nt, nch, c.n_head_kv);
     const __half * K = kc_[il].as<__half>(), * Vv = vc_[il].as<__half>();
@@ -936,10 +977,10 @@ void Glimmer::attn_dec(int il, int nt, int p0) {
     auto launch_dec = [&](auto f16_tag) {
         constexpr bool F16 = decltype(f16_tag)::value;
         switch (G) {
-            case 16: k_gl_attn<16, F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
-            case 8:  k_gl_attn<8,  F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
-            case 4:  k_gl_attn<4,  F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
-            case 2:  k_gl_attn<2,  F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
+            case 16: k_gl_attn<16, F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, dmeta_active_, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
+            case 8:  k_gl_attn<8,  F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, dmeta_active_, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
+            case 4:  k_gl_attn<4,  F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, dmeta_active_, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
+            case 2:  k_gl_attn<2,  F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, dmeta_active_, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
             default: throw std::runtime_error("glimmer: " + std::to_string(G) + " q heads a kv head (2, 4, 8 or 16)");
         }
     };
@@ -1117,7 +1158,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
         mv(Wv, nullptr, q8_.p, v_.as<float>(), nt);
     }
     k_gl_qk<<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"),
-        V(il, "attn_k_norm.weight"), kc_[il].as<__half>(), vc_[il].as<__half>(), Hq, Hkv, c.eps, p0, swa ? sbase_ : 0, swa ? 1 : 0, ts, kvrow_);
+        V(il, "attn_k_norm.weight"), kc_[il].as<__half>(), vc_[il].as<__half>(), Hq, Hkv, c.eps, p0, swa ? sbase_ : 0, dmeta_active_, swa ? 1 : 0, ts, kvrow_);
     const bool pf = nt > NMAX;
     if (pf) attn_pf(il, nt, p0);
     else attn_dec(il, nt, p0);   // also the q8_1 of ao_ into q8_
@@ -1207,11 +1248,68 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
     if (nt < 1 || nt > T_) throw std::runtime_error("glimmer: pass of " + std::to_string(nt) + " tokens (1 .. " + std::to_string(T_) + ")");
     const int p0 = n_past_;
     if (p0 + nt > o_.n_ctx) throw std::runtime_error("glimmer: context full (" + std::to_string(o_.n_ctx) + " tokens)");
+    cur_ = 0;
     const bool gemm = nt > NMAX || (vgemm_ > 0 && nt >= vgemm_);   // prefill chunks; G9_GL_VERIFY_GEMM: verify too (attention stays attn_dec)
     const bool pf_f16 = pf_f16_ && gemm && nt > NMAX && !Gemm::int8_path(M(0, "attn_q.weight")) &&
                         (int64_t) (c.n_head + c.n_head_kv) * HD <= c.n_ff && c.n_embd <= 2 * c.n_ff;
     if (gemm) gemm_->begin();
     swa_slide(p0, nt);
+
+    // HIP graph capture & replay for decode (nt = 1) and speculative verify (nt <= NMAX).
+    // Power-of-2 chunk rounding keeps the graph cache <= 8 keys per nt while remaining bit-identical (k_gl_comb skips empty chunks).
+    bool graph_ok = graph_en_ && nt <= NMAX && !gemm && !comm_ && !host;
+    if (graph_ok) {
+        int nch_swa = 1, nch_glob = 1;
+        for (int t = 0; t < nt; ++t) {
+            const int p = p0 + t;
+            const int R_g = p + 1;
+            nch_glob = std::max(nch_glob, (R_g + gl_ch(R_g, nchmax_) - 1) / gl_ch(R_g, nchmax_));
+            if (c.n_swa_layers()) {
+                const int lo_s = std::max(0, p - c.n_swa + 1), R_s = p + 1 - lo_s;
+                nch_swa = std::max(nch_swa, (R_s + gl_ch(R_s, nchmax_) - 1) / gl_ch(R_s, nchmax_));
+            }
+        }
+        auto next_p2 = [&](int v) { int r = 1; while (r < v && r < nchmax_) r <<= 1; return std::min(r, nchmax_); };
+        const int p2_swa = next_p2(nch_swa), p2_glob = next_p2(nch_glob);
+        auto lg2 = [](int v) { int k = 0; while ((1 << k) < v) ++k; return k; };
+        const int tap_flag = (tap_on_ && !taps_.empty() && rank_ == 0) ? 1 : 0;
+        const int variant = (lm << 12) | (tap_flag << 11) | (lg2(p2_swa) << 4) | lg2(p2_glob);
+        const uint64_t gkey = DGraphs::key(nt, variant);
+        if (gwarm_ > 0 && !dg_.has(gkey) && !gwarmed_.count(gkey)) {
+            gwarmed_.insert(gkey);
+            graph_ok = false;   // first pass of this key runs uncaptured so any lazy init finishes before capture
+        }
+        if (graph_ok) {
+            const int64_t nfloats = (int64_t) nt * c.n_embd;
+            G9_CK(hipEventSynchronize(pin_ev_));
+            if (rows != pin_) memcpy(pin_, rows, (size_t) nfloats * 4);
+            hmeta_->p0 = p0;
+            hmeta_->sbase = sbase_;
+            dmeta_active_ = dmeta_.as<GlStepMeta>();
+            nch_swa_ov_ = p2_swa;
+            nch_glob_ov_ = p2_glob;
+            dg_.launch(gkey, st_, [&] {
+                k_gl_take_in<<<(unsigned) ((nfloats + 255) / 256), 256, 0, st_>>>(
+                    pind_, t_.as<float>(), nfloats, hmeta_d_, dmeta_.as<GlStepMeta>());
+                launch_mix<0, false, false, true>(nt, c.n_embd, t_.as<float>(), nullptr, nullptr, c.eps, xres_[cur_].as<float>(),
+                    V(0, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_);
+                for (int il = 0; il < c.n_layer; ++il) layer(il, nt, p0, false, false);
+                pass_head(nt, lm, nullptr);
+            });
+            G9_CK(hipEventRecord(pin_ev_, st_));
+            dmeta_active_ = nullptr;
+            nch_swa_ov_ = 0;
+            nch_glob_ov_ = 0;
+            after_graph_ = true;
+            if (tap_on_ && !taps_.empty() && rank_ == 0) {
+                tap_n_ = nt; tap_p0_ = p0;
+                if (on_tap) on_tap(tapb_.as<float>(), nt, p0);
+            }
+            if (rank_ != 0 || lm <= 1) return logits_.as<float>();
+            return logits_.as<float>() + (size_t) (nt - 1) * c.n_vocab;
+        }
+    }
+
     upload_rows(rows, nt);
     // x = rms(embd) (no weight); xn = rms(x) * attn_norm of layer 0
     if (pf_f16)
@@ -1224,6 +1322,7 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
         launch_mix<0, false, false, true>(nt, c.n_embd, t_.as<float>(), nullptr, nullptr, c.eps, xres_[cur_].as<float>(),
             V(0, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_);
     for (int il = 0; il < c.n_layer; ++il) layer(il, nt, p0, gemm, pf_f16);
+    after_graph_ = false;
     if (tap_on_ && !taps_.empty() && rank_ == 0) {
         tap_n_ = nt; tap_p0_ = p0;
         if (on_tap) on_tap(tapb_.as<float>(), nt, p0);
@@ -1309,6 +1408,8 @@ const float * Glimmer::prefill_embd(const float * rows, int n, float * all_logit
 // ------------------------------------------------------------------ logits out
 
 void Glimmer::row_to_host(const float * row, float * out) const {
+    // ROCm 7.10: a hipMemcpyAsync(D2H) immediately after a replayed graph can race the graph's last kernel
+    if (after_graph_) { G9_CK(hipStreamSynchronize(st_)); after_graph_ = false; }
     G9_CK(hipMemcpyAsync(out, row, (size_t) c0_.n_vocab * 4, hipMemcpyDeviceToHost, st_));
     G9_CK(hipStreamSynchronize(st_));
 }
@@ -1316,6 +1417,7 @@ void Glimmer::row_to_host(const float * row, float * out) const {
 void Glimmer::argmax_rows(int n, int32_t * ids) {
     if (n < 1 || n > NMAX) throw std::runtime_error("glimmer: argmax_rows of 1 .. 24 rows");
     k_gl_argmax<<<n, 1024, 0, st_>>>(logits_.as<float>(), c0_.n_vocab, amax_.as<int>());
+    after_graph_ = false;
     G9_CK(hipMemcpyAsync(amax_h_, amax_.p, (size_t) n * 4, hipMemcpyDeviceToHost, st_));
     G9_CK(hipStreamSynchronize(st_));
     for (int i = 0; i < n; ++i) ids[i] = amax_h_[i];

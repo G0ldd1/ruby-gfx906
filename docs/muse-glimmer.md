@@ -52,6 +52,10 @@ Pass these with `-e` in Docker.
 | `G9_GL_IMAGE_MAX_TOKENS` | 1024 | Most tokens for one image, 16 to 4096. Fewer is faster and less detailed |
 | `G9_GL_VTHREADS` | Automatic | CPU threads for the image encoder |
 | `G9_GL_VCACHE_MB` | 1024 | System RAM, in MiB, for encoded images, so a repeated image isn't encoded again |
+| `G9_GL_GRAPH` | 1 | HIP graph capture and replay for decode and speculative verify. `G9_GRAPH=0` turns graphs off for every engine |
+| `G9_GL_GWARM` | 1 | Graph warmup steps run before capture |
+| `G9_GL_IQ2_ROW` | 1 | ROW layout for the medium IQ2_S and IQ2_XS matrices, where it beats v4. Set it and `G9_GL_IQ3_LM_V4` to 0 together for upstream `Glimmer` numerics: that pair is what raises `UD-IQ2_XXS` decode KLD from 0.002498 to 0.002688, and it returns 140 MB of VRAM and 4.7 % to 6.3 % on quantized multi-column verify |
+| `G9_GL_IQ3_LM_V4` | 1 | v4 layout for the large IQ3_S lm_head, where it beats ROW and saves VRAM |
 
 `--dflash-n-max N` in `ARGS` sets the most DFlash-2 drafts a cycle, from 1 to 15.
 

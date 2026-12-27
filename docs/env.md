@@ -174,6 +174,15 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_INK_DA_MIN` | 384 | Decode steps with at most this many keys run k_attn (as fast or faster there in the engine: short prompt 84.4 vs 83.3, 319-token prompt 81.1 vs 81.0 tok/s). | Tuning. | default |
 | `G9_INK_MMQ_CHECK` | unset | Each MMQ launch again through the items kernel; prints the max difference a launch (syncs). | Checking MMQ on a new file or type (expected: rounding only, ~1e-6 relative). | debug |
 
+## Muse Glimmer
+
+| Variable | Default | What it does | When to use it | Status |
+|---|---|---|---|---|
+| `G9_GL_GRAPH` | 1 | Decode and speculative verify as captured hipGraphs. `G9_GRAPH=0` turns them off for every engine. | A/B, debugging. See docs/dev/decode-graphs.md. | default |
+| `G9_GL_GWARM` | 1 | Graph warmup steps run before capture. | Tuning capture. | default |
+| `G9_GL_IQ2_ROW` | 1 | ROW layout for the medium IQ2_S and IQ2_XS matrices, where it beats v4 at both nt=1 and nt=5. | A/B. | default |
+| `G9_GL_IQ3_LM_V4` | 1 | v4 layout for the large IQ3_S lm_head, where it beats ROW and saves VRAM. | A/B. | default |
+
 ## Generation tools (g9-gen, g9-server)
 
 | Variable | Default | What it does | When to use it | Status |

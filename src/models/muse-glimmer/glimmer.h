@@ -42,12 +42,16 @@
 #include "gguf_file.h"
 #include "model.h"
 #include "gl_w4.h"
+#include "dgraph.h"
+#include <set>
 
 namespace g9 {
 
 class Gemm;
 struct GlTsGroup;
 struct GlTsComm;
+
+struct GlStepMeta { int p0, sbase; };
 
 struct GlimmerOptions {
     int n_ctx = 4096;
@@ -178,7 +182,18 @@ private:
     DevBuf xres_[2], xn_, t_, q8_, q_, k_, v_, g_, ao_, fg_, fu_, logits_, part_;
     int nchmax_ = 128;                        // split-K attention: chunks a token at most (G9_GL_NCH)
     int cur_ = 0;
-    float * pin_ = nullptr;                   // pinned input rows (T_ x n_embd)
+    float * pin_ = nullptr;                   // mapped coherent pinned input rows (T_ x n_embd)
+    float * pind_ = nullptr;                  // device alias of pin_ (HIP graph safe)
+    GlStepMeta * hmeta_ = nullptr;            // mapped coherent pinned step metadata (p0, sbase)
+    GlStepMeta * hmeta_d_ = nullptr;          // device alias of hmeta_
+    DevBuf dmeta_;                            // device step metadata populated by k_gl_take_in
+    const GlStepMeta * dmeta_active_ = nullptr;
+    int nch_swa_ov_ = 0, nch_glob_ov_ = 0;    // power-of-2 chunk overrides inside captured graphs
+    DGraphs dg_;
+    std::set<uint64_t> gwarmed_;
+    bool graph_en_ = true;
+    int gwarm_ = 1;
+    mutable bool after_graph_ = false;
     hipEvent_t pin_ev_ = nullptr;
     DevBuf as_, ap_, aq_, ao2_;               // prefill attention scratch
     DevBuf ml_, ao_acc_, tile_w_;             // K-tiled online softmax scratch
