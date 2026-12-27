@@ -1,8 +1,10 @@
 """CPU-only Ruby 2.2.4 router checks using loopback fixture servers."""
+from contextlib import closing
 import http.client
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import threading
@@ -38,6 +40,8 @@ class Upstream(Handler):
             self.send_json(503 if self.fail_health else 200, {})
         else:
             self.send_json(200, {"data": [{"n_ctx": 100}]})
+
+    do_HEAD = do_GET
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -411,6 +415,107 @@ class RouterOps(unittest.TestCase):
         transition.join(3)
         self.assertEqual(result[0]["outcome"], "switched")
         self.assertEqual(self.snapshot()["models"]["side"]["state"], "ready")
+
+    def test_shutdown_reaps_a_child_published_by_an_outstanding_loader(self):
+        spawning = threading.Event()
+        publish = threading.Event()
+        stopped = threading.Event()
+        child = Process()
+
+        def delayed_spawn(backend):
+            spawning.set()
+            if not publish.wait(4):
+                raise OSError("fixture spawn barrier timed out")
+            backend.proc = child
+
+        def stop_router():
+            self.router.shutdown()
+            stopped.set()
+
+        with patch.object(self.router, "_spawn", side_effect=delayed_spawn) as spawn:
+            pending = self.connection("/v1/chat/completions", {"model": "old"})
+            self.assertTrue(spawning.wait(3))
+            thread = threading.Thread(target=stop_router, daemon=True)
+            thread.start()
+            try:
+                self.wait(lambda: getattr(self.router, "stopping", False) or stopped.is_set())
+                self.assertFalse(stopped.is_set())
+                status, _, data = self.chat("side")
+                self.assertEqual(status, 503)
+                self.assertEqual(json.loads(data)["error"]["ruby_code"], "router_stopping")
+                self.assertEqual(self.router.load_available(self.router.backends["new"]), (503, None))
+                self.assertEqual(spawn.call_count, 1)
+            finally:
+                publish.set()
+                thread.join(3)
+            self.assertTrue(stopped.is_set())
+            self.assertEqual(child.poll(), 0)
+            self.assertIsNone(self.router.backends["old"].proc)
+            self.assertFalse(self.router.busy)
+            with pending.getresponse() as response:
+                self.assertEqual(response.status, 503)
+
+    def test_shutdown_wakes_a_switch_drain_without_launching_the_target(self):
+        pending = self.connection("/v1/chat/completions", {"model": "old", "prompt": "hold"})
+        self.assertTrue(self.entered.wait(3))
+        self.router.ops.switch_timeout = 30
+        source = self.router.backends["old"].proc
+        result = []
+        transition = threading.Thread(target=lambda: result.append(self.switch("old", "new")), daemon=True)
+        transition.start()
+        self.wait(lambda: self.snapshot()["transition"] == ["old", "new"])
+        shutdown = threading.Thread(target=self.router.shutdown, daemon=True)
+        shutdown.start()
+        try:
+            shutdown.join(2)
+            self.assertFalse(shutdown.is_alive())
+            transition.join(2)
+            self.assertEqual(result[0]["code"], "router_stopping")
+            self.assertEqual(self.launches, ["old"])
+            self.assertEqual(source.poll(), 0)
+            self.assertEqual(self.router.reserved(), [0])
+        finally:
+            self.resume.set()
+            pending.close()
+
+    def test_console_routes_are_reserved_on_inference_listener(self):
+        for path in ("/ruby/v1/overview", "/ruby/v1/support", "/ruby/v1/action",
+                     "/ruby/v1/plan", "/ruby/v1/play", "/ruby/v1/%61ction/child?x=1"):
+            with self.subTest(path=path):
+                status, headers, _ = self.post(path, {"model": "old"}, Expect="100-continue")
+                self.assertEqual(status, 404)
+                self.assertEqual(headers["Connection"], "close")
+        self.assertEqual(self.launches, [])
+        self.assertEqual(self.incoming, [])
+        with socket.create_connection(("127.0.0.1", self.front.server_port), timeout=3) as client:
+            client.sendall(b"POST /ruby/v1/action HTTP/1.1\r\nHost: localhost\r\n"
+                           b"Expect: 100-continue\r\nContent-Length: 100\r\n\r\n")
+            with client.makefile("rb") as response:
+                self.assertEqual(response.readline(), b"HTTP/1.1 404 Not Found\r\n")
+        self.assertEqual(self.chat("old")[0], 200)
+        self.assertEqual(self.post("/ruby/v1/play", {"model": "new"})[0], 404)
+        self.assertEqual(self.launches, ["old"])
+
+    def test_diagnostic_reads_require_a_ready_backend(self):
+        def read(method, path):
+            with closing(http.client.HTTPConnection("127.0.0.1", self.front.server_port, timeout=3)) as conn:
+                conn.request(method, path, headers={"Authorization": "Bearer fixture-key"})
+                with conn.getresponse() as response:
+                    return response.status, response.read()
+
+        status, data = read("GET", "/metrics?model=old")
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(data)["error"]["ruby_code"], "model_not_ready")
+        self.assertEqual(read("HEAD", "/metrics?model=old"), (503, b""))
+        self.assertEqual(self.launches, [])
+        self.assertEqual(self.chat("old")[0], 200)
+        self.assertEqual(read("GET", "/metrics")[0], 200)
+        self.assertEqual(read("HEAD", "/slots?model=old"), (200, b""))
+        self.assertEqual(read("GET", "/metrics?model=new")[0], 503)
+        self.assertEqual(read("HEAD", "/slots?model=new"), (503, b""))
+        self.assertEqual(read("GET", "/ruby/v1/overview?model=old")[0], 404)
+        self.assertEqual(self.launches, ["old"])
+        self.assertEqual(self.snapshot()["models"]["old"]["state"], "ready")
 
     def test_duration_allowlist_and_explicit_strict_contract(self):
         status, headers, _ = self.chat("old")
