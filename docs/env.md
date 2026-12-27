@@ -167,6 +167,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_PF_ASM` | 1 | k_mmq_pf (`G9_PF_MMQ`) with its k loop as one generated inline-asm block (`src/kernels/mmq_pf_asm.py`): the same arithmetic per output, scheduled so LDS and global loads overlap the dot4s. Bit-identical. `0`: the compiled loop. | A/B. | default |
 | `G9_TAIL4_WB` | 4 | k_r23_tail4 (`G9_R23_TAIL4`): waves a block; an item's 4 row groups share one CU's scalar cache for the token columns. `1`: a wave a block. Same bits. | A/B. | default |
 | `G9_TAIL4_ASM` | 1 | k_r23_tail4, Q4_K and Q5_K: the token loop as generated inline asm (`src/kernels/tail4_asm.py`) that loads the next 2 tokens' q8_1 words while 2 compute. Same bits. `0`: the C++ loop. | A/B. | default |
+| `G9_MOE_GLUE` | 1 | Qwen4 prompt chunks: the router GEMM on 64 x 64 tiles, the expert row offsets by a wave scan, routing a wave a token and the expert sum in float4. Same bits (an expert's rows in atomic order, as before). `0`: the old kernels. | A/B. | default |
 
 ## Inkling 2 Mini
 
