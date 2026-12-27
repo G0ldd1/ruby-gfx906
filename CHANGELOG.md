@@ -87,6 +87,7 @@ Off by default:
 ### For developers
 
 - [A plug-in point for engines](docs/engine-slot.md) written for one model file and one card. This release has none.
+- An engine can keep [its own generation loop](docs/engine-slot.md#an-engine-with-its-own-generation-loop), with drafting and rollback (`G9_ENGINE_LOOP=1`, off by default). Tested on the CPU only.
 - [A test server](tests/testbed) runs the whole HTTP API without a GPU.
 
 ## 2.2.2

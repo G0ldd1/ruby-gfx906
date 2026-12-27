@@ -3,6 +3,7 @@
   plug.py [-k TEXT] [--bin PATH] [--model GGUF]
 The made-up engine's reply depends on every token its state holds, so a reply that is the same as a fresh one means that slots, prefix
 reuse, saved states, drafts and cancellation gave it the right tokens. Behind it, the scripted engine stands for Ruby's own.
+The native-loop checks and an-engine-that-offers-more-drafts cover an engine that generates by itself (G9_ENGINE_LOOP=1).
 It proves nothing about a card, about speed, or about a real engine: --engine-check and tests/engine_match.py are for that."""
 import argparse, concurrent.futures, json, os, re, subprocess, sys, tempfile, time, traceback
 from pathlib import Path
@@ -193,7 +194,41 @@ def native_loop_fallbacks():
                 same_reply(ask(f, q, 8), ask(p, q, 8), name)
                 log = f.log()
                 assert "engine toy on card" in log and "toy: native-start" not in log, (name, log[-1000:])
+                eq("G9_ENGINE_LOOP=1 is not used" in log, name != "off", name + ": the log says so")
+        with native_server(toy="keep,no-loop") as f:
+            same_reply(ask(f, q, 8), ask(p, q, 8), "an engine without a loop")
+            assert "no generation loop of its own" in f.log() and "native loop completed" not in f.log(), f.log()[-1000:]
         native_pair(s, p, q, 8)
+
+
+@check
+def an_engine_that_offers_more_drafts():
+    """--mtp N holds in the ordinary loop and in the engine's own, whatever info() offers"""
+    with native_server(0, enabled=False) as p:
+        q, _ = long_reply_prompt(p, 40)
+        want = ask(p, q, 40)
+        for enabled in (False, True):
+            for mtp in (0, 2, "auto"):
+                cap = 6 if mtp == "auto" else mtp
+                with native_server(mtp, toy="keep,more-drafts", enabled=enabled) as s:
+                    label = f"--mtp {mtp}, own loop {enabled}"
+                    assert f"up to {cap} drafts a step" in s.log(), (label, s.log()[-800:])
+                    eq(s.get("/slots")[0]["speculative"], cap > 0, label)
+                    got = ask(s, q, 40)
+                    same_reply(got, want, label)
+                    m = got["timings"].get("draft", {}).get("mtp")
+                    if cap == 0:
+                        eq(m, None, label)
+                    else:
+                        assert m["cycles"] > 0 and m["cycles"] < m["drafted"] <= m["cycles"] * cap, (label, m)
+                    if enabled:
+                        stats = native_stats(s.log())
+                        eq((stats["drafts"], stats["peak"]), (cap, cap), label)
+        with native_server(2, toy="keep,more-drafts,native-overdraft") as s:   # its own loop ignores the limit: found, not hidden
+            failed = ask(s, q, 40, status=500)
+            assert "inconsistent counts" in failed["error"]["message"], failed
+            got = ask(s, q, 8, logprobs=True)   # the slot is clean again, and the ordinary loop keeps to the limit
+            eq(said(got), said(ask(p, q, 8, logprobs=True)), "after the refused loop")
 
 
 @check
@@ -301,6 +336,12 @@ def native_loop_engine_check():
         p = probe(args)
         eq(p.returncode, 2, p.stderr[-1000:])
         assert "requires --engine NAME and --slots 1" in p.stderr and "toy: native-start" not in p.stderr, p.stderr
+    p = probe(["--engine", "toy", "--slots", "1"], ",no-loop")
+    eq(p.returncode, 1, p.stdout[-1000:])
+    assert re.search(r"^FAIL native generation rollback: the engine has no NativeLoop", p.stdout, re.M), p.stdout
+    p = probe(["--engine", "toy", "--slots", "1"], ",more-drafts,native-overdraft")
+    eq(p.returncode, 1, p.stdout[-1000:])
+    assert re.search(r"^FAIL native generation rollback: inconsistent counts", p.stdout, re.M), p.stdout
     for fault in ("", ",break=native-state"):
         p = probe(["--engine", "toy", "--slots", "1"], fault)
         eq(p.returncode, int(bool(fault)), p.stdout[-1500:] + p.stderr[-1500:])

@@ -21,11 +21,11 @@ mkdir -p "$OUT"
 echo "== $(date '+%F %T') release gate: $IMG$([ -n "$PREV" ] && echo " (previous: $PREV)") -> $OUT" | tee "$OUT/SUMMARY.txt"
 echo "   source $(git log --oneline -1 | cut -c1-60)$(git diff --quiet || echo ' + working tree'), GPU ${ROCR_VISIBLE_DEVICES:-all}" | tee -a "$OUT/SUMMARY.txt"
 docker image inspect "$IMG" > /dev/null 2>&1 || { res image.present FAIL "no image $IMG"; finish; }
-part_gpu() { [[ ! ",${G9_GATE_PART:-all}," =~ ^,([AB],)+$ ]]; }   # A and B need no GPU: no card to check
+part_gpu() { [[ ! ",${G9_GATE_PART:-all}," =~ ^,((A|B|EP),)+$ ]]; }   # A, B and EP need no GPU: no card to check
 ! part_gpu || gpu_clean start || finish
 # G9_GATE_ONLY_S=1: only layer S (the two-GPU part, when the rest runs as one job a GPU)
 [ -n "${G9_GATE_ONLY_S:-}" ] && { . "$T/split.sh"; finish; }
-# G9_GATE_COMMON=0: skip the model-independent layers A, B, M and R (they run in the other GPU's job)
+# G9_GATE_COMMON=0: skip the model-independent layers A, B, EP, M and R (they run in the other GPU's job)
 COMMON=${G9_GATE_COMMON:-1}
 if [ "$COMMON" = 1 ]; then
 
@@ -52,6 +52,13 @@ if part B; then layer B "image contents"
 python3 -I "$T/image.py" "$IMG" "$ROOT" "$OUT" > "$OUT/B-image.txt" 2>&1 || res B.image-py FAIL "image.py stopped (B-image.txt)"
 grep -qE "^(PASS|FAIL) " "$OUT/B-image.txt" || res B.image-py FAIL "no results (B-image.txt)"
 while read -r st name detail; do res "$name" "$st" "$detail"; done < <(grep -E "^(PASS|FAIL) " "$OUT/B-image.txt")
+fi
+# ---- EP. the plug-in point for engines, on the CPU with a made-up engine
+if part EP; then layer EP "engine plug-in point (CPU)"
+Q4M=$(models_dir)/$(models_conf | awk '$1 == "qwen4" { print $2 "/" $3 }')
+PLUG_MODEL=$Q4M bash "$T/plug_cpu.sh" "$OUT" > "$OUT/EP-lines.txt" 2>&1 < /dev/null
+grep -qE "^(PASS|FAIL) " "$OUT/EP-lines.txt" || res EP.plug FAIL "no results (EP-lines.txt)"
+while read -r st name detail; do res "$name" "$st" "$detail"; done < <(grep -E "^(PASS|FAIL) " "$OUT/EP-lines.txt")
 fi
 
 fi

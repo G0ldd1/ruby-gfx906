@@ -32,3 +32,8 @@ inline hipError_t hipMemcpyAsync(void *, const void *, size_t, hipMemcpyKind, hi
 inline hipError_t hipMemcpy(void *, const void *, size_t, hipMemcpyKind) { return hipErrorNotSupported; }
 inline hipError_t hipMemcpyWithStream(void *, const void *, size_t, hipMemcpyKind, hipStream_t) { return hipErrorNotSupported; }
 inline hipError_t hipStreamSynchronize(hipStream_t) { return hipErrorNotSupported; }
+#define hipEventDisableTiming 2
+inline hipError_t hipEventCreateWithFlags(hipEvent_t *, unsigned) { return hipErrorNotSupported; }
+inline hipError_t hipEventRecord(hipEvent_t, hipStream_t = nullptr) { return hipErrorNotSupported; }
+inline hipError_t hipEventSynchronize(hipEvent_t) { return hipErrorNotSupported; }
+inline hipError_t hipEventDestroy(hipEvent_t) { return hipErrorNotSupported; }

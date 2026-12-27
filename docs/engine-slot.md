@@ -1,9 +1,10 @@
 # Plugging an engine into Ruby
 
 An engine written for one model file on one kind of card can run behind Ruby's server. Ruby keeps the APIs, chat templates, tool
-calls, stop strings, slots, queue and streaming. Ruby normally samples each token. A plug-in can optionally own greedy generation.
+calls, stop strings, slots, queue and streaming. Ruby picks each token, or the engine keeps [its own generation loop](#an-engine-with-its-own-generation-loop).
 
-No engine uses this yet. It has been tested on the CPU with a made-up one, not yet on a card.
+Ruby comes with no such engine. The plug-in point itself has been tested on a card with a private one; an engine's own loop only on the
+CPU, with a made-up one.
 
 ## What the server does
 
@@ -44,6 +45,9 @@ static std::unique_ptr<g9plug::Engine> load(const g9plug::Want & w, const g9plug
 static g9plug::Register r({"mine", g9plug::API, 0, check, load});
 ```
 
+Build Ruby as usual (`docker build -t ruby .`, [quick start](quickstart.md)); every folder in `engines/` with an `engine.cmake` is
+included. It is ordinary CMake: C++ and HIP files need nothing more, assembly needs `enable_language(ASM)`, and extra flags go there too.
+
 `Want::print` identifies the file's layout: architecture, sizes and every tensor's name, type, shape and place. Fine-tunes saved the
 same way share it. The log prints it whenever an engine was asked.
 
@@ -56,51 +60,112 @@ same way share it. The log prints it whenever an engine was asked.
 | `can_go_back`, `go_back` | Keeps the start of a chat when the next prompt shares it |
 | `save`, `load` | A chat's state to host memory and back, for models that cannot go back |
 
+`--mtp N` holds in every case: Ruby never asks for more than N drafts, whatever `Info::drafts` says.
+
 Only `read`, `step`, `commit`, `logits`, `go_back` and `info` are required.
 
 An engine without HIP sets `Info::own_gpu`: the server then makes no HIP call in that process, neither before the choice nor later.
 The server and the engine share one process, so a crash in one ends both.
 
-## Optional native generation loop
+## An engine with its own generation loop
 
-An engine that already selects tokens and verifies drafts internally can implement both
-`g9plug::Engine` and `g9plug::NativeLoop`. Existing engines need no changes. To try it, pass
-`--engine NAME --slots 1` on the command line and set `G9_ENGINE_LOOP=1`. Automatic selection and
-selecting an engine through `G9_ENGINE` alone keep the ordinary loop.
+By default Ruby asks for every step: it samples a token, asks for drafts, checks them and says which to keep. An engine that already
+does all that can keep its whole loop, with token selection, drafting, verification and rollback on the card. Ruby still does the
+APIs, chat templates, streaming, stop strings, cancelling and the queue.
 
-Ruby reads the prompt as usual, including prefix reuse. After the last `read`, Ruby calls
-`generate_native(request, sink, result)` once on the engine thread. The engine selects the first token
-and runs its own decoding, drafting, verification and rollback until the reply ends. It can keep all
-logits and draft buffers on the card. Ruby needs only verified token IDs.
-
-The pilot accepts one configured slot, greedy text and no penalties, grammar, log probabilities,
-fill-in-the-middle or forced thinking budget. A request outside this scope uses the selected engine's
-ordinary `step` and `commit` calls. An engine can also decline by returning false before it changes
-state or sends a token. After generation starts, throw on error. Ruby resets the failed slot and
-never retries a partially delivered reply.
-
-1. Honour `request.max_new` and `request.drafts`. Zero drafts means plain decode. On equal logits,
-   choose the lowest token ID. Never send a rejected guess.
-2. Call `sink.push(token)` in order, including an end token. Ruby handles detokenisation, streaming,
-   stop strings, length and cancellation. Stop immediately on false. Check `sink.cancelled()` between
-   rounds, even if no token has been delivered. Do not retain the sink after the call.
-3. Keep exactly the tokens for which `push` returned true. Discard the terminal token and any remaining
-   speculative state, including the draft model's state. Set `result.committed` to that count, excluding
-   the prompt. Count only rounds that made a proposal in `cycles`, all draft tokens proposed in
-   `proposed`, and only verified drafts kept in the committed prefix in `accepted`. Return true.
-
-With the loop enabled, check the real engine using the same model and head that it will serve.
+It is off by default. To use it, name the engine on the command line and set the switch:
 
 ```sh
-G9_ENGINE_LOOP=1 g9-server MODEL.gguf --engine NAME --slots 1 --engine-check
+G9_ENGINE_LOOP=1 g9-server MODEL.gguf --engine NAME --slots 1
 ```
 
-The check interrupts native generation at several lengths, compares token IDs with plain greedy
-generation and compares the next row of logits bit for bit. Logprob requests over HTTP use ordinary
-decoding, so those alone cannot validate the loop. Confirm the `native loop` log on eligible requests
-and check the next turn after cancellation, a partial draft and a changed prefix.
-Verify both zero and nonzero draft limits. Use the CPU test in
-[`tests/testbed/plug.py`](../tests/testbed/plug.py) as a reference. It cannot establish hardware speed.
+The aim is at least 99 % of the engine's speed on its own. That has not been measured: no real engine has run through this loop yet,
+only the made-up one in the CPU tests.
+
+### When Ruby calls it
+
+All of these must hold. Otherwise the same engine runs with Ruby's ordinary loop, so `step` and `commit` must work too.
+
+| | Needed |
+|---|---|
+| Start | `--engine NAME` (not `auto` or `G9_ENGINE`), `--slots 1`, `G9_ENGINE_LOOP=1` |
+| Engine | implements `g9plug::NativeLoop` |
+| Request | temperature 0, no penalties, no log probabilities, no grammar (tool calls and JSON output can use one), no fill-in-the-middle, no thinking budget |
+
+A thinking reply without a budget is fine; `G9_THINK_ROOM=1` sets one. The log says at the start when the switch is set but cannot be
+used, and `native loop completed` after each reply that used it.
+
+### What it must do
+
+Ruby reads the prompt through `read`, including what it can reuse of the last one, then calls
+`generate_native(request, sink, result)` once, on the engine thread.
+
+1. **Pick** the largest logit; of equal ones, the lowest token ID. The first token comes from the row of the last `read`.
+2. **Limits.** Make at most `request.drafts` guesses a round, 0 for none, even if `Info::drafts` is higher. Stay inside the context:
+   the tokens held, the pending one and its drafts must fit in `Info::n_ctx`. `request.max_new` is the longest reply.
+3. **Push** verified tokens only, in order, one `sink.push(token)` each, the end token too. `true`: keep it and go on. `false`: the
+   reply ends here. Push nothing more.
+4. **Check `sink.cancelled()`** before each round, and return soon when it is true.
+5. **Leave the state** holding the prompt and exactly the tokens `push` returned true for. The last one, for which it returned false,
+   is not in it, nor is any draft after it. That includes the draft model's own state. The next message continues from there.
+6. **Report** in `result`: `committed`, the tokens kept; `cycles`, the rounds that made at least one guess; `proposed`, all guesses;
+   `accepted`, the guesses that were right and kept. Then return true.
+
+Return false to turn a request down, only before any change of state, `push` or count: the ordinary loop then takes it. Throw
+`std::runtime_error` on a fault. Ruby then ends that request with an error, empties the slot and does not retry.
+Ruby also ends a request whose counts break these rules. The sink is valid only during the call.
+
+### Example
+
+`pick`, `guess`, `run`, `right` and `keep` stand for the engine's own code.
+
+```cpp
+class Mine final : public g9plug::Engine, public g9plug::NativeLoop {
+    // info(), read(), step(), commit(), logits(), go_back() ... as above
+
+    bool generate_native(const g9plug::NativeRequest & q, g9plug::NativeSink & sink, g9plug::NativeResult & out) override {
+        int32_t next = pick(q.slot);                        // from the row of the last read()
+        if (!sink.push(next)) return true;                  // a reply of one token: nothing was kept
+        while (!sink.cancelled()) {
+            const int room = info().n_ctx - held(q.slot) - 1;
+            const int n = guess(q.slot, next, std::min(q.drafts, room));   // 0 .. that many
+            run(q.slot, next, n);                           // `next` and its drafts, one pass
+            const int ok = right(q.slot);                   // drafts that match the model's own choice
+            if (n > 0) { ++out.cycles; out.proposed += n; }
+
+            keep(q.slot, 1);                                // `next` was pushed with true: it stays
+            ++out.committed;
+            for (int i = 0; i <= ok; ++i) {                 // the right drafts, then the model's token after them
+                next = choice(q.slot, i);
+                if (!sink.push(next)) { drop_rest(q.slot); return true; }
+                if (i < ok) { keep(q.slot, 1); ++out.committed; ++out.accepted; }
+            }
+            drop_rest(q.slot);                              // wrong drafts, also from the draft model
+        }
+        return true;                                        // cancelled: Ruby empties the slot
+    }
+};
+```
+
+[`tests/testbed/fake_plug.h`](../tests/testbed/fake_plug.h) is a complete engine with such a loop.
+
+### Test it
+
+```sh
+# your engine, with the model and draft head it will serve, on the card
+G9_ENGINE_LOOP=1 g9-server MODEL.gguf --engine NAME --slots 1 --engine-check
+
+# Ruby's side, without a card: needs CMake, Ninja, a C++ compiler and Python 3
+bash tests/testbed/build.sh
+python3 tests/testbed/plug.py --model QWEN4.gguf
+```
+
+`--engine-check` compares the loop with plain greedy steps, without drafts and with as many as `--mtp` allows. It ends replies at several
+lengths, cancels some, checks the counts and compares the next row of logits bit for bit. The CPU tests read only the tokenizer and
+chat template from the file; they say nothing about speed.
+
+Log probabilities switch to the ordinary loop, so `tests/engine_match.py` does not test this one. Compare plain greedy replies with
+the switch on and off, and look for `native loop completed` in the log.
 
 ## Before it is on by default
 

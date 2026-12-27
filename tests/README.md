@@ -11,6 +11,7 @@ non-zero if anything failed. No tag without a green SUMMARY in the release notes
 |---|---|
 | A | the CPU test programs (`g9-*-test`, `g9-q4fuzz`), built from this tree; `harness_unit.py` (Ruby-Harness, built as a `.pyz`, against stub servers: every `/v1/models` shape, Ollama-like and Anthropic servers, modules and hooks, config and trust, redaction of `/issue` reports) |
 | B | what is in the image: binaries, every `tune/*.tune` of the tree, entrypoint, `ruby-harness` and `chat`, labels |
+| EP | the plug-in point for engines on the CPU (`plug_cpu.sh`): builds the [test server](testbed) and runs `testbed/plug.py` with a made-up engine: drafts and their limits, reuse, sessions, streaming, cancelling, fallbacks, an engine's own loop |
 | C | per model (`tests/models.conf`): golden replies at temperature 0, streamed = non-streamed, no special tokens or tool markup, finish reason, usage, thinking on, `/`, `/health`, `/v1/models`, `/metrics`, error format, keep-alive, a client hanging up mid-stream; `api.py`: the Ollama, Anthropic and OpenAI Responses APIs (reply equal to the OpenAI chat one, streamed = non-streamed, a tool round trip, their error formats), `response_format` JSON schema (the reply must validate), `stop`, `tool_choice` by name, `/tokenize` + `/detokenize`; `sampler.py`: penalties change a repeating greedy reply and neutral ones do not, bad values are a 400, `reasoning_effort` maps every OpenAI level on the Qwen templates (conflicts and unknown values a 400) |
 | R | embeddings and reranking: an `EMBED` + `RERANK` server (Qwen3-Embedding / Qwen3-Reranker 0.6B Q8_0 under `rag/models`) against llama-server on the same GGUFs (`tests/golden/rag-*.json`, `rag_check.py bless`): cosine >= min(0.999, llama.cpp CPU-vs-GPU noise), rerank order and scores, request formats; and in C, each chat server answers `/v1/embeddings` and `/v1/rerank` with 501 "not enabled" |
 | F | the server log: the tune table loaded when the tree has one, no errors or warnings |
@@ -68,7 +69,7 @@ SDKs and chat; T tools.py; E, G, H; IE edited prompts with slots, IS a model's s
 soaks, IA agents, ID the desk setup, IK the checkpoint spill; S the split layer. `T:1/2` runs every second case and loop
 of tools.py, starting at the first: two jobs on two cards share it, and `tests/tools_merge.py CHECK A.json,B.json PREV`
 judges the halves as one run (every request answered once, no more failures than PREV, a count or the previous JSON).
-A run of only A and B needs no card.
+A run of only A, B and EP needs no card.
 
 `~/LLMs/gfx906-tooling/do/ruby-do gate BRANCH` does all of this by itself: it picks the parts the diff touches, writes the
 scope file, splits the parts into jobs for two cards and merges the results into one SUMMARY.txt.

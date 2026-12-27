@@ -107,17 +107,26 @@ public:
 };
 
 // Optional side interface, discovered by cross-cast from Engine. Engine's v1 virtual table stays unchanged.
+// max_new: the most tokens the reply can have, which the slot's context has room for. drafts: the most guesses a round, never more
+// than Info::drafts and often fewer (--mtp); 0: plain decoding. An engine must keep to it whatever Info::drafts says.
 struct NativeRequest { int slot, max_new, drafts; };
 struct NativeResult { int committed = 0, cycles = 0, proposed = 0, accepted = 0; };
+// The counts an engine may report after push() returned true `kept` times, with at most `drafts` guesses a round.
+inline bool native_counts_ok(const NativeResult & r, int kept, int drafts) {
+    return r.committed == kept && r.cycles >= 0 && r.cycles <= kept + 1 &&
+           r.proposed >= r.cycles && (long long) r.proposed <= (long long) r.cycles * drafts &&
+           r.accepted >= 0 && r.accepted <= r.proposed && r.accepted <= kept;
+}
 struct NativeSink {
-    virtual bool cancelled() const = 0;
-    virtual bool push(int32_t token) = 0;
+    virtual bool cancelled() const = 0;        // true: the client has left or the server stops; return soon
+    virtual bool push(int32_t token) = 0;      // the reply's next verified token; false: the reply ends with it
     virtual ~NativeSink() = default;
 };
 struct NativeLoop {
     // Called once after the final prompt read. Pick and verify greedily, breaking ties by lower token ID.
     // Call the sink synchronously. Stop at its first false, keeping exactly the tokens it accepted with true.
-    // Decline with false only before changing state, calling push(), or setting any result counters.
+    // Decline with false only before changing state, calling push(), or setting any result counters: the server then asks for the
+    // rows of the last read() as usual.
     virtual bool generate_native(const NativeRequest &, NativeSink &, NativeResult &) = 0;
     virtual ~NativeLoop() = default;
 };

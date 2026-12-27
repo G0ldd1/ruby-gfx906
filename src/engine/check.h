@@ -107,38 +107,57 @@ private:
         return r;
     }
 
+    // The engine's own loop against plain greedy steps: plain and drafted, ended at several lengths and cancelled. After an end
+    // the state must hold exactly the kept tokens; after a cancelled reply the slot must start over cleanly.
     void native_loop(int max_drafts) {
         auto * native = dynamic_cast<NativeLoop *>(&e_);
         need(native != nullptr, "the engine has no NativeLoop interface");
-        const int drafts = max_drafts < 0 ? i_.drafts : std::min(max_drafts, i_.drafts);
+        const int most = max_drafts < 0 ? i_.drafts : std::min(max_drafts, i_.drafts);
         struct Sink final : NativeSink {
-            explicit Sink(int n) : limit(n) {}
-            bool cancelled() const override { return false; }
+            Sink(int n, bool leave) : limit(n), leave(leave) {}
+            bool cancelled() const override { return leave && (int) ids.size() >= limit; }
             bool push(int32_t token) override {
-                if ((int) ids.size() == limit) { overrun = true; return false; }
+                if (stopped) { overrun = true; return false; }
+                if (cancelled()) { stopped = true; return false; }
                 ids.push_back(token);
-                return (int) ids.size() < limit;
+                stopped = !leave && (int) ids.size() == limit;
+                return !stopped;
             }
             const int limit;
+            const bool leave;
             std::vector<int32_t> ids;
-            bool overrun = false;
+            bool stopped = false, overrun = false;
         };
-        for (int n : {1, 3, 11}) {
+        int made = 0, kept = 0;
+        const auto run = [&](int drafts, int n, bool leave, const std::string & at) {
             e_.go_back(0, 0);
             feed(0, A_, 0);
-            Sink sink(n);
+            Sink sink(n, leave);
             NativeResult result;
-            const std::string at = " after " + std::to_string(n) + " tokens";
-            need(native->generate_native({0, GEN, drafts}, sink, result), "the engine declined" + at);
+            const bool ran = native->generate_native({0, GEN, drafts}, sink, result);
+            need(ran || leave, "the engine declined" + at);
             need(!sink.overrun, "the engine pushed after stop" + at);
             need((int) sink.ids.size() == n && std::equal(sink.ids.begin(), sink.ids.end(), ref_.tok.begin()), "other greedy tokens" + at);
+            if (leave) return;
             need(result.committed == n - 1, "wrong committed count" + at);
+            need(native_counts_ok(result, n - 1, drafts), "inconsistent counts" + at);
+            made += result.proposed; kept += result.accepted;
             const Run next{0, &sink.ids.back(), 1};
             e_.step(&next, 1, 0);
             const auto logits = row(0);
             e_.commit(0, 1);
             need(equal(logits, ref_.row[n]), "next logits differ" + at);
+        };
+        for (int drafts : {0, most}) {
+            const std::string with = ", at most " + std::to_string(drafts) + " drafts";
+            for (int n : {1, 2, 3, 11, GEN - 1}) run(drafts, n, false, " after " + std::to_string(n) + " tokens" + with);
+            for (int n : {0, 5}) {
+                run(drafts, n, true, " when cancelled after " + std::to_string(n) + " tokens" + with);
+                run(drafts, 11, false, " in the reply after a cancelled one" + with);
+            }
+            if (most == 0) break;
         }
+        note_ = std::to_string(kept) + " of " + std::to_string(made) + " drafts right";
     }
 
     void top_rows() {

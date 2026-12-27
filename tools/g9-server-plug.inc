@@ -20,6 +20,7 @@ public:
         : e_(std::move(e)), i_(e_->info()), name_(std::move(name)), close_(std::move(close)),
           native_(native ? dynamic_cast<g9plug::NativeLoop *>(e_.get()) : nullptr), drafts_(drafts) {
         tx = std::make_unique<Text>(path);
+        if (native && !native_) fprintf(stderr, "g9-server: engine %s has no generation loop of its own; G9_ENGINE_LOOP=1 changes nothing\n", name_.c_str());
         if (i_.n_vocab != tx->n_vocab()) throw std::runtime_error("its vocabulary is " + std::to_string(i_.n_vocab) + " tokens, the file's " + std::to_string(tx->n_vocab()));
         if (i_.slots < 1 || i_.chunk < 1 || i_.batch < 1 || i_.rows < 1 + i_.drafts || i_.rows < i_.batch) throw std::runtime_error("its sizes do not fit together");
         S_.resize(i_.slots);
@@ -291,7 +292,7 @@ private:
             if (error) return false;
             if (stopped) { error = "native generation pushed after stop"; return false; }
             pushed = true;
-            if (cancelled()) { stopped = true; return false; }
+            if (cancelled()) { stopped = true; slot.job->out.finish = "cancelled"; return false; }
             if (token < 0 || token >= owner.i_.n_vocab) {
                 error = "native generation returned a token outside the vocabulary";
                 return false;
@@ -342,10 +343,7 @@ private:
             return false;
         }
         if (!sink.stopped) throw std::runtime_error("native generation ended before the reply stopped");
-        const int kept = (int) sink.kept.size();
-        if (result.committed != kept || result.cycles < 0 || result.cycles > kept + 1 ||
-            result.proposed < result.cycles || (int64_t) result.proposed > (int64_t) result.cycles * req.drafts ||
-            result.accepted < 0 || result.accepted > result.proposed || result.accepted > kept)
+        if (!g9plug::native_counts_ok(result, (int) sink.kept.size(), req.drafts))
             throw std::runtime_error("native generation returned inconsistent counts");
 
         S.cur.insert(S.cur.end(), sink.kept.begin(), sink.kept.end());
@@ -550,6 +548,8 @@ static std::unique_ptr<GenEngine> plug_engine(g9plug::Want w, Arch arch, int car
         fprintf(stderr, "g9-server: --engine-check with G9_ENGINE_LOOP=1 requires --engine NAME and --slots 1\n");
         return nullptr;
     }
+    if (requested && !native && mode != "off")
+        fprintf(stderr, "g9-server: G9_ENGINE_LOOP=1 is not used: it needs --engine NAME and --slots 1\n");
     const auto no = [&](const std::string & what) {
         fprintf(stderr, "g9-server: %s; Ruby's own engine runs\n", what.c_str());
         return std::unique_ptr<GenEngine>();
@@ -578,7 +578,7 @@ static std::unique_ptr<GenEngine> plug_engine(g9plug::Want w, Arch arch, int car
             if (!m) throw std::runtime_error("it did not load");
             const g9plug::Info i = m->info();
             if (i.slots != w.slots || i.n_ctx != o.n_ctx) throw std::runtime_error("it loaded with other sizes than it offered");
-            const int offered_drafts = native && w.drafts >= 0 ? std::min(w.drafts, i.drafts) : i.drafts;
+            const int offered_drafts = w.drafts >= 0 ? std::min(w.drafts, i.drafts) : i.drafts;   // --mtp N holds, whatever the engine offers
             if (engine_check) exit(g9plug::Check(*m).run(native, offered_drafts) ? 1 : 0);
             auto g = std::make_unique<PlugEngine>(w.path, std::move(m), e.name, arch == Arch::FLINT ? "</think>" : "</think>\n\n", native, offered_drafts);
             no_hip = i.own_gpu;

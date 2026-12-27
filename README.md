@@ -227,7 +227,7 @@ Two MI50 32 GB at 190 W with Ruby 2.1.3. Everything here is optional; without it
 ## Docs
 
 - **Use it:** [models](docs/models.md) · [`ruby` commands](docs/utilities.md) · [apps](docs/clients.md) · [API](docs/api.md) · [settings](docs/env.md)
-- **Make it yours:** [LoRA adapters](docs/adapters.md) · [chat templates](docs/chat-templates.md) · [fine-tunes](docs/fine-tunes.md) · [plug in an engine](docs/engine-slot.md)
+- **Make it yours:** [LoRA adapters](docs/adapters.md) · [chat templates](docs/chat-templates.md) · [fine-tunes](docs/fine-tunes.md) · [plug in an engine, with its own generation loop if it has one](docs/engine-slot.md)
 - **Understand it:** [how Ruby runs a model](docs/architecture.md) · [quality against llama.cpp](models/README.md#quality) · [benchmarks](bench/README.md)
 - **Everything:** [all the docs](docs/README.md)
 - **Keep up:** [known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24) · [changelog](CHANGELOG.md) · [releases](https://github.com/G0ldd1/ruby-gfx906/releases)

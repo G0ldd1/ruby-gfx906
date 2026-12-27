@@ -8,6 +8,8 @@
 //     break=X   a fault for the checks to find: draft, commit, save, slot, top, back, throw (the 40th step)
 //     native-decline, native-late-decline, native-bad-token, native-overrun, native-throw,
 //     native-bad-result, native-bad-accepted: inject a fault once, then allow recovery
+//     native-overdraft: guess as many tokens a round as info() offers, whatever the request allows
+//     more-drafts: info() offers 6 drafts whatever --mtp says;  no-loop: the engine without a generation loop of its own
 //     native-slow: pace native pushes so a client can disconnect mid-generation
 //     break=native-state: return the right tokens but corrupt the committed state
 #pragma once
@@ -28,13 +30,13 @@ static uint64_t mix(uint64_t h, uint64_t a, uint64_t b) {
     return h ^ (h >> 31);
 }
 
-class Model : public g9plug::Engine, public g9plug::NativeLoop {
+class Model : public g9plug::Engine {
 public:
     Model(const g9plug::Want & w, const g9plug::Offer & o) : tx_(w.path), S_(w.slots) {
         const int V = tx_.n_vocab();
         i_.n_vocab = word("vocab") ? V - 1 : V; i_.n_embd = 64; i_.n_ctx = o.n_ctx; i_.slots = w.slots;
         i_.chunk = 128; i_.batch = word("batch") ? 4 : 1;
-        i_.drafts = word("plain") || w.drafts == 0 ? 0 : w.drafts < 0 ? 4 : std::min(w.drafts, 6);
+        i_.drafts = word("more-drafts") ? 6 : word("plain") || w.drafts == 0 ? 0 : w.drafts < 0 ? 4 : std::min(w.drafts, 6);
         i_.rows = i_.batch * (1 + i_.drafts); i_.top = word("plain") ? 0 : 64; i_.saves = !word("keep"); i_.own_gpu = true;
         std::string plain = "\n .,abcdefghijklmnopqrstuvwxyz";
         for (int t = 0; t < V && say_.size() < 3000; ++t) {
@@ -109,7 +111,7 @@ public:
         }
         return max;
     }
-    bool generate_native(const g9plug::NativeRequest & req, g9plug::NativeSink & sink, g9plug::NativeResult & out) override {
+    bool generate(const g9plug::NativeRequest & req, g9plug::NativeSink & sink, g9plug::NativeResult & out) {
         here();
         out = {};
         const auto fault = [&](const char * name) {
@@ -122,7 +124,7 @@ public:
         const bool slow = word("native-slow");
         Slot & S = S_.at(req.slot);
         const int limit = std::min(req.max_new, i_.n_ctx - (int) S.h.size());
-        const int depth = std::max(0, std::min(req.drafts, i_.drafts));
+        const int depth = word("native-overdraft") ? i_.drafts : std::max(0, std::min(req.drafts, i_.drafts));
         fprintf(stderr, "toy: native-start max_new=%d drafts=%d\n", req.max_new, req.drafts);
         std::vector<float> logits(i_.n_vocab);
         const auto pick = [&](uint64_t h) {
@@ -240,6 +242,13 @@ private:
     std::thread::id th_;
 };
 
+// The same engine with a generation loop of its own (G9_ENGINE_LOOP)
+class LoopModel final : public Model, public g9plug::NativeLoop {
+public:
+    using Model::Model;
+    bool generate_native(const g9plug::NativeRequest & req, g9plug::NativeSink & sink, g9plug::NativeResult & out) override { return generate(req, sink, out); }
+};
+
 static g9plug::Offer check(const g9plug::Want & w) {
     if (!getenv("G9_TOY")) return {"G9_TOY is not set"};
     if (word("require-q8") && !w.kv_q8) return {"expected a q8_0 KV request"};
@@ -249,7 +258,8 @@ static g9plug::Offer check(const g9plug::Want & w) {
 }
 static std::unique_ptr<g9plug::Engine> load(const g9plug::Want & w, const g9plug::Offer & o) {
     if (word("noload")) throw std::runtime_error("out of memory on the card");
-    return std::make_unique<Model>(w, o);
+    if (word("no-loop")) return std::make_unique<Model>(w, o);
+    return std::make_unique<LoopModel>(w, o);
 }
 static g9plug::Register r1({"toy", g9plug::API, getenv("G9_TOY") && !word("byname") ? 1 : 0, check, load});
 static g9plug::Register r2({"toy-old", g9plug::API + 1, 0, check, load});
