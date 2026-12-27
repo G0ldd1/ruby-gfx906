@@ -202,9 +202,15 @@ static int lookup_strip_level() {
 static std::vector<int32_t> lookup_strip(const Text & tx, const std::vector<int32_t> & T) {
     std::vector<int32_t> alt;
     if (lookup_strip_level() <= 0 || T.size() < 16) return alt;
+    // every token's piece, from a table made once (tx.piece made a string a token: ~3 of this function's ~5 ms at 80K)
+    static const std::vector<std::string> pc = [&] {
+        std::vector<std::string> v(tx.n_vocab());
+        for (int i = 0; i < (int) v.size(); ++i) v[i] = tx.piece(i);
+        return v;
+    }();
     std::string s;
     s.reserve(T.size() * 4);
-    for (int32_t t : T) if (t >= 0) s += tx.piece(t); else if (s.empty() || s.back() != '\n') s += '\n';   // an image's rows (negative ids) end a numbered run
+    for (int32_t t : T) if (t >= 0) s += t < (int32_t) pc.size() ? pc[t] : tx.piece(t); else if (s.empty() || s.back() != '\n') s += '\n';   // an image's rows (negative ids) end a numbered run
     for (const std::string & seg : lookup_lines(s, lookup_strip_level())) {
         const std::vector<int32_t> v = tx.tokenize(seg, false, false);
         if (!alt.empty()) alt.push_back(-1);
