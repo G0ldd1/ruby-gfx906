@@ -48,12 +48,17 @@ On by default:
 | `G9_MMQK_SHARE`, `G9_GDN_SOPT`, `G9_MOE_DEV` | Prompt reading: each expert weight decoded once for more rows, a shorter recurrent scan, expert rows grouped on the card | |
 | `G9_MV_KQ` | Qwen3.8-27B: own readers for Q4_K and Q5_K matrices | |
 | `G9_LOOKUP_TRAIL` | Prompt lookup keeps copying after a changed line. The idea is from the [gfx900 fork](https://github.com/vega-bench/ruby-gfx900) | brabsmit |
+| `G9_DRAFT_SPECIAL` | MTP can draft special tokens such as `<tool_call>` when its vocabulary is cut. Same replies | |
+| `G9_MTP_FILL` | MTP skips work for tokens nobody drafts from. `0` runs the whole layer | |
+| `ROC_ACTIVE_WAIT_TIMEOUT` | Ruby waits for the card by polling for up to 2 ms. This keeps one CPU core busy while it writes. `0`: as in 2.2.2 | |
 
 Off by default:
 
 - **`G9_PNXT_A=2`** starts the next step early on a layer split. Thanks to urani-dev ([#86](https://github.com/G0ldd1/ruby-gfx906/discussions/86)).
 - **`G9_PEN_MTP=1`** keeps MTP for requests with penalties. Thanks to aberthondeleo for [#64](https://github.com/G0ldd1/ruby-gfx906/pull/64).
-- **`--kv tq4`** is a 4-bit KV cache, about a quarter the size of f16. It changes replies. Thanks to glock2how for [#94](https://github.com/G0ldd1/ruby-gfx906/pull/94), which also adds [experimental Q8 attention kernels, a combined expert kernel for UD-IQ4_XS, HIP graphs and n-gram loading past the page cache](docs/env.md#added-in-223-off-by-default).
+- **`--kv tq4`** is a 4-bit KV cache, about a quarter the size of f16. It changes replies. Thanks to glock2how for [#94](https://github.com/G0ldd1/ruby-gfx906/pull/94), which also adds [experimental Q8 attention kernels, a combined expert kernel for UD-IQ4_XS, HIP graphs, an index for prompt lookup and n-gram loading past the page cache](docs/env.md#added-in-223-off-by-default).
+- **`G9_TOOL_CHECKPOINT=1`** lets Qwen3.5 and Qwen3.8 read only what is new after a tool call. The next reply can differ slightly, so it stays off.
+- **`G9_DRAFT_SHORTLIST=1`**, **`G9_QSA_TK=1`** and **`G9_PLE_PIPE=1`** are experiments for drafting and long prompts. [Settings](docs/env.md)
 
 ### Muse Glimmer
 
@@ -63,6 +68,7 @@ Off by default:
 - `g9-kld` measures its accuracy. Thanks to brabsmit for [#89](https://github.com/G0ldd1/ruby-gfx906/pull/89).
 - A faster decode kernel, `G9_GL_W4_DOT4` ([#100](https://github.com/G0ldd1/ruby-gfx906/pull/100)), and draft lengths that adapt, `G9_GL_DRAFT_ADAPT` ([#101](https://github.com/G0ldd1/ruby-gfx906/pull/101)). Thanks to randomdreft.
 - Several chats at once with `--slots` ([#102](https://github.com/G0ldd1/ruby-gfx906/pull/102)), and prompts read as a pipeline on two cards with `G9_GL_PF_PIPE`, off by default ([#103](https://github.com/G0ldd1/ruby-gfx906/pull/103)). Thanks to randomdreft.
+- `G9_GL_BATCH_Q8_ATTN=1` lets several chats share a pass on files such as Q4_K_M. Off by default.
 
 ### Inkling 2 Mini
 
@@ -74,6 +80,7 @@ Off by default:
 - **Two cards.** A timeout names the card and what it was waiting for, and an error clears both cards. Thanks to iskyun for reporting [#57](https://github.com/G0ldd1/ruby-gfx906/issues/57).
 - **Qwen3.8-27B on a tensor split** stops reading a prompt when the client leaves.
 - **Muse Glimmer** checks an image's size before it decodes it, and one image no longer holds up the others. It also no longer keeps drafted text past the end of a reply. Both found by brabsmit.
+- **Chat template settings** sent as `null` count as not given, and a request can turn thinking off when the server has its own effort set.
 - **A long prompt** is no longer held up without end by shorter ones.
 - **Shorter pauses** when eight Qwen4 chats run at once.
 
