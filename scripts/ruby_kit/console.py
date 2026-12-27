@@ -130,6 +130,25 @@ class Console(http.server.BaseHTTPRequestHandler):
                 if (not isinstance(body.get("cards"), list) or not 1 <= len(body["cards"]) <= 2 or
                         any(type(x) not in (int, float) or not 0 < x <= 512 for x in body["cards"])):
                     raise ValueError
+                if "registered" in body:
+                    if not self.admin():
+                        return self.fail(403, "forbidden", "Reading a registered GGUF requires the model admin key.")
+                    name, router = body["registered"], self.server.router
+                    if not isinstance(name, str) or name not in router.backends or router.typ(name) != "chat":
+                        raise ValueError
+                    if not self.server.inspection.acquire(blocking=False):
+                        return self.fail(409, "busy", "A file check is in progress.")
+                    try:
+                        import ruby
+                        from .configure import registered_preview
+                        from .common import KitError
+                        from .gguf import GGUFError
+                        result = registered_preview(ruby, router.mdir, router.backends[name].entry, body)
+                    except (KitError, GGUFError, OSError, IndexError):
+                        return self.fail(422, "inspection_failed", "Check the model files and selected layout with ruby configure on the host.")
+                    finally:
+                        self.server.inspection.release()
+                    return self.reply(200, result)
                 return self.reply(200, plan(body))
             except (ValueError, TypeError, KeyError, OverflowError, ArithmeticError, AttributeError):
                 return self.fail(400, "invalid_plan", "Check the model, layout and memory budget.")

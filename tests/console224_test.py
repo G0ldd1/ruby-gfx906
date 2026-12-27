@@ -186,6 +186,28 @@ class TestConsole(unittest.TestCase):
         self.assertNotIn(b"gguf", data)
         self.assertNotIn(b"fixture", data)
 
+    def test_gguf_matches_cli(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from plan224_test import model_file
+        filename = Path(self.srv.router.mdir) / "27.gguf"
+        model_file(filename)
+        cli = Path(__file__).resolve().parents[1] / "scripts" / "ruby.py"
+        payload = dict(registered="qwen3.8-27b", cards=[16], layout="single",
+                       preset="coding", mtp=0, kv="tq4", slots=2)
+        self.assertEqual(self.request("plan", body=payload)[0], 403)
+        bad = dict(payload, file=str(filename))
+        self.assertEqual(self.request("plan", body=bad, admin=True)[0], 400)
+        status, body = self.request("plan", body=payload, admin=True)
+        self.assertEqual(status, 200, body)
+        web = json.loads(body)
+        self.assertNotIn(str(filename).encode(), body)
+        out = subprocess.check_output([sys.executable, "-IB", str(cli), "configure", str(filename),
+                                       "--vram", "16", "--layout", "single", "--preset", "coding", "--kv", "tq4",
+                                       "--mtp", "0", "--slots", "2", "--json"], timeout=12)
+        local = json.loads(out)
+        for key in ("cards", "settings", "fits", "host_gib", "limiting_card"):
+            self.assertEqual(local[key], web[key], key)
+
     def test_stream(self):
         req = ruby_ops.Request("id", "model", "gen", time.monotonic())
         obs = ruby_ops.StreamTimings()

@@ -43,6 +43,8 @@ printf '%s\n' '{"model":"qwen4","cards":[16,16],"weights_gib":22,"ctx":32768,"sl
 
 Optional `model_facts` keys include `arch` (GGUF architecture), `slots_max`, `ctx_max`, `work_gib`, `kv_kib` (f16 KiB per slot-token), `draft` (`"built-in"`, `"external"`, `"none"`, or `"unknown"`), `draft_gib` (the part of total weights attributable to the draft), `projector_gib`, `projector_host_gib`, `host_base_gib`, and `adapter_gib`. A host-KV estimate also takes `host_kv_kib` (raw host KiB per slot-token at the selected KV type) and `host_kv_work_gib` (GPU ring and buffer GiB for the requested slot count). The request expresses host KV with `kv_host: true` and adapters with `adapter: "gguf"` or `adapter: "lora"`. Supply zero explicitly when a known host or draft allocation is zero.
 
+For quantised Qwen4 cache, include the original `kv_kib` per slot-token and its unquantised `kv_indexer_kib` portion. Give `kv_shared_kib` separately per context token, shared across slots. Host KV also needs `host_kv_device_kib` for the remaining device rows. Without the required facts the planner reports unknown fit. The console's registered GGUF mode and `ruby configure` can calculate the allocation from a local model instead.
+
 The result contains `fits`, `cards`, `settings`, `warnings`, `host_gib`, `active_cards`, `limiting_card`, and `confidence`. `fits: null` means a decision is unavailable. A card can have a negative `free_gib` when over budget. The pure planner's row and tensor breakdowns are partial, because total weights cannot establish replicated or per-rank allocations. The GGUF CLI estimates those layouts separately. JSON values carry numeric data and fixed labels. Registry and companion paths stay outside the pure contract.
 
 ## Compare before applying

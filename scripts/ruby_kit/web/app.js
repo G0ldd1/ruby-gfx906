@@ -144,7 +144,8 @@ function settings(m){
  '<label>Model<select name="model" id="planModel">'+modelOpts(m.id)+'</select></label>'+
  '<label>Workload<select name="preset" id="preset">'+opts([['chat','Everyday chat'],['coding','Coding'],['agents','Unattended agents'],['long','Long context'],['throughput','Throughput']],'chat')+'</select></label>'+
  '<label>Cards in GiB, separated by commas<input name="cards" required value="'+esc(capacity)+'"></label>'+
- '<label>Weights in GiB<input type="number" name="weights_gib" min="0.01" step="any" required value="'+esc(m.weights_gib)+'"></label>'+
+ (data.admin?'<label>Memory source<select name="source"><option value="file">Registered GGUF</option><option value="estimate">Manual estimate</option></select></label>':'')+
+ '<label>Weights in GiB<input type="number" name="weights_gib" min="0.01" step="any" required value="'+esc(m.weights_gib)+'" '+(data.admin?'disabled':'')+'></label>'+
  '<label>Layout<select name="layout">'+opts(['auto','single','row','layer','tensor'].map(k=>[k,k]))+'</select></label>'+
  '<label>KV format<select name="kv">'+opts([['f16','F16'],['q8_0','Q8'],['tq4','TQ4']])+'</select></label>'+
  '<label>Context override<input type="number" min="1" name="ctx" placeholder="From workload"></label>'+
@@ -160,8 +161,9 @@ async function plan(form){
  for(const field of ['ctx','slots','weights_gib','mtp']){
    if(!request[field])delete request[field];else if(request[field]!=='auto')request[field]=Number(request[field]);
  }
- request.model=row.family||row.id;
- request.model_facts=row.facts||{};
+ if(request.source==='file'){request.registered=row.id;delete request.model;delete request.weights_gib}
+ else{request.model=row.family||row.id;request.model_facts=row.facts||{}}
+ delete request.source;
  const result=await api('plan',request);
  if(!form.isConnected||stamp!==session)return;
  const title=result.fits==null?'More information needed':result.fits?'Estimated to fit':'Does not fit this configuration';
@@ -274,6 +276,7 @@ function confirmOperation(action,id){
 }
 document.addEventListener('change',e=>{
  if(e.target.id==='model'){selected=e.target.value;render(true)}
+ if(e.target.name==='source')$('#plan').elements.weights_gib.disabled=e.target.value==='file';
  if(e.target.id==='planModel'){
   selected=e.target.value;
   $('#plan').elements.weights_gib.value=data.models.find(m=>m.id===selected)?.weights_gib??'';

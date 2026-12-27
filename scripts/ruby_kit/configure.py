@@ -413,6 +413,60 @@ def show_plan(result):
         print("  note: " + warning)
 
 
+def preview_companions(a, rb, loaded, mdir, entry):
+    from . import gguf, library
+
+    path = loaded.path
+    env = entry.get("env") or {}
+    _, _, catalog = library.matching_catalog(rb, path)
+    expected = library.companion_paths(path, entry, catalog, rb, mdir)
+    mm = None if a.no_vision else os.path.abspath(a.mmproj) if a.mmproj else expected.get("projector")
+    if mm and not os.path.isfile(mm):
+        if a.mmproj or entry.get("mmproj"):
+            raise KitError("The nominated vision projector is missing. Restore it or choose --no-vision.")
+        mm = None
+    if entry.get("mtp_head") and not a.no_mtp and a.mtp != 0:
+        head_path = expected["MTP head"]
+        try:
+            loaded.head = library.companion(head_path, "MTP head", loaded)
+        except (gguf.GGUFError, OSError):
+            raise KitError("The registered MTP GGUF is missing or malformed. Restore it or use --no-mtp.") from None
+    if env.get("G9_PLE"):
+        try:
+            table = library.companion(expected["lookup table"], "lookup table", loaded)
+        except (gguf.GGUFError, OSError):
+            raise KitError("The registered lookup GGUF is missing or malformed.") from None
+        loaded.lookup = table.by_name[fit.PLE]
+    if loaded.c.family == "qwen" and loaded.c.qwen4 and loaded.c.ple_layer >= 0 and not loaded.host_ram:
+        raise KitError("The Qwen4 lookup table is missing. Restore the model shards or register a compatible lookup GGUF.")
+    return mm, expected
+
+
+def registered_preview(rb, mdir, entry, payload):
+    """Read only paths from the existing registry. Never launch, write or apply settings."""
+    from types import SimpleNamespace
+    from . import plan224
+
+    if set(payload) - {"registered", "cards", "preset", "ctx", "slots", "kv", "mtp", "layout", "kv_host", "no_vision"}:
+        raise ValueError
+    settings, _ = plan224.settings_for(payload)
+    no_vision = payload.get("no_vision", False)
+    if type(no_vision) is not bool:
+        raise ValueError
+    settings.pop("adapter")
+    opts = SimpleNamespace(**settings, adapter=None, lora=None, host_gib=None, no_mtp=False,
+                           no_vision=no_vision, mmproj=None, one_card=False, split=False)
+    loaded = planner.Loaded(rb.model_path(mdir, entry["file"])).need_chat()
+    mm, expected = preview_companions(opts, rb, loaded, mdir, entry)
+    cards = [dict(index=i, vram=int(gib * plan224.GIB)) for i, gib in enumerate(payload["cards"])]
+    _, result = selected(opts, loaded, cards, mm)
+    if loaded.head_note or expected.get("projector") and not mm and not no_vision:
+        result["warnings"].append("Check companion files in the model library.")
+    if entry.get("args") or set(entry.get("env") or {}) - {"G9_PLE"}:
+        result["warnings"].append("Additional launch overrides were excluded. Review the saved model with ruby compare.")
+    return result
+
+
 def run_settings(a, rb):
     """The explicit configuration path. No launch happens here."""
     import json
@@ -436,27 +490,7 @@ def run_settings(a, rb):
     auto_head = loaded.head
     entry = rb.load_registry(rb.registry_path(mdir, a.registry))["models"].get(a.model, {})
     env = entry.get("env") or {}
-    _, _, catalog = library.matching_catalog(rb, path)
-    expected = library.companion_paths(path, entry, catalog, rb, mdir)
-    mm = None if a.no_vision else os.path.abspath(a.mmproj) if a.mmproj else expected.get("projector")
-    if mm and not os.path.isfile(mm):
-        if a.mmproj or entry.get("mmproj"):
-            raise KitError("The nominated vision projector is missing. Restore it or choose --no-vision.")
-        mm = None
-    if entry.get("mtp_head") and not a.no_mtp and a.mtp != 0:
-        head_path = expected["MTP head"]
-        try:
-            loaded.head = library.companion(head_path, "MTP head", loaded)
-        except (gguf.GGUFError, OSError):
-            raise KitError("The registered MTP GGUF is missing or malformed. Restore it or use --no-mtp.") from None
-    if env.get("G9_PLE"):
-        try:
-            table = library.companion(expected["lookup table"], "lookup table", loaded)
-        except (gguf.GGUFError, OSError):
-            raise KitError("The registered lookup GGUF is missing or malformed.") from None
-        loaded.lookup = table.by_name[fit.PLE]
-    if loaded.c.family == "qwen" and loaded.c.qwen4 and loaded.c.ple_layer >= 0 and not loaded.host_ram:
-        raise KitError("The Qwen4 lookup table is missing. Restore the model shards or register a compatible lookup GGUF.")
+    mm, expected = preview_companions(a, rb, loaded, mdir, entry)
     cards = rb.detect_cards(a.vram)
     if not cards:
         raise KitError("No gfx906 card found. Use --vram 16 or --vram 16,16 for a simulation.")
