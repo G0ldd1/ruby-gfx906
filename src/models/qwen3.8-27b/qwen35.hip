@@ -2680,6 +2680,240 @@ __global__ void k_moe_out(const float * __restrict__ dn, int K, int n, const flo
     out[t * os + i] = a + sh[t * os + i] * sg[t];
 }
 
+// ---------------------------------------------------------------- prefill MoE glue in fewer serial steps, the same results
+// G9_MOE_GLUE (default 1; 0: k_router_gemm / k_moe_group / k_moe_route2 / k_moe_out as before). A 1890-token chunk on the MI50 (harness,
+// every output compared): k_moe_group 115 -> 27 us (its per-expert offsets were a 256-step loop on one thread: now a wave
+// scan; the ids stay in registers between the count and the rows; 4 threads an expert fill the items), k_moe_route2
+// 124 -> 46 us (a wave a token, no block barriers; the same sums in the same order), k_moe_out 226 -> 197 us (float4),
+// the router GEMM 580 -> 466 us (below).
+static bool moe_glue() { static const bool on = !getenv("G9_MOE_GLUE") || atoi(getenv("G9_MOE_GLUE")) != 0; return on; }
+// k_moe_group's rows, items and counts (integers: the offsets the same; an expert's rows in atomic order as before).
+// ne <= 512.
+__global__ void __launch_bounds__(1024) k_moe_group_s7(const int * __restrict__ ids, int nz, int K, int ne, MoeItems mi,
+        int * __restrict__ rtok, int * __restrict__ srow, int * __restrict__ cnt) {
+    __shared__ int c[512], off[513], oi[3][513], ws[4][8];
+    const int tid = threadIdx.x, ln = tid & 63, wv = tid >> 6;
+    for (int e = tid; e < ne; e += 1024) c[e] = 0;
+    __syncthreads();
+    constexpr int NI = 16;   // ids kept in registers between the count and the rows (nz <= 16384; the rest reloads)
+    int idr[NI];
+#pragma unroll
+    for (int u = 0; u < NI; ++u) { const int i = tid + 1024 * u; idr[u] = i < nz ? ids[i] : 0; }
+#pragma unroll
+    for (int u = 0; u < NI; ++u) if (tid + 1024 * u < nz) atomicAdd(&c[idr[u]], 1);
+    for (int i = tid + 1024 * NI; i < nz; i += 1024) atomicAdd(&c[ids[i]], 1);
+    __syncthreads();
+    int v[4] = {0, 0, 0, 0}, s[4];
+    if (tid < 512) {
+        if (tid < ne) {
+            const int p = (c[tid] + mi.pad_mask) & ~mi.pad_mask;
+            v[0] = p;
+#pragma unroll
+            for (int j = 0; j < 3; ++j) v[1 + j] = mi.m[j] ? (p + mi.m[j] - 1) / mi.m[j] : 0;
+        }
+#pragma unroll
+        for (int a = 0; a < 4; ++a) {
+            int x = v[a];
+#pragma unroll
+            for (int o = 1; o < 64; o <<= 1) { const int y = __shfl_up(x, o, 64); if (ln >= o) x += y; }
+            s[a] = x;
+            if (ln == 63) ws[a][wv] = x;
+        }
+    }
+    __syncthreads();
+    if (tid < 512) {
+#pragma unroll
+        for (int a = 0; a < 4; ++a) { int pre = 0; for (int w = 0; w < wv; ++w) pre += ws[a][w]; s[a] += pre; }
+        if (tid < ne) {
+            off[tid] = s[0] - v[0];
+#pragma unroll
+            for (int j = 0; j < 3; ++j) oi[j][tid] = s[1 + j] - v[1 + j];
+        }
+        if (tid == ne - 1) {
+            off[ne] = s[0]; cnt[0] = s[0];
+#pragma unroll
+            for (int j = 0; j < 3; ++j) { oi[j][ne] = s[1 + j]; cnt[1 + j] = s[1 + j]; }
+        }
+    }
+    __syncthreads();
+    for (int e = tid; e < ne; e += 1024) for (int r = off[e] + c[e]; r < off[e + 1]; ++r) rtok[r] = 0;   // pad rows only: the others get a token below
+    for (int j = 0; j < 3; ++j) {
+        if (!mi.m[j]) continue;
+        int2 * it = (int2 *) mi.it[j];
+        const int m = mi.m[j];
+        for (int x = tid; x < 4 * ne; x += 1024) {   // 4 threads an expert, every 4th item each
+            const int e = x >> 2, q = x & 3;
+            for (int r = off[e] + q * m, k = oi[j][e] + q; r < off[e + 1]; r += 4 * m, k += 4) it[k] = make_int2(e | min(m, off[e + 1] - r) << 16, r);
+        }
+        for (int k = oi[j][ne] + tid; k < mi.imax[j]; k += 1024) it[k] = make_int2(0, 0);
+    }
+    __syncthreads();
+    for (int e = tid; e < ne; e += 1024) c[e] = off[e];
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < NI; ++u) { const int i = tid + 1024 * u; if (i < nz) { const int r = atomicAdd(&c[idr[u]], 1); rtok[r] = i / K; srow[i] = r; } }
+    for (int i = tid + 1024 * NI; i < nz; i += 1024) { const int r = atomicAdd(&c[ids[i]], 1); rtok[r] = i / K; srow[i] = r; }
+}
+
+// k_moe_route2 with a wave a token (4 tokens a 256-thread block, no block barriers): lane l holds experts l + 64 j
+// (j < 4), as thread l + 64 j of k_moe_route2's wave j. The same values in the same order: max (order-free), each
+// wave j's butterfly sum of exp, then 0 + w0 + w1 + w2 + w3 (block_sum's order); the K picks are the same total order
+// (larger p, then lower id); the weights as before; ws . x: each lane's four partial sums are threads l + 64 j's own
+// (i = l + 64 j + 256 m, m ascending), each wave-summed by the same butterfly, then added in block_sum's order.
+// n <= 256, K <= 64.
+__global__ void __launch_bounds__(256) k_moe_route_s7(const float * __restrict__ lg, int n, int K, float scale, const float * __restrict__ ws,
+        const float * __restrict__ x, int E, int * __restrict__ ids, float * __restrict__ wts, float * __restrict__ sg, int nt) {
+    const int l = threadIdx.x & 63, t = blockIdx.x * 4 + (threadIdx.x >> 6);
+    if (t >= nt) return;   // whole waves
+    lg += (int64_t) t * n; ids += t * K; wts += t * K;
+    float lv[4], p[4], key[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { const int e = l + 64 * j; lv[j] = e < n ? lg[e] : -INFINITY; }
+    float mx = fmaxf(fmaxf(lv[0], lv[1]), fmaxf(lv[2], lv[3]));
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 64));
+    float ex[4], ws4[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { const int e = l + 64 * j; ex[j] = e < n ? expf(lv[j] - mx) : 0.0f; ws4[j] = ex[j]; }
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) ws4[j] += __shfl_xor(ws4[j], o, 64);
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) sum += ws4[j];
+    const float rs = 1.0f / sum;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { const int e = l + 64 * j; p[j] = ex[j] * rs; key[j] = e < n ? p[j] : -INFINITY; }
+    float pw = 0.0f; int pid = 0;   // lane k < K keeps pick k
+    float acc = 0.0f;   // the sum of the K picked weights, in pick order (every lane, the same)
+    for (int k = 0; k < K; ++k) {
+        float bv = key[0]; int bi = l < n ? l : 0x7fffffff;
+#pragma unroll
+        for (int j = 1; j < 4; ++j) { const int e = l + 64 * j; const int ei = e < n ? e : 0x7fffffff; if (key[j] > bv || (key[j] == bv && ei < bi)) { bv = key[j]; bi = ei; } }
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) {
+            const float a = __shfl_xor(bv, o, 64); const int ai = __shfl_xor(bi, o, 64);
+            if (a > bv || (a == bv && ai < bi)) { bv = a; bi = ai; }
+        }
+        // the winner's p: its key is p (keys of picked experts are -inf, never the max while n >= K)
+        if (l == k) { pid = bi; pw = bv; }
+        acc += bv;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) if (l + 64 * j == bi) key[j] = -INFINITY;
+    }
+    if (l < K) { ids[l] = pid; wts[l] = pw / fmaxf(acc, 6.103515625e-5f) * scale; }
+    if (ws) {
+        x += (int64_t) t * E;
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (E == 2048) {   // every load first, then the same sums in the same order
+            float xv[4][8], wv[4][8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int m = 0; m < 8; ++m) { xv[j][m] = x[l + 64 * j + 256 * m]; wv[j][m] = ws[l + 64 * j + 256 * m]; }
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int m = 0; m < 8; ++m) d[j] += wv[j][m] * xv[j][m];
+        } else
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            for (int i = l + 64 * j; i < E; i += 256) d[j] += ws[i] * x[i];
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) d[j] += __shfl_xor(d[j], o, 64);
+        }
+        float dd = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) dd += d[j];
+        if (l == 0) sg[t] = 1.0f / (1.0f + expf(-dd));
+    }
+}
+
+// k_moe_out with 4 consecutive elements a thread (float4 loads and stores): each element's sum as before (slot order,
+// a += w dn from 0, then + sh sg). n % 4 == 0, rows 16-byte aligned. K <= 8: the K rows' loads are issued first.
+__global__ void __launch_bounds__(256) k_moe_out_s7(const float * __restrict__ dn, int K, int n, const float * __restrict__ w, const int * __restrict__ srow,
+                          const float * __restrict__ sh, const float * __restrict__ sg, float * __restrict__ out, int64_t os) {
+    const int i = 4 * (blockIdx.x * 256 + threadIdx.x), t = blockIdx.y;
+    if (i >= n) return;
+    float4 d[8]; float wk[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) if (k < K) {
+        const int64_t row = srow ? srow[t * K + k] : (int64_t) t * K + k;
+        d[k] = *(const float4 *) (dn + row * n + i); wk[k] = w[t * K + k];
+    }
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) if (k < K) { a0 += wk[k] * d[k].x; a1 += wk[k] * d[k].y; a2 += wk[k] * d[k].z; a3 += wk[k] * d[k].w; }
+    const float4 s = *(const float4 *) (sh + t * os + i); const float g = sg[t];
+    *(float4 *) (out + t * os + i) = make_float4(a0 + s.x * g, a1 + s.y * g, a2 + s.z * g, a3 + s.w * g);
+}
+
+// k_router_gemm's sums (each logit: a 32-term fmaf chain from 0 a k tile, in k order, added to the running sum in tile
+// order) on 64 x 64 tiles: 4 x 4 logits a thread, operands read from LDS as float4, two LDS buffers (one barrier a
+// tile), the next tile's W and x rows loaded as float4 into registers while this one computes. E % 32 == 0, rows 16-byte
+// aligned. 1890 tokens x 256 experts x 2048: 580 -> 466 us (333 tokens: 223 -> 197 us; 64: 170 -> 169 us).
+__global__ void __launch_bounds__(256) k_router_gemm_s7(const float * __restrict__ W, const float * __restrict__ x, int E, int N, int nt,
+        float * __restrict__ out) {
+    constexpr int BN = 64, BT = 64, NTH = 256, TX = BN / 4, LW = BN * 32 / NTH / 4, LX = BT * 32 / NTH / 4, PN = BN + 4, PT = BT + 4;
+    __shared__ __attribute__((aligned(16))) float ws[2][32][PN], xs[2][32][PT];
+    const int n0 = blockIdx.x * BN, t0 = blockIdx.y * BT, tid = threadIdx.x, tx = tid % TX, ty = tid / TX;
+    float acc[4][4] = {};
+    float4 rw[LW], rx[LX];   // element l = tid + NTH u: row l / 8, k 4 (l % 8) of the tile
+    auto fetch = [&](int k0) {
+#pragma unroll
+        for (int u = 0; u < LW; ++u) { const int l = tid + NTH * u, r = l / 8, k = 4 * (l % 8);
+            rw[u] = n0 + r < N ? *(const float4 *) &W[(int64_t) (n0 + r) * E + k0 + k] : make_float4(0, 0, 0, 0); }
+#pragma unroll
+        for (int u = 0; u < LX; ++u) { const int l = tid + NTH * u, r = l / 8, k = 4 * (l % 8);
+            rx[u] = t0 + r < nt ? *(const float4 *) &x[(int64_t) (t0 + r) * E + k0 + k] : make_float4(0, 0, 0, 0); }
+    };
+    auto stash = [&](int b) {
+#pragma unroll
+        for (int u = 0; u < LW; ++u) { const int l = tid + NTH * u, r = l / 8, k = 4 * (l % 8);
+            ws[b][k][r] = rw[u].x; ws[b][k + 1][r] = rw[u].y; ws[b][k + 2][r] = rw[u].z; ws[b][k + 3][r] = rw[u].w; }
+#pragma unroll
+        for (int u = 0; u < LX; ++u) { const int l = tid + NTH * u, r = l / 8, k = 4 * (l % 8);
+            xs[b][k][r] = rx[u].x; xs[b][k + 1][r] = rx[u].y; xs[b][k + 2][r] = rx[u].z; xs[b][k + 3][r] = rx[u].w; }
+    };
+    fetch(0);
+    stash(0);
+    __syncthreads();
+    int b = 0;
+    for (int k0 = 0; k0 < E; k0 += 32) {
+        const bool more = k0 + 32 < E;
+        if (more) fetch(k0 + 32);
+        float tp[4][4] = {};
+#pragma unroll 8
+        for (int k = 0; k < 32; ++k) {
+            const float4 a = *(const float4 *) &ws[b][k][4 * tx], c = *(const float4 *) &xs[b][k][4 * ty];
+            const float av[4] = {a.x, a.y, a.z, a.w}, cv[4] = {c.x, c.y, c.z, c.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) tp[i][j] = fmaf(av[i], cv[j], tp[i][j]);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[i][j] += tp[i][j];
+        if (more) stash(b ^ 1);   // the other buffer: its readers passed the previous barrier
+        __syncthreads();
+        b ^= 1;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int t = t0 + 4 * ty + j;
+        if (t >= nt) continue;
+        const int n = n0 + 4 * tx;
+        if (n + 3 < N) *(float4 *) &out[(int64_t) t * N + n] = make_float4(acc[0][j], acc[1][j], acc[2][j], acc[3][j]);
+        else for (int i = 0; i < 4; ++i) if (n + i < N) out[(int64_t) t * N + n + i] = acc[i][j];
+    }
+}
+
 #include "qwen4_vision_rope.inc"
 #include "qwen4.inc"
 
@@ -4054,7 +4288,9 @@ void Qwen35::layer_moe(int il, int nt) {
         static const bool rpf = !getenv("G9_ROUTER_PF") || atoi(getenv("G9_ROUTER_PF")) != 0;
         const dim3 g64((NE + 63) / 64, (nt + 63) / 64), g32((NE + 31) / 32, (nt + 31) / 32);
         float * lg = mlog_.as<float>();
-        if (rt == 64) { if (rpf) k_router_gemm<64, 64, true><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); else k_router_gemm<64, 64, false><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); }
+        if (moe_glue() && NE % 4 == 0 && !(((uintptr_t) Wr32 | (uintptr_t) x | (uintptr_t) lg) & 15))
+            k_router_gemm_s7<<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
+        else if (rt == 64) { if (rpf) k_router_gemm<64, 64, true><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); else k_router_gemm<64, 64, false><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); }
         else if (rpf) k_router_gemm<32, 32, true><<<g32, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
         else k_router_gemm<32, 32, false><<<g32, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
     }
@@ -4062,7 +4298,9 @@ void Qwen35::layer_moe(int il, int nt) {
     else mv_f32(*Wrp, 0, x, E, mlog_.as<float>(), NE, nt, st_);
     int * ids = msel_.as<int>();
     float * wts = (float *) (ids + (size_t) mnb_ * K), * sg = wts + (size_t) mnb_ * K;
-    if (c.qwen4) k_moe_route2<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
+    if (c.qwen4 && moe_glue() && NE <= 256 && K <= 64)
+        k_moe_route_s7<<<(nt + 3) / 4, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg, nt);
+    else if (c.qwen4) k_moe_route2<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
     else k_moe_route<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
     const int nwe = (int) (q8_bytes(E) / 4);
     const int * srow = nullptr;
@@ -4159,7 +4397,8 @@ void Qwen35::layer_moe(int il, int nt) {
                 mi.m[j] = (j == 1 && mrg) ? 0 : step[j];
                 mi.imax[j] = mi.m[j] ? std::min(nrmax / 8, (nrmax + step[j] - 1) / step[j] + ne) : 0;
             }
-            k_moe_group<<<1, 1024, 0, st_>>>(ids, nz, K, NE, mi, rtok, srw, cn);
+            if (moe_glue() && NE <= 512) k_moe_group_s7<<<1, 1024, 0, st_>>>(ids, nz, K, NE, mi, rtok, srw, cn);
+            else k_moe_group<<<1, 1024, 0, st_>>>(ids, nz, K, NE, mi, rtok, srw, cn);
             k_moe_rows<<<row_limit, 256, 0, st_>>>((const uint32_t *) q8_.p, rtok, K, nwe, (uint32_t *) myq_.p, cn);
             auto run = [&](int j, const void * y, int64_t ys, float * out, int64_t os) {
                 if (tail4) readers[j](Wm[j]->d, mi.it[j], mi.imax[j], y, out, st_);
@@ -4241,7 +4480,9 @@ void Qwen35::layer_moe(int il, int nt) {
     }
     if (!shx) ffn_dense(il, nt, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", msh_.as<float>());
     const int eo = rs ? ts_rank_ * Er : 0;
-    k_moe_out<<<dim3((Er + 255) / 256, nt), 256, 0, st_>>>(mdn_.as<float>(), K, Er, wts, srow, msh_.as<float>() + eo, sg, t_.as<float>() + eo, E);
+    if (moe_glue() && Er % 4 == 0 && E % 4 == 0 && K <= 8)
+        k_moe_out_s7<<<dim3((Er + 1023) / 1024, nt), 256, 0, st_>>>(mdn_.as<float>(), K, Er, wts, srow, msh_.as<float>() + eo, sg, t_.as<float>() + eo, E);
+    else k_moe_out<<<dim3((Er + 255) / 256, nt), 256, 0, st_>>>(mdn_.as<float>(), K, Er, wts, srow, msh_.as<float>() + eo, sg, t_.as<float>() + eo, E);
     if (rs) { part(PFFN); comm_->join(ts_rank_, t_.as<float>() + eo, E, t_.p, E, Er, nt, st_); part(PJOIN); }
 }
 
