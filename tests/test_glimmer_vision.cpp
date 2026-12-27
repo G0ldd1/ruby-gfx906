@@ -5,7 +5,8 @@
 //
 // --gpu DEV: also the tower on that card against this CPU encode (images and a video pair), in a build that links g9core:
 //   the same two objects + build/libg9core.a (see bench/verification/w12-track2.txt); the CMake target has no GPU code and says so.
-//   --cache DIR keeps the CPU's rows there (minutes an image on a small machine); --fill only makes them, without the card.
+//   --cache DIR keeps the CPU's rows there (minutes an image on a small machine), a file for each set of options that changes them;
+//   --fill only makes them, without the card.
 //
 // Checks: the GGUF binds completely (every tensor used, none missing), the preprocessing sizes match mtmd's
 // muse_glimmer_grid_size, a synthetic image encodes to [n, 6656] finite rows, twice bit-identically. --dump
@@ -193,7 +194,9 @@ int main(int argc, char ** argv) {
             const auto rgb = synthetic_rgb(w, h);
             auto run = [&](const g9::GlimmerVisionEncoder & e) { return video ? e.encode_video_pair(rgb.data(), rgb.data(), w, h) : e.encode_rgb(rgb.data(), w, h); };
             g9::GlimmerVisionOutput c;
-            const std::string file = cache + "/" + name + ".f32";
+            // what the rows depend on is in the name (the options left at their defaults: as before)
+            const std::string file = cache + "/" + name + (opt.bf16_activations ? "" : "-fp32-acts") + (opt.f16_patch_embd ? "" : "-fp32-patch") +
+                                     (opt.max_tokens == 1024 ? "" : "-max" + std::to_string(opt.max_tokens)) + ".f32";
             std::ifstream f;
             if (!cache.empty()) f.open(file, std::ios::binary);
             if (f) {
