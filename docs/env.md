@@ -319,7 +319,7 @@ See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
 
 ## Launch cost (gfx906, any model)
 
-Off by default and read once. The results do not change.
+Off by default and read once. The results do not change. With two cards, both use it.
 
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|

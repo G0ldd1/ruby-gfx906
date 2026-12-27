@@ -33,11 +33,12 @@ constexpr uint32_t STUB = 256, KD = 192, PAGE = 4096;   // stub slot: code, then
 int env(const char * n, int d) { const char * v = getenv(n); return v ? atoi(v) : d; }
 const bool want_karg = env("G9_R23_KARG", 0) == 1, want_code = env("G9_R23_CODE", 0) == 1, on = want_karg || want_code, stats = env("G9_R23_STATS", 0) == 1;
 struct Kernel { uint32_t args = 0, size = 0; uint64_t entry = 0, stub = 0, owner = 0; };
-struct Queue { hsa_queue_t * q; uint64_t bell, next, slots; char * cpu, * gpu; bool tried; uint64_t * filled; };   // q null: free; its window waits for the next queue of that size
+struct Card { hsa_agent_t gpu{}; hsa_amd_hdp_flush_t hdp{}; int render = -1; char * pool = nullptr; size_t pool_size = 0, pool_used = 0; };
+Card cards[4]; int n_cards = 0;   // every gfx906 the process sees; more than four: the others keep HIP's own path
+struct Queue { hsa_queue_t * q; uint64_t bell, next, slots; char * cpu, * gpu; bool tried; uint64_t * filled; Card * card; };   // q null: free; its window waits for the next queue of that size on that card
 Queue queues[16]{}; std::atomic<int> n_queues{0}; std::mutex mu;
 std::unordered_map<uint64_t, Kernel> & kernels() { static auto * m = new std::unordered_map<uint64_t, Kernel>; return *m; }   // never destroyed: HIP still launches from late destructors
-hsa_agent_t gpu{}; hsa_amd_hdp_flush_t hdp{}; int render = -1;
-char * pool = nullptr; size_t pool_size = 0, pool_used = 0; long n_all = 0, n_vram = 0, n_stub = 0;
+long n_all = 0, n_vram = 0, n_stub = 0;
 
 template <class F> F real(const char * n) { return (F) dlsym(RTLD_NEXT, n); }
 void report() { if (stats) fprintf(stderr, "r23: %ld launches, %ld with arguments in VRAM, %ld with their code prefetched\n", n_all, n_vram, n_stub); }
@@ -45,6 +46,7 @@ bool fail(const char * w) { fprintf(stderr, "r23: %s failed, launch arguments st
 
 bool window(Queue & q) {
     if (q.cpu) return true;   // kept from a destroyed queue
+    Card & cd = *q.card; const hsa_agent_t gpu = cd.gpu; auto & hdp = cd.hdp; int & render = cd.render;
     q.tried = true; q.slots = 2ull * q.q->size; const size_t bytes = q.slots * SLOT;   // a slot is reused two queue lengths later: its launch is long done
     if (!hdp.HDP_MEM_FLUSH_CNTL && (hsa_agent_get_info(gpu, (hsa_agent_info_t) HSA_AMD_AGENT_INFO_HDP_FLUSH, &hdp) || !hdp.HDP_MEM_FLUSH_CNTL)) return fail("HDP flush register");
     if (render < 0) {
@@ -104,13 +106,15 @@ hsa_status_t collect(hsa_executable_t e, hsa_agent_t, hsa_executable_symbol_t y,
     uint32_t n = 0; if (hsa_executable_symbol_get_info(y, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_OBJECT, &kd) || hsa_executable_symbol_get_info(y, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_KERNARG_SEGMENT_SIZE, &n)) return HSA_STATUS_SUCCESS;
     Kernel & k = kernels()[kd]; k = {}; k.owner = e.handle; k.args = n; ((Found *) d)->kd.push_back(kd); return HSA_STATUS_SUCCESS;
 }
-hsa_status_t first_gpu(hsa_agent_t a, void * d) {
+hsa_status_t each_gpu(hsa_agent_t a, void *) {
     hsa_device_type_t t; char nm[64] = {}; if (hsa_agent_get_info(a, HSA_AGENT_INFO_DEVICE, &t) || t != HSA_DEVICE_TYPE_GPU || hsa_agent_get_info(a, HSA_AGENT_INFO_NAME, nm) || strcmp(nm, "gfx906")) return HSA_STATUS_SUCCESS;
-    *(hsa_agent_t *) d = a; return HSA_STATUS_INFO_BREAK;
+    if (n_cards < 4) cards[n_cards++].gpu = a;
+    return HSA_STATUS_SUCCESS;
 }
-bool target() { if (!gpu.handle) hsa_iterate_agents(first_gpu, &gpu); return gpu.handle; }   // one card: the first gfx906
-void loaded(hsa_executable_t e) {
-    std::lock_guard<std::mutex> g(mu); if (!target()) return;
+bool target() { if (!n_cards) hsa_iterate_agents(each_gpu, nullptr); return n_cards > 0; }
+Card * card_of(hsa_agent_t a) { if (target()) for (int i = 0; i < n_cards; ++i) if (cards[i].gpu.handle == a.handle) return &cards[i]; return nullptr; }
+void loaded_on(hsa_executable_t e, Card & cd) {   // mu is held
+    const hsa_agent_t gpu = cd.gpu; char * & pool = cd.pool; size_t & pool_size = cd.pool_size, & pool_used = cd.pool_used;
     Found f; hsa_executable_iterate_agent_symbols(e, gpu, collect, &f); if (f.kd.size() < 2 || !want_code) return;
     const uint64_t lo = *std::min_element(f.kd.begin(), f.kd.end()), hi = *std::max_element(f.kd.begin(), f.kd.end()) + 64;
     hsa_amd_pointer_info_t pi{}; pi.size = sizeof pi; if (hsa_amd_pointer_info((void *) lo, &pi, nullptr, nullptr, nullptr)) return;
@@ -133,6 +137,7 @@ void loaded(hsa_executable_t e) {
     for (auto & m : made) kernels()[m.first].stub = m.second;
     pool_used += made.size() * STUB;
 }
+void loaded(hsa_executable_t e) { std::lock_guard<std::mutex> g(mu); if (target()) for (int i = 0; i < n_cards; ++i) loaded_on(e, cards[i]); }
 
 const Kernel * known(const hsa_kernel_dispatch_packet_t * p) { auto it = kernels().find(p->kernel_object); return it == kernels().end() ? nullptr : &it->second; }
 void doorbell(hsa_signal_t s, int64_t v) {
@@ -153,7 +158,7 @@ void doorbell(hsa_signal_t s, int64_t v) {
             q.filled[at % q.slots] = at + 1; __m128i * d = (__m128i *) (q.cpu + at % q.slots * SLOT); const __m128i * a = (const __m128i *) p->kernarg_address; any = true;
             for (uint32_t n = 0; n < (k.args + 15) / 16; ++n) _mm_stream_si128(d + n, _mm_loadu_si128(a + n));
         });
-        if (any) { _mm_sfence(); *(volatile uint32_t *) hdp.HDP_MEM_FLUSH_CNTL = 1; (void) *(volatile uint32_t *) hdp.HDP_MEM_FLUSH_CNTL; }   // read back: the copies are in VRAM from here on
+        if (any) { _mm_sfence(); auto * f = (volatile uint32_t *) q.card->hdp.HDP_MEM_FLUSH_CNTL; *f = 1; (void) *f; }   // read back: the copies are in VRAM from here on
         each([&](hsa_kernel_dispatch_packet_t * p, const Kernel & k, uint64_t at) {
             ++n_all; if (q.cpu && q.filled[at % q.slots] == at + 1) { p->kernarg_address = q.gpu + at % q.slots * SLOT; ++n_vram; }
             if (k.stub) { p->kernel_object = k.stub + KD; ++n_stub; }
@@ -169,10 +174,10 @@ namespace g9 { int launch_vram_on() { return want_karg | want_code << 1; } }   /
 G9_HSA hsa_status_t hsa_queue_create(hsa_agent_t a, uint32_t size, hsa_queue_type32_t t, void (*cb)(hsa_status_t, hsa_queue_t *, void *), void * d, uint32_t ps, uint32_t gs, hsa_queue_t ** q) {
     static const auto f = real<decltype(&hsa_queue_create)>("hsa_queue_create"); const hsa_status_t r = f(a, size, t, cb, d, ps, gs, q);
     if (on && r == HSA_STATUS_SUCCESS) {
-        std::lock_guard<std::mutex> g(mu); if (!target() || gpu.handle != a.handle) return r;
-        int at = -1; for (int i = 0; i < 16; ++i) if (!queues[i].q && (!queues[i].cpu || queues[i].slots == 2ull * (*q)->size)) { at = i; break; }
+        std::lock_guard<std::mutex> g(mu); Card * cd = card_of(a); if (!cd) return r;
+        int at = -1; for (int i = 0; i < 16; ++i) if (!queues[i].q && (!queues[i].cpu || (queues[i].card == cd && queues[i].slots == 2ull * (*q)->size))) { at = i; break; }
         if (at < 0) return r;   // more than 16 queues: the others keep HIP's own path
-        Queue & x = queues[at]; x.q = *q; x.next = 0; if (x.filled) memset(x.filled, 0, x.slots * 8); __atomic_store_n(&x.bell, (*q)->doorbell_signal.handle, __ATOMIC_RELAXED); if (at >= n_queues) n_queues = at + 1;
+        Queue & x = queues[at]; if (!x.cpu) x.tried = false; x.card = cd; x.q = *q; x.next = 0; if (x.filled) memset(x.filled, 0, x.slots * 8); __atomic_store_n(&x.bell, (*q)->doorbell_signal.handle, __ATOMIC_RELAXED); if (at >= n_queues) n_queues = at + 1;
         static const int once = atexit(report); (void) once;
     }
     return r;
