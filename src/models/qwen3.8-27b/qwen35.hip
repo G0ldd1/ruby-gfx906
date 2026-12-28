@@ -4297,7 +4297,13 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     }
     static const bool apf_old = getenv("G9_ATTN_PF_OLD") != nullptr;
     static const bool apf_q8 = getenv("G9_ATTN_PF_Q8") && !strcmp(getenv("G9_ATTN_PF_Q8"), "1");
-    if (nt > NMAX && gemm_ && (kv_type_ == KV_F16 || (apf_q8 && pbase + nt <= 4096)) && !attn_old_ && !apf_old) {   // prefill chunk: attention as GEMMs
+    // G9_ATTN_PF_MAX (default 4096): cap on pbase + nt for the q8_0 / tq4 unpack-to-f16 path. The 4096 is where the first
+    // quality check of the path stopped (commit 81d6ce3, 4K tokens; its note lives in env.md), not a memory bound: the
+    // score buffers below already follow G9_ATTN_PF_MB and only the two unpack buffers grow with the context (512 bytes
+    // a key row). The later check ran 12K tokens and stayed inside the limits (commit 6dba39e, KLD 0.0180 vs 0.0183).
+    // 0: no cap. tq4 stayed over the limits even at 4K (0.0280), so raising the cap is a q8_0 recommendation only.
+    static const int apf_max = getenv("G9_ATTN_PF_MAX") ? atoi(getenv("G9_ATTN_PF_MAX")) : 4096;
+    if (nt > NMAX && gemm_ && (kv_type_ == KV_F16 || (apf_q8 && (apf_max <= 0 || pbase + nt <= apf_max))) && !attn_old_ && !apf_old) {   // prefill chunk: attention as GEMMs
         gemm_->attn(q_.as<float>(), kv_k_[il].p, kv_v_[il].p, kv_type_ == KV_TQ4 ? nullptr : gate_.as<float>(), ao_.as<float>(), nt, pbase, c.n_head, c.n_head_kv, hd,
                     c.attn_scale, kv_type_);
         if (kv_type_ == KV_TQ4) k_tq4_inv_gate<<<nt * c.n_head, 256, 0, st_>>>(ao_.as<float>(), gate_.as<float>(), nt * c.n_head);
