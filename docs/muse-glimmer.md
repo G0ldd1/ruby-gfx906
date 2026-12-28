@@ -101,7 +101,7 @@ Pass these with `-e` in Docker.
 | `G9_DFL_COMPACT` | 1 | Compact DFlash-2 body and head, packing only the drafted rows |
 | `G9_GL_IQ2_ROW` | 0 | `1`: another memory layout for the medium IQ2_S and IQ2_XS matrices. Replies can be worded differently |
 | `G9_GL_IQ3_LM_V4` | 0 | `1`: another memory layout for a large IQ3_S output head, which saves some VRAM. Replies can be worded differently |
-| `G9_GL_ATTN_V2` | 0 | `1`: other attention kernels for writing, meant for long contexts, with one chat or several. It needs the F16 KV cache and turns `G9_GL_GRAPH` off. Replies can be worded differently. At 5K tokens on one MI50 I measured 31.0 tok/s instead of 30.3 |
+| `G9_GL_ATTN_V2` | 0 | `1`: other attention kernels for writing, meant for long contexts, with one chat or several. It needs the F16 KV cache and turns `G9_GL_GRAPH` off. Replies can be worded differently. On one MI50 with one chat I measured little or no gain: 31.0 tok/s instead of 30.3 at 5K tokens, and the same speed at 15K |
 | `G9_GL_NCH` | 128 (256 on two cards) | Most pieces a token's attention is split into. With `G9_GL_ATTN_V2=1` it is 128 on two cards too |
 
 ### Image encoder on the GPU

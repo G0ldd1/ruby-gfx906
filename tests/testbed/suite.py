@@ -502,8 +502,7 @@ def broken_call(api):
     eq(s.calls, [], "calls after an error")
 
 
-@for_apis("chat responses anthropic ollama", known=("reasoning in the content",
-          "a whole reply whose tool call breaks off gives the model's raw text as content: the reasoning is in it again, with </think>"))
+@for_apis("chat responses anthropic ollama")
 def broken_call_reasoning(api):
     k = key()
     E.say(k, "Now.\n" + call("read", path="abc")[:-32], think="SECRET-PLAN")
