@@ -13,6 +13,16 @@
 constexpr int TS_NB = 8;                        // blocks of the all-reduce kernel (each with its own flag)
 constexpr int TS_FS = 16;                       // ints between flags (a cache line)
 constexpr size_t TS_FLOATS = (size_t) 1 << 18;  // floats a launch (1 MiB); longer sums take several
+// G9_TS_KB (KiB a launch, default 1024 = TS_FLOATS, clamped 64..65536): the pieces are strictly serial on the summing
+// card's stream -- every k_ts_sum spins in-kernel for the peer's write of the same piece before it adds, so a 20 MB
+// prefill sum pays 20 flag round trips a launch size of 1 MiB (x2 sums x64 layers x every chunk: ~2560 a prompt of 4
+// chunks). Fewer, bigger pieces trade launch count for one longer spin a piece; the adds stay per-element (float4 at
+// the same places), so the result is bit-identical at any size. Measure before keeping a different value: decode sums
+// are 20 KB and never split, so this knob is a prefill (and forward_n) one.
+static size_t ts_piece() {
+    static const size_t v = [] { long kb = getenv("G9_TS_KB") ? atol(getenv("G9_TS_KB")) : 1024; return (size_t) std::min(std::max(kb, 64L), 65536L) * 1024 / 4; } ();
+    return v;
+}
 
 __global__ void __launch_bounds__(256) k_ts_sum(float * __restrict__ x, float * __restrict__ mine, const float * __restrict__ other,
         int n, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
@@ -72,7 +82,7 @@ struct TsComm {
             memset(rflg[r], 0, RS_FLAGS * 4);
             memset(rbuf[r], 0, RS_INTS * 4);   // k_ffn2's flags live in it
         }
-        for (int r = 0; r < 2; ++r) G9_CK(hipHostMalloc((void **) &buf[r], 2 * TS_FLOATS * 4, fl));
+        for (int r = 0; r < 2; ++r) G9_CK(hipHostMalloc((void **) &buf[r], 2 * ts_piece() * 4, fl));
         G9_CK(hipHostMalloc((void **) &flags, FLAG_INTS * 4, fl));
         G9_CK(hipHostMalloc((void **) &err, 2 * TS_ERR * 4, fl));
         memset(flags, 0, FLAG_INTS * 4);
@@ -106,14 +116,15 @@ struct TsComm {
     }
     // rank r's half of x[0, n) plus the other's, in place, on stream s of rank r's card
     void sum(int r, float * x, size_t n, hipStream_t s) {
-        for (size_t o = 0; o < n; o += TS_FLOATS) {
-            const int m = (int) std::min(TS_FLOATS, n - o);
+        const size_t piece = ts_piece();
+        for (size_t o = 0; o < n; o += piece) {
+            const int m = (int) std::min(piece, n - o);
             const uint32_t q = ++seq[r];
             const int slot = q & 1;
             const int nb = std::max(1, std::min(TS_NB, (m + 2047) / 2048));
             int * fm = fl(r, r, slot);
             int * fo = fl(r, r ^ 1, slot);
-            k_ts_sum<<<nb, 256, 0, s>>>(x + o, dbuf[r][r] + slot * TS_FLOATS, dbuf[r][r ^ 1] + slot * TS_FLOATS, m, fm, fo, (int) q,
+            k_ts_sum<<<nb, 256, 0, s>>>(x + o, dbuf[r][r] + slot * piece, dbuf[r][r ^ 1] + slot * piece, m, fm, fo, (int) q,
                                         derr[r], limit[r]);
         }
     }

@@ -77,6 +77,9 @@ public:
     // ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
     void attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
               int n_head, int n_head_kv, int hd, float scale, int kv_type = 0);
+    // grow what attn() will ask for over a prompt of nt_max-token chunks reaching nk_max keys, once, up front
+    // (G9_PF_PIPE: a grow mid-prompt syncs the stream, and that stream's tail is the hop of the chunk before)
+    void attn_reserve(int nt_max, int nk_max, int n_head, int n_head_kv, int hd, int kv_type);
     double dq_ms = 0, mm_ms = 0;   // G9_GEMM_PROF=1: per-phase times (synchronising; turns the overlap off)
 private:
     struct Grp {

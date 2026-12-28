@@ -1838,11 +1838,34 @@ __global__ void __launch_bounds__(256) k_attn_tq4_to_f16(const uint8_t * __restr
     dst[row_idx * hd + t] = __float2half((float) q * d);
 }
 
+// the score + probability budget of the prefill attention (S + P bytes a tile; G9_ATTN_PF_MB)
+static size_t attn_pf_budget() {
+    static const size_t budget = (getenv("G9_ATTN_PF_MB") ? atoll(getenv("G9_ATTN_PF_MB")) : 512) << 20;
+    return budget;
+}
+
+// the buffer sizes Gemm::attn will ask grow() for, taken up front for a whole prompt (G9_PF_PIPE): a grow syncs the
+// stream it runs on, and mid-prompt that stream's tail is the hop of the chunk before -- the host would fall back on the
+// serial chunk schedule. nt_max / nk_max upper-bound every attn() call of the prompt (tb shrinks as nkmax grows, so the
+// score buffers' ask is monotonically covered); grow() no-ops once a buffer covers the ask.
+void Gemm::attn_reserve(int nt_max, int nk_max, int n_head, int n_head_kv, int hd, int kv_type) {
+    const int G = n_head / n_head_kv;
+    const int tb = (int) std::min<int64_t>(nt_max, std::max<int64_t>(1, (int64_t) (attn_pf_budget() / ((size_t) G * nk_max * 6))));
+    grow(aq_, (size_t) G * tb * hd * 2, st_);
+    grow(as_, (size_t) G * tb * nk_max * 4, st_);
+    grow(ap_, (size_t) G * tb * nk_max * 2, st_);
+    grow(ao_, (size_t) G * tb * hd * 4, st_);
+    if (kv_type != 0) {
+        grow(ak_, (size_t) nk_max * hd * 2, st_);
+        grow(av_, (size_t) nk_max * hd * 2, st_);
+    }
+}
+
 void Gemm::attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
                 int n_head, int n_head_kv, int hd, float scale, int kv_type) {
     const int G = n_head / n_head_kv;
     const int64_t L = (int64_t) n_head_kv * hd, nkmax = pbase + nt;
-    static const size_t budget = (getenv("G9_ATTN_PF_MB") ? atoll(getenv("G9_ATTN_PF_MB")) : 512) << 20;   // S + P bytes
+    const size_t budget = attn_pf_budget();   // S + P bytes
     int tb = (int) std::min<int64_t>(nt, std::max<int64_t>(1, (int64_t) (budget / ((size_t) G * nkmax * 6))));
     grow(aq_, (size_t) G * tb * hd * 2, st_);
     grow(as_, (size_t) G * tb * nkmax * 4, st_);

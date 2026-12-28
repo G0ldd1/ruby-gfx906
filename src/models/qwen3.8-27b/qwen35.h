@@ -371,6 +371,14 @@ private:
     float * mpin_[2] = {nullptr, nullptr};
     hipEvent_t mpev_[2] = {nullptr, nullptr};
     int mpi_ = 0;
+    // G9_PF_PIPE=1 (off by default): the prefill chunk's embed rows go through the same kind of pinned ring, so the one
+    // host-blocking copy left between two chunks (hrow_ is pageable) is enqueued and left to the stream instead: the far
+    // card's next chunk then queues while the home card still runs the last one (the hop's event pair already orders
+    // everything else; see pf_embed_slot).
+    float * pf_embed_slot();               // the ring slot for this chunk's embed rows (hrow_ if the ring is off)
+    float * epin_[2] = {nullptr, nullptr};
+    hipEvent_t epev_[2] = {nullptr, nullptr};
+    int epi_ = 0;
     DevBuf q8b_;                           // a second q8_1 buffer (fused kernels write it while q8_ is still read)
     DevBuf tkv_, tki_;                     // top-K: per-block candidates (topk_to_host)
     float * tk_mapped_ = nullptr;          // device alias of tk_host_ for small synchronous results
