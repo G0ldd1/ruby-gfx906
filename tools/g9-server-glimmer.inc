@@ -366,8 +366,7 @@ public:
             if (!resumed && (L != S.cur.size() || m.n_past() != (int) S.cur.size())) {
                 int f = m.n_past() == (int) S.cur.size() ? m.rewind_floor((int) L) : 0;
                 // The rows after a rewind inside a read pass must be read from the same pass boundary.
-                static const bool to_pass = !getenv("G9_GL_PASS_REWIND") || atoi(getenv("G9_GL_PASS_REWIND")) != 0;
-                if (to_pass && f > 0 && f == (int) L) {
+                if (pass_rewind() && f > 0 && f == (int) L) {
                     S.cuts.sync(S.cur.size());
                     f = (int) S.cuts.back(L, (size_t) m.min_rewind(), (size_t) m.pchunk());
                     L = (size_t) f;
@@ -1313,6 +1312,11 @@ private:
                 std::chrono::duration<double, std::milli>(clk::now() - ta).count());
         return true;
     }
+    // G9_GL_PASS_REWIND (default 1): a rewind inside a read pass goes back to that pass's start (read_cuts.h)
+    static bool pass_rewind() {
+        static const bool on = !getenv("G9_GL_PASS_REWIND") || atoi(getenv("G9_GL_PASS_REWIND")) != 0;
+        return on;
+    }
     // ---- a prefix from another slot (G9_GL_PREFIX_SHARE, default off). The prompt T starts as the chat in another slot does
     // (agents with one long system prompt, a conversation that forks), and that slot holds G9_GL_PREFIX_SHARE_MIN (512) tokens
     // more of it than this slot and the archive give. Which slot, and whether the request may take from it at all, is
@@ -1323,8 +1327,8 @@ private:
     // and the state at n: the other slot's rings when they can still go back to n (then n is the whole shared prefix), else
     // its longest checkpoint there (where its prompts ended, and with --sys-checkpoint where the system prompt ends); the
     // drafter's context with either. Text only: n ends before the prompt's first image row. The rows are the other slot's,
-    // byte for byte, so the reply is the one this slot would give had it read the prefix as the other slot did (a row from
-    // a prompt chunk and the same row from a decode pass differ in rounding, as with any prefix reuse). L: what the slot holds.
+    // byte for byte, up to the end of one of its read passes, so the reply is the one a fresh read gives when the prefix was
+    // read as a prompt (rows from a decode pass round differently, as with any prefix reuse). L: what the slot holds.
     bool borrow(Slot & S, const std::vector<int32_t> & T, const std::string & key, size_t & L, const std::string & sl) {
         Glimmer & m = *m_;
         if (pfx_mode_ == g9share::Mode::off || S_.size() < 2 || !S.ck) return false;
@@ -1349,7 +1353,14 @@ private:
         if (pk.slot < 0) return false;
         const auto ta = clk::now();
         Slot & A = *S_[(size_t) pk.slot];
-        const int n = (int) pk.n;
+        g9::ReadCuts cuts = A.cuts;   // the rows are its rows, so its passes ended there too
+        cuts.sync(A.cur.size());
+        int n = (int) pk.n;
+        if (pk.live && pass_rewind()) {   // to the end of a read pass, as this slot's own rewind: the rest is then read in a fresh read's passes
+            n = (int) cuts.back(pk.n, (size_t) m.min_rewind_of(A.id), (size_t) m.pchunk());
+            if ((size_t) n < have + (size_t) pfx_min_) return false;
+        }
+        cuts.pass((size_t) n);
         if (pk.live) {
             m.copy_seq(A.id, n);
             if (dft_) {   // the drafter's ring as the other slot's is, cut back to n
@@ -1366,13 +1377,11 @@ private:
             got_state(S, n);   // the rings and the drafter's bounds are the checkpoint's
         }
         S.cur.assign(T.begin(), T.begin() + n);
-        S.cuts = A.cuts;   // the rows are its rows, so its passes ended there too
-        S.cuts.sync(A.cur.size());
-        S.cuts.pass(pk.n);
+        S.cuts = std::move(cuts);
         S.cur_imgs.clear();
         S.ck->clear();   // taken over the rows just replaced
         if (!pk.live) S.ck->save(S.cur, m.stream());   // the state is a checkpoint's again: this slot's own from here
-        L = pk.n;
+        L = (size_t) n;
         fprintf(stderr, "g9-server: %sMuse Glimmer: %d tokens of the prompt copied from slot %d (%s) in %.1f ms\n", sl.c_str(), n, A.id,
                 pk.live ? "its live state" : "its checkpoint there", std::chrono::duration<double, std::milli>(clk::now() - ta).count());
         return true;

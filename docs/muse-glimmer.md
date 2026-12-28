@@ -146,9 +146,8 @@ prefix, and otherwise from the other slot's longest checkpoint inside it (the en
 the system prompt with `--sys-checkpoint`); without one the prompt is read as before. It needs checkpoints
 (`G9_GL_CKPT` not 0). The drafter's context is copied along.
 
-A greedy reply after a copy is the reply the slot would give from those same rows. It isn't always the reply after
-reading the prefix again: a row written while a chat replied and the same row read as a prompt differ in rounding, as
-they already do when a slot reuses its own prefix.
+The copy ends where one of the other slot's read passes ended, so a prefix that slot read as a prompt gives the same greedy
+reply as reading it again. A prefix that includes its reply can give another wording, as when a slot reuses its own.
 
 `g9-gen --check-copy` copies a prefix from one sequence to another and compares the rows and the logits that follow.
 
