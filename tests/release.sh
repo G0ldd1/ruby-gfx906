@@ -118,6 +118,10 @@ else
 fi
 fi
 
+# ---- SO. the models with one chat
+if part SO; then layer SO "one-chat models (server checks, tool calls, KLD)"
+. "$T/solo.sh"
+fi
 fi
 [ $QUICK = 1 ] && finish
 late() { local p; for p in D T E G H IE IS IL I4 I8 IA ID IK S; do part $p && return; done; return 1; }
