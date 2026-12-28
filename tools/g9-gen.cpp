@@ -6,6 +6,7 @@
 #include "config.h"
 #include "qwen35.h"
 #include "inkling.h"
+#include "../src/models/nemotron-cascade3/cascade.h"
 #include "flint.h"
 #include "flint_spec.h"
 #include "glimmer.h"
@@ -447,7 +448,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
     return 0;
 }
 
-int main(int argc, char ** argv) {
+static int run(int argc, char ** argv) {
     if (argc < 2) { fprintf(stderr, "usage: g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] [--lora PATH[:SCALE]] [--lora-scaled PATH SCALE] ...\n"); return 1; }
     std::string prompt = "The capital of France is";
     bool chat = false, think = true, show = false;
@@ -555,7 +556,41 @@ int main(int argc, char ** argv) {
         if (adapter_specs.empty()) adapter_from_env(f);
         else apply_adapter_stack(f, adapter_specs);
     } catch (const std::exception & e) { fprintf(stderr, "%s\n", e.what()); return 1; }
-    ModelConfig mc = load_config(f);
+    ModelConfig mc = load_config_or_exit(f, "g9-gen");
+    if (Cascade::matches(mc) && !adapter_specs.empty()) { fprintf(stderr, "g9-gen: --lora: Qwen models only\n"); return 1; }
+    if (Cascade::matches(mc)) {
+        try {
+            if (mtp_d > 0 || check_n || check_pf_ || batch || depth || pp || !image.empty() || kv_q8 || kv_host ||
+                n_gen < 1 || n_ctx <= 0 || toks.size() + n_gen > size_t(n_ctx))
+                throw std::runtime_error("Cascade needs one text sequence within context, F16 KV, no speculation");
+            Cascade m(f, n_ctx);
+            print_vram_use("g9-gen");
+            Sampler smp(sp, m.n_vocab());
+            std::vector<float> lg(m.n_vocab());
+            auto start = clk::now();
+            m.prefill(toks);
+            for (auto id : toks) smp.accept(id);
+            smp.begin_reply();
+            m.logits_to_host(lg.data());
+            auto first = clk::now();
+            int n = 0;
+            if (!chat && !pfile) printf("%s", prompt.c_str());
+            for (; n < n_gen; ++n) {
+                auto id = smp.sample(lg.data());
+                if (!n) first = clk::now();
+                smp.accept(id);
+                if (tx.is_eog(id)) break;
+                printf("%s", tx.piece(id).c_str());
+                fflush(stdout);
+                m.decode(id);
+                m.logits_to_host(lg.data());
+            }
+            double seconds = std::chrono::duration<double>(clk::now() - first).count();
+            fprintf(stderr, "\nCascade prompt %zu TTFT %.3f ms decode %d %.3f tok/s\n", toks.size(),
+                    std::chrono::duration<double, std::milli>(first - start).count(), n, n / seconds);
+            return 0;
+        } catch (const std::exception &e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
+    }
     if (mc.arch == Arch::FLINT) {   // Flint: plain decode, the prompt in chunks of G9_FLINT_UB tokens
         if (mtp_d < 0) mtp_d = 0;
         if (mtp_d || check_n || batch || !image.empty()) { fprintf(stderr, "g9-gen: Flint runs plain decode, --pp, --depth and --check-pf only\n"); return 1; }
@@ -1373,4 +1408,15 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "\n\nprefill %zu tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", toks.size(), tp,
             toks.size() / tp, n, tg, n / tg);
     return 0;
+}
+
+
+// Nothing in this tool may end the process with an uncaught exception: a file it cannot run is a clean exit 1.
+int main(int argc, char ** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "g9-gen: %s\n", e.what());
+        return 1;
+    }
 }

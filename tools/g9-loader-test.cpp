@@ -359,7 +359,7 @@ int main(int argc, char ** argv) {
         c.qwen4 = c.moe = true; c.n_layer = c.n_layer_all = 40; c.n_embd = 2048; c.n_head = 16; c.n_head_kv = 2; c.head_dim = 256; c.n_ff = c.expert_ff = 512;
         c.ssm_v_heads = 32; c.ssm_k_heads = 16; c.ssm_state = 128; c.ssm_inner = 4096; c.ssm_conv = 4; c.n_expert = 256; c.n_expert_used = 8;
         c.idx_pool = 4; c.idx_dim = 128; c.idx_topk = 2048;
-        for (int i = 0; i < 40; ++i) c.is_recr.push_back(i % 4 != 3);
+        for (int i = 0; i < 40; ++i) c.role.push_back(i % 4 != 3 ? LayerRole::Recurrent : LayerRole::Attention);
         GGUFFile f; f.open(tmp("ok.gguf"));
         // host KV: at a context the sparse attention does not use, every KV row is on the card (n_ctx rows, not a window)
         for (const char * v : {"G9_QSA", "G9_QSA_DENSE", "G9_KV_HOST"}) unsetenv(v);
@@ -382,7 +382,7 @@ int main(int argc, char ** argv) {
             {"blk.0.attn_output.weight", GGML_TYPE_Q4_K, 512, 1024, 1}, {"blk.0.ffn_down.weight", GGML_TYPE_Q4_K, 1024, 512, 1}});
         write_gguf(tmp("fa.gguf"), "qwen35", {{"blk.0.ffn_up.weight.lora_a", GGML_TYPE_F16, 512, 6, 1}, {"blk.0.ffn_up.weight.lora_b", GGML_TYPE_F16, 6, 1024, 1}}, lora);
         QwenConfig d;
-        d.n_layer = d.n_layer_all = 1; d.n_embd = 512; d.n_head = 2; d.n_head_kv = 2; d.head_dim = 256; d.n_ff = 1024; d.is_recr = {false};
+        d.n_layer = d.n_layer_all = 1; d.n_embd = 512; d.n_head = 2; d.n_head_kv = 2; d.head_dim = 256; d.n_ff = 1024; d.role = {LayerRole::Attention};
         d.ssm_v_heads = d.ssm_k_heads = 2; d.ssm_state = 128; d.ssm_inner = 256; d.ssm_conv = 4;
         for (const char * v : {"G9_ADAPTER", "G9_ADAPTER_SCALE", "G9_ADAPTER_BESIDE"}) unsetenv(v);
         setenv("G9_ADAPTER", tmp("fa.gguf").c_str(), 1);

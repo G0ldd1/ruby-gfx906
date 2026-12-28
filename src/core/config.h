@@ -7,7 +7,15 @@
 
 namespace g9 {
 
-enum class Arch { QWEN35, INKLING, FLINT, GLIMMER };
+enum class Arch { QWEN35, INKLING, FLINT, GLIMMER, NEMOTRON };   // NEMOTRON: Cascade-3 runtime checks the supported tensor contract
+
+// What a block's mixer is. FfnOnly: the block has no mixer, its feed-forward (routed experts or dense) is the
+// block itself, as in Nemotron-Cascade. NemoChonk has a separate mixer and FFN within a block.
+enum class LayerRole { Recurrent, Attention, FfnOnly };
+
+// The recurrent difference equation a Recurrent block runs. Only GDN requires head_v_dim == ssm_state
+// (ggml_gated_delta_net needs S_k == S_v); Mamba2 (64 vs 128) and GDP differ by design.
+enum class RecurrentForm { Gdn, Mamba2, Gdp };
 
 // Qwen3.8 dense hybrid (arch "qwen35"): gated-delta-net layers + full attention every N, optional MTP (nextn) blocks.
 // Its MoE variant (arch "qwen35moe", Qwen3.6-35B-A3B): the same blocks, every FFN a routed MoE plus a shared expert.
@@ -17,6 +25,10 @@ struct QwenConfig {
     int n_layer = 0;           // trunk layers
     int n_embd = 0, n_ff = 0, n_vocab = 0, n_ctx_train = 0;
     int n_head = 0, n_head_kv = 0, head_dim = 0;   // full attention; q projection is 2*head_dim per head (q + gate)
+    std::vector<int> n_head_l, n_head_kv_l;   // one entry per block (n_layer_all); the loader fills it, scalar files repeat one value
+    int n_head_at(int i) const { return i >= 0 && i < (int) n_head_l.size() ? n_head_l[i] : n_head; }
+    int n_head_kv_at(int i) const { return i >= 0 && i < (int) n_head_kv_l.size() ? n_head_kv_l[i] : n_head_kv; }
+    bool kv_heads_uniform(int lo, int hi) const;   // every Attention block of the slice has the same kv head count
     float eps = 0;
     float rope_base = 0;
     int rope_dims = 0;         // rotated dims of head_dim
@@ -26,14 +38,28 @@ struct QwenConfig {
     int ssm_state = 0;         // head_k_dim = head_v_dim(state)
     int ssm_v_heads = 0;       // time_step_rank
     int ssm_k_heads = 0;       // group_count
-    std::vector<bool> is_recr; // per block (n_layer_all); nextn blocks are attention
+    std::vector<LayerRole> role;  // per block (n_layer_all); nextn blocks are Attention
+    RecurrentForm recr_form = RecurrentForm::Gdn;   // the form every Recurrent block of this model runs
+    bool is_recr(int i) const { return role[i] == LayerRole::Recurrent; }
+    bool is_attn(int i) const { return role[i] == LayerRole::Attention; }
+    bool is_ffn_only(int i) const { return role[i] == LayerRole::FfnOnly; }
+    int n_recr_layers() const;
+    int n_ffn_only_layers() const;
     bool has_mtp = false;      // the nextn block's tensors are present
+    std::string kind_label;    // set only when the loader's label differs from the qwen35/qwen35moe/qwen4exp names
     float attn_scale = 0;      // 1/sqrt(head_dim) unless attention.scale is given
     // qwen35moe (llama.cpp build_moe_ffn, softmax gating): the top n_expert_used of softmax(router . x), weights
     // renormalised over the chosen (x expert_weights_scale), SwiGLU experts of expert_ff; plus a SwiGLU shared expert
     // of shexp_ff scaled by sigmoid(w . x). n_ff is then shexp_ff (the dense FFN buffers serve the shared expert).
     bool moe = false;
     int n_expert = 0, n_expert_used = 0, expert_ff = 0, shexp_ff = 0;
+    int n_shexp = 0;             // expert_shared_count
+    bool exp_weights_norm = false;   // expert_weights_norm
+    float exp_weights_scale = 0.f;   // expert_weights_scale
+    int n_router_bias = 0;           // FFN blocks that carry blk.N.exp_probs_b.bias
+    bool moe_routing_declared = true;   // the file states the gating function and the renormalisation, so the
+                                      // inherited qwen35moe semantics may be described; false when only the
+                                      // published metadata is known and the routing is not
     float expert_weights_scale = 1.0f;
     bool gate_up_merged = false;   // ffn_gate_up_exps [E, 2 expert_ff, n_expert] (convert --fuse-gate-up-exps): gate rows first
 
@@ -59,6 +85,10 @@ struct QwenConfig {
     int key_dim() const { return ssm_state * ssm_k_heads; }
     int conv_dim() const { return 2 * key_dim() + ssm_inner; }
     int n_attn_layers() const;
+    std::string recr_text() const;      // how the Recurrent blocks are described: GDN heads, Mamba2 width vs state
+    size_t recr_state_one() const;    // one Recurrent layer's delta state (fp32): v heads x head_v_dim x state
+    size_t conv_state_one() const;    // one Recurrent layer's conv history (fp32)
+    int kv_heads_total(int lo, int hi) const;   // kv heads of the Attention blocks of the slice [lo, hi)
     size_t gdn_state_bytes() const;   // one sequence, all recurrent layers: ssm (fp32) + conv
     size_t kv_bytes_per_token(int k_bytes_x2, int v_bytes_x2) const;   // per token, bytes x2 (to allow 8.5/32 types)
     size_t moe_row_bytes() const;     // MoE scratch a (token, expert) row (0 unless moe): q8_1 input, gate / up / h / down
@@ -144,6 +174,7 @@ struct ModelConfig {
 
 ModelConfig load_clef_config(const GGUFFile & f);
 ModelConfig load_config(const GGUFFile & f);   // throws on anything inconsistent
+ModelConfig load_config_or_exit(const GGUFFile & f, const char * who);   // cannot run this file: report and exit 1
 
 // the Qwen4 n-gram table t against the model: row width, and (G9_LOAD_CHECK) every row the heads can read is in the table
 void check_ple_table(const QwenConfig & c, const TensorInfo & t, const std::string & where);

@@ -119,7 +119,7 @@ void Qwen35::forward_verify(const VerifyBatch &batch) {
             }
         }
         hc_pre(L(il, "hc_attn_"), hres_.as<float>(), rows, true, pending);
-        if (c_.is_recr[il]) {
+        if (c_.is_recr(il)) {
             const DevMat *w = q4_qkvz_mat(il);
             static const bool merged = !getenv("G9_QKVZ_N") || atoi(getenv("G9_QKVZ_N")) != 0;
             const bool joint = merged && w && qkvs_per_ >= (size_t)NMAX * w->L.N && q4_project_qkvz(w, rows);

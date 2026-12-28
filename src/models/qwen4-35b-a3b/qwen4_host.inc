@@ -555,7 +555,7 @@ bool Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, int part_, 
         // Layer 0 runs outside the graph so ple_gather() overlaps NVMe PLE I/O with Layer 0
         // and hipEventSynchronize(pin_ev_) never executes inside stream capture.
         hc_pre(L(0, "hc_attn_"), hres_.as<float>(), nt, true, nullptr);
-        if (c.is_recr[0]) {
+        if (c.is_recr(0)) {
             if (mode == 0) layer_gdn(0); else layer_gdn_n(0, nt);
         } else {
             layer_attn(0, pos4, nt, pbase);
@@ -589,7 +589,7 @@ bool Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, int part_, 
             for (int il = 1; il < c.n_layer; ++il) {
                 if (il == c.ple_layer) { if (gp) hc_post(nt); gp = nullptr; ple_apply(nt); }
                 hc_pre(L(il, "hc_attn_"), hres_.as<float>(), nt, true, gp);
-                if (c.is_recr[il]) {
+                if (c.is_recr(il)) {
                     if (mode == 0) layer_gdn(il); else layer_gdn_n(il, nt);
                 } else {
                     layer_attn(il, pos4, nt, pbase);
@@ -625,12 +625,12 @@ bool Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, int part_, 
         hc_pre(L(il, "hc_attn_"), hres_.as<float>(), nt, true, pend);
         dfl_tap(il, nt);
         part(PMIX);
-        if (c.is_recr[il]) {
+        if (c.is_recr(il)) {
             if (mode == 0) layer_gdn(il); else if (mode == 1) layer_gdn_n(il, nt); else layer_gdn_pf(il, nt);
         } else {
             layer_attn(il, pos4, nt, pbase);
         }
-        part(c.is_recr[il] ? PGDN : PATT);
+        part(c.is_recr(il) ? PGDN : PATT);
         ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
         hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), nt, true, t_.as<float>());
         part(PMIX);
@@ -744,7 +744,7 @@ bool Qwen35::px_start() {
     go_far();
     try {
         px_.ssm.resize(ssm_.size()); px_.conv.resize(conv_.size());
-        for (int il = 0; il < split_; ++il) if (c.is_recr[il]) { px_.ssm[il].alloc(ssm_[il].n); px_.conv[il].alloc(conv_[il].n); }
+        for (int il = 0; il < split_; ++il) if (c.is_recr(il)) { px_.ssm[il].alloc(ssm_[il].n); px_.conv[il].alloc(conv_[il].n); }
         px_.gsv.alloc(gsv_.n); px_.qkvs.alloc(qkvs_.n); px_.pn.alloc(pn_.n);
         px_st_ = 1;
     } catch (const std::exception & e) {
@@ -759,13 +759,13 @@ bool Qwen35::px_start() {
 const DevBuf & Qwen35::px_cl(bool to_other) {
     const QwenConfig & c = c_;
     int f = 0;
-    while (!c.is_recr[f]) ++f;
+    while (!c.is_recr(f)) ++f;
     DevBuf & cl = px_cl_[{ssm_[f].p, (to_other ? px_.ssm : ssm_)[f].p, gsv_.p}];
     if (cl.p) return cl;
     const size_t SV = c.ssm_state, Hv = c.ssm_v_heads, Hk = c.ssm_k_heads, NM = std::max((int) NMAX, (int) VMAX);
     std::vector<GdnCommitRow> tab;
     for (int il = 0, r = 0; il < split_; ++il) {
-        if (!c.is_recr[il]) continue;
+        if (!c.is_recr(il)) continue;
         float * g = gsv_.as<float>() + gsv_per_ * r;
         tab.push_back({ssm_[il].as<float>(), conv_[il].as<float>(), qkvs_.as<float>() + qkvs_per_ * r, g, g + NM * Hk * SV, g + NM * (Hk * SV + Hv * SV),
                        (to_other ? px_.ssm : ssm_)[il].as<float>(), (to_other ? px_.conv : conv_)[il].as<float>()});
@@ -780,7 +780,7 @@ void Qwen35::px_canon(bool copy) {
     if (!px_odd_) return;
     const bool home = !far_;
     go_far();   // (also drops a far half that is ready)
-    for (int il = 0; il < split_; ++il) if (c_.is_recr[il]) {
+    for (int il = 0; il < split_; ++il) if (c_.is_recr(il)) {
         if (copy) {
             G9_CK(hipMemcpyAsync(px_.ssm[il].p, ssm_[il].p, ssm_[il].n, hipMemcpyDeviceToDevice, st_));
             G9_CK(hipMemcpyAsync(px_.conv[il].p, conv_[il].p, conv_[il].n, hipMemcpyDeviceToDevice, st_));
@@ -792,7 +792,7 @@ void Qwen35::px_canon(bool copy) {
 }
 
 void Qwen35::px_flip() {
-    for (int il = 0; il < split_; ++il) if (c_.is_recr[il]) { std::swap(ssm_[il], px_.ssm[il]); std::swap(conv_[il], px_.conv[il]); }
+    for (int il = 0; il < split_; ++il) if (c_.is_recr(il)) { std::swap(ssm_[il], px_.ssm[il]); std::swap(conv_[il], px_.conv[il]); }
     std::swap(gsv_, px_.gsv); std::swap(qkvs_, px_.qkvs); std::swap(pn_, px_.pn);
     std::swap(pin_, px_.pin); std::swap(pin_ev_, px_.pin_ev);
     std::swap(n_past_, px_.n_past); std::swap(pcp_, px_.pcp); std::swap(ptok_, px_.ptok);

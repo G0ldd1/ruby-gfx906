@@ -100,9 +100,9 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, i
     }
     if (beside) p.weights += 8 * MB;   // A x (Qwen35::lora_load), as adapter_stack_budget
     // KV: the attention layers of the trunk here, plus the MTP block when loaded (from this file or --mtp-file)
-    int n_attn = 0, n_recr = 0;
-    for (int il = lo; il < hi; ++il) (c.is_recr[il] ? n_recr : n_attn) += 1;
-    if (load_mtp && head && mtp_path.empty()) for (int il = c.n_layer; il < c.n_layer_all; ++il) n_attn += !c.is_recr[il];
+    int n_attn = 0, n_recr = 0, n_ffn = 0;
+    for (int il = lo; il < hi; ++il) (c.is_attn(il) ? n_attn : c.is_recr(il) ? n_recr : n_ffn) += 1;
+    if (load_mtp && head && mtp_path.empty()) for (int il = c.n_layer; il < c.n_layer_all; ++il) n_attn += c.is_attn(il);
     if (load_mtp && head && !mtp_path.empty()) {
         GGUFFile local;
         if (!opened_head) local.open(mtp_path);
@@ -114,10 +114,15 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, i
     kv_type = qwen_kv_type(kv_type);
     const bool kv_quant = kv_type != 0;
     const size_t rb = kv_type == 2 ? (size_t) (8 + c.head_dim / 2) : (kv_type == 1 ? (size_t) (16 + c.head_dim) : (size_t) (2 * c.head_dim));
-    p.per_token = (size_t) n_attn * 2 * c.n_head_kv * rb;
+    // only attention blocks keep KV; a draft head's block has the widest count (every Qwen file has one count)
+    int n_trunk = 0;
+    for (int il = lo; il < hi; ++il) n_trunk += c.is_attn(il);
+    p.per_token = (size_t) (c.kv_heads_total(lo, hi) + (n_attn - n_trunk) * c.n_head_kv) * 2 * rb;
     p.per_token_all = (size_t) c.n_head * 4;
     size_t host_slot = 0;
     if (c.qwen4 && c.idx_pool > 0) {   // QSA (qwen4_qsa.inc): pooled indexer keys, scores; raw keys (n_ctx rows, host KV: a ring)
+        if (!c.kv_heads_uniform(lo, hi))
+            throw std::runtime_error("fit: QSA pools one index per attention layer; the slice mixes kv head counts, which this path cannot charge");
         const char * kh = getenv("G9_KV_HOST");
         const bool host = kh && atoi(kh) != 0 && qsa_active(c, n_ctx > 0 ? n_ctx : 1 << 30);
         const size_t DI = c.idx_dim, P = c.idx_pool, H = 2048;
@@ -129,13 +134,11 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, i
         p.fixed += std::max((size_t) 65 * QG * c.n_head * (c.head_dim + 2) * 4, AG * c.n_head * 2310 * 4);   // attention partials / the prompt kernels (qwen4_qsread.inc)
         if (kv_quant && AG > 0) p.fixed += AG * c.n_head * 288;   // qq8_ scratch for k_qs_e2_{q8,tq4} (sdot4)
         if (host) {
-            p.per_token -= (size_t) n_attn * 2 * c.n_head_kv * rb;   // K / V rows in host RAM
-            host_slot = (size_t) n_attn * ((2 * H + P * S) * 2 * c.n_head_kv * rb + 2 * H * DI * 2);   // ring + cache, raw-key ring (a slot)
+            p.per_token -= (size_t) kvh_trunk * 2 * rb;   // K / V rows in host RAM: the same sum the charge used
+            host_slot = (size_t) kvh_trunk * (2 * H + P * S) * rb + (size_t) n_attn * 2 * H * DI * 2;   // ring + cache, raw-key ring (a slot)
         }
     }
-    const int n_recr_all = c.n_layer - c.n_attn_layers();
-    const size_t state = (n_recr_all > 0 ? c.gdn_state_bytes() / n_recr_all * n_recr : 0) +
-                         (size_t) n_recr * c.conv_dim() * (c.ssm_conv - 1) * 4;  // conv ping-pong
+    const size_t state = (size_t) n_recr * (c.recr_state_one() + 2 * c.conv_state_one());  // the conv window is kept twice (ping-pong)
     p.per_slot = state * (1 + std::max(0, ckpt_per_slot)) + host_slot;
     // prefill chunk buffers, as sized in the Qwen35 constructor
     const size_t E = c.n_embd, F = c.n_ff, hd = c.head_dim;

@@ -49,7 +49,7 @@ int main() {
     c.n_head=16; c.n_head_kv=2; c.head_dim=256; c.n_ff=c.expert_ff=512;
     c.ssm_v_heads=32; c.ssm_k_heads=16; c.ssm_state=128; c.ssm_inner=4096; c.ssm_conv=4;
     c.n_expert=256; c.n_expert_used=8; c.idx_pool=4; c.idx_dim=128;
-    for(int i=0;i<41;++i) c.is_recr.push_back(i<40 && i%4!=3);
+    for(int i=0;i<41;++i) c.role.push_back(i<40 && i%4!=3 ? LayerRole::Recurrent : LayerRole::Attention);
     GGUFFile f;
     auto &ts=const_cast<std::vector<TensorInfo>&>(f.tensors());
     TensorInfo t{}; t.name="blk.0.ffn_down_exps.weight"; t.nbytes=24000000000ULL; ts.push_back(t);

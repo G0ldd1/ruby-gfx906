@@ -74,7 +74,7 @@ static int bench_mv(const GGUFFile & f, const ModelConfig & mc, const std::vecto
     for (int w : W) printf("all matrices, width %d: %.2f ms, wide kernels %.2f ms\n", w, tot0[w] / 1e3, tot1[w] / 1e3);
     return bad ? 1 : 0;
 }
-int main(int argc, char ** argv) {
+static int run(int argc, char ** argv) {
     if (argc < 2) { fprintf(stderr, "usage: g9-vbench MODEL.gguf [-f TEXT] [--ctx N] [--reps N] [--check] [--widths 1,2,..]\n"); return 1; }
     std::string file, ws = "1,2,3,4,5,6,7,8"; int ctx = 4096, reps = 15; bool check = false, mv = false; std::string match;
     for (int i = 2; i < argc; ++i) {
@@ -84,7 +84,8 @@ int main(int argc, char ** argv) {
     }
     std::vector<int> W; { std::stringstream s(ws); std::string t; while (std::getline(s, t, (char) 44)) W.push_back(std::clamp(atoi(t.c_str()), 1, (int) Qwen35::NMAX)); }
     GGUFFile f; f.open(argv[1]);
-    const ModelConfig mc = load_config(f);
+    const ModelConfig mc = load_config_or_exit(f, "g9-vbench");
+    if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-vbench: qwen35 models only (this file is %s)\n", f.arch().c_str()); return 1; }
     if (mv) return bench_mv(f, mc, W, match);
     Text tx(argv[1]);
     std::ifstream fi(file); std::stringstream ss; ss << fi.rdbuf();
@@ -130,4 +131,15 @@ int main(int argc, char ** argv) {
         printf("width %d: %.2f ms a pass (median of %d; min %.2f)\n", W[k], ms[k][ms[k].size() / 2], reps, ms[k][0]);
     }
     return 0;
+}
+
+
+// Nothing in this tool may end the process with an uncaught exception: a file it cannot run is a clean exit 1.
+int main(int argc, char ** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "g9-vbench: %s\n", e.what());
+        return 1;
+    }
 }

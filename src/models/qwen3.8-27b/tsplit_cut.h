@@ -17,6 +17,8 @@ inline QwenConfig ts_config(const QwenConfig & c0) {
     };
     half(c.n_head, "attention head count");
     half(c.n_head_kv, "KV head count");
+    for (int & v : c.n_head_l) half(v, "attention head count");      // the counts per block, which the memory plan uses
+    for (int & v : c.n_head_kv_l) half(v, "KV head count");
     half(c.ssm_k_heads, "GDN k head count");
     half(c.ssm_v_heads, "GDN v head count");
     half(c.ssm_inner, "GDN inner size");
@@ -41,7 +43,7 @@ inline TensorSlice ts_slice(const QwenConfig & c, const TensorInfo & t) {
     if (n == "attn_q.weight") return {1, 2 * c.n_head * hd};
     if (n == "attn_k.weight" || n == "attn_v.weight") return {1, c.n_head_kv * hd};
     if (n == "attn_output.weight") return {0, c.n_head * hd};
-    if (c.is_recr[il]) {
+    if (c.is_recr(il)) {
         if (n == "attn_qkv_gate.weight" || n == "attn_qkv.weight" || n == "attn_gate.weight" || n == "ssm_conv1d.weight") return {1, kd};
         if (n == "ssm_beta_alpha.weight" || n == "ssm_beta.weight" || n == "ssm_alpha.weight") return {1, hk};
         if (n == "ssm_dt.bias" || n == "ssm_a") return {0, hk};
