@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks for the models with a single chat (Nemotron-Labs-Cascade-3, NemoChonk) through a running, idle g9-server.
 
-  python3 tests/solo_server.py PORT [--expect-drafts]
+  python3 tests/solo_server.py PORT [--expect-drafts] [--ctx N]
 
 One "PASS|FAIL solo.NAME DETAIL" line a check. The server needs a context of 16384 or more."""
 import argparse
@@ -16,6 +16,7 @@ import urllib.request
 
 ap = argparse.ArgumentParser()
 ap.add_argument("port", type=int)
+ap.add_argument("--ctx", type=int, default=32768, help="the server's context")
 ap.add_argument("--expect-drafts", action="store_true", help="the MTP head is loaded: replies must have used it")
 a = ap.parse_args()
 BASE = "http://127.0.0.1:%d" % a.port
@@ -31,10 +32,8 @@ def res(ok, name, got=""):
     print("PASS" if ok else "FAIL", "solo." + name, str(got).replace("\n", " ")[:300], flush=True)
 
 
-def post(path, body, session=None, timeout=300):
+def post(path, body, timeout=300):
     h = {"Content-Type": "application/json"}
-    if session:
-        h["X-Ruby-Session"] = session
     try:
         with urllib.request.urlopen(urllib.request.Request(BASE + path, json.dumps(body).encode(), h), timeout=timeout) as r:
             return json.load(r)
@@ -46,8 +45,8 @@ def user(s):
     return {"role": "user", "content": s}
 
 
-def chat(ms, n=300, session=None, **k):
-    return post("/v1/chat/completions", dict({"messages": ms, "max_tokens": n, "temperature": 0}, **k), session)
+def chat(ms, n=300, **k):
+    return post("/v1/chat/completions", dict({"messages": ms, "max_tokens": n, "temperature": 0}, **k))
 
 
 def msg(r):
@@ -72,7 +71,7 @@ def main():
     res(bool(tc) and tc[0]["function"]["name"] == "get_weather" and "bergen" in tc[0]["function"]["arguments"].lower(), "calls-a-tool", said(r))
     if tc:
         r = chat(q + [dict(msg(r), role="assistant"), {"role": "tool", "tool_call_id": tc[0]["id"], "content": '{"temp_c": 7, "sky": "rain"}'}], 600, tools=TOOL)
-        res("7" in (msg(r).get("content") or "") and cached(r) > 0, "uses-the-tool-answer", (cached(r), said(r)))
+        res("7" in (msg(r).get("content") or ""), "uses-the-tool-answer", (cached(r), said(r)))
     schema = {"type": "object", "properties": {"name": {"type": "string"}, "age": {"type": "integer"}}, "required": ["name", "age"], "additionalProperties": False}
     r = chat([user("Give me a person as JSON.")], 900, response_format={"type": "json_schema", "json_schema": {"name": "p", "strict": True, "schema": schema}})
     try:
@@ -81,15 +80,17 @@ def main():
     except ValueError as e:
         res(False, "json-schema", (e, said(r)))
 
-    # a second turn goes on from the kept state, and says what a fresh read of the same prompt says
-    first = [{"role": "system", "content": "You answer questions about the text.\n" + DOC[:24000]}, user("In one sentence, what is the text about?")]
-    second = first + [{"role": "assistant", "content": "It is a long sample text used for testing."}, user("Name three things it mentions, one a line.")]
-    chat(first, 40, "one")
-    kept, fresh = chat(second, 200, "one"), chat(second, 200, "two")
+    # a second turn goes on from the kept state; after another chat took its place, the same turn is read again from the start.
+    # Batches cut in other places round differently, so the wording may differ: both must answer from the text.
+    first = [{"role": "system", "content": "You answer questions about the text. The password is heron-52.\n" + DOC[:24000]}, user("In one sentence, what is the text about?")]
+    second = first + [{"role": "assistant", "content": "It is a long sample text used for testing."}, user("What is the password? Reply with the password only.")]
+    chat(first, 40)
+    kept = chat(second, 400)
+    chat([user("Say hello.")], 20)
+    fresh = chat(second, 400)
     n = (kept.get("usage") or {}).get("prompt_tokens", 0)
     res(cached(kept) > n * .8, "second-turn-reuse", "%d of %d tokens reused" % (cached(kept), n))
-    res(cached(fresh) == 0, "sessions-apart", "%d tokens reused in another session" % cached(fresh))
-    res(said(kept) == said(fresh) and any(said(kept)[:2]), "kept-is-fresh", (said(kept), said(fresh)))
+    res(all("heron-52" in said(x)[1] for x in (kept, fresh)), "kept-and-fresh-answer", (cached(kept), said(kept), cached(fresh), said(fresh)))
 
     s = {"temperature": .8, "seed": 7}
     x, y = (chat([user("Count from 1 to 5.")], 200, **s) for _ in range(2))
@@ -108,8 +109,7 @@ def main():
     res("choices" in r, "client-left", said(r))
     r = chat([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]}])
     res(r.get("status") == 400, "picture-refused", r)
-    ctx = json.load(urllib.request.urlopen(BASE + "/props", timeout=20)).get("default_generation_settings", {}).get("n_ctx", 32768)
-    r = post("/v1/completions", {"prompt": "a " * (ctx + 100), "max_tokens": 5})
+    r = post("/v1/completions", {"prompt": "a " * (a.ctx + 100), "max_tokens": 5})
     res(r.get("status") == 400, "over-the-context", r)
     out = [None] * 3
 

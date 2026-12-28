@@ -1085,12 +1085,20 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     const int rk = comm_ ? rank_ : -1;
     std::function<TensorSlice(const TensorInfo &)> cut;
     if (comm_) cut = [&](const TensorInfo & t) { return glimmer_ts_slice(c0, t); };
+    // two layout choices for the IQ2 / IQ3 files (#109), off by default: the same weights, other kernels, so other rounding
+    const bool iq2_row = env_int("G9_GL_IQ2_ROW", 0) != 0, iq3_lm_v4 = env_int("G9_GL_IQ3_LM_V4", 0) != 0;
     std::function<V4Layout(const TensorInfo &)> lfn;
-    if (use_v4) {
-        // v4 layout for all Q4_K matrices: same VRAM bytes as ROW, 100% coalesced loads in k_gl_w4 and k_dq_q4kv4
-        lfn = [](const TensorInfo & t) {
-            if (t.type == GGML_TYPE_Q4_K && t.ne[2] * t.ne[3] == 1 && t.ne[0] % 256 == 0)
-                return v4_layout(t.type, t.ne[0], t.ne[1], 1);
+    if (use_v4 || iq2_row || iq3_lm_v4) {
+        lfn = [use_v4, iq2_row, iq3_lm_v4](const TensorInfo & t) {
+            const bool mat = t.ne[2] * t.ne[3] == 1;
+            // v4 layout for all Q4_K matrices: same VRAM bytes as ROW, 100% coalesced loads in k_gl_w4 and k_dq_q4kv4
+            if (use_v4 && mat && t.type == GGML_TYPE_Q4_K && t.ne[0] % 256 == 0) return v4_layout(t.type, t.ne[0], t.ne[1], 1);
+            // the large IQ3_S head
+            if (iq3_lm_v4 && mat && t.type == GGML_TYPE_IQ3_S && t.ne[1] > 65536) return v4_layout(t.type, t.ne[0], t.ne[1], 1);
+            // the medium IQ2_S / IQ2_XS matrices, such as attn_gate; the large FFN ones stay v4
+            if (iq2_row && mat && (t.type == GGML_TYPE_IQ2_S || t.type == GGML_TYPE_IQ2_XS) && t.ne[0] < 2 * t.ne[1] && t.ne[1] <= 4096 &&
+                row_possible(t.type, t.ne[0], 1))
+                return row_layout(t.type, t.ne[0], t.ne[1], 1);
             return weight_layout(t);
         };
     }
