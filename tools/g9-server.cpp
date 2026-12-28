@@ -88,6 +88,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 #include <cmath>
@@ -130,6 +131,7 @@ struct GenReq {
     std::string gl_recipient;
     std::vector<int32_t> gl_wrap;
     int tool_prefix = 0;         // before a generation suffix the next turn can omit
+    bool tool_grid = false;      // G9_TOOL_CHECKPOINT=2
     int sys_end = 0;             // --sys-checkpoint: prompt tokens of the system prompt and tools (0: none found)
     std::shared_ptr<std::atomic<bool>> gone;   // set once the client has left (KeepAlive)
     bool whole = false;          // no stream: nobody reads the text before the end, so the callback gets none until then
@@ -625,6 +627,7 @@ private:
         g9cache::Scope scope;
         std::vector<int32_t> cur;                 // the tokens the slot's state holds (its n_past)
         std::unique_ptr<CheckpointStore> ck;
+        std::set<int> grid;                       // lengths of the checkpoints G9_TOOL_CHECKPOINT=2 took
         std::shared_ptr<Job> job;                 // the request it runs, or none
         uint64_t used = 0;                        // last use (least recently used goes first)
         bool aside = false;                       // it holds a completion (/v1/completions), not a chat
@@ -887,6 +890,7 @@ private:
                 m.restore_checkpoint_prefix(T.data(), (int) ak);
                 m.seq_restored((int) ak);   // text rows: position offset 0, also in the pool positions of a slot that read an image
                 S.ck->clear();   // the slot's checkpoints were taken over the rows just replaced
+                S.grid.clear();
                 m.prepare_checkpoint();
                 S.ck->save(std::vector<int32_t>(T.begin(), T.begin() + ak), st);
                 S.cur.assign(T.begin(), T.begin() + ak);
@@ -925,8 +929,15 @@ private:
         auto mark_pf = [&](int pos) {
             ls.n_prompt_processed.store(std::max(0, pos - (int) L), std::memory_order_relaxed);
         };
+        // G9_TOOL_CHECKPOINT=2: the chunks end at fixed places, so the state kept at one of them is a full read's, bit for bit
+        const bool grid = j.r.tool_grid && j.r.tool_prefix > 0 && j.r.imgs.empty() && !j.r.sys_end && !edit_checkpoint && m.can_capture() &&
+                          m.pchunk() > 0 && !getenv("G9_PREFILL_N");
+        const int PC = std::max(1, m.pchunk());
+        S.grid.erase(L == 0 ? S.grid.begin() : S.grid.upper_bound((int) L), S.grid.end());   // those past L go with the rows this read replaces
+        const bool clean = grid && (L == 0 || S.grid.count((int) L));   // everything read so far was cut that way
         auto feed_text = [&](int a, int e) {
-            if (m.pchunk() > 0 && e - a > NM && !getenv("G9_PREFILL_N")) {   // GEMM prefill
+            if (m.pchunk() > 0 && (e - a > NM || (grid && a > 0 && a % PC == 0 && e - a > 1)) && !getenv("G9_PREFILL_N")) {   // GEMM prefill
+                if (grid) m.grid_next();
                 m.prefill(&T[a], e - a, mtp_d_ > 0);
                 if (!own_m) m.set_cus(rd_cus_);   // back on st
                 mark_pf(e);
@@ -966,8 +977,9 @@ private:
         };
         // the tool prompt's own checkpoint (tool_prefix): taken while the range is read in its usual chunks, so the reply keeps every
         // bit. A range short enough for decode steps is simply cut there, which changes nothing either.
-        const int tool_cut = j.r.imgs.empty() && !j.r.sys_end && !edit_checkpoint && j.r.tool_prefix > (int) L && j.r.tool_prefix < N - 1 ? j.r.tool_prefix : 0;
-        const bool tool_short = tool_cut && N - 1 - (int) L < m.prefill_min();
+        const int tool_at = !j.r.tool_grid ? j.r.tool_prefix : clean ? j.r.tool_prefix / PC * PC : 0;
+        const int tool_cut = j.r.imgs.empty() && !j.r.sys_end && !edit_checkpoint && tool_at > (int) L && tool_at < N - 1 ? tool_at : 0;
+        const bool tool_short = tool_cut && !grid && N - 1 - (int) L < m.prefill_min();
         const int sys_cut = !j.r.imgs.empty() ? 0 : j.r.sys_end ? j.r.sys_end : tool_short ? tool_cut : 0;
         if (tool_cut && !tool_short && m.can_capture()) {
             S.ck->drop_after(L);
@@ -980,7 +992,9 @@ private:
             if (room) m.capture_state(tool_cut, room, host);
             feed((int) L, N - 1);
             cap.ok = true;
+            if (grid && room) S.grid.insert(tool_cut);
         }
+        S.grid.erase(N - 1);   // the usual end checkpoint, saved below: not cut at a fixed place
         if (tool_cut && !tool_short && m.can_capture()) {
             m.prepare_checkpoint();
             S.ck->save(std::vector<int32_t>(T.begin(), T.end() - 1), st);
@@ -3684,7 +3698,7 @@ static int run(int argc, char ** argv) {
     // embedding / reranker models first: the chat model's fit check then sees the VRAM they hold
     try { rag.load(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     bool cascade = false;
-    bool small_schema_room = false, tool_checkpoint = false;
+    bool small_schema_room = false, tool_checkpoint = false, tool_grid = false;
     bool vision_prefix = false;
     Arch arch = Arch::QWEN35;
     std::vector<int> cards;
@@ -3718,6 +3732,9 @@ static int run(int argc, char ** argv) {
         } else if (arch == Arch::QWEN35) adapter_plan(ff);   // --adapter: counted in the fit, applied by the engine
         tool_checkpoint = arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                           getenv("G9_TOOL_CHECKPOINT") && atoi(getenv("G9_TOOL_CHECKPOINT")) != 0;
+        // 2: Qwen3.5 4B and 9B. Qwen3.8's template keeps the empty thinking block, so its next turn goes on from the usual checkpoint
+        tool_grid = tool_checkpoint && atoi(getenv("G9_TOOL_CHECKPOINT")) == 2;
+        if (tool_grid && !(mc.qwen.n_layer == 32 && (mc.qwen.n_embd == 2560 || mc.qwen.n_embd == 4096))) tool_checkpoint = tool_grid = false;
         small_schema_room = arch == Arch::QWEN35 && !mc.qwen.moe && mc.qwen.n_embd == 2560 && mc.qwen.n_layer == 32;
         // A later image cannot retroactively checkpoint the first text turn. Require an explicit projector.
         vision_prefix = !mmproj.empty() && !sys_checkpoint && !getenv("G9_SYS_CHECKPOINT") && !edit_checkpoint &&
@@ -4582,7 +4599,7 @@ static int run(int argc, char ** argv) {
                 const auto suffix = tx.tokenize("<think>\n\n</think>\n\n", false, true);
                 if (suffix.size() > 1 && suffix.size() < p.toks.size() &&
                     std::equal(suffix.rbegin(), suffix.rend(), p.toks.rbegin()))
-                    g.tool_prefix = (int) (p.toks.size() - suffix.size());
+                    g.tool_prefix = (int) (p.toks.size() - suffix.size()), g.tool_grid = tool_grid;
             }
         }
         else {   // text tokens + image rows (encoded here, outside the engine thread)

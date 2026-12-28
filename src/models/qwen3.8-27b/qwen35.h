@@ -144,6 +144,9 @@ public:
     // the next prefill() calls also write the state after pos tokens (state_regions()' bytes, in order) to dst, without reading the
     // prompt in other chunks: the same bits as without it. pos lies inside the range they read. Dense Qwen on one card (can_capture).
     bool can_capture() const;
+    // the next prefill() ends its chunks at multiples of pchunk() instead of cutting its range into equal ones. A read that starts on
+    // such a multiple, after a read cut the same way, then gives the bits of one read from the start.
+    void grid_next() { grid_ = true; }
     void capture_state(int pos, void * dst, bool host) { cap_pos_ = pos; cap_dst_ = (uint8_t *) dst; cap_host_ = host; cap_done_ = false; }
     bool capture_end() { cap_dst_ = nullptr; return cap_done_; }   // whether it was written (queued on the stream)
     int prefill_min() const { return pf_min_; }                    // shorter ranges run as decode steps do: cutting one changes nothing
@@ -490,6 +493,7 @@ private:
     hipStream_t far_st() const { return far_ ? st_ : alt_st_; }
     hipStream_t lst(int il) const { return !split_ || (owner(il) == dev_far_) == far_ ? st_ : alt_st_; }   // layer il's card's stream
     int cap_pos_ = -1;             // capture_state
+    bool grid_ = false;            // grid_next
     uint8_t * cap_dst_ = nullptr;
     bool cap_host_ = false, cap_done_ = false;
     DevBuf cap_win_;

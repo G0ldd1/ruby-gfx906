@@ -35,3 +35,9 @@ build/bin/g9-server ./Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL.gguf --host 127.0.0
 - It has no MTP head.
 
 [`ruby plan`](../../docs/planning.md) and `g9-info MODEL.gguf --fit` show the context that fits before you load it.
+
+## Tool calls
+
+Leave thinking on when you use tools. With it on, none of 113 test requests failed. With it off, 84 of 143 did, mostly because
+the model answered in text instead of calling the tool. llama.cpp does the same with thinking off: on ten kinds of request it called
+the tool 40 of 140 times, Ruby 38.

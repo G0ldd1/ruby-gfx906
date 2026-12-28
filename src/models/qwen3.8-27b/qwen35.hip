@@ -4888,7 +4888,9 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
     if (n < 1) throw std::runtime_error("qwen35: prefill of no tokens");
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen35: context full");
     const bool tied = f_.find("output.weight") == nullptr;
-    if (!all_logits && n < pf_min_) {   // short prompt: forward_n chunks (no weight conversion; bit-identical to decode)
+    const bool grid = grid_, on_grid = grid && n_past_ > 0 && n_past_ % pm_ == 0;   // on_grid: a chunk however short, as a read from the start has it
+    grid_ = false;
+    if (!all_logits && n < pf_min_ && !on_grid) {   // short prompt: forward_n chunks (no weight conversion; bit-identical to decode)
         for (int s = 0; s < n;) {
             const int k = std::min(NMAX, n - s), p0 = n_past_;
             forward_n(toks + s, k);
@@ -4911,7 +4913,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
     const int nch = (n + pm_ - 1) / pm_;   // equal chunks (each pays a dequant of every matrix)
     for (int s = 0, ci = 0; s < n; s += P, ++ci) {
         if (ci) pf_yield(false);
-        P = (n - s + nch - ci - 1) / (nch - ci);
+        P = grid ? std::min(n - s, pm_ - n_past_ % pm_) : (n - s + nch - ci - 1) / (nch - ci);
         if (cap_dst_ && cap_pos_ == n_past_) {   // capture_state on a chunk's edge: the state as it is
             size_t o = 0;
             for (const StateRegion & r : state_regions()) { cap_copy(o, r.dev, r.bytes); o += r.bytes; }
