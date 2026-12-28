@@ -3730,11 +3730,15 @@ static int run(int argc, char ** argv) {
             if (arch != Arch::QWEN35) throw std::runtime_error("lora: Qwen models only");
             fit_extra = adapter_stack_budget(ff, adapter_specs);
         } else if (arch == Arch::QWEN35) adapter_plan(ff);   // --adapter: counted in the fit, applied by the engine
-        tool_checkpoint = arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
-                          getenv("G9_TOOL_CHECKPOINT") && atoi(getenv("G9_TOOL_CHECKPOINT")) != 0;
-        // 2: Qwen3.5 4B and 9B. Qwen3.8's template keeps the empty thinking block, so its next turn goes on from the usual checkpoint
-        tool_grid = tool_checkpoint && atoi(getenv("G9_TOOL_CHECKPOINT")) == 2;
-        if (tool_grid && !(mc.qwen.n_layer == 32 && (mc.qwen.n_embd == 2560 || mc.qwen.n_embd == 4096))) tool_checkpoint = tool_grid = false;
+        // 2, the default on Qwen3.5 4B and 9B, is theirs only: Qwen3.8's template keeps the empty thinking block, so its next turn goes
+        // on from the usual checkpoint
+        if (arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4) {
+            const bool small = mc.qwen.n_layer == 32 && (mc.qwen.n_embd == 2560 || mc.qwen.n_embd == 4096);
+            const char * tc = getenv("G9_TOOL_CHECKPOINT");
+            const int mode = tc && *tc ? atoi(tc) : small ? 2 : 0;
+            tool_grid = mode == 2 && small;
+            tool_checkpoint = tool_grid || (mode != 0 && mode != 2);
+        }
         small_schema_room = arch == Arch::QWEN35 && !mc.qwen.moe && mc.qwen.n_embd == 2560 && mc.qwen.n_layer == 32;
         // A later image cannot retroactively checkpoint the first text turn. Require an explicit projector.
         vision_prefix = !mmproj.empty() && !sys_checkpoint && !getenv("G9_SYS_CHECKPOINT") && !edit_checkpoint &&

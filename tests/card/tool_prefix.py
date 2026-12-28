@@ -7,10 +7,10 @@ places of a chunk, a tool call, its result and a question. Wanted:
   second turn   off reads it all again; on reuses at least 95 % of the first prompt; the same first token, and a mean KLD of at most
                 1e-4 between the two replies
 --chat: the same without tools: an answer in plain text and a follow-up question.
---grid: G9_TOOL_CHECKPOINT=2. One server: a chat, its next turn (resumed), another chat, the same next turn read from the start. The two
+--grid: the default (G9_TOOL_CHECKPOINT=2), with the setting left out. One server: a chat, its next turn (resumed), another chat, the same next turn read from the start. The two
 replies must be the same bits, and the resumed one reads fewer than 1,024 old tokens again. Then a server with the switch off reads the
 same prompts and the distance is printed. It judges nothing: the cuts moved, so the last bits do (28 Dec: up to 4.4e-4 on the 9B's and 1.5e-3
-on the 4B's replies, above the 1e-4 a default needs, which is why the setting is opt-in).
+on the 4B's replies, above the usual 1e-4 for a default; the owner allowed it for these two models that day).
 --busy: --grid with a second slot that writes all the while.
 --control: how far 2.2.2's own cached tool step (no new question, so the prompt is reused with the switch off) is from the same
 prompt read cold. It judges nothing: a yardstick for the KLD above.
@@ -70,7 +70,7 @@ def grid(a, build, model, out):
     limit = {"G9_VRAM_LIMIT_GB": 16}
     stop = threading.Event(); wrote = []
     try:
-        with card.Server(build, out, "grid", model, args, {**limit, "G9_TOOL_CHECKPOINT": 2}, observe=False) as s:
+        with card.Server(build, out, "grid", model, args, limit, observe=False) as s:
             def writer():
                 while not stop.is_set():
                     wrote.append(s.chat([{"role": "user", "content": "Write a long story about a lighthouse keeper. Part %d." % len(wrote)}], 256))
