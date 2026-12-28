@@ -74,13 +74,13 @@ Clef scores supplied choices with one inference at a time. The reference check i
 </details>
 
 <details>
-<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/634c17653d11eaedd88b314d/9OgyfKstSZtbmsmuG8MbU.png" alt="Mistral AI" width="20" height="20" align="absmiddle">&nbsp;<b>NemoChonk Nano 95B-A7B</b> · @CM@ tok/s · text</summary>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/634c17653d11eaedd88b314d/9OgyfKstSZtbmsmuG8MbU.png" alt="Mistral AI" width="20" height="20" align="absmiddle">&nbsp;<b>NemoChonk Nano 95B-A7B</b> · 75.0 tok/s · text</summary>
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
-| **UD-IQ2_XXS** | 26.76 GB | **@CD@** | **@CM@** ¹ | **@CP@** | @CK@ |
+| **UD-IQ2_XXS** | 26.76 GB | **65.5** | **75.0** ¹ | **289** | 0.002974 |
 
-Ruby 2.2.4, one MI50 at 150 W. ¹ With the separate MTP head file (3.53 GB). One chat, one 32 GB card. [Setup and limits](models/nemochonk/README.md)
+Ruby 2.2.4, one MI50 at 150 W. ¹ With the separate MTP head file (3.53 GB), average of six tasks of up to 400 tokens. Without it the same tasks run at 68.2. One chat, one 32 GB card. [Setup and limits](models/nemochonk/README.md)
 
 Thanks to [@akashskypatel](https://github.com/akashskypatel) for the engine ([#112](https://github.com/G0ldd1/ruby-gfx906/pull/112)).
 
@@ -112,11 +112,11 @@ Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the engine,
 </details>
 
 <details>
-<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png" alt="NVIDIA" width="20" height="20" align="absmiddle">&nbsp;<b>Nemotron-Labs-Cascade-3 30B-A3B</b> · @AD@ tok/s · text</summary>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png" alt="NVIDIA" width="20" height="20" align="absmiddle">&nbsp;<b>Nemotron-Labs-Cascade-3 30B-A3B</b> · 130.2 tok/s · text</summary>
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
-| **IQ4_NL** | 18.49 GB | **@AD@** | No head | **@AP@** | 0.007783 |
+| **IQ4_NL** | 18.49 GB | **130.2** | No head | **612** | 0.007783 |
 
 Ruby 2.2.4, one MI50 at 150 W. One chat, one 32 GB card. [Setup and limits](models/nemotron-cascade3/README.md)
 

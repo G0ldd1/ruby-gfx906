@@ -2,9 +2,9 @@
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
-| **UD-IQ2_XXS** | 26.76 GB | **@CD@** | **@CM@** ¹ | **@CP@** | @CK@ |
+| **UD-IQ2_XXS** | 26.76 GB | **65.5** | **75.0** ¹ | **289** | 0.002974 |
 
-Ruby 2.2.4, one MI50 at 150 W. ¹ With the separate MTP head file (3.53 GB).
+Ruby 2.2.4, one MI50 at 150 W. ¹ With the separate MTP head file (3.53 GB), average of six tasks of up to 400 tokens. Without it the same tasks run at 68.2.
 
 Thanks to @akashskypatel for the [engine](https://github.com/G0ldd1/ruby-gfx906/pull/112).
 

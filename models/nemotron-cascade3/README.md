@@ -2,7 +2,7 @@
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
-| **IQ4_NL** | 18.49 GB | **@AD@** | No head | **@AP@** | 0.007783 |
+| **IQ4_NL** | 18.49 GB | **130.2** | No head | **612** | 0.007783 |
 
 Ruby 2.2.4, one MI50 at 150 W.
 
