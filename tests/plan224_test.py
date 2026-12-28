@@ -63,6 +63,12 @@ def model_file(path, shards=1):
 
 
 class PurePlan(unittest.TestCase):
+    def test_a_split_model_gets_one_split_setting(self):
+        import ruby
+        for env, want in (({}, "1,0"), ({"G9_TSPLIT": "0"}, "1,0"), ({"G9_SPLIT": "0,1"}, "0,1"), ({"G9_TSPLIT": "0,1"}, None), ({"G9_RSPLIT": "0,1"}, None)):
+            entry = {"file": "x.gguf", "split": True, "ctx": 4096, "env": env}
+            self.assertEqual(ruby.server_args(entry, "/models")[1].get("G9_SPLIT"), want, env)
+
     def test_card_capacity_boundary(self):
         trial = plan224.plan(BASE)
         edge = trial["cards"][0]["used_gib"] + plan224.RESERVE

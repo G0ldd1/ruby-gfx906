@@ -155,7 +155,8 @@ def update(client, name, digest=None, *, rollback=False, apply=False, drained=Fa
                                        if k not in config and source.get(k) != target.get(k)]
     if not apply:
         return summary
-    if summary["changed_defaults"]:
+    # a new or changed health check starts nothing differently, and the replacement has to pass it
+    if set(summary["changed_defaults"]) - {"Healthcheck"}:
         raise KitError("Image startup defaults changed. Review them and recreate manually.")
     identity = old["Id"]
     if (client.inspect(name) or {}).get("Id") != identity:

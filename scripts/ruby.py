@@ -482,8 +482,14 @@ def server_args(e, mdir, host="0.0.0.0", port=8080):
     a += extra
     env = dict(e.get("env", {}))
     if e.get("split"):
-        env.setdefault("G9_SPLIT", "1,0")
+        layer_split(env)
     return a, env
+
+
+def layer_split(env):
+    """a two-card model's order of cards, unless the entry asks for the tensor or row split (the engine takes one of the three)"""
+    if not any(str(env.get(k) or "0") != "0" for k in ("G9_TSPLIT", "G9_RSPLIT")):
+        env.setdefault("G9_SPLIT", "1,0")
 
 
 def docker_mtp_file(mdir, host_dir, head):
@@ -522,7 +528,7 @@ def docker_command(e, name, mdir="/models", devs=None):
 
     env = dict(e.get("env", {}))
     if e.get("split"):
-        env.setdefault("G9_SPLIT", "1,0")
+        layer_split(env)
     if devs:
         env.setdefault("HIP_VISIBLE_DEVICES", devs)
     pin = any(str(env.get(k, "0")) not in ("0", "") for k in ("G9_KV_HOST", "G9_PLE_LOCK"))

@@ -60,7 +60,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg python3 
 COPY --from=build /runtime/ /
 COPY --from=build /usr/local/bin/g9-server /usr/local/bin/g9-gen /usr/local/bin/g9-info /usr/local/bin/
 RUN ldconfig
-ENV ROCM_PATH=/opt/rocm PATH=/opt/rocm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENV LANG=C.UTF-8 LC_ALL=C.UTF-8 ROCM_PATH=/opt/rocm PATH=/opt/rocm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WORKDIR /opt/ruby
 
 # per-model kernel tables, looked up at <exe dir>/../tune

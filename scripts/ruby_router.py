@@ -452,8 +452,8 @@ class Router:
         else:                                        # RUBY_HIP_MAP=0: 2.1.2 (gfx906 indices)
             cards = [self.parent_hip[c] if c < len(self.parent_hip) else str(c) for c in b.cards]
         env["HIP_VISIBLE_DEVICES"] = ",".join(cards)
-        if e.get("split"):
-            env["G9_SPLIT"] = env_extra.get("G9_SPLIT", "1,0")
+        if e.get("split") and "G9_SPLIT" not in env_extra:
+            env.pop("G9_SPLIT", None)                # server_args left it out: a tensor or row split
         b.log_path = os.path.join(self.log_dir, "%s.log" % b.name.replace("/", "_"))
         log("loading %s on card%s %s (about %.1f GB a card of %s planned): %s" % (
             b.name, "s" if len(b.cards) > 1 else "", ",".join(map(str, b.cards)), b.need,

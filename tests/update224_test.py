@@ -84,13 +84,19 @@ class TestUpdates(unittest.TestCase):
             self.assertFalse(d.writes)
 
     def test_changed_entrypoint_and_defaults(self):
-        for key in ("Entrypoint","Cmd","User","WorkingDir","Healthcheck","StopSignal"):
+        for key in ("Entrypoint","Cmd","User","WorkingDir","StopSignal"):
             d = FakeDocker()
             d.instances["old"]["Config"].pop("Cmd",None)
             d.target[key] = "changed"
             with self.assertRaises(u.KitError):
                 u.update(d, "ruby", NEW, apply=True, drained=True)
             self.assertFalse(d.writes)
+
+    def test_image_with_a_new_health_check(self):
+        self.client.target["Healthcheck"] = {"Test": ["CMD", "ruby-healthcheck"]}
+        self.assertEqual(u.update(self.client, "ruby", NEW)["changed_defaults"], ["Healthcheck"])
+        u.update(self.client, "ruby", NEW, apply=True, drained=True)
+        self.assertEqual(self.client.inspect("ruby")["Image"], NEW)
 
     def test_failed_health_restores_original(self):
         self.client.bad.add("new")
