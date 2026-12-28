@@ -158,6 +158,14 @@ class Bench6(unittest.TestCase):
         self.assertNotEqual(a[1], c[1])
 
 
+class ImageContext(unittest.TestCase):
+    def test_python_caches_stay_out_of_the_image(self):
+        """2.2.4: "!scripts/ruby_kit" came after "**/__pycache__", so a tree the tests had run in put its caches in the image."""
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".dockerignore")) as f:
+            rules = [x.strip() for x in f if x.strip() and not x.startswith("#")]
+        self.assertGreater(rules.index("**/__pycache__"), max(i for i, x in enumerate(rules) if x.startswith("!")))
+
+
 class Vision(unittest.TestCase):
     def lines(self, text):
         reply = json.dumps({"choices": [{"message": {"content": text}}]}).encode()
