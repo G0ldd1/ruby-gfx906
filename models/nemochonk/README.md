@@ -30,7 +30,7 @@ build/bin/g9-server ./NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf --host 127.
 - One 32 GB card. A 16 GB card is too small, and it can't be split over two cards.
 - Text only: a picture is refused with an error.
 - llama.cpp reads prompts faster: 501 tok/s against 289 on 512 tokens.
-- Long prompts take a while: 5,100 tokens took 24 s to read and 15,300 took 88 s. The next turn reads only what is new.
+- Long prompts take a while: 5,115 tokens took 9.4 s to read (20.1 s in 2.2.4). The next turn reads only what is new. The prefill figures on this page are from 2.2.4.
 - F16 KV cache and one slot. `--kv` and `--slots` have no other choice here.
 - A reply can be worded differently when the chat goes on from the kept state than when the whole chat is read again. Large and small prompt batches round differently on this file.
 - It always thinks: the model has no setting without it. `reasoning_effort: "low"` keeps it shorter.
