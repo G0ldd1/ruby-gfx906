@@ -3475,7 +3475,7 @@ static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request *
     guard.step(r.o.text, true, p.parse);
     r.msg = guard.prev;
     r.msg.role = "assistant";
-    if ((r.o.finish == "stop" && guard.unfinished_call()) || cut_in_call(guard, r.o.finish)) { r.msg.tool_calls.clear(); r.msg.content = r.o.text; }
+    if ((r.o.finish == "stop" && guard.unfinished_call()) || cut_in_call(guard, r.o.finish)) { r.msg.tool_calls.clear(); r.msg.content = text_after_thinking(r.o.text, r.msg); }
     return r;
 }
 // streamed: each delta to on_diff (false: the client is gone, the request is cancelled); guard holds what was sent
@@ -4627,7 +4627,7 @@ static int run(int argc, char ** argv) {
         const bool ic = ink_chat;
         p.parse = [pp, ic, ink_tools](const std::string & text, bool partial) {
             if (ic) return Text::inkling_parse(text, ink_tools, partial);
-            return common_chat_parse(common_chat_input(text), partial, *pp);
+            return drop_lone_think_tag(common_chat_parse(common_chat_input(text), partial, *pp));
         };
         // Inkling: where its last consumed <|end_message|> ends, so the final step never re-sends the delimiter
         if (ink_chat) p.consumed = [ink_tools](const std::string & text) { size_t e; Text::inkling_parse(text, ink_tools, false, &e); return e; };

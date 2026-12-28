@@ -207,6 +207,25 @@ struct StreamGuard {
     }
 };
 
+// The reply's text without its thinking, for a whole reply whose half-written call goes back as text: the client has the
+// thinking in its own field already.
+inline std::string text_after_thinking(const std::string & text, const common_chat_msg & msg) {
+    if (msg.reasoning_content.empty()) return text;
+    for (const char * t : {"[/THINK]", "</think>"}) {
+        const size_t p = text.find(t);
+        if (p == std::string::npos) continue;
+        const size_t b = text.find_first_not_of(" \t\r\n", p + strlen(t));
+        return b == std::string::npos ? "" : text.substr(b);
+    }
+    return text;
+}
+
+// A reply cut right after the tag that opens its thinking: the parser gives the tag as the answer.
+inline common_chat_msg drop_lone_think_tag(common_chat_msg m) {
+    if (m.tool_calls.empty() && (m.content == "[THINK]" || m.content == "<think>")) m.content.clear();
+    return m;
+}
+
 // G9_CUT_CALL (default 1): a reply that reached max_tokens inside a tool call ends as "length" (OpenAI finish_reason,
 // Anthropic stop_reason max_tokens, Ollama done_reason), and the half-written call is not given as a call: whole replies
 // carry its text, streams end without the tool_calls / tool_use reason. 2.1.2 checked half-written calls only on a

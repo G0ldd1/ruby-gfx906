@@ -151,6 +151,15 @@ int main() {
         printf("%s %s\n", ok ? "PASS" : "FAIL", "a call cut by max_tokens is a cut reply; whole calls and stop ends are not");
         if (!ok) ++fails;
     }
+    {   // a cut call goes back as text without the thinking; a lone opening tag is not an answer
+        common_chat_msg m; m.reasoning_content = "plan";
+        bool ok = text_after_thinking("[THINK]plan[/THINK]\n[TOOL_CALLS]f[ARGS]{", m) == "[TOOL_CALLS]f[ARGS]{" && text_after_thinking("plan</think>\n\n<tool_call>", m) == "<tool_call>" &&
+                  text_after_thinking("plan</think>", common_chat_msg{}) == "plan</think>";
+        common_chat_msg t; t.content = "[THINK]"; ok = ok && drop_lone_think_tag(t).content.empty();
+        t.content = "[THINK] is a tag"; ok = ok && drop_lone_think_tag(t).content == "[THINK] is a tag";
+        printf("%s %s\n", ok ? "PASS" : "FAIL", "a cut call's text comes without the thinking");
+        fails += !ok;
+    }
     printf(fails ? "FAILED: %d\n" : "all passed\n", fails);
     return fails ? 1 : 0;
 }

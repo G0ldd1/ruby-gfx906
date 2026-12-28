@@ -31,6 +31,7 @@ build/bin/g9-server ./NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf --host 127.
 - Text only: a picture is refused with an error.
 - F16 KV cache and one slot. `--kv` and `--slots` have no other choice here.
 - A reply can be worded differently when the chat goes on from the kept state than when the whole chat is read again. Large and small prompt batches round differently on this file.
+- It always thinks: the model has no setting without it. `reasoning_effort: "low"` keeps it shorter.
 - Only UD-IQ2_XXS is tested. The larger files don't fit on one card.
 
 [`ruby plan`](../../docs/planning.md) and `g9-info MODEL.gguf --fit` show the context that fits before you load it.

@@ -48,6 +48,7 @@ Faster kernels, and less work before a prompt is read. The replies stay the same
 From a check of the whole code. Most of these bugs are in 2.2.3 too.
 
 - A reply that isn't streamed ends when its client leaves, on every model. It used to run to its end.
+- A reply cut off inside a tool call no longer repeats its thinking in the answer, when it isn't streamed.
 - `tool_choice: "required"` without a tool that can be called gives an error instead of an endless or empty reply.
 - Tool calls that a grammar forces keep to it when every likely token is refused. With a `seed`, such a reply can differ from 2.2.3's. `G9_GRAMMAR_FULL=0` goes back.
 - The last prompt that fits still gets a token. Longer ones are refused.
