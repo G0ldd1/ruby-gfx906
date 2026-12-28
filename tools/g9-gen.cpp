@@ -399,7 +399,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                 int nd = room > 0 && lookup ? glimmer_lookup(hist, in.data() + 1, room) : 0, src = nd > 0 ? 1 : 0;
                 if (nd == 0 && dft && room > 0 && dctx.hi == m.n_past()) {
                     const auto ta = clk::now();
-                    nd = std::min(room, dft->draft(dctx, pend, m.n_past(), dd));
+                    nd = std::min(room, dft->draft(dctx, pend, m.n_past(), dd, nullptr, room));
                     dfl_ms += std::chrono::duration<double, std::milli>(clk::now() - ta).count();
                     std::copy(dd, dd + nd, in.begin() + 1);
                     src = nd > 0 ? 2 : 0;
