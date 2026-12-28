@@ -5552,13 +5552,16 @@ bool Qwen35::draft_special(const DevMat & Wo, int64_t cut, DevMat & Ws) {
     return true;
 }
 
-// G9_DRAFT_SHORTLIST=1 (draft_short.h), one card: 1 bit a weight of the lm head beside it
+// G9_DRAFT_SHORTLIST=1 (draft_short.h), one card or the tensor split's rank 0: 1 bit a weight of the lm head beside it.
+// The tensor split loads the head on rank 0 only and the draft head runs there, so rank 0 keeps the shortlist beside it
+// and rank 1 (no head of its own) builds none.
 void Qwen35::ds_init() {
     static const bool on = getenv("G9_DRAFT_SHORTLIST") && atoi(getenv("G9_DRAFT_SHORTLIST")) != 0;
     if (!on || !mtp_on_ || o_.share) return;
+    if (ts_rank_ == 1 && !rs_) return;   // the tensor split's rank 1: no lm head of its own
     const std::string name = f_.find("output.weight") ? "output.weight" : "token_embd.weight";
     const char * why = nullptr;
-    if (split_ || rs_ || ts_ || comm_) why = "one card only";
+    if (split_ || rs_ || (comm_ && !ts_)) why = "one card only";
     else if (!draft_short_ok(M(name))) why = "not an lm head it takes (Q4_K, Q5_K, Q6_K, Q8_0 or IQ4_XS, 2048 or 5120 wide)";
     const TensorInfo & t = f_.at(name);
     const size_t need = DraftShort::bytes(t.ne[1], t.ne[0]);
