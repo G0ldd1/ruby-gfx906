@@ -20,6 +20,7 @@ G9_MQ_QT(GGML_TYPE_IQ2_XS,  block_iq2_xs)
 G9_MQ_QT(GGML_TYPE_IQ2_S,   block_iq2_s)
 G9_MQ_QT(GGML_TYPE_IQ3_XXS, block_iq3_xxs)
 G9_MQ_QT(GGML_TYPE_IQ3_S,   block_iq3_s)
+G9_MQ_QT(GGML_TYPE_IQ1_S,   block_iq1_s)
 #undef G9_MQ_QT
 
 static constexpr int g_of(int bs) { return bs % 4 == 0 ? 1 : bs % 2 == 0 ? 2 : 4; }
@@ -219,6 +220,35 @@ template <> struct MmqIq<GGML_TYPE_IQ2_S> {
     template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], YP yq, float & acc) { dot_16(q, s, yq, acc); }
 };
 
+// value dl (g + delta), g in {-1, 0, 1}, delta = +-1/8: the integers 8 g +- 1, the scale dl / 8 (exact)
+template <> struct MmqIq<GGML_TYPE_IQ1_S> {
+    static constexpr int lds_words = 2048;
+    static __device__ __forceinline__ void init(uint32_t * lds) {
+        for (int i = threadIdx.x; i < 2048; i += blockDim.x) lds[i] = iq1s_grid_gpu[i];
+    }
+    static __device__ __forceinline__ int bytes(uint32_t g, uint32_t off) {   // g + 1 in a byte's low nibble -> 8 g +- 1
+        return (int) ((((g & 0x0F0F0F0Fu) << 3 | 0x80808080u) - off) ^ 0x80808080u);
+    }
+    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[4], const uint32_t * lds) {
+        const float d = h2f_bits(rd16_(w, B0));
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int j = 2 * c + k;
+            const uint32_t qs = rd32_(w, B0 + 2 + 4 * j), qh = rd16_(w, B0 + 34 + 2 * j);
+            const uint32_t off = qh & 0x8000u ? 0x09090909u : 0x07070707u;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t g = lds[((qs >> (8 * l)) & 0xFF) | (((qh >> (3 * l)) & 7) << 8)];
+                q[8 * k + 2 * l]     = bytes(g, off);
+                q[8 * k + 2 * l + 1] = bytes(g >> 4, off);
+            }
+            s[k] = d * (0.125f * (float) (2 * ((qh >> 12) & 7) + 1));
+        }
+        s[2] = s[3] = 0.0f;
+    }
+    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], YP yq, float & acc) { dot_32(q, s, yq, acc); }
+};
+
 template <int W, int A, int NW>
 static __device__ __forceinline__ void mmqiq_load(const uint8_t * sb, int lane, uint32_t (&wv)[NW]) {
     constexpr int Q = W / 4;
@@ -337,6 +367,145 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(WPE))) 
             for (int t = 0; t < 8; ++t) o[(int64_t) (c * 8 + t) * os] = acc[c * 8 + t];
 }
 
+// IQ4_NL: blocks of 32 weights, 18 bytes, two a superblock
+static __device__ __forceinline__ int nl4(uint32_t n) {   // four nibbles, a byte each -> kvalues_iq4nl
+    const uint32_t i = n & 0x07070707u;
+    const uint32_t lo = __builtin_amdgcn_perm(0xF6EADDCFu, 0xBFAD9881u, i), hi = __builtin_amdgcn_perm(0x71594535u, 0x26190D01u, i);
+    const uint32_t m = __builtin_amdgcn_perm(0u, 0u, ((n >> 3) & 0x01010101u) + 0x0C0C0C0Cu);   // 0x0c -> 0x00, 0x0d -> 0xff
+    return (int) ((lo & ~m) | (hi & m));
+}
+template <int NC, int TB, int NW>
+static __device__ __forceinline__ void nl_block(const uint32_t (&w)[NW], int B0, const CAS int * yb, int64_t yc, int nr, float (&acc)[NC]) {
+    int q[8];
+    const float s = h2f_bits(rd16_(w, B0));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t n = rd32_(w, B0 + 2 + 4 * i);
+        q[i] = nl4(n & 0x0F0F0F0Fu);
+        q[i + 4] = nl4((n >> 4) & 0x0F0F0F0Fu);
+    }
+#pragma unroll
+    for (int cc = 0; cc < NC / 8; ++cc)
+        if (cc * 8 < nr) {
+#pragma unroll
+            for (int t0 = 0; t0 < 8; t0 += TB) {
+                int y[TB][9];
+#pragma unroll
+                for (int u = 0; u < TB; ++u)
+#pragma unroll
+                    for (int i = 0; i < 9; ++i) y[u][i] = yb[(int64_t) (cc * 8 + t0 + u) * yc + i];
+#pragma unroll
+                for (int u = 0; u < TB; ++u) {
+                    int t = 0;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) t = __builtin_amdgcn_sdot4(q[i], y[u][1 + i], t, false);
+                    acc[cc * 8 + t0 + u] = fmaf(s * (float) t, h2f_bits((uint32_t) y[u][0] & 0xFFFFu), acc[cc * 8 + t0 + u]);
+                }
+            }
+        }
+    __builtin_amdgcn_sched_barrier(0);
+}
+template <int NC, int TB, bool REM>
+__global__ void __launch_bounds__(64) k_mmq_nl_items(
+        const uint8_t * __restrict__ W0, size_t mat_bytes, const int2 * __restrict__ items,
+        const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
+        int N, int nsb, size_t rg_bytes, int W_tail, const int * __restrict__ slot_table) {
+    const int2 it = items[blockIdx.y];
+    const int e0 = it.x & 0xFFFF, nr = it.x >> 16, r0 = it.y;
+    if (nr == 0) return;
+    const int e = slot_table ? slot_table[e0] : e0;
+    if (e < 0) return;
+    const int lane = threadIdx.x;
+    const uint8_t * base = W0 + (size_t) e * mat_bytes + (size_t) blockIdx.x * rg_bytes;
+    const CAS int * y0 = (const CAS int *) (y + (int64_t) r0 * ys);
+    const int64_t yc = ys * 9;
+    float acc[NC];
+#pragma unroll
+    for (int t = 0; t < NC; ++t) acc[t] = 0.0f;
+    for (int j = 0; j < nsb; ++j) {
+        uint32_t w[9];
+        mmqiq_load<9, 0, 9>(base + (size_t) j * 9 * 256, lane, w);
+        const CAS int * yj = y0 + (int64_t) j * 2 * 9;
+        nl_block<NC, TB, 9>(w, 0, yj, yc, nr, acc);
+        nl_block<NC, TB, 9>(w, 18, yj + 9, yc, nr, acc);
+    }
+    if constexpr (REM) {
+        uint32_t w[5];
+        const uint8_t * sb = base + (size_t) nsb * 9 * 256;
+#pragma unroll
+        for (int i = 0; i < 5; ++i) w[i] = i < W_tail ? ((const GAS uint32_t *) (sb + (size_t) i * 256))[lane] : 0u;
+        nl_block<NC, TB, 5>(w, 0, y0 + (int64_t) nsb * 2 * 9, yc, nr, acc);
+    }
+    const int row = blockIdx.x * 64 + lane;
+    if (row >= N) return;
+    float * o = out + (int64_t) r0 * os + row;
+#pragma unroll
+    for (int c = 0; c < NC / 8; ++c)
+        if (c * 8 < nr)
+#pragma unroll
+            for (int t = 0; t < 8; ++t) o[(int64_t) (c * 8 + t) * os] = acc[c * 8 + t];
+}
+
+static void dispatch_mmq_nl(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1 * y, int64_t ys,
+                            float * out, int64_t os, hipStream_t s, const int * slot_table) {
+    const V4Layout & L = W.L;
+    for (int i0 = 0; i0 < n; i0 += 65535) {
+        const dim3 grid((unsigned) L.n_rg, (unsigned) std::min(65535, n - i0));
+#define G9_NLA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes, L.W_tail, slot_table
+        if (L.rem) {
+            if (nc == 32) k_mmq_nl_items<32, 4, true><<<grid, 64, 0, s>>>(G9_NLA);
+            else          k_mmq_nl_items<16, 4, true><<<grid, 64, 0, s>>>(G9_NLA);
+        } else {
+            if (nc == 32) k_mmq_nl_items<32, 4, false><<<grid, 64, 0, s>>>(G9_NLA);
+            else          k_mmq_nl_items<16, 4, false><<<grid, 64, 0, s>>>(G9_NLA);
+        }
+#undef G9_NLA
+    }
+}
+
+constexpr int group_pad = 8;
+__global__ void k_group_rows(const int * ids, int count, int top, int experts, int up, bool up_mmq, int down, bool down_mmq,
+                             int * perm, int * src, int2 * iu, int2 * idn, int * total) {
+    __shared__ int counts[1024], next[1024];
+    const int lane = threadIdx.x, lanes = blockDim.x;
+    for (int e = lane; e < experts; e += lanes) counts[e] = 0;
+    __syncthreads();
+    for (int j = lane; j < count; j += lanes) atomicAdd(counts + ids[j], 1);
+    __syncthreads();
+    auto padded = [](int c) { return (c + group_pad - 1) / group_pad * group_pad; };
+    // an item of a prompt kernel says how many rows it has, the others always take full tiles of the padded rows
+    auto items = [&](int c, int w, bool mmq) { return ((mmq ? c : padded(c)) + w - 1) / w; };
+    int row = 0, u = 0, d = 0, at = 0;
+    for (int e = lane; e < experts; e += lanes) {
+        for (; at < e; ++at) {
+            row += padded(counts[at]);
+            u += items(counts[at], up, up_mmq);
+            d += items(counts[at], down, down_mmq);
+        }
+        const int c = counts[e], end = padded(c), nu = items(c, up, up_mmq), nd = items(c, down, down_mmq);
+        for (int i = 0; i < nu; ++i) iu[u + i] = make_int2(up_mmq ? e | min(up, c - i * up) << 16 : e, row + i * up);
+        for (int i = 0; i < nd; ++i) idn[d + i] = make_int2(down_mmq ? e | min(down, c - i * down) << 16 : e, row + i * down);
+        for (int i = c; i < end; ++i) src[row + i] = 0;
+        next[e] = row;
+        if (e == experts - 1) {
+            total[0] = row + end;
+            total[1] = u + nu;
+            total[2] = d + nd;
+        }
+    }
+    __syncthreads();
+    for (int j = lane; j < count; j += lanes) {
+        const int r = atomicAdd(next + ids[j], 1);
+        perm[j] = r;
+        src[r] = j / top;
+    }
+}
+__global__ void k_gather_rows(const int * src, const int * x, int * out, int words) {
+    const int r = blockIdx.x;
+    const int * from = x + (size_t) src[r] * words;
+    for (int i = threadIdx.x; i < words; i += blockDim.x) out[(size_t) r * words + i] = from[i];
+}
+
 template <ggml_type T>
 static void dispatch_mmq_iq(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1 * y, int64_t ys,
                             float * out, int64_t os, hipStream_t s, const int * slot_table) {
@@ -369,6 +538,8 @@ int mmq_iq_cols(const DevMat & W) {
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ4_NL:
             break;
         default:
             return 0;
@@ -388,8 +559,33 @@ bool launch_mmq_iq(const DevMat & W, int nc, const int * items, int n, const voi
         case GGML_TYPE_IQ2_XXS: dispatch_mmq_iq<GGML_TYPE_IQ2_XXS>(W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
         case GGML_TYPE_IQ2_XS:  dispatch_mmq_iq<GGML_TYPE_IQ2_XS> (W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
         case GGML_TYPE_IQ2_S:   dispatch_mmq_iq<GGML_TYPE_IQ2_S>  (W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
+        case GGML_TYPE_IQ1_S:   dispatch_mmq_iq<GGML_TYPE_IQ1_S>  (W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
+        case GGML_TYPE_IQ4_NL:  dispatch_mmq_nl(W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
         default: return false;
     }
+}
+
+ExpertItems expert_items(const DevMat & W, bool allow_mmq) {
+    if (allow_mmq) {
+        if (const int nc = mmq_iq_cols(W)) return {nc, true};
+        if (const int nc = mv_mmq_cols(W)) return {nc, true};
+    }
+    const int nt = mv_q8_items_nt(W);
+    return {nt == 1 || nt == 2 || nt == 4 || nt == 8 ? nt : 0, false};
+}
+void group_rows(const int * ids, int rows, int top, int experts, ExpertItems up, ExpertItems down, int * perm, int * src,
+                int * up_items, int * down_items, int * total, hipStream_t s) {
+    k_group_rows<<<1, 256, 0, s>>>(ids, rows, top, experts, up.width, up.mmq, down.width, down.mmq, perm, src,
+                                   (int2 *) up_items, (int2 *) down_items, total);
+}
+void gather_rows(const int * src, const void * x, void * out, int words, int rows, hipStream_t s) {
+    k_gather_rows<<<rows, 256, 0, s>>>(src, (const int *) x, (int *) out, words);
+}
+bool run_expert_items(const DevMat & W, ExpertItems e, const int * items, int n, const void * y, int64_t ys, float * out,
+                      int64_t os, hipStream_t s) {
+    if (!e.mmq) return mv_q8_items(W, items, n, y, ys, out, os, s);
+    if (mmq_iq_cols(W)) return launch_mmq_iq(W, e.width, items, n, y, ys, out, os, s);
+    return mv_mmq_items(W, items, n, y, ys, out, os, s);
 }
 
 } // namespace g9

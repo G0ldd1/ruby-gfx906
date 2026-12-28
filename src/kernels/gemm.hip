@@ -1839,10 +1839,11 @@ __global__ void __launch_bounds__(256) k_attn_tq4_to_f16(const uint8_t * __restr
 }
 
 void Gemm::attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
-                int n_head, int n_head_kv, int hd, float scale, int kv_type) {
+                int n_head, int n_head_kv, int hd, float scale, int kv_type, int64_t stride, size_t budget_mb) {
     const int G = n_head / n_head_kv;
-    const int64_t L = (int64_t) n_head_kv * hd, nkmax = pbase + nt;
-    static const size_t budget = (getenv("G9_ATTN_PF_MB") ? atoll(getenv("G9_ATTN_PF_MB")) : 512) << 20;   // S + P bytes
+    const int64_t L = stride ? stride : (int64_t) n_head_kv * hd, nkmax = pbase + nt;
+    static const size_t usual = (getenv("G9_ATTN_PF_MB") ? atoll(getenv("G9_ATTN_PF_MB")) : 512) << 20;   // S + P bytes
+    const size_t budget = budget_mb ? budget_mb << 20 : usual;
     int tb = (int) std::min<int64_t>(nt, std::max<int64_t>(1, (int64_t) (budget / ((size_t) G * nkmax * 6))));
     grow(aq_, (size_t) G * tb * hd * 2, st_);
     grow(as_, (size_t) G * tb * nkmax * 4, st_);

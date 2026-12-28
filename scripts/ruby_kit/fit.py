@@ -393,7 +393,7 @@ def _cascade_plan(m, c):
     p = Plan()
     p.weights = sum(_pad(t.nbytes) if gguf.TYPES[t.type][0] == "F32" or t.name == "token_embd.weight" else mat_bytes(t) for t in m.tensors)
     p.per_token, p.per_slot = 6 * 512 * 2, 23 * (4096 * 128 + 6144 * 3) * 4
-    p.fixed = 56 * MB + SPARE
+    p.fixed = 136 * MB + SPARE
     return p
 
 
@@ -424,13 +424,17 @@ def _chonk_width(c):
 
 def _chonk_plan(m, c, head):
     """NemoChonk::fit: the trunk, the batched prompt pass (Impl::batch_bytes) and, with a head, its buffers and the pair pass."""
-    p, B, n, top = Plan(), 64, _chonk_width(c), c.n_expert_used
+    p, B, S, n, top = Plan(), 64, 64, _chonk_width(c), c.n_expert_used   # NemoChonk::chunk(), Impl::sparse_rows
     q8 = lambda v: (v + 31) // 32 * 36
     p.weights, p.per_slot, scratch, cache = _chonk_part(m, c)
-    p.per_token = cache + B * 4
-    rows, d = B * top, head is not None
-    floats = ((B + 1) * c.E if d else 0) + B * (10 * n + 3 * c.E + top + c.H * ((c.IT + 31) // 32) * (c.D + 2)) + rows * (2 * c.latent + c.ff)
-    ints = 3 * rows + 3 * c.n_expert + 1 + 4 * rows + B * c.IT
+    p.per_token = cache + S * 4
+    rows, d = B * top + (7 * c.n_expert if B > S else 0), head is not None
+    q = c.H * c.D   # Impl::batch_widths
+    work = sum((w + 63) // 64 * 64 for w in (
+        c.E, c.E, max(c.E, c.G * 128, q, c.ff), max(c.E, 3 * c.G * 128, c.D, c.n_expert), max(2 * c.E, 3 * c.G * 64, c.D, c.latent),
+        max(c.E, c.G, c.ID), max(3 * c.G, q, c.D), max(c.G * 64, c.IH, c.D), max(c.G * (4 * 128 + 3 * 64), c.IH * c.ID, c.ID), c.G * 64))
+    floats = ((B + 1) * c.E if d else 0) + B * (work + 3 * c.E + top) + S * c.H * ((c.IT + 31) // 32) * (c.D + 2) + S * top * c.latent + rows * (c.latent + c.ff)
+    ints = 3 * B * top + 3 * c.n_expert + 1 + 5 * rows + S * c.IT
     p.fixed = scratch + (floats + ints) * 4 + rows * q8((max(c.latent, c.ff) + 31) // 32 * 32) + 2 * SPARE
     if d:
         hw, hs, hx, hc = _chonk_part(head, config(head))

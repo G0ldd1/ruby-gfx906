@@ -82,6 +82,7 @@ list(APPEND G9_SOURCES src/kernels/mv_tail4.hip)
 list(APPEND G9_SOURCES src/kernels/draft_short.hip)
 list(APPEND G9_SOURCES src/kernels/mv_kq.hip)
 list(APPEND G9_SOURCES src/kernels/mv_share.hip)
+list(APPEND G9_SOURCES src/kernels/mmq_iq.hip)
 list(APPEND G9_SOURCES src/models/qwen4-35b-a3b/qwen4_r25.hip)
 find_package(OpenMP REQUIRED)
 add_library(g9core STATIC ${G9_SOURCES})
@@ -153,6 +154,8 @@ g9_tool(g9-repack-test)
 g9_tool(g9-mvtest)
 g9_tool(g9-shortlist-test)   # the draft head's shortlist kernels alone: identity, survival, time against the whole head
 g9_tool(g9-dqtest)
+g9_tool(g9-mmq-iq-test)   # the prompt kernels of mmq_iq.hip against the items kernels, and their time
+g9_tool(g9-prompt-check g9text)   # Cascade-3 / NemoChonk: a long prompt's next predictions, against another build's or setting's
 g9_tool(g9-iq-skinny-test)   # reads of 1 .. 16 tokens: the fused kernels against the CPU, and their time against the usual route
 g9_tool(g9-q2route)          # Q2_0 matrices: every dequantized value against ggml's
 g9_tool(g9-kld llama-common)

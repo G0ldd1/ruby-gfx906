@@ -27,7 +27,7 @@ public:
     const std::vector<float> & decode(int32_t token);
     // For the server (tools/g9-server-solo.inc). read: a run of prompt tokens, the last one's logits when asked for. The KV rows are
     // append-only and the rest is state_regions(): with those put back as they were after n tokens, resume(n) goes on from there.
-    static constexpr int chunk = 64;
+    static int chunk();   // tokens a pass: G9_NEMO_UB, 64 to 1,024 (64: the kernels up to 2.2.4)
     const std::vector<float> & read(const int32_t * ids, int n, bool logits);
     void resume(int n);
     int n_past() const;

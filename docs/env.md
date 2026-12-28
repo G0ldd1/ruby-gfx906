@@ -219,7 +219,8 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
-| `G9_CASCADE_GEMM` | 0 | Cascade-3: the wide prompt kernel for its dense matrices. | A/B. | opt-in |
+| `G9_CASCADE_GEMM` | 0 | Cascade-3: the faster prompt kernels for runs of 16 tokens and more. They round differently from decode. | 0: every prompt row bit for bit as decode computes it. | opt-in |
+| `G9_NEMO_UB` | 64 | NemoChonk: prompt tokens a pass, 64 to 1,024. Above 64 the faster prompt kernels run. | 512 is the tested size. | opt-in |
 | `G9_GEMM_SKINNY` | 0 | Any model: `1` reads a few prompt tokens at a time with fused kernels, from [#114](https://github.com/G0ldd1/ruby-gfx906/pull/114). | New, no gain measured yet. | optional |
 
 ## Generation tools (g9-gen, g9-server)

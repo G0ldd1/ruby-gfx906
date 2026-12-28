@@ -44,7 +44,7 @@ struct SoloNemoChonk final : SoloModel {
     const char * name() const override { return "NemoChonk"; }
     int n_vocab() const override { return vocab; }
     int n_embd() const override { return width; }
-    int chunk() const override { return NemoChonk::chunk; }
+    int chunk() const override { return NemoChonk::chunk(); }
     int n_past() const override { return m.n_past(); }
     void reset() override { m.reset(); }
     void read(const int32_t * ids, int n, float * lg) override {

@@ -111,13 +111,15 @@ static int needle(Cascade &m, Text &tx, int ctx) {
 }
 int main(int argc, char **argv) try {
     setbuf(stdout, nullptr);
+    if (argc != 3)
+        setenv("G9_CASCADE_GEMM", "0", 1);   // the state comparison is about the path that is bit for bit decode's
     if (argc != 2 && argc != 3)
         return 2;
     GGUFFile f;
     f.open(argv[1]);
     Text tx(argv[1]);
     auto tokens = tx.tokenize("The capital of France is", true, true);
-    int ctxSize = argc == 3 ? std::stoi(argv[2]) : 512;
+    int ctxSize = argc == 3 ? std::stoi(argv[2]) : 1024;
     Cascade m(f, ctxSize);
     if (argc == 3)
         return needle(m, tx, ctxSize);
