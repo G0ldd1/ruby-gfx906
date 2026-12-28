@@ -424,7 +424,7 @@ def _chonk_width(c):
 
 def _chonk_plan(m, c, head):
     """NemoChonk::fit: the trunk, the batched prompt pass (Impl::batch_bytes) and, with a head, its buffers and the pair pass."""
-    p, B, S, n, top = Plan(), 64, 64, _chonk_width(c), c.n_expert_used   # NemoChonk::chunk(), Impl::sparse_rows
+    p, B, S, n, top = Plan(), 64, 64, _chonk_width(c), c.n_expert_used   # Impl::small_chunk, Impl::sparse_rows
     q8 = lambda v: (v + 31) // 32 * 36
     p.weights, p.per_slot, scratch, cache = _chonk_part(m, c)
     p.per_token = cache + S * 4

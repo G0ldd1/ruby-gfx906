@@ -653,6 +653,7 @@ public:
         return r;
     }
     hipStream_t stream_handle() const { return s(); }
+    static constexpr int small_chunk = 64;    // the size, and up to it the kernels, of the releases up to 2.2.4
     static size_t batch_bytes(const NemoChonkConfig & cfg, int context, bool with_draft, int batch_size);
     static constexpr int sparse_rows = 64;    // queries whose index scores and partial sums are held at once
     // floats a token in each of Batch::work, by what batch_recurrent, batch_attend, batch_ffn and ingest put there
@@ -824,7 +825,6 @@ private:
         }
         ~PinnedBuffer() { if (data) (void) hipHostFree(data); }
     };
-    static constexpr int small_chunk = 64;    // the size, and up to it the kernels, of the releases up to 2.2.4
     int batch_size = NemoChonk::chunk();
     struct Batch {
         explicit Batch(hipStream_t s) : gemm(s) {}
@@ -1513,7 +1513,7 @@ void NemoChonk::settle(bool kept, NemoMtpStats & stats) { impl_->settle(kept, st
 void NemoChonk::pair_logits(int row, float * dst) { impl_->pair_logits(row, dst); }
 
 int NemoChonk::chunk() {
-    static const int n = getenv("G9_NEMO_UB") ? std::clamp(atoi(getenv("G9_NEMO_UB")) / 64 * 64, 64, 1024) : 64;
+    static const int n = getenv("G9_NEMO_UB") ? std::clamp(atoi(getenv("G9_NEMO_UB")) / 64 * 64, 64, 1024) : 512;
     return n;
 }
 
@@ -1539,7 +1539,8 @@ FitPlan NemoChonk::fit(const GGUFFile & file, const NemoChonkConfig & cfg, const
     p.weights = trunk.weights;
     p.per_token = trunk.cache_per_token + Impl::sparse_rows * sizeof(float);   // and the index scores of a run of queries
     p.per_slot = trunk.state;
-    p.fixed = trunk.scratch + Impl::batch_bytes(cfg, 0, !draft.empty(), chunk()) + (size_t(512) << 20) + NemoChonkFit::reserve;   // 512 MB: the GEMM's
+    // the smallest piece: start_batch takes larger ones only from memory the context leaves
+    p.fixed = trunk.scratch + Impl::batch_bytes(cfg, 0, !draft.empty(), Impl::small_chunk) + (size_t(512) << 20) + NemoChonkFit::reserve;   // 512 MB: the GEMM's
     if (!draft.empty()) {
         GGUFFile side;
         side.open(draft);
