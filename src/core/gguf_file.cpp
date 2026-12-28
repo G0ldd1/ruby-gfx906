@@ -1,6 +1,7 @@
 #include "gguf_file.h"
 #include "gguf.h"
 
+#include <algorithm>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -334,7 +335,8 @@ GgufWalk gguf_walk(const std::string & path, const uint8_t * p, size_t n) {
         bad("format", "the end of the tensor-info section (" + num(w.tinfo_end) + ") has no aligned address");
         return w;
     }
-    w.data_start = data_start;
+    // no tensors (the first file of a split model, a vocabulary on its own): nothing needs the padding, and writers leave it out
+    w.data_start = w.n_tensors == 0 ? std::min(data_start, n) : data_start;
     for (size_t o = w.tinfo_end; o < w.data_start && o < n; ++o) if (p[o]) w.nonzero_pad++;
     if (w.nonzero_pad)
         bad("format", num(w.nonzero_pad) + " non-zero byte" + (w.nonzero_pad == 1 ? "" : "s") +
@@ -432,7 +434,7 @@ GgufWalk GGUFFile::scan_check(const std::string & path, const uint8_t * p, size_
 void GGUFFile::add_tensors(gguf_context * g, ggml_context * meta, size_t size, int file, const std::string & path, const GgufWalk & w) {
     const size_t data_off = gguf_get_data_offset(g);
     const int64_t n = gguf_get_n_tensors(g);
-    if (data_off != w.data_start || n != (int64_t) w.ts.size())
+    if ((n > 0 && data_off != w.data_start) || n != (int64_t) w.ts.size())
         throw std::runtime_error("gguf: " + path + ": the GGUF parser and the validation walk disagree about the data section ("
                                  + std::to_string(data_off) + "/" + std::to_string(n) + " vs "
                                  + std::to_string(w.data_start) + "/" + std::to_string(w.ts.size()) + ")");
