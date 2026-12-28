@@ -1,6 +1,6 @@
 # The `ruby` commands
 
-Nine commands that help you choose a model, set up a server, connect an app and see how it is doing. They need only Python, use no GPU,
+Commands that help you choose a model, set up a server, connect an app and see how it is doing. They need only Python, use no GPU,
 and send nothing anywhere except to the server you name.
 
 | Command | What it does | What it changes |
@@ -14,6 +14,11 @@ and send nothing anywhere except to the server you name.
 | [`ruby top`](#top) | slots, speeds, VRAM and temperature in the terminal | nothing |
 | [`ruby transcript`](#transcript) | keeps a chat's messages in a file, and has a server read them again | its own folder |
 | [`ruby profile`](#profile) | shares a model's settings as a small data file | only with `import`: `ruby-models.json` |
+| [`ruby library`](planning.md#model-library) | the models you have, missing parts, and what a download would add | only with `register`: `ruby-models.json` |
+| [`ruby compare`](planning.md#compare-before-applying) | two sets of settings side by side | only with `--apply`: `ruby-models.json` |
+| [`ruby update`](#update) | moves a Docker container to another Ruby image, or back | only with `--apply`: that container |
+
+`ruby plan` does the memory sums of `configure` from JSON, [for scripts](planning.md#json-contract). `ruby --version` prints the version.
 
 `pull`, `list`, `add`, `remove` and `serve` are in [models.md](models.md).
 
@@ -257,3 +262,23 @@ R5 and R6 together are refused too.
 
 `import` checks that you have the same file and that the settings fit your cards, shows them, and asks. A speed written in a profile is its
 author's word: run `ruby bench` before and after.
+
+## update
+
+Moves a container to another Ruby image with the same settings, and moves back if the new one doesn't start. Run it from a clone, on the Linux
+machine that runs Docker.
+
+```bash
+docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
+python3 scripts/ruby.py update ruby --image ghcr.io/g0ldd1/ruby-gfx906:latest                     # shows what would change
+python3 scripts/ruby.py update ruby --image ghcr.io/g0ldd1/ruby-gfx906:latest --apply --drained   # does it
+python3 scripts/ruby.py update ruby --rollback --apply --drained                                  # and back
+```
+
+`ruby` after `update` is the container's name. `--drained` says that nobody is using it: running replies would be cut.
+
+- It keeps your settings, folders and devices. The old container stays as `NAME.previous`, stopped, until you remove it.
+- If the new container isn't healthy within three minutes, the old one is started again.
+- It handles containers started with `--label io.ruby.managed=1`, one port on `127.0.0.1` and ordinary folders (`-v`), without `--rm`.
+  Compose, `--network host` and anything else: update them the way you made them.
+- It downloads nothing and deletes nothing. Ask the model something before you let people back in.

@@ -1,6 +1,6 @@
 # Local models, placement and profiles
 
-Ruby 2.2.4 can inventory local model files, estimate placement with simulated card capacities, and compare saved launch settings. These commands make no backend requests.
+See what you have on disk, work out what fits on your cards before you load it, and compare settings before you change them. None of these commands needs a GPU or a running server. In a hurry? `ruby configure MODEL` picks the settings for you.
 
 ## Model library
 
@@ -63,7 +63,3 @@ Comparison shows changes in allowlisted settings and their sources. It recognize
 Use `ruby configure --kv tq4` for a supported Qwen model. The basic `pull` and `add` commands retain their existing KV choices. Portable TQ4 profiles require a supported single-card or layer layout. The importer checks the local GGUF before calculating the fit. Host KV, extra launch arguments and custom head or adapter paths require a local configuration.
 
 Docker command previews include the MTP head selected at registration. Keep the head inside the mounted models directory. If the head lives elsewhere, use the native command or change the deployment's mounts yourself.
-
-## CPU evidence
-
-`python3 -B tests/plan224_test.py` exercises the pure and CLI entry points with synthetic capacities and temporary GGUFs. The fixture suite does not qualify a deployment.

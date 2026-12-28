@@ -17,6 +17,7 @@ LABEL = "io.ruby.managed"
 SOURCE = "org.opencontainers.image.source"
 REPO = "https://github.com/G0ldd1/ruby-gfx906"
 DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
+IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:-]{0,199}")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 # Deployment defaults belong to the new image. Explicit container overrides survive.
 VOLATILE = {"RUBY_VERSION", "RUBY_COMMIT"}
@@ -57,6 +58,17 @@ class Docker:
         if info.get("Id") != digest or (info["Config"].get("Labels") or {}).get(SOURCE) != REPO:
             raise KitError("Expected a local Ruby image. Check its source and immutable image ID.")
         return info["Config"]
+
+    def resolve(self, image):
+        """the full ID of a local image given by name; an ID stays as it is"""
+        if DIGEST.fullmatch(image):
+            return image
+        if not IMAGE.fullmatch(image) or ".." in image:
+            raise KitError("Name a local image, for example ghcr.io/g0ldd1/ruby-gfx906:latest.")
+        info = self.request("GET", "/images/" + image + "/json", missing=True)
+        if info is None:
+            raise KitError("No local image " + image + ". Get it with docker pull first.")
+        return info["Id"]
 
     def change(self, item, operation):
         self.request("POST", "/containers/" + item + "/" + operation)
@@ -196,7 +208,7 @@ def add(sub, common):
     p = sub.add_parser("update", help="preview an offline local Docker update or rollback on the host")
     p.add_argument("container")
     group = p.add_mutually_exclusive_group(required=True)
-    group.add_argument("--image", help="local trusted Ruby image ID (sha256:...)")
+    group.add_argument("--image", help="a local Ruby image: its name, or its ID (sha256:...)")
     group.add_argument("--rollback", action="store_true")
     p.add_argument("--apply", action="store_true", help="replace the managed deployment")
     p.add_argument("--drained", action="store_true", help="confirm traffic is stopped before applying")
@@ -205,6 +217,7 @@ def add(sub, common):
 def run(a, rb):
     if os.path.exists("/.dockerenv") or not hasattr(socket, "AF_UNIX") or os.environ.get("DOCKER_HOST") not in (None, "", "unix:///var/run/docker.sock"):
         raise KitError("Run this command on the Linux Docker host with its local socket.")
-    result = update(Docker(), a.container, a.image, rollback=a.rollback, apply=a.apply, drained=a.drained)
+    client = Docker()
+    result = update(client, a.container, a.image and client.resolve(a.image), rollback=a.rollback, apply=a.apply, drained=a.drained)
     print(json.dumps(result, indent=2))
     return 0

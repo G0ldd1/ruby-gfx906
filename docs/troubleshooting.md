@@ -215,6 +215,20 @@ cache with `G9_KV_HOST=1`.
 - Inside the container the server always listens on all interfaces. Who can reach it depends on `-p`: with
   `-p 127.0.0.1:8080:8080` only this machine can.
 
+**`docker ps` says `unhealthy`**
+
+- `/health` failed three times in a row. `curl http://127.0.0.1:8080/health` says why. `stuck` means that a running request has made no progress
+  for five minutes: restart the container, and see [Qwen4 stops answering](#qwen4-stops-answering) if it was Qwen4.
+- `starting` is normal while a big model loads.
+
+**HTTP 429 or 529, "try again"**
+
+- 256 requests are already waiting for a slot. The reply's `Retry-After` header says when to try again. `G9_QUEUE_MAX` changes the limit, `0` turns it off.
+
+**A reply ends with "the server is stopping"**
+
+- `docker stop` gives running replies 8 seconds. For longer ones: `-e G9_STOP_WAIT=60`, and `docker stop -t 70`.
+
 **No answer for about a minute after start**
 
 - The model is still loading. The server is ready when it prints `g9-server: ... on http://...`.

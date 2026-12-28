@@ -4,7 +4,7 @@ Send the source before the cursor as `prompt` and the source after it as `suffix
 
 ## Which editors, and how many slots
 
-- **Continue** with its Ollama provider (`provider: ollama`, `apiBase: http://HOST:8080`): `/api/show` tells it that the model takes a suffix. Any editor plugin that sends `suffix` to `/v1/completions` or Ollama's `/api/generate` works too. The 2.2.4 router adds [editor aliases](ops224.md#inference-errors-and-editor-aliases) for llama.vim (`/infill`) and Continue (`/fim/completions` and `/v1/fim/completions`). Point these clients at `ruby serve`. Direct native servers still use the original endpoints.
+- **Continue** with its Ollama provider (`provider: ollama`, `apiBase: http://HOST:8080`): `/api/show` tells it that the model takes a suffix. Any editor plugin that sends `suffix` to `/v1/completions` or Ollama's `/api/generate` works too. The 2.2.4 router adds [editor aliases](router.md#inference-errors-and-editor-aliases) for llama.vim (`/infill`) and Continue (`/fim/completions` and `/v1/fim/completions`). Point these clients at `ruby serve`. Direct native servers still use the original endpoints.
 - An editor sends a completion at every pause in typing. **Give it a slot of its own:** start the server with one slot more than the chats you run (`--slots 2` for one chat). Completions then reuse their own slot and your chat keeps its place. With a single slot every completion pushes the chat out, and the next chat message reads its whole prompt again. If you cannot spare the memory for a second slot (16 GB cards), add `--chat-resume MB` to keep the chat in system RAM, or use a second small server.
 - Send `max_tokens` (`num_predict`): without one a completion may run to 8192 tokens.
 

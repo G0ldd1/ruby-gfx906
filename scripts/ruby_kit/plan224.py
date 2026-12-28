@@ -278,7 +278,7 @@ def plan(payload):
 
 def add(sub, common):
     p = sub.add_parser("plan", help="estimate placement for a JSON request from standard input")
-    p.epilog = "Input and output use GiB. See docs/plan224.md for the contract."
+    p.epilog = "Input and output use GiB. See docs/planning.md for the contract."
 
 
 def run(args, rb):

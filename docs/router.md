@@ -1,4 +1,22 @@
-# Ruby 2.2.4 router operations
+# Queue, switching and recovery in `ruby serve`
+
+`ruby serve` puts several models behind one address. These settings decide what happens when it is busy, when you switch models and when a
+model's server crashes. All of them are environment variables, and you can use every action from the [web console](console.md).
+
+| Setting | Default | What it does |
+|---|---|---|
+| `RUBY_ADMISSION_QUEUE` | off | `1`: requests wait for a free slot in the router, where you can move one up or cancel it |
+| `RUBY_ADMISSION_QUEUE_LIMIT` | 64 | Waiting requests for each model. More get HTTP 429 |
+| `RUBY_SWITCH_DRAIN_TIMEOUT` | 60 | Seconds a switch waits for running requests before it gives up and stays on the old model |
+| `RUBY_AUTO_RESTART` | see below | `1`: the next request starts a crashed model again, with a growing pause. After three failures in a row it stops trying |
+
+- **Waiting requests** move up one step every five seconds, so an old request is never passed over for good.
+- **Switching** keeps both models loaded if they fit. If they don't, the old one finishes its requests first. If the new one fails to load, the
+  old one comes back.
+- **After a crash** Ruby never sends a request a second time, so a tool call can't run twice. Without the console, the next new request loads
+  the model again, as in 2.2.3. With the console it waits for you, unless `RUBY_AUTO_RESTART=1`.
+
+The rest of this page is for people who build on the router.
 
 The authenticated loopback listener can call `ruby_ops.snapshot(router)` and
 `ruby_ops.action(router, payload)`. Run switch calls on a request thread or
@@ -116,17 +134,3 @@ Send this Continue shape to `POST /fim/completions` or
 framing, including `[DONE]` on success. Both shapes use normal inference
 authentication, pass empty sides through verbatim and reuse the backend's
 existing FIM implementation and unsupported-model error.
-
-## CPU verification and release checks
-
-`python3 -B -m unittest discover -s tests -p ops224_router_test.py` uses
-the real Python router and scripted loopback backends with synthetic
-capacity. It does not require a model, native build, ROCm, or GPU. Also
-run `python3 -B tests/api81_management_test.py` for the existing management
-permission and admission contracts.
-
-Live qualification still needs the assembled listener and container,
-both editors, cancellation during real prefill and decode, slot and
-session isolation, and successful rollback under measured 16 GiB pressure.
-The loopback tests do not certify backend schema enforcement or physical
-resource release.

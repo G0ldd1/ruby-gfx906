@@ -98,6 +98,16 @@ class TestUpdates(unittest.TestCase):
         u.update(self.client, "ruby", NEW, apply=True, drained=True)
         self.assertEqual(self.client.inspect("ruby")["Image"], NEW)
 
+    def test_image_by_name(self):
+        class Local(u.Docker):
+            def request(self, verb, path, payload=None, missing=False):
+                return {"Id": NEW} if path == "/images/ghcr.io/g0ldd1/ruby-gfx906:latest/json" else None
+        self.assertEqual(Local().resolve("ghcr.io/g0ldd1/ruby-gfx906:latest"), NEW)
+        self.assertEqual(Local().resolve(NEW), NEW)
+        for bad in ("nothing:here", "../containers/x", "a b", "x?y=1", ""):
+            with self.assertRaises(u.KitError):
+                Local().resolve(bad)
+
     def test_failed_health_restores_original(self):
         self.client.bad.add("new")
         with self.assertRaisesRegex(u.KitError, "restored"):
