@@ -217,7 +217,7 @@ static void launch_mix(int nt, int E, const float * xi, const void * tv, const f
 __host__ __device__ __forceinline__ int gl_row(int k, int base, int W) { const int r = k - base; return r < 0 ? r + W : r; }
 
 // forward_multi (one pass for several sequences): a column's position, its sequence's ring wrap and its sequence, and each
-// sequence's K and V of a layer. In buffers of the model's own (cols_, kvt_).
+// sequence's K and V of a layer. In buffers of the model's own (cols_, kvt_). pad: k_gl_attn_v2_t's block list
 struct GlCol { int pos, base, seq, pad; };
 struct GlCol16 { GlCol c[16]; };
 struct GlKv { void * k, * v; };
@@ -583,10 +583,12 @@ __global__ void __launch_bounds__(HD) k_gl_comb(const float * __restrict__ part,
 //  - A tile that holds none of a token's keys (its neighbours' only) leaves the token's sums as they are: corr 1, weight 0.
 //  - Tokens of one block whose CH differ (a verify across a step of gl_ch2) are done in two sweeps, one a CH.
 // Which grid row (blockIdx.y) a chunk is in does not matter: k_gl_comb adds the chunks that have keys, in order.
+// So a block of forward_multi (k_gl_attn_v2_t: neighbouring columns of one sequence) gives each column its decode() bits as well.
 __host__ __device__ __forceinline__ int gl_ch2(int R, int cap) { return ((R + cap - 1) / cap + 63) & ~63; }
 __host__ __device__ __forceinline__ int gl_lo(int p, int swa) { return swa > 0 && p >= swa ? p - swa + 1 : 0; }
 // chunks a token's keys are cut in at most. A window that slides over absolute chunks touches one more, a pass's later columns another
 __host__ __device__ __forceinline__ int gl_cap2(int nchmax, int swa) { return swa > 0 ? nchmax - 2 : nchmax; }
+__host__ __forceinline__ int gl_v2_mr(int n) { return n >= 3 ? 4 : n; }   // tokens a block for n columns of one sequence
 
 // packed fp16 c + a.lo * b (lo) and c + a.hi * b (hi): one half of a against both halves of b
 static __device__ __forceinline__ uint32_t gl_fa_fma_lo(uint32_t a, uint32_t b, uint32_t c) {
@@ -611,13 +613,11 @@ static __device__ __forceinline__ float gl_mix_hi(uint32_t h, float w, float acc
 
 // block (MR tokens, chunk, kv head), 256 threads: lane (a, h) = (tid % 16, tid / 16) has q head h of each token; in QK it takes
 // keys 4a .. 4a + 3 of the tile, in PV dims 8a .. 8a + 7. Writes k_gl_attn's part_ layout. LDS 6 MR + 4 KB.
+// The block's tokens are the pass's columns t0 .. t1 (at most MR, of one sequence); column t is at position p0 + t. Grid row 0 has the
+// chunk with key lo0.
 template <int MR>
-__global__ void __launch_bounds__(256)
-#ifdef __HIP_DEVICE_COMPILE__
-__attribute__((amdgpu_waves_per_eu(2)))
-#endif
-k_gl_attn_v2(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V, float * __restrict__ part,
-        int p0, int base, int W, int swa, int64_t kvrow, int Hq, int nt, int nch, int cap, float scale) {
+static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V,
+        float * __restrict__ part, int t0, int t1, int p0, int lo0, int base, int W, int swa, int64_t kvrow, int Hq, int nt, int nch, int cap, float scale) {
     constexpr int G = 16, BK = 64;
     constexpr int UK = 8, UV = 4;   // iterations of the QK / PV loops unrolled together: 16 / 8 have more loads in flight than 128 VGPRs hold (spills)
     typedef uint32_t rowv __attribute__((ext_vector_type(MR)));
@@ -625,11 +625,9 @@ k_gl_attn_v2(const float * __restrict__ q, const __half * __restrict__ K, const 
     alignas(16) __shared__ uint32_t ps[BK / 2][G][MR];   // the tile's exps, keys (2i, 2i + 1)
     __shared__ uint4 kv[256];                            // K [32 dims][64 keys], then V [16 keys][128 dims]
     const int tid = threadIdx.x, a = tid & 15, h = tid >> 4;
-    const int t0 = blockIdx.x * MR, c = blockIdx.y, kvh = blockIdx.z;
-    const int t1 = min(nt, t0 + MR) - 1;                 // the block's last token
+    const int c = blockIdx.y, kvh = blockIdx.z;
     const int kb = gl_lo(p0 + t0, swa), ke = p0 + t1 + 1;   // the keys of all its tokens
     const auto ch_of = [&](int tk) { return gl_ch2(p0 + tk + 1 - gl_lo(p0 + tk, swa), cap); };
-    const int lo0 = gl_lo(p0, swa);                      // grid row 0 has the first chunk of the pass's first token
     const int chs[2] = {ch_of(t0), ch_of(t1)};
     const int nsw = chs[0] == chs[1] ? 1 : 2;
     int sa[2], sb[2];                                    // the sweeps' keys, from a tile's start
@@ -794,6 +792,32 @@ k_gl_attn_v2(const float * __restrict__ q, const __half * __restrict__ K, const 
         pr[0] = make_float4(O[m][0], O[m][1], O[m][2], O[m][3]);
         pr[1] = make_float4(O[m][4], O[m][5], O[m][6], O[m][7]);
     }
+}
+
+template <int MR>
+__global__ void __launch_bounds__(256)
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu(2)))
+#endif
+k_gl_attn_v2(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V, float * __restrict__ part,
+        int p0, int base, int W, int swa, int64_t kvrow, int Hq, int nt, int nch, int cap, float scale) {
+    const int t0 = blockIdx.x * MR;
+    gl_attn_v2_body<MR>(q, K, V, part, t0, min(nt, t0 + MR) - 1, p0, gl_lo(p0, swa), base, W, swa, kvrow, Hq, nt, nch, cap, scale);
+}
+
+// forward_multi's: block x has the columns first | last << 8 = cols[x].pad (up to MR neighbours of one sequence, set by pass_multi).
+// They use that sequence's K and V, and the block's grid rows count from its own first column.
+template <int MR>
+__global__ void __launch_bounds__(256)
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu(2)))
+#endif
+k_gl_attn_v2_t(const float * __restrict__ q, float * __restrict__ part, const GlCol * __restrict__ cols, const GlKv * __restrict__ kvt,
+        int W, int swa, int64_t kvrow, int Hq, int nt, int nch, int cap, float scale) {
+    const int span = cols[blockIdx.x].pad, t0 = span & 255;
+    const GlCol c = cols[t0];
+    const GlKv kv = kvt[c.seq];
+    gl_attn_v2_body<MR>(q, (const __half *) kv.k, (const __half *) kv.v, part, t0, span >> 8, c.pos - t0, gl_lo(c.pos, swa), swa > 0 ? c.base : 0, W, swa, kvrow, Hq, nt, nch, cap, scale);
 }
 
 // ---- prefill attention (K-tiled online softmax + rocBLAS fp16/fp32) ----
@@ -1468,11 +1492,11 @@ void Glimmer::mv(const DevMat & W, const float * x, const void * xq, float * out
     }
 }
 
-int Glimmer::dec_nch(int nt, int p0, int swa, bool v2) const {
+int Glimmer::dec_nch(int nt, int p0, int swa) const {
     int nch = 1;
     for (int t = 0; t < nt; ++t) {
         const int p = p0 + t, lo = swa ? std::max(0, p - swa + 1) : 0, R = p + 1 - lo;
-        if (v2) {   // absolute chunks, counted from the first one of column 0 (<= nch2_: gl_cap2)
+        if (attn_v2_) {   // absolute chunks, counted from the first one of column 0 (<= nch2_: gl_cap2)
             const int CH = gl_ch2(R, gl_cap2(nch2_, swa));
             nch = std::max(nch, p / CH - gl_lo(p0, swa) / CH + 1);
             continue;
@@ -1485,8 +1509,7 @@ int Glimmer::dec_nch(int nt, int p0, int swa, bool v2) const {
 void Glimmer::attn_dec(int il, int nt, int p0) {
     const GlimmerConfig & c = c_;
     const int swa = c.is_swa[il] ? c.n_swa : 0, base = swa ? ring_ : 0, G = c.n_head / c.n_head_kv;
-    const bool v2 = attn_v2_ && !multi_;   // forward_multi uses k_gl_attn's per-column table path
-    const int nch = multi_ ? mnch_[swa ? 1 : 0] : dec_nch(nt, p0, swa, v2);
+    const int nch = multi_ ? mnch_[swa ? 1 : 0] : dec_nch(nt, p0, swa);
     const GlCol * cols = cols_.as<GlCol>();
     const GlKv * kvt = kvt_.as<GlKv>() + (size_t) il * seqs_.size();
     const dim3 grid(nt, nch, c.n_head_kv);
@@ -1515,12 +1538,16 @@ void Glimmer::attn_dec(int il, int nt, int p0) {
     const std::true_type on; const std::false_type no;
     auto launch_v2 = [&](auto mr_tag) {
         constexpr int MR = decltype(mr_tag)::value;   // tokens a block; any split gives the same bits
-        k_gl_attn_v2<MR><<<dim3((nt + MR - 1) / MR, nch, c.n_head_kv), 256, 0, st_>>>(q_.as<float>(), (const __half *) K, (const __half *) Vv, part, p0, base, W_, swa, (int64_t) (k_rb_ / 2),
-                c.n_head, nt, nch, gl_cap2(nch2_, swa), c.attn_scale);
+        const int cap = gl_cap2(nch2_, swa);
+        if (multi_) k_gl_attn_v2_t<MR><<<dim3(mblk_, nch, c.n_head_kv), 256, 0, st_>>>(q_.as<float>(), part, cols, kvt, W_, swa, (int64_t) (k_rb_ / 2),
+                c.n_head, nt, nch, cap, c.attn_scale);
+        else k_gl_attn_v2<MR><<<dim3((nt + MR - 1) / MR, nch, c.n_head_kv), 256, 0, st_>>>(q_.as<float>(), (const __half *) K, (const __half *) Vv, part, p0, base, W_, swa, (int64_t) (k_rb_ / 2),
+                c.n_head, nt, nch, cap, c.attn_scale);
     };
-    if (v2) {
-        if (nt == 1)      launch_v2(std::integral_constant<int, 1>{});
-        else if (nt == 2) launch_v2(std::integral_constant<int, 2>{});
+    if (attn_v2_) {
+        const int mr = multi_ ? mmr_ : gl_v2_mr(nt);
+        if (mr == 1)      launch_v2(std::integral_constant<int, 1>{});
+        else if (mr == 2) launch_v2(std::integral_constant<int, 2>{});
         else              launch_v2(std::integral_constant<int, 4>{});
     }
     else if (k_q8_) launch_dec(no, on, on);
@@ -1937,6 +1964,15 @@ void Glimmer::pass_multi(const MultiSeg * segs, int nseg, int nt) {
         tap_n_ = (!tap_on_ || taps_.empty() || rank_ != 0) ? 0 : nt;
         tap_p0_ = -1;
         return;
+    }
+    if (attn_v2_) {   // k_gl_attn_v2_t's blocks: up to mmr_ neighbouring columns of one segment
+        int most = 1;
+        for (int i = 0; i < nseg; ++i) most = std::max(most, segs[i].n);
+        mmr_ = gl_v2_mr(most);
+        mblk_ = 0;
+        for (int i = 0, k = 0; i < nseg; k += segs[i++].n)
+            for (int j = 0; j < segs[i].n; j += mmr_, ++mblk_)
+                cv[mblk_ / 16].c[mblk_ % 16].pad = (k + j) | (k + std::min(j + mmr_, segs[i].n) - 1) << 8;
     }
     struct Off { bool & m; ~Off() { m = false; } } off{multi_};
     multi_ = true;

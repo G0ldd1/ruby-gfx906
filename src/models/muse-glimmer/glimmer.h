@@ -48,10 +48,10 @@
 //   G9_GL_GEMM_F16 (1)        set G9_GEMM_F16=1 (unless already set): fp16 products for every K (Glimmer's 6656 / 9984 are
 //                             past gemm.hip's 4096 default, which ran them at half rate in fp32).
 //   G9_GL_GEMM_OWNQ (1)       the prefill GEMM's dequantising stream on a hardware queue of its own (overlaps rocBLAS).
-//   G9_GL_ATTN_V2 (0)         1: single-sequence decode / verify attention through k_gl_attn_v2: a K / V load serves 16 q heads
-//                             of up to 4 columns, QK and PV in packed fp16; at most 128 chunks a column unless G9_GL_NCH is
-//                             set (forward_multi falls back to k_gl_attn). 0: k_gl_attn (a column a block). Either way
-//                             forward_n == decode() bit for bit; the two kernels' logits differ in the last bits.
+//   G9_GL_ATTN_V2 (0)         1: decode / verify attention through k_gl_attn_v2: a K / V load serves 16 q heads of up to 4
+//                             columns of a sequence, QK and PV in packed fp16; at most 128 chunks a column unless G9_GL_NCH is
+//                             set. 0: k_gl_attn (a column a block). Either way forward_n and forward_multi == decode() bit for
+//                             bit; the two kernels' logits differ in the last bits.
 //   G9_RS_P2P (2)             tensor split all-reduce buffers in the reading card's VRAM, written over P2P (tsplit.inc).
 #pragma once
 #include <functional>
@@ -159,7 +159,7 @@ public:
     void forward_multi(const MultiSeg * segs, int nseg, const int32_t * toks);
     void commit_multi(const int * a);
     int multi_max() const { return nb_; }
-    bool multi_exact() const { return mv_exact() && !attn_v2_; }
+    bool multi_exact() const { return mv_exact(); }
     int n_past_of(int slot) const { return slot == sel_ ? n_past_ : seqs_[(size_t) slot].n_past; }
     int min_rewind_of(int slot) const { const int sb = slot == sel_ ? sbase_ : seqs_[(size_t) slot].sbase; return sb > 0 ? sb + c_.n_swa - 1 : 0; }
     // ---- a prefix from another sequence (g9-server: a new chat that starts as the chat in another slot does). The current
@@ -238,7 +238,7 @@ private:
     void tap(int il, int nt);
     void swa_ring(int p0, int nt);            // before a pass: ring_ for its rows and sbase_ for what remains valid
     int swa_ring_of(int p0, int nt, int & sbase) const;   // the same for a sequence whose oldest held position is sbase: its wrap
-    int dec_nch(int nt, int p0, int swa, bool v2 = false) const;   // key chunks of k_gl_attn / k_gl_attn_v2 for these columns
+    int dec_nch(int nt, int p0, int swa) const;   // key chunks of k_gl_attn / k_gl_attn_v2 for these columns
     const DevMat & M(int il, const char * n) const;
     const float * V(int il, const char * n) const;
 
@@ -308,6 +308,7 @@ private:
     DevBuf xres_[2], xn_, t_, q8_, q_, k_, v_, g_, ao_, fg_, fu_, logits_, part_;
     int nchmax_ = 128;                        // split-K attention: chunks a token at most (G9_GL_NCH); part_ has room for these
     int nch2_ = 128;                          // k_gl_attn_v2's (<= nchmax_)
+    int mblk_ = 0, mmr_ = 1;                  // k_gl_attn_v2_t (forward_multi): its blocks, and the columns a block at most
     bool attn_v2_ = false;                    // G9_GL_ATTN_V2: decode / verify attention through k_gl_attn_v2
     int cur_ = 0;
     float * pin_ = nullptr;                   // pinned input rows (T_ x n_embd)
