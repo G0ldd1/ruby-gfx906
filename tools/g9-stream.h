@@ -153,13 +153,14 @@ struct StreamGuard {
         return p == std::string::npos ? text.size() : p + s.size();
     }
 
-    // is there anything besides white space and closing tags from `from` on?
+    // is there anything besides white space, closing tags and a lone opening tag from `from` on?
     static bool has_text(const std::string & s, size_t from) {
         size_t i = from;
         while (i < s.size()) {
             if (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') { ++i; continue; }
             if (s.compare(i, 8, "</think>") == 0) { i += 8; continue; }
             if (s.compare(i, 12, "</tool_call>") == 0) { i += 12; continue; }
+            if (s.compare(i, std::string::npos, "[THINK]") == 0 || s.compare(i, std::string::npos, "<think>") == 0) return false;   // cut right after the tag
             return true;
         }
         return false;

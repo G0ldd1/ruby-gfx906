@@ -157,6 +157,9 @@ int main() {
                   text_after_thinking("plan</think>", common_chat_msg{}) == "plan</think>";
         common_chat_msg t; t.content = "[THINK]"; ok = ok && drop_lone_think_tag(t).content.empty();
         t.content = "[THINK] is a tag"; ok = ok && drop_lone_think_tag(t).content == "[THINK] is a tag";
+        StreamGuard g;
+        auto d = g.step("[THINK]", true, [](const std::string & x, bool) { common_chat_msg c; c.content = x; return drop_lone_think_tag(c); });
+        ok = ok && d.empty() && g.prev.content.empty();
         printf("%s %s\n", ok ? "PASS" : "FAIL", "a cut call's text comes without the thinking");
         fails += !ok;
     }
