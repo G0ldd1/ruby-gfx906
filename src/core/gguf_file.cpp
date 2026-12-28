@@ -203,6 +203,18 @@ std::vector<int64_t> GGUFFile::get_int_arr(const std::string & key, size_t n) co
     return r;
 }
 
+bool GGUFFile::is_array(const std::string & key) const {
+    const int64_t id = id_(key);
+    return id >= 0 && gguf_get_kv_type(g_, id) == GGUF_TYPE_ARRAY;
+}
+
+int64_t GGUFFile::arr_len(const std::string & key) const {
+    const int64_t id = id_(key);
+    if (id < 0 || gguf_get_kv_type(g_, id) != GGUF_TYPE_ARRAY) return -1;
+    if (gguf_get_arr_type(g_, id) != GGUF_TYPE_STRING) throw std::runtime_error("gguf: array is not of strings: " + key_(key));
+    return (int64_t) gguf_get_arr_n(g_, id);
+}
+
 std::vector<double> GGUFFile::get_f_arr(const std::string & key, size_t n) const {
     const int64_t id = id_(key);
     if (id < 0) throw std::runtime_error("gguf: missing key " + key_(key));
