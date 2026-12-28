@@ -34,15 +34,16 @@ Off, or without effect, until you use them. Each page has an example.
 | [Gemini API](gemini.md) | Google's SDKs and clients | always there | yes |
 | [Several tool calls](tool-batches.md) | a reply's calls sent all together or not at all | `G9_TOOL_BATCH=1` | yes |
 | [Strict tool arguments](strict-tools.md) | calls that match their schema or are not sent | `G9_STRICT_TOOLS=1` | yes |
-| [Prompt cache by session](prompt-cache.md) | people who share a server never share a prompt cache | the `X-Ruby-Session` header | no |
-| [Responses history](responses-state.md) | `previous_response_id`: the server remembers the chat for 15 minutes | `G9_RESPONSES_STATE=1` | no |
+| [Prompt cache by session](prompt-cache.md) | people who share a server never share a prompt cache | the `X-Ruby-Session` header | with `RUBY_BACKEND_KEY=1` |
+| [Responses history](responses-state.md) | `previous_response_id`: the server remembers the chat for 15 minutes | `G9_RESPONSES_STATE=1` | with `RUBY_BACKEND_KEY=1` |
 | [Responses over WebSocket](responses-websocket.md) | one open socket in place of many requests | `G9_RESPONSES_WS=1` | no |
-| [Responses compaction](responses-compaction.md) | old tool output cut down to excerpts | `G9_RESPONSES_COMPACT=1` | no |
-| [Runtime snapshots](native-runtime.md) | slots, cache and counters as JSON | an API key | no |
+| [Responses compaction](responses-compaction.md) | old tool output cut down to excerpts | `G9_RESPONSES_COMPACT=1` | with `RUBY_BACKEND_KEY=1` |
+| [Runtime snapshots](native-runtime.md) | slots, cache and counters as JSON | an API key | with `RUBY_BACKEND_KEY=1` |
 | [Model list and loading](model-management-api.md) | which models there are and which are loaded | an API key; loading: `RUBY_MODEL_ADMIN=1` | yes |
 
-"No" means: start `g9-server` itself. `ruby serve` starts its model servers without a key, so it drops the three `G9_RESPONSES_*` switches
-for them and says so in its log.
+`ruby serve` starts its model servers without a key by default, so it drops the keyed options (`G9_RESPONSES_STATE`, `G9_RESPONSES_COMPACT`)
+and says so in its log; `RUBY_BACKEND_KEY=1` gives each model server a private key and forwards it on every backend request (see
+[router.md](router.md)). WebSocket is still not available through the router.
 
 ## Endpoints
 

@@ -1,0 +1,42 @@
+# dual-card run, 2 x MI50 32 GB, ROCm 7.11, 2026-12-29, Ruby 2.2.4 (26383db) + this branch
+# model: Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf (48 GDN + 16 attention layers, built-in MTP head)
+# bench: fixed 4007-token prompt (4033 tokens on the run), temperature 1.0, max_tokens 128, 1 warm-up + 3 runs
+
+== layer split (prefill-oriented)
+env G9_SPLIT=0,1:32 G9_PCHUNK=192 G9_ATTN_PF_Q8=1 G9_ATTN_PF_MAX=0
+args --ctx 65536 --kv q8_0 --mtp 3 --mtp-gap 2 --slots 2 --batch-max 4
+prefill 884.9 +- 15.8 tok/s   decode 52.40 +- 1.91 tok/s   (drafts 1.715)
+# 2.2.3 same config: 768.4 / 53.3; 2.2.4 automatic K=35: 618.0 prefill
+
+== tensor split, fp32 exchange (default)
+env G9_TSPLIT=0,1 G9_ATTN_PF_Q8=1 G9_TS_KB=4096 G9_DRAFT_SHORTLIST=1 G9_ATTNQ_Q8=1 G9_ATTN_PF_MAX=0
+args --ctx 262144 --kv q8_0 --mtp 4 --mtp-gap 2 --mtp-file none --slots 2 --batch-max 4
+prefill 559.3 +- 0.9 tok/s    decode 86.26 tok/s
+
+== tensor split, bf16 exchange
+env G9_TSPLIT=0,1 G9_ATTN_PF_Q8=1 G9_TS_KB=4096 G9_DRAFT_SHORTLIST=1 G9_ATTNQ_Q8=1 G9_ATTN_PF_MAX=0 G9_TS_EXCH=bf16
+prefill 622.3 +- 2.7 tok/s    decode 87.07 +- 6.83 tok/s   (drafts 1.846)
+8.2K-token prompt (bench_long 250): prefill 603.2 +- 0.1 tok/s, decode 82.04 tok/s
+
+== exchange option comparison (tensor split, 4007-token prompt)
+f16:  prefill 574.2 +- 0.8,  decode in noise band        KLD 0.000503 (98.824 %) PASS
+bf16: prefill 575.7 +- 2.7,  decode 87.73 +- 5.06 (10)   KLD 0.000415 (99.118 %) PASS
+i8:   prefill 541.4 +- 1.9 (538.4 8.2K), decode in band   KLD 0.000957 (98.529 %) PASS (per-32 group scale)
+# G9_TS_EXCH=i8: 2.1 bytes an element, per-32 group scale; compute-bound on gfx906 (64 MB pieces did not move it)
+fp32: prefill 517.6 +- 1.4                               KLD 0.000456 (99.314 %) PASS
+
+== g9-vbench --check (G9_TSPLIT=0,1, G9_ATTN_PF_Q8=1)
+fp32 / f16 / bf16 / i8: all widths 1..8 bit-identical to decode(), 0 columns differ (8/8 x 2 builds PASS)
+tests/tsum_check.sh on Qwen3.8-27B Q8_0: TS-EXCH CHECK: PASS (fp32, f16, bf16, i8 all bit-identical)
+
+== greedy text
+G9_TSPLIT=0,1 with G9_ATTN_PF_MAX=0 / G9_DRAFT_SHORTLIST=1 / G9_ATTNQ_Q8=1: output md5 equals baseline (251 bytes)
+fp32 exchange greedy text equals 2.2.3 on three fixed prompts (md5 identical)
+
+== two concurrent chats on the tensor split (G9_TSPLIT=0,1, --slots 2 --mtp 4 --mtp-gap 2 --mtp-file none)
+2 chats, 331-token prompt, max_tokens 60:
+  before scheduler fix: chat 1 total 0.85 s, chat 2 ttft 1.27 s (after chat 1 finished), finish 1.69 s: serial
+  after scheduler fix:  chat 1 and chat 2 finish together at 2.07 s, both ttft before either finishes: overlap
+3 chats, max_tokens 40: finish at 2.13 / 1.42 / 1.42 s, all overlap
+greedy text: solo and two identical concurrent chats (max_tokens 48) identical
+streaming chat beside a 1732-token prompt read (3.84 s): 36 chunks during the read, max gap 1.24 s (before: frozen)
