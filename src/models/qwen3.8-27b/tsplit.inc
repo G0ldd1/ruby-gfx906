@@ -161,13 +161,13 @@ __global__ void __launch_bounds__(256) k_ts_sum_q(float * __restrict__ x, int8_t
             v[k] = ((const float4 *) x)[8 * g + k];
             mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v[k].x), fabsf(v[k].y)), fmaxf(fabsf(v[k].z), fabsf(v[k].w))));
         }
-        const float sc = mx > 0.f ? mx / 127.f : 1.f;
-        uint4 u[2];
-        int8_t * h = (int8_t *) u;
+        const float sc = mx > 0.f ? mx / 127.f : 1.f, inv = 1.f / sc;   // a reciprocal multiply: a divide an element is the
+        uint4 u[2];                                                     // quantize kernel's hot spot (the group's own
+        int8_t * h = (int8_t *) u;                                      // rounding, so the two ranks need not divide alike)
         for (int k = 0; k < 8; ++k) {
             const float * c = (const float *) &v[k];
             for (int j = 0; j < 4; ++j) {
-                const int q = (int) rintf(c[j] / sc);
+                const int q = (int) rintf(c[j] * inv);
                 h[4 * k + j] = (int8_t) (q < -127 ? -127 : q > 127 ? 127 : q);
             }
         }
