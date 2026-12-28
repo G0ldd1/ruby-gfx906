@@ -45,6 +45,7 @@ RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     && ninja -C build ${BUILD_JOBS:+-j$BUILD_JOBS} g9-server g9-gen g9-info \
     && cp build/bin/g9-server build/bin/g9-gen build/bin/g9-info /usr/local/bin/ \
     && rm -rf build
+
 COPY docker/runtime-files.sh docker/runtime-files.sh
 RUN bash docker/runtime-files.sh /runtime
 
