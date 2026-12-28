@@ -188,6 +188,8 @@ static int run(int argc, char ** argv) {
         else if (a == "--prompt-tokens") ptoks_max = std::stoi(next());
         else { fprintf(stderr, "g9-lab: unknown arg %s\n", a.c_str()); return 1; }
     }
+    load_kernels();
+    Text tx(argv[1]);
     GGUFFile f;
     f.open(argv[1]);
     adapter_from_env(f);

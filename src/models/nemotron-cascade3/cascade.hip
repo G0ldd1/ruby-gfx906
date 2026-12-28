@@ -497,7 +497,7 @@ struct Cascade::Engine {
         G9_CK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
         // Wide GEMM is opt-in: its activation arithmetic differs from the
         // decode kernels. Default packed batches preserve byte-exact replay.
-        wide = !even && type == GGML_TYPE_IQ4_NL && getenv("G9_CASCADE_GEMM") && atoi(getenv("G9_CASCADE_GEMM"));
+        wide = getenv("G9_CASCADE_GEMM") && atoi(getenv("G9_CASCADE_GEMM"));
         if (wide) {
             try {
                 gemm = std::make_unique<Gemm>(stream);
