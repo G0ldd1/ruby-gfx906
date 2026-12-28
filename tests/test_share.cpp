@@ -5,6 +5,8 @@
 #include "g9-share.h"
 #include <cstdio>
 #include <functional>
+#include <set>
+#include <string>
 
 using namespace g9share;
 static int g_fail = 0;
@@ -12,6 +14,9 @@ static void check(bool ok, const std::string & what) { printf("  %s %s\n", ok ? 
 
 static std::vector<int32_t> seq(int from, int n) { std::vector<int32_t> v((size_t) n); for (int i = 0; i < n; ++i) v[(size_t) i] = from + i; return v; }
 static std::vector<int32_t> cat(std::vector<int32_t> a, const std::vector<int32_t> & b) { a.insert(a.end(), b.begin(), b.end()); return a; }
+
+// a session's scope: one address a name, none for ""
+static const void * id(const std::string & name) { static std::set<std::string> all; return name.empty() ? nullptr : (const void *) &*all.insert(name).first; }
 
 // slots as the engine shows them: tokens, owner, the rings' reach, checkpoint lengths; asked counts the looks at a slot's checkpoints
 struct Bed {
@@ -26,8 +31,8 @@ struct Bed {
     }
     Pick pick(Mode m, const std::string & key, const std::vector<int32_t> & T, int self, size_t have, size_t min_gain) {
         std::vector<DonorView> v(cur.size());
-        for (size_t s = 0; s < cur.size(); ++s) { v[s].ok = ok[s]; v[s].owner = &owner[s]; v[s].cur = &cur[s]; v[s].min_rewind = min_rw[s]; }
-        return pick_donor(m, key, T, self, have, min_gain, v, [&](int s, size_t c, size_t above) {
+        for (size_t s = 0; s < cur.size(); ++s) { v[s].ok = ok[s]; v[s].owner = id(owner[s]); v[s].cur = &cur[s]; v[s].min_rewind = min_rw[s]; }
+        return pick_donor(m, id(key), T, self, have, min_gain, v, [&](int s, size_t c, size_t above) {
             ++asked[(size_t) s];
             size_t best = 0;
             for (size_t k : ck[(size_t) s]) if (k > above && k <= c && k > best) best = k;
@@ -55,13 +60,14 @@ int main() {
 
     printf("who may take from whom\n");
     {
-        check(!may_take(Mode::off, "a", "a"), "off: nobody, not even the same session");
-        check(may_take(Mode::session, "a", "a"), "session: the same key");
-        check(!may_take(Mode::session, "a", "b"), "session: not another key");
-        check(!may_take(Mode::session, "a", "A"), "session: keys are compared as they came");
-        check(!may_take(Mode::session, "", ""), "session: two requests without a key are not one session");
-        check(!may_take(Mode::session, "", "a") && !may_take(Mode::session, "a", ""), "session: no key takes from nobody, gives to nobody");
-        check(may_take(Mode::all, "a", "b") && may_take(Mode::all, "", "") && may_take(Mode::all, "", "b"), "all: everybody");
+        const void * const a = id("a"), * const b = id("b"), * const none = nullptr;
+        check(!may_take(Mode::off, a, a) && !may_take(Mode::off, none, none), "off: nobody, not even the same session");
+        check(may_take(Mode::session, a, a), "session: the same session");
+        check(!may_take(Mode::session, a, b), "session: not another one");
+        check(!may_take(Mode::session, none, none), "session: two requests without a session are not one session");
+        check(!may_take(Mode::session, none, a) && !may_take(Mode::session, a, none), "session: no session takes from nobody, gives to nobody");
+        check(may_take(Mode::all, none, none) && may_take(Mode::all, a, a), "all: requests without a session too");
+        check(!may_take(Mode::all, a, b) && !may_take(Mode::all, none, b) && !may_take(Mode::all, a, none), "all: a session stays closed");
     }
 
     printf("the slot a prefix comes from\n");
@@ -74,7 +80,7 @@ int main() {
         check(b.pick(Mode::off, "a", T, 0, 0, 512).slot < 0, "off: nothing");
         check(b.pick(Mode::session, "b", T, 0, 0, 512).slot < 0, "another session: nothing");
         check(b.pick(Mode::session, "", T, 0, 0, 512).slot < 0, "no key: nothing");
-        check(b.pick(Mode::all, "", T, 0, 0, 512).slot == 1, "all: taken without a key");
+        check(b.pick(Mode::all, "", T, 0, 0, 512).slot < 0, "all: nor to a request without a session");
         check(b.pick(Mode::session, "a", T, 1, 0, 512).slot < 0, "never from the request's own slot");
     }
     {   // a slot without a key is nobody's
@@ -83,6 +89,8 @@ int main() {
         b.add(cat(sys, seq(70000, 500)), "");
         check(b.pick(Mode::session, "", T, 0, 0, 512).slot < 0, "session: a keyless slot gives nothing to a keyless request");
         check(b.pick(Mode::session, "a", T, 0, 0, 512).slot < 0, "session: nor to a request with a key");
+        check(b.pick(Mode::all, "", T, 0, 0, 512).slot == 1, "all: taken between requests without a key");
+        check(b.pick(Mode::all, "a", T, 0, 0, 512).slot < 0, "all: a session takes nothing from it");
     }
     {   // another session's slot is not looked at: a longer match there changes nothing, its checkpoints are not asked about
         Bed b;
@@ -99,7 +107,8 @@ int main() {
         const Pick q = c.pick(Mode::session, "a", T, 0, 0, 512);
         check(q.slot == p.slot && q.n == p.n && q.live == p.live, "the pick is the same whatever the other session's slot holds");
         const Pick r = b.pick(Mode::all, "a", T, 0, 0, 512);
-        check(r.slot == 1 && r.n == 2200 && r.live, "all: the longer match wins");
+        check(r.slot == 2 && r.n == 2000 && b.asked[1] == 0, "all: the same, a session's slots are its own");
+        check(b.pick(Mode::all, "", T, 0, 0, 512).slot < 0, "all: a request without a session takes nothing from a session");
     }
     {   // a slot whose session changed: its tokens are the new owner's
         Bed b;

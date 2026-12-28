@@ -28,7 +28,7 @@
 //     reading it again
 // A prefix from another slot (G9_GL_PREFIX_SHARE=session | all, default off: borrow(), g9-share.h): a new chat that starts as
 // the chat in another slot does copies that slot's rows on the cards instead of reading the tokens again. Only between
-// requests of one session (GenReq::session), unless the operator sets `all`.
+// requests of one session (GenReq::scope, docs/prompt-cache.md); with `all` also between requests without a session.
 //
 // Speculative decoding, lossless: every token is drawn from the target's own logits of the accepted prefix (greedy: the
 // device argmax; sampled: the sampler on that row, its counter draw as a plain decode would make it) and a draft is kept
@@ -132,9 +132,6 @@ class GlimmerEngine : public GenEngine {
         g9::ReadCuts cuts;             // where the passes that read them ended
         g9cache::Scope scope;          // this slot's opaque X-Ruby-Session generation
         std::vector<ImgKey> cur_imgs;   // its image spans by identity
-        // the session key of the last request that took the slot (GenReq::session; empty: none). Outside a turn every token in
-        // cur is of that request's prompt or reply. Only borrow() reads it: who may copy a prefix from this slot (g9-share.h)
-        std::string owner;
         GlLookGate gate;                // lookup vs DFlash-2
         g9draft::Rate rate;             // tokens a ms of its recent cycles (draft lengths)
         g9draft::Worth worth;           // whether DFlash-2's own pass pays
@@ -347,8 +344,6 @@ public:
         size_t L = 0;
         try {
             turn.emplace(*this, S);
-            // the slot is this request's session's from here: before this turn ends, cur is cut back to tokens of T (or reset)
-            S.owner = r.session;
             if (S.scope == r.scope) L = shared(S, T, req);
             if (m.n_past() != (int) S.cur.size()) L = 0;   // the state is not what cur says (an error before): start over
             if (arch_[0] && !S.scope && L < S.cur.size()) archive(S, L);   // archive only the outgoing public state
@@ -362,7 +357,7 @@ public:
                 S.scope = r.scope;
             }
             bool resumed = arch_[0] && !S.scope && r.imgs.empty() && resume(S, T, L);
-            if (!resumed) resumed = borrow(S, T, r.session, L, sl);
+            if (!resumed) resumed = borrow(S, T, r.scope.get(), L, sl);
             if (!resumed && (L != S.cur.size() || m.n_past() != (int) S.cur.size())) {
                 int f = m.n_past() == (int) S.cur.size() ? m.rewind_floor((int) L) : 0;
                 // The rows after a rewind inside a read pass must be read from the same pass boundary.
@@ -1232,8 +1227,8 @@ private:
             return;
         }
         fprintf(stderr, "g9-server: Muse Glimmer: a chat that starts as another slot's does copies that prefix (%d tokens or more): %s\n", pfx_min_,
-                pfx_mode_ == g9share::Mode::all ? "between all requests (G9_GL_PREFIX_SHARE=all: a client can learn how another client's prompt starts)"
-                                                : "between requests with the same X-Ruby-Session key only; a request without one shares with nobody");
+                pfx_mode_ == g9share::Mode::all ? "within an X-Ruby-Session, and between all requests without one (G9_GL_PREFIX_SHARE=all: such a client can learn how another one's prompt starts)"
+                                                : "within an X-Ruby-Session only; a request without one shares with nobody");
     }
     hipStream_t part_stream(int k) const { return k ? m_->peer_stream() : m_->stream(); }
     void put_bounds(Slot & S) {   // before a copy of the state
@@ -1320,7 +1315,7 @@ private:
     // ---- a prefix from another slot (G9_GL_PREFIX_SHARE, default off). The prompt T starts as the chat in another slot does
     // (agents with one long system prompt, a conversation that forks), and that slot holds G9_GL_PREFIX_SHARE_MIN (512) tokens
     // more of it than this slot and the archive give. Which slot, and whether the request may take from it at all, is
-    // g9share::pick_donor's (g9-share.h): with `session` only a slot of the request's own session key, and a slot of another
+    // g9share::pick_donor's (g9-share.h): only a slot of the request's own session (Slot::scope), and a slot of another
     // session is not looked at, so a copy, its absence and the time either takes say nothing about another session's chat.
     // The other slot may be reading or writing: this runs in a turn, between two passes, and the rows below a chat's length
     // do not change while it goes on. Copied on the cards, slot to slot (Glimmer::copy_seq): the global layers' rows [0, n),
@@ -1329,7 +1324,7 @@ private:
     // drafter's context with either. Text only: n ends before the prompt's first image row. The rows are the other slot's,
     // byte for byte, up to the end of one of its read passes, so the reply is the one a fresh read gives when the prefix was
     // read as a prompt (rows from a decode pass round differently, as with any prefix reuse). L: what the slot holds.
-    bool borrow(Slot & S, const std::vector<int32_t> & T, const std::string & key, size_t & L, const std::string & sl) {
+    bool borrow(Slot & S, const std::vector<int32_t> & T, const void * key, size_t & L, const std::string & sl) {
         Glimmer & m = *m_;
         if (pfx_mode_ == g9share::Mode::off || S_.size() < 2 || !S.ck) return false;
         const bool here = m.n_past() == (int) S.cur.size() && (L == S.cur.size() || m.rewind_floor((int) L) == (int) L);
@@ -1337,8 +1332,8 @@ private:
         std::vector<g9share::DonorView> v(S_.size());
         for (size_t s = 0; s < S_.size(); ++s) {
             const Slot & A = *S_[s];
-            v[s].ok = A.ck && A.scope == S.scope && m.n_past_of(A.id) == (int) A.cur.size();   // never across a private session's cache, whatever the mode
-            v[s].owner = &A.owner; v[s].cur = &A.cur; v[s].min_rewind = (size_t) m.min_rewind_of(A.id);
+            v[s].ok = A.ck && m.n_past_of(A.id) == (int) A.cur.size();
+            v[s].owner = A.scope.get(); v[s].cur = &A.cur; v[s].min_rewind = (size_t) m.min_rewind_of(A.id);
         }
         // a slot's checkpoint of T[0 .. c): the longest above `above` (bytes: where it is)
         auto ckpt = [&](int s, size_t c, size_t above, const void ** bytes = nullptr, bool * host = nullptr) {

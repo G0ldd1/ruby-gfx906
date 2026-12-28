@@ -79,7 +79,7 @@ Pass these with `-e` in Docker.
 | `G9_GL_BATCH` | 1 with `--slots` above 1 | Chats that write at the same time share each decode pass. `0` gives each chat a pass in turn |
 | `G9_DECODE_SHARE` | 0.35 | With several slots: the share of GPU time, 0 to 0.95, that writing chats keep while another chat's prompt is read |
 | `G9_GL_SLOT_KEEP` | 50 | A new request takes over a slot's chat when it keeps at least this percentage of that slot's tokens. `0` always takes the slot with the longest shared start |
-| `G9_GL_PREFIX_SHARE` | off | With several slots: copy a prompt prefix from another slot's cache instead of reading it again. `session`: only between requests that send the same `X-Ruby-Session` header; a request without the header shares with nobody. `all`: between all requests, for a server whose clients may see each other's prompts. Any other value is off |
+| `G9_GL_PREFIX_SHARE` | off | With several slots: copy a prompt prefix from another slot's cache instead of reading it again. `session`: only between requests of one [`X-Ruby-Session`](prompt-cache.md); a request without one shares with nobody. `all`: also between all requests without a session, for a server whose clients may see each other's prompts. Any other value is off |
 | `G9_GL_PREFIX_SHARE_MIN` | 512 | The fewest tokens a copy must save. Below that the tokens are read |
 | `G9_GL_DRAFT_CARRY` | 1 | With several chats writing: a chat whose drafter is paused reuses its last DFlash-2 draft for more drafts |
 | `G9_GL_PF_PIPE` | 0 (off) | Two cards only (`G9_TSPLIT`): prompts of at least this many tokens are read as a pipeline, the first card running the lower half of the layers of each piece while the second runs the upper half of the piece before. Faster for long prompts, and the result is the same. Each card then also holds the other card's half of its layers, about 4.8 GB more on each for the UD-Q4_K_XL file, loaded at the first long prompt. Without that room the server says so and reads prompts as before |
@@ -127,18 +127,19 @@ Who shares with whom:
 | Value | A request may copy from |
 |---|---|
 | off (default) | no other slot |
-| `session` | a slot last used by a request with the same `X-Ruby-Session` header value. A request without the header copies from nobody, and nobody copies from it |
-| `all` | any slot. Every client can then learn, from reply time and the cache count, whether another client's chat starts like its own prompt. Use it for one person or one trusted group only |
+| `session` | a slot that holds a chat of its own session. A request without a session copies from nobody, and nobody copies from it |
+| `all` | the same, and requests without a session copy from each other's slots. Every such client can then learn, from reply time and the cache count, whether another one's chat starts like its own prompt. Use it for one person or one trusted group only |
 
-With `session`, a slot that another session's request may not copy from is not looked at: not its tokens, its length or
-its checkpoints. Whether a copy is made and how long that takes depend only on the slots of the request's own session.
-A slot belongs to the session of the last request that took it; when that changes, the slot is cut back in the same turn
-to the tokens the new request sent itself. The server's log names the slot and the number of tokens of a copy, never
-text. The header is read in one function (`session_key` in `tools/g9-server.cpp`). The server trusts the header: put it
-behind a gateway that sets it if clients should not choose their own.
+A session is the one of [Session-scoped prompt reuse](prompt-cache.md): the `X-Ruby-Session` header with server
+authentication, together with `prompt_cache_key` when it is sent, until `prompt_cache_reset`. Only the APIs named there
+read the header; requests through the others have no session.
+
+A slot that a request may not copy from is not looked at: not its tokens, its length or its checkpoints. Whether a copy is
+made and how long that takes depend only on the slots the request may copy from. The server's log names the slot and the
+number of tokens of a copy, never text.
 
 This setting adds no sharing to what a slot already does for the next request that takes it (prefix reuse, checkpoints,
-`--chat-resume`): those do not look at the header.
+`--chat-resume`).
 
 What the copy is: the copied rows are the other slot's rows, byte for byte. The sliding-window layers keep only a
 window, so the state at the end of the prefix comes from the other slot's window when that still reaches back to the
