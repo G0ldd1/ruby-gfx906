@@ -1,5 +1,46 @@
 # Changelog
 
+## 2.2.4
+
+[Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.4) · [All the docs](docs/README.md)
+
+### Web console and `ruby serve`
+
+- **A dashboard in the browser**, off by default: `ruby serve --console-port 8090`. Models, requests, speeds, cards, a playground, planning and checks. Changes need a separate admin key. [Guide](docs/console.md)
+- **Switching models** at one address, with the old one restored if the new one fails, a request queue, and recovery after a crash. [Settings](docs/router.md)
+- A model with a tensor or row split is no longer given the layer split as well, which kept it from starting.
+
+### Server
+
+- `docker stop` and Ctrl-C let running replies finish for `G9_STOP_WAIT` seconds (8), then end the rest with an error.
+- `/health` answers 503 when a running request makes no progress for `G9_HEALTH_STALL` seconds (300), and while the server stops.
+- More than `G9_QUEUE_MAX` (256) waiting requests are refused with `Retry-After`.
+- `n` above 1 and `logit_bias` give an error instead of being ignored.
+- A `strict` JSON schema that can't be enforced gives an error before the reply starts. A `minLength` or `minItems` over 2000 is enforced.
+- `/infill`, `/fim/completions` and `/v1/fim/completions` for editors. [Guide](docs/fim.md)
+- The loader checks a GGUF byte by byte before it uses it, and refuses a card the kernels weren't built for. Thanks to akashskypatel for [#113](https://github.com/G0ldd1/ruby-gfx906/pull/113) and [#114](https://github.com/G0ldd1/ruby-gfx906/pull/114).
+- `G9_TOOL_CHECKPOINT=1` covers ordinary chats on Qwen3.5 and Qwen3.8 too, not only requests with tools. Off by default.
+
+### The `ruby` commands
+
+New: `update`, `library`, `compare`, `plan` and `--version`. `ruby top --all` watches every model, and `ruby doctor --support` writes a report without private data. [Guide](docs/utilities.md)
+
+### Docker image
+
+About 2 GB instead of 9.8 GB: Ubuntu, Ruby and the part of ROCm it loads, without compilers. It has a health check.
+
+### Muse Glimmer
+
+- 8-bit KV cache, `--kv q8_0` and `--kv f16-q8_0`. Thanks to akashskypatel for [#108](https://github.com/G0ldd1/ruby-gfx906/pull/108).
+- DFlash-2 drafts only as far as the reply has room, with a compact body and head. Thanks to akashskypatel for [#110](https://github.com/G0ldd1/ruby-gfx906/pull/110).
+- Off by default: a prompt start copied from another chat (`G9_GL_PREFIX_SHARE`, randomdreft, [#107](https://github.com/G0ldd1/ruby-gfx906/pull/107)), one image on two cards (`G9_VISION_DUAL=1`, brabsmit, [#106](https://github.com/G0ldd1/ruby-gfx906/pull/106)), and recorded GPU steps (`G9_GL_GRAPH=1`, akashskypatel, [#109](https://github.com/G0ldd1/ruby-gfx906/pull/109)).
+
+### Also
+
+- `G9_R23_KARG=1` and `G9_R23_CODE=1`, off by default: launch arguments in VRAM and kernel code loaded ahead. Thanks to aberthondeleo for [#65](https://github.com/G0ldd1/ruby-gfx906/pull/65).
+- `mv.hip` is split into 53 parts that compile side by side. Thanks to brabsmit for [#105](https://github.com/G0ldd1/ruby-gfx906/pull/105).
+- Chat templates: a sign after `else` is read correctly. Thanks to akashskypatel for [#112](https://github.com/G0ldd1/ruby-gfx906/pull/112).
+
 ## 2.2.3
 
 [Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.3) · [All the docs](docs/README.md)
