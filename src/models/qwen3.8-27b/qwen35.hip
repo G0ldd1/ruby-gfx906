@@ -4040,7 +4040,7 @@ int Qwen35::mv_split(const std::string & name, const float * x, int64_t K, float
 // completed passes, so no HIP calls happen in the handler).
 enum { PMIX, PGDN, PATT, PFFN, PJOIN, POTHER, PNIL, PN };
 struct PartProf {
-    std::vector<hipEvent_t> ev; std::vector<int> kind; size_t n = 0; int rank, nt = 0;
+    std::vector<hipEvent_t> ev; std::vector<int> kind, dev; size_t n = 0; int rank, nt = 0;
     struct Sum { double us[PN] = {}; long cnt[PN] = {}, passes = 0; };
     std::map<int, Sum> by;
     explicit PartProf(int r) : rank(r) { live().push_back(this); }
@@ -4086,7 +4086,9 @@ void Qwen35::part(int kind, bool end) {
     if (!parts_) parts_ = std::make_shared<PartProf>(ts_rank_);
     PartProf & P = *parts_;
     auto rec = [&](int k) {
-        if (P.n == P.ev.size()) { hipEvent_t e; G9_CK(hipEventCreate(&e)); P.ev.push_back(e); P.kind.push_back(0); }
+        int d; G9_CK(hipGetDevice(&d));   // the card the pass is on now: a layer split's swap_side trades it mid-pass
+        if (P.n == P.ev.size()) { hipEvent_t e; G9_CK(hipEventCreate(&e)); P.ev.push_back(e); P.kind.push_back(0); P.dev.push_back(d); }
+        else if (P.dev[P.n] != d) { G9_CK(hipEventDestroy(P.ev[P.n])); G9_CK(hipEventCreate(&P.ev[P.n])); P.dev[P.n] = d; }   // an event is timed on the card that created it
         P.kind[P.n] = k; G9_CK(hipEventRecord(P.ev[P.n++], st_));
     };
     if (kind < 0) { P.n = 0; P.nt = -kind; rec(PNIL); rec(PNIL); return; }   // a pass of -kind columns starts
@@ -4095,7 +4097,10 @@ void Qwen35::part(int kind, bool end) {
     if (!end) return;
     G9_CK(hipStreamSynchronize(st_));
     auto & s = P.by[P.nt]; ++s.passes;
-    for (size_t i = 1; i < P.n; ++i) { float ms = 0; G9_CK(hipEventElapsedTime(&ms, P.ev[i - 1], P.ev[i])); s.us[P.kind[i]] += ms * 1e3; ++s.cnt[P.kind[i]]; }
+    for (size_t i = 1; i < P.n; ++i) {
+        if (P.dev[i - 1] != P.dev[i]) continue;   // the interval crosses the cards, and elapsed between two cards' events is an invalid resource handle: the hop's time stays unbooked
+        float ms = 0; G9_CK(hipEventElapsedTime(&ms, P.ev[i - 1], P.ev[i])); s.us[P.kind[i]] += ms * 1e3; ++s.cnt[P.kind[i]];
+    }
     P.n = 0;
 }
 
