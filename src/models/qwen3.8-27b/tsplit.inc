@@ -31,7 +31,7 @@ static size_t ts_piece() {
 // round(x) != x, and the ranks would drift). The write halves its bytes; the add now reads both halves (2 + 2 instead of
 // the peer's 4), so through host memory the exchange goes 8 -> 6 bytes an element, and with G9_RS_P2P rank B's 12 -> 6
 // (the gfx906 test box refuses peer access: 8 -> 6 there). The numbers change at the f16 mantissa. "bf16": the same with
-// bf16 (round to nearest even). "i8" (or int8): per-row symmetric int8, k_ts_sum_q below.
+// bf16 (round to nearest even). "i8" (or int8): symmetric int8 with an fp32 scale a group of 32, k_ts_sum_q below.
 static int ts_exch() {
     static const int m = [] {
         const char * e = getenv("G9_TS_EXCH");
@@ -134,66 +134,46 @@ template <bool BF> __global__ void __launch_bounds__(256) k_ts_sum_h(float * __r
     if (gt < n - 8 * n8) x[8 * n8 + gt] = E::unc(mine[8 * n8 + gt]) + E::unc(other[8 * n8 + gt]);
 }
 
-// the int8 exchange (G9_TS_EXCH=i8): what crosses the link is a byte a value plus an fp32 scale a row (a row is roww
-// floats, one token; a piece may cut the last of its rows and both ranks then quantize the same sub-row bounds, each the
-// max-abs of its own part). A rank quantizes its OWN partial per row: scale = max|x| / 127 (an all-zero row keeps scale 1:
-// q is 0 anyway), q = round-to-nearest-even(x / scale) clamped to +-127 -- the rule is the same on both ranks, the numbers
-// are each rank's. After the peer's flag both ranks add float(rank0_q) * rank0_scale + float(rank1_q) * rank1_scale: the
-// same two products of the same stored bytes in a fixed rank order on both -- an own-first order would let a fused
-// multiply-add keep the unrounded own product on one rank only, and the ranks would drift -- so they stay bit-identical;
-// neither rank reuses its unquantized fp32 x. The values and the scales share the half exchanges' slots: the values first
-// (a slot holds ts_piece*4 bytes and a piece writes at most ts_piece of them), the scales a fixed ts_piece bytes into the
-// slot (4 bytes a row: rows*4 = 4*piece/roww or so, far under the 3*piece of bytes left, and the next slot's values start
-// at piece*4). Flags, slots, deadline and launch count are k_ts_sum's. roww must be a multiple of 16 and fit the shared
-// row (TsComm checks both). Error: per-row int8 keeps ~7 bits an element before the add (~0.4 % relative).
+// the int8 exchange (G9_TS_EXCH=i8): what crosses the link is a byte a value plus an fp32 scale a group of 32 elements
+// (gguf Q8_0's block, not a whole token's row: residual rows carry outliers, and a row-wide scale puts every typical
+// element's error at the outliers' magnitude -- measured on 27B Q8_0, 4x512 KLD: per-row mean 0.0435 / 92.5 % same top,
+// per-32 like f16's ~0.0005). A rank quantizes its OWN partial per group: scale = max|x| / 127 of that group (an all-zero
+// group keeps scale 1: q is 0 anyway), q = round-to-nearest-even(x / scale) clamped to +-127 -- the rule is the same on
+// both ranks, the numbers are each rank's. After the peer's flag both ranks add float(rank0_q) * rank0_scale +
+// float(rank1_q) * rank1_scale: the same two products of the same stored bytes in a fixed rank order on both -- an
+// own-first order would let a fused multiply-add keep the unrounded own product on one rank only, and the ranks would
+// drift -- so they stay bit-identical; neither rank reuses its unquantized fp32 x. The values and the scales share the
+// half exchanges' slots: the values first (a slot holds ts_piece*4 bytes and a piece writes at most ts_piece of them), the
+// scales a fixed ts_piece bytes into the slot (4 bytes a group: piece/32 groups = piece/8 bytes, far under the 3*piece of
+// bytes left, and the next slot's values start at piece*4). One thread owns whole groups, so there is no cross-thread
+// reduction; the same global-strided index set a block writes is the one it reads back, which is what its flag covers
+// (k_ts_sum's invariant). Flags, slots, deadline and launch count are k_ts_sum's. n must be a multiple of 32 (TsComm
+// checks n_embd: every sum here is whole rows of 5120). Error: group-32 int8 keeps ~7 bits of the group's max, gguf
+// Q8_0's own trade, ~0.1-0.2 % relative an element.
 __global__ void __launch_bounds__(256) k_ts_sum_q(float * __restrict__ x, int8_t * __restrict__ mine, float * __restrict__ ms,
         const int8_t * __restrict__ q0, const float * __restrict__ s0, const int8_t * __restrict__ q1, const float * __restrict__ s1,
-        int n, int roww, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
-    extern __shared__ float sv[];   // the row being quantized (roww floats)
-    __shared__ float sm[256];       // its max-abs reduction
-    const int nrows = (n + roww - 1) / roww;
-    for (int row = blockIdx.x; row < nrows; row += gridDim.x) {
-        const int r0 = row * roww, rl = roww < n - r0 ? roww : n - r0, nv = rl & ~15;
+        int n, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
+    const int gn = gridDim.x * 256, gt = blockIdx.x * 256 + threadIdx.x, nq = n / 32;
+    for (int g = gt; g < nq; g += gn) {
+        float4 v[8];
         float mx = 0.f;
-        for (int c = threadIdx.x; c < nv / 16; c += 256) {   // the row into shared, |.| reduced on the way
-            const float4 a = ((const float4 *) (x + r0))[4 * c], b = ((const float4 *) (x + r0))[4 * c + 1];
-            const float4 d = ((const float4 *) (x + r0))[4 * c + 2], e = ((const float4 *) (x + r0))[4 * c + 3];
-            float * t = sv + 16 * c;
-            t[0] = a.x; t[1] = a.y; t[2] = a.z; t[3] = a.w; t[4] = b.x; t[5] = b.y; t[6] = b.z; t[7] = b.w;
-            t[8] = d.x; t[9] = d.y; t[10] = d.z; t[11] = d.w; t[12] = e.x; t[13] = e.y; t[14] = e.z; t[15] = e.w;
-            mx = fmaxf(mx, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))));
-            mx = fmaxf(mx, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
-            mx = fmaxf(mx, fmaxf(fmaxf(fabsf(d.x), fabsf(d.y)), fmaxf(fabsf(d.z), fabsf(d.w))));
-            mx = fmaxf(mx, fmaxf(fmaxf(fabsf(e.x), fabsf(e.y)), fmaxf(fabsf(e.z), fabsf(e.w))));
+        for (int k = 0; k < 8; ++k) {
+            v[k] = ((const float4 *) x)[8 * g + k];
+            mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v[k].x), fabsf(v[k].y)), fmaxf(fabsf(v[k].z), fabsf(v[k].w))));
         }
-        for (int i = nv + threadIdx.x; i < rl; i += 256) {
-            const float v = x[r0 + i];
-            sv[i] = v;
-            mx = fmaxf(mx, fabsf(v));
-        }
-        sm[threadIdx.x] = mx;
-        __syncthreads();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (threadIdx.x < s) sm[threadIdx.x] = fmaxf(sm[threadIdx.x], sm[threadIdx.x + s]);
-            __syncthreads();
-        }
-        const float sc = sm[0] > 0.f ? sm[0] / 127.f : 1.f;
-        if (threadIdx.x == 0) ms[row] = sc;
-        for (int c = threadIdx.x; c < nv / 16; c += 256) {   // quantize out of shared
-            const float * t = sv + 16 * c;
-            uint4 u;
-            int8_t * h = (int8_t *) &u;
-            for (int j = 0; j < 16; ++j) {
-                const int v = (int) rintf(t[j] / sc);
-                h[j] = (int8_t) (v < -127 ? -127 : v > 127 ? 127 : v);
+        const float sc = mx > 0.f ? mx / 127.f : 1.f;
+        uint4 u[2];
+        int8_t * h = (int8_t *) u;
+        for (int k = 0; k < 8; ++k) {
+            const float * c = (const float *) &v[k];
+            for (int j = 0; j < 4; ++j) {
+                const int q = (int) rintf(c[j] / sc);
+                h[4 * k + j] = (int8_t) (q < -127 ? -127 : q > 127 ? 127 : q);
             }
-            ((uint4 *) (mine + r0))[c] = u;
         }
-        for (int i = nv + threadIdx.x; i < rl; i += 256) {
-            const int v = (int) rintf(sv[i] / sc);
-            mine[r0 + i] = (int8_t) (v < -127 ? -127 : v > 127 ? 127 : v);
-        }
-        __syncthreads();   // the row's shared floats are dead: the next iteration may rewrite sv
+        ((uint4 *) mine)[2 * g] = u[0];
+        ((uint4 *) mine)[2 * g + 1] = u[1];
+        ms[g] = sc;
     }
     __threadfence_system();
     __syncthreads();
@@ -209,32 +189,38 @@ __global__ void __launch_bounds__(256) k_ts_sum_q(float * __restrict__ x, int8_t
     }
     __syncthreads();
     __threadfence_system();
-    for (int row = blockIdx.x; row < nrows; row += gridDim.x) {
-        const int r0 = row * roww, rl = roww < n - r0 ? roww : n - r0, nv = rl & ~15;
-        const float a0 = s0[row], a1 = s1[row];
-        for (int c = threadIdx.x; c < nv / 16; c += 256) {
-            const uint4 u0 = ((const uint4 *) (q0 + r0))[c], u1 = ((const uint4 *) (q1 + r0))[c];
-            const int8_t * h0 = (const int8_t *) &u0, * h1 = (const int8_t *) &u1;
-            float4 * d = (float4 *) (x + r0) + 4 * c;
-            d[0] = make_float4((float) h0[0] * a0 + (float) h1[0] * a1, (float) h0[1] * a0 + (float) h1[1] * a1,
-                               (float) h0[2] * a0 + (float) h1[2] * a1, (float) h0[3] * a0 + (float) h1[3] * a1);
-            d[1] = make_float4((float) h0[4] * a0 + (float) h1[4] * a1, (float) h0[5] * a0 + (float) h1[5] * a1,
-                               (float) h0[6] * a0 + (float) h1[6] * a1, (float) h0[7] * a0 + (float) h1[7] * a1);
-            d[2] = make_float4((float) h0[8] * a0 + (float) h1[8] * a1, (float) h0[9] * a0 + (float) h1[9] * a1,
-                               (float) h0[10] * a0 + (float) h1[10] * a1, (float) h0[11] * a0 + (float) h1[11] * a1);
-            d[3] = make_float4((float) h0[12] * a0 + (float) h1[12] * a1, (float) h0[13] * a0 + (float) h1[13] * a1,
-                               (float) h0[14] * a0 + (float) h1[14] * a1, (float) h0[15] * a0 + (float) h1[15] * a1);
-        }
-        for (int i = nv + threadIdx.x; i < rl; i += 256) x[r0 + i] = (float) q0[r0 + i] * a0 + (float) q1[r0 + i] * a1;
+    for (int g = gt; g < nq; g += gn) {
+        const float a0 = s0[g], a1 = s1[g];
+        const uint4 ua0 = ((const uint4 *) q0)[2 * g], ua1 = ((const uint4 *) q1)[2 * g];
+        const uint4 ub0 = ((const uint4 *) q0)[2 * g + 1], ub1 = ((const uint4 *) q1)[2 * g + 1];
+        const int8_t * h0 = (const int8_t *) &ua0, * hb0 = (const int8_t *) &ub0;
+        const int8_t * h1 = (const int8_t *) &ua1, * hb1 = (const int8_t *) &ub1;
+        float4 * d = (float4 *) x + 8 * g;
+        d[0] = make_float4((float) h0[0] * a0 + (float) h1[0] * a1, (float) h0[1] * a0 + (float) h1[1] * a1,
+                           (float) h0[2] * a0 + (float) h1[2] * a1, (float) h0[3] * a0 + (float) h1[3] * a1);
+        d[1] = make_float4((float) h0[4] * a0 + (float) h1[4] * a1, (float) h0[5] * a0 + (float) h1[5] * a1,
+                           (float) h0[6] * a0 + (float) h1[6] * a1, (float) h0[7] * a0 + (float) h1[7] * a1);
+        d[2] = make_float4((float) h0[8] * a0 + (float) h1[8] * a1, (float) h0[9] * a0 + (float) h1[9] * a1,
+                           (float) h0[10] * a0 + (float) h1[10] * a1, (float) h0[11] * a0 + (float) h1[11] * a1);
+        d[3] = make_float4((float) h0[12] * a0 + (float) h1[12] * a1, (float) h0[13] * a0 + (float) h1[13] * a1,
+                           (float) h0[14] * a0 + (float) h1[14] * a1, (float) h0[15] * a0 + (float) h1[15] * a1);
+        d[4] = make_float4((float) hb0[0] * a0 + (float) hb1[0] * a1, (float) hb0[1] * a0 + (float) hb1[1] * a1,
+                           (float) hb0[2] * a0 + (float) hb1[2] * a1, (float) hb0[3] * a0 + (float) hb1[3] * a1);
+        d[5] = make_float4((float) hb0[4] * a0 + (float) hb1[4] * a1, (float) hb0[5] * a0 + (float) hb1[5] * a1,
+                           (float) hb0[6] * a0 + (float) hb1[6] * a1, (float) hb0[7] * a0 + (float) hb1[7] * a1);
+        d[6] = make_float4((float) hb0[8] * a0 + (float) hb1[8] * a1, (float) hb0[9] * a0 + (float) hb1[9] * a1,
+                           (float) hb0[10] * a0 + (float) hb1[10] * a1, (float) hb0[11] * a0 + (float) hb1[11] * a1);
+        d[7] = make_float4((float) hb0[12] * a0 + (float) hb1[12] * a1, (float) hb0[13] * a0 + (float) hb1[13] * a1,
+                           (float) hb0[14] * a0 + (float) hb1[14] * a1, (float) hb0[15] * a0 + (float) hb1[15] * a1);
     }
 }
 
 // the pinned buffers of the all-reduce: per rank 2 slots (a rank is at most one sum ahead of its peer) and their flags
 struct TsComm {
     int dev[2] = {0, 1};
-    int roww = 0;             // the exchange's row width (a token's n_embd; i8 quantizes per row)
+    int roww = 0;             // the exchange's row width (a token's n_embd; i8 quantizes groups of 32 of it)
     float * buf[2] = {};      // host pointers: 2 slots of ts_piece floats a rank (G9_TS_EXCH keeps its halves in the same bytes,
-                              // i8 its values + an fp32 scale a row a fixed ts_piece bytes into each slot)
+                              // i8 its values + an fp32 scale a 32-group a fixed ts_piece bytes into each slot)
     int * flags = nullptr;    // [rank][slot][TS_NB] x TS_FS
     int * err = nullptr;      // ts_wait.h: TS_ERR ints a rank
     float * dbuf[2][2] = {};  // device pointers: [card of rank r][buffer of rank q]
@@ -257,13 +243,9 @@ struct TsComm {
     TsComm(int a, int b, int roww_ = 0) : roww(roww_) {
         dev[0] = a; dev[1] = b;
         if (ts_exch()) fprintf(stderr, "g9: tensor split: %s all-reduce exchange (G9_TS_EXCH)\n",
-                               ts_exch() == 1 ? "f16" : ts_exch() == 2 ? "bf16" : "i8 (per-row scale)");
+                               ts_exch() == 1 ? "f16" : ts_exch() == 2 ? "bf16" : "i8 (per-32 scale)");
         if (ts_exch() == 3) {
-            if (roww < 16 || roww % 16) throw std::runtime_error("G9_TS_EXCH=i8 needs n_embd a multiple of 16");
-            int sh = 0;
-            G9_CK(hipDeviceGetAttribute(&sh, hipDeviceAttributeMaxSharedMemoryPerBlock, dev[0]));
-            if (roww * 4 + 1024 > sh) throw std::runtime_error("G9_TS_EXCH=i8: n_embd " + std::to_string(roww) +
-                                                               " does not fit the quantize kernel's shared row");
+            if (roww % 32) throw std::runtime_error("G9_TS_EXCH=i8 needs n_embd a multiple of 32");   // every sum is whole rows
         }
         const unsigned fl = hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped;
         for (int r = 0; r < 2; ++r) {
@@ -327,9 +309,9 @@ struct TsComm {
                 // i8: the values at the slot's start, the scales a fixed piece of bytes in (k_ts_sum_q's comment); the adds
                 // read both ranks' bytes in rank 0's order, so a fused multiply-add cannot make the ranks drift
                 char * mb = (char *) dbuf[r][r] + (size_t) slot * piece * 4, * ob = (char *) dbuf[r][r ^ 1] + (size_t) slot * piece * 4;
-                k_ts_sum_q<<<nb, 256, (size_t) roww * 4, s>>>(x + o, (int8_t *) mb, (float *) (mb + piece), (const int8_t *) (r ? ob : mb),
+                k_ts_sum_q<<<nb, 256, 0, s>>>(x + o, (int8_t *) mb, (float *) (mb + piece), (const int8_t *) (r ? ob : mb),
                         (const float *) ((r ? ob : mb) + piece), (const int8_t *) (r ? mb : ob), (const float *) ((r ? mb : ob) + piece),
-                        m, roww, fm, fo, (int) q, derr[r], limit[r]);
+                        m, fm, fo, (int) q, derr[r], limit[r]);
             }
         }
     }
