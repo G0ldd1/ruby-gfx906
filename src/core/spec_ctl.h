@@ -40,6 +40,12 @@ inline bool lookup_img_stop() {
     return on;
 }
 
+// G9_LOOKUP_TRAIL (default 1): the long lookups follow a copy past its breaks (LookupTrail) and find it by index. 0: as 2.2.2
+inline bool lookup_trail_on() {
+    static const bool on = !getenv("G9_LOOKUP_TRAIL") || atoi(getenv("G9_LOOKUP_TRAIL")) != 0;
+    return on;
+}
+
 struct SpecCtl {
     int dmax = 1, ngk = 0, depth = 1, probe = 0;
     bool adapt = false, agree = true;
@@ -109,6 +115,44 @@ struct SpecCtl {
     }
 };
 
+// The places in a token array by the 4 tokens that end there (LookupCtl::find_ix): a long lookup then reads only those,
+// latest first, not the whole context (196K tokens: 200 - 400 us a cycle on a Xeon W-2125). Tokens go in and out at the
+// end, so a chat's next turn indexes only what is new.
+struct LookupIndex {
+    static constexpr int K = 4, BITS = 17;
+    std::vector<int32_t> tok;          // the tokens indexed
+    std::vector<int32_t> head, prev;   // [key]: the latest place with it; [place]: the one before with the same key
+    std::vector<uint32_t> key;
+    static uint32_t hash(int32_t a, int32_t b, int32_t c, int32_t d) {
+        uint64_t x = (uint64_t) (uint32_t) a << 32 | (uint32_t) b, y = (uint64_t) (uint32_t) c << 32 | (uint32_t) d;
+        x = (x * 0x9E3779B97F4A7C15ull) ^ (y * 0xC2B2AE3D27D4EB4Full);
+        return (uint32_t) ((x ^ (x >> 29)) * 0xBF58476D1CE4E5B9ull >> (64 - BITS));
+    }
+    void push(int32_t t) {
+        if (head.empty()) head.assign((size_t) 1 << BITS, -1);
+        tok.push_back(t);
+        const int i = (int) tok.size() - 1;
+        uint32_t k = 0; int32_t pv = -1;
+        if (i >= K - 1) { k = hash(tok[i - 3], tok[i - 2], tok[i - 1], t); pv = head[k]; head[k] = i; }
+        key.push_back(k); prev.push_back(pv);
+    }
+    void cut(size_t n) {   // keep the first n
+        if (n < tok.size() / 2) { const std::vector<int32_t> t(tok.begin(), tok.begin() + n); clear(); for (int32_t x : t) push(x); return; }
+        while (tok.size() > n) {
+            const int i = (int) tok.size() - 1;
+            if (i >= K - 1) head[key[i]] = prev[i];
+            tok.pop_back(); key.pop_back(); prev.pop_back();
+        }
+    }
+    void clear() { tok.clear(); key.clear(); prev.clear(); std::fill(head.begin(), head.end(), -1); }
+    void extend(const std::vector<int32_t> & a) { for (size_t i = tok.size(); i < a.size(); ++i) push(a[i]); }   // a: tok and more
+    void sync(const std::vector<int32_t> & a) {   // any a: what it shares with tok stays
+        size_t n = 0;
+        while (n < a.size() && n < tok.size() && a[n] == tok[n]) ++n;
+        cut(n); extend(a);
+    }
+};
+
 // Long lookups by measured rate (Qwen4, one reply writing; G9_LOOKUP, default on): when the end of the context repeats an
 // earlier stretch of MIN or more tokens, what followed there (up to 7 tokens) can be the drafts. Whether that beats the
 // MTP head's own drafts depends on the text (a file edit: yes, tool calls: often not), so both are timed on just those
@@ -155,6 +199,30 @@ struct LookupCtl {
         while (c < nmax && at + 1 + c < na && a[at + 1 + c] >= 0) { out[c] = a[at + 1 + c]; ++c; }
         return c > 0 ? best : 0;
     }
+    // the longest earlier match of the end of h(0 .. n - 1) (the latest of equals) among ix's tokens (its -1 entries end a
+    // stretch: no match or draft crosses them): its length, 0: shorter than MIN. The tokens after it in out (c: how many, at
+    // most nmax), the first of them from place `at`. own: ix holds h(0 .. n - 2), else another array
+    template <class H> static int find_ix(const LookupIndex & ix, bool own, const H & h, int n, int32_t * out, int nmax, int & c, int & at) {
+        c = 0; at = -1;
+        const std::vector<int32_t> & a = ix.tok;
+        const int na = (int) a.size();
+        if (n < MIN + 1 || na < MIN + (own ? 0 : 1)) return 0;
+        int best = 0;
+        for (int i = ix.head[LookupIndex::hash(h(n - 4), h(n - 3), h(n - 2), h(n - 1))]; i >= MIN - 1 && best < CAP; i = ix.prev[i]) {
+            if (!own && (i == na - 1 || a[i + 1] < 0)) continue;   // nothing after it
+            int q = 0;
+            while (q < CAP && q <= i && q < n && (own || a[i - q] >= 0) && a[i - q] == h(n - 1 - q)) ++q;
+            if (q > best) { best = q; at = i + 1; }
+        }
+        if (best < MIN) { at = -1; return 0; }
+        for (; c < nmax; ++c) {
+            const int p = at + c;
+            const int32_t t = p < na ? a[p] : own && p == na ? h(n - 1) : -1;
+            if (t < 0) break;   // a stretch's end, or an image's row
+            out[c] = t;
+        }
+        return c > 0 ? best : 0;
+    }
     // a match is on offer (and the head's first draft agrees with it): take it?
     bool pick(int b) {
         const long k = offers[b]++;
@@ -166,6 +234,116 @@ struct LookupCtl {
     void seen(int b, bool lk, int tok, double ms) {
         Arm & a = arm[b][lk ? 1 : 0];
         a.tok = a.tok * 0.95 + tok; a.ms = a.ms * 0.95 + ms; ++a.n;
+    }
+};
+
+// A long lookup's copy followed through the reply (Qwen4). LookupCtl::find_ix starts it; then
+// - a copy that breaks (a renamed call, a line put in) goes on nearby, so once 2 tokens match there it goes on with what
+//   follows them, where a match elsewhere needs 6 (G9_LOOKUP_ANCHOR, default on; n: that many tokens)
+// - what the reply wrote in place of some tokens is kept (a rename), and the copies after it have it (G9_LOOKUP_SUBST, default on)
+// - of two matches of the same length the stripped lines' (Job::alt) is taken, not the numbered ones', which break at the
+//   next line (G9_LOOKUP_TIE, default on)
+// It only picks drafts: the replies are the same.
+struct LookupTrail {
+    static constexpr int G = 16, SPAN = 48, BACK = 8, AHEAD = 48, ARM = 12;   // ARM: only a copy of this many tokens leaves a place to go on from
+    struct Rule { int32_t p; std::vector<int32_t> x, y; };   // after p (-1: any token) the reply has y for x
+    std::vector<Rule> rules;   // the latest last
+    // the last offer: from history place n0, gen[k] copied from place src[k] (rule[k]: by that rule, else -1)
+    int own = 0, n0 = -1, ng = 0, len = 0;
+    int32_t gen[G]; int src[G], rule[G];
+    int bown = -1, bat = 0, bn = 0;   // the break: place `bat` of array bown held what history place bn did not repeat
+    bool told = false;                // learned from that break
+    long n_near = 0, n_rule = 0;      // offers after a break, copied tokens a rule changed
+
+    static int opt(const char * n, int d) { const char * v = getenv(n); return v ? atoi(v) : d; }
+
+    // the copy from place p of a on, with the rules
+    template <class H> void make(const std::vector<int32_t> & a, bool own_, const H & h, int n, int p) {
+        const int na = (int) a.size();
+        const auto at = [&](int i) { return i < na ? a[i] : own_ && i == na ? h(n - 1) : -1; };
+        own = own_; n0 = n; ng = 0;
+        while (ng < G) {
+            int r = -1;
+            for (int i = (int) rules.size() - 1; i >= 0 && r < 0; --i) {
+                const Rule & R = rules[i];
+                if (R.p >= 0 && (p == 0 || at(p - 1) != R.p)) continue;
+                size_t k = 0;
+                while (k < R.x.size() && at(p + (int) k) == R.x[k]) ++k;
+                if (k == R.x.size()) r = i;
+            }
+            if (r >= 0) {
+                for (int32_t t : rules[r].y) if (ng < G) { gen[ng] = t; src[ng] = p; rule[ng++] = r; ++n_rule; }
+                p += (int) rules[r].x.size();
+            } else {
+                const int32_t t = at(p);
+                if (t < 0) break;   // a stretch's end, or an image's row
+                gen[ng] = t; src[ng] = p++; rule[ng++] = -1;
+            }
+        }
+    }
+    // did the text go on as the last offer had it: if not, the break is there
+    template <class H> void check(const H & h, int n) {
+        if (n0 < 0) return;
+        int k = 0;
+        while (k < ng && n0 + k < n && gen[k] == h(n0 + k)) ++k;
+        if (k < ng && n0 + k < n) {
+            if (len + k >= ARM) { bown = own; bat = src[k]; bn = n0 + k; told = false; }
+            if (rule[k] >= 0) rules.erase(rules.begin() + rule[k]);
+        }
+        n0 = -1;
+    }
+    // what stood between the break and where the copy goes on (the q tokens before place p and before history place n match)
+    template <class H> void learn(const std::vector<int32_t> & a, const H & h, int n, int p, int q) {
+        q = std::min({q, p - bat, n - bn});
+        const int nx = p - q - bat, ny = n - q - bn;
+        if (nx < 1 || ny < 1 || nx > 4 || ny > 4 || bat < 1 || a[bat - 1] < 0) return;
+        Rule R{a[bat - 1], {a.begin() + bat, a.begin() + bat + nx}, {}};
+        for (int i = 0; i < ny; ++i) R.y.push_back(h(bn + i));
+        for (int32_t t : R.x) if (t < 0) return;
+        if (nx >= 2) R.p = -1;
+        for (size_t i = 0; i < rules.size(); ++i)
+            if (rules[i].x == R.x && (rules[i].y == R.y || rules[i].p == R.p)) {
+                if (rules[i].y == R.y && rules[i].p != R.p) R.p = -1;   // the same after two tokens: after any
+                rules.erase(rules.begin() + i); break;
+            }
+        rules.push_back(R);
+        if (rules.size() > 32) rules.erase(rules.begin());
+    }
+    // the copy to draft after h(0 .. n - 1) into out (c: how many, at most nmax): the length of the match it stands on (one
+    // that goes on after a break counts as LookupCtl::CAP), 0: none. ic: h(0 .. n - 2); ia: the stripped lines
+    template <class H> int offer(const LookupIndex & ic, const LookupIndex & ia, const H & h, int n, int32_t * out, int nmax, int & c) {
+        static const int lmin = opt("G9_LOOKUP_ANCHOR", 1) == 1 ? 2 : opt("G9_LOOKUP_ANCHOR", 1), sub = opt("G9_LOOKUP_SUBST", 1), tie = opt("G9_LOOKUP_TIE", 1);
+        int32_t t[2];
+        int at = -1, a2 = -1, cc = 0;
+        c = 0;
+        check(h, n);
+        bool ow = true;
+        len = LookupCtl::find_ix(ic, true, h, n, t, 1, cc, at);
+        if (!ia.tok.empty() && (tie || len < LookupCtl::CAP)) {
+            const int l2 = LookupCtl::find_ix(ia, false, h, n, t, 1, cc, a2);
+            if (l2 > 0 && l2 >= len + (tie ? 0 : 1)) { len = l2; at = a2; ow = false; }
+        }
+        if (lmin > 0 && bown >= 0 && n - bn <= SPAN) {
+            const std::vector<int32_t> & a = bown ? ic.tok : ia.tok;
+            const int w = bat + (n - 1 - bn);   // where the last token would be had the reply replaced token for token
+            int best = 0, bi = -1;
+            for (int i = std::max(lmin - 1, bat - BACK); i <= std::min((int) a.size() - 2, bat + AHEAD); ++i) {
+                int q = 0;
+                while (q < LookupCtl::CAP && q <= i && q < n && a[i - q] == h(n - 1 - q)) ++q;
+                if (q >= lmin && (q > best || (q == best && std::abs(i - w) < std::abs(bi - w)))) { best = q; bi = i; }
+            }
+            if (best && best >= len && a[bi + 1] >= 0) {
+                ow = bown; at = bi + 1; len = LookupCtl::CAP;
+                if (sub && !told) learn(a, h, n, at, best);
+                told = true;
+                ++n_near;
+            }
+        }
+        if (len == 0) return 0;
+        make(ow ? ic.tok : ia.tok, ow, h, n, at);
+        c = std::min(ng, nmax);
+        std::copy(gen, gen + c, out);
+        return c > 0 ? len : 0;
     }
 };
 

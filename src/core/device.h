@@ -18,6 +18,10 @@
 // step with 3+ columns): copies up to 64 KB run as shader blits instead. Set before the first HIP call (ROCclr reads it
 // when the runtime starts), in every program that includes this header; a value the user set wins.
 inline const bool g9_blit_copy_default = (setenv("GPU_FORCE_BLIT_COPY_SIZE", "64", 0), true);
+// The host polls for a finished step for up to 2 ms before it goes to sleep: waking up costs more than the rest of a short step
+// needs. Qwen4 Q4 in one run each: 131.7 -> 139.5 tok/s plain, 194.5 -> 204.2 with MTP; Qwen3.8-27B the same as before. One CPU
+// core is busy while replies are written. Read when the runtime starts; ROC_ACTIVE_WAIT_TIMEOUT=0 turns it off.
+inline const bool g9_active_wait_default = (setenv("ROC_ACTIVE_WAIT_TIMEOUT", "2000", 0), true);
 // The runtime's host memory (queues, signals, hipHostMalloc) as driver memory, not as pages of this process: when Linux moves
 // or swaps such a page (another program reads large files), the driver stops all GPU queues of the process until it is
 // mapped again, 10 ms to seconds each (/sys/class/kfd/kfd/proc/*/stats_*/evicted_ms). Read when the runtime starts.

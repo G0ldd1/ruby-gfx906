@@ -25,6 +25,7 @@ const float * Qwen35::q4_prefill_image(const float * embd, int nx, int ny, bool 
     std::vector<int4> positions(n);
     for (int i = 0; i < n; ++i) positions[i] = make_int4(p, p + i / nx, p + i % nx, 0);
     if (idx_on_ && !q4_pool_pos_.p) {
+        dg_.invalidate();
         for (int side = 0; side < (split_ ? 2 : 1); ++side) {
             if (side) swap_side();
             q4_pool_pos_.alloc((size_t) ((o_.n_ctx + c_.idx_pool - 1) / c_.idx_pool) * sizeof(int4));
@@ -55,7 +56,7 @@ const float * Qwen35::q4_prefill_image(const float * embd, int nx, int ny, bool 
                 if (nt > 1)
                     G9_CK(hipMemcpyAsync(hcat_.as<float>() + HW, hbuf_.p, (nt - 1) * row_bytes, hipMemcpyDeviceToDevice, st_));
                 G9_CK(hipMemcpyAsync(hpend_.p, hbuf_.as<float>() + (size_t) (nt - 1) * HW, row_bytes, hipMemcpyDeviceToDevice, st_));
-                q4_mtp(hcat_.as<float>(), nullptr, nt, n_past_, false, rows);
+                mtp_fill(hcat_.as<float>(), nullptr, nt, n_past_, rows);
             }
             img_pos_ = nullptr;
             n_past_ += nt;

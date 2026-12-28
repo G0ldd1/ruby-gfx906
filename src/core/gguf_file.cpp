@@ -103,6 +103,7 @@ void GGUFFile::open(const std::string & path) {
         p.replace(at, 5, std::to_string(100000 + k).substr(1));
         if (parts && access(p.c_str(), F_OK) != 0) { gone.push_back(p); continue; }
         Extra e;
+        e.path = p;
         gguf_init_params ip2 = {/*no_alloc*/ true, &e.meta};
         e.g = gguf_init_from_file(p.c_str(), ip2);
         if (!e.g) throw std::runtime_error("gguf: cannot read " + p + " (file " + std::to_string(k) + " of " + std::to_string(ns) + ")");
@@ -253,6 +254,33 @@ std::string GGUFFile::describe(const std::string & key) const {
 const TensorInfo * GGUFFile::find(const std::string & name) const {
     auto it = idx_.find(name);
     return it == idx_.end() ? nullptr : &tensors_[it->second];
+}
+
+void GGUFFile::discard_pages(const TensorInfo & t) const {
+    // MADV_DONTNEED would zero anonymous pages holding an adapter replacement.
+    if (t.own) return;
+    if (t.file < 0 || (size_t) t.file > extra_.size()) return;
+    const size_t size = t.file ? extra_[t.file - 1].size : size_;
+    if (t.offset > size || t.nbytes > size - t.offset) return;
+    static const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return;
+    // The mapping starts on a page boundary. Leave both partial pages alone.
+    const size_t skip = (page - t.offset % page) % page;
+    if (skip >= t.nbytes) return;
+    const size_t bytes = (t.nbytes - skip) / page * page;
+    if (bytes) (void) madvise(const_cast<uint8_t *>(data(t)) + skip, bytes, MADV_DONTNEED);
+}
+
+void GGUFFile::replace(const std::string & name, ggml_type type, std::vector<uint8_t> && bytes) {
+    auto it = idx_.find(name);
+    if (it == idx_.end()) throw std::runtime_error("gguf: no tensor " + name);
+    TensorInfo & t = tensors_[it->second];
+    if (bytes.size() != ggml_row_size(type, t.ne[0]) * (size_t) t.nrows()) throw std::runtime_error("gguf: wrong size for " + name);
+    std::vector<uint8_t> & v = own_[name];
+    v = std::move(bytes);
+    t.type = type;
+    t.nbytes = v.size();
+    t.own = v.data();
 }
 
 const TensorInfo & GGUFFile::at(const std::string & name) const {

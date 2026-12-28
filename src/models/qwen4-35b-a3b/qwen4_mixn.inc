@@ -6,7 +6,7 @@ static __device__ __forceinline__ void hcfn_bar() {   // every block of this lau
     __threadfence(); __syncthreads();
     if (threadIdx.x == 0) {
         const unsigned long long a = atomicAdd(&g9_hcfn_arrive, 1ull), G = gridDim.x, target = (a / G + 1) * G;
-        while (__hip_atomic_load(&g9_hcfn_arrive, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) __builtin_amdgcn_s_sleep(1);
+        wait_ge(&g9_hcfn_arrive, target, WAIT_HCFN);
     }
     __syncthreads();
     __builtin_amdgcn_buffer_wbinvl1();

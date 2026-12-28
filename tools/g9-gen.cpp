@@ -2,6 +2,7 @@
 // Generate text with our engine (plain decode graph). --chat wraps PROMPT as a user turn with the model's template.
 // Prints prefill and decode speed (prefill is token-at-a-time until the prefill GEMM lands).
 #include "gguf_file.h"
+#include "adapter.h"
 #include "config.h"
 #include "qwen35.h"
 #include "inkling.h"
@@ -9,12 +10,15 @@
 #include "flint_spec.h"
 #include "glimmer.h"
 #include "glimmer_chat.h"
+#include "g9-accept.h"
 #include "../src/models/muse-glimmer/dflash2.h"
 #include <sys/stat.h>
 #include "text.h"
 #include "fit.h"
 #include "mtp_head.h"
 #include "spec_ctl.h"
+#include "pipe_groups.h"
+#include "suffix_ctl.h"
 #include "dfl_ctl.h"
 #include "vision.h"
 #include "chat.h"
@@ -63,6 +67,8 @@ static int check_pf(const std::vector<std::vector<float>> & la, const std::vecto
     return ok ? 0 : 1;
 }
 
+static bool g_kv_sum = false;     // --kv-sum: Glimmer, the prompt read as a server reads it, then a hash of the caches and the logits
+static int g_kv_split = 0;        // --kv-split K: --kv-sum with the first K tokens read by plain prefill() calls of a chunk each (a cached prefix)
 static int g_check_multi = 0;   // --check-multi S: Glimmer's forward_multi over S sequences vs decode() of each alone
 static bool g_check_copy = false;   // --check-copy: Glimmer's copy_seq, a prefix from another sequence, vs that sequence
 
@@ -85,7 +91,8 @@ static int glimmer_lookup(const std::vector<int32_t> & h, int32_t * out, int nma
 // verified by forward_n; the text is plain greedy decoding's), --check-n (forward_n columns vs decode, bit for bit),
 // --check-pf (decode vs batched prefill, KLD), --check-multi S (forward_multi's columns vs decode of each of S sequences
 // alone, bit for bit), --check-copy (a prefix copied from another sequence: its rows and the logits behind it, bit for bit),
-// --pp N (prefill bench).
+// --kv-sum (the prompt read as a server reads it, then hashes of both ranks' K / V and of the logits: two ways of reading that
+// give the same state print the same line), --pp N (prefill bench).
 static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const std::vector<int32_t> & toks, const std::string & prompt,
                        const char * path, bool chat, bool pfile, int n_gen, int n_ctx, SamplerParams sp, bool check_n, bool check_pf_, int pp,
                        bool lookup, const std::string & dflash, int dfl_n_max, bool unsupported) {
@@ -136,13 +143,53 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
             }
             return 0;
         }
+        if (g_kv_sum) {   // two ways of reading (G9_GL_PF_PIPE, G9_PCHUNK ..) gave the same state: the same hashes
+            const int P = (int) toks.size(), ch = m.pchunk();
+            if (P < 2) { fprintf(stderr, "g9-gen: --kv-sum needs a prompt of 2+ tokens\n"); return 1; }
+            const auto t0 = clk::now();
+            const int K = std::max(0, std::min(g_kv_split, P - 1));
+            for (int a = 0; a < K; a += ch) m.prefill(toks.data() + a, std::min(ch, K - a));
+            for (int a = K; a < P - 1; a += ch) {
+                const int cnt = std::min(ch, P - 1 - a);
+                m.prefill_more(toks.data() + a, cnt, P - 1 - a - cnt);
+            }
+            m.prefill(&toks[(size_t) P - 1], 1);
+            std::vector<float> row(V);
+            m.logits_to_host(row.data());
+            const double sec = std::chrono::duration<double>(clk::now() - t0).count();
+            auto fnv = [](uint64_t h, const void * p, size_t n) {
+                const unsigned char * b = (const unsigned char *) p;
+                for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+                return h;
+            };
+            uint64_t hk[2] = {1469598103934665603ull, 1469598103934665603ull};
+            size_t nb = 0;
+            std::vector<char> buf;
+            for (int rk = 0; rk < 2; ++rk) {
+                std::vector<StateRegion> rg = m.seq_regions(rk, m.n_past());
+                for (auto & x : m.state_regions(rk)) rg.push_back(x);
+                for (auto & x : rg) {
+                    buf.resize(x.bytes);
+                    hipStream_t st = x.s ? x.s : rk == 1 && m.peer_stream() ? m.peer_stream() : m.stream();
+                    G9_CK(hipMemcpyAsync(buf.data(), x.dev, x.bytes, hipMemcpyDeviceToHost, st));
+                    G9_CK(hipStreamSynchronize(st));
+                    hk[rk] = fnv(hk[rk], buf.data(), x.bytes);
+                    nb += x.bytes;
+                }
+            }
+            const uint64_t hl = fnv(1469598103934665603ull, row.data(), (size_t) V * 4);
+            printf("kv-sum: %d tokens in %.2f s (%.1f tok/s); K and V %016llx %016llx (%.1f MB), logits %016llx, next token %d%s\n", P, sec, P / sec,
+                   (unsigned long long) hk[0], (unsigned long long) hk[1], nb / 1e6, (unsigned long long) hl,
+                   (int) (std::max_element(row.begin(), row.end()) - row.begin()), m.pf_pipe() ? " [pipeline]" : "");
+            return 0;
+        }
         if (g_check_multi > 0) {
             // Each sequence holds another prefix of the prompt and goes on greedily by decode() for K tokens: the reference rows.
             // Back at its prefix, the same tokens run as columns of forward_multi beside the other sequences' columns, in several
             // layouts (even, uneven and reversed, wide, one sequence alone, after a partial commit).
             const int S = m.n_slots(), K = std::max(2, std::min(16, n_gen));
             if ((int) toks.size() < 4 * S + 2) { fprintf(stderr, "g9-gen: --check-multi needs a prompt of %d+ tokens\n", 4 * S + 2); return 1; }
-            if (!m.multi_exact()) fprintf(stderr, "check-multi: note: G9_GL_W4 is not 1, so narrow and wide passes use different matvecs: differences are expected\n");
+            if (!m.multi_exact()) fprintf(stderr, "check-multi: note: layout or W4/verify settings may change matvecs across widths: differences are expected\n");
             std::vector<int> base(S);
             std::vector<std::vector<int32_t>> seq(S);
             std::vector<std::vector<std::vector<float>>> dl(S);
@@ -359,8 +406,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                 defer_tap = (dft != nullptr);
                 m.forward_n(in.data(), 1 + nd);
                 m.argmax_rows(1 + nd, ids.data());
-                int a = 0;
-                while (a < nd && ids[a] == in[1 + a]) ++a;   // drafts 0 .. a - 1 verified
+                const int a = greedy_accepted(ids.data(), in.data(), nd, is_end);   // drafts 0 .. a - 1 verified
                 m.commit(1 + a);
                 defer_tap = false;
                 if (dft) dft->ingest(dctx, m.tap_buffer(), 1 + a, m.tap_pos0());
@@ -401,7 +447,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 2) { fprintf(stderr, "usage: g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] ...\n"); return 1; }
+    if (argc < 2) { fprintf(stderr, "usage: g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] [--lora PATH[:SCALE]] [--lora-scaled PATH SCALE] ...\n"); return 1; }
     std::string prompt = "The capital of France is";
     bool chat = false, think = true, show = false;
     int n_gen = 128, n_ctx = 4096, mtp_d = -1;   // -1: not given (the head file's depth, else off); -2: --mtp auto
@@ -409,9 +455,11 @@ int main(int argc, char ** argv) {
     float mtp_gap = -1;
     int draft_vocab = -1;
     std::string mtp_file, image, mmproj, dflash;
+    std::vector<AdapterSpec> adapter_specs;
     int depth = 0, pp = 0, batch = 0;
     bool pipe = false;
-    bool kv_q8 = false, kv_host = false, pfile = false, lookup = false;
+    int kv_type = 0;
+    bool kv_host = false, pfile = false, lookup = false;
     int dfl_n_max = 15;
     SamplerParams sp;
     for (int i = 2; i < argc; ++i) {
@@ -432,12 +480,20 @@ int main(int argc, char ** argv) {
         else if (a == "--mtp-gap") mtp_gap = std::stof(next());       // adaptive depth (as G9_MTP_GAP)
         else if (a == "--draft-vocab") draft_vocab = std::stoi(next());   // the draft lm_head scores ids 0 .. N - 1 (as G9_MTP_VOCAB)
         else if (a == "--check-n") check_n = true;
+        else if (a == "--kv-sum") g_kv_sum = true;   // Glimmer: read the prompt (chunks, the last token alone), hash K / V and the logits
+        else if (a == "--kv-split") { g_kv_split = std::stoi(next()); g_kv_sum = true; }
         else if (a == "--check-multi") g_check_multi = std::stoi(next());   // Glimmer: forward_multi over N sequences vs decode()
         else if (a == "--check-copy") g_check_copy = true;   // Glimmer: a prefix copied from another sequence vs that sequence
         else if (a == "--check-pf") check_pf_ = true;   // decode vs batched prefill logits (KLD), every prompt position
         else if (a == "--depth") depth = std::stoi(next());
         else if (a == "--pp") pp = std::stoi(next());   // bench: prefill of pp random tokens (warm-up + 2 timed runs), then exit
-        else if (a == "--kv") kv_q8 = next() == "q8_0";            // KV cache type: f16 (default) or q8_0   // bench: start at KV depth N (zero rows), tg at depth
+        else if (a == "--kv") {
+            const std::string v = next();
+            if (v == "f16") kv_type = 0;
+            else if (v == "q8_0") kv_type = 1;
+            else if (v == "tq4") kv_type = 2;
+            else { fprintf(stderr, "g9-gen: unknown --kv %s (expected f16, q8_0, or tq4)\n", v.c_str()); return 1; }
+        }            // KV cache type: f16 (default), q8_0, or tq4
         else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF; "none": no auto-pickup (mtp_head.h)            // forward_n / commit vs decode(), logits bit for bit
         else if (a == "--dflash") dflash = next();   // Qwen4, greedy: drafts from a DFlash2 GGUF (Muse Glimmer: as --dflash-file)
         else if (a == "--dflash-file") dflash = next();   // Muse Glimmer, greedy: DFlash-2 drafts (dflash-Muse-Glimmer-1.5-*.gguf)
@@ -446,15 +502,36 @@ int main(int argc, char ** argv) {
         else if (a == "--image") image = next();     // with --mmproj: the prompt is a user turn with this image before it
         else if (a == "--mmproj") mmproj = next();
         else if (a == "--batch") batch = std::stoi(next());
-        else if (a == "--pipe") pipe = true;   // with --batch: the batched run as two groups in flight (decode_batch_begin / _end)   // test: B prompts in B slots, decode_batch vs each alone (greedy)
+        else if (a == "--pipe") pipe = true;   // with --batch: the batched run as two groups in flight (decode_batch_begin / _end; G9_PIPE_MTP=1 and --mtp D: with drafts)   // test: B prompts in B slots, decode_batch vs each alone (greedy)
         else if (a == "--temp") sp.temp = std::stof(next());
         else if (a == "--top-k") sp.top_k = std::stoi(next());
         else if (a == "--top-p") sp.top_p = std::stof(next());
         else if (a == "--min-p") sp.min_p = std::stof(next());
         else if (a == "--seed") sp.seed = (uint32_t) std::stoul(next());
+        else if (a == "--lora" || a == "--lora-scaled") {
+            try {
+                const std::string path = next();
+                if (a == "--lora") adapter_specs.push_back(adapter_stack_spec(path));
+                else adapter_specs.push_back({path, adapter_stack_scale(next())});
+            } catch (const std::exception & e) { fprintf(stderr, "%s\n", e.what()); return 1; }
+        }
         else if (a == "--lookup") lookup = true;   // Glimmer, greedy: prompt-lookup drafts verified by forward_n (up to 24 columns)
+        else if (a == "--chat-template-file") {
+            const std::string p = next();
+            setenv("G9_CHAT_TEMPLATE_FILE", p.c_str(), 1);
+            unsetenv("G9_CHAT_TEMPLATE");
+        }
+        else if (a == "--chat-template") {
+            const std::string v = next();
+            setenv("G9_CHAT_TEMPLATE", v.c_str(), 1);
+            unsetenv("G9_CHAT_TEMPLATE_FILE");
+        }
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
+    try {
+        if (adapter_specs.empty()) adapter_specs = adapter_stack_from_env();
+        check_adapter_stack_mode(adapter_specs, !dflash.empty());
+    } catch (const std::exception & e) { fprintf(stderr, "%s\n", e.what()); return 1; }
     Text tx(argv[1]);
     std::vector<int32_t> toks;
     std::string rendered;
@@ -472,6 +549,10 @@ int main(int argc, char ** argv) {
 
     GGUFFile f;
     f.open(argv[1]);
+    try {
+        if (adapter_specs.empty()) adapter_from_env(f);
+        else apply_adapter_stack(f, adapter_specs);
+    } catch (const std::exception & e) { fprintf(stderr, "%s\n", e.what()); return 1; }
     ModelConfig mc = load_config(f);
     if (mc.arch == Arch::FLINT) {   // Flint: plain decode, the prompt in chunks of G9_FLINT_UB tokens
         if (mtp_d < 0) mtp_d = 0;
@@ -626,7 +707,8 @@ int main(int argc, char ** argv) {
             return 1;
         }
         if ((int) toks.size() + n_gen > n_ctx) { fprintf(stderr, "prompt + n exceeds ctx %d\n", n_ctx); return 1; }
-        InkOptions io; io.n_ctx = n_ctx; io.kv_q8 = kv_q8;   // the prompt in chunks of G9_INK_UB (1024) tokens; 1: token by token
+        if (kv_type == 2) { fprintf(stderr, "g9-gen: Inkling supports f16 or q8_0 KV only (--kv tq4 -> q8_0)\n"); }
+        InkOptions io; io.n_ctx = n_ctx; io.kv_q8 = kv_type != 0;   // the prompt in chunks of G9_INK_UB (1024) tokens; 1: token by token
         if (getenv("G9_INK_UB")) io.n_ubatch = atoi(getenv("G9_INK_UB"));
         if (check_pf_) io.all_logits = true;
         try {
@@ -726,9 +808,9 @@ int main(int argc, char ** argv) {
                 if (const char * x = getenv(v); x && *x) throw std::runtime_error(std::string("G9_LAYERS and ") + v + " exclude each other");
         }
         if (!sl || !*sl)   // a slice is smaller than the whole model fit_qwen sizes
-            fit_qwen_ctx(f, mc.qwen, mtp_d > 0, kv_q8, 0, mtp_file, n_ctx, true, batch > 0 ? batch : 1, argv[1]);
+            fit_qwen_ctx(f, mc.qwen, mtp_d > 0, kv_type, 0, mtp_file, n_ctx, true, batch > 0 ? batch : 1, argv[1]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
-    QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8;
+    QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_type == 1; o.kv_type = kv_type;
     o.fit_draft_vocab = ms.vocab;
     if (batch > 0) o.n_slots = batch;
     o.dflash_path = dflash;
@@ -792,13 +874,87 @@ int main(int argc, char ** argv) {
             t_alone += std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
         }
         std::vector<int> sl(B); std::vector<int32_t> y(B);
+        const bool pipe_mtp = pipe && B >= 2 && mtp_d > 0 && getenv("G9_PIPE_MTP") && atoi(getenv("G9_PIPE_MTP")) == 1;
+        if (pipe_mtp && !m.enable_pipe_verify()) { fprintf(stderr, "g9-gen: G9_PIPE_MTP=1 needs Qwen4 on a layer split (G9_SPLIT) and device KV\n"); return 1; }
+        if (pipe_mtp) for (auto & p : P) if ((int) p.size() + n_gen + PIPE_DRAFTS + 2 > n_ctx) { fprintf(stderr, "g9-gen: --ctx is too small for the prompt and -n\n"); return 1; }
+        std::vector<const float *> ph(B);   // drafts: the slot's h rows and their tokens the MTP head has not read
         for (int b = 0; b < B; ++b) {
             sl[b] = b; m.use_slot(b); m.reset();
-            argmax(m.prefill(P[b].data(), (int) P[b].size(), false), 1);
+            argmax(m.prefill(P[b].data(), (int) P[b].size(), pipe_mtp), 1);
             y[b] = ids[0];
+            ph[b] = m.hpend();
         }
+        double t_full = 0; size_t n_full = 0;   // until the first slot has its n_gen tokens: every slot writing
+        long checks = 0, drafted = 0, held = 0;
         auto a = std::chrono::steady_clock::now();
-        if (pipe && B >= 2) {   // group 0: the first (B + 1) / 2 slots, group 1 the rest; each group's next step queued at once
+        if (pipe_mtp) {   // the server's pipe_mtp, greedy: a slot leaves its group at n_gen tokens
+            const int HW = m.h_width();
+            std::vector<DevBuf> hb(B);
+            for (auto & h : hb) h.alloc((size_t) (PIPE_DRAFTS + 1) * HW * 4);
+            std::vector<std::vector<int32_t>> pt(B), d(B);
+            std::vector<SpecCtl> ctl(B);
+            for (int b = 0; b < B; ++b) { pt[b] = {y[b]}; ctl[b].init(mtp_d, ms.spec, ms.vocab); ctl[b].toks(P[b].begin(), P[b].end()); ctl[b].tok(y[b]); }
+            std::vector<int> grp[2];
+            pipe_split(sl, grp);
+            PipeRows rows[2];
+            auto draft = [&](int g) {
+                std::vector<int> & G = grp[g];
+                G.erase(std::remove_if(G.begin(), G.end(), [&](int b) { return (int) got[b].size() >= n_gen; }), G.end());
+                if (G.empty()) return false;
+                const int cap = std::min(mtp_d, pipe_drafts((int) G.size()));
+                m.mtp_vocab = 1;
+                for (int b : G) { d[b].clear(); const int v = ctl[b].draft_vocab(); m.mtp_vocab = !v || !m.mtp_vocab ? 0 : std::max(m.mtp_vocab, v); }
+                std::vector<std::pair<int, int>> on;   // the slots that draft on, and the hcat row of their last h
+                for (int b : G) on.push_back({b, 0});
+                for (int k = 0; k < cap && !on.empty(); ++k) {
+                    for (int j = 0; j < (int) on.size(); ++j) {
+                        const auto [b, r] = on[j];
+                        m.use_slot(b);
+                        if (k == 0) m.mtp(ph[b], pt[b].data(), (int) pt[b].size(), m.n_past() - (int) pt[b].size() + 1, false);
+                        else m.mtp(m.hcat() + (size_t) r * HW, &d[b][k - 1], 1, m.n_past() + k, false);
+                        G9_CK(hipMemcpyAsync(m.hcat() + (size_t) j * HW, m.mtp_h(), (size_t) HW * 4, hipMemcpyDeviceToDevice, m.stream()));   // j <= r: read already
+                    }
+                    int32_t t[PIPE_LANES]; float v[PIPE_LANES];
+                    const float * lg = m.project_drafts(m.hcat(), (int) on.size());
+                    m.topk_rows(lg, m.mtp_nlog(), (int) on.size(), 1, t, v, m.mtp_nlog());
+                    std::vector<std::pair<int, int>> next;
+                    for (int j = 0; j < (int) on.size(); ++j) {
+                        const int b = on[j].first;
+                        d[b].push_back(t[j]);
+                        if (ctl[b].mtp_depth() > k + 1) next.push_back({b, j});
+                    }
+                    on = next;
+                }
+                rows[g].lay((int) G.size(), [&](int i) { return (int) d[G[i]].size(); }, [&](int i, int k) { return d[G[i]][k]; }, [&](int i) { return y[G[i]]; });
+                return true;
+            };
+            auto settle = [&](int g) {
+                const PipeRows & R = rows[g];
+                int32_t ys[PIPE_ROWS]; float vs[PIPE_ROWS];
+                m.topk_rows(m.logits_n(0), V, R.lanes * R.width, 1, ys, vs);
+                ++checks;
+                for (int i = 0; i < R.lanes; ++i) {
+                    const int b = grp[g][i], c = R.first(i), D = (int) d[b].size();
+                    int k = 0;
+                    while (k < D && d[b][k] == ys[c + k]) ++k;
+                    for (int j = 0; j <= k && (int) got[b].size() < n_gen; ++j) { got[b].push_back(j ? d[b][j - 1] : y[b]); gotv[b].push_back(vs[c + j]); }
+                    m.commit_col(b, c, k + 1);
+                    G9_CK(hipMemcpyAsync(hb[b].p, m.h_n(c), (size_t) (k + 1) * HW * 4, hipMemcpyDeviceToDevice, m.stream()));
+                    ph[b] = hb[b].as<float>();
+                    y[b] = ys[c + k];
+                    pt[b].assign(d[b].begin(), d[b].begin() + k); pt[b].push_back(y[b]);
+                    ctl[b].seen(d[b][0], k > 0, 0, k);
+                    for (int32_t t : pt[b]) ctl[b].tok(t);
+                    drafted += D; held += k;
+                    if (n_full == 0 && (int) got[b].size() >= n_gen) {
+                        for (auto & x : got) n_full += x.size();
+                        t_full = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
+                    }
+                }
+            };
+            pipe_groups(draft, [&](int g) { m.pipe_far(g, grp[g].data(), rows[g].lanes, rows[g].toks.data(), rows[g].width); },
+                        [&](int g) { m.pipe_home(g); }, settle);
+        } else if (pipe && B >= 2) {   // group 0: the first (B + 1) / 2 slots, group 1 the rest; each group's next step queued at once
             const int h = (B + 1) / 2, gb[2] = {0, h}, gn[2] = {h, B - h};
             std::vector<int32_t> gi(B); std::vector<float> gv(B);
             for (int g = 0; g < 2; ++g) {
@@ -833,6 +989,8 @@ int main(int argc, char ** argv) {
         }
         fprintf(stderr, "batch %d%s: %d tokens a slot; alone %.1f tok/s, batched %.1f tok/s total (%.1f a slot, %.2fx); %d of %d slots token- and logit-identical\n",
                 B, pipe ? " (2 groups in flight)" : "", n_gen, B * n_gen / t_alone, B * n_gen / t_b, n_gen / t_b, t_alone / t_b, same, B);
+        if (pipe_mtp) fprintf(stderr, "with drafts: %ld checks, %.2f drafts and %.2f kept a check; %.1f tok/s while all %d slots were writing\n",
+                              checks, (double) drafted / std::max(1L, checks), (double) held / std::max(1L, checks), n_full / std::max(1e-9, t_full), B);
         // kmap reads the last decode line: here a batched step is one "token" (B tokens, one a slot)
         fprintf(stderr, "decode %d tokens %.2f s (%.2f tok/s) (batched steps of %d slots)\n", n_gen, t_b, n_gen / t_b, B);
         return same == B ? 0 : 2;
@@ -861,6 +1019,7 @@ int main(int argc, char ** argv) {
         std::vector<float> row(V), all((size_t) toks.size() * V);
         for (int32_t t : toks) { m.decode(t); m.logits_to_host(row.data()); la.push_back(row); }
         m.reset();
+        if (depth > 0) m.bench_depth(depth);
         m.prefill(toks.data(), (int) toks.size(), false, all.data());
         return check_pf(la, all, V);
     }
@@ -875,6 +1034,7 @@ int main(int argc, char ** argv) {
             printf("decode logits: %zu rows, hash %016llx\n", la.size(), (unsigned long long) h);
         }
         m.reset();
+        if (depth > 0) m.bench_depth(depth);
         size_t s = 0; int it = 0, bad = 0, cols = 0; double md = 0;
         while (s < toks.size()) {
             const int n = (int) std::min<size_t>(NM - it % (NM - 1), toks.size() - s);   // 8, 7, .. 2, 8, ..
@@ -967,7 +1127,7 @@ int main(int argc, char ** argv) {
             G9_CK(hipMemcpyAsync(m.hcat(), m.hpend(), HW * 4, hipMemcpyDeviceToDevice, st));
             if (n > 1) G9_CK(hipMemcpyAsync(m.hcat() + HW, m.h_n(0), (size_t) (n - 1) * HW * 4, hipMemcpyDeviceToDevice, st));
             G9_CK(hipMemcpyAsync(m.hpend(), m.h_n(n - 1), HW * 4, hipMemcpyDeviceToDevice, st));
-            m.mtp(m.hcat(), &toks[s], n, s, false);
+            m.mtp_fill(m.hcat(), &toks[s], n, s);
             nl = n; s += n;
         }
         int32_t y; float yv;
@@ -992,7 +1152,12 @@ int main(int argc, char ** argv) {
         ctl.init(mtp_d, mc.qwen.qwen4 && ms.spec, ms.vocab);
         ctl.toks(toks.begin(), toks.end()); ctl.tok(y);
         std::vector<int32_t> hs;   // prompt + output, the pending token last (the lookup's history)
-        if (ctl.ngk > 0) { hs.assign(toks.begin(), toks.end()); hs.push_back(y); }
+        const bool sfx_on = (getenv("G9_SUFFIX") && !strcmp(getenv("G9_SUFFIX"), "1")) && ctl.ngk == 0 && mc.qwen.qwen4;
+        const int sfx_min = getenv("G9_SUFFIX_MIN") ? std::max(3, atoi(getenv("G9_SUFFIX_MIN"))) : 4;
+        SuffixIndex sfx;
+        LookupCtl lkc;
+        long n_sfx = 0, n_sfx_dr = 0, n_sfx_acc = 0;
+        if (ctl.ngk > 0 || sfx_on) { hs.assign(toks.begin(), toks.end()); hs.push_back(y); }
         // G9_MTP_PROF=1: GPU time a cycle by phase (events; every phase ends in its top-k's stream sync):
         // draft body, draft lm_head, draft top-k, verify body, verify lm_head, verify top-k, commit + host
         const bool prof = getenv("G9_MTP_PROF") != nullptr;
@@ -1029,16 +1194,38 @@ int main(int argc, char ** argv) {
             if (m.n_past() + mtp_d + 1 > n_ctx) break;
             const int np = (int) pt.size();
             int ng = ctl.lookup([&](int i) { return hs[i]; }, (int) hs.size(), nd.data(), NL);
+            int sfx_lb = -1, sfx_c = 0;
+            const auto st0 = clk::now();
+            if (sfx_on && ng == 0 && hs.size() > 3) {
+                const size_t cur_n = hs.size() - 1;
+                sfx.sync(hs.data(), cur_n);
+                auto hfn = [&](int i) { return hs[i]; };
+                SuffixIndex::Match sm = sfx.find(hs.data(), cur_n, hfn, (int) hs.size(), nd.data(), NM - 1, sfx_min, lookup_img_stop(), true);
+                if (sm.len > 0 && sm.len < LookupCtl::MIN) {
+                    if (sm.hits < 2 || sm.top_votes * 4 < sm.hits * 3) sm = {};
+                    else sm.c = std::min(sm.c, sm.len);
+                }
+                if (sm.len > 0 && sm.c > 0 && m.n_past() + sm.c + 1 <= n_ctx) {
+                    sfx_lb = LookupCtl::bucket(sm.len);
+                    sfx_c = sm.c;
+                }
+            }
             if (ng > 0 && m.n_past() + ng + 1 > n_ctx) ng = 0;
             const bool d0 = ng == 0 || ctl.mtp_first();   // the MTP head drafts token 0 (else it only takes the pairs)
             m.mtp_vocab = ctl.draft_vocab();
+            m.ple_prefetch_tok(y);
             pbeg();
-            const float * lgd = m.mtp(ph, pt.data(), np, m.n_past() - np + 1, d0);
+            const float * lgd = nullptr;
+            if (d0) lgd = m.mtp(ph, pt.data(), np, m.n_past() - np + 1, true);
+            else m.mtp_fill(ph, pt.data(), np, m.n_past() - np + 1);
             pmid();
             bool more = d0 ? draft(lgd, 0) : false;
             pend(0);
             const int32_t md0 = d0 ? d[0] : -1;
             ng = ctl.take(ng, nd.data(), md0);
+            bool took_sfx = false;
+            if (ng == 0 && sfx_lb >= 0 && nd[0] == md0 && lkc.pick(sfx_lb)) { ng = sfx_c; took_sfx = true; }
+            else if (sfx_lb >= 0 && nd[0] != md0) sfx_lb = -1;
             if (ng > 0) std::copy(nd.begin(), nd.begin() + ng, d.begin());
             int dd = ng > 0 ? ng : 1;   // drafts this cycle
             for (int k = 1; ng == 0 && k < ctl.mtp_depth() && more; ++k) {
@@ -1091,12 +1278,16 @@ int main(int argc, char ** argv) {
                 if (a < dd) ++partial; else ++full;
             }
             m.commit(a + 1);
-            ctl.seen(md0, md0 >= 0 && md0 == ys[0], ng, a);
+            ctl.seen(md0, md0 >= 0 && md0 == ys[0], took_sfx ? 0 : ng, a);
+            if (sfx_lb >= 0) {
+                lkc.seen(sfx_lb, took_sfx, a + 1, std::chrono::duration<double, std::milli>(clk::now() - st0).count());
+                if (took_sfx) { ++n_sfx; n_sfx_dr += ng; n_sfx_acc += a; }
+            }
             ++cycles; acc_tot += a; ++hist[std::min(a, NM - 1)];
             for (int k = 0; k < a && !done; ++k) emit(d[k]);
             y = ys[a];
             if (!done) emit(y);
-            if (ctl.ngk > 0) { for (int k = 0; k < a; ++k) hs.push_back(d[k]); hs.push_back(y); }
+            if (ctl.ngk > 0 || sfx_on) { for (int k = 0; k < a; ++k) hs.push_back(d[k]); hs.push_back(y); }
             for (int k = 0; k < a; ++k) ctl.tok(d[k]);
             ctl.tok(y);
             ph = m.h_n(0);
@@ -1113,6 +1304,9 @@ int main(int argc, char ** argv) {
         if (ctl.adapt || ctl.ngk > 0)
             fprintf(stderr, "spec: depth 2 in %ld of %ld cycles (adapt %d), draft vocab %d in %ld; lookup (k >= %d) %ld cycles, %ld drafts, %ld accepted (%.1f %%)\n",
                     ctl.n_d2, ctl.n_cyc, (int) ctl.adapt, ctl.vfix > 0 ? ctl.vfix : ctl.vcut, ctl.n_vcut, ctl.ngk, ctl.n_ng, ctl.n_ng_dr, ctl.n_ng_acc, 100.0 * ctl.n_ng_acc / std::max(1L, ctl.n_ng_dr));
+        if (n_sfx > 0)
+            fprintf(stderr, "suffix (min %d): %ld cycles, %ld drafts, %ld accepted (%.1f %%)\n",
+                    sfx_min, n_sfx, n_sfx_dr, n_sfx_acc, 100.0 * n_sfx_acc / std::max(1L, n_sfx_dr));
         if (gap > 0) fprintf(stderr, "adaptive depth (gap %.2f): %.2f drafts a cycle\n", gap, (double) dsum / std::max(1, cycles));
         if (hash_verify)
             fprintf(stderr, "mtp verification: cycles=%d rows=%d width=%d cancelled=%d partial=%d full=%d hash=%016llx\n",

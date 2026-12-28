@@ -10,7 +10,7 @@ to 1M tokens with the KV cache in host RAM: see [Context and memory](#context-an
 Several requests at once: up to 8 (`SLOTS=8`), each slot with its own KV cache. Replies written at the same time use MTP or
 batched steps, whichever is faster. One card or two: see [docs/multi-gpu.md](../../docs/multi-gpu.md).
 
-Since 2.2.2, UD-Q4_K_XL and UD-Q5_K_XL use a set of [faster decode kernels](../../docs/env.md#faster-qwen4-kernels) on one card.
+All seven files use a set of [faster decode kernels](../../docs/env.md#faster-qwen4-kernels): UD-Q4_K_XL and UD-Q5_K_XL since 2.2.2, the other five since 2.2.3.
 `G9_FAST=0` turns them off. The tables below were measured before that. [2.2.2 tests](../../bench/2.2.2.md#faster-qwen4-by-default)
 
 The server warms itself up at load (a second or two), so the first request is as fast as the rest.
@@ -34,7 +34,8 @@ to a junction of 40 C or less before every run), build 3a2578e, 2026-12-05:
 | Prefill, 512 tokens | 1150 tok/s | **1807 tok/s** | **1.6×** |
 
 - llama.cpp runs with `-ngl 99 -fa 1 -ot per_layer_token_embd=CPU` (the per-layer embeddings on the host, as in Ruby).
-- MTP speed depends on how often the draft is accepted, so on the text.
+- MTP speed depends on how often the draft is accepted, so on the text. An edit repeats much of its input, so MTP drafts more of it.
+- llama.cpp wrote at about 67 tok/s in later runs on 5 and 9 December, at 190 W and with other prompts. Its speed hardly changes with the text.
 
 Log: [bench-mi50.txt](bench-mi50.txt).
 

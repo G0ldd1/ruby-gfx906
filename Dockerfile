@@ -19,7 +19,7 @@
 
 FROM mixa3607/rocm-gfx906:7.14-complete@sha256:2dfc7673bc16a68ad1b3b72d4e9ec9304f335f8a41c037143e58f1541538b3ae AS toolchain
 
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake ninja-build \
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # scripts/build.sh image (ruby-dev): the toolchain plus ccache, for builds from a checkout
@@ -41,6 +41,7 @@ WORKDIR /opt/ruby
 COPY CMakeLists.txt ./
 COPY third_party third_party
 COPY src src
+COPY engines engines
 COPY tools tools
 RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
@@ -58,8 +59,9 @@ COPY harness /tmp/ruby_harness
 RUN python3 /tmp/ruby_harness/build_pyz.py /usr/local/share/ruby/ruby-harness.pyz && rm -rf /tmp/ruby_harness \
     && chmod +x /usr/local/bin/ruby-entrypoint \
     && ln -s ruby-entrypoint /usr/local/bin/ruby-harness && ln -s ruby-entrypoint /usr/local/bin/chat
-# model management (docs/models.md): ruby pull / list / add / remove / serve
-COPY scripts/ruby.py scripts/ruby_router.py models/manifest.json /usr/local/lib/ruby/
+# model management (docs/models.md): ruby pull / list / add / remove / serve; the tools (docs/utilities.md): ruby inspect ...
+COPY scripts/ruby.py scripts/ruby_router.py scripts/ruby_models_api.py models/manifest.json /usr/local/lib/ruby/
+COPY scripts/ruby_kit /usr/local/lib/ruby/ruby_kit
 RUN chmod +x /usr/local/lib/ruby/ruby.py && ln -s /usr/local/lib/ruby/ruby.py /usr/local/bin/ruby
 
 # reported by GET /v1/diag (bug reports): docker build --build-arg RUBY_VERSION=2.0.0 --build-arg RUBY_COMMIT=$(git rev-parse --short HEAD)

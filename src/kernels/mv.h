@@ -42,6 +42,8 @@ bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_
 // oa + z oz = A[ids[z]] . y_z, ob + z oz = B[ids[z]] . y_z. false (nothing run) otherwise or G9_IDS2=0.
 bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y, int64_t yz, float * oa, float * ob, int64_t oz,
                 hipStream_t s);
+// Qwen4 IQ4_XS gate + up + SwiGLU to q8_1. Input and output are in token and routed row order respectively.
+bool mv_iq4_gu(const DevMat & gate, const DevMat & up, const int * ids, int nt, const void * y, void * hq, hipStream_t s);
 // Only for a single-device Qwen4 gate/up pair. False leaves dispatch to mv_q8_ids2.
 bool mv_q6_static_pair(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y,
                        int64_t yz, float * oa, float * ob, int64_t oz, hipStream_t s);
@@ -84,6 +86,8 @@ bool mv_q8_glu_ok(const DevMat & up, const DevMat & gate);   // mv_q8_glu would 
 // multi-column use (MTP verify, chunked prefill): ROW layout wherever a ROW kernel exists and 4 rows a block for 2..4
 // columns (UD-IQ3_XXS MTP depth 1: 36.4 -> 44.6 tok/s). Call before loading weights. G9_MULTI=0 / G9_LAYOUT / G9_ROW_RNC override.
 void mv_set_multi(bool on);
+// Effective reduction width, including environment and tune-table overrides.
+int mv_q8_waves(const V4Layout & L, bool grouped);
 int mv_splits(const DevMat & W);   // a good ks for mv_q8 (1 unless the matrix has few row groups)
 
 // Tune table (ruby): launch choices per ggml type, or per matrix shape (TYPE/NxK), overriding the built-in rules.

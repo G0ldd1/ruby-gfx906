@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
+#include <map>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -19,8 +20,17 @@ struct TensorInfo {
     size_t      offset = 0;   // from the start of its file
     int         file = 0;     // split GGUFs: 0 the first file, k the (k + 1)-th
     size_t      nbytes = 0;
+    const uint8_t * own = nullptr;   // bytes that replace the file's (GGUFFile::replace)
     int64_t     nrows() const { return ne[1] * ne[2] * ne[3]; }
     size_t      row_bytes() const { return ggml_row_size(type, ne[0]); }
+};
+
+// a LoRA pair the model multiplies beside a matrix W[N][K]: y += s * B (A x) (adapter.h). fp16
+struct LowRank {
+    int64_t K = 0, N = 0, r = 0;
+    float s = 1;
+    std::vector<uint16_t> A, B;      // [r][K], [r][N] (B transposed)
+    size_t bytes() const { return (A.size() + B.size()) * 2; }
 };
 
 class GGUFFile {
@@ -62,7 +72,15 @@ public:
     const std::vector<TensorInfo> & tensors() const { return tensors_; }
     const TensorInfo * find(const std::string & name) const;
     const TensorInfo & at(const std::string & name) const;              // throws if missing
-    const uint8_t * data(const TensorInfo & t) const { return (t.file ? extra_[t.file - 1].map : map_) + t.offset; }
+    const uint8_t * data(const TensorInfo & t) const { return t.own ? t.own : (t.file ? extra_[t.file - 1].map : map_) + t.offset; }
+    // Release only full file-backed pages. A later split rank can still need the same tensor.
+    void discard_pages(const TensorInfo & t) const;
+    // other bytes, in another type if given, for one matrix or array of the same shape (LoRA adapters: adapter.h)
+    void replace(const std::string & name, ggml_type type, std::vector<uint8_t> && bytes);
+    bool replaced() const { return !own_.empty(); }
+    std::map<std::string, std::vector<LowRank>> low_rank;   // per matrix, in adapter order
+    bool stacked_adapters = false;   // runtime loaded through --lora/G9_LORA
+    const std::string & file_path(const TensorInfo & t) const { return t.file ? extra_[t.file - 1].path : path_; }
 
 private:
     std::string key_(const std::string & k) const;
@@ -76,6 +94,7 @@ private:
     int fd_ = -1;
     std::vector<TensorInfo> tensors_;
     struct Extra {   // a further file of a split model
+        std::string path;
         gguf_context * g = nullptr;
         ggml_context * meta = nullptr;
         const uint8_t * map = nullptr;
@@ -86,6 +105,7 @@ private:
     size_t extra_size_ = 0;
     void add_tensors(gguf_context * g, ggml_context * meta, size_t size, int file, const std::string & path);
     std::unordered_map<std::string, size_t> idx_;
+    std::unordered_map<std::string, std::vector<uint8_t>> own_;
     std::vector<std::string> missing_;
     int64_t n_missing_ = 0;
 };

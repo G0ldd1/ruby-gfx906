@@ -11,8 +11,9 @@ __global__ void __launch_bounds__(512) k_q4_gu_pair(const uint8_t * __restrict__
         size_t mat_bytes, size_t rg_bytes, const int * __restrict__ ids, int nz, const block_q8_1 * __restrict__ y,
         const uint8_t * __restrict__ Sg, const uint8_t * __restrict__ Su, size_t srg_bytes,
         block_q8_1 * __restrict__ hq, block_q8_1 * __restrict__ shq) {
-    static_assert(TG == GGML_TYPE_Q4_K || TG == GGML_TYPE_Q5_K, "one 256-value block per wave");
+    static_assert(TG == GGML_TYPE_Q4_K || TG == GGML_TYPE_Q5_K || TG == GGML_TYPE_IQ4_XS, "one 256-value block per wave");
     constexpr int NB = Q4_E / 32, W = Q4K<TG>::W;
+    constexpr bool need_sum = TG != GGML_TYPE_IQ4_XS;
     const int tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid / 64), lane = tid % 64;
     const int z = blockIdx.y, r = blockIdx.x;
     const bool shared = z >= nz;
@@ -32,7 +33,7 @@ __global__ void __launch_bounds__(512) k_q4_gu_pair(const uint8_t * __restrict__
     }
     const bool two = b >= 0;
     const int t0 = shared ? a : a / 8, t1 = shared ? b : b / 8;
-    __shared__ int yi[2][NB * 9], sum[2][NB];
+    __shared__ int yi[2][NB * 9], sum[2][need_sum ? NB : 1];
     __shared__ float rg[2][8][64], ru[2][8][64];
     const int * src = (const int *) y;
     for (int i = tid; i < NB * 9; i += 512) {
@@ -40,25 +41,27 @@ __global__ void __launch_bounds__(512) k_q4_gu_pair(const uint8_t * __restrict__
         if (two) yi[1][i] = src[t1 * NB * 9 + i];
     }
     __syncthreads();
-    if (!shared && tid < (two ? 2 : 1) * NB) {
-        const int j = tid / NB, i = tid % NB;
-        int s = 0;
+    if constexpr (need_sum) {
+        if (!shared && tid < (two ? 2 : 1) * NB) {
+            const int j = tid / NB, i = tid % NB;
+            int s = 0;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) s = __builtin_amdgcn_sdot4(0x01010101, yi[j][9 * i + 1 + k], s, false);
-        sum[j][i] = s;
+            for (int k = 0; k < 8; ++k) s = __builtin_amdgcn_sdot4(0x01010101, yi[j][9 * i + 1 + k], s, false);
+            sum[j][i] = s;
+        }
+        __syncthreads();
     }
-    __syncthreads();
     float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
     if (!shared) {
         const size_t off = (size_t) e * mat_bytes + (size_t) r * rg_bytes + (size_t) wave * W * 256;
         const int i = wave * 8;
         uint32_t w[W];
         v4_words<W>(Wg + off, lane, w);
-        g0 += q4k_blk<TG, W, 0>(w, yi[0] + 9 * i, sum[0] + i);
-        if (two) g1 += q4k_blk<TG, W, 0>(w, yi[1] + 9 * i, sum[1] + i);
+        kq_sbw<TG, W>(w, yi[0] + 9 * i, sum[0] + i, nullptr, g0);
+        if (two) kq_sbw<TG, W>(w, yi[1] + 9 * i, sum[1] + i, nullptr, g1);
         v4_words<W>(Wu + off, lane, w);
-        u0 += q4k_blk<TG, W, 0>(w, yi[0] + 9 * i, sum[0] + i);
-        if (two) u1 += q4k_blk<TG, W, 0>(w, yi[1] + 9 * i, sum[1] + i);
+        kq_sbw<TG, W>(w, yi[0] + 9 * i, sum[0] + i, nullptr, u0);
+        if (two) kq_sbw<TG, W>(w, yi[1] + 9 * i, sum[1] + i, nullptr, u1);
     } else {
         for (int sb = wave; sb < Q4_E / 64; sb += 8) {
             const size_t off = (size_t) r * srg_bytes + (size_t) sb * 17 * 256;
@@ -104,27 +107,30 @@ __global__ void __launch_bounds__(576) k_q4_down_tile(const uint8_t * __restrict
         const int * __restrict__ ids, const float * __restrict__ wts, const float * __restrict__ sg,
         const block_q8_1 * __restrict__ hq, const uint8_t * __restrict__ Sd, size_t srg_bytes,
         const block_q8_1 * __restrict__ shq, float * __restrict__ out) {
-    static_assert(TD == GGML_TYPE_Q5_K || TD == GGML_TYPE_Q6_K, "K-quant down");
+    static_assert(TD == GGML_TYPE_Q4_K || TD == GGML_TYPE_Q5_K || TD == GGML_TYPE_Q6_K || TD == GGML_TYPE_IQ4_XS, "K-quant / IQ4_XS down");
     constexpr int NB = 512 / 32, W = Q4K<TD>::W, G = Q4K<TD>::G;
+    constexpr bool need_sum = TD != GGML_TYPE_IQ4_XS;
     const int t = blockIdx.x, r = blockIdx.y;
     const int k = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64;
-    __shared__ int yi[9][NB * 9], sum[8][NB], halfsum[8][NB * 2];
+    __shared__ int yi[9][NB * 9], sum[8][need_sum ? NB : 1], halfsum[8][TD == GGML_TYPE_Q6_K ? NB * 2 : 1];
     __shared__ float dn[9][64];
     const int * src = (const int *) (k < 8 ? hq + (8 * t + k) * NB : shq + t * NB);
     const int e = k < 8 ? __builtin_amdgcn_readfirstlane(ids[8 * t + k]) : 0;
     for (int i = lane; i < NB * 9; i += 64) yi[k][i] = src[i];
     __syncthreads();
-    if (k < 8 && lane < NB) {
-        int lo = 0, hi = 0;
+    if constexpr (need_sum) {
+        if (k < 8 && lane < NB) {
+            int lo = 0, hi = 0;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            lo = __builtin_amdgcn_sdot4(0x01010101, yi[k][lane * 9 + 1 + i], lo, false);
-            hi = __builtin_amdgcn_sdot4(0x01010101, yi[k][lane * 9 + 5 + i], hi, false);
+            for (int i = 0; i < 4; ++i) {
+                lo = __builtin_amdgcn_sdot4(0x01010101, yi[k][lane * 9 + 1 + i], lo, false);
+                hi = __builtin_amdgcn_sdot4(0x01010101, yi[k][lane * 9 + 5 + i], hi, false);
+            }
+            if constexpr (TD == GGML_TYPE_Q6_K) { halfsum[k][2 * lane] = lo; halfsum[k][2 * lane + 1] = hi; }
+            else sum[k][lane] = lo + hi;
         }
-        if constexpr (TD == GGML_TYPE_Q6_K) { halfsum[k][2 * lane] = lo; halfsum[k][2 * lane + 1] = hi; }
-        else sum[k][lane] = lo + hi;
+        __syncthreads();
     }
-    __syncthreads();
     float a = 0.0f;
     if (k < 8) {
         const uint8_t * base = Wd + (size_t) e * mat_bytes + (size_t) r * rg_bytes;

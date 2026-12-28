@@ -1,8 +1,8 @@
 // g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME] [--no-think]
-//                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]
+//                 [--kv q8_0|tq4] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]
 //                 [--video-fps F] [--video-max-frames N] [--video-dir DIR]
 // Listens on 127.0.0.1 unless --host says otherwise; with an API key every route but /health needs "Authorization: Bearer KEY".
-// OpenAI-compatible HTTP server on ruby: GET /health, GET /metrics, GET /v1/models, POST /v1/chat/completions (streaming SSE and
+// OpenAI-compatible HTTP server on ruby: GET /health, GET /metrics, GET /v1/models, POST /v1/chat/completions, POST /v1/responses (streaming SSE and
 // not). Chat template, tool calls and the reasoning split come from llama.cpp common/chat (Jinja + its output parser
 // + its streaming diffs), so they behave as in llama-server. --slots N (default 1): up to N requests decode at once,
 // each in its own slot with its own KV cache of --ctx tokens (so N x the KV memory), batched in steps of at most
@@ -29,8 +29,11 @@
 #include <nlohmann/json.hpp>
 #include "chat.h"
 #include "g9-server-gauge.h"
+#include "g9-native-runtime.h"
+#include "responses-compact-codec.h"
 #include "common.h"
 #include "gguf_file.h"
+#include "adapter.h"
 #include "config.h"
 #include "qwen35.h"
 #include "inkling.h"
@@ -43,10 +46,27 @@
 #include "g9-stream.h"
 #include "g9-rag.h"   // --embed / --rerank (embeddings and reranking, off by default)
 #include "g9-api.h"
+#include "g9-api-routes.h"
+#include "response_state_http.h"
+#include "response_turn.h"
+#include "g9-responses-stream.h"
+#include "g9-responses-ws.h"
+#include "g9-tool-guard.h"   // strict schemas and checked tool batches
+#include "g9-prompt-cache.h"
+#include "g9-fim-vocab.h"
+#include "g9-gemini.h"
+#include "ruby-models-api.h"
 #include "json-schema-to-grammar.h"
 #include "fit.h"
 #include "mtp_head.h"
 #include "spec_ctl.h"
+#include "read_order.h"
+#include "../src/engine/engine.h"   // engines written for one file and card
+#include "../src/engine/probe.h"
+#include "../src/engine/check.h"
+#include "lookup_lines.h"
+#include "pipe_groups.h"
+#include "suffix_ctl.h"
 #include "dfl_ctl.h"
 #include "../src/models/qwen4-35b-a3b/dflash2.h"
 #include <hip/hip_runtime.h>
@@ -60,6 +80,7 @@
 #include <thread>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <functional>
 #include <memory>
@@ -84,10 +105,13 @@ struct ImgSpan {
     std::shared_ptr<const std::vector<float>> embd;
 };
 struct GenReq {
+    g9cache::Scope scope;
     SamplerParams sp;
     int max_tokens = 4096;
     int logprobs = -1;           // >= 0: record each generated token's log-probability and this many alternatives
     std::vector<std::string> stop;
+    g9fim::Controls fim;        // stop on FIM delimiters before detokenization
+    bool plain_completion = false;
     std::vector<ImgSpan> imgs;   // in order
     int enc_hits = 0;            // images taken from Vision's encoder cache (encoder reuse; decoder-prefix reuse is GenOut)
     std::vector<int32_t> keep;   // sorted: control tokens printed into the reply (the template's preserved tokens)
@@ -101,13 +125,7 @@ struct GenReq {
     int tool_prefix = 0;         // before a generation suffix the next turn can omit
     int sys_end = 0;             // --sys-checkpoint: prompt tokens of the system prompt and tools (0: none found)
     std::shared_ptr<std::atomic<bool>> gone;   // streaming: set once the client has left (KeepAlive)
-    // whose request it is (session_key(); empty: no session). Muse Glimmer with G9_GL_PREFIX_SHARE=session copies a prompt
-    // prefix from another slot only for the session that put it there (g9-share.h)
-    std::string session;
 };
-// The request's session key: the X-Ruby-Session header as it came (empty: none). The one place that reads it: a server
-// with per-session caches has its own notion of a session, and that is what belongs here.
-static std::string session_key(const httplib::Request & rq) { return rq.get_header_value("X-Ruby-Session"); }
 
 // RFC 4648 base64 (padding optional, whitespace skipped); throws on other characters
 std::string b64_decode(const std::string & s) {
@@ -134,6 +152,7 @@ struct GenOut {
     std::string text, finish = "stop";
     std::string stop_word;   // the request's stop string that ended the reply, if one did
     int n_prompt = 0, n_gen = 0, n_reused = 0, cycles = 0, accepted = 0;
+    struct Drafts { int cycles = 0, tokens = 0, kept = 0; } by[3];   // cycles / accepted by who drafted: MTP head, prompt lookup, DFlash2
     int img_rows = 0, img_rows_reused = 0, enc_hits = 0;   // image rows in the prompt / in the reused decoder prefix
     double t_prompt = 0, t_gen = 0;
 };
@@ -172,53 +191,24 @@ static TokLogprob token_logprob(const float * lg, int V, int32_t t, int n) {
     }
     return r;
 }
-// Claude Code's Read tool (and cat -n) number every line of a file it shows ("     1→import json", "     1\timport json"),
-// and a reply that writes the file out again (Write, Edit, a code block) leaves the numbers out: the long lookups
-// (LookupCtl) then never match more than one line of the prompt, and every line's end and start is a broken draft. The
-// numbered runs of the prompt (3 or more lines numbered n, n + 1, ...) without their numbers, tokenized on their own and
-// put end to end with -1 between them, are a second place for those lookups (G9_LOOKUP_STRIP, default on; 0: off). It only
-// picks drafts: the replies are the same.
+// The prompt's numbered lines (lookup_lines.h: Read, cat -n; also grep -n and diffs) without their numbers, tokenized on their
+// own and put end to end with -1 between them: a second place for the long lookups. G9_LOOKUP_STRIP: 2 all of them, 1 numbered
+// lines only, 0 off; default 2, with G9_LOOKUP_TRAIL=0 it is 1, as 2.2.2
+static int lookup_strip_level() {
+    static const int v = getenv("G9_LOOKUP_STRIP") ? atoi(getenv("G9_LOOKUP_STRIP")) : lookup_trail_on() ? 2 : 1;
+    return v;
+}
 static std::vector<int32_t> lookup_strip(const Text & tx, const std::vector<int32_t> & T) {
     std::vector<int32_t> alt;
-    static const bool on = !getenv("G9_LOOKUP_STRIP") || atoi(getenv("G9_LOOKUP_STRIP")) != 0;
-    if (!on || T.size() < 16) return alt;
+    if (lookup_strip_level() <= 0 || T.size() < 16) return alt;
     std::string s;
     s.reserve(T.size() * 4);
     for (int32_t t : T) if (t >= 0) s += tx.piece(t); else if (s.empty() || s.back() != '\n') s += '\n';   // an image's rows (negative ids) end a numbered run
-    static const char * arrow = "\xe2\x86\x92";   // U+2192
-    if (s.find(arrow) == std::string::npos && s.find('\t') == std::string::npos) return alt;
-    std::string seg;
-    int nl = 0;
-    long prev = -2;
-    auto flush = [&] {
-        if (nl >= 3) {
-            const std::vector<int32_t> v = tx.tokenize(seg, false, false);
-            if (!alt.empty()) alt.push_back(-1);
-            alt.insert(alt.end(), v.begin(), v.end());
-        }
-        seg.clear(); nl = 0; prev = -2;
-    };
-    for (size_t i = 0; i < s.size();) {
-        size_t e = s.find('\n', i);
-        if (e == std::string::npos) e = s.size();
-        size_t k = i, d;
-        while (k < e && s[k] == ' ') ++k;
-        for (d = k; d < e && s[d] >= '0' && s[d] <= '9'; ++d) {}
-        long num = -1;
-        size_t body = 0;
-        if (d > k && d - k <= 9) {
-            if (e - d >= 3 && s.compare(d, 3, arrow) == 0) body = d + 3;
-            else if (d < e && s[d] == '\t' && d - i >= 6) body = d + 1;   // cat -n: "%6d\t"
-            if (body) num = atol(s.c_str() + k);
-        }
-        if (num >= 0 && nl > 0 && num == prev + 1) { seg += '\n'; seg.append(s, body, e - body); ++nl; prev = num; }
-        else {
-            flush();
-            if (num >= 0) { seg.append(s, body, e - body); nl = 1; prev = num; }
-        }
-        i = e + 1;
+    for (const std::string & seg : lookup_lines(s, lookup_strip_level())) {
+        const std::vector<int32_t> v = tx.tokenize(seg, false, false);
+        if (!alt.empty()) alt.push_back(-1);
+        alt.insert(alt.end(), v.begin(), v.end());
     }
-    flush();
     return alt;
 }
 
@@ -226,7 +216,7 @@ static std::vector<int32_t> lookup_strip(const Text & tx, const std::vector<int3
 struct Job {
     std::unique_ptr<Sampler> resume_sampler;
     std::vector<int32_t> T;
-    std::vector<int32_t> alt;       // the prompt's numbered lines without their numbers (lookup_strip), for LookupCtl
+    LookupIndex alt;                // the prompt's numbered lines without their numbers (lookup_strip), for LookupCtl
     const std::chrono::steady_clock::time_point t_in = std::chrono::steady_clock::now();
     GenReq r;
     bool gone() const { return r.gone && r.gone->load(std::memory_order_relaxed); }
@@ -295,6 +285,14 @@ struct GenEngine {
     virtual int n_embd() const = 0;
     virtual bool kv_host() const { return false; }
     virtual json slots_json(int id_offset = 0) const { (void) id_offset; return json::array(); }
+    // Native runtime snapshot. Multi-slot engines append their atomic gauges.
+    virtual void native_slots(g9native::Slots & slots) const {
+        slots.add(native_active_.load(std::memory_order_relaxed));
+    }
+protected:
+    std::atomic<bool> native_active_{false};
+
+public:
     // run one request: on_text(text so far, final) as text arrives (in the calling thread); it returns false to cancel
     virtual GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) = 0;
 };
@@ -320,9 +318,24 @@ struct GenEngine {
 static int draft_vocab = 0;
 static bool spec_on = true;   // MtpSettings::spec: off when the depth is a head file's
 static float mtp_gap = 0;
+// G9_PNXT_A (default 2; 0: off; layer split, one reply writing): the overlapped verifies of Qwen35::spec_far. While the far card runs verify k,
+// the idle home card drafts on past k's drafts; when the first of those (the guess at the token after k) leads by
+// G9_PNXT_A_GAP, verify k + 1 (it and at least one more draft, further ones while the last leads by G9_PNXT_C_GAP) starts on the
+// far card at once. It only picks drafts: the replies are the same.
+static const bool px_ov = !getenv("G9_PNXT_A") || atoi(getenv("G9_PNXT_A")) == 2;
+static const double px_c_gap = getenv("G9_PNXT_C_GAP") ? atof(getenv("G9_PNXT_C_GAP")) : 2.0;
+static const double px_a_gap = getenv("G9_PNXT_A_GAP") ? atof(getenv("G9_PNXT_A_GAP")) : 2.0;
+// A launch pays when it hits often enough: the whole of verify k's drafts kept and the guess right. Its share of hits is followed
+// over the reply (running means, rate G9_PNXT_A_EMA, from 0.5; one for a last draft that leads by the draft gap, one for the rest),
+// also over the cycles that do not launch, whose guess is known all the same; no launch while it is under G9_PNXT_A_HIT (0: always).
+static const double px_a_need = getenv("G9_PNXT_A_HIT") ? atof(getenv("G9_PNXT_A_HIT")) : 0.25;
+static const double px_a_ema = getenv("G9_PNXT_A_EMA") ? atof(getenv("G9_PNXT_A_EMA")) : 0.1;
+struct PxAStat { long cycles = 0, nod = 0, err = 0, gated = 0, launch = 0, hit = 0, miss = 0, cold = 0, cold_hit = 0; };
+static PxAStat px_a_;
 // --dflash FILE (or G9_DFLASH), default off: a DFlash2 drafter GGUF for Qwen4-35B-A3B on one card (or --cards): up to 7 drafts
 // a pass beside the MTP head's; the verify is the same, so the text is too. Needs --mtp on.
 static std::string dflash_path;
+static std::vector<AdapterSpec> adapter_specs;
 // --edit-checkpoint (or G9_EDIT_CHECKPOINT=1), default off: a prompt's prefill also keeps a checkpoint 128 .. 255 tokens before
 // its end (CheckpointStore::prefill), so an edit to the last message re-prefills only the tail. It adds a prefill boundary,
 // which changes Qwen4's greedy output against an unsplit prefill; off, the prefill boundaries are the release's.
@@ -354,6 +367,11 @@ static bool ckpt_drop_past() { static const bool on = !getenv("G9_CKPT_DROP_PAST
 static bool ink_gone() { static const bool on = !getenv("G9_INK_GONE") || atoi(getenv("G9_INK_GONE")) != 0; return on; }
 struct ReadGone : std::runtime_error { ReadGone() : std::runtime_error("client gone") {} };
 static size_t vision_vram = 0;   // --mmproj: what the vision model will take of the card, loaded after the engine
+// G9_VISION_RESERVE_MB: what the reader gate subtracts above the projector file (default 512 MB).
+static size_t vision_reserve_extra() {
+    const char * e = getenv("G9_VISION_RESERVE_MB");
+    return e ? (size_t) std::max(0, atoi(e)) * ((size_t) 1 << 20) : ((size_t) 512 << 20);
+}
 static int chat_resume_min = 512;
 
 // Live per-slot telemetry for GET /slots (llama-server compatible, lock-free and per-Engine so --cards does not collide).
@@ -366,19 +384,28 @@ static std::atomic<int> g_live_seq_{0};
 // live prompt-read gauges for /metrics (ruby_prefill_*), a state a slot: g9-server-gauge.h
 static g9gauge::Prefill g_pf;
 
+// G9_SPEC_TRACE=FILE: for tuning the draft rules off the GPU. A request: "T" and its prompt, "A" and its lookup_strip tokens;
+// a cycle: "C n_past lookup_drafts bucket drafts draft_ms cycle_ms accepted", each head draft's lead, "|", the tokens emitted
+static FILE * spec_trace() {
+    static FILE * const f = getenv("G9_SPEC_TRACE") ? fopen(getenv("G9_SPEC_TRACE"), "a") : nullptr;
+    return f;
+}
+
 class Engine : public GenEngine {
 public:
     bool kv_host() const override { return m_->kv_host(); }
     void set_slot_base(int b) { pf_off_ = b; }   // --cards: the slot ids of this card's gauges start at b
-    Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax, int dev = 0, int replicas = 1)
+    Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, int kv_type, int n_slots, int bmax, int dev = 0, int replicas = 1)
         : mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev));   // the llama backend init leaves another card current when several are visible
         f_.open(path);
+        if (adapter_specs.empty()) adapter_from_env(f_);
+        else apply_adapter_stack(f_, adapter_specs);
         mc_ = load_config(f_);
         if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: only qwen35 so far");
         if (n_slots < 1) n_slots = 1;
-        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8; o.n_slots = n_slots; o.dflash_path = dflash_path;
+        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_type == 1; o.kv_type = kv_type; o.n_slots = n_slots; o.dflash_path = dflash_path;
         o.fit_draft_vocab = draft_vocab;
         o.replicas = replicas;
         o.fit_checkpoints = std::max(1, 4 / n_slots);
@@ -403,7 +430,7 @@ public:
             need(n_slots >= 3 && n_slots <= VerifyBatch::max_slots, "it needs 3 or 4 slots");
             need(bmax_ >= n_slots, "--batch-max is below the slot count");
             need(mtp_d_ >= 2, "it needs MTP at depth 2 or more");
-            need(kv_q8, "it needs --kv q8_0");
+            need(kv_type != 0, "it needs --kv q8_0 or --kv tq4");
             need(!m_->kv_host(), "host KV");
             need(!m_->has_dflash(), "the DFlash2 drafter");
             need(!m_->split() && !m_->tsplit() && !m_->rsplit(), "a split over cards");
@@ -415,6 +442,12 @@ public:
             if (budget_) fprintf(stderr, "g9-server: writer budget on (G9_MTP_BUDGET=1): 3 or 4 writers share %d verify rows, MTP depth %d otherwise\n",
                                  VerifyBatch::max_rows, mtp_d_);
             else fprintf(stderr, "g9-server: writer budget requested (G9_MTP_BUDGET=1) but off: %s\n", why.c_str());
+        }
+        if (const char * v = getenv("G9_PIPE_MTP"); !v || !*v || atoi(v) != 0) {   // on by default where it applies
+            const bool piped = !getenv("G9_SPLIT_PIPE") || atoi(getenv("G9_SPLIT_PIPE")) != 0;
+            pipe_mtp_ = sched_ && piped && mtp_d_ > 0 && n_slots >= 2 && m_->enable_pipe_verify();
+            if (pipe_mtp_ || (v && *v)) fprintf(stderr, pipe_mtp_ ? "g9-server: MTP with two groups in flight on (G9_PIPE_MTP): 2 to 8 writers\n"
+                                      : "g9-server: G9_PIPE_MTP=1 but off: it needs Qwen4 on a layer split, MTP, 2 or more slots, device KV and the slot scheduler\n");
         }
         const int nv = std::max(1, 4 / n_slots);   // checkpoints a slot kept in VRAM (~160 MB each); the rest go to host RAM
         for (int s = 0; s < n_slots; ++s) {        // each slot's state buffers keep their addresses, so a store per slot
@@ -453,7 +486,7 @@ public:
         split_fifo_ = share && m_->split() && (!getenv("G9_SPLIT_FIFO") || atoi(getenv("G9_SPLIT_FIFO")) != 0);
         // G9_READ_TRAIN=1 (default 0, opt-in; see loop): measured (issue 37) no gain; a reply beside 3 agents 79.9 tok/s instead of 86.6
         split_train_ = share && m_->split() && getenv("G9_READ_TRAIN") && atoi(getenv("G9_READ_TRAIN")) != 0;
-        m_->yield_fn = [this, share](bool in_chunk) { if (in_chunk) gone_mid(m_->slot()); else gone_edge(m_->slot(), *m_); if (share) breathe(in_chunk); };
+        m_->yield_fn = [this, share](bool in_chunk) { if (in_chunk) gone_mid(m_->slot()); else gone_edge(m_->slot(), *m_); if (share && (!m_->tsplit() || m_->rsplit())) breathe(in_chunk); };   // tensor split: only the client check; the other chats wait for the read, as in 2.2.2
         m_->yield_want = [this, share] { gone_mid(m_->slot()); return share && !decoding().empty(); };
         m_->chunk_done = [this] { mark_read(m_->slot(), m_->n_past()); g_pf.mark(pf_off_ + m_->slot(), m_->n_past()); };
         open_reader(o);
@@ -485,7 +518,7 @@ public:
                 G9_CK(hipMemcpyAsync(m.hcat(), m.hpend(), HW * 4, hipMemcpyDeviceToDevice, st));
                 G9_CK(hipMemcpyAsync(m.hcat() + HW, m.h_n(0), (size_t) (NM - 1) * HW * 4, hipMemcpyDeviceToDevice, st));
                 G9_CK(hipMemcpyAsync(m.hpend(), m.h_n(NM - 1), HW * 4, hipMemcpyDeviceToDevice, st));
-                m.mtp(m.hcat(), &w[a], NM, a, false);
+                m.mtp_fill(m.hcat(), &w[a], NM, a);
             }
         }
         S_[0].ck->save(std::vector<int32_t>(w.begin(), w.begin() + 2 * NM), st);   // start(): the checkpoint
@@ -544,12 +577,11 @@ public:
         auto j = std::make_shared<Job>();
         j->T = T; j->r = r;
         static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
-        static const bool lk_strip_on = !getenv("G9_LOOKUP_STRIP") || atoi(getenv("G9_LOOKUP_STRIP")) != 0;
-        if (mtp_d_ > 0 && lk_on && lk_strip_on && (mc_.qwen.qwen4 || !mc_.qwen.moe)) {   // in this thread, before the queue: the engine never waits for it
+        if (mtp_d_ > 0 && lk_on && lookup_strip_level() > 0 && (mc_.qwen.qwen4 || !mc_.qwen.moe)) {   // in this thread, before the queue: the engine never waits for it
             const auto ta = clk::now();
-            j->alt = lookup_strip(*tx, T);
+            if (lookup_trail_on()) j->alt.extend(lookup_strip(*tx, T)); else j->alt.tok = lookup_strip(*tx, T);   // off: no index
             if (getenv("G9_LOOKUP_LOG"))
-                fprintf(stderr, "g9-server: lookup: %zu tokens of numbered lines without their numbers (%.1f ms)\n", j->alt.size(),
+                fprintf(stderr, "g9-server: lookup: %zu tokens of numbered lines without their numbers (%.1f ms)\n", j->alt.tok.size(),
                         std::chrono::duration<double, std::milli>(clk::now() - ta).count());
         }
         { std::lock_guard<std::mutex> lk(qm_); q_.push_back(j); }
@@ -572,15 +604,19 @@ public:
 
 private:
     bool budget_ = false;
+    bool pipe_mtp_ = false;                       // G9_PIPE_MTP: two groups in flight with drafts (layer split)
     struct Slot {
+        g9cache::Scope scope;
         std::vector<int32_t> cur;                 // the tokens the slot's state holds (its n_past)
         std::unique_ptr<CheckpointStore> ck;
         std::shared_ptr<Job> job;                 // the request it runs, or none
         uint64_t used = 0;                        // last use (least recently used goes first)
+        bool aside = false;                       // it holds a completion (/v1/completions), not a chat
         // the request's decoding state
         int mode = 0;                             // 0 plain sampling, 1 greedy MTP, 2 sampled MTP
         bool ready = false, reading = false;      // prompt read: decoding; its prefill is running
         size_t need = 0; int skips = 0;           // tokens left to read (estimate); times another prefill went first
+        size_t over = 0;                          // tokens read ahead of this prompt since its reading began (read_order.h)
         bool dirty = false;                       // a read did not finish: the state is past cur, so the next read rewinds
         size_t kept = 0;                          // G9_READ_KEEP: the prefix a read stopped by its client kept (a checkpoint), 0: none
         bool bl_ok = false;                       // ph / pt complete: MTP can go on
@@ -592,11 +628,18 @@ private:
         int32_t y = -1;                           // the last token emitted, not yet fed
         const float * ph = nullptr;               // MTP: the hidden state the next draft starts from
         std::vector<int32_t> pt;                  // MTP: tokens since ph (pair i: row i of ph, pt[i]); the last is y
-        DraftSwitch sw; bool in_sw = false;       // which drafter, per cycle
+        DraftSwitch sw; bool in_sw = false, dfl_now = false;   // which drafter, per cycle; settle: the drafts are DFlash2's
         DflCtl dc;                                // DFlash2: drafts to verify
         bool keep_pairs = false;                  // settle: append the cycle's pairs to hb
+        std::vector<int32_t> px;                  // G9_PNXT_A=2: the next verify's tokens, its far half under way
+        bool px_sure = false;                     // S.px's last draft leads by the draft gap
+        double px_r[2] = {0.5, 0.5};              // share of right guesses in this reply (last draft unsure, sure)
+        int32_t px_g = -1; int px_k = 0;          // this cycle's guess (-1: none past the gap) and its px_r
         bool lk_run = false;                      // the last cycle took a long lookup's drafts, all of them
         SpecCtl ctl;                              // MTP: depth and lookup drafts (spec_ctl.h)
+        LookupIndex ix;                           // cur's tokens, for the long lookups
+        LookupTrail trail;                        // Qwen4: the copy this reply is making
+        mutable SuffixIndex sfx, alt_sfx;         // O(1) incremental suffix indices over cur and job->alt (suffix_ctl.h)
         CopyCtl::Reply copy;                      // dense models: this reply's copied stretches
         std::unique_ptr<Sampler> smp;
         int max_new = 0;
@@ -615,7 +658,7 @@ private:
         GenOut & out = j.out;
         if (S.done) return false;
         if (j.cancel || j.gone()) { j.cancel = true; out.finish = "cancelled"; S.done = true; return false; }
-        if (tx->is_eog(t)) { out.finish = "stop"; S.done = true; return false; }
+        if (tx->is_eog(t) || j.r.fim.stops(t)) { out.finish = "stop"; S.done = true; return false; }
         if (row && j.r.logprobs >= 0) {   // only when the request asks: the row to the host, then its log-softmax
             std::vector<float> lg(m_->n_vocab());
             m_->row_to_host(row, lg.data());
@@ -678,6 +721,11 @@ private:
         j.out.t_gen = j.t_gen0 + std::chrono::duration<double>(clk::now() - S.t1).count();
         const GenOut & o = j.out;
         const double wait = std::max(0.0, std::chrono::duration<double>(S.t1 - j.t_in).count() - o.t_prompt - j.t_gen0);
+        if (px_ov && px_a_.cycles) fprintf(stderr, "g9-server: px-a: slot %d cycles %ld nod %ld err %ld gated %ld launch %ld hit %ld miss %ld f %.3f r %.3f gap %.1f cold %ld cold_hit %ld need %.2f (totals since start)\n",
+                             s, px_a_.cycles, px_a_.nod, px_a_.err, px_a_.gated, px_a_.launch, px_a_.hit, px_a_.miss,
+                             px_a_.cycles ? (double) px_a_.launch / (double) px_a_.cycles : 0.0,
+                             px_a_.launch ? (double) px_a_.hit / (double) px_a_.launch : 0.0, px_a_gap,
+                             px_a_.cold, px_a_.cold_hit, px_a_need);
         fprintf(stderr, "g9-server: slot %d: waited %.2f s, read %.2f s, wrote %.2f s: prompt %d (%d reused), %d generated (%s), %.1f tok/s, %s%s",
                 s, wait, o.t_prompt, o.t_gen, o.n_prompt, o.n_reused, o.n_gen, o.finish.c_str(), o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0,
                 S.mode == 0 ? "plain" : S.mode == 1 ? "greedy" : "sampled", S.mode && !o.cycles ? " (MTP off: shared)" : "");
@@ -688,7 +736,7 @@ private:
         pf_steps_ = pf_cols_ = 0; pf_dec_ = pf_pick_ = pf_emit_ = 0;
         publish(j, "", true);
         if (s >= 0 && s < (int) S_.size()) {
-            live_[s].n_prompt_cache.store((int) S.cur.size(), std::memory_order_relaxed);
+            live_[s].n_prompt_cache.store(S.scope ? 0 : (int) S.cur.size(), std::memory_order_relaxed);
             live_[s].processing.store(false, std::memory_order_release);
         }
         S.job.reset();
@@ -710,21 +758,35 @@ private:
         const int n = allowed_row(S, row, ki, kv);
         return n ? S.smp->sample_topk(ki.data(), kv.data(), n) : t;
     }
+    // G9_PEN_MTP (default 1): requests with penalties take MTP drafts, checked by the sampler's own draws (mode 2), and
+    // read the top logits of a row when they are enough (Sampler::sample_top). 0: plain decode on full rows, as before
+    static bool pen_mtp() { static const bool on = !getenv("G9_PEN_MTP") || strcmp(getenv("G9_PEN_MTP"), "0") != 0; return on; }
+    // what the sampler reads of rows L[0 .. rows) before it draws: each row's top K (0: the whole row), and the logits its
+    // penalties can raise (xi: the window's tokens and the drafts d before the last row)
+    struct Top { int K = 0; std::vector<int32_t> ki, xi; std::vector<float> kv; const float * xv = nullptr; };
+    Top top_rows(Slot & S, const float * L, int rows, const int32_t * d) {
+        Top t;
+        const int V = m_->n_vocab(), K = pen_mtp() ? S.smp->topk_try(rows) : S.smp->topk_needed();
+        if (!K || !S.smp->pen_ids(d, rows - 1, Qwen35::GATHER, t.xi)) return t;
+        t.ki.resize((size_t) rows * K); t.kv.resize((size_t) rows * K);   // before the gather, which reads its ids later
+        if (!t.xi.empty() && !(t.xv = m_->gather_rows(L, V, rows, t.xi.data(), (int) t.xi.size()))) return t;
+        m_->topk_rows(L, V, rows, K, t.ki.data(), t.kv.data());
+        t.K = K;
+        return t;
+    }
+    int32_t draw(Slot & S, const Top & t, int r, const float * row) {   // the sampler's token for row r
+        const size_t K = t.K, n = t.xi.size();
+        int32_t tok;
+        if (K && S.smp->sample_top(&t.ki[r * K], &t.kv[r * K], t.K, t.xi.data(), t.xv + r * n, (int) n, tok)) return tok;
+        std::vector<float> lg(m_->n_vocab());
+        m_->row_to_host(row, lg.data());
+        return S.smp->sample(lg.data());
+    }
     // the next token from logits row `row` (device) for a slot decoding plainly
     int32_t pick(Slot & S, const float * row) {
         Qwen35 & m = *m_;
         if (S.mode == 1) { int32_t y; float v; m.topk_rows(row, 0, 1, 1, &y, &v); y = constrain(S, y, row); S.smp->accept(y); return y; }   // greedy, as the MTP verify
-        const int K = S.smp->topk_needed();
-        int32_t t;
-        if (K) {
-            std::vector<int32_t> ki(K); std::vector<float> kv(K);
-            m.topk_rows(row, 0, 1, K, ki.data(), kv.data());
-            t = S.smp->sample_topk(ki.data(), kv.data(), K);
-        } else {
-            std::vector<float> lg(m.n_vocab());
-            m.row_to_host(row, lg.data());
-            t = S.smp->sample(lg.data());
-        }
+        int32_t t = draw(S, top_rows(S, row, 1, nullptr), 0, row);
         t = constrain(S, t, row);
         S.smp->accept(t);
         return t;
@@ -762,8 +824,8 @@ private:
         if (own_m) stash();
         // ---- prefix reuse
         size_t L = 0;
-        while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
-        if (sched_ && S.bl_ok && !S.pt.empty() && m.n_past() == (int) S.cur.size() && ((L == S.cur.size() && L < (size_t) N) || arch_)) {
+        if (S.scope == j.r.scope) while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;   // else another session's state
+        if (sched_ && S.bl_ok && !S.pt.empty() && m.n_past() == (int) S.cur.size() && ((L == S.cur.size() && L < (size_t) N) || (arch_ && !S.scope))) {
             feed_pairs(s, 1, &m);   // the MTP head catches up with the reply; the h of the last token fed waits in hpend
             G9_CK(hipMemcpyAsync(m.hpend(), S.ph, (size_t) m.h_width() * 4, hipMemcpyDeviceToDevice, st));
             S.mtp_n = S.cur.size();
@@ -771,8 +833,9 @@ private:
         S.bl_ok = false; S.in_model = false; S.pt.clear();
         // chat resume: the request leaves the slot's conversation, whose rows past L are about to be rewritten
         std::unique_lock<std::mutex> al(arch_mu_, std::defer_lock);   // the reader and the decoding side share the archive
-        if (arch_) al.lock();
-        if (arch_ && L < S.cur.size()) archive(s, S, L, m);
+        if (arch_ && (!S.scope || !j.r.scope)) al.lock();
+        if (arch_ && !S.scope && L < S.cur.size()) archive(s, S, L, m);
+        g9cache::assign(S, j.r.scope);   // another session's: all of it goes. A request that left before this changed nothing
         // restore a checkpoint when the state went past the shared prefix, covers all of T, is stale after an error, or
         // (MTP) the slot decoded plainly past mtp_n: its MTP KV has no rows for those tokens, so prefill them again
         const bool mtp_stale = mtp_d_ > 0 && L > S.mtp_n;
@@ -783,7 +846,7 @@ private:
         if (rewind) pre.assign(T.begin(), T.begin() + std::min<size_t>(mtp_stale ? std::min(L, S.mtp_n) : L, N - 1));
         // chat resume: a kept conversation that covers more of T than this slot can give
         bool resumed = false;
-        if (arch_ && j.r.imgs.empty()) {
+        if (arch_ && !S.scope && j.r.imgs.empty()) {
             ConvArchive::Ref ref;
             const size_t ak = arch_->find(T, (size_t) N - 1, ref);
             std::vector<StateRegion> rows;
@@ -817,7 +880,7 @@ private:
             L = rr;
         }
         out.n_reused = j.gen0 ? j.n_reused0 : (int) L;
-        if (ckpt_drop_past()) S.ck->drop_after(L);   // after archive() took what chat resume keeps of them
+        if (S.scope || ckpt_drop_past()) S.ck->drop_after(L);   // after archive() took what chat resume keeps of them
         S.dirty = true;   // until the prompt is read
         auto & ls = live_[s];
         ls.id_task.store(g_live_seq_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -841,8 +904,8 @@ private:
             }
             while (a < e) {
                 // Unlike GEMM prefill, this loop does not call the chunk-boundary yield hook.
-                // Both row-split ranks have finished the preceding forward, commit and MTP calls.
-                if (m.rsplit()) gone_edge(s, m);
+                // Both cards have finished the preceding forward, commit and MTP calls.
+                if (m.rsplit() || (m.tsplit() && Qwen35::ts_cancel())) gone_edge(s, m);
                 const int n = std::min(NM, e - a);
                 m.forward_n(&T[a], n);
                 m.commit(n);
@@ -851,7 +914,7 @@ private:
                     G9_CK(hipMemcpyAsync(m.hcat(), m.hpend(), HW * 4, hipMemcpyDeviceToDevice, st));
                     if (n > 1) G9_CK(hipMemcpyAsync(m.hcat() + HW, m.h_n(0), (size_t) (n - 1) * HW * 4, hipMemcpyDeviceToDevice, st));
                     G9_CK(hipMemcpyAsync(m.hpend(), m.h_n(n - 1), HW * 4, hipMemcpyDeviceToDevice, st));
-                    m.mtp(m.hcat(), &T[a], n, a, false);
+                    m.mtp_fill(m.hcat(), &T[a], n, a);
                 }
                 nl = n; a += n;
                 mark_pf(a);
@@ -871,8 +934,27 @@ private:
             }
             if (a < e) feed_text(a, e);
         };
-        const int sys_cut = j.r.imgs.empty() ? (j.r.sys_end ? j.r.sys_end : j.r.tool_prefix) : 0;
-        if (edit_checkpoint || sys_cut > (int) L)
+        // the tool prompt's own checkpoint (tool_prefix): taken while the range is read in its usual chunks, so the reply keeps every
+        // bit. A range short enough for decode steps is simply cut there, which changes nothing either.
+        const int tool_cut = j.r.imgs.empty() && !j.r.sys_end && !edit_checkpoint && j.r.tool_prefix > (int) L && j.r.tool_prefix < N - 1 ? j.r.tool_prefix : 0;
+        const bool tool_short = tool_cut && N - 1 - (int) L < m.prefill_min();
+        const int sys_cut = !j.r.imgs.empty() ? 0 : j.r.sys_end ? j.r.sys_end : tool_short ? tool_cut : 0;
+        if (tool_cut && !tool_short && m.can_capture()) {
+            S.ck->drop_after(L);
+            bool host = false;
+            void * room = S.ck->reserve({T.begin(), T.begin() + tool_cut}, st, host);
+            struct Cap {   // a read that stops half-way leaves no checkpoint of a state that was never written
+                Qwen35 & m; CheckpointStore & ck; size_t from; bool on, ok = false;
+                ~Cap() { if (on && !(m.capture_end() && ok)) ck.drop_after(from); }
+            } cap{m, *S.ck, L, room != nullptr};
+            if (room) m.capture_state(tool_cut, room, host);
+            feed((int) L, N - 1);
+            cap.ok = true;
+        }
+        if (tool_cut && !tool_short && m.can_capture()) {
+            m.prepare_checkpoint();
+            S.ck->save(std::vector<int32_t>(T.begin(), T.end() - 1), st);
+        } else if (edit_checkpoint || sys_cut > (int) L)
             S.ck->prefill(T, (int) L, st, feed, [&] { m.prepare_checkpoint(); }, {}, sys_cut, edit_checkpoint);
         else if ((int) L < N - 1) {
             feed((int) L, N - 1);
@@ -881,6 +963,9 @@ private:
         }
         feed(N - 1, N);
         S.cur = T;
+        // A new request may replace an interior span while retaining all three sampled tokens.
+        if (S.sfx.indexed) S.sfx.reset();
+        if (S.alt_sfx.indexed) S.alt_sfx.reset();
         S.mtp_n = mtp_d_ > 0 ? T.size() : 0;
         S.dirty = false;
         const float * row = m.logits_n(nl - 1);
@@ -897,8 +982,9 @@ private:
         const std::vector<int32_t> & T = j.T;
         Qwen35 & m = *m_;
         m.use_slot(s);
-        // penalties: plain sampling (the MTP paths pick from the logits without the sampler chain)
-        S.mode = j.r.sp.penalties() ? 0 : mtp_d_ > 0 && j.r.sp.temp <= 0.f ? 1 : mtp_d_ > 0 && !getenv("G9_NO_SMTP") ? 2 : 0;
+        // mode 1 takes the largest logit without the sampler, so a greedy request with penalties goes through mode 2
+        const bool pen = j.r.sp.penalties();
+        S.mode = mtp_d_ <= 0 || (pen && !pen_mtp()) ? 0 : j.r.sp.temp <= 0.f && !pen ? 1 : !getenv("G9_NO_SMTP") ? 2 : 0;
         if (j.resume_sampler) S.smp = std::move(j.resume_sampler);
         else {
             S.smp = std::make_unique<Sampler>(j.r.sp, m.n_vocab());
@@ -906,7 +992,11 @@ private:
         }
         S.bl_ok = mtp_d_ > 0;
         S.ctl = SpecCtl();
+        S.px.clear();
+        S.px_r[0] = S.px_r[1] = 0.5; S.px_g = -1;
         S.copy = CopyCtl::Reply();
+        S.trail = LookupTrail();
+        if (S.bl_ok && lookup_trail_on()) S.ix.sync(S.cur);
         S.lk_run = false;
         if (getenv("G9_DFLASH_LOG") && S.sw.n[0] + S.sw.n[1])   // the slot's last reply
             fprintf(stderr, "g9-server: drafts: mtp %ld cycles %.0f tok/s, dflash2 %ld cycles %.0f tok/s, %ld switches\n", S.sw.n[0], 1e3 * S.sw.rate(0), S.sw.n[1], 1e3 * S.sw.rate(1), S.sw.n_sw);
@@ -916,6 +1006,11 @@ private:
                     lkc_.arm[b][0].n, 1e3 * lkc_.arm[b][0].rate(), lkc_.arm[b][1].n, 1e3 * lkc_.arm[b][1].rate());
         S.ctl.init(mtp_d_, m.cfg().qwen4 && spec_on, draft_vocab);
         S.ctl.toks(T.begin(), T.end());
+        if (FILE * f = spec_trace()) {
+            fprintf(f, "T"); for (int32_t t : T) fprintf(f, " %d", t);
+            fprintf(f, "\nA"); for (int32_t t : j.alt.tok) fprintf(f, " %d", t);
+            fputc('\n', f);
+        }
         S.ph = m.hpend();
         const int32_t y = pick(S, row);
         S.pt.assign(1, y);
@@ -950,20 +1045,153 @@ private:
                 std::chrono::duration<double, std::milli>(clk::now() - ta).count(), arch_->entries(), arch_->bytes_used() / 1048576.0);
     }
 
-    // the long lookup (LookupCtl) of slot S's tokens then y (nh of them): the match in those tokens, or the one in the
-    // request's numbered lines without their numbers (Job::alt, lookup_strip) when that is longer
-    int lk_find(const Slot & S, int nh, int32_t * out, int nmax, int & c) const {
+    // the long lookup of slot S's tokens then y (nh of them), in those tokens or in the request's numbered lines without
+    // their numbers (Job::alt, lookup_strip): Qwen4's follows its copies (LookupTrail), a dense model's takes the longest match
+    int lk_find(Slot & S, int nh, int32_t * out, int nmax, int & c, SuffixIndex::Match * meta = nullptr) const {
         auto h = [&](int i) { return i < nh - 1 ? S.cur[i] : S.y; };
-        const int len = LookupCtl::find(h, nh, out, nmax, c);
-        const std::vector<int32_t> & a = S.job->alt;
-        if (a.empty() || len >= LookupCtl::CAP) return len;
-        int32_t o2[Qwen35::NMAX];
-        int c2 = 0;
-        const int l2 = LookupCtl::find_in(a, h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), c2);
-        if (l2 <= len) return len;
-        std::copy(o2, o2 + c2, out);
-        c = c2;
-        return l2;
+        static const bool use_sfx = getenv("G9_SUFFIX") && !strcmp(getenv("G9_SUFFIX"), "1");
+        if (!use_sfx) {
+            if (!lookup_trail_on()) {   // 2.2.2's: a scan, and nothing kept of a copy that broke
+                const int len = LookupCtl::find(h, nh, out, nmax, c);
+                const std::vector<int32_t> & a = S.job->alt.tok;
+                if (a.empty() || len >= LookupCtl::CAP) return len;
+                int32_t o2[Qwen35::NMAX];
+                int c2 = 0;
+                const int l2 = LookupCtl::find_in(a, h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), c2);
+                if (l2 <= len) return len;
+                std::copy(o2, o2 + c2, out);
+                c = c2;
+                return l2;
+            }
+            S.ix.extend(S.cur);
+            if (m_->cfg().qwen4) return S.trail.offer(S.ix, S.job->alt, h, nh, out, nmax, c);
+            int at = -1;
+            const int len = LookupCtl::find_ix(S.ix, true, h, nh, out, nmax, c, at);
+            if (S.job->alt.tok.empty() || len >= LookupCtl::CAP) return len;
+            int32_t o2[Qwen35::NMAX];
+            int c2 = 0;
+            const int l2 = LookupCtl::find_ix(S.job->alt, false, h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), c2, at);
+            if (l2 <= len) return len;
+            std::copy(o2, o2 + c2, out);
+            c = c2;
+            return l2;
+        }
+        static const int smin = getenv("G9_SUFFIX_MIN") ? std::max(3, atoi(getenv("G9_SUFFIX_MIN"))) : 4;
+        const bool img_stop = lookup_img_stop();
+        S.sfx.sync(S.cur.data(), S.cur.size());
+        SuffixIndex::Match m = S.sfx.find(S.cur.data(), S.cur.size(), h, nh, out, nmax, smin, img_stop, true);
+        const std::vector<int32_t> & a = S.job->alt.tok;
+        if (!a.empty() && m.len < SuffixIndex::CAP) {
+            S.alt_sfx.sync(a.data(), a.size());
+            int32_t o2[Qwen35::NMAX];
+            SuffixIndex::Match m2 = S.alt_sfx.find(a.data(), a.size(), h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), smin, img_stop, false);
+            if (m2.len > m.len || (m2.len == m.len && m2.top_votes > m.top_votes)) {
+                std::copy(o2, o2 + m2.c, out);
+                m = m2;
+            }
+        }
+        if (m.len > 0 && m.len < LookupCtl::MIN) {
+            if (m.hits < 2 || m.top_votes * 4 < m.hits * 3) m = {};
+            else m.c = std::min(m.c, m.len);
+        }
+        c = m.c;
+        if (meta) *meta = m;
+        return m.len;
+    }
+    // G9_PEN_DRAFT (default 1): with penalties, a draft is the better of the head's two best tokens once penalised by the reply
+    // and the cycle's drafts before it. It only picks drafts: the reply is the same. 0: the head's best token
+    static bool pen_drafts(const Slot & S) {
+        if (!pen_mtp() || S.mode != 2 || !S.job->r.sp.penalties() || !S.job->r.sp.pen_last_n) return false;
+        static const bool on = !getenv("G9_PEN_DRAFT") || strcmp(getenv("G9_PEN_DRAFT"), "0") != 0;
+        return on;
+    }
+    // the candidates: the head's two best, and the tokens a penalty can raise
+    bool pen_draft(const Slot & S, const float * lg, std::vector<int32_t> & d, int k, float gap) {
+        const auto & p = S.job->r.sp;
+        const int nv = m_->mtp_nlog();
+        std::vector<int32_t> id;
+        bool bound = S.smp->pen_ids(d.data(), k, Qwen35::GATHER, id);   // every token that can go up is here
+        id.erase(std::remove_if(id.begin(), id.end(), [&](int32_t t) { return m_->mtp_index(t) < 0; }), id.end());
+        std::vector<int32_t> at;   // their places in the row
+        for (int32_t t : id) at.push_back(m_->mtp_index(t));
+        const float * xv = id.empty() ? nullptr : m_->gather_rows(lg, 0, 1, at.data(), (int) at.size());
+        int32_t t2[2]; float v2[2];
+        m_->topk_rows(lg, 0, 1, nv == 1 ? 1 : 2, t2, v2, nv);
+        d[k] = t2[0];
+        if (nv == 1 || !std::isfinite(v2[0]) || !std::isfinite(v2[1])) return gap <= 0;
+        if (!id.empty() && !xv) bound = false;
+        std::vector<float> v;
+        if (xv) v.assign(xv, xv + id.size()); else id.clear();
+        for (int i = 0; i < 2; ++i) if (std::find(id.begin(), id.end(), t2[i]) == id.end()) { id.push_back(t2[i]); v.push_back(v2[i]); }
+        float best = -INFINITY, runner = v2[1];   // no token left out is above the head's second
+        for (size_t i = 0; i < id.size(); ++i) {
+            const int n = S.smp->pen_count(id[i]) + (int) std::count(d.begin(), d.begin() + k, id[i]);
+            float x = v[i];
+            if (n) x = (x <= 0 ? x * p.rep_pen : x / p.rep_pen) - (float(n) * p.freq_pen + p.pres_pen);
+            if (x > best || (x == best && id[i] < d[k])) { runner = std::max(runner, best); best = x; d[k] = id[i]; }
+            else runner = std::max(runner, x);
+        }
+        return gap <= 0 || (bound && best - runner >= gap);
+    }
+    // G9_PNXT_A=2: the head has read up to d[D - 2]; drafts past d[D - 1] into S.px, the tokens of the next verify (none: no launch)
+    // sure: d[D - 1] leads by the draft gap
+    void px_chain(Slot & S, const std::vector<int32_t> & d, int D, bool sure) {
+        Qwen35 & m = *m_;
+        S.px.clear();
+        S.px_g = -1;
+        ++px_a_.cycles;
+        float mg = 0;
+        auto step = [&](int32_t t, int k) {
+            const float * lx = m.mtp(m.mtp_h(), &t, 1, m.n_past() + D + k, true);
+            int32_t t2[2]; float v2[2];
+            m.topk_rows(lx, 0, 1, 2, t2, v2, m.mtp_nlog());
+            mg = v2[0] - v2[1];
+            return t2[0];
+        };
+        const int32_t g = step(d[D - 1], 0);
+        if (mg < px_a_gap) { ++px_a_.gated; return; }
+        S.px_g = g; S.px_k = sure;
+        if (S.px_r[S.px_k] < px_a_need) { ++px_a_.cold; return; }
+        static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
+        if (lk_on) {   // a long lookup would have drafts of its own there: leave that cycle to it
+            const size_t n0 = S.cur.size();
+            const int32_t y0 = S.y;
+            S.cur.push_back(y0); S.cur.insert(S.cur.end(), d.begin(), d.begin() + D); S.y = g;
+            int32_t o[Qwen35::NMAX]; int c = 0;
+            const int len = lk_find(S, (int) S.cur.size() + 1, o, Qwen35::NMAX - 1, c);
+            S.cur.resize(n0); S.y = y0;
+            if (len > 0 && c > 0) { ++px_a_.nod; return; }
+        }
+        S.px.push_back(g);
+        const int lim = std::max(1, std::min(mtp_d_, S.ctl.mtp_depth()));
+        for (int k = 1; k <= lim; ++k) {
+            S.px.push_back(step(S.px.back(), k));
+            if (mg < px_c_gap) break;
+        }
+        S.px_sure = mg >= mtp_gap;
+        ++px_a_.launch;
+    }
+    bool px_can(const Slot & S, int D) {
+        Qwen35 & m = *m_;
+        return px_ov && S.ctl.ngk == 0 && !S.keep_pairs && m.n_past() + D + mtp_d_ + 4 < n_ctx_ && m.px_start();
+    }
+    // verify y, d[0 .. D), start the far half of the one after it (S.px) and settle
+    void px_verify(int s, const std::vector<int32_t> & in, const std::vector<int32_t> & d, int D, int32_t md0, int ng) {
+        Slot & S = S_[s];
+        Qwen35 & m = *m_;
+        m.forward_n(in.data(), D + 1);
+        if (!S.px.empty()) m.spec_far(S.px.data(), (int) S.px.size());
+        const long acc0 = S.job->out.accepted;
+        settle(s, d, D, md0, ng, -1);
+        if (S.px_g >= 0 && !S.done) {
+            const bool ok = S.job->out.accepted - acc0 == D && S.y == S.px_g;
+            S.px_r[S.px_k] += px_a_ema * ((ok ? 1.0 : 0.0) - S.px_r[S.px_k]);
+            if (S.px.empty() && ok) ++px_a_.cold_hit;
+        }
+        S.px_g = -1;
+        if (S.px.empty()) return;
+        if (!S.done && m.far_ready(S.px.data(), (int) S.px.size())) ++px_a_.hit;
+        else { ++px_a_.miss; S.px.clear(); }
     }
     // one MTP cycle for slot s (greedy: mode 1, sampled: mode 2), the only active slot
     void mtp_cycle(int s) {
@@ -987,19 +1215,24 @@ private:
         std::vector<int32_t> d(NM), in(NM), ys(NM), nd(NM);
         std::vector<float> vs(NM);
         // a lookup run (G9_LOOKUP_RUN, default on; Qwen4): after a cycle that took a long lookup's NMAX - 1 drafts and kept
-        // all of them, a match with NMAX - 1 tokens to offer is checked without the MTP head (whose draft 0 only confirms the
-        // match): the pairs wait in the slot's rows (hb, as DFlash2 cycles keep them) and the head reads them in one pass
-        // when the run ends (feed_pairs: past 32 pairs on the prefill's GEMMs). Not near the host KV's next copy, or with
-        // hb nearly full. It only picks drafts: the replies are the same.
+        // all of them — or immediately on a high-confidence >=10-token suffix match when G9_SUFFIX_SKIP_MTP=1 — check
+        // the copied drafts directly without running the MTP head; pairs wait in hb and feed_pairs catches the head up.
         static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
         static const bool lk_run_on = !getenv("G9_LOOKUP_RUN") || atoi(getenv("G9_LOOKUP_RUN")) != 0;
-        if (lk_run_on && lk_on && S.lk_run && m.cfg().qwen4 && S.ctl.ngk == 0 &&
-            S.pt.size() + NM + 1 <= (size_t) HBC && m.rows_to_flush() > NM + 1) {
+        static const bool skip_mtp_on = getenv("G9_SUFFIX") && !strcmp(getenv("G9_SUFFIX"), "1") && getenv("G9_SUFFIX_SKIP_MTP") && !strcmp(getenv("G9_SUFFIX_SKIP_MTP"), "1");
+        const int nh = (int) S.cur.size() + 1;
+        int lc = 0, pre_len = -1;
+        SuffixIndex::Match sm{};
+        const bool can_skip = lk_on && m.cfg().qwen4 && S.ctl.ngk == 0 &&
+                              S.pt.size() + NM + 1 <= (size_t) HBC && m.rows_to_flush() > NM + 1;
+        if (can_skip && ((lk_run_on && S.lk_run) || skip_mtp_on)) {
             const auto r0 = clk::now();
-            const int nh = (int) S.cur.size() + 1;
-            int lc = 0;
-            const int len = lk_find(S, nh, nd.data(), NM - 1, lc);
-            if (len > 0 && lc == NM - 1 && m.n_past() + lc + 1 < n_ctx_) {
+            pre_len = lk_find(S, nh, nd.data(), NM - 1, lc, &sm);
+            const bool run_hit = lk_run_on && S.lk_run && pre_len >= LookupCtl::MIN && lc == NM - 1;
+            const bool fast_hit = skip_mtp_on && pre_len >= 10 && lc == NM - 1 && sm.confident() &&
+                                  lkc_.arm[LookupCtl::bucket(pre_len)][1].n >= 2 &&
+                                  lkc_.arm[LookupCtl::bucket(pre_len)][1].rate() > lkc_.arm[LookupCtl::bucket(pre_len)][0].rate();
+            if ((run_hit || fast_hit) && m.n_past() + lc + 1 < n_ctx_) {
                 own(S);   // the pairs waiting so far to hb; this cycle's go after them
                 std::copy(nd.begin(), nd.begin() + lc, d.begin());
                 in[0] = S.y;
@@ -1011,31 +1244,53 @@ private:
                 settle(s, d, lc, -1, lc, -1);
                 const int got = (int) (out.accepted - acc0);
                 S.lk_run = got == lc;
-                lkc_.seen(LookupCtl::bucket(len), true, got + 1, std::chrono::duration<double, std::milli>(clk::now() - r0).count());
+                trace(S, lc, 9, lc, 0, std::chrono::duration<double, std::milli>(clk::now() - r0).count(), got, nullptr);
+                lkc_.seen(LookupCtl::bucket(pre_len), true, got + 1, std::chrono::duration<double, std::milli>(clk::now() - r0).count());
                 return;
             }
         }
         S.lk_run = false;
+        if (px_ov && !S.px.empty()) {   // the last cycle's guess was right: the far card is at this verify already
+            const std::vector<int32_t> v = std::move(S.px);
+            S.px.clear();
+            const int D = (int) v.size() - 1, np = (int) S.pt.size();
+            const bool sure = S.px_sure;
+            if (D >= 1 && v[0] == S.y && np <= NM && m.far_ready(v.data(), D + 1)) {
+                std::copy(v.begin() + 1, v.end(), d.begin());
+                if (px_can(S, D)) {   // the head reads the kept tokens' own h rows, then these drafts, and drafts on
+                    m.mtp_vocab = S.ctl.draft_vocab();
+                    m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, false);
+                    for (int k = 0; k + 1 < D; ++k) m.mtp(m.mtp_h(), &d[k], 1, m.n_past() + 1 + k, false);
+                    px_chain(S, d, D, sure);
+                } else m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, false);
+                const long acc0 = out.accepted;
+                px_verify(s, v, d, D, d[0], 0);
+                return;
+            }
+        }
         if ((int) S.pt.size() > NM) feed_pairs(s, NM);
         const int np = (int) S.pt.size();
         SpecCtl & ctl = S.ctl;
         // gap g (as g9-gen): adaptive depth, draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
         const float gap = mtp_gap;
-        int32_t tk2[2]; float tv2[2];
+        int32_t tk2[2]; float tv2[2], ld[Qwen35::NMAX] = {};   // ld: each head draft's lead
+        const bool rerank = pen_drafts(S);
+        m.mtp_short = !rerank;   // the re-ranking reads logits of tokens the shortlist may not hold
         auto draft = [&](const float * lg, int k) {
+            if (rerank) return pen_draft(S, lg, d, k, gap);
             if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return true; }
             m.topk_rows(lg, 0, 1, 2, tk2, tv2, m.mtp_nlog()); d[k] = tk2[0];
-            return tv2[0] - tv2[1] >= gap;
+            ld[k] = tv2[0] - tv2[1];
+            return ld[k] >= gap;
         };
         // lookup drafts over cur then y (spec_ctl.h; G9_NGRAM): fixed tokens like the MTP head's, so the accept rules
         // below are unchanged (greedy: plain decode's text; sampled: draft k kept with p(draft), else a draw without it)
-        const int nh = (int) S.cur.size() + 1;
         int ng = ctl.lookup([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), LKMAX);
         const bool dense = !m.cfg().qwen4 && !m.cfg().moe;   // CopyCtl chooses
-        int lc = 0, lb = -1;   // a long match (LookupCtl): its tokens, its length's bucket
+        int lb = -1;   // a long match (LookupCtl): its tokens, its length's bucket
         const auto lt0 = clk::now();
         if (lk_on && ng == 0 && ctl.ngk == 0 && (m.cfg().qwen4 || !m.cfg().moe)) {
-            const int len = lk_find(S, nh, nd.data(), NM - 1, lc);
+            const int len = pre_len >= 0 ? pre_len : lk_find(S, nh, nd.data(), NM - 1, lc);
             if (len > 0 && lc > 0 && m.n_past() + lc + 1 < n_ctx_) lb = LookupCtl::bucket(len);
             if (dense) {
                 S.copy.score([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh);
@@ -1044,8 +1299,11 @@ private:
         }
         if (ng > 0 && m.n_past() + ng + 1 >= n_ctx_) ng = 0;
         const bool d0 = ng == 0 || ctl.mtp_first();
+        m.ple_prefetch_tok(S.y);   // async NVMe O_DIRECT hint for S.y while GPU runs MTP draft
         m.mtp_vocab = ctl.draft_vocab();
-        const float * lgd = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, d0);
+        const float * lgd = nullptr;
+        if (d0) lgd = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, true);
+        else m.mtp_fill(S.ph, S.pt.data(), np, m.n_past() - np + 1);   // lookup drafts only
         bool more = d0 ? draft(lgd, 0) : false;
         const int32_t md0 = d0 ? d[0] : -1;
         ng = ctl.take(ng, nd.data(), md0);
@@ -1059,15 +1317,33 @@ private:
             more = draft(lgd, k);
         }
         const int D = dd;   // drafts this cycle
+        const auto lt1 = clk::now();
         in[0] = S.y;
         for (int k = 0; k < D; ++k) in[k + 1] = d[k];
-        m.forward_n(in.data(), D + 1);
         const long acc0 = out.accepted;
-        settle(s, d, D, md0, ng, -1);
+        const bool ov = ng == 0 && d0 && px_can(S, D);
+        if (ov) {   // the far half first, so the head can draft on meanwhile
+            m.forward_far(in.data(), D + 1);
+            px_chain(S, d, D, more);
+            in.resize(D + 1);
+            px_verify(s, in, d, D, md0, ng);
+        } else m.forward_n(in.data(), D + 1);
+        if (!ov) settle(s, d, D, md0, ng, -1);
         const double lms = std::chrono::duration<double, std::milli>(clk::now() - lt0).count();
+        trace(S, ng, lb, D, std::chrono::duration<double, std::milli>(lt1 - lt0).count(), lms, (int) (out.accepted - acc0), ld);
         if (lb >= 0) lkc_.seen(lb, ng > 0, (int) (out.accepted - acc0) + 1, lms);   // dense: for the log only
         S.lk_run = S.lk_run && ng == NM - 1 && out.accepted - acc0 == D;
         if (dense && lk_on) cpc_.seen(ng > 0, D + 1, lms);
+    }
+    void trace(const Slot & S, int ng, int lb, int D, double dms, double ms, int got, const float * ld) {
+        FILE * f = spec_trace();
+        if (!f) return;
+        fprintf(f, "C %d %d %d %d %.3f %.3f %d", (int) S.cur.size() - got - 1, ng, lb, D, dms, ms, got);
+        for (int k = 0; ld && k < (ng > 0 ? 1 : D); ++k) fprintf(f, " %.2f", ld[k]);
+        fprintf(f, " |");
+        for (int k = got; k > 0; --k) fprintf(f, " %d", S.cur[S.cur.size() - k]);
+        fprintf(f, " %d\n", S.y);
+        fflush(f);
     }
     LookupCtl lkc_;   // lookup or head drafts, by measured rate, over all replies
     CopyCtl cpc_;     // the same choice on a dense model
@@ -1081,6 +1357,7 @@ private:
         own(S);
         m.use_slot(s);
         const auto t0 = clk::now();
+        m.ple_prefetch_tok(S.y);   // async NVMe O_DIRECT hint for S.y while GPU runs DFlash2 draft
         std::vector<int32_t> d(P + 1), nd(P + 1), in(P + 2);
         float conf[P];
         m.dfl_draft(&s, &S.y, 1, d.data(), conf, S.ctl.draft_vocab());
@@ -1100,6 +1377,8 @@ private:
         S.keep_pairs = true;
         struct R { bool & b; ~R() { b = false; } } r{S.keep_pairs};
         const long acc0 = S.job->out.accepted;
+        R by{S.dfl_now};
+        S.dfl_now = true;
         settle(s, d, w, d0, ng, -1);
         const int a = (int) (S.job->out.accepted - acc0);
         auto ms = [](clk::time_point a, clk::time_point b) { return (float) std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -1130,37 +1409,28 @@ private:
             nxt = a < D ? ys[a] : constrain(S, ys[D], L + (size_t) D * V);
             S.smp->accept(nxt);
         } else {   // sampled MTP: draft k kept only when it is the sampler's own draw at that index (as plain decode)
-            const int K = S.smp->topk_needed();
-            std::vector<int32_t> ki((size_t) (D + 1) * K);
-            std::vector<float> kv((size_t) (D + 1) * K), lg;
             const float * L = L0;
-            if (K) m.topk_rows(L, V, D + 1, K, ki.data(), kv.data());
+            const Top top = top_rows(S, L, D + 1, d.data());
             auto target = [&](int r) {
                 const float * row = L + (size_t) r * V;
-                int32_t t;
-                if (K) t = S.smp->sample_topk(&ki[(size_t) r * K], &kv[(size_t) r * K], K);
-                else {
-                    lg.resize(V);
-                    m.row_to_host(row, lg.data());
-                    t = S.smp->sample(lg.data());
-                }
-                return constrain(S, t, row);
+                return constrain(S, draw(S, top, r, row), row);
             };
-            for (; a < D; ++a) {
-                const int32_t t = target(a);
-                if (t != d[a]) { nxt = t; break; }
-                S.smp->accept(t);
+            // emitted before the next column is drawn: wrap_think keeps this sampler, which must hold the reply's tokens only
+            for (; a <= D; ++a) {
+                nxt = target(a);
+                S.smp->accept(nxt);
+                if (!emit(S, nxt, L + (size_t) a * V) || a == D || nxt != d[a]) break;
             }
-            if (nxt < 0) nxt = target(D);
-            S.smp->accept(nxt);
         }
         // emitted before the commit: when the reply ends inside this cycle, only the tokens before its last one are kept, as
         // plain decode leaves the slot. The next turn then continues from the same point whichever way the reply was made.
         const int acc = a;
-        for (int k = 0; k < acc; ++k) if (!emit(S, d[k], L0 + (size_t) k * V)) { a = k; nxt = d[k]; break; }
-        if (!S.done) emit(S, nxt, L0 + (size_t) a * V);
+        if (S.mode == 1) {
+            for (int k = 0; k < acc; ++k) if (!emit(S, d[k], L0 + (size_t) k * V)) { a = k; nxt = d[k]; break; }
+            if (!S.done) emit(S, nxt, L0 + (size_t) a * V);
+        }
         if (deferred) *deferred = a + 1;
-        else if (col < 0) m.commit(a + 1);
+        else if (col < 0) m.commit(a + 1, S.done ? -1 : nxt);
         else m.commit_col(s, col, a + 1);
         ctl.seen(md0, md0 >= 0 && (a > 0 ? d[0] : nxt) == md0, ng, acc);
         for (int k = 0; k < a; ++k) ctl.tok(d[k]);
@@ -1169,6 +1439,8 @@ private:
         for (int k = 0; k < a; ++k) S.cur.push_back(d[k]);
         if (!S.keep_pairs) S.mtp_n = sched_ ? S.cur.size() - a : S.cur.size();
         ++out.cycles; out.accepted += acc;
+        GenOut::Drafts & by = out.by[ng > 0 ? 1 : S.dfl_now ? 2 : 0];
+        ++by.cycles; by.tokens += D; by.kept += acc;
         S.y = nxt;
         if (S.keep_pairs) {   // appended to the slot's own rows
             const size_t HW = m.h_width();
@@ -1203,6 +1475,7 @@ private:
             float v[2];
             int32_t t[2];
             m.mtp_vocab = S.ctl.draft_vocab();
+            m.mtp_short = true;
             m.topk_rows(m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, true), 0, 1, 2, t, v, m.mtp_nlog());
             d[g][0] = t[0];
             if (deep && v[0] - v[1] >= gap2) {
@@ -1226,7 +1499,8 @@ private:
     };
 
     using Proposals = std::array<Proposal, VerifyBatch::max_slots>;
-    void propose_group(const std::vector<int> &active, Proposals &result) {
+    // cap > 0 (pipe_mtp): at most that many drafts for each writer. 0: the writers share VerifyBatch's rows
+    void propose_group(const std::vector<int> &active, Proposals &result, int cap = 0) {
         Qwen35 &m = *m_;
         constexpr int N = VerifyBatch::max_slots;
         const int n = (int)active.size(), width = m.h_width(), k = mtp_gap > 0 ? 2 : 1;
@@ -1237,7 +1511,7 @@ private:
         float scores[2*N];
         bool more[N]{};
         std::array<int,N> limit{};
-        limit.fill(VerifyBatch::max_drafts);
+        limit.fill(cap ? cap : VerifyBatch::max_drafts);
         static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
         for (int i = 0; i < n; ++i) {
             Slot &s = S_[active[i]];
@@ -1295,9 +1569,11 @@ private:
                     more[i]=!p.ng && d+1 < limit[i] && d+1 < s.ctl.mtp_depth() && (k==1 || scores[off]-scores[off+1]>=mtp_gap);
                 }
             }
+            if (!d && cap)
+                for (int i=0; i<n; ++i) if (auto &p = result[i]; p.ng) p.ng = p.depth = std::min(p.ng, cap);
             // Each lane has a pending row and at least one proposal. Reserve
             // any spare target columns for lanes likely to accept an extra token.
-            if (!d) {
+            if (!d && !cap) {
                 limit.fill(1);
                 for (int left = VerifyBatch::max_rows - 2*n; left > 0; --left) {
                     int best = -1;
@@ -1360,6 +1636,55 @@ private:
         m.commit_verify(keep.data());
     }
 
+    // G9_PIPE_MTP, layer split: every active writer must be able to take part, else the round is the usual one. A tool grammar
+    // is settle's business (as in mtp_pair); penalties and images stay on the usual rounds
+    bool pipe_writers(const std::vector<int> & act, size_t drafting) const {
+        if (!pipe_mtp_ || in_chunk_ || act.size() != drafting || act.size() < 2 || act.size() > 2 * (size_t) PIPE_LANES) return false;
+        for (int s : act) {
+            const Slot & S = S_[s];
+            if (S.job->r.sp.penalties() || !S.job->r.imgs.empty() || S.keep_pairs || !S.ctl.mtp_first() || S.pt.empty() || !pipe_room(S)) return false;
+        }
+        return true;
+    }
+    bool pipe_room(const Slot & S) const { return S.cur.size() + PIPE_DRAFTS + 2 < (size_t) n_ctx_; }
+    // two groups of writers in flight, each with its own drafts (core/pipe_groups.h; Qwen35::pipe_far / pipe_home): while the
+    // far card checks one group's drafts, the home card finishes the other's and drafts again for it. A group's settle is the
+    // paired pass's (settle, commit_col), so the replies are plain decoding's. Up to G9_PIPE_STEPS / 2 checks a group a call (a
+    // check keeps about two tokens), fewer when a request waits for a slot, a reply has ended (the groups are made anew without
+    // it) or one nears the end of its context. Both groups are finished before it returns.
+    void pipe_mtp(const std::vector<int> & act) {
+        Qwen35 & m = *m_;
+        static const int nmax = std::max(1, (getenv("G9_PIPE_STEPS") ? atoi(getenv("G9_PIPE_STEPS")) : 16) / 2);
+        stash();
+        for (int s : act) if (S_[s].pt.size() > Qwen35::NMAX) feed_pairs(s, Qwen35::NMAX);
+        std::vector<int> grp[2];
+        pipe_split(act, grp);
+        Proposals prop[2];
+        PipeRows rows[2];
+        int n[2] = {0, 0};
+        bool stop = false;
+        pipe_groups(
+            [&](int g) {   // the group's drafts
+                { std::lock_guard<std::mutex> lk(qm_); stop = stop || !q_.empty(); }
+                for (int s : grp[g]) stop = stop || S_[s].done || !pipe_room(S_[s]);
+                if (stop || n[g]++ >= nmax) return false;
+                propose_group(grp[g], prop[g], pipe_drafts((int) grp[g].size()));
+                rows[g].lay((int) grp[g].size(), [&](int i) { return prop[g][i].depth; }, [&](int i, int k) { return prop[g][i].drafts[k]; },
+                            [&](int i) { return S_[grp[g][i]].y; });
+                return true;
+            },
+            [&](int g) { m.pipe_far(g, grp[g].data(), rows[g].lanes, rows[g].toks.data(), rows[g].width); },
+            [&](int g) { m.pipe_home(g); },
+            [&](int g) {
+                for (int i = 0; i < rows[g].lanes; ++i) {
+                    const Proposal & p = prop[g][i];
+                    const std::vector<int32_t> d(p.drafts.begin(), p.drafts.begin() + p.depth);
+                    settle(grp[g][i], d, p.depth, p.md0, p.ng, rows[g].first(i));
+                }
+                stash();   // the other group's rows come into the same buffer next
+            });
+    }
+
     // pairs still in the model's h rows to their slot's own buffer: before any model call for another slot
     void stash(int except = -1) {
         for (int s = 0; s < (int) S_.size(); ++s) if (s != except && S_[s].in_model) own(S_[s]);
@@ -1385,7 +1710,7 @@ private:
         const size_t wide = own_m && in_chunk_ ? 0 : std::min<size_t>(HBC, m.pchunk());
         for (size_t i = 0; i < k;) {
             const size_t left = k - i, n = wide >= 32 && left >= 32 ? std::min(wide, left) : std::min<size_t>(Qwen35::NMAX, left);
-            m.mtp(S.hb.as<float>() + i * HW, &S.pt[i], (int) n, m.n_past() - (int) S.pt.size() + 1 + (int) i, false);
+            m.mtp_fill(S.hb.as<float>() + i * HW, &S.pt[i], (int) n, m.n_past() - (int) S.pt.size() + 1 + (int) i);
             i += n;
         }
         for (size_t i = 0; i < keep; ++i)   // row by row: the ranges may overlap
@@ -1529,7 +1854,8 @@ private:
 
     // what the decoding slots act do next, mt of them able to use MTP: one batched plain step, MTP cycles in turn, or (2
     // slots) one MTP cycle together, by the measured tokens a ms of each
-    enum Round { PLAIN, TURNS, PAIR, RAGGED };
+    bool reader_batch_logged_ = false;
+    enum Round { PLAIN, TURNS, PAIR, RAGGED, PIPED };
     Round next_round(const std::vector<int> & act, const std::vector<int> & mt) {
         if (mt.empty()) return PLAIN;
         if (act.size() == 1) return TURNS;
@@ -1541,6 +1867,16 @@ private:
         if (force == PAIR) return can_pair(act, mt) ? PAIR : TURNS;
         const size_t B = act.size();
         const int h = rd_slot_ >= 0;
+        // A cold slot normally forces four serial MTP probes for every writer.
+        // While the Qwen4 reader shares the card, batch crowded rounds instead.
+        // Leave the idle-reader statistics and forced test modes alone.
+        if (h && mc_.qwen.qwen4 && mt.size() >= 4) {
+            if (!reader_batch_logged_) {
+                fprintf(stderr, "g9-server: Qwen4 batching %zu writers beside the prompt reader\n", B);
+                reader_batch_logged_ = true;
+            }
+            return PLAIN;
+        }
         const std::vector<double> & pl_ms = pl_ms_[h];
         const std::vector<int> & pl_n = pl_n_[h];
         const bool pair = can_pair(act, mt);
@@ -1579,12 +1915,17 @@ private:
             const size_t n1 = held();
             if (n1 > n0) mean(pl_ms_[h][B], ms * B / (n1 - n0), ++pl_n_[h][B]);   // a layer split's call runs several steps
         };
-        const Round what = budget_writers(act, mt.size()) ? RAGGED : next_round(act, mt);
+        const Round what = budget_writers(act, mt.size()) ? RAGGED : pipe_writers(act, mt.size()) ? PIPED : next_round(act, mt);
         sw_.begin();
         if (what == RAGGED) {
             run(act, [&] {
                 try { budget_round(act); }
                 catch (...) { m_->discard_verify(); throw; }
+            });
+        } else if (what == PIPED) {
+            run(act, [&] {
+                try { pipe_mtp(act); }
+                catch (...) { m_->pipe_drop(); throw; }
             });
         } else if (what == PLAIN) plain(act);
         else if (what == PAIR) {
@@ -1617,7 +1958,7 @@ private:
             }
             if (!pl.empty()) plain(pl);
         }
-        sw_.end([&] { return "decode round of " + std::to_string(act.size()) + " slots, " + (what == PLAIN ? "plain" : what == PAIR ? "MTP together" : what == RAGGED ? "ragged" : "MTP in turns") +
+        sw_.end([&] { return "decode round of " + std::to_string(act.size()) + " slots, " + (what == PLAIN ? "plain" : what == PAIR ? "MTP together" : what == RAGGED ? "ragged" : what == PIPED ? "MTP in two groups" : "MTP in turns") +
                              ", reader " + (h ? "busy" : "idle"); });
         for (int s : act) if (S_[s].job && S_[s].done) finish(s);
     }
@@ -1633,23 +1974,19 @@ private:
                 q_.pop_front();
                 continue;
             }
-            int best = -1; size_t bl = 0;
             const auto & T = q_.front()->T;
-            for (int s = 0; s < (int) S_.size(); ++s) {
-                if (S_[s].job) continue;
-                size_t L = 0;   // the tokens s would really reuse: its live state, else its longest checkpoint. A new chat that
-                const auto & c = S_[s].cur;   // shares only a system prompt reuses nothing anywhere: the least recently used slot
-                while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
-                if (L < c.size() || L >= T.size()) L = S_[s].ck->longest({T.begin(), T.begin() + std::min(L, T.size() - 1)});
-                if (best < 0 || L > bl || (L == bl && S_[s].used < S_[best].used)) { best = s; bl = L; }
-            }
+            const auto & scope = q_.front()->r.scope;
+            size_t bl = 0;
+            const int best = g9cache::pick(S_, scope, T, [](const Slot & x) { return bool(x.job); }, bl);
             if (best < 0) break;
-            Slot & S = S_[best];
+            Slot & S = S_[best];   // its state changes hands in read()
+            S.aside = q_.front()->r.plain_completion;
             S.need = T.size() - bl;
             if (S.need >= 4096) {   // a long read: where the prompt stops being one of the chats the slots hold
                 size_t at = 0; int w = -1;
                 for (int s = 0; s < (int) S_.size(); ++s) {
                     if (s == rd_slot_ && rd_skip_) continue;   // the reader thread may be assigning its cur
+                    if (S_[s].scope != scope) continue;
                     const auto & c = S_[s].cur; size_t L = 0;
                     while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
                     if (c.size() >= 4096 && L < c.size() && (w < 0 || L > at)) { w = s; at = L; }
@@ -1687,7 +2024,7 @@ private:
     }
     void read_prompt(int s) {
         Slot & S = S_[s];
-        S.reading = true;
+        S.reading = true; S.over = 0;
         g_pf.begin(pf_off_ + s, (int) S.need, (int) (S.job->T.size() - S.need));
         const double d0 = paid_ms_;
         try { start(s); }
@@ -1749,8 +2086,16 @@ private:
             admit();
             m.use_slot(s);
             const size_t left = S_[s].job->T.size() - std::min(S_[s].job->T.size(), (size_t) m.n_past());
-            const int p = next_prompt(fifo_now() ? left / 8 : left);   // FIFO: only a much shorter one jumps in
-            if (p >= 0) { read_prompt(p); pay(); }
+            // G9_READ_BOUND (default 1; 0: no bound): a long prompt is not held up for ever by shorter ones (read_order.h)
+            static const bool bound = !getenv("G9_READ_BOUND") || atoi(getenv("G9_READ_BOUND")) != 0;
+            const size_t under = bound ? read_first_under(left, S_[s].need, S_[s].over, (size_t) std::max(1, m.pchunk())) : left;
+            const int p = next_prompt(fifo_now() ? std::min(under, left / 8) : under);   // FIFO: only a much shorter one jumps in
+            if (p >= 0) {
+                const size_t n = S_[p].need;
+                read_prompt(p);
+                S_[s].over += n + S_[p].over;
+                pay();
+            }
         }
         m.use_slot(s);
     }
@@ -1769,17 +2114,25 @@ private:
         if (!sched_ || S_.size() < 2 || m_->split() || m_->tsplit() || m_->pchunk() <= 0) return;
         // Qwen3.8-27B: measured no gain in total (the reply slows as much as the reading speeds up): opt-in
         if (getenv("G9_OVERLAP") ? atoi(getenv("G9_OVERLAP")) == 0 : !mc_.qwen.qwen4) return;
-        const size_t need = m_->reader_bytes(), fr = device_free_bytes();
+        const size_t fr = device_free_bytes();
+        // the reader shares the weights: it allocates only its own prefill buffers (measured 1.25 GB). G9_READER_NEED_MB
+        // sets what the gate asks for (default 1280 MB); G9_READER_GATE=strict also counts it against the free VRAM.
+        static const size_t need = (size_t) (getenv("G9_READER_NEED_MB")
+                ? std::max(0, atoi(getenv("G9_READER_NEED_MB"))) : 1280) << 20;
+        static const bool strict = getenv("G9_READER_GATE") && !strcmp(getenv("G9_READER_GATE"), "strict");
         // what decode still allocates after the warm-up is small (commit tables, a yield's buffers)
         static const size_t spare = (size_t) (getenv("G9_READER_SPARE_MB") ? std::max(0, atoi(getenv("G9_READER_SPARE_MB"))) : 384) << 20;
         rd_fr_ = fr;
-        if (fr < need + spare + vision_vram) {
+        if (strict ? (fr < need + spare + vision_vram) : (fr < spare + vision_vram)) {
             fprintf(stderr, "g9-server: prompts are read in turns with decode (a reader beside it needs %.1f GB of VRAM, %.1f GB free)\n", (need + spare + vision_vram) / 1e9, fr / 1e9);
             return;
         }
         o.share = m_.get(); o.reader = true; o.n_slots = 1; o.prefill_chunk = m_->pchunk();
         try { rd_ = std::make_unique<Qwen35>(f_, mc_.qwen, o); }
         catch (const std::exception & e) { fprintf(stderr, "g9-server: prompts are read in turns with decode (no reader beside it: %s)\n", e.what()); rd_.reset(); return; }
+        { size_t fr2 = device_free_bytes();
+          fprintf(stderr, "g9-server: the reader took %.2f GB of VRAM (%.2f GB left free, gate asked %.2f)\n",
+                  (double) (rd_fr_ > fr2 ? rd_fr_ - fr2 : 0) / 1e9, fr2 / 1e9, need / 1e9); }
         if (rd_->pchunk() != m_->pchunk()) {   // other chunks would be other arithmetic
             fprintf(stderr, "g9-server: prompts are read in turns with decode (the reader's chunk would be %d tokens, not %d)\n", rd_->pchunk(), m_->pchunk());
             rd_.reset(); return;
@@ -1790,7 +2143,9 @@ private:
         rd_->chunk_done = [this] { mark_read(rd_slot_, rd_->n_past()); g_pf.mark(pf_off_ + rd_slot_, rd_->n_past()); };
         rd_->yield_want = [this] {   // between two layers
             gone_mid(rd_slot_);
+            rd_pace_.wait();
             rd_->set_cus(rd_share_ ? rd_cus_ : 0);
+            rd_pace_.mark(rd_->stream());
             rd_left_ = rd_total_ - std::min(rd_total_, (size_t) rd_->n_past());
             return false;
         };
@@ -1982,6 +2337,22 @@ private:
     std::atomic<size_t> rd_left_{0};
     size_t rd_fr_ = 0;                     // VRAM free before the reader was made (0 once its use has been logged)
     std::atomic<bool> rd_share_{false};    // other slots decode: it keeps to rd_cus_
+    // The reader queues at most two layers ahead of the card. Expert rows grouped on the card (G9_MOE_DEV) need no readback a
+    // layer, so without this a whole chunk was queued at once: a slot that began to write just after it waited behind up to
+    // a chunk's work on every CU (pauses of 0.3 to 1.3 s with 4 slots), and set_cus came too late for it.
+    struct ReadPace {
+        hipEvent_t ev[2] = {};
+        bool set[2] = {};
+        unsigned k = 0;
+        void wait() { if (set[k & 1]) G9_CK(hipEventSynchronize(ev[k & 1])); }   // the mark of two layers ago
+        void mark(hipStream_t st) {
+            const unsigned i = k & 1;
+            if (!ev[i]) G9_CK(hipEventCreateWithFlags(&ev[i], hipEventDisableTiming));
+            G9_CK(hipEventRecord(ev[i], st));
+            set[i] = true; ++k;
+        }
+        ~ReadPace() { for (hipEvent_t e : ev) if (e) (void) hipEventDestroy(e); }
+    } rd_pace_;                            // the reader's thread only
     const bool prof_ = getenv("G9_SRV_PROF") != nullptr;   // step profile in the request log (syncs after decode)
     int pf_steps_ = 0, pf_cols_ = 0;
     double pf_dec_ = 0, pf_pick_ = 0, pf_emit_ = 0;
@@ -1994,6 +2365,11 @@ private:
     std::unique_ptr<LiveSlot[]> live_;
     int dev_ = 0;
 public:
+    void native_slots(g9native::Slots & slots) const override {
+        for (int s = 0; s < n_slots() && !slots.full(); ++s)
+            slots.add(live_[s].processing.load(std::memory_order_relaxed));
+    }
+
     json slots_json(int id_offset = 0) const override {
         json arr = json::array();
         const int ns = (int) S_.size();
@@ -2030,7 +2406,7 @@ public:
 // for every request the card already runs, plus a large one when all its slots are taken.
 class Cards : public GenEngine {
 public:
-    Cards(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax, const std::vector<int> & devs) {
+    Cards(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, int kv_type, int n_slots, int bmax, const std::vector<int> & devs) {
         tx = std::make_unique<Text>(path);
         const int n = (int) devs.size(), per = (n_slots + n - 1) / n;
         chat_resume_mb /= n;
@@ -2038,7 +2414,7 @@ public:
             fprintf(stderr, "g9-server: card %d: the whole model, %d slots\n", d, per);
             C_.emplace_back();
             C_.back().dev = d;
-            C_.back().e = std::make_unique<Engine>(path, n_ctx, mtp_d, mtp_file, kv_q8, per, std::min(bmax, per), d, n);
+            C_.back().e = std::make_unique<Engine>(path, n_ctx, mtp_d, mtp_file, kv_type, per, std::min(bmax, per), d, n);
             C_.back().e->set_slot_base(per * ((int) C_.size() - 1));
         }
         per_ = per;
@@ -2047,6 +2423,12 @@ public:
     int n_slots() const override { return per_ * (int) C_.size(); }
     int n_embd() const override { return C_[0].e->n_embd(); }
     bool kv_host() const override { return C_[0].e->kv_host(); }
+    void native_slots(g9native::Slots & slots) const override {
+        for (const auto & card : C_) {
+            if (slots.full()) break;
+            card.e->native_slots(slots);
+        }
+    }
     json slots_json(int id_offset = 0) const override {
         json arr = json::array();
         int off = id_offset;
@@ -2060,12 +2442,14 @@ public:
         int c;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            c = route(T);
+            c = r.scope ? int(r.scope->card % C_.size()) : route(T);
             ++C_[c].run;
-            auto & h = C_[c].hist;   // an earlier turn of this conversation is replaced
-            for (size_t i = 0; i < h.size();) if (extends(T, h[i])) h.erase(h.begin() + i); else ++i;
-            h.push_back(T);
-            while ((int) h.size() > std::max(1, per_)) h.pop_front();
+            if (!r.scope) {
+                auto & h = C_[c].hist;   // an earlier turn of this conversation is replaced
+                for (size_t i = 0; i < h.size();) if (extends(T, h[i])) h.erase(h.begin() + i); else ++i;
+                h.push_back(T);
+                while ((int) h.size() > std::max(1, per_)) h.pop_front();
+            }
         }
         struct Done { Cards & o; int c; ~Done() { std::lock_guard<std::mutex> lk(o.mu_); --o.C_[c].run; } } done{*this, c};
         return C_[c].e->generate(T, r, on_text);
@@ -2144,6 +2528,7 @@ public:
             if (im.id.empty()) throw std::runtime_error("internal: an image span without its identity");
         }
         std::lock_guard<std::mutex> lk(mu_);
+        g9native::RunningSlot native_slot(native_active_);
         if (dev_) G9_CK(hipSetDevice(dev_));   // an HTTP thread: its current card is 0 (lazy buffers are made on it)
         Inkling & m = *m_;
         GenOut out;
@@ -2165,6 +2550,7 @@ public:
         size_t L = 0;
         while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
         L = std::min(L, img_agree(cur_imgs_, req, L));
+        if (g9cache::moved(scope_, r.scope, *ck_)) L = 0;
         if (!r.imgs.empty()) L = uncut(L);
         if (L < cur_.size() || L >= (size_t) N || m.n_past() != (int) cur_.size()) {
             const std::vector<int32_t> pre(T.begin(), T.begin() + std::min<size_t>(L, N - 1));
@@ -2267,10 +2653,10 @@ public:
                     if (n) y = smp.sample_topk(ki, kv, n);
                 }
                 smp.accept(y);
-                if (tx->is_eog(y)) { out.finish = "stop"; break; }
+                if (tx->is_eog(y) || r.fim.stops(y)) { out.finish = "stop"; break; }
                 if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
                 const size_t before_piece = out.text.size();
-                out.text += tx->piece(y, true);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
+                out.text += tx->piece(y, !r.plain_completion);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
                 ++out.n_gen;
                 bool stopped = false;
                 // a request's stop string ends the reply in a text block only (not in thinking or a tool call);
@@ -2278,7 +2664,7 @@ public:
                 static const std::string TXB = "<|content_text|>";
                 const size_t tb = out.text.rfind("<|content_");
                 const bool in_text = tb != std::string::npos && out.text.compare(tb, TXB.size(), TXB) == 0;
-                stopped = trim_new_stop(out.text, before_piece, r.stop, out.stop_word, in_text ? tb + TXB.size() : std::string::npos);
+                stopped = trim_new_stop(out.text, before_piece, r.stop, out.stop_word, r.plain_completion ? 0 : in_text ? tb + TXB.size() : std::string::npos);
                 if (stopped) { out.finish = "stop"; break; }
                 if (out.n_gen >= max_new) break;
                 const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
@@ -2319,6 +2705,7 @@ private:
     std::unique_ptr<Inkling> m_;
     std::unique_ptr<CheckpointStore> ck_;
     std::vector<int32_t> cur_;   // the tokens the state holds
+    g9cache::Scope scope_;       // the session the state belongs to (X-Ruby-Session), or none
     // the image spans the state holds, by full identity (src/core/img_ident.h)
     std::vector<ImgKey> cur_imgs_;
     void ck_save(const std::vector<int32_t> & p, const std::vector<ImgKey> & req) { ck_->save(p, m_->stream(), img_ident(req, p.size())); }
@@ -2383,6 +2770,7 @@ public:
         if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
         if (!r.imgs.empty()) throw std::runtime_error("Flint takes text only");
         std::lock_guard<std::mutex> lk(mu_);
+        g9native::RunningSlot native_slot(native_active_);
         if (dev_) G9_CK(hipSetDevice(dev_));
         Flint & m = *m_;
         GenOut out;
@@ -2392,6 +2780,7 @@ public:
         size_t L = 0;
         while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
         L = std::min<size_t>(L, N - 1);   // at least the last prompt token is read (its logits)
+        if (g9cache::moved(scope_, r.scope, *ck_)) L = 0;
         if (L > 0 && L < cur_.size() && m.n_past() == (int) cur_.size() && (int) L >= m.rewind_min()) {
             m.set_n_past((int) L);   // the rings still hold the window before L: back without a checkpoint
             cur_.resize(L);
@@ -2464,7 +2853,7 @@ public:
             auto emit = [&](int32_t y) {
                 smp.accept(y);
                 fs_.tok(y);
-                if (tx->is_eog(y)) { out.finish = "stop"; return false; }
+                if (tx->is_eog(y) || r.fim.stops(y)) { out.finish = "stop"; return false; }
                 if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
                 out.text += tx->piece(y, std::binary_search(r.keep.begin(), r.keep.end(), y));
                 ++out.n_gen;
@@ -2588,6 +2977,7 @@ private:
     static constexpr int FLINT_SPEC_DEFAULT = 7;
     std::unique_ptr<CheckpointStore> ck_;
     std::vector<int32_t> cur_;   // the tokens the state holds
+    g9cache::Scope scope_;       // the session the state belongs to (X-Ruby-Session), or none
     int n_ctx_;
     int dev_ = 0;
     std::mutex mu_;
@@ -2610,6 +3000,9 @@ public:
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
         S_.resize(m_->n_slots());
+        native_live_ = std::make_unique<std::atomic<bool>[]>(S_.size());
+        for (std::size_t s = 0; s < S_.size(); ++s)
+            native_live_[s].store(false, std::memory_order_relaxed);
         const int nv = std::max(1, 4 / (int) S_.size());
         for (int s = 0; s < (int) S_.size(); ++s) {   // a store a slot (each slot's state keeps its addresses)
             m_->use_slot(s);
@@ -2647,6 +3040,10 @@ public:
         fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
     }
     int n_slots() const override { return (int) S_.size(); }
+    void native_slots(g9native::Slots & slots) const override {
+        for (int s = 0; s < n_slots() && !slots.full(); ++s)
+            slots.add(native_live_[s].load(std::memory_order_relaxed));
+    }
     int n_embd() const override { return mc_.ink.n_embd; }
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
         if (T.empty()) throw std::runtime_error("empty prompt");
@@ -2676,6 +3073,7 @@ public:
 private:
     struct Slot {
         std::vector<int32_t> cur;          // the tokens the slot's state holds
+        g9cache::Scope scope;              // the session the state belongs to, or none
         std::vector<ImgKey> cur_imgs;      // the image spans it holds (InkEngine's cur_imgs_)
         std::unique_ptr<CheckpointStore> ck;
         std::shared_ptr<Job> job;
@@ -2718,16 +3116,16 @@ private:
         const GenReq & r = j.r;
         if (S.done) return false;
         if (j.cancel || j.gone()) { j.cancel = true; out.finish = "cancelled"; S.done = true; return false; }
-        if (tx->is_eog(y)) { out.finish = "stop"; S.done = true; return false; }
+        if (tx->is_eog(y) || r.fim.stops(y)) { out.finish = "stop"; S.done = true; return false; }
         if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
         const size_t before_piece = out.text.size();
-        out.text += tx->piece(y, true);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
+        out.text += tx->piece(y, !r.plain_completion);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
         ++out.n_gen;
         // a request's stop string ends the reply in a text block only; the template's own stops ("<|...") anywhere
         static const std::string TXB = "<|content_text|>";
         const size_t tb = out.text.rfind("<|content_");
         const bool in_text = tb != std::string::npos && out.text.compare(tb, TXB.size(), TXB) == 0;
-        if (trim_new_stop(out.text, before_piece, r.stop, out.stop_word, in_text ? tb + TXB.size() : std::string::npos)) { out.finish = "stop"; S.done = true; return false; }
+        if (trim_new_stop(out.text, before_piece, r.stop, out.stop_word, r.plain_completion ? 0 : in_text ? tb + TXB.size() : std::string::npos)) { out.finish = "stop"; S.done = true; return false; }
         if (out.n_gen >= S.max_new) { out.finish = "length"; S.done = true; return false; }
         const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), S.maxstop ? S.maxstop - 1 : 0)));
         publish(j, out.text.substr(0, safe), false);
@@ -2740,6 +3138,7 @@ private:
         j.out.t_gen = std::chrono::duration<double>(clk::now() - S.t1).count();
         publish(j, "", true);
         S.job.reset();
+        native_live_[s].store(false, std::memory_order_relaxed);
         S.smp.reset();
         S.used = ++tick_;
     }
@@ -2776,6 +3175,7 @@ private:
         size_t L = 0;
         while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
         L = std::min(L, img_agree(S.cur_imgs, req, L));
+        if (g9cache::moved(S.scope, r.scope, *S.ck)) L = 0;
         if (!r.imgs.empty()) L = uncut(L);
         if (L < S.cur.size() || L >= (size_t) N || m.n_past() != (int) S.cur.size()) {
             const std::vector<int32_t> pre(T.begin(), T.begin() + std::min<size_t>(L, N - 1));
@@ -2899,11 +3299,12 @@ private:
                         if (S_[s].job) continue;
                         size_t L = 0;
                         const auto & c = S_[s].cur; const auto & T = q_.front()->T;
-                        while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
+                        if (S_[s].scope == q_.front()->r.scope) while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
                         if (best < 0 || L > bl || (L == bl && S_[s].used < S_[best].used)) { best = s; bl = L; }
                     }
                     if (best < 0) break;
                     S_[best].job = q_.front(); q_.pop_front();
+                    native_live_[best].store(true, std::memory_order_relaxed);
                     started.push_back(best); reuse.push_back(bl);
                 }
             }
@@ -2946,6 +3347,7 @@ private:
     ModelConfig mc_;
     std::unique_ptr<Inkling> m_;
     std::vector<Slot> S_;
+    std::unique_ptr<std::atomic<bool>[]> native_live_;
     int n_ctx_;
     int dev_ = 0;   // the card (G9_INK_CARDS, ink_card)
     uint64_t tick_ = 0;
@@ -2956,6 +3358,8 @@ private:
     std::thread th_;
 };
 
+#include "g9-accept.h"
+#include "g9-image-cache.h"
 #include "g9-server-glimmer.inc"   // Muse Glimmer 1.5: GlimmerEngine (DFlash-2 + lookup drafts), GlimmerImages (--mmproj)
 
 // GET /metrics (Prometheus text). llama.cpp's metric names where one exists, so dashboards made for llama-server
@@ -2967,6 +3371,18 @@ struct Metrics {
     std::atomic<int> inflight{0};
 };
 static Metrics g_met;
+static g9cache::Registry prompt_cache;   // one immutable model/configuration per server process
+static uint64_t keyed_requests = 0, keyed_hits = 0, keyed_reused = 0;   // guarded by g_met.mu
+
+static json cache_snapshot() {   // GET /ruby/v1/cache: the session counters. No keys, sessions or per-request numbers
+    json j = prompt_cache.snapshot();
+    std::lock_guard<std::mutex> lock(g_met.mu);
+    j["keyed_requests"] = keyed_requests;
+    j["keyed_hits"] = keyed_hits;
+    j["keyed_tokens_reused"] = keyed_reused;
+    return j;
+}
+
 static GenOut gen_counted(GenEngine & eng, const std::vector<int32_t> & T, const GenReq & r,
                           const std::function<bool(const std::string &, bool)> & on_text) {
     struct In { In() { ++g_met.inflight; } ~In() { --g_met.inflight; } } in;
@@ -2974,6 +3390,11 @@ static GenOut gen_counted(GenEngine & eng, const std::vector<int32_t> & T, const
         GenOut o = eng.generate(T, r, on_text);
         std::lock_guard<std::mutex> lk(g_met.mu);
         ++g_met.req_ok; g_met.n_prompt += o.n_prompt - o.n_reused; g_met.n_reused += o.n_reused; g_met.n_gen += o.n_gen;
+        if (r.scope && r.scope->keyed) {
+            ++keyed_requests;
+            keyed_hits += o.n_reused > 0;
+            keyed_reused += o.n_reused;
+        }
         g_met.t_prompt += o.t_prompt; g_met.t_gen += o.t_gen;
         return o;
     } catch (...) { std::lock_guard<std::mutex> lk(g_met.mu); ++g_met.req_err; throw; }
@@ -2985,10 +3406,12 @@ static std::string rand_id(const char * pre) {
     return b;
 }
 
+#include "g9-server-plug.inc"   // PlugEngine: an engine behind the plug-in point (--engine)
 #include "server_diag.inc"   // GET /v1/diag: bug-report facts, the log tail, throttle visibility
 // A request ready for the engine, whatever API it came in by: prompt tokens, sampler, grammar, and the parser that
 // splits the reply text into reasoning, content and tool calls.
 struct Prep {
+    g9api::ToolGuard tools;   // strict schemas and checked batches (off: calls stream as they are written)
     std::shared_ptr<common_chat_params> cp = std::make_shared<common_chat_params>();
     std::vector<int32_t> toks;
     GenReq g;
@@ -3017,6 +3440,11 @@ static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request *
     watch.reset();
     StreamGuard guard;
     guard.consumed_end = p.consumed;
+    if (p.tools.active) {
+        p.tools.final(guard, r.o.text, r.o.finish, p.parse, [] { return rand_id("call_"); });
+        r.msg = guard.prev;
+        return r;
+    }
     guard.step(r.o.text, true, p.parse);
     r.msg = guard.prev;
     r.msg.role = "assistant";
@@ -3026,6 +3454,15 @@ static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request *
 // streamed: each delta to on_diff (false: the client is gone, the request is cancelled); guard holds what was sent
 static GenOut run_streamed(GenEngine & eng, const Prep & p, StreamGuard & guard, const std::function<bool(const common_chat_msg_diff &)> & on_diff) {
     guard.consumed_end = p.consumed;
+    if (p.tools.active) {   // calls are held, then checked and sent as one batch
+        GenOut out = gen_counted(eng, p.toks, p.g, [&](const std::string & text, bool final) {
+            return final || g9api::ToolGuard::live(guard, text, p.parse, on_diff);
+        });
+        if (out.finish == "cancelled" || (p.g.gone && p.g.gone->load())) { out.finish = "cancelled"; return out; }
+        for (auto & d : p.tools.final(guard, out.text, out.finish, p.parse, [] { return rand_id("call_"); }))
+            if (!on_diff(d)) { out.finish = "cancelled"; break; }
+        return out;
+    }
     return gen_counted(eng, p.toks, p.g, [&](const std::string & text, bool final) {
         for (auto & d : guard.step(text, final, p.parse)) if (!on_diff(d)) return false;
         return true;
@@ -3089,9 +3526,12 @@ int main(int argc, char ** argv) {
     if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == '-') return g9rag::rag_main(argc, argv);   // no chat model: --embed / --rerank only
     if (argc < 2) {
         fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D|auto] [--mtp-file F|none] [--alias NAME] [--no-think]\n"
-                        "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
+                        "                 [--kv q8_0|tq4] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
                         "                 [--draft-vocab N] [--mtp-gap G] [--edit-checkpoint] [--sys-checkpoint] [--chat-resume MB]\n"
+                        "                 [--lora PATH[:SCALE]] [--lora-scaled PATH SCALE] (repeatable, one card)\n"
                         "                 [--dflash-file F] [--dflash-n-max N]   (Muse Glimmer: DFlash-2 drafts)\n"
+                        "                 [--engine auto|off|NAME] [--engine-check]   (engines written for one file and card)\n"
+                        "                 [--chat-template NAME|JINJA | --chat-template-file F] [--chat-template-kwargs JSON]\n"
                         "                 [--video-fps F] [--video-max-frames N] [--video-dir D]\n"
                         "                 [--embed EMB.gguf] [--rerank RERANK.gguf] [--embed-ctx N]\n"
                         "                 [--temp T] [--top-p P] [--top-k K] [--min-p P] [--presence-penalty P]\n"
@@ -3101,11 +3541,14 @@ int main(int argc, char ** argv) {
     }
     if (const char * e = getenv("G9_DFLASH")) dflash_path = e;
     std::string host = "127.0.0.1", alias, mtp_file, api_key, mmproj, video_dir;
+    std::string tmpl_kwargs_arg = getenv("G9_CHAT_TEMPLATE_KWARGS") ? getenv("G9_CHAT_TEMPLATE_KWARGS") : "";
+    json default_tmpl_kwargs = json::object();
     VideoOpts video_def;
     int port = 8080, n_ctx = 32768, mtp_d = -1, n_slots = 1, bmax = 4;   // mtp_d -1: not given (the head file's depth, else off); -2: auto
     int vocab_arg = -1, dfl_n_max = -1;
     float gap_arg = -1;
-    bool think_default = true, kv_q8 = false, ctx_given = false, bmax_given = false;
+    int kv_type = 0;
+    bool think_default = true, ctx_given = false, bmax_given = false;
     SamplerParams sp_def;   // --temp ... --repeat-last-n: what a request gets for the fields it leaves out
     g9rag::Rag rag;
     for (int i = 2; i < argc; ++i) {
@@ -3131,12 +3574,23 @@ int main(int argc, char ** argv) {
         else if (a == "--mtp-gap") gap_arg = std::stof(next());
         else if (a == "--mtp-file") mtp_file = next();
         else if (a == "--dflash") dflash_path = next();
+        else if (a == "--adapter") setenv("G9_ADAPTER", next().c_str(), 1);   // a LoRA GGUF, or off (adapter.h)
+        else if (a == "--adapter-scale") setenv("G9_ADAPTER_SCALE", next().c_str(), 1);
+        else if (a == "--lora" || a == "--lora-scaled") {
+            try {
+                const std::string path = next();
+                if (a == "--lora") adapter_specs.push_back(adapter_stack_spec(path));
+                else adapter_specs.push_back({path, adapter_stack_scale(next())});
+            } catch (const std::exception & e) { fprintf(stderr, "%s\n", e.what()); return 1; }
+        }
         else if (a == "--dflash-file") dflash_path = next();   // Muse Glimmer: the DFlash-2 drafter (Qwen4: as --dflash)
         else if (a == "--dflash-n-max") dfl_n_max = std::stoi(next());   // Muse Glimmer: drafts a DFlash-2 cycle at most (1 .. 15)
         else if (a == "--draft-vocab") vocab_arg = std::max(0, std::stoi(next()));
         else if (a == "--edit-checkpoint") edit_checkpoint = true;
         else if (a == "--sys-checkpoint") sys_checkpoint = true;
         else if (a == "--chat-resume") chat_resume_mb = (size_t) std::max(0, std::stoi(next()));
+        else if (a == "--engine") engine_mode = next();   // auto, off or the name of a plugged-in engine
+        else if (a == "--engine-check") engine_check = true;
         else if (a == "--no-warmup") setenv("G9_WARMUP", "0", 1);   // no load-time warm-up (Engine / InkEngine warmup)
         else if (a == "--alias") alias = next();
         else if (a == "--no-think") think_default = false;
@@ -3148,21 +3602,54 @@ int main(int argc, char ** argv) {
         else if (a == "--frequency-penalty") sp_def.freq_pen = std::stof(next());
         else if (a == "--repeat-penalty") sp_def.rep_pen = std::stof(next());
         else if (a == "--repeat-last-n") sp_def.pen_last_n = std::stoi(next());
-        else if (a == "--kv") kv_q8 = next() == "q8_0";
+        else if (a == "--kv") {
+            const std::string v = next();
+            if (v == "f16") kv_type = 0;
+            else if (v == "q8_0") kv_type = 1;
+            else if (v == "tq4") kv_type = 2;
+            else { fprintf(stderr, "g9-server: unknown --kv %s (expected f16, q8_0, or tq4)\n", v.c_str()); return 1; }
+        }
         else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
         else if (a == "--batch-max") { bmax = std::max(1, std::stoi(next())); bmax_given = true; }
         else if (a == "--mmproj") {
             mmproj = next();
             struct stat sb;
-            if (stat(mmproj.c_str(), &sb) == 0) vision_vram = (size_t) sb.st_size + ((size_t) 1 << 30);   // and its work buffers
+            if (stat(mmproj.c_str(), &sb) == 0) vision_vram = (size_t) sb.st_size + vision_reserve_extra();   // and its work buffers
         }
         else if (a == "--cards") cards_arg = next();
         else if (a == "--video-fps") video_def.fps = std::stof(next());
         else if (a == "--video-max-frames") video_def.max_frames = std::max(1, std::stoi(next()));
         else if (a == "--video-dir") video_dir = next();
+        else if (a == "--chat-template-file") {
+            const std::string p = next();
+            try { (void) Text::resolve_chat_template(p, true); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
+            setenv("G9_CHAT_TEMPLATE_FILE", p.c_str(), 1);
+            unsetenv("G9_CHAT_TEMPLATE");
+        }
+        else if (a == "--chat-template") {
+            const std::string v = next();
+            try { (void) Text::resolve_chat_template(v, false); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
+            setenv("G9_CHAT_TEMPLATE", v.c_str(), 1);
+            unsetenv("G9_CHAT_TEMPLATE_FILE");
+        }
+        else if (a == "--chat-template-kwargs") tmpl_kwargs_arg = next();
         else if (rag.arg(a, next)) {}
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
+    if (!tmpl_kwargs_arg.empty()) {
+        try {
+            default_tmpl_kwargs = json::parse(tmpl_kwargs_arg);
+            if (!default_tmpl_kwargs.is_object()) throw std::invalid_argument("must be a JSON object");
+            if (default_tmpl_kwargs.contains("enable_thinking") && !default_tmpl_kwargs["enable_thinking"].is_boolean()) throw std::invalid_argument("enable_thinking must be true or false");
+        } catch (const std::exception & e) {
+            fprintf(stderr, "g9-server: invalid --chat-template-kwargs / G9_CHAT_TEMPLATE_KWARGS: %s\n", e.what());
+            return 1;
+        }
+    }
+    try {
+        if (adapter_specs.empty()) adapter_specs = adapter_stack_from_env();
+        check_adapter_stack_mode(adapter_specs, !dflash_path.empty() || cards_arg.find(',') != std::string::npos);
+    } catch (const std::exception & e) { fprintf(stderr, "%s\n", e.what()); return 1; }
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
     // embedding / reranker models first: the chat model's fit check then sees the VRAM they hold
     try { rag.load(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
@@ -3171,20 +3658,45 @@ int main(int argc, char ** argv) {
     Arch arch = Arch::QWEN35;
     std::vector<int> cards;
     int ink_dev = 0;   // Inkling's card (ink_card)
+    std::unique_ptr<GenEngine> engp;
     try {   // check the model fits before loading it; the default context shrinks to what fits
         vram_limit_from_env();
         GGUFFile ff;
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
+        if (arch == Arch::QWEN35) kv_type = qwen_kv_type(kv_type);
+        if (!adapter_specs.empty()) {
+            if (arch != Arch::QWEN35) throw std::runtime_error("lora: Qwen models only");
+            fit_extra = adapter_stack_budget(ff, adapter_specs);
+        }
         tool_checkpoint = arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
-                          getenv("G9_TOOL_CHECKPOINT") && std::string(getenv("G9_TOOL_CHECKPOINT")) == "1";
+                          getenv("G9_TOOL_CHECKPOINT") && atoi(getenv("G9_TOOL_CHECKPOINT")) != 0;
         small_schema_room = arch == Arch::QWEN35 && !mc.qwen.moe && mc.qwen.n_embd == 2560 && mc.qwen.n_layer == 32;
         // A later image cannot retroactively checkpoint the first text turn. Require an explicit projector.
         vision_prefix = !mmproj.empty() && !sys_checkpoint && !getenv("G9_SYS_CHECKPOINT") && !edit_checkpoint &&
                         n_slots == 1 && dflash_path.empty() && arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                         mc.qwen.n_layer == 32 && (mc.qwen.n_embd == 2560 || mc.qwen.n_embd == 4096);
         if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::FLINT && arch != Arch::GLIMMER) throw std::runtime_error("unsupported architecture");
+        if (const char * ad = getenv("G9_ADAPTER"); ad && *ad && strcmp(ad, "off") && arch != Arch::QWEN35)
+            throw std::runtime_error("--adapter: Qwen models only");
+        {   // an engine written for this file and card goes first, before any HIP call; without one everything below is as ever
+            const char * ad = getenv("G9_ADAPTER");
+            const bool many = cards_arg.find(',') != std::string::npos;
+            std::string not_for = !mmproj.empty() ? "--mmproj" : ad && *ad && strcmp(ad, "off") ? "--adapter" : many ? "--cards of two or more" : !dflash_path.empty() ? "--dflash" :
+                                  edit_checkpoint ? "--edit-checkpoint" : sys_checkpoint ? "--sys-checkpoint" : chat_resume_mb > 0 ? "--chat-resume" : "";
+            for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_KV_HOST"}) if (const char * e = getenv(v); not_for.empty() && e && *e && strcmp(e, "0")) not_for = v;
+            // The plug-in sees the unmodified GGUF. Only the native engine applies the stack.
+            if (not_for.empty() && !adapter_specs.empty()) not_for = "--lora";
+            // The plug-in ABI can only request f16 or q8_0.
+            if (not_for.empty() && kv_type == 2) not_for = "--kv tq4";
+            g9plug::Want w;
+            w.path = argv[1]; w.file = &ff; w.n_ctx = n_ctx; w.ctx_given = ctx_given; w.slots = n_slots; w.drafts = mtp_d < 0 ? -1 : mtp_d;
+            w.mtp_file = mtp_file; w.kv_q8 = (kv_type == 1); w.hip_in_use = rag.any();
+            engp = plug_engine(w, arch, many || cards_arg.empty() ? 0 : std::stoi(cards_arg), not_for, n_ctx, mtp_d);
+            if (engine_check && !engp) { fprintf(stderr, "g9-server: --engine-check: no plugged-in engine to check\n"); return 2; }
+        }
+        if (!engp) {   // the context Ruby's own engine has room for, and its drafter
         if (arch == Arch::GLIMMER) {
             if (n_slots > 8) { fprintf(stderr, "g9-server: Muse Glimmer: --slots 8 at most\n"); n_slots = 8; }
             if (!cards_arg.empty()) fprintf(stderr, "g9-server: Muse Glimmer: --cards is not used (G9_TSPLIT=a,b splits it over two cards)\n");
@@ -3215,8 +3727,8 @@ int main(int argc, char ** argv) {
             n_slots = 1;
             if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
             mtp_d = 0;
-            if (kv_q8) fprintf(stderr, "g9-server: Flint: f16 KV cache only (--kv q8_0 ignored)\n");
-            kv_q8 = false;
+            if (kv_type) fprintf(stderr, "g9-server: Flint: f16 KV cache only (--kv ignored)\n");
+            kv_type = 0;
             n_ctx = fit_ctx(fit_flint(ff, mc.flint, getenv("G9_FLINT_UB") ? atoi(getenv("G9_FLINT_UB")) : FlintOptions().n_ubatch,
                                       FlintEngine::flint_ckpt_vram(), FlintEngine::flint_swa_keep()), n_ctx, ctx_given, 1, argv[1]);
         }
@@ -3226,8 +3738,9 @@ int main(int argc, char ** argv) {
             if (n_slots > 8) { fprintf(stderr, "g9-server: Inkling: --slots 8 at most\n"); n_slots = 8; }
             if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
             mtp_d = 0;
+            if (kv_type == 2) fprintf(stderr, "g9-server: Inkling: f16 or q8_0 KV only (--kv tq4 -> q8_0)\n");
             n_ctx = fit_ctx(fit_ink(ff, mc.ink, getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch,
-                                    n_slots > 1 ? std::max(1, 4 / n_slots) : 4, kv_q8),
+                                    n_slots > 1 ? std::max(1, 4 / n_slots) : 4, kv_type != 0),
                             n_ctx, ctx_given, n_slots, argv[1]);
         }
         if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && !bmax_given) bmax = n_slots;   // Qwen4 batches all its slots (up to 8)
@@ -3271,28 +3784,32 @@ int main(int argc, char ** argv) {
                 if (cards.size() > 1 || cards[0]) G9_CK(hipSetDevice(cards[i]));
                 struct stat sd;
                 if (!dflash_path.empty() && stat(dflash_path.c_str(), &sd) == 0) fit_extra = DFlash2::vram_bytes((size_t) sd.st_size, per);
-                n_ctx = fit_qwen_ctx(ff, mc.qwen, mtp_d > 0, kv_q8, std::max(1, 4 / per), mtp_file, n_ctx, ctx_given, per, argv[1]);
+                n_ctx = fit_qwen_ctx(ff, mc.qwen, mtp_d > 0, kv_type, std::max(1, 4 / per), mtp_file, n_ctx, ctx_given, per, argv[1]);
             }
         }
+        }
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
-    std::unique_ptr<GenEngine> engp;
     try {
-        if (arch == Arch::QWEN35 && cards.size() > 1) engp = std::make_unique<Cards>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards);
+        if (engp) {} else
+#ifdef G9_TEST_ENGINE   // tests/testbed (CPU, scripted replies): never defined in the shipped server
+        if ((engp = g9_test_engine(argv[1], n_ctx, n_slots))) {} else
+#endif
+        if (arch == Arch::QWEN35 && cards.size() > 1) engp = std::make_unique<Cards>(argv[1], n_ctx, mtp_d, mtp_file, kv_type, n_slots, bmax, cards);
         else
         if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max, n_slots);
-        else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
-        else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
+        else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_type != 0, n_slots, ink_dev);
+        else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_type != 0, ink_dev);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
-        else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards.empty() ? 0 : cards[0]);
+        else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_type, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
-    print_vram_use("g9-server");
+    if (!no_hip) print_vram_use("g9-server");
     Text & tx = *eng.tx;
     const bool ink_chat = tx.inkling_chat();   // Inkling-family reply blocks and reasoning_effort (Text::inkling_parse)
     std::unique_ptr<Vision> vis;   // --mmproj: image input; encoding is serialised (one mtmd context)
     std::mutex vis_mu;
     const bool glim = arch == Arch::GLIMMER;
-    std::unique_ptr<GlimmerImages> gvis;   // Muse Glimmer --mmproj: its own CPU encoder (GlimmerVisionEncoder), not mtmd
+    std::unique_ptr<GlimmerImages> gvis;   // Muse Glimmer --mmproj: its own encoder (GlimmerVisionEncoder), not mtmd
     if (!mmproj.empty() && glim) {
         if (!GlimmerImages::is_glimmer(mmproj)) {
             fprintf(stderr, "g9-server: --mmproj %s: projector type \"%s\", not muse-glimmer-1.5\n", mmproj.c_str(),
@@ -3312,7 +3829,7 @@ int main(int argc, char ** argv) {
         strftime(b, sizeof b, "%Y-%m-%d", &lt);
         glim_date = getenv("G9_GL_DATE") ? getenv("G9_GL_DATE") : b;
     }
-    g9diag::Diag diag({argv[1], alias, arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35", kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
+    g9diag::Diag diag({argv[1], alias, arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35", kv_type == 2 ? "tq4" : kv_type == 1 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });
 
@@ -3342,12 +3859,31 @@ int main(int argc, char ** argv) {
         res.status = st;
         res.set_content(g9api::anth_error(type, msg).dump(), "application/json");
     };
+    auto gemini_error = [](httplib::Response & res, int code, const std::string & msg) {
+        res.status = code;
+        res.set_content(g9gemini::dump(g9gemini::error(code, msg)), "application/json");
+    };
     auto api_of = [](const std::string & path) {   // 'o'penai, o'l'lama, 'a'nthropic
+        if (g9gemini::path(path)) return 'g';
         if (path.rfind("/api/", 0) == 0) return 'l';
         if (path.rfind("/v1/messages", 0) == 0) return 'a';
         return 'o';
     };
 
+    // API #6: per-server lifetime, shared only by authenticated Responses transports.
+    const char *state_opt = getenv("G9_RESPONSES_STATE");
+    const bool state_enabled = state_opt && std::string(state_opt) == "1";
+    if (state_enabled && api_key.empty()) {
+        fprintf(stderr, "g9-server: G9_RESPONSES_STATE=1 requires an API key\n");
+        return 1;
+    }
+    const char * ws_opt = getenv("G9_RESPONSES_WS");
+    const bool ws_enabled = ws_opt && std::string(ws_opt) == "1";
+    if (ws_enabled && api_key.empty()) {
+        fprintf(stderr, "g9-server: G9_RESPONSES_WS=1 requires an API key\n");
+        return 1;
+    }
+    g9api::ResponseState response_state(state_enabled);
     httplib::Server svr;
     if (!api_key.empty())   // every route but /health needs "Authorization: Bearer KEY" or "x-api-key: KEY" (compared in constant time)
         svr.set_pre_routing_handler([&](const httplib::Request & rq, httplib::Response & res) {
@@ -3357,10 +3893,13 @@ int main(int argc, char ** argv) {
                 for (size_t i = 0; i < want.size(); ++i) diff |= (unsigned) (unsigned char) want[i] ^ (unsigned) (i < h.size() ? (unsigned char) h[i] : 0);
                 return diff == 0;
             };
-            if (same(rq.get_header_value("Authorization"), "Bearer " + api_key) || same(rq.get_header_value("x-api-key"), api_key))
+            if (same(rq.get_header_value("Authorization"), "Bearer " + api_key) || same(rq.get_header_value("x-api-key"), api_key) ||
+                (g9gemini::path(rq.path) && rq.get_header_value_count("x-goog-api-key") == 1 &&
+                 same(rq.get_header_value("x-goog-api-key"), api_key)))
                 return httplib::Server::HandlerResponse::Unhandled;
             const char a = api_of(rq.path);
-            if (a == 'l') ollama_err(res, 401, "invalid or missing API key");
+            if (a == 'g') gemini_error(res, 401, "invalid or missing API key");
+            else if (a == 'l') ollama_err(res, 401, "invalid or missing API key");
             else if (a == 'a') anth_err(res, 401, "invalid or missing API key", "authentication_error");
             else {
                 res.status = 401;
@@ -3371,13 +3910,27 @@ int main(int argc, char ** argv) {
         });
     else if (host != "127.0.0.1" && host != "localhost" && host != "::1")
         fprintf(stderr, "g9-server: warning: listening on %s with no --api-key; anyone who can reach this port can use it\n", host.c_str());
+    // Native runtime API: register on the chat listener after its common authentication guard.
+    const g9native::Capabilities native_caps{arch_name, n_ctx, eng.n_slots(),
+                                            (vis && arch != Arch::FLINT) || bool(gvis),
+                                            vis && arch != Arch::FLINT && vis->video(), eng.kv_host()};
+    g9native::routes(svr, !api_key.empty(), native_caps, [&eng] {
+        g9native::Slots slots;
+        eng.native_slots(slots);
+        return slots;
+    }, [] {
+        std::lock_guard<std::mutex> lk(g_met.mu);
+        return g9native::Counters{g_met.n_prompt, g_met.n_reused, g_met.req_ok, g_met.req_err, g_met.n_gen,
+                                  g_met.inflight.load(std::memory_order_relaxed)};
+    }, [] { return g_met.inflight.load(std::memory_order_relaxed); }, cache_snapshot);
     rag.routes(svr);   // /v1/embeddings, /v1/rerank: 501 "not enabled" without --embed / --rerank
     // unknown paths: 404 in the path's API format
     svr.set_error_handler([&](const httplib::Request & rq, httplib::Response & res) {
         if (res.status != 404 || !res.body.empty()) return;
         const char a = api_of(rq.path);
         const std::string m = "no such endpoint: " + rq.method + " " + rq.path;
-        if (a == 'l') ollama_err(res, 404, m);
+        if (a == 'g') gemini_error(res, 404, "no such Gemini endpoint");
+        else if (a == 'l') ollama_err(res, 404, m);
         else if (a == 'a') anth_err(res, 404, m, "not_found_error");
         else oai_err(res, 404, m, "not_found_error");
     });
@@ -3387,7 +3940,8 @@ int main(int argc, char ** argv) {
         try { if (ep) std::rethrow_exception(ep); } catch (const std::exception & e) { m += std::string(": ") + e.what(); } catch (...) {}
         fprintf(stderr, "g9-server: %s %s: %s\n", rq.method.c_str(), rq.path.c_str(), m.c_str());
         const char a = api_of(rq.path);
-        if (a == 'l') ollama_err(res, 500, m);
+        if (a == 'g') gemini_error(res, 500, "internal error");
+        else if (a == 'l') ollama_err(res, 500, m);
         else if (a == 'a') anth_err(res, 500, m, "api_error");
         else oai_err(res, 500, m, "server_error");
     });
@@ -3426,7 +3980,7 @@ int main(int argc, char ** argv) {
         put("ruby_slots", "gauge", "Slots.", eng.n_slots());
         put("ruby_kv_host", "gauge", "1 if the KV cache is in host RAM (--kv-host / G9_KV_HOST).", eng.kv_host() ? 1 : 0);
         size_t fr = 0, tot = 0;
-        if (hipMemGetInfo(&fr, &tot) == hipSuccess) {
+        if (!no_hip && hipMemGetInfo(&fr, &tot) == hipSuccess) {
             put("ruby_vram_used_bytes", "gauge", "VRAM in use on the GPU.", (double) (tot - fr));
             put("ruby_vram_total_bytes", "gauge", "VRAM on the GPU.", (double) tot);
         }
@@ -3442,6 +3996,15 @@ int main(int argc, char ** argv) {
         rag.model_entries(j["data"]);
         res.set_content(j.dump(), "application/json");
     });
+
+    // API81 management: register once after common auth, independently of /v1/models.
+    {
+        json inventory = json::array({g9models::ready_model(alias, "chat", n_ctx)});
+        json rag_models = json::array();
+        rag.model_entries(rag_models);
+        g9models::append_rag(inventory, rag_models);
+        g9models::routes(svr, !api_key.empty(), inventory);
+    }
 
     // ---- an OpenAI chat body -> Prep (throws on a bad request: the caller answers 400)
     auto sampler_from = [&sp_def](const json & body, GenReq & g) {
@@ -3486,11 +4049,17 @@ int main(int argc, char ** argv) {
                     std::chrono::duration<double, std::milli>(clk::now() - t0).count());
         return b >= 256 && b < (int) toks.size() - 1 ? b : 0;
     };
-    auto prepare = [&](json body) {
+    // An OpenAI request's tools (Chat or Responses); names: the Responses tools that are not plain functions.
+    struct OpenAITools { const json * names = nullptr; };
+    auto prepare = [&](json body, const OpenAITools * openai = nullptr) {
         Prep p;
         GenReq & g = p.g;
         g9api::drop_nulls(body);
         if (!body.is_object()) throw std::invalid_argument("the request body must be a JSON object");
+        // before a named choice narrows the tools
+        if (openai) p.tools.read(body, openai->names);
+        bool strict = p.tools.strict.active() && !p.tools.strict.none;
+        if (strict && glim) { p.tools.no_strict("this model has no tool grammar"); strict = false; }
         // tool_choice naming one function: offer only that tool, and require a call
         if (body.contains("tool_choice") && body["tool_choice"].is_object()) {
             const json & tc = body["tool_choice"];
@@ -3574,7 +4143,7 @@ int main(int argc, char ** argv) {
                 }
                 p.toks.swap(out);
                 g.enc_hits = hits;
-                fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (Muse Glimmer CPU encoder, %.0f ms encoding), %zu prompt tokens\n",
+                fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (Muse Glimmer encoder, %.0f ms encoding), %zu prompt tokens\n",
                         npatch, npatch == 1 ? "" : "s", hits, std::chrono::duration<double, std::milli>(clk::now() - te).count(), enc_ms, p.toks.size());
             }
             if (body.value("logprobs", false)) {
@@ -3588,6 +4157,7 @@ int main(int argc, char ** argv) {
             gl::ParseOptions po;
             po.tools = tools.empty() ? json() : tools;
             po.parallel_tool_calls = body.value("parallel_tool_calls", true);
+            p.tools.calls.parallel = po.parallel_tool_calls;
             po.prefilled_recipient = rd.prefilled_recipient;
             auto to_msg = [](const gl::Msg & m) {
                 common_chat_msg c;
@@ -3635,14 +4205,31 @@ int main(int argc, char ** argv) {
         const bool par_def = par_tmpl && common_chat_templates_get_caps(tx.templates()).value("supports_parallel_tool_calls", false);
         in.parallel_tool_calls = body.contains("parallel_tool_calls") && !body["parallel_tool_calls"].is_null()
                                      ? body["parallel_tool_calls"].get<bool>() : par_def;
+        p.tools.calls.parallel = in.parallel_tool_calls;
         in.add_generation_prompt = true;
         in.use_jinja = true;
         in.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        // Apply server default chat_template_kwargs, then per-request chat_template_kwargs (e.g. terse, preserve_thinking,
+        // escape_special_tokens, suppress_tool_instructions). enable_thinking and reasoning_effort are handled below.
+        if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_null()) body.erase("chat_template_kwargs");   // null: not given
+        if (body.contains("chat_template_kwargs") && !body["chat_template_kwargs"].is_object())
+            throw std::invalid_argument("chat_template_kwargs must be a JSON object");
+        for (auto & [k, v] : default_tmpl_kwargs.items()) {
+            if (k != "enable_thinking" && k != "reasoning_effort") in.chat_template_kwargs[k] = v.dump();
+        }
+        if (body.contains("chat_template_kwargs")) {
+            for (auto & [k, v] : body["chat_template_kwargs"].items()) {
+                if (k != "enable_thinking" && k != "reasoning_effort") in.chat_template_kwargs[k] = v.dump();
+            }
+        }
         bool think = think_default, think_set = false;   // think_set: the request said (not the server default)
+        if (default_tmpl_kwargs.contains("enable_thinking")) think = default_tmpl_kwargs["enable_thinking"].get<bool>();
         if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("enable_thinking")) { think = body["chat_template_kwargs"]["enable_thinking"].get<bool>(); think_set = true; }
         if (body.contains("enable_thinking")) { think = body["enable_thinking"].get<bool>(); think_set = true; }
         in.enable_thinking = think;
         json re;
+        // the server's own effort gives way to a request that turns thinking on or off
+        if (default_tmpl_kwargs.contains("reasoning_effort") && !think_set) re = default_tmpl_kwargs["reasoning_effort"];
         if (body.contains("reasoning_effort")) re = body["reasoning_effort"];
         if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("reasoning_effort")) re = body["chat_template_kwargs"]["reasoning_effort"];
         if (ink_chat) {   // the Inkling template reads reasoning_effort (none .. max or 0 .. 0.99), not enable_thinking
@@ -3670,6 +4257,18 @@ int main(int argc, char ** argv) {
         // Qwen: the template's required grammar lets text come before the call (and then the model cannot stop);
         // instead its tool-call grammar (tool_choice auto) applies from the first answer token, not lazily
         if (need_call && !ink_chat) in.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+        if (!schema.is_null() && !in.tools.empty() && !need_call && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+            // the grammar below takes a call or the JSON answer and no other text. A model that is not told so finds its
+            // answer blocked and calls a tool again, without end (codex exec --output-schema)
+            const std::string say = "When you are done with the tools, or need none, give your final answer as JSON only, with no other text. It must match this JSON schema:\n" + schema.dump();
+            if (in.messages.empty() || (in.messages[0].role != "system" && in.messages[0].role != "developer")) {
+                common_chat_msg m; m.role = "system"; m.content = say;
+                in.messages.insert(in.messages.begin(), m);
+            } else if (!in.messages[0].content_parts.empty()) {
+                common_chat_msg_content_part t; t.type = "text"; t.text = "\n\n" + say;
+                in.messages[0].content_parts.push_back(t);
+            } else in.messages[0].content += "\n\n" + say;
+        }
         common_chat_params & cp = *p.cp;
         cp = common_chat_templates_apply(tx.templates(), in);
         auto pp = std::make_shared<common_chat_parser_params>(cp);
@@ -3690,11 +4289,19 @@ int main(int argc, char ** argv) {
             g.grammar = gp;
         } else if (!ink_chat && cp.grammar_lazy && !cp.grammar.empty() && !(getenv("G9_TOOL_GRAMMAR") && atoi(getenv("G9_TOOL_GRAMMAR")) == 0)) g.grammar = p.cp;
         if (!schema.is_null()) {   // response_format: the answer (after any thinking) is JSON matching the schema
-            if (!in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE)
-                throw std::invalid_argument("response_format json_object / json_schema cannot be combined with tools");
+            // beside tools the reply is a tool call or the JSON answer (codex exec --output-schema sends both); a required call wins
+            const bool beside = !in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
             auto gp = std::make_shared<common_chat_params>();
             gp->grammar = json_schema_to_grammar(common_json::parse(schema.dump()));
-            if (ink_chat) {
+            if (beside && need_call && !ink_chat) gp = nullptr;   // the grammar set above
+            else if (beside && !ink_chat) {
+                const std::string calls = g9api::grammar_calls_required(cp.grammar);
+                if (calls.empty()) throw std::invalid_argument("response_format json_object / json_schema cannot be combined with tools on this model");
+                gp->grammar = g9api::grammar_calls_or_answer(calls, gp->grammar);
+                gp->grammar_lazy = false;
+                gp->generation_prompt = cp.generation_prompt;
+                gp->preserved_tokens = cp.preserved_tokens;
+            } else if (ink_chat) {
                 // Inkling's answer is a block <|content_text|>...<|end_message|> after its thinking blocks: a lazy grammar
                 // from <|content_text|> (grammar literals match a control token's text) to <|end_message|>, then the end
                 std::string & gm = gp->grammar;
@@ -3711,7 +4318,7 @@ int main(int argc, char ** argv) {
                 gp->grammar_lazy = false;
                 gp->generation_prompt = cp.generation_prompt;   // the thinking the template opened stays free
             }
-            g.grammar = gp;
+            if (gp) g.grammar = gp;
         }
         if (ink_chat && need_call) {
             // Inkling, tool_choice required: no text block (<|content_text|> is never sampled), and its tool block
@@ -3742,6 +4349,12 @@ int main(int argc, char ** argv) {
             auto one = [&](const char * t) { const auto v = tx.tokenize(t, false, true); return v.size() == 1 ? v[0] : -1; };
             g.ink_call = one("<|content_invoke_tool_json|>"); g.ink_text = one("<|content_text|>"); g.ink_think = one("<|content_thinking|>");
             if (g.ink_call < 0 || g.ink_text < 0 || g.ink_think < 0) throw std::runtime_error("internal: Inkling's block tokens not found");
+        }
+        if (strict) {
+            // The sampler tolerates a grammar that did not compile: look here whether there is one to hold the model to.
+            Sampler probe(g.sp, tx.n_vocab());
+            if (!g.grammar || g.grammar->grammar.empty()) p.tools.no_strict("no tool grammar for this template and tool_choice");
+            else if (!probe.set_tool_grammar(tx, *g.grammar)) p.tools.no_strict("the tool grammar did not compile");
         }
         if (body.value("logprobs", false)) {   // OpenAI: logprobs true, top_logprobs 0 .. 20
             const int n = body.value("top_logprobs", 0);
@@ -3826,7 +4439,8 @@ int main(int argc, char ** argv) {
         if (ink_chat) p.consumed = [ink_tools](const std::string & text) { size_t e; Text::inkling_parse(text, ink_tools, false, &e); return e; };
         return p;
     };
-    // a raw prompt (Ollama generate with raw): no template, the reply is plain text
+    auto parse_plain = [](const std::string & text, bool) { common_chat_msg m; m.role = "assistant"; m.content = text; return m; };
+    // a raw prompt: no template, the reply is plain text
     auto prepare_raw = [&](const std::string & prompt, const json & body) {
         Prep p;
         if (prompt.empty()) throw std::invalid_argument("prompt is empty");
@@ -3835,10 +4449,11 @@ int main(int argc, char ** argv) {
         sampler_from(body, p.g);
         if (!g9api::response_schema(body.contains("response_format") ? body["response_format"] : json()).is_null())
             throw std::invalid_argument("format is not supported with raw");
-        p.parse = [](const std::string & text, bool) { common_chat_msg m; m.role = "assistant"; m.content = text; return m; };
+        p.parse = parse_plain;
         return p;
     };
     auto parse_body = [](const httplib::Request & rq, json & body) -> std::string {   // "" or what is wrong
+        if (g9api::too_deep(rq.body)) return "bad json: nested too deeply";
         try { body = json::parse(rq.body); } catch (const std::exception & e) { return std::string("bad json: ") + e.what(); }
         return "";
     };
@@ -3862,29 +4477,56 @@ int main(int argc, char ** argv) {
                " of them. However, your messages resulted in " +
                std::to_string(p.toks.size()) + " tokens. Please reduce the length of the messages.";
     };
-    auto oai_too_long = [&](httplib::Response & res, const Prep & p) {
+    auto oai_too_long = [&](httplib::Response & res, const Prep & p, const char * param = "messages") {
         res.status = 400;
-        res.set_content(json{{"error", {{"message", too_long_msg(p)}, {"type", "invalid_request_error"}, {"param", "messages"},
+        res.set_content(json{{"error", {{"message", too_long_msg(p)}, {"type", "invalid_request_error"}, {"param", param},
                                         {"code", "context_length_exceeded"}, {"n_prompt_tokens", (int) p.toks.size()}, {"n_ctx", n_ctx}}}}.dump(),
                         "application/json");
     };
+
+    // A turn that will generate is bound to its session's prompt cache last: once, with its final prompt, when that fits.
+    // Token counts, warm-ups and compaction alone never bind or reset.
+    auto cache_request = [&](const httplib::Request & rq, const json & body) {
+        return g9cache::validate(body, rq.get_header_value_count("X-Ruby-Session"),
+            rq.get_header_value("X-Ruby-Session"), !api_key.empty());
+    };
+    auto cache_bind = [&](const g9cache::Request & req, Prep & p) {
+        if (!too_long(p)) p.g.scope = prompt_cache.bind(req);
+    };
+
+#include "g9-fim-routes.inc"
+#include "g9-gemini-routes.inc"
 
     // ======================================================== OpenAI: POST /v1/chat/completions
     svr.Post("/v1/chat/completions", [&](const httplib::Request & rq, httplib::Response & res) {
         json body;
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         Prep p;
-        try { p = prepare(body); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        static const OpenAITools chat;
+        try {
+            const auto cache = cache_request(rq, body);
+            p = prepare(body, &chat);
+            cache_bind(cache, p);
+        } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p); return; }
         const std::string id = rand_id("chatcmpl-");
         const int64_t created = time(nullptr);
-        auto usage = [](const GenOut & o) {
-            return json{{"prompt_tokens", o.n_prompt}, {"completion_tokens", o.n_gen}, {"total_tokens", o.n_prompt + o.n_gen}};
+        auto usage = [scoped = bool(p.g.scope)](const GenOut & o) {
+            json u{{"prompt_tokens", o.n_prompt}, {"completion_tokens", o.n_gen}, {"total_tokens", o.n_prompt + o.n_gen}};
+            if (scoped) u["prompt_tokens_details"] = {{"cached_tokens", o.n_reused}};
+            return u;
         };
-        auto timings = [](const GenOut & o) {
+        auto timings = [mtp_d](const GenOut & o) {
             json t = {{"prompt_n", o.n_prompt - o.n_reused}, {"cache_n", o.n_reused}, {"prompt_ms", o.t_prompt * 1e3},
                       {"predicted_n", o.n_gen}, {"predicted_ms", o.t_gen * 1e3}, {"predicted_per_second", o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0}};
-            if (o.cycles) t["draft_accepted_per_cycle"] = (double) o.accepted / o.cycles;
+            if (o.cycles) {
+                t["draft_accepted_per_cycle"] = (double) o.accepted / o.cycles;
+                json d = {{"max_depth", mtp_d}, {"gap", mtp_gap}, {"vocab", draft_vocab}};   // vocab 0: full, or chosen each cycle
+                static const char * const who[] = {"mtp", "lookup", "dflash"};
+                for (int k = 0; k < 3; ++k)
+                    if (o.by[k].cycles) d[who[k]] = {{"cycles", o.by[k].cycles}, {"drafted", o.by[k].tokens}, {"accepted", o.by[k].kept}};
+                t["draft"] = d;
+            }
             if (o.img_rows) { t["image_rows"] = o.img_rows; t["image_rows_reused"] = o.img_rows_reused; t["image_encoder_cache_hits"] = o.enc_hits; }
             return t;
         };
@@ -3909,7 +4551,6 @@ int main(int argc, char ** argv) {
             return json{{"content", c}};
         };
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
-        p.g.session = session_key(rq);
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
@@ -3958,6 +4599,7 @@ int main(int argc, char ** argv) {
             } catch (const std::exception & e) {
                 send(json{{"error", {{"message", e.what()}, {"type", "server_error"}, {"code", 500}}}}); ka.stop(); sink.done(); return false;
             }
+            if (o.finish == "cancelled") { ka.stop(); sink.done(); return false; }
             if (o.finish == "stop" && guard.unfinished_call()) {
                 fprintf(stderr, "g9-server: the model's tool call cannot be read to its end: stream ended with an error\n");
                 send(json{{"error", {{"message", "server error: the model wrote a tool call that cannot be read to its end; do not run it, retry the request"},
@@ -3981,6 +4623,122 @@ int main(int argc, char ** argv) {
             return true;
         });
     });
+
+    // ======================================================== OpenAI: POST /v1/responses, /v1/responses/input_tokens
+    // Stateless unless G9_RESPONSES_STATE=1: the conversation comes whole in `input` and previous_response_id is a 400.
+    g9api::response_routes(svr, response_state);
+    g9api::ApiRoutes<httplib::Server> routes{svr};
+    // One Responses turn, for HTTP, SSE and WebSockets: its saved history is put into `body` first (state), then it is prepared
+    // here, generated, and ended by g9api::end_response / finish_turn.
+    struct ResponsesTurn {
+        json body, base;                      // the request with its history; the response object without its output
+        g9api::ResponseState::Turn state;
+        g9api::RespItems items;               // the reply's output items
+        Prep p;
+        json compaction;                      // the compaction item that opens the reply, null: none
+        bool compact_only = false;            // it is the whole reply (compaction_trigger)
+        size_t compact_before = 0;            // the prompt's tokens before it
+    };
+    // Codex adds developer messages during a chat. Whether the template takes one there (Qwen4) or raises an error (Qwen3.8):
+    const bool late_system = [&] {
+        try {
+            const json turn = json::parse(R"({"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"system","content":"zqx"},{"role":"user","content":"c"}]})");
+            std::string seen;
+            for (int32_t x : prepare(turn).toks) seen += tx.piece(x, true);
+            return seen.find("zqx") != std::string::npos;
+        } catch (const std::exception &) { return false; }
+    }();
+    auto render_responses = [&](ResponsesTurn & t, const json * input = nullptr) {   // input: in place of the body's
+        json b = t.body;
+        if (input) b["input"] = *input;
+        json oai = g9api::responses_to_oai(std::move(b), &t.items.names, late_system);
+        const OpenAITools tools{&t.items.names};
+        return prepare(std::move(oai), &tools);
+    };
+#include "responses-compact-http.inc"
+    auto open_response = [&](ResponsesTurn & t) {   // the response object the reply's events carry
+        t.items.new_id = [](const char * pre) { return rand_id(pre); };
+        t.base = g9api::resp_object(t.body, rand_id("resp_"), alias);
+        response_state.decorate(t.state, t.base);
+    };
+    auto prepare_responses = [&](const httplib::Request & rq, ResponsesTurn & t, bool generate) {   // generate false: checked or counted only
+        const auto cache = generate ? cache_request(rq, t.body) : g9cache::Request{};
+        if (compact_codec.ready()) compact_turn(rq, t, generate);
+        else t.p = render_responses(t);
+        if (generate && !t.compact_only) cache_bind(cache, t.p);
+        open_response(t);
+    };
+    auto respond = [&eng, compact_usage](ResponsesTurn & t, const std::function<bool(const char *, const json &)> & end) {
+        const json only = t.compact_only ? compact_usage(t.compact_before) : json();
+        return g9api::stream_responses([&](StreamGuard & guard, const std::function<bool(const common_chat_msg_diff &)> & feed) {
+            return run_streamed(eng, t.p, guard, feed);
+        }, *t.p.g.gone, t.base, t.items, end, t.compaction, only);
+    };
+    routes.input_tokens([&](const httplib::Request & rq, httplib::Response & res) {
+        ResponsesTurn t;
+        if (auto e = parse_body(rq, t.body); !e.empty()) { oai_err(res, 400, e); return; }
+        try {
+            t.state = response_state.begin(t.body, g9api::response_session(rq));   // read only
+            if (t.body.is_object()) t.body.erase("stream");
+            prepare_responses(rq, t, false);
+            res.set_content(json{{"object", "response.input_tokens"}, {"input_tokens", (int) t.p.toks.size()}}.dump(), "application/json");
+        } catch (const g9api::StateError &e) { oai_err(res, e.status, e.what()); }
+        catch (const compact::Error & e) { compact_error(res, e); }
+        catch (const std::exception & e) { oai_err(res, 400, e.what()); }
+    });
+    routes.responses([&](const httplib::Request & rq, httplib::Response & res) {
+        auto t = std::make_shared<ResponsesTurn>();
+        if (auto e = parse_body(rq, t->body); !e.empty()) { oai_err(res, 400, e); return; }
+        try {
+            t->state = response_state.begin(t->body, g9api::response_session(rq));
+            prepare_responses(rq, *t, true);
+        } catch (const g9api::StateError &e) { oai_err(res, e.status, e.what()); return; }
+        catch (const compact::Error & e) { compact_error(res, e); return; }
+        catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        Prep & p = t->p;
+        if (!t->compact_only && too_long(p)) { oai_too_long(res, p, "input"); return; }
+        const bool saved = !t->state.session.empty() || !t->compaction.is_null();
+        if (saved) res.set_header("Cache-Control", "private, no-store");
+        p.g.gone = std::make_shared<std::atomic<bool>>(false);
+        if (!p.stream) {
+            Reply r;
+            auto & items = t->items;
+            auto finish = [&](const json & reply) {
+                g9api::finish_turn(response_state, t->state, reply,
+                    [&] { return !p.g.gone->load() && !rq.is_connection_closed(); },
+                    [&](const json & final) { res.set_content(final.dump(-1, ' ', false, json::error_handler_t::replace), "application/json"); return true; });
+            };
+            if (!t->compaction.is_null()) items.output.push_back(t->compaction);
+            if (t->compact_only) { finish(g9api::resp_done(t->base, items.output, "completed", compact_usage(t->compact_before))); return; }
+            try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
+            const bool cut = r.o.finish == "length" && r.msg.tool_calls.empty();   // a call cut by the limit is text here (run_whole)
+            if (p.g.gone->load()) return;
+            if (r.o.finish == "cancelled") { oai_err(res, 503, "generation cancelled", "server_error"); return; }
+            items.whole(oai_message(r.msg));
+            items.close(!cut);
+            if (items.invalid_call) { oai_err(res, 500, "invalid tool arguments", "server_error"); return; }
+            finish(g9api::resp_done(t->base, items.output, cut ? "incomplete" : "completed",
+                                    g9api::responses_usage(r.o.n_prompt, r.o.n_reused, r.o.n_gen, items.output)));
+            return;
+        }
+        if (!saved) res.set_header("Cache-Control", "no-cache");
+        res.set_chunked_content_provider("text/event-stream", [&response_state, &respond, t](size_t, httplib::DataSink & sink) {
+            const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
+            const auto gone = t->p.g.gone;
+            // the keep-alive is an event, not a comment line: Codex gives up on a stream with no event for five minutes
+            KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping),
+                         "event: keepalive\ndata: {\"type\": \"keepalive\"}\n\n", gone, [&sink] { return sink.is_writable(); });
+            t->items.send = [&](const char * ev, const json & j) { return ka.write(std::string("event: ") + ev + "\ndata: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
+            if (!respond(*t, [&](const char * type, const json & final) {
+                    return !gone->load() && g9api::end_response(response_state, t->state, t->items, type, final,
+                                                                [&] { return !gone->load() && sink.is_writable(); });
+                })) return false;
+            ka.stop();
+            sink.done();
+            return true;
+        });
+    });
+#include "g9-responses-ws.inc"
 
     // ======================================================== /tokenize, /detokenize (llama-server's shapes)
     svr.Post("/tokenize", [&](const httplib::Request & rq, httplib::Response & res) {
@@ -4033,22 +4791,26 @@ int main(int argc, char ** argv) {
             if (gen) {
                 g9api::drop_nulls(body);
                 const bool has_img = body.is_object() && body.contains("images") && body["images"].is_array() && !body["images"].empty();
-                if (body.is_object() && !has_img && (!body.contains("prompt") || (body["prompt"].is_string() && body["prompt"].get<std::string>().empty()))) {
+                const auto fim_suffix = g9fim::ollama_suffix(body);
+                if (!fim_suffix && body.is_object() && !has_img && (!body.contains("prompt") || (body["prompt"].is_string() && body["prompt"].get<std::string>().empty()))) {
                     // no prompt: Ollama loads the model (it is loaded) and answers done
                     res.set_content(json{{"model", model}, {"created_at", g9api::rfc3339_now()}, {"response", ""}, {"done", true}, {"done_reason", "load"}}.dump(),
                                     "application/json");
                     return;
                 }
-                const json o = g9api::ollama_generate_to_oai(body);
-                if (body.value("raw", false)) {
-                    if (has_img) throw std::invalid_argument("images are not supported with raw");
-                    p = prepare_raw(body.value("prompt", std::string()), o);
-                } else p = prepare(o);
+                if (fim_suffix) {
+                    p = prepare_fim(body.value("prompt", std::string()), *fim_suffix, g9fim::ollama_options(body));
+                } else {
+                    const json o = g9api::ollama_generate_to_oai(body);
+                    if (body.value("raw", false)) {
+                        if (has_img) throw std::invalid_argument("images are not supported with raw");
+                        p = prepare_raw(body.value("prompt", std::string()), o);
+                    } else p = prepare(o);
+                }
             } else p = prepare(g9api::ollama_chat_to_oai(body));
         } catch (const std::exception & e) { ollama_err(res, 400, e.what()); return; }
         if (too_long(p)) { ollama_err(res, 400, too_long_msg(p)); return; }
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
-        p.g.session = session_key(rq);
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { ollama_err(res, 500, e.what()); return; }
@@ -4073,7 +4835,15 @@ int main(int argc, char ** argv) {
         }
         // NDJSON: one object a line. No keep-alive lines (NDJSON has no comment line; Ollama sends none either).
         res.set_chunked_content_provider("application/x-ndjson", [&eng, p, model, gen, ollama_stats](size_t, httplib::DataSink & sink) {
-            auto line = [&](const json & j) { const std::string s = j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n"; return sink.write(s.data(), s.size()); };
+            auto write = [&sink](const char * data, size_t size) { return sink.write(data, size); };
+            std::unique_ptr<KeepAlive> watch;
+            if (p.g.fim.prefix >= 0)
+                watch = std::make_unique<KeepAlive>(write, std::chrono::milliseconds(0), "", p.g.gone,
+                                                    [&sink]() { return sink.is_writable(); });
+            auto line = [&](const json & j) {
+                const std::string s = j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
+                return watch ? watch->write(s) : write(s.data(), s.size());
+            };
             auto part = [&](const std::string & content, const std::string & thinking) {
                 json j = {{"model", model}, {"created_at", g9api::rfc3339_now()}};
                 if (gen) { j["response"] = content; if (!thinking.empty()) j["thinking"] = thinking; }
@@ -4089,7 +4859,17 @@ int main(int argc, char ** argv) {
                     if (!d.content_delta.empty() && !line(part(d.content_delta, ""))) return false;
                     return true;   // tool calls go out whole at the end (Ollama sends a call in one piece)
                 });
-            } catch (const std::exception & e) { line(json{{"error", e.what()}}); sink.done(); return false; }
+            } catch (const std::exception & e) {
+                line(json{{"error", e.what()}});
+                watch.reset();
+                sink.done();
+                return false;
+            }
+            if (watch && (o.finish == "cancelled" || p.g.gone->load())) {
+                watch.reset();
+                sink.done();
+                return false;
+            }
             if (o.finish == "stop" && guard.unfinished_call()) {
                 line(json{{"error", "server error: the model wrote a tool call that cannot be read to its end; do not run it, retry the request"}});
                 sink.done();
@@ -4105,6 +4885,7 @@ int main(int argc, char ** argv) {
             last["done_reason"] = g9api::ollama_done_reason(o.finish);
             ollama_stats(last, o);
             line(last);
+            watch.reset();
             sink.done();
             return true;
         });
@@ -4126,7 +4907,7 @@ int main(int argc, char ** argv) {
         m.erase("modified_at");
         size_t fr = 0, tot = 0;
         m["expires_at"] = "2999-01-01T00:00:00Z";   // never unloaded
-        m["size_vram"] = hipMemGetInfo(&fr, &tot) == hipSuccess ? (int64_t) (tot - fr) : model_bytes;
+        m["size_vram"] = !no_hip && hipMemGetInfo(&fr, &tot) == hipSuccess ? (int64_t) (tot - fr) : model_bytes;
         m["context_length"] = n_ctx;
         res.set_content(json{{"models", json::array({m})}}.dump(), "application/json");
     });
@@ -4135,7 +4916,13 @@ int main(int argc, char ** argv) {
         if (auto e = parse_body(rq, body); !e.empty()) { ollama_err(res, 400, e); return; }
         json caps = json::array({"completion", "tools", "thinking"});
         if (vis || gvis) caps.push_back("vision");
-        json j = {{"modelfile", ""}, {"parameters", ""}, {"template", ""}, {"details", ollama_details()},
+        std::string tmpl;   // clients (Continue) send a suffix only to a model whose template has one
+        if (fim.prefix >= 0) {
+            caps.push_back("insert");
+            tmpl = "{{ if .Suffix }}" + tx.piece(fim.prefix, true) + "{{ .Prompt }}" + tx.piece(fim.suffix, true) + "{{ .Suffix }}" + tx.piece(fim.middle, true) +
+                   "{{ else }}{{ .Prompt }}{{ end }}";
+        }
+        json j = {{"modelfile", ""}, {"parameters", ""}, {"template", tmpl}, {"details", ollama_details()},
                   {"model_info", {{"general.architecture", arch_name}, {arch_name + ".context_length", n_ctx}}},
                   {"capabilities", caps}, {"modified_at", g9api::rfc3339_now()}};
         res.set_content(j.dump(), "application/json");
@@ -4180,7 +4967,6 @@ int main(int argc, char ** argv) {
             return "";
         };
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
-        p.g.session = session_key(rq);
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { anth_err(res, 500, e.what(), "api_error"); return; }

@@ -5,6 +5,8 @@
 //  - activations through scalar loads (address space 4), shared by the 64 lanes (rows) of a wave,
 //  - compile-time byte offsets into the superblock registers (alignbyte for 2-byte aligned fields).
 
+#include "iq3_items_math.h"
+
 #define CAS __attribute__((address_space(4)))
 #ifndef G9_FAST_WPE
 #define G9_FAST_WPE 4   // waves per SIMD the fast kernels are built for (4: <= 64 VGPRs, 3: <= 84)
@@ -55,8 +57,7 @@ template <> struct Fast<GGML_TYPE_IQ3_XXS> {
                 sumi = __builtin_amdgcn_sdot4(apply_sgn(g2, s8 >> 4), YQ(ib, 2 * l + 1), sumi, false);
             }
             const int ls = aux >> 28;
-            sumi = (ls * sumi + sumi / 2) / 2;
-            s += dw * YD(ib) * sumi;
+            s += iq3_items_term<true>(dw, YD(ib), ls, sumi);
         }
         return s;
     }
@@ -85,8 +86,8 @@ template <> struct Fast<GGML_TYPE_IQ3_S> {
                 sumi = __builtin_amdgcn_sdot4(apply_sgn(lds[i1], sp & 15), YQ(ib, 2 * l), sumi, false);
                 sumi = __builtin_amdgcn_sdot4(apply_sgn(lds[i2], sp >> 4), YQ(ib, 2 * l + 1), sumi, false);
             }
-            sumi *= 1 + 2 * ((rd8(BO + 106 + ib / 2) >> (4 * (ib & 1))) & 0x0F);
-            s += dw * YD(ib) * sumi;
+            const int ls = (rd8(BO + 106 + ib / 2) >> (4 * (ib & 1))) & 0x0F;
+            s += iq3_items_term<false>(dw, YD(ib), ls, sumi);
         }
         return s;
     }
@@ -178,12 +179,13 @@ template <> struct Fast<GGML_TYPE_IQ2_XS> {
     }
 };
 
-// 16-entry signed byte table lookup of the 4 nibbles in the bytes of n (n & 0x0F0F0F0F); tab = 4 words of the table
+// 16-entry signed byte table lookup of the 4 nibbles in the bytes of n (low nibbles; high nibbles ignored); tab = 4 words of the table
 static __device__ __forceinline__ int tab16(uint32_t n, const uint32_t (&tab)[4]) {
-    const uint32_t lo = __builtin_amdgcn_perm(tab[1], tab[0], n & 0x07070707u);
-    const uint32_t hi = __builtin_amdgcn_perm(tab[3], tab[2], n & 0x07070707u);
-    const uint32_t m = __builtin_amdgcn_perm(0u, 0u, ((n >> 3) & 0x01010101u) | 0x0C0C0C0Cu);
-    return (int) ((hi & m) | (lo & ~m));
+    const uint32_t sel = n & 0x07070707u;
+    const uint32_t lo = __builtin_amdgcn_perm(tab[1], tab[0], sel);
+    const uint32_t hi = __builtin_amdgcn_perm(tab[3], tab[2], sel);
+    const uint32_t fs = ((n >> 1) & 0x04040404u) | 0x03020100u;
+    return (int) __builtin_amdgcn_perm(hi, lo, fs);
 }
 
 // ---- IQ4_XS: d@0, scales_h@2 (u16), scales_l[4]@4, qs[128]@8

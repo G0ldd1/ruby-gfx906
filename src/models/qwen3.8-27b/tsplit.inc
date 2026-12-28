@@ -45,7 +45,7 @@ struct TsComm {
     int dev[2] = {0, 1};
     float * buf[2] = {};      // host pointers: 2 slots of TS_FLOATS a rank
     int * flags = nullptr;    // [rank][slot][TS_NB] x TS_FS
-    int * err = nullptr;
+    int * err = nullptr;      // ts_wait.h: TS_ERR ints a rank
     float * dbuf[2][2] = {};  // device pointers: [card of rank r][buffer of rank q]
     int * dflags[2] = {};
     int * dfl[2][2] = {};     // [card of rank r][flags of rank q], slot 0 (rs_p2p.inc may move rank B's into A's VRAM)
@@ -74,9 +74,9 @@ struct TsComm {
         }
         for (int r = 0; r < 2; ++r) G9_CK(hipHostMalloc((void **) &buf[r], 2 * TS_FLOATS * 4, fl));
         G9_CK(hipHostMalloc((void **) &flags, FLAG_INTS * 4, fl));
-        G9_CK(hipHostMalloc((void **) &err, 64, fl));
+        G9_CK(hipHostMalloc((void **) &err, 2 * TS_ERR * 4, fl));
         memset(flags, 0, FLAG_INTS * 4);
-        *err = 0;
+        memset(err, 0, 2 * TS_ERR * 4);
         for (int r = 0; r < 2; ++r) {
             G9_CK(hipSetDevice(dev[r]));
             for (int q = 0; q < 2; ++q) G9_CK(hipHostGetDevicePointer((void **) &dbuf[r][q], buf[q], 0));
@@ -87,6 +87,7 @@ struct TsComm {
             G9_CK(hipHostGetDevicePointer((void **) &dflags[r], flags, 0));
             for (int q = 0; q < 2; ++q) dfl[r][q] = dflags[r] + (size_t) q * 2 * TS_NB * TS_FS;
             G9_CK(hipHostGetDevicePointer((void **) &derr[r], err, 0));
+            derr[r] += r * TS_ERR;
             G9_CK(hipMalloc((void **) &stg[r], 2 * TS_FLOATS * 4));
             int khz = 0;
             G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev[r]));
@@ -118,10 +119,10 @@ struct TsComm {
     }
     void join(int r, const void * src, int64_t ss, void * dst, int64_t ds, int w, int n, hipStream_t s);   // qwen4_rsplit.inc
     void check() const {
-        if (*(volatile int *) err) {
-            fprintf(stderr, "g9: tensor split: an all-reduce waited 30 s for the other card (sum %d): the two ranks diverged\n", *err);
-            abort();
-        }
+        int e[2 * TS_ERR];
+        for (int i = 0; i < 2 * TS_ERR; ++i) e[i] = ((volatile int *) err)[i];
+        const std::string why = ts_wait_error(e, dev);
+        if (!why.empty()) { fprintf(stderr, "g9: tensor split: %s\n", why.c_str()); abort(); }
     }
 };
 #include "rs_p2p.inc"   // G9_RS_P2P

@@ -10,11 +10,12 @@
 
 namespace rs {
 constexpr int BT = 512, NE = 256, KX = 8, FF = 512, FS = TS_FS;
+enum { RS_TAG = 2 };
 struct FfnArgs {
     const float * Wr, * ws; const uint8_t * Wg, * Wu, * Wd, * Sg, * Su, * Sd;
     size_t gm, gr, dm, dr, sgr, sdr;        // matrix and row-group bytes: gate / up, down, shared gate, shared down
     const float * x; const block_q8_1 * y; float * lg; int * ids; float * wts, * sg; block_q8_1 * hq, * shq; float * out;
-    unsigned * bar; int card, two;          // two: rows split over 2 cards
+    unsigned * bar; int card, two;          // two: rows split over 2 cards; bit 1 (RS_TAG): xswap's data carries the exchange number
     int * mine; const int * other; int * fm; const int * fo; int * err; unsigned long long lim; float scale;
     unsigned long long * st;                // G9_RS_STAMP: block 0's clock at each phase end (host memory), else null
 };
@@ -35,7 +36,33 @@ __device__ __forceinline__ void gbar(const FfnArgs & A, unsigned gen) {
     __builtin_amdgcn_buffer_wbinvl1();
 }
 // this block's n ints at src (LDS) to the other card's block with the same index, and its ints back into src
+// RS_TAG (G9_RS_TAG, a bit of A.two, so the kernels' arguments stay as they were): three ints and seq in one 16-byte store, so the data is its own flag: the reader takes a group once its fourth int
+// is seq. One trip over the bus an exchange, not two (the flag, then the data). A group left from an earlier exchange has an
+// older number, so nothing is cleared. The slots are 1024 ints a block in both phases: 12 items of 64 values are 256 groups.
+typedef int xs_i4 __attribute__((ext_vector_type(4)));
 __device__ __forceinline__ void xswap(const FfnArgs & A, int * src, int n, int cap, int seq) {
+    if (A.two & RS_TAG) {
+        const int base = (seq & 1) * (1 << 17) + blockIdx.x * 1024, g = threadIdx.x, ng = (n + 2) / 3;
+        if (g < ng) {   // n <= 768: a group a thread
+            xs_i4 v = {src[3 * g], 3 * g + 1 < n ? src[3 * g + 1] : 0, 3 * g + 2 < n ? src[3 * g + 2] : 0, seq};
+            *(volatile xs_i4 *) (A.mine + base + 4 * g) = v;
+        }
+        __syncthreads();   // src is read
+        if (g < ng) {
+            const volatile xs_i4 * p = (const volatile xs_i4 *) (A.other + base + 4 * g);
+            const unsigned long long t0 = wall_clock64();
+            xs_i4 v = *p;
+            while (v.w != seq) {
+                if (wall_clock64() - t0 > A.lim) { atomicAdd(A.err, 1); break; }
+                v = *p;
+            }
+            src[3 * g] = v.x;
+            if (3 * g + 1 < n) src[3 * g + 1] = v.y;
+            if (3 * g + 2 < n) src[3 * g + 2] = v.z;
+        }
+        __syncthreads();
+        return;
+    }
     const int b = blockIdx.x, o = (seq & 1) * (1 << 17) + b * cap;
     for (int i = threadIdx.x; i < n; i += BT) A.mine[o + i] = src[i];
     __threadfence_system(); __syncthreads();
@@ -52,6 +79,7 @@ __device__ __forceinline__ void xswap(const FfnArgs & A, int * src, int n, int c
     __syncthreads();
 }
 constexpr int MR = 12;   // most rounds (items a block) of a phase
+static_assert(MR * 64 <= 768 && (MR * 64 + 2) / 3 <= BT, "xswap: the tagged form");
 template <ggml_type TG, ggml_type TD>
 __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int seq) {
     const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64, G = gridDim.x, b = blockIdx.x;
@@ -692,8 +720,10 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     A.ids = msel_.as<int>(); A.wts = (float *) (A.ids + (size_t) mnb_ * K); A.sg = A.wts + (size_t) mnb_ * K;
     A.hq = (block_q8_1 *) mhq_.p; A.shq = (block_q8_1 *) q8b_.p; A.out = t_.as<float>();
     A.bar = rs_bar_.as<unsigned>(); A.card = r; A.two = 1;
-    A.mine = C.rb[r][r]; A.other = C.rb[r][r ^ 1]; A.fm = C.rf[r][r]; A.fo = C.rf[r][r ^ 1]; A.err = C.derr[r]; A.lim = C.limit[r];
+    A.mine = C.rb[r][r]; A.other = C.rb[r][r ^ 1]; A.fm = C.rf[r][r]; A.fo = C.rf[r][r ^ 1]; A.err = C.derr[r] + 1; A.lim = C.limit[r];
     A.scale = c.expert_weights_scale;
+    static const bool tag = !getenv("G9_RS_TAG") || atoi(getenv("G9_RS_TAG"));   // both ranks run in this process: always the same form
+    if (tag) A.two |= rs::RS_TAG;
     static const bool stamp = getenv("G9_RS_STAMP") && atoi(getenv("G9_RS_STAMP"));
     if (stamp) {
         static thread_local rs::Stamps S;   // one a rank: each rank runs on its own host thread

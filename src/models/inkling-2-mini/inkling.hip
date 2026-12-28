@@ -1664,6 +1664,8 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     if (c.l_cache != 4) throw std::runtime_error("inkling: short conv of 4 taps only");
     T_ = std::max(1, std::min(o.n_ubatch, o.n_ctx));
     G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
+    // K-quant / IQ3 experts through k_mmqk_items in prefill, with the items matvec's sums: faster reading (G9_MMQ_K=0: the matvec)
+    mv_set_mmq_k(true);
     w_.load(f, inkling_is_mat,
         [&](const TensorInfo & t) { return t.name == "token_embd.weight"; });
     emb_ = &f.at("token_embd.weight");
@@ -1881,6 +1883,9 @@ void Inkling::control(int nc, const float * const * x, const float * const * msg
 }
 
 bool Inkling::mmq_dense(const DevMat & W, const void * xq, float * out) {
+    // G9_MMQ_K selects expert MMQ. Keep the dense projection arithmetic
+    // independent of that switch.
+    if (W.L.type != GGML_TYPE_NVFP4 && W.L.type != GGML_TYPE_Q8_0) return false;
     static const bool on = !getenv("G9_INK_DMMQ") || atoi(getenv("G9_INK_DMMQ")) != 0;
     const int t8 = (nt_ + 7) & ~7;
     if (!on || bat_ || nt_ < 8 || t8 > T_) return false;   // decode_batch: the matvec kernels (solo-identical)
@@ -2075,10 +2080,17 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
             G9_CK(hipMemcpyAsync(bref.data(), ref.p, nf * 4, hipMemcpyDeviceToHost, st_));
             G9_CK(hipStreamSynchronize(st_));
             float mdf = 0, mr = 0;
+            size_t different = 0;
             for (int r = 0; r < nr; ++r)
-                for (int64_t i = 0; i < W.L.N; ++i) { const size_t k = (size_t) r * os + i; mdf = fmaxf(mdf, fabsf(a[k] - bref[k])); mr = fmaxf(mr, fabsf(bref[k])); }
-            fprintf(stderr, "mmq check blk %d %s (%s, T %d, %d rows, %d items): max diff %g (max %g)\n", blk, name, ggml_type_name(W.L.type), T, nr,
-                    n_it, mdf, mr);
+                for (int64_t i = 0; i < W.L.N; ++i) {
+                    const size_t k = (size_t) r * os + i;
+                    different += !std::isfinite(a[k]) || !std::isfinite(bref[k]) ||
+                                 std::memcmp(&a[k], &bref[k], sizeof(float)) != 0;
+                    mdf = fmaxf(mdf, fabsf(a[k] - bref[k]));
+                    mr = fmaxf(mr, fabsf(bref[k]));
+                }
+            fprintf(stderr, "mmq check blk %d %s (%s, T %d, %d rows, %d items): max diff %g (max %g), %zu differing floats\n",
+                    blk, name, ggml_type_name(W.L.type), T, nr, n_it, mdf, mr, different);
         };
         if (mg) {
             mv_mmq_items(Wgu, igu, n_gu, yg_.p, E / QK8, gu_.as<float>(), 2 * F, st_);

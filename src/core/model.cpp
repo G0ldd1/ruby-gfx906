@@ -106,6 +106,8 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         }
         uint8_t * d = arena_.as<uint8_t>() + it.off;
         G9_CK(hipMemcpy(d, h, it.bytes, hipMemcpyHostToDevice));
+        if (it.t->name != "token_embd.weight" && it.t->name != "per_layer_token_embd.weight" && it.t->nbytes >= 65536)
+            f.discard_pages(*it.t);
         if (it.mat) mats_[t.name] = DevMat{it.L, d};
         else vecs_[t.name] = (const float *) d;
     }

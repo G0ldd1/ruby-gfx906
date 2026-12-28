@@ -64,6 +64,7 @@ void CheckpointStore::discard_from(size_t first_length) {
 }
 
 void CheckpointStore::copy_out(void * dst, hipMemcpyKind k, hipStream_t s) {
+    if (hold_) return;
     uint8_t * d = (uint8_t *) dst;
     for (auto & r : regions_) { G9_CK(hipMemcpyAsync(d, r.dev, r.bytes, k, r.s ? r.s : s)); d += r.bytes; }
 }
@@ -162,6 +163,15 @@ void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, c
         return;   // no room anywhere
     }
     items_.push_front(std::move(item));
+}
+
+void * CheckpointStore::reserve(const std::vector<int32_t> & prefix, hipStream_t s, bool & host) {
+    hold_ = true;
+    save(prefix, s);
+    hold_ = false;
+    if (items_.empty() || items_.front().prefix != prefix || !items_.front().ident.empty()) return nullptr;
+    host = !items_.front().vram;
+    return host ? items_.front().host : items_.front().vram;
 }
 
 size_t CheckpointStore::restore_longest(const std::vector<int32_t> & tokens, hipStream_t s) {

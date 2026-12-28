@@ -34,12 +34,16 @@
 // Wave 2A speed knobs (env, read at construction):
 //   G9_GL_W4=n (default 2)    forward_n / prefill heads / lm_head_raw of >= n columns run the Q4_K matvecs through k_gl_w4
 //                             (gl_w4.{h,hip}): the weights read once for up to 16 columns, the q8_1 products in packed int16
-//                             (v_pk_mad_i16, no v_dot4 on gfx900). Exact integer dot products, the float sums grouped
+//                             (v_pk_mad_i16, or v_dot4_i32_i8: G9_GL_W4_DOT4). Exact integer dot products, the float sums grouped
 //                             differently from mv_q8's (no bug: test_dflash2 [4]), so at n = 2 a verify column's logits are
 //                             not decode()'s bits, and 52 layers of q8_1 re-quantisation grow the last-bit gap to ~0.2 in the
 //                             logits. n = 1: decode runs every Q4_K product there too (no mv_q8_glu / mv_q8_pair), and since a
 //                             k_gl_w4 column's sum does not depend on the launch's width, forward_n == decode() bit for bit
 //                             again (g9-gen --check-n), at whatever decode speed k_gl_w4<1> has. 0: off (mv_q8 everywhere).
+//   G9_GL_W4_DOT4 (1)         k_gl_w4's sub-block products as v_dot4_i32_i8 on 10-dword activation records (gl_w4.h); the same
+//                             bits as 0, the v_pk_mad_i16 kernel on 20-dword records.
+//   G9_GL_PF_PIPE=n (0: off)  tensor split: prompts of n tokens or more are read as a pipeline of the two cards (pipeline.inc);
+//                             G9_GL_PF_PIPE_KEEP_MB (1024): what must stay free on each card beside its extra weights
 //   G9_GL_VERIFY_GEMM=n (0)   forward_n of >= n columns through the prefill GEMM (fp16 dequant + rocBLAS) instead.
 //   G9_GL_GEMM_F16 (1)        set G9_GEMM_F16=1 (unless already set): fp16 products for every K (Glimmer's 6656 / 9984 are
 //                             past gemm.hip's 4096 default, which ran them at half rate in fp32).
@@ -61,6 +65,8 @@ namespace g9 {
 class Gemm;
 struct GlTsGroup;
 struct GlTsComm;
+struct GlPipe;
+struct GlPipeSum;
 
 struct GlimmerOptions {
     int n_ctx = 4096;
@@ -155,6 +161,12 @@ public:
     const float * prefill(const int32_t * toks, int n, float * all_logits = nullptr);
     const float * prefill_embd(const float * rows, int n, float * all_logits = nullptr);   // host rows [n][n_embd]
     void embed_host(const int32_t * toks, int n, float * out) const;   // token_embd rows (host) [n][n_embd]
+    // n more tokens of a prompt whose last token comes in a later call (`more`: how many are known to follow, 0 unknown): no
+    // logits, and the tensor split may read them as a pipeline (G9_GL_PF_PIPE, pipeline.inc), which leaves the last chunk's
+    // upper layers to the next call. Every call that needs this sequence's state finishes them first.
+    void prefill_more(const int32_t * toks, int n, int more = 0);
+    bool pf_pipe() const { return pipe_ != nullptr; }
+    void prefill_sync() { if (pipe_) pipe_gate(-1); }   // the state is whole before a copy of regions taken earlier (checkpoints)
 
     // ---- logits on the host (synchronous)
     void logits_to_host(float * out) const { row_to_host(logits_n(0), out); }   // the last decode / row 0 of a forward_n
@@ -181,9 +193,12 @@ public:
     std::function<void(const float * rows, int n, int pos0)> on_tap;
 
 private:
-    struct RankArg { GlTsComm * comm; int rank, dev; };
+    // lo, hi: the layers this object holds and runs (hi < 0: all). A range: one half of a pipeline stage (pipeline.inc)
+    // st: the stream it works on (the real rank's of its card; null: its own)
+    struct RankArg { GlTsComm * comm; int rank, dev, lo = 0, hi = -1; hipStream_t st = nullptr; };
     Glimmer(const GGUFFile & f, const GlimmerConfig & c, const GlimmerOptions & o, const RankArg * peer_of);
-    template <class F> auto ts_run(F f);
+    // touch: the call reads or writes the current sequence's state (-1), no sequence's (0) or the one a pipeline is reading (1)
+    template <class F> auto ts_run(F f, int touch = -1);
     bool ts_fan() const;
     void ts_sum(float * x, size_t n);
     void ts_sum_h(const void * x_in, float * out, size_t n);
@@ -194,7 +209,7 @@ private:
     const float * pass(const float * rows, int nt, int lm, float * host, bool mvp = false);
     void pass_multi(const MultiSeg * segs, int nseg, int nt);
     // every Q4_K product of a pass on k_gl_w4 at any width: a matvec pass's row has decode()'s bits
-    bool mv_exact() const { return all_w4_ && w4min_ == 1 && vgemm_ == 0; }
+    bool mv_exact() const { return batch_layout_ok_ && w4min_ == 1 && vgemm_ == 0; }
     const float * pass_head(int nt, int lm, float * host);
     const float * prefill_any(const int32_t * toks, const float * rows, int n, float * all_logits);
     void upload_rows(const float * rows, int nt);
@@ -223,11 +238,30 @@ private:
     void * blas_ = nullptr;                   // rocblas_handle (prefill attention)
     int n_past_ = 0, last_n_ = 0, pm_ = 512, pf_min_ = 25;
     int nb_ = NMAX;                           // rows a matvec pass at most (NMAX .. BMAX)
-    bool all_w4_ = false;                     // every layer matrix passes gl_w4_ok
+    bool batch_layout_ok_ = false;                     // eligible layer layout for multi-sequence decode
     // tensor split: rank 0 owns ts_ (the comm, rank 1's object, its worker); comm_ is set on both
     std::unique_ptr<GlTsGroup> ts_;
     GlTsComm * comm_ = nullptr;
     int rank_ = 0, dev_ = 0;
+    // pipeline.inc: prompt reading as a pipeline of two cards (rank 0 owns pipe_; a stage's other half is an object of layers
+    // lo_ .. hi_ - 1 only)
+    std::unique_ptr<GlPipe> pipe_;
+    int lo_ = 0, hi_ = 0, pipe_min_ = 0;
+    bool part_ly_ = false, pipe_off_ = false, own_st_ = true;
+    GlPipeSum * psum_ = nullptr;              // a stage is running: where its two halves' partials meet
+    void pipe_sum(float * x, size_t n);
+    bool has_layer(int il) const { return il >= lo_ && il < hi_; }
+    bool pipe_skip(const TensorInfo & t) const;
+    bool pipe_init();
+    int pipe_feed(const int32_t * toks, int n, int more, bool lazy);
+    void pipe_step(const int32_t * toks, int nt);
+    void pipe_flush(bool forget);
+    void pipe_gate(int touch);
+    int pipe_in(const MultiSeg * segs, int nseg) const;
+    void pipe_head(const int32_t * toks, int nt);
+    void pipe_layers(GlPipeSum * sum, int lo, int hi, int nt, int p0, int ring);
+    void pipe_move(Glimmer & to, int il, int row, int n, char * host, size_t host_n);
+    void pipe_rows(Glimmer & to, int lo, int hi, int p0, int nt, int ring, char * host, bool out);
 
     // KV: per layer K, V; SWA layers a ring of W_ rows (row = pos % W_), positions >= sbase_ valid. The current sequence's:
     // the others' are parked in seqs_ (select swaps)

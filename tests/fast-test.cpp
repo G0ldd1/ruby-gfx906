@@ -3,6 +3,7 @@
 #include "../src/core/fast_layout.h"
 #include <map>
 #include <fstream>
+#include <sstream>
 using namespace g9;
 struct Table {
     struct Tensor { ggml_type type; int n_dims; std::vector<int> ne; };
@@ -25,7 +26,7 @@ static int bad = 0, n = 0;
 static void ok(bool v, const char * what) { ++n; if (!v) { ++bad; printf("FAIL %s\n", what); } }
 static const char * const ALL[] = {"G9_R3_MOE", "G9_R5_ROUTER", "G9_R6_HC", "G9_R8_FUSE", "G9_R9_VER", "G9_R11_PACK",
     "G9_R12_DOWN", "G9_R13_ATTN", "G9_R13_GDN", "G9_R17_COMMIT", "G9_R17_KV", "G9_R17_ATTN", "G9_R17_HC", "G9_R19_CAP", "G9_R19_IC", "G9_R19_HEAD",
-    "G9_R20_ATTN", "G9_R20_GDN", "G9_R22_SEG", "G9_R23_QGRID", "G9_R23_TAIL4", "G9_Q6_FUSE", "G9_Q6_STATIC_PAIR"};
+    "G9_R20_ATTN", "G9_R20_GDN", "G9_R22_SEG", "G9_R23_QGRID", "G9_R23_TAIL4", "G9_R25_ASM", "G9_R27_HC", "G9_Q6_EXACT", "G9_MOE_DEV", "G9_Q6_FUSE", "G9_Q6_STATIC_PAIR"};
 static void clear() { for (auto v : ALL) unsetenv(v); }
 static std::string env(const char * v) { const char * x = getenv(v); return x ? x : "-"; }
 int main(int argc, char ** argv) {
@@ -44,7 +45,7 @@ int main(int argc, char ** argv) {
         ok(fast_head_matches(h, 3, digest), "recheck on next load");
         ok(!fast_head(h), "metadata alone cannot qualify a short file");
         // Optional real-file check. Mutate only the in-memory payload, leaving its GGUF metadata intact.
-        if (argc == 2) {
+        if (argc >= 2 && strcmp(argv[1], "-")) {
             std::ifstream in(argv[1], std::ios::binary);
             h.payload.resize(915170816);
             if (!in.read(reinterpret_cast<char *>(h.payload.data()), h.payload.size()) || in.peek() != EOF) return 2;
@@ -99,15 +100,41 @@ int main(int argc, char ** argv) {
         }
         f.data.erase("per_layer_token_embd.weight"); ok(!fast_matches(f, q5), "missing sibling table");
     }
+    {   // the five smaller files: known by one digest of their tensor types
+        Table f;
+        fast_layout(false, [&](const std::string & k, ggml_type type, std::initializer_list<int> dims) {
+            return f.data.emplace(k, Table::Tensor{type, int(dims.size()), dims}).second;
+        });
+        ok(fast_types(f) == "c61bed8973002f271f6a8bc446a12ccfb2da45969828602422bae0c771132168", "the digest of the real Q4_K_XL file");
+        for (auto & x : FAST_FILES) ok(!fast_file(f, x.file_type), "Q4_K_XL is none of the five");
+        auto & t = f.data.at("blk.7.ffn_up_exps.weight");
+        const auto was = fast_types(f); t.type = GGML_TYPE_IQ3_XXS; ok(fast_types(f) != was, "one tensor of another type"); t.type = GGML_TYPE_Q4_K;
+        --t.ne[2]; ok(fast_types(f).empty(), "one tensor of another shape"); ++t.ne[2];
+        f.data["extra"] = t; ok(fast_types(f).empty(), "one tensor more"); f.data.erase("extra");
+        if (argc == 3) {   // FILE: a table of real files, "=label file_type", then "name type dims..." lines
+            std::ifstream in(argv[2]); std::string word, label; int ft = -1, files = 0; Table g;
+            auto end = [&] { if (label.empty()) return; const auto * x = fast_file(g, ft); ok(x && label == x->name, label.c_str()); ok(!fast_file(g, ft + 1), "another file type"); ++files; };
+            for (std::string line; std::getline(in, line);) {
+                std::istringstream ls(line);
+                if (line[0] == '=') { end(); g.data.clear(); ls.get(); ls >> label >> ft; continue; }
+                int type, d; Table::Tensor y{GGML_TYPE_F32, 0, {}}; ls >> word >> type; while (ls >> d) y.ne.push_back(d);
+                y.type = ggml_type(type); y.n_dims = int(y.ne.size()); g.data[word] = y;
+            }
+            end(); ok(files == 5, "all five files");
+        }
+    }
     {
         clear(); fast_apply();
         ok(env("G9_R3_MOE") == "3" && env("G9_R8_FUSE") == "1" && env("G9_R9_VER") == "1" && env("G9_R11_PACK") == "1", "the four measured switches");
         for (auto v : ALL) {
-            const bool off = !strcmp(v, "G9_R5_ROUTER") || !strcmp(v, "G9_R6_HC") || !strcmp(v, "G9_R17_HC") || !strncmp(v, "G9_Q6_", 6);
+            const bool off = !strcmp(v, "G9_R5_ROUTER") || !strcmp(v, "G9_R6_HC") || !strcmp(v, "G9_R17_HC") || !strcmp(v, "G9_Q6_FUSE") || !strcmp(v, "G9_Q6_STATIC_PAIR");
             ok(off ? env(v) == "-" : env(v) == (strcmp(v, "G9_R3_MOE") ? "1" : "3"), v);
         }
         ok(fast_apply().empty(), "a second engine changes nothing");
     }
+    ok(!fast_layer_split(1), "no layer split without G9_SPLIT");
+    setenv("G9_SPLIT", "0,1", 1); ok(fast_layer_split(1) && !fast_layer_split(2) && !fast_single(1), "a layer split");
+    setenv("G9_RSPLIT", "0,1", 1); ok(!fast_layer_split(1), "not with a row split"); unsetenv("G9_RSPLIT"); unsetenv("G9_SPLIT");
     clear(); setenv("G9_R9_VER", "0", 1); setenv("G9_R6_HC", "1", 1); fast_apply();
     ok(env("G9_R9_VER") == "0" && env("G9_R6_HC") == "1" && env("G9_R11_PACK") == "1", "a user's setting wins");
     for (auto v : ALL) if (strcmp(v, "G9_R5_ROUTER")) { clear(); setenv(v, "0", 1); fast_apply(); ok(env(v) == "0", "each setting can be turned off alone"); }

@@ -13,9 +13,13 @@
 #include <map>
 #include <vector>
 #include "config.h"
+#include "dgraph.h"
 #include "gguf_file.h"
+#include "ple_io.h"
 #include "model.h"
 #include "ckpt.h"
+#include "draft_tail.h"
+#include "draft_short.h"
 #include "verify_batch.h"
 
 namespace g9 {
@@ -32,6 +36,7 @@ struct QwenOptions {
     std::string mtp_path;   // a GGUF holding blk.<n_layer> (nextn), for files without one
     std::string dflash_path;   // Qwen4 on one card or the row split: a DFlash2 drafter GGUF (dflash2.h)
     bool kv_q8 = false;     // q8_0 KV cache (272-byte rows; G9_KV=q8_0 also turns it on)
+    int kv_type = 0;        // 0: f16, 1: q8_0, 2: tq4 (136-byte rotated 4-bit rows; G9_KV=tq4 also turns it on)
     bool kv_host = false;   // qwen4exp: K / V in pinned host RAM, a VRAM cache of the selected blocks (G9_KV_HOST=1 also)
     int prefill_chunk = 1024;  // batched GEMM prefill: tokens a chunk, halved until it fits in memory (0: off; G9_PCHUNK sets it exactly)
     int n_slots = 1;        // independent sequences, each with its own KV cache, GDN / conv state and MTP h (use_slot)
@@ -41,6 +46,7 @@ struct QwenOptions {
 };
 
 class Gemm;
+struct LowRankMul;
 
 bool qwen35_is_mat(const TensorInfo & t, bool qwen4);   // the tensors Qwen35 uploads as matrices (Weights::load is_mat)
 struct TsGroup;
@@ -94,6 +100,8 @@ public:
     // two-card tensor split (G9_TSPLIT=a,b; tsplit.inc): this object is card a's half and drives card b's. 0 / 1 rank
     bool tsplit() const { return ts_ != nullptr; }
     bool rsplit() const { return rs_; }
+    // G9_TSPLIT_CANCEL (default 1): on the tensor split a prompt's read meets yield_fn between two chunks, as on the row split
+    static bool ts_cancel() { static const bool v = !getenv("G9_TSPLIT_CANCEL") || atoi(getenv("G9_TSPLIT_CANCEL")) != 0; return v; }
 
     // ---- multi-token forward (MTP verify, chunked prefill) and the MTP head (ruby)
     static constexpr int NMAX = 8;                  // tokens a forward_n (MTP draft depth <= 4, DFlash2 7 drafts)
@@ -109,7 +117,8 @@ public:
     void commit_verify(const int * keep);
     void discard_verify() { verify_pending_ = {}; last_n_ = 0; }
     void forward_n(const int32_t * toks, int n);
-    void commit(int a);                             // keep the first a tokens of the last forward_n (GDN / conv, n_past)
+    // nxt: the token that follows them, if the reply goes on (spec_far below: a right guess keeps the far card's work)
+    void commit(int a, int nxt = -1);                             // keep the first a tokens of the last forward_n (GDN / conv, n_past)
     const float * logits_n(int i) const { return logits_.as<float>() + (size_t) i * c_.n_vocab; }
     const float * h_n(int i) const { return hbuf_.as<float>() + (size_t) i * h_width(); }
     int h_width() const { return c_.qwen4 ? c_.hcw() : c_.n_embd; }   // floats an MTP h row (qwen4exp: the hc-wide residual)
@@ -125,6 +134,12 @@ public:
     // restored rows are the slot's previous conversation's until they are written again here.
     void seq_restored(int n);
     void prepare_checkpoint();
+    // the next prefill() calls also write the state after pos tokens (state_regions()' bytes, in order) to dst, without reading the
+    // prompt in other chunks: the same bits as without it. pos lies inside the range they read. Dense Qwen on one card (can_capture).
+    bool can_capture() const;
+    void capture_state(int pos, void * dst, bool host) { cap_pos_ = pos; cap_dst_ = (uint8_t *) dst; cap_host_ = host; cap_done_ = false; }
+    bool capture_end() { cap_dst_ = nullptr; return cap_done_; }   // whether it was written (queued on the stream)
+    int prefill_min() const { return pf_min_; }                    // shorter ranges run as decode steps do: cutting one changes nothing
     void restore_checkpoint_prefix(const int32_t * tokens, int n);
     void set_n_past(int n);   // host KV: rows past n come from the ring again
     void bench_depth(int n);                        // bench only: n zero KV rows before the prompt (attention cost of depth n)   // after restoring a checkpoint taken at n tokens
@@ -132,6 +147,9 @@ public:
     // pos0 + n - 1 (its own KV cache). Leaves the last pair's shared-head-normed hidden in mtp_h(); returns the
     // last pair's device logits (nullptr unless want_logits).
     const float * mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd = nullptr);   // embd (host): input rows instead of toks
+    // the MTP head catches up on n pairs nobody drafts from: its K / V and index rows only, no attention, FFN or mtp_h()
+    // (G9_MTP_FILL=0: the whole layer, as mtp(..., false))
+    void mtp_fill(const float * h, const int32_t * toks, int n, int pos0, const float * embd = nullptr);
     const float * mtp_h() const { return mtph_.as<float>(); }
     // ---- the DFlash2 drafter (Qwen4, one card; dflash2.h): its context rows follow every commit by themselves
     bool has_dflash() const { return dfl_ != nullptr; }
@@ -142,11 +160,20 @@ public:
     hipEvent_t prof_lm = nullptr;                   // G9_MTP_PROF (g9-gen): recorded before the lm_head of forward_n / mtp
     int mtp_vocab = 0;                              // > 0: the draft lm_head scores only ids 0 .. mtp_vocab - 1 (BPE merge order)
     int mtp_nlog() const { return mtp_nlog_; }      // logits the last mtp() call wrote (n_vocab, or the reduced count)
+    // a reduced head's logits past the cut are the special tokens' (draft_tail.h): id t's place in the row, -1: not scored.
+    // topk_rows gives ids; gather_rows takes places
+    int mtp_index(int32_t t) const { return dtail_.index(t, mtp_nlog_); }
+    // G9_DRAFT_SHORTLIST: false, the next draft heads score every row (a caller that reads more than topk_rows' ids and values)
+    bool mtp_short = true;
     const float * draft_head(const DevMat & Wo, const float * x);   // the MTP lm_head (reduced vocab: mtp_vocab)
     float * hpend() { return hpend_.as<float>(); }  // a device row for the caller's pending h (zeroed by reset)
     float * hcat() { return hcat_.as<float>(); }    // NMAX device rows for the caller to assemble pairs in
     // the K largest of each of nrows device rows (stride floats apart), nrows * K <= 512; ids / vals [row][K]
     void topk_rows(const float * src, int64_t stride, int nrows, int K, int32_t * ids, float * vals, int nv = 0);   // nv: logits a row (0: n_vocab)
+    // the logits ids[0 .. n) of the same rows, [row][n], queued: read them after the next topk_rows, which synchronises, and
+    // before the next gather_rows. null: not here (row split, more than GATHER ids)
+    static constexpr int GATHER = 2048;
+    const float * gather_rows(const float * src, int64_t stride, int nrows, const int32_t * ids, int n);
 
     // ---- batched prefill (ruby): n tokens at n_past .. n_past + n - 1, committed, in chunks of pchunk() tokens
     // (GEMM matmuls). mtp_pairs: also run the MTP head over the (h_{j-1}, x_j) pairs (its KV cache) and leave the
@@ -173,6 +200,7 @@ public:
     void take_back(int s, Qwen35 & r);
     size_t reader_bytes() const { return scratch_b_ + ((size_t) 128 << 20); }   // what a reader allocates (measured, Qwen4 after full chunks: 1.25 GB, scratch_b_ 1.1 to 1.2)
     void set_cus(int n);                   // the stream runs on the card's first n CUs (0: all); waits for the old stream
+    void ple_prefetch_tok(int32_t tok);    // async NVMe O_DIRECT hint for the next step's first token (overlaps MTP draft)
     bool hop_yield = false;                // layer split (g9-server G9_SPLIT_HOP): the in-chunk yield at the hand-off (pf_yield)
     bool card_shared = false;              // another stream runs kernels: no kernel that needs all its blocks resident at once
     // MTP verify for S slots in one pass (qwen4, one card): C tokens a slot (toks [S][C]), S * C <= VMAX columns. Column
@@ -181,7 +209,15 @@ public:
     bool can_verify_batch(int S, int C) const;
     void verify_batch(const int * slots, int S, const int32_t * toks, int C);
     void commit_col(int s, int col, int a);
-    void drop_n() { last_n_ = 0; }         // after an error between forward_n and commit: forget the forward_n
+    // the same check on a layer split, two groups of slots in flight (G9_PIPE_MTP; qwen4_pipe_verify.inc, the order of the calls in
+    // core/pipe_groups.h): pipe_far queues the far card's layers for S slots of C tokens (S * C <= BMAX), pipe_home the rest;
+    // logits_n(), h_n() and commit_col() are that group's until the other's pipe_home. Meanwhile only the other group's calls
+    // and mtp() for slots that are not in flight. enable: once, false when the model or the layout has none (or no room)
+    bool enable_pipe_verify();
+    void pipe_far(int g, const int * slots, int S, const int32_t * toks, int C);
+    void pipe_home(int g);
+    void pipe_drop();                      // after an error: waits for both cards and forgets the passes
+    void drop_n();                                                     // after an error between forward_n and commit: forget the forward_n, on both cards
     const float * prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits = nullptr);
     // an image: n = nx * ny embedding rows (host, n_embd floats each, row-major over the grid) at KV rows n_past ..
     // n_past + n - 1, M-RoPE positions (p, p + row, p + col, 0) with p = n_past + pos_off; then pos_off += max(nx, ny)
@@ -274,6 +310,15 @@ private:
     // several matrices on the same x; a prefill chunk runs them as one GEMM (G9_GEMM_NOFUSE=1: separately)
     void mvm(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt);
     void mvq(const DevMat & W, float * out);
+    // a LoRA beside the weights (GGUFFile::low_rank, adapter.h): mv and mvm add s B (A x) to a matrix that has one
+    struct LoraMat { DevBuf A, B; int K = 0, N = 0, r = 0; float s = 1; };
+    std::map<std::string, std::vector<std::shared_ptr<const LoraMat>>> lora_;
+    size_t lora_passes_ = 0;
+    DevBuf lora_ax_[2];                    // A x of one step; [1]: the far card's
+    void lora_load(const std::function<TensorSlice(const TensorInfo &)> & cut, const std::function<bool(const TensorInfo &)> & far);
+    bool lora_mul(std::initializer_list<std::pair<std::string, float *>> mo, int64_t K, LowRankMul & m, size_t pass = 0) const;   // false: none in this pass
+    void lora_add(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt);
+    void mv0(const std::string & name, const float * x, int64_t K, float * out, int nt);   // mv without it
     int mv_split(const std::string & name, const float * x, int64_t K, float * out);   // split-K partials; returns their count
     void norm_q8(const float * add, const float * w, int nt = 1);                              // x += add; xn = rms(x) * w (+ q8)                                       // matvec on the current q8 buffer
 
@@ -323,15 +368,26 @@ private:
     DevBuf tkv_, tki_;                     // top-K: per-block candidates (topk_to_host)
     float * tk_mapped_ = nullptr;          // device alias of tk_host_ for small synchronous results
     float * tk_host_ = nullptr;            // pinned: K values then K ids
+    float * ga_mapped_ = nullptr, * ga_host_ = nullptr;   // gather_rows: GATHER ids, then NMAX rows of values
     DevBuf attn_part_;                     // split-K attention partials (k_attn_split)
     bool attn_old_ = false;                // G9_ATTN_OLD=1: the one-block-a-head kernel
     bool kvq8_ = false;                    // q8_0 KV rows (QwenOptions::kv_q8)
+    int kv_type_ = 0;                      // 0: f16, 1: q8_0, 2: tq4
     int64_t kv_rb_ = 0;                    // bytes a (position, kv head) KV row
     DevBuf gpf_;   // GDN prefill scratch
     DevBuf hbuf_, gsv_, qkvs_, cl_, mtpe_, cat_, mtph_, mtplog_, hpend_, hcat_;   // forward_n / commit / MTP
     DevBuf r19_jmajor_;   // private Qwen4 draft prefix, allocated only on demand
     const uint8_t * r19_source_ = nullptr;
     int mtp_nlog_ = 0;
+    std::vector<int> spg_;                 // the lm head's 64-row groups with special tokens
+    DraftTail dtail_;                      // the last draft head's rows past its cut (n 0: none)
+    bool draft_special(const DevMat & Wo, int64_t cut, DevMat & Ws);
+    static bool draft_special_on() { static const bool on = !getenv("G9_DRAFT_SPECIAL") || atoi(getenv("G9_DRAFT_SPECIAL")) != 0; return on; }
+    DraftShort ds_;                        // G9_DRAFT_SHORTLIST=1: the lm head's signs (tab.p null: off)
+    const uint8_t * ds_w_ = nullptr;       // the matrix they are of
+    int ds_n_ = 0;                         // the last draft head was a shortlist of this many rows (ids in ds_.ids); 0: not
+    void ds_init();
+    bool ds_head(const DevMat & Wo, const float * x);
     size_t gsv_per_ = 0, qkvs_per_ = 0;
     int64_t qst_ = 0;                      // floats between forward_n's saved qkv rows (k_gdn_commit); 0: conv_dim
     int n_recr_ = 0, last_n_ = 0;
@@ -392,11 +448,50 @@ private:
     int owner(int il) const { return split_ && il < split_ ? dev_far_ : dev_home_; }
     void swap_side();
     void go_far() { if (split_ && !far_) swap_side(); }
+    // G9_PNXT_A=2: two verifies overlapped on a layer split. While the home card runs its half of verify k, the far
+    // card already runs its half of verify k + 1, on the guess that k keeps every draft and is followed by toks[0].
+    // The far card's part of the state exists twice (px_): the guess commits k into the other set and runs there, with its
+    // own forward_n scratch, so a wrong guess leaves k's state and scratch as they were and commit(a) goes on as usual;
+    // a right one swaps the two sets. KV and indexer rows of the guess lie past n_past and are written again, as rejected
+    // drafts' are. Between calls the members are always verify k's.
+public:
+    bool px_start();                                   // the second set (allocated once); false: not applicable here
+    void forward_far(const int32_t * toks, int n);     // forward_n's far half, queued; forward_n(the same toks) then runs the rest
+    void spec_far(const int32_t * toks, int n);        // after forward_n: the far half of the next verify, on the guess above
+    bool far_ready(const int32_t * toks, int n) const { // forward_n(toks, n) has its far half already
+        return px_rdy_ && slot_ == px_slot_ && n_past_ == px_pos_ && (int) px_toks_.size() == n && std::equal(toks, toks + n, px_toks_.begin());
+    }
+private:
+    struct PxSide {
+        std::vector<DevBuf> ssm, conv;
+        DevBuf gsv, qkvs, pn;
+        float * pin = nullptr; hipEvent_t pin_ev = nullptr;
+        int n_past = 0, pcp = 0;
+        std::vector<int32_t> ptok;
+    } px_;
+    int px_st_ = 0;                                    // 0 not tried, 1 on, -1 no memory for it
+    bool px_hold_ = false, px_rdy_ = false, px_pend_ = false, px_pass_ = false;   // px_rdy_: any other far pass clears it (swap_side)
+    int px_pos_ = 0, px_slot_ = 0;
+    std::vector<int32_t> px_toks_;
+    std::map<std::vector<const void *>, DevBuf> px_cl_;   // k_gdn_commit tables by (state read, state written, scratch)
+    const DevBuf & px_cl(bool to_other);               // far side active
+    void px_flip();                                    // the two sets change places; far side active
+    void px_far_pass(const int32_t * toks, int n);
+    bool px_odd_ = false;                              // the slot's S / conv are in the second set's buffers
+    void px_canon(bool copy);                          // back into its own (checkpoints name those), with their contents or without
     void go_home() { if (split_ && far_) swap_side(); }
     hipStream_t far_st() const { return far_ ? st_ : alt_st_; }
     hipStream_t lst(int il) const { return !split_ || (owner(il) == dev_far_) == far_ ? st_ : alt_st_; }   // layer il's card's stream
+    int cap_pos_ = -1;             // capture_state
+    uint8_t * cap_dst_ = nullptr;
+    bool cap_host_ = false, cap_done_ = false;
+    DevBuf cap_win_;
+    size_t cap_off(int il) const;
+    void cap_copy(size_t off, const void * src, size_t bytes);
+    void cap_gdn(int il, int n, const float * sin);
     void sync_both() { G9_CK(hipStreamSynchronize(st_)); if (split_) G9_CK(hipStreamSynchronize(alt_st_)); }   // the far card's stream, whichever side is active
     void hop(DevBuf & b, size_t bytes);    // on the far side: b's first bytes to home's b, home becomes current
+    void hop_out(DevBuf & b, size_t bytes), hop_in(DevBuf & b, size_t bytes);   // its two halves: far's copy out, home's copy in
     void hop_x(const float * pend, int nt); // qwen35: add the pending FFN output, hop xres_
     void zero_state(std::vector<DevBuf> & v);   // per-layer buffers on their cards (stream-ordered on one card)
 
@@ -404,12 +499,22 @@ private:
     const float * q4_decode(int token, const float * embd, const int * pos4);
     // decode_batch for qwen4: the trunk on B columns (hc mixers, MoE, matvecs batched); per column on its slot's state:
     // the PLE conv / history, the GDN head, the attention (dense or QSA) and the indexer cache (q4_gdn_b, q4_attn_b)
-    const float * q4_decode_batch(const int * slots, const int32_t * toks, int B);
+    const float * q4_decode_batch(const int * slots, const int32_t * toks, int B, int half = 0);
     void q4_gdn_b(int il, const int * slots, int B);
     int vc_ = 1;                           // decode_batch's columns a slot (verify_batch: C, the slot repeated)
     int vc_last_ = 0;
     std::vector<int32_t> vtoks_;
     std::map<std::pair<int, int>, DevBuf> vcl_;   // (slot, first column): its k_gdn_commit table
+    void commit_table_col(DevBuf & cl, int col, int lo, int hi);   // that table for the current slot's layers lo .. hi - 1
+    // pipe_far / pipe_home: a group's pass (its columns' slots and tokens), group 1's own far rows, the far card's commit tables
+    struct PipePass { std::vector<int> cols; std::vector<int32_t> toks; int C = 0, open = 0; bool at_hop = false; };   // open: slots not committed yet
+    PipePass pipe_[2];
+    bool pipe_on_ = false;
+    int pipe_g_ = -1;                      // the group of the last pipe_home
+    DevBuf pb_gsv_, pb_qkvs_, pb_pn_;
+    std::map<std::pair<int, int>, DevBuf> pipe_cl_;   // (slot, first column + BMAX x group)
+    void pipe_bank(int g);
+    void pipe_commit_far(int s, int col, int a);
     void q4_attn_b(int il, const int * slots, int B, const int *offsets = nullptr);
     bool q4_attn_dense_b(int il, const int * slots, int B, const int *offsets = nullptr);
     void q4_attn_col(int il, int col);                           // column col's attention on the current slot (decode()'s launches)
@@ -418,8 +523,15 @@ private:
     void q4_forward_n(const int32_t * toks, int n);
     const float * q4_prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits);
     const float * q4_mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd);
+    bool mtp_fill_ = false;   // inside mtp_fill()
+    void mtp_fill_rank(const float * h, const int32_t * toks, int n, int pos0, const float * embd);
     void q4_embed(const float * rows, int nt);                   // host embedding rows -> hres_ (hc copies)
-    void q4_body(int nt, const int pos4[4], int pbase, int mode); // the trunk on hres_ (mode 0 decode, 1 forward_n, 2 prefill):
+    bool q4_body(int nt, const int pos4[4], int pbase, int mode, int part_ = 0, bool run_lm = false); // returns true if lm_head ran inside graph
+    DGraphs dg_;                                                 // G9_Q4_GRAPH: captured trunk+lm_head decode/forward_n graphs
+    DevBuf d_gpos_;                                              // 4 ints on device [pbase, pos_off, 0, 0] for graph replay
+    const int * gpos_dev_ = nullptr;                             // non-null while capturing/running inside a Q4 graph
+    int gpos_nch_ = 0;                                           // fixed dense nch while capturing inside a Q4 graph
+    int gpos_nbm_ = 0;                                           // fixed QSA block grid while capturing inside a Q4 graph
                                                                  // h -> hbuf_, the final mixer's output -> xn_
     // mixer p ("blk.N.hc_attn_", "output_hc_", ..) on R -> xn_ (+ q8_), hinj_; bo (not null): first R += bo x 2 sigmoid(hinj_)
     // (the previous block's combine, fused into the mixer's norm on the decode path)
@@ -437,10 +549,28 @@ private:
     const DevMat * q4_qkvz_mat(int il);                          // its checks + tune entry: the merged qkv+z matrix, or null
     void ple_prep(const int32_t * toks, int n);                  // host: the n-gram windows (ple_all_); ple_apply gathers
     void ple_gather();                                           // host: hash + gather of ple_all_ -> pemb_ (overlaps layer 0)
-    struct PleAhead { std::thread t; std::atomic<int> at{0}; std::atomic<bool> stop{false}; std::vector<int64_t> all; ~PleAhead() { stop = true; if (t.joinable()) t.join(); } };
-    bool ple_ahead(const int32_t * toks, int n, PleAhead & a);   // prefill: a host thread asks for the pages of the whole prompt's rows; false: off
-    const PleAhead * pla_ = nullptr;                             // the running prefill call's (calls nest: a prompt read between two chunks of another)
+    void ple_rows(const int64_t * all, int n, float * dst) const;   // host: the n-gram rows of n tokens (all: NP predecessors first)
+    const float * ple_pre_ = nullptr;                            // G9_PLE_PIPE: this chunk's rows, gathered during the chunk before
+    struct PleAhead {
+        std::thread t;
+        std::atomic<int> at{0};
+        std::atomic<int> consumed{0};
+        std::atomic<bool> stop{false};
+        std::vector<int64_t> all;
+        std::vector<uint8_t> ring;
+        int ring_cap = 0;
+        size_t tok_bytes = 0;
+        bool direct = false;
+        ~PleAhead() { stop = true; if (t.joinable()) t.join(); }
+    };
+    bool ple_ahead(const int32_t * toks, int n, PleAhead & a);   // prefill: a host thread reads/asks for the whole prompt's rows; false: off
+    PleAhead * pla_ = nullptr;                                   // the running prefill call's (calls nest: a prompt read between two chunks of another)
     int pla_need_ = 0;                                           // the pending chunk's end in it: ple_gather waits for that
+    int pla_start_ = 0;                                          // the pending chunk's start in it (for direct ring)
+    std::shared_ptr<PleDirect> ple_io_;                          // G9_PLE_IO=direct: O_DIRECT + io_uring + shared hot RAM cache
+    std::unique_ptr<PleDirect::IoCtx> ple_ctx_;                  // per-instance async io_uring/pread context
+    bool ple_inflight_ = false;                                  // submit_rows() issued in ple_prep(), awaited in ple_gather()
+    bool ple_hint_inflight_ = false;                             // submit_rows() issued in ple_prefetch_tok(), drained in ple_prep()
     std::vector<int64_t> ple_all_;                               // ngram - 1 history tokens + the ple_n_ pending ones
     int ple_n_ = 0;
     void ple_apply(int nt, const int * slots = nullptr);         // pemb_ -> hres_ (gate, dilated causal conv); slots: decode_batch columns
@@ -489,7 +619,7 @@ private:
     int qsa_kb_ = 0, qsa_H_ = 0, qsa_W_ = 0, qsa_S_ = 0;         // blocks picked; host KV ring half / ring rows (n_ctx without host KV) / cache slots
     int64_t qsa_ldsc_ = 0;
     int qsa_ldsel_ = 0;
-    DevBuf qir_, qiq_, qsc_, qsel_, qpart_;                      // indexer q (raw, normed + rotated), scores, lists, attention partials
+    DevBuf qir_, qiq_, qsc_, qsel_, qpart_, qq8_;                // indexer q (raw, normed + rotated), scores, lists, attention partials, q8_0 Q scratch
     std::vector<uint8_t *> hk_, hv_, hik_, hkd_, hvd_;           // host KV: pinned K / V / raw indexer rows (n_ctx), device views
     std::vector<DevBuf> kmap_, krev_, kstamp_;                   // host KV per layer: block -> slot, slot -> block, slot's last step
     DevBuf kneed_, kst_, kmiss_;

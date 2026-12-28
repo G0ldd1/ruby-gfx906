@@ -27,6 +27,7 @@
 //   prompt TEXT | prompt-file PATH   the prompt of tg / ref / check (then cut to --prompt-tokens)
 //   quit
 #include "gguf_file.h"
+#include "adapter.h"
 #include "config.h"
 #include "qwen35.h"
 #include "text.h"
@@ -191,6 +192,7 @@ int main(int argc, char ** argv) {
     Text tx(argv[1]);
     GGUFFile f;
     f.open(argv[1]);
+    adapter_from_env(f);
     ModelConfig mc = load_config(f);
     if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-lab: Qwen models only\n"); return 1; }
     std::unique_ptr<Qwen35> mp;

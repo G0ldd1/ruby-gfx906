@@ -28,6 +28,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 import shlex
 import signal
 import socket
@@ -38,14 +39,26 @@ import time
 import urllib.parse
 
 import ruby
+import ruby_models_api
 
 EMBED_PATHS = {"/v1/embeddings", "/embeddings"}
 RERANK_PATHS = {"/v1/rerank", "/rerank", "/v1/reranking", "/reranking"}
 CHAT_PATHS = {"/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions", "/v1/messages",
               "/api/chat", "/api/generate"}
 WANT = {"embed": "an embedding", "rerank": "a reranker", "chat": "a chat"}
+# The Gemini API names its model in the path. google-genai for Python uses /v1 for the calls when it is given only a base_url
+GEMINI = re.compile(r"/v1(?:beta)?/models/([^/:]{1,256})(:[A-Za-z]+)?$")
+GEMINI_V1 = re.compile(r"/v1/models/[^/:]{1,256}:(generateContent|streamGenerateContent|countTokens)$")
+
+
+def is_gemini(path):
+    return path.startswith("/v1beta/") or bool(GEMINI_V1.match(path))
+
+
+KEYED = ("G9_RESPONSES_STATE", "G9_RESPONSES_COMPACT", "G9_RESPONSES_WS")
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
-       "transfer-encoding", "upgrade", "content-length", "host", "authorization", "x-api-key"}
+       "transfer-encoding", "upgrade", "content-length", "host", "authorization", "x-api-key", "x-goog-api-key",
+       "x-ruby-model-admin-key"}
 
 
 def log(msg):
@@ -70,13 +83,21 @@ class Backend:
         self.error = None
         self.failed_at = 0.0
         self.loaded_at = 0.0
+        self.n_ctx = None                 # the context a slot has, as its running server reports it
         self.log_path = None
 
     def info(self):
         e = self.entry
         return {"state": self.state, "type": e.get("type", "chat"), "quant": e.get("quant"), "title": e.get("title"), "cards": self.cards,
                 "vram_gb_est": round(self.need, 1) if self.cards else None, "inflight": self.inflight,
-                "ctx": e.get("ctx"), "split": bool(e.get("split")), "error": self.error}
+                "ctx": e.get("ctx"), "slots": e.get("slots", 1), "split": bool(e.get("split")), "error": self.error}
+
+    def context(self):
+        """{"n_ctx": tokens a request can use}, as g9-server's own model list has it: the running server's figure, else the
+        recorded one. {} while an automatic context is not known yet."""
+        e = self.entry
+        n = (self.n_ctx if self.state == "ready" else None) or e.get("ctx" if e.get("type", "chat") == "chat" else "embed_ctx")
+        return {"n_ctx": n} if isinstance(n, int) and n > 0 else {}
 
 
 class Router:
@@ -151,10 +172,15 @@ class Router:
     def need_gb(self, b):
         e = b.entry
         ctx = e.get("ctx") or ruby.AUTO_CTX
-        n = ruby.need_gb(e["vram"], ctx, e.get("kv"), bool(e.get("split")))
-        if not e.get("ctx"):              # g9-server lowers an unset context to what fits: never more than a card
-            n = min(n, max(ruby.usable_gb(c) for c in self.cards) if self.cards else n)
-        return n
+        kv, split = e.get("kv"), bool(e.get("split"))
+        one = ruby.need_gb(e["vram"], ctx, kv, split)
+        n = ruby.need_gb(e["vram"], ctx, kv, split, e.get("slots", 1))
+        if not self.cards:
+            return n
+        most = max(ruby.usable_gb(c) for c in self.cards)
+        # g9-server lowers an unset context to what fits: never more than a card. The estimate runs 2 to 4 GB high, so
+        # extra slots alone never refuse a model that fits with one: it gets a whole card and g9-server's own check decides.
+        return min(n, most) if not e.get("ctx") or one <= most else n
 
     def reserved(self, skip=()):
         r = [0.0] * len(self.cards)
@@ -200,6 +226,47 @@ class Router:
 
     # --------------------------------------------------------------------------------------------- load / unload
 
+    def _reserve_load(self, b, placement):
+        b.cards, b.need = placement
+        b.state, b.error = "loading", None
+        self.busy = True
+
+    def _admission_result(self, b):
+        """Immediate result if admission cannot or need not start. Caller holds cond."""
+        info = ruby_models_api.record(self, b)
+        if info["state"] == "ready":
+            return 200, info
+        if self.busy or b.state in ("loading", "stopping") or b.inflight:
+            return 409, None
+        if b.state == "failed" and time.time() - b.failed_at < 10:
+            return 503, None
+        return None
+
+    def load_available(self, b):
+        """Load an operator-configured backend using only spare capacity."""
+        with self.cond:
+            result = self._admission_result(b)
+            if result is not None:
+                return result
+
+        # File metadata can be slow on a mounted volume. Keep inference free to acquire.
+        available = not (b.entry.get("args") or b.entry.get("env")) and ruby_models_api.local_files(self, b)
+        with self.cond:
+            result = self._admission_result(b)
+            if result is not None:
+                return result
+            if not available:
+                return 501, None
+            placement = self.place(b, (b,))
+            if placement is None:
+                return 409, None
+            self._reserve_load(b, placement)
+        # _start owns completion and wakes any inference waiter. It never evicts.
+        self._start(b)
+        with self.cond:
+            info = ruby_models_api.record(self, b)
+            return (200, info) if info["state"] == "ready" else (503, None)
+
     def acquire(self, name):
         """the ready backend for name, with a request counted on it; loads (and unloads others) as needed."""
         b = self.backends[name]
@@ -224,9 +291,7 @@ class Router:
                 else:
                     pl = self.place(b)
                     if pl:
-                        b.cards, b.need = pl
-                        b.state, b.error = "loading", None
-                        self.busy = True
+                        self._reserve_load(b, pl)
                         act = ("load", b)
                     else:
                         vs = self.victims(b)
@@ -257,7 +322,7 @@ class Router:
             b.last_used = time.time()
             self.cond.notify_all()
 
-    def _start(self, b):
+    def _spawn(self, b):
         e = b.entry
         args, env_extra = ruby.server_args(e, self.mdir, host="127.0.0.1", port=b.port)
         argv = shlex.split(self.server_bin) + args + (["--alias", b.name] if self.typ(b.name) == "chat" else [])
@@ -265,6 +330,11 @@ class Router:
         env.pop("G9_VRAM_LIMIT_GB", None)            # the router plans the cards; a ballast per process would stack
         env.pop("API_KEY", None)
         env.update(env_extra)
+        env.pop("RUBY_MODEL_ADMIN_KEY", None)
+        # The key is checked here, not in the model servers, and a server refuses to start with these and no key.
+        for k in KEYED:
+            if env.pop(k, None) == "1":
+                log("%s has no effect behind ruby serve (docs/api.md)" % k)
         if all(self.cards[c].get("hip_env") is not None for c in b.cards):
             # the card's number among every GPU this process's ROCR_VISIBLE_DEVICES shows (a display Radeon counts)
             cards = [str(self.cards[c]["hip_env"]) for c in b.cards]
@@ -277,16 +347,18 @@ class Router:
         log("loading %s on card%s %s (about %.1f GB a card of %s planned): %s" % (
             b.name, "s" if len(b.cards) > 1 else "", ",".join(map(str, b.cards)), b.need,
             "/".join("%.1f" % ruby.usable_gb(self.cards[c]) for c in b.cards), " ".join(argv)))
-        t0 = time.time()
-        err = None
-        try:
-            lf = open(b.log_path, "ab")
+        with open(b.log_path, "ab") as lf:
             lf.write(("\n==== %s %s\n" % (time.strftime("%F %T"), " ".join(argv))).encode())
             lf.flush()
             b.proc = subprocess.Popen(argv, env=env, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                       start_new_session=True)
-            lf.close()
-        except OSError as ex:
+
+    def _start(self, b):
+        t0 = time.time()
+        err = None
+        try:
+            self._spawn(b)
+        except (OSError, ValueError, TypeError, KeyError, IndexError) as ex:
             err = "could not start %s: %s" % (self.server_bin, ex)
         while err is None:
             if b.proc.poll() is not None:
@@ -307,7 +379,9 @@ class Router:
             except (OSError, http.client.HTTPException):
                 pass
             time.sleep(0.5)
+        n_ctx = None if err else self._server_ctx(b)
         with self.cond:
+            b.n_ctx = n_ctx
             if err:
                 b.state, b.error, b.failed_at, b.cards, b.proc = "failed", err, time.time(), [], None
                 log("%s failed to load: %s" % (b.name, err))
@@ -316,6 +390,21 @@ class Router:
                 log("%s ready in %.0f s (port %d)" % (b.name, time.time() - t0, b.port))
             self.busy = False
             self.cond.notify_all()
+
+    def _server_ctx(self, b):
+        """the context the started server really has (it lowers one that doesn't fit), or None if it doesn't say"""
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", b.port, timeout=5)
+            try:
+                c.request("GET", "/v1/models")
+                r = c.getresponse()
+                d = json.loads(r.read(1 << 20))["data"][0]
+            finally:
+                c.close()
+            n = d.get("n_ctx") or (d.get("meta") or {}).get("n_ctx")
+            return n if r.status == 200 and type(n) is int and n > 0 else None
+        except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return None
 
     def _tail(self, b, n=15):
         try:
@@ -428,6 +517,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "ruby-serve/1"
     router = None
     api_key = None
+    models_admin_key = None
+    models_admin_enabled = False
     request_timeout = 3600.0
     max_body = 100 << 20  # match cpp-httplib in g9-server
 
@@ -437,13 +528,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # ---------------------------------------------------------------------------------------------------- replies
 
-    def send_json(self, status, obj):
+    def send_json(self, status, obj, *, no_store=False):
         b = json.dumps(obj).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(b)))
         if self.close_connection:
             self.send_header("Connection", "close")
+        if no_store:
+            self.send_header("Cache-Control", "no-store")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(b)
@@ -456,13 +549,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return True
         a = self.headers.get("Authorization", "")
         k = a[7:] if a.startswith("Bearer ") else self.headers.get("x-api-key", "")
+        if is_gemini(urllib.parse.urlsplit(self.path).path):    # the header Google's SDKs send, there only
+            k = self.headers.get("x-goog-api-key", k)
         import hmac
         return hmac.compare_digest(k.encode(), self.api_key.encode())
 
     def reject_body(self, status, msg, typ="invalid_request_error"):
         # Unread bytes must never become another request on this connection.
         self.close_connection = True
-        self.error(status, msg, typ)
+        if is_gemini(urllib.parse.urlsplit(self.path).path):
+            self.gemini_error(status, msg)
+        else:
+            self.error(status, msg, typ)
         return False
 
     def accept_body(self):
@@ -485,6 +583,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return True
 
     def handle_expect_100(self):
+        if ruby_models_api.model_route(urllib.parse.urlsplit(self.path).path):
+            return True         # it never reads a body: its final answer takes the place of "100 Continue"
         if self.command in ("POST", "PUT", "DELETE") and not self.accept_body():
             return False
         return super().handle_expect_100()
@@ -522,6 +622,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if exact(2) != b"\r\n":
                 raise ValueError
 
+    def gemini_error(self, status, msg):
+        self.send_json(status, {"error": {"code": status, "status": {401: "UNAUTHENTICATED", 404: "NOT_FOUND"}.get(status, "INVALID_ARGUMENT"), "message": msg}})
+
+    def gemini_model(self, n):
+        ctx = self.router.backends[n].context().get("n_ctx") or ruby.AUTO_CTX
+        return {"name": "models/" + n, "displayName": n, "baseModelId": n, "inputTokenLimit": ctx, "outputTokenLimit": ctx,
+                "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]}
+
+    def gemini(self, u, body):
+        """/v1beta/...: the list and a model's entry are answered here (nothing is loaded for them), the rest by its server"""
+        if not self.authorized():
+            return self.gemini_error(401, "invalid or missing API key")
+        chat = [n for n in self.router.order if self.router.typ(n) == "chat"]
+        if u.path == "/v1beta/models" and self.command in ("GET", "HEAD"):
+            return self.send_json(200, {"models": [self.gemini_model(n) for n in chat]})
+        m = GEMINI.match(u.path)
+        n = self.router.resolve(urllib.parse.unquote(m.group(1))) if m else None
+        if n not in chat:
+            return self.gemini_error(404, "no such model or Gemini endpoint; models: " + ", ".join(chat))
+        if not m.group(2) and self.command in ("GET", "HEAD"):
+            return self.send_json(200, self.gemini_model(n))
+        self.path = "/v1beta/models/%s%s%s" % (urllib.parse.quote(n, safe=""), m.group(2) or "", "?" + u.query if u.query else "")
+        self.proxy(n, body)
+
     # ---------------------------------------------------------------------------------------------------- routes
 
     def do_HEAD(self):
@@ -529,22 +653,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
+        # API81 management owns this subtree. Never forward it to a backend.
+        if ruby_models_api.model_route(u.path):
+            return ruby_models_api.serve(self, u)
         R = self.router
+        if is_gemini(u.path):
+            return self.gemini(u, b"")
         if u.path in ("/", "/health"):
             return self.send_json(200, {"status": "ok", "models": {n: b.state for n, b in R.backends.items()}})
         if not self.authorized():
             return self.error(401, "invalid API key", "authentication_error")
         if u.path in ("/v1/models", "/models"):
             data = [dict({"id": n, "object": "model", "created": int(R.backends[n].loaded_at or time.time()),
-                          "owned_by": "ruby", "ruby": R.backends[n].info()},
+                          "owned_by": "ruby", "ruby": R.backends[n].info()}, **R.backends[n].context(),
                          **({"meta": {"kind": ruby.KIND[R.typ(n)]}} if R.typ(n) != "chat" else {})) for n in R.order]
             return self.send_json(200, {"object": "list", "data": data})
         if u.path.startswith("/v1/models/"):
             n = R.resolve(urllib.parse.unquote(u.path[len("/v1/models/"):]))
             if not n:
                 return self.error(404, "no such model")
-            return self.send_json(200, {"id": n, "object": "model", "created": int(time.time()), "owned_by": "ruby",
-                                        "ruby": R.backends[n].info()})
+            return self.send_json(200, dict({"id": n, "object": "model", "created": int(time.time()), "owned_by": "ruby",
+                                             "ruby": R.backends[n].info()}, **R.backends[n].context()))
         if u.path == "/ruby/status":
             return self.send_json(200, R.status())
         if u.path in ("/api/tags", "/api/version") and ruby.switch("RUBY_SERVE_OLLAMA"):
@@ -569,9 +698,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.do_POST()
 
     def do_POST(self):
+        u = urllib.parse.urlsplit(self.path)
+        # API81 management owns this subtree and checks its own requests. Never forward it to a backend.
+        if ruby_models_api.model_route(u.path):
+            return ruby_models_api.serve(self, u)
         if not self.accept_body():
             return
-        u = urllib.parse.urlsplit(self.path)
         R = self.router
         try:
             body = self.read_body()
@@ -579,6 +711,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reject_body(413, "request body too large")
         except (ValueError, OSError):
             return self.reject_body(400, "could not read the request body")
+        if is_gemini(u.path):
+            return self.gemini(u, body)
         model = None
         if body:
             try:
@@ -691,6 +825,9 @@ def serve(a):
             key = f.read().strip()
     R = Router(reg, mdir, cards, a.server_bin, os.environ.get("RUBY_LOG_DIR", "/tmp/ruby-serve"), a.idle_unload * 60)
     Handler.router, Handler.api_key = R, key or None
+    Handler.models_admin_key = os.environ.get("RUBY_MODEL_ADMIN_KEY")
+    Handler.models_admin_enabled = ruby_models_api.admin_enabled(
+        Handler.api_key, Handler.models_admin_key, os.environ.get("RUBY_MODEL_ADMIN") == "1")
     Handler.request_timeout = float(os.environ.get("RUBY_REQUEST_TIMEOUT", "3600"))
     srv = Server((a.host, a.port), Handler)
 

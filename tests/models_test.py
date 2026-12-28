@@ -502,9 +502,66 @@ def check_router_body(tmp):
     check("bad_length", "Content-Length: -1", "0", 400, unread=True)
     check("bad_chunk", chunked, "z\r\n", 400)
     check("ambiguous", fixed + "\r\n" + chunked, "0\r\n\r\n", 400, unread=True)
+    # Gemini and model-management requests go through the same checks, each with its own reply shape.
+    Local.router = SimpleNamespace(order=["m"], resolve=lambda n: n if n == "m" else None, typ=lambda n: "chat",
+                                   of_type=lambda kind: "m")
+
+    def raw(path, headers, data=""):
+        head = f"POST {path} HTTP/1.1\r\n{headers}\r\n\r\n"
+        h = Local.__new__(Local)
+        h.rfile, h.wfile, h.close_connection = io.BytesIO((head + data).encode()), io.BytesIO(), True
+        h.handle_one_request()
+        top, _, body = h.wfile.getvalue().partition(b"\r\n\r\n")
+        return top.decode(), body.decode(), h.close_connection, h.rfile.tell() == len(head)
+
+    gem, goog = "/v1beta/models/m:generateContent", "x-goog-api-key: test\r\n"
+    for name, headers, data, code, word, unread in (
+            ("gemini", goog + fixed, "12345678", 200, "12345678", False),
+            ("gemini_no_key", fixed, "12345678", 401, "UNAUTHENTICATED", True),
+            ("gemini_over", goog + "Content-Length: 9", "123456789", 413, "INVALID_ARGUMENT", True),
+            ("gemini_bad_chunk", goog + chunked, "z\r\n", 400, "INVALID_ARGUMENT", False)):
+        top, body, closed, at_head = raw(gem, headers, data)
+        res(f" {code} " in top and word in body and closed == (code >= 400) and (at_head or not unread),
+            "router_body." + name, top.splitlines()[0])
+    top, body, closed, _ = raw("/v1/chat/completions", goog + fixed, "12345678")
+    res(" 401 " in top and closed, "router_body.goog_key_only_for_gemini", top.splitlines()[0])
+    auth = "Authorization: Bearer test\r\n"
+    for name, headers, code in (("admin_body", auth + fixed, 400), ("admin_expect", auth + "Expect: 100-continue\r\n" + fixed, 400),
+                                ("admin_no_key", "Expect: 100-continue\r\n" + fixed, 401)):
+        top, body, closed, at_head = raw("/ruby/v1/models/m/load", headers, "12345678")
+        res(top.startswith(f"HTTP/1.1 {code} ") and closed and at_head and "Cache-Control: no-store" in top and
+            top.count("Connection: close") == 1, "router_body." + name, top.splitlines()[0])
+    Local.router = SimpleNamespace(of_type=lambda kind: "test", typ=lambda name: "chat")
     Local.api_key = None
     check("no_key", fixed, "12345678", 200, key=False)
     check("no_key_limit", "Content-Length: 9", "123456789", 413, key=False, unread=True)
+
+
+def check_router_slots():
+    """what the router plans for an entry with more than one slot (no server started)"""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import ruby
+    import ruby_router
+    V = {"weights_gb": 10.0, "buffers_gb": 2.0, "kv_kib": 32}           # 1.074 GB of KV cache for 32K tokens
+    near = lambda a, b: abs(a - b) < 0.01
+    g = [ruby.need_gb(V, 32768, "f16", slots=s) for s in (1, 4)] + [ruby.need_gb(V, 32768, "f16", True, 4), ruby.need_gb(V, 32768, "q8_0", slots=2)]
+    res(all(near(*x) for x in zip(g, (13.374, 16.595, 9.447, 13.438))), "slots.estimate", "1 and 4 slots, 4 on two cards, 2 with q8_0: %s GB" % [round(x, 2) for x in g])
+    f = dict(V, fit=1)
+    res(ruby.need_gb(f, 32768, "f16", slots=4) == ruby.need_gb(f, 32768, "f16"), "slots.configured", "figures from ruby configure count their slots already")
+    e = lambda **k: dict({"title": "T", "file": "t.gguf", "vram": V, "ctx": 32768, "kv": "f16"}, **k)
+    reg = {"models": {"one": e(), "four": e(slots=4), "wide": e(slots=8, ctx=131072), "auto": e(slots=4, ctx=None),
+                      "huge": e(slots=8, vram=dict(V, weights_gb=60.0))}}
+    R = ruby_router.Router(reg, "/none", [{"index": 0, "vram": 32 * 1024 ** 3}], "true", tempfile.mkdtemp())
+    n = {k: R.need_gb(b) for k, b in R.backends.items()}
+    most = ruby.usable_gb(R.cards[0])
+    res(near(n["one"], 13.374) and near(n["four"], 16.595), "slots.router", "one slot %.1f GB, four %.1f" % (n["one"], n["four"]))
+    res(n["wide"] == most and near(n["auto"], n["four"] if ruby.AUTO_CTX == 32768 else min(most, 12.3 + 4 * ruby.kv_gb(V, ruby.AUTO_CTX, "f16"))) and R.could_ever_fit(R.backends["wide"]), "slots.whole-card",
+        "a model that fits with one slot gets a whole card, never a refusal: %.1f GB" % n["wide"])
+    res(not R.could_ever_fit(R.backends["huge"]), "slots.too-big", "one that doesn't fit with one slot is refused")
+    b = R.backends["auto"]
+    before, b.state, b.n_ctx = b.context(), "ready", 90112
+    res(before == {} and b.context() == {"n_ctx": 90112} and R.backends["four"].context() == {"n_ctx": 32768}, "slots.context",
+        "an automatic context is the running server's, else the recorded one")
 
 
 def check_router(tmp):
@@ -533,6 +590,23 @@ def check_router(tmp):
         c = jget(content(body) or "")
         res(st == 200 and c.get("alias") == "a" and c.get("hip") == "0" and c.get("auth") is None and not c.get("vram_limit"),
             "router.load-a", "a on card 0, no key or VRAM limit passed to the backend" if st == 200 else "HTTP %d %s" % (st, body[:200]))
+        hk = {"Authorization": "Bearer k1"}
+        lst = {d["id"]: d.get("n_ctx") for d in jget(http("GET", R.url + "/v1/models", headers=hk)[1]).get("data", [])}
+        one = jget(http("GET", R.url + "/v1/models/b", headers=hk)[1])
+        res(lst.get("a") == 4096 and one.get("n_ctx") == 4096 and one.get("ruby", {}).get("slots") == 1, "router.n_ctx",
+            "/v1/models has each model's context, loaded or not: %s" % lst)
+        goog = {"x-goog-api-key": "k1"}               # the Gemini API: its own key header, the model in the path
+        st, body = http("GET", R.url + "/v1beta/models", headers=goog)
+        names = [x["name"] for x in jget(body).get("models", [])]
+        res(st == 200 and "models/a" in names and R.models()["b"]["state"] == "unloaded", "router.gemini-list", "%s, nothing loaded for it" % names)
+        st, body = http("POST", R.url + "/v1beta/models/A:generateContent?alt=json", {"contents": []}, goog)
+        c = jget(content(body) or "")
+        res(st == 200 and c.get("alias") == "a" and c.get("path") == "/v1beta/models/a:generateContent?alt=json", "router.gemini-model", str(c.get("path")))
+        st, body = http("POST", R.url + "/v1/models/a:generateContent", {"contents": []}, goog)
+        res(st == 200 and jget(content(body) or "").get("path") == "/v1beta/models/a:generateContent", "router.gemini-v1", "google-genai's path without an api_version: HTTP %d" % st)
+        sts = [http("POST", R.url + "/v1beta/models/nope:generateContent", {}, goog)[0], http("GET", R.url + "/v1beta/models")[0],
+               http("GET", R.url + "/v1/models", headers=goog)[0]]
+        res(sts == [404, 401, 401], "router.gemini-refused", "unknown model, no key, the Google header elsewhere: HTTP %s" % sts)
         st, body = R.chat("b", key="k1")
         m = R.models()
         res(st == 200 and m.get("a", {}).get("state") == "ready" and m.get("b", {}).get("state") == "ready",
@@ -597,12 +671,13 @@ def check_router(tmp):
     log = R.text()
     res("unloading a (least recently used" in log, "router.log", "says what it unloaded and why")
 
-    R = RouterRun(tmp, rpath, mdir, "32,32", dict(env, API_KEY=""), server_bin=fake, tag="fake2")
+    R = RouterRun(tmp, rpath, mdir, "32,32", dict(env, API_KEY="", G9_RESPONSES_STATE="1", G9_RESPONSES_WS="1"), server_bin=fake, tag="fake2")
     try:
         hips = {}
         for n in ("a", "c", "b"):
             st, body = R.chat(n)
             hips[n] = jget(content(body) or "").get("hip")
+        res(jget(content(body) or "").get("keyed") == [], "router.keyed-switches", "Responses switches that need a key are not passed to a backend, which has none")
         res(hips == {"a": "0", "c": "1", "b": "1"}, "router.two-cards", "a on 0, c on 1, b on the fullest card it fits (1): %s" % hips)
         st, body = R.chat("s")
         c = jget(content(body) or "")
@@ -742,14 +817,14 @@ def main():
     ap.add_argument("--build-dir", default=os.path.join(ROOT, "build"))
     ap.add_argument("--out")
     ap.add_argument("--no-gpu", action="store_true")
-    ap.add_argument("--only", default="plan,pull,router_ports,router_body,router,gpu")
+    ap.add_argument("--only", default="plan,pull,router_ports,router_body,router_slots,router,gpu")
     A = ap.parse_args()
     only = A.only.split(",")
     tmp = os.path.abspath(A.out or tempfile.mkdtemp(prefix="ruby-models-"))
     tmp = os.path.join(tmp, "models-test") if A.out else tmp
     os.makedirs(tmp, exist_ok=True)
     for part, fn in (("plan", check_plan), ("pull", check_pull), ("router_ports", check_router_ports),
-                     ("router_body", check_router_body),
+                     ("router_body", check_router_body), ("router_slots", lambda tmp: check_router_slots()),
                      ("router", check_router), ("gpu", check_gpu)):
         if part not in only or (part == "gpu" and A.no_gpu):
             continue

@@ -6,21 +6,19 @@
 // what that chat says. The rule here is therefore about who may learn that, not about the copy:
 //
 //   Mode::off      (default) no request takes anything from another slot
-//   Mode::session  only from a slot whose tokens belong to the request's own session key (the X-Ruby-Session header, see
-//                  session_key() in g9-server.cpp). A request without a key has no session: it takes from nobody and
-//                  nobody takes from it
-//   Mode::all      from any slot, key or no key: the operator says that every client of this server may see the others'
-//                  prompts (one person, or one team behind a gateway)
+//   Mode::session  only between requests of one session: the scope an X-Ruby-Session header binds (g9-prompt-cache.h: session,
+//                  prompt_cache_key and generation). A request without one takes from nobody and nobody takes from it
+//   Mode::all      also between requests that have no session: they share a cache already (any of them may take any slot), and
+//                  the operator says that all of them may see each other's prompts. A session stays closed: it takes from and
+//                  gives to its own requests only
 //
-// A slot's owner is the key of the last request that took the slot: every token the slot then holds is of that request's
-// prompt or of its reply (the engine cuts the slot back to what the two prompts share in the same turn it changes the owner).
+// A slot's owner is the scope of the request that took it last (null: none). The engine clears a slot when its scope changes.
 // pick_donor() does not look at a slot the request may not take from: not at its tokens, not at its length, not at its
 // checkpoints. So neither the choice nor the time it takes depends on another session's chat.
 #pragma once
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <string>
 #include <vector>
 
 namespace g9share {
@@ -39,10 +37,9 @@ inline Mode parse_mode(const char * v, bool * known = nullptr) {
 }
 inline const char * mode_name(Mode m) { return m == Mode::all ? "all" : m == Mode::session ? "session" : "off"; }
 
-// may a request with session key `key` take from a slot whose tokens belong to `owner`?
-inline bool may_take(Mode m, const std::string & key, const std::string & owner) {
-    if (m == Mode::all) return true;
-    return m == Mode::session && !key.empty() && key == owner;
+// may a request of session `key` (null: none) take from a slot whose tokens belong to `owner`? Compared by identity only
+inline bool may_take(Mode m, const void * key, const void * owner) {
+    return key == owner && (m == Mode::all || (m == Mode::session && key));
 }
 
 // the tokens of a prompt a copy may cover: text up to the first image row (a negative id), never the last token (it is
@@ -57,14 +54,14 @@ inline size_t text_limit(const std::vector<int32_t> & T) {
 // keeps checkpoints. min_rewind: the shortest prefix its sliding-window rings can still go back to (0: any)
 struct DonorView {
     bool ok = false;
-    const std::string * owner = nullptr;
+    const void * owner = nullptr;
     const std::vector<int32_t> * cur = nullptr;
     size_t min_rewind = 0;
 };
 // what to copy: n tokens from `slot` (-1: nothing); live: with the slot's rings as they are, else with its checkpoint at n
 struct Pick { int slot = -1; size_t n = 0; bool live = false; };
 
-// The slot a request takes its prefix from. T: its prompt, key: its session key, self: its own slot, have: the tokens its
+// The slot a request takes its prefix from. T: its prompt, key: its session, self: its own slot, have: the tokens its
 // own slot (or the archive) already gives it, min_gain: a copy must give at least that many more.
 // From a slot it may take from (may_take) the request can have
 //   - the whole prefix c it shares with the slot's tokens (within text_limit), when the slot's rings can go back to c
@@ -72,7 +69,7 @@ struct Pick { int slot = -1; size_t n = 0; bool live = false; };
 //   - the slot's longest checkpoint within c: ckpt(slot, c, above) returns its length (above < length <= c; 0: none).
 // The longest wins, then the lower slot. ckpt is asked only about slots that passed may_take.
 template <class Ckpt>
-inline Pick pick_donor(Mode mode, const std::string & key, const std::vector<int32_t> & T, int self, size_t have, size_t min_gain,
+inline Pick pick_donor(Mode mode, const void * key, const std::vector<int32_t> & T, int self, size_t have, size_t min_gain,
                        const std::vector<DonorView> & v, Ckpt ckpt) {
     Pick best;
     if (mode == Mode::off) return best;
@@ -80,8 +77,8 @@ inline Pick pick_donor(Mode mode, const std::string & key, const std::vector<int
     if (lim < least) return best;
     for (int s = 0; s < (int) v.size(); ++s) {
         const DonorView & d = v[(size_t) s];
-        if (s == self || !d.ok || !d.owner || !d.cur) continue;
-        if (!may_take(mode, key, *d.owner)) continue;   // before anything of the slot is read
+        if (s == self || !d.ok || !d.cur) continue;
+        if (!may_take(mode, key, d.owner)) continue;   // before anything of the slot is read
         const std::vector<int32_t> & c = *d.cur;
         size_t n = 0;
         while (n < c.size() && n < lim && c[n] == T[n]) ++n;

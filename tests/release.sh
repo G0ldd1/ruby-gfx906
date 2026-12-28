@@ -21,15 +21,16 @@ mkdir -p "$OUT"
 echo "== $(date '+%F %T') release gate: $IMG$([ -n "$PREV" ] && echo " (previous: $PREV)") -> $OUT" | tee "$OUT/SUMMARY.txt"
 echo "   source $(git log --oneline -1 | cut -c1-60)$(git diff --quiet || echo ' + working tree'), GPU ${ROCR_VISIBLE_DEVICES:-all}" | tee -a "$OUT/SUMMARY.txt"
 docker image inspect "$IMG" > /dev/null 2>&1 || { res image.present FAIL "no image $IMG"; finish; }
-gpu_clean start || finish
+part_gpu() { [[ ! ",${G9_GATE_PART:-all}," =~ ^,((A|B|EP),)+$ ]]; }   # A, B and EP need no GPU: no card to check
+! part_gpu || gpu_clean start || finish
 # G9_GATE_ONLY_S=1: only layer S (the two-GPU part, when the rest runs as one job a GPU)
 [ -n "${G9_GATE_ONLY_S:-}" ] && { . "$T/split.sh"; finish; }
-# G9_GATE_COMMON=0: skip the model-independent layers A, B, M and R (they run in the other GPU's job)
+# G9_GATE_COMMON=0: skip the model-independent layers A, B, EP, M and R (they run in the other GPU's job)
 COMMON=${G9_GATE_COMMON:-1}
 if [ "$COMMON" = 1 ]; then
 
 # ---- A. CPU unit tests (the source tree's test programs, built here)
-layer A "unit tests"
+if part A; then layer A "unit tests"
 if [ -n "${G9_SKIP_BUILD:-}" ] || bash scripts/build.sh $UNIT > "$OUT/A-build.log" 2>&1; then
   Q4M=$(models_dir)/$(models_conf | awk '$1 == "qwen4" { print $2 "/" $3 }')
   python3 -I "$T/gguf_template.py" "$Q4M" "$OUT/qwen4.jinja" || res A.template FAIL "cannot read the Qwen4 chat template from $Q4M"
@@ -45,15 +46,24 @@ timeout 900 python3 -I "$T/harness_unit.py" > "$OUT/A-harness.txt" 2>&1   # Ruby
 grep -qE "^(PASS|FAIL) " "$OUT/A-harness.txt" || res A.harness FAIL "no result (A-harness.txt)"
 while read -r st c detail; do res "$c" "$st" "$detail"; done < <(grep -E "^(PASS|FAIL) " "$OUT/A-harness.txt")
 
+fi
 # ---- B. image contents
-layer B "image contents"
+if part B; then layer B "image contents"
 python3 -I "$T/image.py" "$IMG" "$ROOT" "$OUT" > "$OUT/B-image.txt" 2>&1 || res B.image-py FAIL "image.py stopped (B-image.txt)"
 grep -qE "^(PASS|FAIL) " "$OUT/B-image.txt" || res B.image-py FAIL "no results (B-image.txt)"
 while read -r st name detail; do res "$name" "$st" "$detail"; done < <(grep -E "^(PASS|FAIL) " "$OUT/B-image.txt")
+fi
+# ---- EP. the plug-in point for engines, on the CPU with a made-up engine
+if part EP; then layer EP "engine plug-in point (CPU)"
+Q4M=$(models_dir)/$(models_conf | awk '$1 == "qwen4" { print $2 "/" $3 }')
+PLUG_MODEL=$Q4M bash "$T/plug_cpu.sh" "$OUT" > "$OUT/EP-lines.txt" 2>&1 < /dev/null
+grep -qE "^(PASS|FAIL) " "$OUT/EP-lines.txt" || res EP.plug FAIL "no results (EP-lines.txt)"
+while read -r st name detail; do res "$name" "$st" "$detail"; done < <(grep -E "^(PASS|FAIL) " "$OUT/EP-lines.txt")
+fi
 
 fi
 # ---- C + F. server contract and load log, per model
-layer C "server contract (golden replies, endpoints, streaming, keep-alive, disconnect; Ollama, Anthropic, structured output) + F load log"
+if part C; then layer C "server contract (golden replies, endpoints, streaming, keep-alive, disconnect; Ollama, Anthropic, structured output) + F load log"
 while read -r name dir file env; do
   case "$name" in ""|\#*) continue ;; esac
   [ -z "$ONLY" ] || [[ ",$ONLY," == *",$name,"* ]] || continue
@@ -70,15 +80,17 @@ while read -r name dir file env; do
   python3 -I "$T/loadlog.py" "$OUT/$name-server.log" "$M" "$ROOT/tune" "$name" | while read -r st cname detail; do res "$cname" "$st" "$detail"; done
   gpu_clean "after $name" || break
 done < <(models_conf)
+fi
 
 if [ "$COMMON" = 1 ]; then
 # ---- M. model management: ruby pull plans and downloads (from a fake hub), ruby serve (fake backends; full: real ones)
-layer M "model management (ruby pull / list / serve)"
+if part M; then layer M "model management (ruby pull / list / serve)"
 python3 "$T/models_test.py" --image "$IMG" --out "$OUT" $([ $QUICK = 1 ] && echo --no-gpu) 2> "$OUT/M.log"   | while read -r st name detail; do res "$name" "$st" "$detail"; done
 gpu_clean "after M" || finish
+fi
 # ---- R. embeddings and reranking: an EMBED + RERANK server (no chat model) against llama.cpp's vectors and scores
 # (tests/golden/rag-*.json, blessed from llama-server on the same GGUFs: tests/rag_check.py bless)
-layer R "embeddings and reranking (--embed / --rerank) vs llama.cpp"
+if part R; then layer R "embeddings and reranking (--embed / --rerank) vs llama.cpp"
 RAGD=$(models_dir)/${G9_RAG_DIR:-rag/models}
 RAGE=${G9_RAG_EMBED:-Qwen3-Embedding-0.6B-Q8_0.gguf}; RAGR=${G9_RAG_RERANK:-qwen3-reranker-0.6b-q8_0.gguf}
 if [ ! -f "$RAGD/$RAGE" ] || [ ! -f "$RAGD/$RAGR" ]; then res R.models FAIL "missing $RAGD/$RAGE or $RAGR"
@@ -91,8 +103,11 @@ else
   srv_stop rag
   gpu_clean "after rag"
 fi
+fi
 
 fi
 [ $QUICK = 1 ] && finish
+late() { local p; for p in D T E G H IE IS IL I4 I8 IA ID IK S; do part $p && return; done; return 1; }
+late || finish
 . "$T/full.sh"   # layers D-I
 finish
