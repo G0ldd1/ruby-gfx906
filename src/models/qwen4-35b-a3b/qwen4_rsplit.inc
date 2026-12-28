@@ -613,6 +613,7 @@ struct Stamps {
 };
 #include "rs_ffn3.inc"   // G9_RS_FFN3: k_ffn3
 #include "rs_ffn5.inc"   // G9_RS_FFN5: k_ffn5
+#include "rs_ffn6.inc"   // G9_RS_FFN6: k_ffn6
 } // namespace rs
 
 // src [n][w ints, ss apart] is this rank's half of the rows of dst (ds apart): rank r's half starts at int r w. Both halves -> dst
@@ -780,6 +781,16 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
                    : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q6_K ? rs::k_ffn5<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>
                    : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q5_K ? rs::k_ffn5<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K>
                    : rs::k_ffn5<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K>;
+    static const bool ffn6 = [] {   // default off; =1: k_ffn6 for the K-quant layers (Q8_0 keeps the kernel chosen above)
+        const bool on = getenv("G9_RS_FFN6") && atoi(getenv("G9_RS_FFN6"));
+        if (on) fprintf(stderr, "rs: k_ffn6 on (G9_RS_FFN6)\n");
+        return on;
+    }();
+    if (ffn6 && tg != GGML_TYPE_Q8_0)
+        kern = tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? rs::k_ffn6<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K>
+             : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q6_K ? rs::k_ffn6<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>
+             : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q5_K ? rs::k_ffn6<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K>
+             : rs::k_ffn6<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K>;
     kern<<<60, rs::BT, 0, st_>>>(A, nt, rs_gen_ + 1, (int) (C.seq2[r] + 1));
     rs_gen_ += 3; C.seq2[r] += 2;
     return true;
