@@ -86,10 +86,12 @@ void NemoChonk::Impl::prepare_pair() {
     pair_memory.alloc(bytes);
     winners.alloc(2);
     draft->winners.alloc(1);
+    // the tables are extra: leave the prompt pass its smallest piece, or prompts are read a token at a time
+    const size_t prompt = batch_bytes(cfg, context, true, small_chunk) + (size_t(512) << 20);   // 512 MB: the GEMM's, as in start_batch
     for (Impl * m : {this, draft.get()}) {
         const auto & emb = *m->embedding_table;
         if ((emb.type == GGML_TYPE_Q8_0 || emb.type == GGML_TYPE_Q4_K) &&
-            device_free_bytes() >= emb.nbytes + NemoChonkFit::reserve) {
+            device_free_bytes() > emb.nbytes + prompt + (size_t(32) << 20)) {
             m->device_embedding.alloc(emb.nbytes);
             G9_CK(hipMemcpy(m->device_embedding.p, m->file.data(emb), emb.nbytes, hipMemcpyHostToDevice));
         }
