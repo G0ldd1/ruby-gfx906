@@ -57,6 +57,7 @@
             return;
         }
         if (too_long(p)) { gemini_error(res, 400, too_long_msg(p)); return; }
+        warn(res, p);
         const std::string id = rand_id("gem_");
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!stream) {

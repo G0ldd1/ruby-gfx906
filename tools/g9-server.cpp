@@ -3437,6 +3437,7 @@ static std::string rand_id(const char * pre) {
 // splits the reply text into reasoning, content and tool calls.
 struct Prep {
     g9api::ToolGuard tools;   // strict schemas and checked batches (off: calls stream as they are written)
+    std::string warning;      // what the client should know about its reply: the X-Ruby-Warning header, and `warnings` in a chat completion
     std::shared_ptr<common_chat_params> cp = std::make_shared<common_chat_params>();
     std::vector<int32_t> toks;
     GenReq g;
@@ -4192,6 +4193,13 @@ static int run(int argc, char ** argv) {
         for (const char * k : {"reasoning_budget_tokens", "thinking_token_budget", "thinking_budget", "thinking_budget_tokens"})
             if (body.contains(k) && body[k].is_number_integer() && body[k].get<int64_t>() > 0) { g.think_max = (int) std::min<int64_t>(body[k].get<int64_t>(), 1 << 30); break; }
     };
+    // A schema without `strict` whose grammar does not load leaves the reply free: say so in the reply, not only in the log.
+    auto check_schema = [&](Prep & p) {
+        Sampler probe(p.g.sp, tx.n_vocab());
+        if (!p.g.grammar || !probe.set_tool_grammar(tx, *p.g.grammar))
+            p.warning = "This JSON schema could not be enforced, so the reply may not match it. Check the JSON, or set strict to true to get an error instead.";
+    };
+    auto warn = [](httplib::Response & res, const Prep & p) { if (!p.warning.empty()) res.set_header("X-Ruby-Warning", p.warning); };
     // An OpenAI request's tools (Chat or Responses); names: the Responses tools that are not plain functions.
     struct OpenAITools { const json * names = nullptr; };
     static const char * const no_tool_msg = "tool_choice requires a call, but the request has no tool that can be called here (hosted tools such as web search are skipped)";
@@ -4282,7 +4290,7 @@ static int run(int argc, char ** argv) {
                 Sampler probe(g.sp, tx.n_vocab());
                 if (!g.grammar || !probe.set_tool_grammar(tx, *g.grammar))
                     throw std::invalid_argument("strict JSON Schema requires grammar enforcement, and this schema's grammar is off or did not compile");
-            }
+            } else if (!schema.is_null()) check_schema(p);
             if (strict) {
                 Sampler probe(g.sp, tx.n_vocab());
                 if (!g.grammar || g.grammar->grammar.empty()) p.tools.no_strict("no tool grammar for this template and tool_choice");
@@ -4545,7 +4553,7 @@ static int run(int argc, char ** argv) {
             Sampler probe(g.sp, tx.n_vocab());
             if (!g.grammar || !probe.set_tool_grammar(tx, *g.grammar))
                 throw std::invalid_argument("strict JSON Schema grammar could not be loaded. Simplify the schema");
-        }
+        } else if (!schema.is_null()) check_schema(p);
         if (strict) {
             // The sampler tolerates a grammar that did not compile: look here whether there is one to hold the model to.
             Sampler probe(g.sp, tx.n_vocab());
@@ -4704,6 +4712,7 @@ static int run(int argc, char ** argv) {
             cache_bind(cache, p);
         } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         if (too_long(p)) { oai_too_long(res, p); return; }
+        warn(res, p);
         const std::string id = rand_id("chatcmpl-");
         const int64_t created = time(nullptr);
         auto usage = [scoped = bool(p.g.scope)](const GenOut & o) {
@@ -4755,6 +4764,7 @@ static int run(int argc, char ** argv) {
             json j = {{"id", id}, {"object", "chat.completion"}, {"created", created}, {"model", alias},
                       {"choices", json::array({ch})},
                       {"usage", usage(r.o)}, {"timings", timings(r.o)}};
+            if (!p.warning.empty()) j["warnings"] = json::array({p.warning});
             res.set_content(j.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
             return;
         }
@@ -4811,6 +4821,7 @@ static int run(int argc, char ** argv) {
             }
             json last = chunk(json::object(), any_tool && !cut_in_call(guard, o.finish) ? std::string("tool_calls") : o.finish);
             last["usage"] = usage(o); last["timings"] = timings(o);
+            if (!p.warning.empty()) last["warnings"] = json::array({p.warning});
             send(last);
             ka.write("data: [DONE]\n\n");
             ka.stop();
@@ -4892,6 +4903,7 @@ static int run(int argc, char ** argv) {
         catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
         Prep & p = t->p;
         if (!t->compact_only && too_long(p)) { oai_too_long(res, p, "input"); return; }
+        warn(res, p);
         const bool saved = !t->state.session.empty() || !t->compaction.is_null();
         if (saved) res.set_header("Cache-Control", "private, no-store");
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
@@ -5005,6 +5017,7 @@ static int run(int argc, char ** argv) {
             } else p = prepare(g9api::ollama_chat_to_oai(body));
         } catch (const std::exception & e) { ollama_err(res, 400, e.what()); return; }
         if (too_long(p)) { ollama_err(res, 400, too_long_msg(p)); return; }
+        warn(res, p);
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
             Reply r;
@@ -5151,6 +5164,7 @@ static int run(int argc, char ** argv) {
             anth_err(res, 400, "prompt is too long: " + std::to_string(p.toks.size()) + " tokens > " + std::to_string((int) n_ctx - reply_room(p)) + " maximum");
             return;
         }
+        warn(res, p);
         const std::string id = rand_id("msg_");
         const std::string model = body.is_object() && body.contains("model") && body["model"].is_string() ? body["model"].get<std::string>() : alias;
         auto usage = [](const GenOut & o) {   // input_tokens counts the prompt tokens processed; the reused prefix is a cache read
