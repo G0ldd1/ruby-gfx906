@@ -9,6 +9,7 @@
 // The all-reduce goes through pinned host memory (as llama.cpp's internal one): no peer copies, which segfault on a
 // box with a 16 GB BAR on one card. One kernel a rank writes its half, raises a flag, spins for the peer's flag, adds.
 // Both ranks add the same two fp32 numbers, so their results are bit-identical and the mirrored state cannot drift.
+// (G9_TS_EXCH=f16/bf16 moves the halves of the partials instead -- ts_exch's comment below.)
 
 constexpr int TS_NB = 8;                        // blocks of the all-reduce kernel (each with its own flag)
 constexpr int TS_FS = 16;                       // ints between flags (a cache line)
@@ -22,6 +23,23 @@ constexpr size_t TS_FLOATS = (size_t) 1 << 18;  // floats a launch (1 MiB); long
 static size_t ts_piece() {
     static const size_t v = [] { long kb = getenv("G9_TS_KB") ? atol(getenv("G9_TS_KB")) : 1024; return (size_t) std::min(std::max(kb, 64L), 65536L) * 1024 / 4; } ();
     return v;
+}
+// G9_TS_EXCH: the width of what the all-reduce moves over the link. Unset or 0: fp32, as always (bit-identical logs and
+// replies). "f16" (or 1): a rank stores half(partial) in the exchange buffer and, after the peer's flag, adds
+// to_f32(its half) + to_f32(the peer's) in fp32 -- both ranks run that same formula, so the fp32 add's commutativity keeps
+// them bit-identical; neither rank reuses its unrounded fp32 value (x + round(other) and round(other) + x differ when
+// round(x) != x, and the ranks would drift). Halves the exchange bytes (with G9_RS_P2P rank B moves 12 -> 6 bytes an
+// element over the link); the numbers change at the f16 mantissa. "bf16": the same with bf16 (round to nearest even).
+static int ts_exch() {
+    static const int m = [] {
+        const char * e = getenv("G9_TS_EXCH");
+        if (!e || !*e) return 0;
+        if (!strcmp(e, "f16") || !strcmp(e, "1")) return 1;
+        if (!strcmp(e, "bf16")) return 2;
+        fprintf(stderr, "g9: G9_TS_EXCH='%s': fp16 or bf16, else the fp32 exchange\n", e);
+        return 0;
+    } ();
+    return m;
 }
 
 __global__ void __launch_bounds__(256) k_ts_sum(float * __restrict__ x, float * __restrict__ mine, const float * __restrict__ other,
@@ -50,10 +68,73 @@ __global__ void __launch_bounds__(256) k_ts_sum(float * __restrict__ x, float * 
     if (gt < n - 4 * n4) x[4 * n4 + gt] += other[4 * n4 + gt];
 }
 
+// the half-width exchange's rounding (G9_TS_EXCH): f16 rounds to nearest even (__float2half), bf16 through the standard
+// round-to-nearest-even add of the low half; +-inf and NaN keep their class in both.
+template <bool BF> struct TsEx {
+    static __device__ uint16_t cvt(float v) {
+        if (!BF) { const __half h = __float2half(v); const __half_raw r = h; return r.x; }
+        uint32_t x;
+        __builtin_memcpy(&x, &v, 4);
+        x += 0x7fff + ((x >> 16) & 1);   // round to nearest even, then keep the top half
+        return (uint16_t) (x >> 16);
+    }
+    static __device__ float unc(uint16_t b) {
+        if (!BF) { __half_raw r; r.x = b; return __half2float(__half(r)); }
+        const uint32_t x = (uint32_t) b << 16;
+        float f;
+        __builtin_memcpy(&f, &x, 4);
+        return f;
+    }
+};
+
+// the same exchange as k_ts_sum, but what crosses the link is 8 halves (16 B) a round: half the fp32 bytes. The write phase
+// stores round(partial); after the peer's flag both ranks add the two halves' fp32 values (never the unrounded fp32 x:
+// the two ranks must run the same formula to stay bit-identical). Flags, slots, deadline and launch count are k_ts_sum's.
+template <bool BF> __global__ void __launch_bounds__(256) k_ts_sum_h(float * __restrict__ x, uint16_t * __restrict__ mine, const uint16_t * __restrict__ other,
+        int n, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
+    using E = TsEx<BF>;
+    const int gt = blockIdx.x * 256 + threadIdx.x, gn = gridDim.x * 256, n8 = n / 8;
+    for (int i = gt; i < n8; i += gn) {
+        const float4 a = ((const float4 *) x)[2 * i], b = ((const float4 *) x)[2 * i + 1];
+        const float s[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        uint4 u;
+        uint16_t * h = (uint16_t *) &u;
+        for (int j = 0; j < 8; ++j) h[j] = E::cvt(s[j]);
+        ((uint4 *) mine)[i] = u;
+    }
+    if (gt < n - 8 * n8) mine[8 * n8 + gt] = E::cvt(x[8 * n8 + gt]);
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *(volatile int *) (f_mine + blockIdx.x * TS_FS) = seq;
+        __threadfence_system();
+        const volatile int * fo = f_other + blockIdx.x * TS_FS;
+        const unsigned long long t0 = wall_clock64();
+        while (*fo - seq < 0) {
+            __builtin_amdgcn_s_sleep(2);
+            if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }   // never hang the card
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    for (int i = gt; i < n8; i += gn) {
+        const uint4 um = ((const uint4 *) mine)[i], uo = ((const uint4 *) other)[i];
+        const uint16_t * hm = (const uint16_t *) &um, * ho = (const uint16_t *) &uo;
+        float4 o0, o1;
+        o0.x = E::unc(hm[0]) + E::unc(ho[0]); o0.y = E::unc(hm[1]) + E::unc(ho[1]);
+        o0.z = E::unc(hm[2]) + E::unc(ho[2]); o0.w = E::unc(hm[3]) + E::unc(ho[3]);
+        o1.x = E::unc(hm[4]) + E::unc(ho[4]); o1.y = E::unc(hm[5]) + E::unc(ho[5]);
+        o1.z = E::unc(hm[6]) + E::unc(ho[6]); o1.w = E::unc(hm[7]) + E::unc(ho[7]);
+        ((float4 *) x)[2 * i] = o0;
+        ((float4 *) x)[2 * i + 1] = o1;
+    }
+    if (gt < n - 8 * n8) x[8 * n8 + gt] = E::unc(mine[8 * n8 + gt]) + E::unc(other[8 * n8 + gt]);
+}
+
 // the pinned buffers of the all-reduce: per rank 2 slots (a rank is at most one sum ahead of its peer) and their flags
 struct TsComm {
     int dev[2] = {0, 1};
-    float * buf[2] = {};      // host pointers: 2 slots of TS_FLOATS a rank
+    float * buf[2] = {};      // host pointers: 2 slots of TS_FLOATS a rank (G9_TS_EXCH keeps its halves in the same bytes)
     int * flags = nullptr;    // [rank][slot][TS_NB] x TS_FS
     int * err = nullptr;      // ts_wait.h: TS_ERR ints a rank
     float * dbuf[2][2] = {};  // device pointers: [card of rank r][buffer of rank q]
@@ -75,6 +156,7 @@ struct TsComm {
 
     TsComm(int a, int b) {
         dev[0] = a; dev[1] = b;
+        if (ts_exch()) fprintf(stderr, "g9: tensor split: %s all-reduce exchange (G9_TS_EXCH)\n", ts_exch() == 1 ? "f16" : "bf16");
         const unsigned fl = hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped;
         for (int r = 0; r < 2; ++r) {
             G9_CK(hipHostMalloc((void **) &rbuf[r], RS_INTS * 4, fl));
@@ -116,6 +198,7 @@ struct TsComm {
     }
     // rank r's half of x[0, n) plus the other's, in place, on stream s of rank r's card
     void sum(int r, float * x, size_t n, hipStream_t s) {
+        const int ex = ts_exch();
         const size_t piece = ts_piece();
         for (size_t o = 0; o < n; o += piece) {
             const int m = (int) std::min(piece, n - o);
@@ -124,8 +207,14 @@ struct TsComm {
             const int nb = std::max(1, std::min(TS_NB, (m + 2047) / 2048));
             int * fm = fl(r, r, slot);
             int * fo = fl(r, r ^ 1, slot);
-            k_ts_sum<<<nb, 256, 0, s>>>(x + o, dbuf[r][r] + slot * piece, dbuf[r][r ^ 1] + slot * piece, m, fm, fo, (int) q,
-                                        derr[r], limit[r]);
+            if (!ex) k_ts_sum<<<nb, 256, 0, s>>>(x + o, dbuf[r][r] + slot * piece, dbuf[r][r ^ 1] + slot * piece, m, fm, fo, (int) q,
+                                                 derr[r], limit[r]);
+            else if (ex == 1) k_ts_sum_h<false><<<nb, 256, 0, s>>>(x + o, (uint16_t *) dbuf[r][r] + slot * piece,
+                                                                   (const uint16_t *) dbuf[r][r ^ 1] + slot * piece, m, fm, fo, (int) q,
+                                                                   derr[r], limit[r]);   // halves: the same buffer, half the bytes a slot
+            else k_ts_sum_h<true><<<nb, 256, 0, s>>>(x + o, (uint16_t *) dbuf[r][r] + slot * piece,
+                                                     (const uint16_t *) dbuf[r][r ^ 1] + slot * piece, m, fm, fo, (int) q, derr[r],
+                                                     limit[r]);
         }
     }
     void join(int r, const void * src, int64_t ss, void * dst, int64_t ds, int w, int n, hipStream_t s);   // qwen4_rsplit.inc
