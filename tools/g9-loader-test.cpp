@@ -271,7 +271,7 @@ int main(int argc, char ** argv) {
         check(matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_IQ2_S, 4096, 1)).empty(), "IQ2_S dense: kernels");
         check(matrix_kernel_gap(mk("blk.0.ffn_gate_exps.weight", GGML_TYPE_IQ1_M, 512, 256)).empty(), "IQ1_M experts: kernels");
         check(matrix_kernel_gap(mk("blk.0.ffn_gate_exps.weight", GGML_TYPE_Q2_0, 512, 256)).empty(), "Q2_0 experts: kernels");
-        check(!matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_Q2_0, 4096, 1)).empty(), "Q2_0 dense: no prefill kernel");
+        check(matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_Q2_0, 4096, 1)).empty(), "Q2_0 dense: kernels");
         check(!matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_MXFP4, 4096, 1)).empty(), "MXFP4 dense: no prefill kernel");
         check(!matrix_kernel_gap(mk("blk.0.ffn_gate_exps.weight", GGML_TYPE_BF16, 512, 256)).empty(), "BF16 experts: no grouped kernel");
         check(!matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_Q8_K, 4096, 1)).empty(), "Q8_K: no kernel");

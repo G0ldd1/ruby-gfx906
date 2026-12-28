@@ -593,7 +593,7 @@ static int run(int argc, char ** argv) {
     if ((mc.arch == Arch::NEMOCHONK || Cascade::matches(mc)) && !adapter_specs.empty()) { fprintf(stderr, "g9-gen: --lora: Qwen models only\n"); return 1; }
     if (Cascade::matches(mc)) {
         try {
-            if (mtp_d > 0 || check_n || check_pf_ || batch || depth || pp || !image.empty() || kv_q8 || kv_host ||
+            if (mtp_d > 0 || check_n || check_pf_ || batch || depth || pp || !image.empty() || kv_type || kv_host ||
                 n_gen < 1 || n_ctx <= 0 || toks.size() + n_gen > size_t(n_ctx))
                 throw std::runtime_error("Cascade needs one text sequence within context, F16 KV, no speculation");
             Cascade m(f, n_ctx);
@@ -626,7 +626,7 @@ static int run(int argc, char ** argv) {
     }
     if (mc.arch == Arch::NEMOCHONK) {
         if ((mtp_d != -1 && mtp_d != int(!mtp_file.empty())) || mtp_gap != -1 || draft_vocab != -1 || !dflash.empty() ||
-            check_n || check_pf_ || batch || pipe || depth || pp || kv_q8 || kv_host || !image.empty() || !mmproj.empty()) {
+            check_n || check_pf_ || batch || pipe || depth || pp || kv_type || kv_host || !image.empty() || !mmproj.empty()) {
             fprintf(stderr, "g9-gen: NemoChonk supports one text sequence with f16 KV and optional --mtp-file PATH (depth 1)\n");
             return 1;
         }

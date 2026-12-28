@@ -125,7 +125,8 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, i
     // only attention blocks keep KV; a draft head's block has the widest count (every Qwen file has one count)
     int n_trunk = 0;
     for (int il = lo; il < hi; ++il) n_trunk += c.is_attn(il);
-    p.per_token = (size_t) (c.kv_heads_total(lo, hi) + (n_attn - n_trunk) * c.n_head_kv) * 2 * rb;
+    const int kvh = c.kv_heads_total(lo, hi) + (n_attn - n_trunk) * c.n_head_kv;
+    p.per_token = (size_t) kvh * 2 * rb;
     p.per_token_all = (size_t) c.n_head * 4;
     size_t host_slot = 0;
     if (c.qwen4 && c.idx_pool > 0) {   // QSA (qwen4_qsa.inc): pooled indexer keys, scores; raw keys (n_ctx rows, host KV: a ring)
@@ -142,8 +143,8 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, i
         p.fixed += std::max((size_t) 65 * QG * c.n_head * (c.head_dim + 2) * 4, AG * c.n_head * 2310 * 4);   // attention partials / the prompt kernels (qwen4_qsread.inc)
         if (kv_quant && AG > 0) p.fixed += AG * c.n_head * 288;   // qq8_ scratch for k_qs_e2_{q8,tq4} (sdot4)
         if (host) {
-            p.per_token -= (size_t) kvh_trunk * 2 * rb;   // K / V rows in host RAM: the same sum the charge used
-            host_slot = (size_t) kvh_trunk * (2 * H + P * S) * rb + (size_t) n_attn * 2 * H * DI * 2;   // ring + cache, raw-key ring (a slot)
+            p.per_token -= (size_t) kvh * 2 * rb;   // K / V rows in host RAM: the same sum the charge used
+            host_slot = (size_t) kvh * (2 * H + P * S) * 2 * rb + (size_t) n_attn * 2 * H * DI * 2;   // ring + cache, raw-key ring (a slot)
         }
     }
     const size_t state = (size_t) n_recr * (c.recr_state_one() + 2 * c.conv_state_one());  // the conv window is kept twice (ping-pong)
