@@ -48,7 +48,8 @@ for them and says so in its log.
 
 | Method and path | API | Notes |
 |---|---|---|
-| `GET /`, `GET /health` | - | `{"status":"ok"}` |
+| `GET /` | - | `{"status":"ok"}` |
+| `GET /health` | - | `{"status":"ok"}`. 503 with `stuck` when a request has made no progress for `G9_HEALTH_STALL` seconds, or `stopping` while the server shuts down |
 | `GET /metrics` | Prometheus | llama.cpp metric names where one exists |
 | `GET /v1/models` | OpenAI, Anthropic | the one model, with the fields both SDKs read |
 | `POST /v1/chat/completions` | OpenAI | streamed (SSE) or not |
@@ -86,7 +87,8 @@ for them and says so in its log.
 | Images (`image_url` parts with base64 `data:` URLs) | With `--mmproj` |
 | Video (`video_url` parts) | On the Qwen models with `--mmproj`. See [video.md](video.md) |
 | `logprobs`, `top_logprobs` (0 .. 20) | Yes. See [Logprobs](#logprobs). |
-| `n` > 1, `logit_bias`, `user`, `metadata` | Ignored |
+| `n` > 1, `logit_bias` | Error 400 |
+| `user`, `metadata` | Ignored |
 
 Errors: `{"error": {"message", "type", "code"}}` with status 400 (bad request), 401, 404, or 500.
 A prompt longer than the context is a 400 with `code: "context_length_exceeded"` (Anthropic: `prompt is too long: N tokens > M maximum`), before any stream starts (`G9_CTX_400`).

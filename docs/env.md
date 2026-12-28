@@ -44,6 +44,9 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_NORM_BS` | `1024` | Block size of the fused add + RMS norm + q8 kernel: 256, 512 or 1024. | Tuning. | debug |
 | `G9_NORM_PF` | 1 | Qwen only: the fused add + RMS norm + q8 kernel loads its strides before the sum of squares. Covers the 1024-thread launch only (the other block sizes keep the plain loop). `0`: the plain loop (same results). | A/B. | default |
 | `G9_WAIT_LIMIT` | `30` | Qwen4: seconds a GPU block may wait for other blocks of its launch. After that the server prints which kernel was stuck and stops. `0`: no limit. | Finding a hang. | default |
+| `G9_HEALTH_STALL` | `300` | Seconds a running request may go without a new token or prompt chunk before `/health` answers 503 (`stuck`). `0`: off. | A server that hangs unnoticed | default |
+| `G9_QUEUE_MAX` | `256` | Chat requests that may wait for a slot. One more is refused at once with `Retry-After` (429; 529 on the Anthropic route, 503 on Ollama's). `0`: no limit. | Clients that pile up | default |
+| `G9_STOP_WAIT` | `8` | Seconds running requests get to finish after `docker stop` or Ctrl-C. The rest then end with an error. Give Docker more time too: `docker stop -t 60`. | Long replies cut by a restart | default |
 | `G9_GDN_PF` | 1 | Qwen GDN decode head kernel loads its state rows at kernel start (in flight during the gate and norm steps). `0`: loaded in the update step (same results). | A/B. | default |
 
 <a id="optional-qwen4-kernels"></a>

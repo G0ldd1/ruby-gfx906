@@ -29,14 +29,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ccache \
 
 # the engine. RUBY_PORTABLE=ON: CPU parts for any x86-64 CPU with AVX (the published image); the default
 # OFF tunes them for the CPU that builds the image.
-FROM toolchain
+FROM toolchain AS build
 ARG RUBY_PORTABLE=OFF
 ARG BUILD_JOBS=
-LABEL org.opencontainers.image.source="https://github.com/G0ldd1/ruby-gfx906" \
-      org.opencontainers.image.description="Ruby: LLM inference engine for AMD gfx906 GPUs (MI50, MI60, Radeon VII)" \
-      org.opencontainers.image.licenses="MIT"
-# ffmpeg / ffprobe: video input (docs/video.md; llama.cpp mtmd decodes video through them)
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/ruby
 COPY CMakeLists.txt ./
 COPY third_party third_party
@@ -50,14 +45,31 @@ RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     && ninja -C build ${BUILD_JOBS:+-j$BUILD_JOBS} g9-server g9-gen g9-info \
     && cp build/bin/g9-server build/bin/g9-gen build/bin/g9-info /usr/local/bin/ \
     && rm -rf build
+COPY docker/runtime-files.sh docker/runtime-files.sh
+RUN bash docker/runtime-files.sh /runtime
+
+# the image people run: Ubuntu, the programs and the part of ROCm they load. No compiler. To build inside a container, use
+# scripts/build.sh (the dev stage above)
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+LABEL org.opencontainers.image.source="https://github.com/G0ldd1/ruby-gfx906" \
+      org.opencontainers.image.description="Ruby: LLM inference engine for AMD gfx906 GPUs (MI50, MI60, Radeon VII)" \
+      org.opencontainers.image.licenses="MIT"
+# ffmpeg / ffprobe: video input (docs/video.md; llama.cpp mtmd decodes video through them). curl: downloads and health checks
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg python3 ca-certificates curl libssl3t64 libstdc++6 && rm -rf /var/lib/apt/lists/*
+COPY --from=build /runtime/ /
+COPY --from=build /usr/local/bin/g9-server /usr/local/bin/g9-gen /usr/local/bin/g9-info /usr/local/bin/
+RUN ldconfig
+ENV ROCM_PATH=/opt/rocm PATH=/opt/rocm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WORKDIR /opt/ruby
 
 # per-model kernel tables, looked up at <exe dir>/../tune
 COPY tune /usr/local/tune
 COPY docker/entrypoint.sh /usr/local/bin/ruby-entrypoint
+COPY docker/healthcheck.sh /usr/local/bin/ruby-healthcheck
 # Ruby-Harness, the terminal chat: docker exec -it <container> ruby-harness (or chat)
 COPY harness /tmp/ruby_harness
 RUN python3 /tmp/ruby_harness/build_pyz.py /usr/local/share/ruby/ruby-harness.pyz && rm -rf /tmp/ruby_harness \
-    && chmod +x /usr/local/bin/ruby-entrypoint \
+    && chmod +x /usr/local/bin/ruby-entrypoint /usr/local/bin/ruby-healthcheck \
     && ln -s ruby-entrypoint /usr/local/bin/ruby-harness && ln -s ruby-entrypoint /usr/local/bin/chat
 # model management (docs/models.md): ruby pull / list / add / remove / serve; the tools (docs/utilities.md): ruby inspect ...
 COPY scripts/ruby.py scripts/ruby_router.py scripts/ruby_ops.py scripts/ruby_models_api.py models/manifest.json /usr/local/lib/ruby/
@@ -71,4 +83,6 @@ ENV RUBY_VERSION=${RUBY_VERSION} RUBY_COMMIT=${RUBY_COMMIT}
 ENV HOME=/tmp
 EXPOSE 8080
 VOLUME /models
+# loading a big model takes minutes: failures count once it has answered, or after a quarter of an hour
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15m --retries=3 CMD ["ruby-healthcheck"]
 ENTRYPOINT ["ruby-entrypoint"]

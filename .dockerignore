@@ -8,6 +8,8 @@
 !tools
 !tune
 !docker/entrypoint.sh
+!docker/healthcheck.sh
+!docker/runtime-files.sh
 !harness
 harness/dist
 **/__pycache__

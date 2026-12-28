@@ -202,6 +202,8 @@ def stop_now():
 
 
 jobs = {f.__name__: f for f in (options, full, crowd, stuck, stop, stop_cut, stop_now)}
+if sys.argv[1:] == ["--list"]:
+    sys.exit(print(*jobs))
 for n in sys.argv[1:] or jobs:
     jobs[n]()
 print("serving224: %s" % ("%d FAILED" % fails if fails else "all passed"))
