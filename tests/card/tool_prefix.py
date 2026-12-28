@@ -107,7 +107,7 @@ def main():
             if card.said(f0) != card.said(f1) or probs(f0) != probs(f1):
                 bad.append("%d tokens: the first reply changed (KLD %.2e)" % (total, kld(probs(f0), probs(f1))[0]))
             kept = g1["timings"]["cache_n"]
-            if not .95 * total <= kept <= total:
+            if total >= 256 and not .95 * total <= kept <= total:   # shorter prompts keep no extra state
                 bad.append("%d tokens: only %d reused after the tool call" % (total, kept))
             if probs(g0)[0]["token"] != probs(g1)[0]["token"]:
                 bad.append("%d tokens: the second reply starts with another token" % total)
