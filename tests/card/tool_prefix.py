@@ -6,6 +6,7 @@ places of a chunk, a tool call, its result and a question. Wanted:
   first turn    every token and every top-20 log probability the same bits off and on (the state is saved while the prompt is read as usual)
   second turn   off reads it all again; on reuses at least 95 % of the first prompt; the same first token, and a mean KLD of at most
                 1e-4 between the two replies
+--chat: the same without tools: an answer in plain text and a follow-up question.
 --control: how far 2.2.2's own cached tool step (no new question, so the prompt is reused with the switch off) is from the same
 prompt read cold. It judges nothing: a yardstick for the KLD above.
 One card, through gpuq. Exit 0 PASS, 1 FAIL, 3 INCOMPLETE."""
@@ -29,6 +30,11 @@ def after(messages, n):
         "name": "Bash", "arguments": json.dumps({"command": "ls -l /srv/data%d" % n})}}]},
         {"role": "tool", "tool_call_id": "call_1", "content": "-rw-r--r-- 1 a a 120 notes.txt\n-rw-r--r-- 1 a a 98304 harbour.png\n-rw-r--r-- 1 a a 4096 list.csv"},
         {"role": "user", "content": "Which one is the largest, and why? Answer in three sentences."}]
+
+
+def follow(messages, n):   # --chat: no tools, a plain answer and the next question
+    return messages + [{"role": "assistant", "content": "I would run ls -l /srv/data%d and compare the sizes." % n},
+                       {"role": "user", "content": "Which column holds the size, and why does it matter? Answer in three sentences."}]
 
 
 def step(messages, n):   # the tool's result and no new question: the empty thinking block stays, so the cache holds without the switch
@@ -55,6 +61,7 @@ def main():
     ap.add_argument("--model", choices=sorted(DIR), required=True)
     ap.add_argument("--file", type=Path)
     ap.add_argument("--control", action="store_true")
+    ap.add_argument("--chat", action="store_true")
     card.add_args(ap)
     a = ap.parse_args()
     build = card.Build(a, ["g9-server"])
@@ -67,7 +74,7 @@ def main():
     if a.dry_run:
         return 0
     card.one_card(a)
-    out = card.new_out("tool-%s-%s" % ("control" if a.control else "prefix", a.model))
+    out = card.new_out("tool-%s-%s" % ("control" if a.control else "chat" if a.chat else "prefix", a.model))
     bad, notes, runs = [], [], {}
     try:
         for name, on in (("cold", 0), ("cached", 0)) if a.control else (("off", 0), ("on", 1)):
@@ -76,13 +83,13 @@ def main():
                 rows = []
                 for n in LINES:
                     m = chat(n)
-                    more = dict(tools=TOOLS, logprobs=True, top_logprobs=20)
+                    more = dict(logprobs=True, top_logprobs=20, **({} if a.chat else dict(tools=TOOLS)))
                     if a.control:
                         if name == "cached":
                             s.chat(m, 48, **more)
                         rows.append(s.chat(step(m, n), 96, **more))
                         continue
-                    rows.append([s.chat(m, 48, **more), s.chat(after(m, n), 96, **more)])
+                    rows.append([s.chat(m, 48, **more), s.chat((follow if a.chat else after)(m, n), 96, **more)])
                 runs[name] = rows
                 if x := card.BAD_LOG.search(s.text()):
                     bad.append("%s: the server log says %r" % (name, x[0]))

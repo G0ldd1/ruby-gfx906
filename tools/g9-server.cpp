@@ -4431,9 +4431,9 @@ int main(int argc, char ** argv) {
                 const int cut = sys_boundary(in, p.toks);
                 if (cut > 0 && p.toks.size() - (size_t) cut <= 32) g.sys_end = cut;
             }
-            // Dense Qwen templates omit the empty thinking block from older tool turns.
+            // Dense Qwen templates omit the empty thinking block from older turns, with tools or without.
             // Keep the usual end checkpoint too. Only cut on an exact token suffix.
-            if (tool_checkpoint && !g.sys_end && !think && !in.tools.empty() && p.toks.size() >= 256) {
+            if (tool_checkpoint && !g.sys_end && !think && p.toks.size() >= 256) {
                 const auto suffix = tx.tokenize("<think>\n\n</think>\n\n", false, true);
                 if (suffix.size() > 1 && suffix.size() < p.toks.size() &&
                     std::equal(suffix.rbegin(), suffix.rend(), p.toks.rbegin()))
