@@ -2508,174 +2508,6 @@ private:
     std::vector<Card> C_;
 };
 
-class CascadeEngine final : public GenEngine {
-    std::mutex mu;
-    std::unique_ptr<Cascade> model;
-    int ctx, dev;
-public:
-    CascadeEngine(const std::string &path, int n, int card) : ctx(n), dev(card) {
-        G9_CK(hipSetDevice(dev));
-        tx = std::make_unique<Text>(path);
-        GGUFFile f;
-        f.open(path);
-        model = std::make_unique<Cascade>(f, ctx);
-    }
-    int n_slots() const override { return 1; }
-    int n_embd() const override { return 2688; }
-    GenOut generate(const std::vector<int32_t> &T, const GenReq &r,
-                    const std::function<bool(const std::string &, bool)> &on_text) override {
-        std::lock_guard<std::mutex> lk(mu);
-        G9_CK(hipSetDevice(dev));
-        if (!r.imgs.empty() || T.empty() || T.size() >= size_t(ctx))
-            throw std::runtime_error("Cascade needs a text prompt shorter than context");
-        GenOut out;
-        out.n_prompt = T.size();
-        out.finish = "length";
-        auto start = clk::now();
-        model->reset();
-        if (!model->prefill(T, [&] { return r.gone && r.gone->load(std::memory_order_relaxed); })) {
-            out.finish = "cancelled";
-            return out;
-        }
-        std::vector<float> lg(model->n_vocab());
-        model->logits_to_host(lg.data());
-        Sampler smp(r.sp, model->n_vocab());
-        for (auto id : T) smp.accept(id);
-        smp.begin_reply();
-        if (r.grammar) smp.set_tool_grammar(*tx, *r.grammar);
-        auto ready = clk::now();
-        out.t_prompt = std::chrono::duration<double>(ready - start).count();
-        size_t hold = 0;
-        for (auto &s : r.stop) if (!s.empty()) hold = std::max(hold, s.size()-1);
-        while (out.n_gen < std::min(r.max_tokens, ctx - out.n_prompt)) {
-            int id = smp.sample(lg.data());
-            if (!smp.allowed(id)) {
-                int32_t ki[64];
-                float kv[64];
-                const int n = smp.topk_allowed(lg.data(), 64, ki, kv);
-                if (n) id = smp.sample_topk(ki, kv, n);
-            }
-            smp.accept(id);
-            if (tx->is_eog(id)) { out.finish = "stop"; break; }
-            if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), lg.size(), id, r.logprobs));
-            ++out.n_gen;
-            out.text += tx->piece(id, true);
-            for (auto &s : r.stop) {
-                auto i = out.text.find(s);
-                if (!s.empty() && i != std::string::npos) {
-                    out.text.resize(i);
-                    out.stop_word = s;
-                    out.finish = "stop";
-                    break;
-                }
-            }
-            if (out.finish == "stop") break;
-            auto safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), hold)));
-            if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; break; }
-            if (out.n_gen == std::min(r.max_tokens, ctx - out.n_prompt)) break;
-            model->decode(id);
-            model->logits_to_host(lg.data());
-        }
-        out.t_gen = std::chrono::duration<double>(clk::now() - ready).count();
-        if (out.finish != "cancelled") on_text(out.text, true);
-        return out;
-    }
-};
-
-class NemoChonkEngine final : public GenEngine {
-    GGUFFile file_;
-    std::unique_ptr<NemoChonk> model_;
-    int ctx_, dev_, width_;
-    std::mutex mutex_;
-    std::vector<int32_t> prefix_;
-public:
-    NemoChonkEngine(const std::string & path, int ctx, int dev, const std::string & draft)
-        : ctx_(ctx), dev_(dev) {
-        tx = std::make_unique<Text>(path);
-        G9_CK(hipSetDevice(dev_));
-        file_.open(path);
-        width_ = load_nemochonk_config(file_).width;
-        model_ = std::make_unique<NemoChonk>(file_, ctx_, draft);
-    }
-    int n_slots() const override { return 1; }
-    int n_embd() const override { return width_; }
-
-    GenOut generate(const std::vector<int32_t> & ids, const GenReq & r,
-                    const std::function<bool(const std::string &, bool)> & send) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        G9_CK(hipSetDevice(dev_));
-        if (!r.imgs.empty() || ids.empty() || ids.size() >= size_t(ctx_))
-            throw std::runtime_error("NemoChonk requires a text prompt with room for a reply");
-        GenOut out;
-        out.n_prompt = int(ids.size());
-        const auto start = clk::now();
-        Sampler sampler(r.sp, tx->n_vocab());
-        for (int32_t t : ids) sampler.accept(t);
-        sampler.begin_reply();
-        if (r.grammar) sampler.set_tool_grammar(*tx, *r.grammar);
-        // Reuse only a complete committed prefix. GDP cannot rewind a divergent suffix.
-        if (!prefix_.empty() && prefix_.size() <= ids.size() &&
-            std::equal(prefix_.begin(), prefix_.end(), ids.begin()))
-            out.n_reused = int(prefix_.size());
-        prefix_.clear();
-        if (!out.n_reused) model_->reset();
-        auto gone = [&] { return r.gone && r.gone->load(); };
-        const std::vector<float> * row = out.n_reused ? &model_->restore_prompt() : nullptr;
-        for (int i = out.n_reused; i < out.n_prompt; i += 16) {
-            if (gone()) { out.finish = "cancelled"; return out; }
-            row = &model_->prefill({ids.begin() + i, ids.begin() + std::min(i + 16, out.n_prompt)});
-        }
-        if (out.n_reused != out.n_prompt) model_->save_prompt();
-        const auto ready = clk::now();
-        out.t_prompt = std::chrono::duration<double>(ready - start).count();
-        size_t hold = 0;
-        for (const auto & stop : r.stop) if (!stop.empty()) hold = std::max(hold, stop.size() - 1);
-        const int limit = std::min(r.max_tokens, ctx_ - out.n_prompt);
-        const bool paired = model_->has_draft() && limit > 2 && r.sp.temp <= 0 &&
-                            sampler.topk_needed() == 1 && !r.grammar && r.logprobs < 0;
-        NemoGreedy greedy;
-        out.finish = "length";
-        while (out.n_gen < limit) {
-            if (gone()) { out.finish = "cancelled"; break; }
-            if (greedy.next < 0 && std::any_of(row->begin(), row->end(), [](float v) { return !std::isfinite(v); }))
-                throw std::runtime_error("NemoChonk non-finite logits");
-            int32_t y = greedy.next >= 0 ? greedy.next : sampler.sample(row->data());
-            if (!sampler.allowed(y) && !sampler.release_if_cut(y)) {
-                int32_t choices[64]; float values[64];
-                const int count = sampler.topk_allowed(row->data(), 64, choices, values);
-                if (!count) throw std::runtime_error("NemoChonk grammar has no legal token");
-                y = sampler.sample_topk(choices, values, count);
-            }
-            if (tx->is_eog(y)) { out.finish = "stop"; break; }
-            sampler.accept(y);
-            if (r.logprobs >= 0) out.lps.push_back(token_logprob(row->data(), int(row->size()), y, r.logprobs));
-            const size_t old = out.text.size();
-            out.text += tx->piece(y, std::binary_search(r.keep.begin(), r.keep.end(), y));
-            ++out.n_gen;
-            size_t first = std::string::npos;
-            for (const auto & stop : r.stop) {
-                if (stop.empty()) continue;
-                const size_t at = out.text.find(stop, old - std::min(old, stop.size() - 1));
-                if (at < first) { first = at; out.stop_word = stop; }
-            }
-            if (first != std::string::npos) { out.text.resize(first); out.finish = "stop"; break; }
-            if (out.n_gen == limit) break;
-            const auto part = out.text.substr(0, out.text.size() - std::min(hold, out.text.size()));
-            if (!send(part.substr(0, utf8_ok(part)), false)) { out.finish = "cancelled"; break; }
-            if (paired) greedy.advance(*model_, y);
-            else row = &model_->decode(y);
-        }
-        out.cycles = greedy.stats.cycles;
-        out.accepted = greedy.stats.accepted;
-        greedy.stats.report();
-        prefix_ = ids;
-        out.t_gen = std::chrono::duration<double>(clk::now() - ready).count();
-        out.text.resize(utf8_ok(out.text));
-        send(out.text, true);
-        return out;
-    }
-};
-
 class InkEngine : public GenEngine {
 public:
     InkEngine(const std::string & path, int n_ctx, bool kv_q8, int dev = 0) : n_ctx_(n_ctx), dev_(dev) {
@@ -3166,6 +2998,8 @@ private:
     int dev_ = 0;
     std::mutex mu_;
 };
+
+#include "g9-server-solo.inc"   // SoloEngine: Cascade-3, NemoChonk
 
 // Inkling 2 Mini with --slots N > 1: Engine's scheduler for Inkling. One engine thread owns the GPU: a new request takes
 // the idle slot sharing the longest prefix with its prompt (else the least recently used), restores that slot's longest
@@ -3857,27 +3691,20 @@ static int run(int argc, char ** argv) {
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
-        if (arch == Arch::NEMOCHONK) {
-            if (n_slots != 1 || bmax_given) throw std::runtime_error("NemoChonk requires --slots 1 and no --batch-max");
-            if (kv_type || (getenv("G9_KV_HOST") && atoi(getenv("G9_KV_HOST"))))
-                throw std::runtime_error("NemoChonk requires device --kv f16");
-            if (cards_arg.find_first_not_of("0123456789") != std::string::npos ||
-                getenv("G9_SPLIT") || getenv("G9_TSPLIT") || getenv("G9_RSPLIT"))
-                throw std::runtime_error("NemoChonk requires one --cards device and no split");
-            ink_dev = cards_arg.empty() ? 0 : std::stoi(cards_arg);
-            if (!mmproj.empty() || edit_checkpoint || sys_checkpoint || chat_resume_mb)
-                throw std::runtime_error("NemoChonk is text only and does not support checkpoint options");
-            if (!dflash_path.empty() || gap_arg != -1 || vocab_arg != -1 ||
-                (mtp_d != -1 && mtp_d != int(!mtp_file.empty())))
-                throw std::runtime_error("NemoChonk supports --mtp-file PATH with depth 1 only");
-            mtp_d = int(!mtp_file.empty());
-        }
         cascade = Cascade::matches(mc);
-        if (cascade) {
+        const bool solo = cascade || arch == Arch::NEMOCHONK;
+        if (solo) {   // one text sequence on one card (SoloEngine); what cannot run is said before anything loads
+            const char * nm = cascade ? "Cascade-3" : "NemoChonk";
+            for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_KV_HOST"})
+                if (const char * x = getenv(v); x && *x && strcmp(x, "0")) throw std::runtime_error(std::string(nm) + " runs on one card with its cache on the card: not with " + v);
+            if (!mmproj.empty()) throw std::runtime_error(std::string(nm) + " takes text only: not with --mmproj");
+            if (!dflash_path.empty()) throw std::runtime_error(std::string(nm) + " has no DFlash drafter: not with --dflash");
             ink_dev = ink_card(cards_arg);
-            if (n_slots != 1 || kv_q8 || mtp_d > 0 || !mmproj.empty() || !dflash_path.empty())
-                throw std::runtime_error("Cascade supports one text slot, F16 KV, no speculation");
-            mtp_d = 0;
+            if (n_slots > 1) fprintf(stderr, "g9-server: %s: one slot\n", nm);
+            n_slots = 1;
+            if (kv_type) fprintf(stderr, "g9-server: %s: f16 KV cache only (--kv ignored)\n", nm);
+            kv_type = 0;
+            if (chat_resume_mb > 0) { fprintf(stderr, "g9-server: %s: --chat-resume is not used\n", nm); chat_resume_mb = 0; }
         }
         if (arch == Arch::QWEN35) kv_type = qwen_kv_type(kv_type);
         if (!adapter_specs.empty()) {
@@ -3933,6 +3760,21 @@ static int run(int argc, char ** argv) {
             const int chunk = getenv("G9_PCHUNK") ? std::max(Glimmer::NMAX + 1, atoi(getenv("G9_PCHUNK"))) : GlimmerOptions().prefill_chunk;
             n_ctx = fit_glimmer_ctx(ff, mc.glim, chunk, dflash_path.empty() ? 0 : dfl2::NTAP, n_ctx, ctx_given, argv[1], n_slots, (int) glimmer_kv_of(kv_type));
             mtp_d = dflash_path.empty() ? 0 : dfl_n_max;   // the log line's "mtp": DFlash-2 drafts a cycle
+        }
+        if (solo) {
+            if (ink_dev) G9_CK(hipSetDevice(ink_dev));   // the fit reads this card's free VRAM
+            if (cascade) {
+                if (mtp_d > 0 || (!mtp_file.empty() && mtp_file != "none")) fprintf(stderr, "g9-server: Cascade-3: no MTP head: --mtp off\n");
+                mtp_d = 0; mtp_file.clear();
+                n_ctx = fit_ctx(Cascade::fit(ff, mc), std::min(n_ctx, mc.qwen.n_ctx_train), ctx_given, 1, argv[1]);
+            } else {
+                mtp_file = mtp_d == 0 ? "" : NemoChonk::find_draft(argv[1], mc.nemo, mtp_file);
+                if (mtp_d > 1 && !mtp_file.empty()) fprintf(stderr, "g9-server: NemoChonk: its MTP head drafts one token a cycle (--mtp %d -> 1)\n", mtp_d);
+                if (mtp_d > 0 && mtp_file.empty()) fprintf(stderr, "g9-server: NemoChonk: no MTP head beside the model (--mtp-file PATH): --mtp off\n");
+                mtp_d = mtp_file.empty() ? 0 : 1;
+                if (mtp_d) fprintf(stderr, "g9-server: MTP head %s\n", mtp_file.c_str());
+                n_ctx = fit_ctx(NemoChonk::fit(ff, mc.nemo, mtp_file), std::min(n_ctx, mc.nemo.max_ctx), ctx_given, 1, argv[1]);
+            }
         }
         if (arch == Arch::FLINT) {
             ink_dev = ink_card(cards_arg);
@@ -4019,8 +3861,7 @@ static int run(int argc, char ** argv) {
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_type != 0, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_type != 0, ink_dev);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
-        else if (arch == Arch::NEMOCHONK) engp = std::make_unique<NemoChonkEngine>(argv[1], n_ctx, ink_dev, mtp_file);
-        else if (cascade) engp = std::make_unique<CascadeEngine>(argv[1], n_ctx, ink_dev);
+        else if (cascade || arch == Arch::NEMOCHONK) engp = std::make_unique<SoloEngine>(argv[1], n_ctx, ink_dev, mtp_file);
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_type, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
@@ -4729,8 +4570,10 @@ static int run(int argc, char ** argv) {
             g.think_room = true;
             static const std::string msg = getenv("G9_THINK_WRAP") && *getenv("G9_THINK_WRAP") ? getenv("G9_THINK_WRAP") : "I have thought about this long enough; time to give my answer.";
             g.think_msg = body.contains("reasoning_budget_message") && body["reasoning_budget_message"].is_string() && body["reasoning_budget_message"].get<std::string>().size() <= 2000 ? body["reasoning_budget_message"].get<std::string>() : msg;
-            g.think_start = one("<think>"); g.think_end = one("</think>");
-            const size_t a = cp.generation_prompt.rfind("<think>"), b = cp.generation_prompt.rfind("</think>");
+            const char * t0 = "<think>", * t1 = "</think>";
+            if (one(t1) < 0 && one("[/THINK]") >= 0) { t0 = "[THINK]"; t1 = "[/THINK]"; }   // NemoChonk's
+            g.think_start = one(t0); g.think_end = one(t1);
+            const size_t a = cp.generation_prompt.rfind(t0), b = cp.generation_prompt.rfind(t1);
             g.think_open = a != std::string::npos && (b == std::string::npos || b < a);
             for (const char * k : {"reasoning_budget_tokens", "thinking_token_budget", "thinking_budget", "thinking_budget_tokens"})
                 if (body.contains(k) && body[k].is_number_integer() && body[k].get<int64_t>() > 0) { g.think_max = (int) std::min<int64_t>(body[k].get<int64_t>(), 1 << 30); break; }

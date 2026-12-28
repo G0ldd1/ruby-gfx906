@@ -74,11 +74,14 @@ Text::Text(const std::string & path, const std::string & chat_template_override)
         if (gguf_context * g = gguf_init_from_file(path.c_str(), gp)) {
             const int64_t k = gguf_find_key(g, "general.architecture");
             const std::string arch = k < 0 ? "" : gguf_get_val_str(g, k);
-            if (arch == "inkling2_loop" || arch == "clef2") {
+            const char * vocab_arch = arch == "inkling2_loop" ? "inkling2" :
+                                      arch == "clef2" ? "qwen35" :
+                                      arch == "nemochonk" ? "nemotron_h_moe" : nullptr;
+            if (vocab_arch) {
                 llama_model_kv_override o{};
                 o.tag = LLAMA_KV_OVERRIDE_TYPE_STR;
                 snprintf(o.key, sizeof(o.key), "general.architecture");
-                snprintf(o.val_str, sizeof(o.val_str), "%s", arch == "clef2" ? "qwen35" : "inkling2");
+                snprintf(o.val_str, sizeof(o.val_str), "%s", vocab_arch);
                 ov.push_back(o);
             }
             // the vocabulary is in file 1: the other parts are not opened (a Qwen4 n-gram table may be elsewhere: G9_PLE)

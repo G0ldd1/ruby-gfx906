@@ -28,6 +28,7 @@ using namespace g9;
 int main(int argc, char ** argv) {
     if (argc < 3) { fprintf(stderr, "usage: g9-kld MODEL.gguf BASE.kldbase [--chunks N] [--prefill] [--kv f16|q8_0|tq4]\n"); return 1; }
     int max_chunks = 1 << 30, kv_type = 0;
+    bool lead = false;   // --prefill on Cascade-3 / NemoChonk: the tokens before the first scored one in batches, as a server reads a prompt
     bool pf = false;   // --prefill: every chunk through Qwen35::prefill (GEMM), all logits from it
     for (int i = 3; i < argc; ++i) {
         if (!strcmp(argv[i], "--chunks")) max_chunks = atoi(argv[++i]);
@@ -84,10 +85,10 @@ int main(int argc, char ** argv) {
         QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0; o.kv_q8 = kv_type == 1; o.kv_type = kv_type;
         qm.reset(new Qwen35(f, mc.qwen, o));
     } else if (Cascade::matches(mc)) {
-        if (pf) { fprintf(stderr, "g9-kld: Cascade-3 only supports sequential scoring\n"); return 2; }
+        if (pf) { lead = true; pf = false; }
         cm = std::make_unique<Cascade>(f, (int) n_ctx);
     } else if (mc.arch == Arch::NEMOCHONK) {
-        if (pf) { fprintf(stderr, "g9-kld: NemoChonk only supports sequential scoring\n"); return 2; }
+        if (pf) { lead = true; pf = false; }
         try { nm = std::make_unique<NemoChonk>(f, n_ctx); }
         catch (const std::exception & e) { fprintf(stderr, "g9-kld: %s\n", e.what()); return 1; }
     } else {
@@ -136,7 +137,17 @@ int main(int argc, char ** argv) {
                         if (j0 + t >= off) im->logits_to_host(all.data() + (size_t) (j0 + t - off) * n_vocab, t);
                 }
         }
-        for (int j = 0; j < (int) n_ctx - 1; ++j) {
+        int j0 = 0;
+        if (lead) {
+            std::vector<int32_t> in(tk, tk + first);
+            if (add_bos) in[0] = bos;
+            const int step = nm ? NemoChonk::chunk : Cascade::chunk;
+            for (; j0 < first; j0 += std::min(step, first - j0)) {
+                if (nm) nm->read(&in[j0], std::min(step, first - j0), false);
+                else cm->read(&in[j0], std::min(step, first - j0), false);
+            }
+        }
+        for (int j = j0; j < (int) n_ctx - 1; ++j) {
             const int tok = (j == 0 && add_bos) ? bos : tk[j];
             if (!pf) { if (nm) lg = nm->decode(tok); else if (fm) fm->decode(tok); else if (gm) gm->decode(tok); else if (qm) qm->decode(tok); else if (cm) cm->decode(tok); else im->decode(tok); }
             if (j < first) continue;

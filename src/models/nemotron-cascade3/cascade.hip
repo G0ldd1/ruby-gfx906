@@ -43,6 +43,16 @@ __device__ float readw(const float *w, int t, size_t i) {
         int q = ((h[4 + k % 16] >> (4 * (k / 16))) & 15) | (((h[k / 8] >> (k % 8)) & 1) << 4);
         return affine ? half_at(b) * q + half_at(b + 2) : half_at(b) * (q - 16);
     }
+    if (t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1) {
+        bool affine = t == GGML_TYPE_Q4_1;
+        auto b = bytes + i / 32 * (affine ? 20 : 18);
+        int q = (b[(affine ? 4 : 2) + k % 16] >> (4 * (k / 16))) & 15;
+        return affine ? half_at(b) * q + half_at(b + 2) : half_at(b) * (q - 8);
+    }
+    if (t == GGML_TYPE_F16)
+        return float(reinterpret_cast<const __half *>(w)[i]);
+    if (t == GGML_TYPE_BF16)
+        return __uint_as_float((unsigned)reinterpret_cast<const unsigned short *>(w)[i] << 16);
     int j = i % 256;
     if (t == GGML_TYPE_Q6_K) {
         auto b = bytes + i / 256 * 210;
@@ -341,26 +351,40 @@ size_t Cascade::validate(const GGUFFile &f, const ModelConfig &mc, std::vector<c
         throw std::runtime_error("expected Cascade-3 30B configuration");
     size_t bytes = 0;
 
-    auto supported = [](ggml_type type) {
-        switch (type) {
+    // The token embedding is read by readw. The expert matrices need a packed kernel that takes item lists, the other matrices
+    // any packed kernel, and those whose input is at hand as floats may be BF16 or F16 too (ssm_out is in many files).
+    auto supported = [](const TensorInfo &w) {
+        const bool floats = w.type == GGML_TYPE_BF16 || w.type == GGML_TYPE_F16;
+        switch (w.type) {
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
             return true;
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+            return w.name != "token_embd.weight";
         default:
-            return false;
+            return floats && w.ne[2] == 1 && w.name.find("ffn_down_shexp") == std::string::npos;
         }
     };
     auto require = [&](std::string name, int a, int b, int c, ggml_type t = GGML_TYPE_COUNT) {
         auto w = f.find(name);
         if (!w || w->ne[0] != a || w->ne[1] != b || w->ne[2] != c || w->ne[3] != 1 ||
-            (t != GGML_TYPE_COUNT ? w->type != t : !supported(w->type)))
-            throw std::runtime_error("Cascade: unsupported shape or type for " + name);
+            (t != GGML_TYPE_COUNT ? w->type != t : !supported(*w)))
+            throw std::runtime_error("Cascade: unsupported shape or type for " + name + (w ? std::string(" (") + ggml_type_name(w->type) + ")" : " (missing)"));
         tensors.push_back(w);
         const size_t size =
             w->type == GGML_TYPE_F32 || name == "token_embd.weight" ? w->nbytes : weight_layout(*w).bytes;
@@ -514,6 +538,27 @@ void Cascade::reset() {
     history.clear();
     G9_CK(hipMemsetAsync(state.p, 0, state.n, engine->stream));
 }
+hipStream_t Cascade::stream() const { return engine->stream; }
+FitPlan Cascade::fit(const GGUFFile &f, const ModelConfig &mc) {
+    std::vector<const TensorInfo *> tensors;
+    FitPlan p;
+    p.weights = validate(f, mc, tensors);
+    const auto plan = plan_memory(mc, p.weights, ~size_t(0) / 4, 1024, 1, KvType::F16, 0);
+    p.per_token = plan.kv_per_token;
+    p.per_slot = plan.state_per_slot;
+    p.fixed = plan.scratch + (size_t(512) << 20);   // the planner's reserve
+    p.free = device_free_bytes();
+    p.total = device_total_bytes();
+    return p;
+}
+void Cascade::read(const int32_t *tokens, int n, bool logits) {
+    if (n < 1 || n > chunk || size_t(n) > capacity - history.size())
+        throw std::invalid_argument("Cascade read length");
+    for (int i = 0; i < n; i++)
+        if (tokens[i] < 0 || tokens[i] >= n_vocab())
+            throw std::out_of_range("Cascade token");
+    forward(tokens, n, logits);
+}
 void Cascade::rewind(size_t pos) {
     if (pos > history.size())
         throw std::out_of_range("Cascade rewind");
@@ -594,6 +639,10 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                 e.gemm->run(*m, in, m->L.K, dst, m->L.N, nt);
                 return;
             }
+            if (!m->quant()) {
+                mv_f32(*m, 0, in, m->L.K, dst, m->L.N, nt, stream);
+                return;
+            }
             if (!ready)
                 quant(in, qbuf, m->L.K, nt);
             if (e.mixed && m->L.type == GGML_TYPE_Q5_1) {
@@ -625,7 +674,9 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                     e.gemm->run_multi(m, 3, y, 2688, o, batch);
                 } else {
                     dense(l.q, a, y, batch);
-                    if (batch != 1 || !mv_q8_pair(*l.k, qbuf, b, *l.v, qbuf, b + 256, stream)) {
+                    if (!l.q->quant())
+                        quant(y, qbuf, 2688, batch);   // k and v read it
+                    if (batch != 1 || !l.k->quant() || !l.v->quant() || !mv_q8_pair(*l.k, qbuf, b, *l.v, qbuf, b + 256, stream)) {
                         dense(l.k, b, y, batch, true);
                         dense(l.v, b + 256 * batch, y, batch, true);
                     }

@@ -1,4 +1,5 @@
 #include "nemochonk.h"
+#include <filesystem>
 #include "device.h"
 #include "mv.h"
 #include "dgraph.h"
@@ -475,6 +476,37 @@ public:
 
     bool has_draft() const { return bool(draft); }
     NemoMtpResult verify_pair(int32_t committed, NemoMtpStats & stats);
+    int32_t verify(int32_t committed, NemoMtpStats & stats, int32_t top[2]);
+    void settle(bool hit, NemoMtpStats & stats);
+    void pair_logits(int row, float * dst);
+
+    const std::vector<float> & read(const int32_t * ids, int n, bool want) {
+        if (!ids || n < 1 || n > context - pos) throw std::runtime_error("NemoChonk read outside the context");
+        for (int i = 0; i < n; ++i) check_token(ids[i]);
+        if (n >= 16 && start_batch())
+            for (int i = 0; i < n; i += batch_size) {
+                const int nt = std::min(batch_size, n - i);
+                forward_chunk(ids + i, nt, want && i + nt == n);
+            }
+        else for (int i = 0; i < n; ++i) step(ids[i], want && i + 1 == n);
+        return logits;
+    }
+    void resume(int n) {
+        if (n < 0 || n > context) throw std::runtime_error("NemoChonk resume outside the context");
+        pos = n;
+        saved_pos = 0;
+        if (draft) draft->pos = std::max(0, n - 1);   // the head's rows trail the trunk's by one
+    }
+    int n_past() const { return pos; }
+    // the recurrent state, and the trunk's last output (the head's next input)
+    std::vector<StateRegion> state_regions() const {
+        std::vector<StateRegion> r;
+        if (state_bytes) r.push_back({memory.p, state_bytes});
+        if (draft) r.push_back({work[0], cfg.width * sizeof(float)});
+        return r;
+    }
+    hipStream_t stream_handle() const { return s(); }
+    static size_t batch_bytes(const NemoChonkConfig & cfg, int context, bool with_draft);
 
     void save_prompt() {
         if (!pos) throw std::logic_error("empty NemoChonk checkpoint");
@@ -519,7 +551,7 @@ public:
         if (!ids || !n || n > size_t(context - pos))
             throw std::runtime_error("NemoChonk forward needs nonempty tokens within the remaining context");
         for (size_t i = 0; i < n; ++i) check_token(ids[i]);
-        if (!all_logits && !draft && n >= 16 && start_batch()) {
+        if (!all_logits && n >= 16 && start_batch()) {
             for (size_t i = 0; i < n; i += batch_size) {
                 const int nt = std::min<size_t>(batch_size, n - i);
                 forward_chunk(ids + i, nt, i + nt == n);
@@ -611,6 +643,10 @@ private:
     DevBuf pair_memory, device_embedding;
     void prepare_pair();
     void pair_layers(bool sparse0, bool sparse1, int limit);
+    int32_t pending_draft = -1;      // between verify and settle
+    float * pair_rows = nullptr;     // the pair's two rows of logits
+    struct Batch;
+    void ingest(const int32_t * ids, int nt, const float * hid, Batch & b, hipStream_t st);
     std::unordered_map<std::string, DevMat> tensors;
     std::vector<LayerMemory> layers;
     template <typename T>
@@ -621,11 +657,12 @@ private:
         }
         ~PinnedBuffer() { if (data) (void) hipHostFree(data); }
     };
-    static constexpr int batch_size = 64;
+    static constexpr int batch_size = NemoChonk::chunk;
     struct Batch {
         explicit Batch(hipStream_t s) : gemm(s) {}
         Gemm gemm;
-        PinnedBuffer<float> tokens;
+        PinnedBuffer<float> tokens, draft_tokens;
+        float * hidden = nullptr;   // with an MTP head: the trunk's output before each token, one row more than a chunk
         PinnedBuffer<int> counts;
         DevBuf arena, sizes;
         float *work[10]{}, *streams = nullptr, *route_weights = nullptr;
@@ -937,16 +974,10 @@ private:
     bool start_batch() {
         if (batch) return true;
         constexpr size_t gemm_reserve = 512ull << 20;
-        const size_t n = cfg.scratch_width(), e = cfg.width, top = cfg.active_experts;
-        // Full expert tiles and the individual tail rows share a compact arena.
-        const size_t max_rows = batch_size * top;
+        const size_t n = cfg.scratch_width(), e = cfg.width, top = cfg.active_experts, max_rows = batch_size * top;
         const size_t partials_per_row = size_t(cfg.heads) * ((cfg.index_top + attention_tile - 1) / attention_tile) *
                                         (cfg.head_dim + 2);
-        const size_t floats = batch_size * (10 * n + 3 * e + top + context + partials_per_row) +
-                              max_rows * (2 * cfg.latent + cfg.max_ff());
-        const size_t integers = 3 * batch_size * top + 3 * cfg.experts + 1 + 4 * max_rows + batch_size * cfg.index_top;
-        const size_t qbytes = max_rows * q8_bytes((std::max(cfg.latent, cfg.max_ff()) + 31) / 32 * 32);
-        const size_t bytes = floats * sizeof(float) + integers * sizeof(int) + qbytes;
+        const size_t bytes = batch_bytes(cfg, context, bool(draft));
         if (device_free_bytes() <= bytes + gemm_reserve) return false;
         batch = std::make_unique<Batch>(s());
         batch->arena.alloc(bytes);
@@ -972,6 +1003,7 @@ private:
         batch->scores = take(batch_size * size_t(context));
         batch->partials = take(batch_size * partials_per_row);
         batch->positions = reinterpret_cast<int *>(take(batch_size * cfg.index_top));
+        if (draft) { batch->hidden = take((batch_size + 1) * e); batch->draft_tokens.alloc(batch_size * e); }
         batch->quant = next;
         batch->sizes.alloc(3 * sizeof(int));
         fprintf(stderr, "NemoChonk prompt workspace: %zu B, chunk=%d\n", bytes + 3 * sizeof(int), batch_size);
@@ -1117,9 +1149,17 @@ private:
                 write_rows(w.ffn);
             }
         }
-        if (score_last) {
+        if (draft) {   // every row's output: the head pairs each with the token after it
+            G9_CK(hipMemcpyAsync(b.hidden, work[0], e*sizeof(float), hipMemcpyDeviceToDevice, s()));
+            read_rows(head_read, output_norm, b.hidden + e);
+            G9_CK(hipMemcpyAsync(work[0], b.hidden + size_t(nt)*e, e*sizeof(float), hipMemcpyDeviceToDevice, s()));
+            const int first = pos == 0;   // the first token of all has none before it
+            if (nt > first) draft->ingest(ids + first, nt - first, b.hidden + size_t(first)*e, b, s());
+        } else if (score_last) {
             weighted_read<<<grid(e), block, 0, s()>>>(b.streams + (nt-1)*3*e, head_read, work[0], e);
             norm<<<1, block, 0, s()>>>(work[0], output_norm, nullptr, cfg.rms_eps, e);
+        }
+        if (score_last) {
             mv(head, work[0], output);
             G9_CK(hipMemcpyAsync(logits.data(), output, logits.size()*sizeof(float), hipMemcpyDeviceToHost, s()));
         }
@@ -1243,6 +1283,75 @@ const std::vector<float> & NemoChonk::forward_tokens(const int32_t * ids, size_t
     return impl_->forward_tokens(ids, n, all_logits);
 }
 const std::vector<float> & NemoChonk::decode(int32_t token) { return impl_->decode(token); }
+const std::vector<float> & NemoChonk::read(const int32_t * ids, int n, bool logits) { return impl_->read(ids, n, logits); }
+void NemoChonk::resume(int n) { impl_->resume(n); }
+int NemoChonk::n_past() const { return impl_->n_past(); }
+std::vector<StateRegion> NemoChonk::state_regions() const { return impl_->state_regions(); }
+hipStream_t NemoChonk::stream() const { return impl_->stream_handle(); }
+int32_t NemoChonk::verify(int32_t committed, NemoMtpStats & stats, int32_t top[2]) { return impl_->verify(committed, stats, top); }
+void NemoChonk::settle(bool kept, NemoMtpStats & stats) { impl_->settle(kept, stats); }
+void NemoChonk::pair_logits(int row, float * dst) { impl_->pair_logits(row, dst); }
+
+size_t NemoChonk::Impl::batch_bytes(const NemoChonkConfig & cfg, int context, bool with_draft) {
+    const size_t n = cfg.scratch_width(), e = cfg.width, top = cfg.active_experts;
+    // Full expert tiles and the individual tail rows share a compact arena.
+    const size_t max_rows = batch_size * top;
+    const size_t partials_per_row = size_t(cfg.heads) * ((cfg.index_top + attention_tile - 1) / attention_tile) *
+                                    (cfg.head_dim + 2);
+    const size_t floats = (with_draft ? (batch_size + 1) * e : 0) + batch_size * (10 * n + 3 * e + top + context + partials_per_row) +
+                          max_rows * (2 * cfg.latent + cfg.max_ff());
+    const size_t integers = 3 * batch_size * top + 3 * cfg.experts + 1 + 4 * max_rows + batch_size * cfg.index_top;
+    const size_t qbytes = max_rows * q8_bytes((std::max(cfg.latent, cfg.max_ff()) + 31) / 32 * 32);
+    const size_t bytes = floats * sizeof(float) + integers * sizeof(int) + qbytes;
+    return bytes;
+}
+
+FitPlan NemoChonk::fit(const GGUFFile & file, const NemoChonkConfig & cfg, const std::string & draft) {
+    const auto trunk = fit_nemochonk(file, cfg);
+    FitPlan p;
+    p.weights = trunk.weights;
+    p.per_token = trunk.cache_per_token + chunk * sizeof(float);   // and a chunk's index scores
+    p.per_slot = trunk.state;
+    p.fixed = trunk.scratch + Impl::batch_bytes(cfg, 0, !draft.empty()) + (size_t(512) << 20) + NemoChonkFit::reserve;   // 512 MB: the GEMM's
+    if (!draft.empty()) {
+        GGUFFile side;
+        side.open(draft);
+        const auto c = load_nemochonk_config(side);
+        const auto head = fit_nemochonk(side, c);
+        const size_t n = cfg.scratch_width(), top = cfg.active_experts;
+        p.weights += head.weights;
+        p.per_token += head.cache_per_token;
+        // the head's buffers and the pair pass (prepare_pair); its reserve is the one above
+        p.fixed += head.state + head.scratch + trunk.state + 2 * sizeof(float) * (10*n + cfg.streams*cfg.width + cfg.vocab +
+                   top*(cfg.max_ff() + cfg.latent + 2)) + 2*top*q8_bytes((n+31)/32*32);
+    }
+    p.free = device_free_bytes();
+    p.total = device_total_bytes();
+    return p;
+}
+
+std::string NemoChonk::find_draft(const std::string & model, const NemoChonkConfig & cfg, const std::string & arg) {
+    if (arg == "none") return "";
+    if (!arg.empty()) return arg;   // attach() checks it
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path dir = fs::path(model).parent_path();
+    if (dir.empty()) dir = ".";
+    std::vector<std::string> ok;
+    for (const auto & e : fs::directory_iterator(dir, ec)) {
+        const std::string n = e.path().filename().string();
+        if (n.rfind("mtp-", 0) != 0 || e.path().extension() != ".gguf" || !e.is_regular_file(ec)) continue;
+        try {
+            GGUFFile f;
+            f.open(e.path().string());
+            if (f.arch() != "nemochonk") continue;
+            const auto c = load_nemochonk_config(f);
+            if (c.draft_only && c.layers == cfg.layers && c.width == cfg.width && c.vocab == cfg.vocab) ok.push_back(e.path().string());
+        } catch (const std::exception & x) { fprintf(stderr, "NemoChonk: skipped %s: %s\n", n.c_str(), x.what()); }
+    }
+    if (ok.size() > 1) { fprintf(stderr, "NemoChonk: several MTP heads fit the model: none loaded, pass --mtp-file\n"); return ""; }
+    return ok.empty() ? "" : ok[0];
+}
 
 namespace {
 

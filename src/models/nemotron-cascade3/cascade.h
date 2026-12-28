@@ -1,6 +1,8 @@
 #pragma once
 #include "config.h"
 #include "device.h"
+#include "ckpt.h"
+#include "fit.h"
 #include <functional>
 #include <memory>
 namespace g9 {
@@ -28,6 +30,14 @@ class Cascade {
     void decode(int32_t token);
     bool prefill(const std::vector<int32_t> &tokens, const std::function<bool()> &cancelled = {});
     void logits_to_host(float *);
+    // For the server (tools/g9-server-solo.inc). read: at most `chunk` tokens, the last one's logits when asked for. The KV rows are
+    // append-only and the rest is state_regions(): with those put back as they were after `seq`, resume(seq) goes on from there.
+    void read(const int32_t *tokens, int n, bool logits);
+    void resume(const int32_t *seq, size_t n) { history.assign(seq, seq + n); }
+    int n_past() const { return (int)history.size(); }
+    std::vector<StateRegion> state_regions() const { return {{state.p, state.n}}; }
+    hipStream_t stream() const;
+    static FitPlan fit(const GGUFFile &, const ModelConfig &);   // what the constructor allocates, and the card's free memory
     int n_vocab() const { return 131072; }
 };
 } // namespace g9

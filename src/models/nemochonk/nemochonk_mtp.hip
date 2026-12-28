@@ -42,6 +42,13 @@ __global__ void mtp_argmax(const float * logits, int n, int * ids) {
     }
     if (!t) ids[blockIdx.x] = indices[0];
 }
+__global__ void join_rows(const float * a, const float * b, float * out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const size_t row = blockIdx.y;
+    out[row * 2 * n + i] = a[row * n + i];
+    out[row * 2 * n + n + i] = b[row * n + i];
+}
 __global__ void broadcast_latent(const float * x, float * rows, int width, int top) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < width) rows[blockIdx.y * width + i] = x[(blockIdx.y / top) * width + i];
@@ -128,6 +135,7 @@ void NemoChonk::Impl::pair_layers(bool sparse0, bool sparse1, int limit) {
     float * x[10];
     for (auto & v : x) v = take(n);
     float * residual = take(cfg.streams*e), * rows = take(cfg.vocab);
+    pair_rows = rows;
     float * up = take(top*cfg.max_ff()), * down = take(top*cfg.latent), * mix = take(top);
     int * ids = reinterpret_cast<int *>(take(top));
     void * q8 = cursor;
@@ -237,6 +245,14 @@ void NemoChonk::Impl::pair_layers(bool sparse0, bool sparse1, int limit) {
 }
 
 NemoMtpResult NemoChonk::Impl::verify_pair(int32_t committed, NemoMtpStats & stats) {
+    int32_t top[2];
+    const int proposed = verify(committed, stats, top);
+    const bool hit = top[0] == proposed;
+    settle(hit, stats);
+    return {top[0], hit ? top[1] : -1};
+}
+
+int32_t NemoChonk::Impl::verify(int32_t committed, NemoMtpStats & stats, int32_t top[2]) {
     if (!draft || !pos || draft->pos != pos - 1 || pos + 2 > context)
         throw std::logic_error("NemoChonk MTP needs aligned caches and two available rows");
     check_token(committed);
@@ -273,10 +289,21 @@ NemoMtpResult NemoChonk::Impl::verify_pair(int32_t committed, NemoMtpStats & sta
     if (sparse1 && *index_nonfinite_host.data) throw std::runtime_error("NemoChonk MTP non-finite index score");
     if (winners.data[0] < 0 || winners.data[1] < 0) throw std::runtime_error("NemoChonk MTP non-finite target logits");
     stats.verify_ms += elapsed(start);
-    const bool hit = winners.data[0] == proposed;
+    top[0] = winners.data[0];
+    top[1] = winners.data[1];
+    pending_draft = proposed;
+    return proposed;
+}
+
+void NemoChonk::Impl::settle(bool hit, NemoMtpStats & stats) {
+    if (pending_draft < 0) throw std::logic_error("NemoChonk MTP: settle without verify");
+    const int proposed = pending_draft, e = cfg.width;
+    pending_draft = -1;
+    using clock = std::chrono::steady_clock;
+    auto elapsed = [](auto start) { return std::chrono::duration<double, std::milli>(clock::now() - start).count(); };
     ++stats.cycles;
     stats.accepted += hit;
-    start = clock::now();
+    auto start = clock::now();
     // The first work vector in the pair arena holds both normalized hidden rows.
     const auto * hidden = pair_memory.as<float>() + state_bytes/sizeof(float);
     if (hit) {
@@ -294,5 +321,35 @@ NemoMtpResult NemoChonk::Impl::verify_pair(int32_t committed, NemoMtpStats & sta
     pos += hit ? 2 : 1; // stale indexed rows are invisible until overwritten
     if (getenv("G9_NEMO_TRACE"))
         fprintf(stderr, "draft=%d target=%d accepted=%d\n", proposed, winners.data[0], int(hit));
-    return {winners.data[0], hit ? winners.data[1] : -1};
+}
+
+void NemoChonk::Impl::pair_logits(int row, float * dst) {
+    G9_CK(hipMemcpyAsync(dst, pair_rows + size_t(row) * cfg.vocab, cfg.vocab * sizeof(float), hipMemcpyDeviceToHost, s()));
+    G9_CK(hipStreamSynchronize(s()));
+}
+
+// The head's KV rows for a run of prompt tokens read in one batch. hid[t]: the trunk's normalized output before token t
+// (row 0 from the chunk before). predict() does the same a token at a time.
+void NemoChonk::Impl::ingest(const int32_t * ids, int nt, const float * hid, Batch & b, hipStream_t st) {
+    const int e = cfg.width, d = cfg.head_dim, index = cfg.index_dim;
+    const auto & w = layer_weights.back();
+    auto & cache = layers.back();
+    for (int t = 0; t < nt; ++t) embedding_row(ids[t], b.draft_tokens.data + size_t(t)*e);
+    float * emb = b.work[2], * h = b.work[3], * pair = b.work[4], * x = b.work[5];
+    G9_CK(hipMemcpyAsync(emb, b.draft_tokens.data, size_t(nt)*e*sizeof(float), hipMemcpyHostToDevice, st));
+    G9_CK(hipMemcpyAsync(h, hid, size_t(nt)*e*sizeof(float), hipMemcpyDeviceToDevice, st));
+    auto rms = [&](float * v, const float * weight) { norm<<<nt, block, 0, st>>>(v, weight, nullptr, cfg.rms_eps, e); };
+    rms(emb, w.nextn_enorm);
+    rms(h, w.nextn_hnorm);
+    join_rows<<<dim3(grid(e), nt), block, 0, st>>>(emb, h, pair, e);
+    b.gemm.run(*w.nextn_eh_proj, pair, 2*e, x, e, nt);
+    rms(x, w.attn_norm);
+    const DevMat * mats[3] = {w.attn_k, w.attn_v, w.indexer_attn_k};
+    float * outs[3] = {b.work[6], b.work[7], b.work[8]};
+    b.gemm.run_multi(mats, 3, x, e, outs, nt);
+    norm<<<nt, block, 0, st>>>(outs[2], w.indexer_k_norm, w.indexer_k_norm_bias, cfg.index_eps, index);
+    put_half<<<grid(nt*d), block, 0, st>>>(outs[0], cache.k + size_t(pos)*d, nt*d);
+    put_half<<<grid(nt*d), block, 0, st>>>(outs[1], cache.v + size_t(pos)*d, nt*d);
+    put_half<<<grid(nt*index), block, 0, st>>>(outs[2], cache.idx + size_t(pos)*index, nt*index);
+    pos += nt;
 }
