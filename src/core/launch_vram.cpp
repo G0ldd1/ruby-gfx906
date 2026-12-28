@@ -58,8 +58,16 @@ bool window(Queue & q) {
         }
         if (render < 0) return fail("opening the render node");
     }
-    drm_amdgpu_gem_create c{}; c.in.bo_size = bytes; c.in.alignment = 2 << 20; c.in.domains = AMDGPU_GEM_DOMAIN_VRAM; c.in.domain_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED | AMDGPU_GEM_CREATE_COHERENT;
-    if (ioctl(render, DRM_IOCTL_AMDGPU_GEM_CREATE, &c)) return fail("allocating the window");
+    // Linux up to 6.17 refuses COHERENT at creation (EINVAL): then the same buffer without it. G9_R23_COHERENT=0 goes there straight away (tests)
+    static const bool coherent = !getenv("G9_R23_COHERENT") || strcmp(getenv("G9_R23_COHERENT"), "0");
+    drm_amdgpu_gem_create c{};
+    auto create = [&](uint64_t extra) {
+        c = {}; c.in.bo_size = bytes; c.in.alignment = 2 << 20; c.in.domains = AMDGPU_GEM_DOMAIN_VRAM; c.in.domain_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED | extra;
+        return ioctl(render, DRM_IOCTL_AMDGPU_GEM_CREATE, &c) == 0;
+    };
+    bool made = coherent && create(AMDGPU_GEM_CREATE_COHERENT);
+    if (!made && (!coherent || errno == EINVAL)) made = create(0);
+    if (!made) return fail("allocating the window");
     drm_amdgpu_gem_mmap m{}; m.in.handle = c.out.handle; drm_prime_handle ph{}; ph.handle = c.out.handle; ph.flags = DRM_CLOEXEC | DRM_RDWR; ph.fd = -1;
     void * cpu = ioctl(render, DRM_IOCTL_AMDGPU_GEM_MMAP, &m) ? MAP_FAILED : mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, render, m.out.addr_ptr);
     const bool shared = cpu != MAP_FAILED && !ioctl(render, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph);

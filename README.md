@@ -24,8 +24,8 @@
   <a href="https://ko-fi.com/g0ldd1"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/Ko--fi-support%20Ruby-ff5e5b?logo=ko-fi&logoColor=white"></a>
 </p>
 
-**Ruby** is an inference engine for the AMD Instinct MI50 and MI60, Radeon VII and Radeon Pro VII (gfx906). It runs Qwen, Muse Glimmer and
-Inkling GGUF files with its own GPU kernels, and ships as a Docker image that speaks the OpenAI, Ollama, Anthropic and Gemini APIs.
+**Ruby** is an inference engine for the AMD Instinct MI50 and MI60, Radeon VII and Radeon Pro VII (gfx906). It runs Qwen, Muse Glimmer, NemoChonk,
+Nemotron Cascade and Inkling GGUF files with its own GPU kernels, and ships as a Docker image that speaks the OpenAI, Ollama, Anthropic and Gemini APIs.
 
 <p>
 <picture>
@@ -37,7 +37,7 @@ Inkling GGUF files with its own GPU kernels, and ships as a Docker image that sp
 UD-Q4_K_XL, one chat on an MI50 32 GB. Ruby 2.2.2 ran at 150 W with its [MTP head](docs/mtp-head.md). llama.cpp ran without one, at 190 W and with other prompts, on 9 December.
 [Settings and all six tasks](bench/2.2.2.md)
 
-**New in 2.2.4:** a [web dashboard](docs/console.md), switching between models, `ruby update`, and a Docker image of about 2 GB. [What changed](CHANGELOG.md#224)
+**New in 2.2.4:** two new models, faster Qwen4 prompts, a [web dashboard](docs/console.md), switching between models, `ruby update`, and a Docker image of about 2 GB. [What changed](CHANGELOG.md#224)
 
 ## Models
 
@@ -74,6 +74,19 @@ Clef scores supplied choices with one inference at a time. The reference check i
 </details>
 
 <details>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/634c17653d11eaedd88b314d/9OgyfKstSZtbmsmuG8MbU.png" alt="Mistral AI" width="20" height="20" align="absmiddle">&nbsp;<b>NemoChonk Nano 95B-A7B</b> · @CM@ tok/s · text</summary>
+
+| Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
+|---|--:|--:|--:|--:|--:|
+| **UD-IQ2_XXS** | 26.76 GB | **@CD@** | **@CM@** ¹ | **@CP@** | @CK@ |
+
+Ruby 2.2.4, one MI50 at 150 W. ¹ With the separate MTP head file (3.53 GB). One chat, one 32 GB card. [Setup and limits](models/nemochonk/README.md)
+
+Thanks to [@akashskypatel](https://github.com/akashskypatel) for the engine ([#112](https://github.com/G0ldd1/ruby-gfx906/pull/112)).
+
+</details>
+
+<details>
 <summary><img src="assets/look/flint.png" alt="RecursiveSI" width="20" height="20" align="absmiddle">&nbsp;<b>Flint 40B</b> · 132 tok/s · 1.6× llama.cpp · text · experimental</summary>
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
@@ -95,6 +108,19 @@ Ruby 2.2.3, one MI50 at 150 W; prefill from 2.2.2. ¹ The optional DFlash-2 draf
 Still images need the 3.85 GB BF16 projector. [Docker example and limits](docs/muse-glimmer.md)
 
 Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the engine, DFlash-2, ATEM chat and vision contributions (#60–63).
+
+</details>
+
+<details>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png" alt="NVIDIA" width="20" height="20" align="absmiddle">&nbsp;<b>Nemotron-Labs-Cascade-3 30B-A3B</b> · @AD@ tok/s · text</summary>
+
+| Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
+|---|--:|--:|--:|--:|--:|
+| **IQ4_NL** | 18.49 GB | **@AD@** | No head | **@AP@** | 0.007783 |
+
+Ruby 2.2.4, one MI50 at 150 W. One chat, one 32 GB card. [Setup and limits](models/nemotron-cascade3/README.md)
+
+Thanks to [@akashskypatel](https://github.com/akashskypatel) for the engine ([#111](https://github.com/G0ldd1/ruby-gfx906/pull/111)).
 
 </details>
 

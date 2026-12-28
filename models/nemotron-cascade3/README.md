@@ -1,0 +1,34 @@
+# <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png" alt="NVIDIA" width="20" height="20" align="absmiddle"> Nemotron-Labs-Cascade-3 30B-A3B
+
+| Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
+|---|--:|--:|--:|--:|--:|
+| **IQ4_NL** | 18.49 GB | **@AD@** | No head | **@AP@** | 0.007783 |
+
+Ruby 2.2.4, one MI50 at 150 W.
+
+Thanks to @akashskypatel for the [engine](https://github.com/G0ldd1/ruby-gfx906/pull/111).
+
+## Run it
+
+Download `Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL.gguf` from
+[Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-GGUF](https://huggingface.co/Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-GGUF). Check the model's licence there first.
+
+```bash
+build/bin/g9-server ./Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL.gguf --host 127.0.0.1 --port 8080 --ctx 32768
+```
+
+## What works
+
+- Chat, thinking, tool calls and JSON schemas, through every API Ruby has.
+- The next turn of a chat reads only what is new.
+- One request runs at a time. Others wait their turn.
+
+## Limits
+
+- One 32 GB card. A 16 GB card is too small, and it can't be split over two cards.
+- Text only: a picture is refused with an error.
+- F16 KV cache and one slot. `--kv` and `--slots` have no other choice here.
+- Only IQ4_NL is tested. Ruby also reads Q4_0, Q4_1, IQ4_XS, Q2_K, Q3_K, IQ2 and IQ3 weights in this model.
+- It has no MTP head.
+
+[`ruby plan`](../../docs/planning.md) and `g9-info MODEL.gguf --fit` show the context that fits before you load it.

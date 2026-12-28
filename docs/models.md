@@ -20,10 +20,12 @@ From a clone of this repo, `python3 scripts/ruby.py` does the same with `~/model
 
 To see what fits before you start, set up a coding agent, check an installation or measure speed, see [the other `ruby` commands](utilities.md).
 
-## Experimental models from local files
+## Models from local files
 
-- **[Flint 40B](../models/flint/README.md)** runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
-- **[Clef-2](../models/clef-2/README.md)** scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
+- **[NemoChonk Nano 95B-A7B](../models/nemochonk/README.md)** runs one chat on one 32 GB card, with its MTP head. Thanks to @akashskypatel for the engine in [#112](https://github.com/G0ldd1/ruby-gfx906/pull/112).
+- **[Nemotron-Labs-Cascade-3 30B-A3B](../models/nemotron-cascade3/README.md)** runs one chat on one 32 GB card. Thanks to @akashskypatel for the engine in [#111](https://github.com/G0ldd1/ruby-gfx906/pull/111).
+- **[Flint 40B](../models/flint/README.md)** (experimental) runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
+- **[Clef-2](../models/clef-2/README.md)** (experimental) scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
 
 Use the linked commands with local GGUFs. These ports do not have pull aliases.
 

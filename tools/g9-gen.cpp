@@ -923,6 +923,7 @@ static int run(int argc, char ** argv) {
             for (const char * v : {"G9_SPLIT", "G9_TSPLIT"})
                 if (const char * x = getenv(v); x && *x) throw std::runtime_error(std::string("G9_LAYERS and ") + v + " exclude each other");
         }
+        if (pp > 0) n_ctx = std::max(n_ctx, depth + pp + 64);   // the timed prompt needs its room, before the fit check
         if (!sl || !*sl)   // a slice is smaller than the whole model fit_qwen sizes
             fit_qwen_ctx(f, mc.qwen, mtp_d > 0, kv_type, 0, mtp_file, n_ctx, true, batch > 0 ? batch : 1, argv[1]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }

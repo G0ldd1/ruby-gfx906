@@ -215,6 +215,13 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 |---|---|---|---|---|
 | `G9_DFL_COMPACT` | 1 | Compact DFlash-2 body and head, packing only the drafted rows. | A/B. | default |
 
+## NemoChonk and Nemotron Cascade-3
+
+| Variable | Default | What it does | When to use it | Status |
+|---|---|---|---|---|
+| `G9_CASCADE_GEMM` | @WD@ | Cascade-3: the wide prompt kernel for its dense matrices. | A/B. | @WS@ |
+| `G9_GEMM_SKINNY` | 0 | Any model: `1` reads a few prompt tokens at a time with fused kernels, from [#114](https://github.com/G0ldd1/ruby-gfx906/pull/114). | New, no gain measured yet. | optional |
+
 ## Generation tools (g9-gen, g9-server)
 
 | Variable | Default | What it does | When to use it | Status |
