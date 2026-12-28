@@ -1817,25 +1817,30 @@ __global__ void k_attn_gate(const float * __restrict__ O, const float * __restri
     ao[o] = gate ? O[i] * (1.0f / (1.0f + expf(-gate[o]))) : O[i];   // no gate (plain attention): the output as is
 }
 
-// Dequantize one KV head g of a q8_0 KV cache ([nk][n_head_kv][16 + hd]) into contiguous fp16 [nk][hd]
+// Dequantize every KV head of a q8_0 KV cache ([nk][n_head_kv][16 + hd]) into contiguous fp16
+// [n_head_kv][nk][hd] in one launch (grid nk * n_head_kv: block (g, row), head g's rows land together).
+// Per element the same math the per-head unpack did; head g's GEMM reads the block at g * nk with ld hd.
 __global__ void __launch_bounds__(256) k_attn_q8_to_f16(const uint8_t * __restrict__ src, __half * __restrict__ dst,
-                                                        int g, int n_head_kv, int hd) {
+                                                        int nk, int n_head_kv, int hd) {
     const int t = threadIdx.x;
-    const int64_t row_idx = (int64_t) blockIdx.x;
+    const int g = (int) (blockIdx.x / (unsigned) nk);
+    const int64_t row_idx = (int64_t) (blockIdx.x % (unsigned) nk);
     const uint8_t * row = src + (row_idx * n_head_kv + g) * (16 + hd);
     const float d = __half2float(((const __half *) row)[t >> 5]);
-    dst[row_idx * hd + t] = __float2half((float) (int8_t) row[16 + t] * d);
+    dst[((int64_t) g * nk + row_idx) * hd + t] = __float2half((float) (int8_t) row[16 + t] * d);
 }
 
-// Dequantize one KV head g of a TQ4 KV cache ([nk][n_head_kv][136]) into rotated fp16 [nk][hd] (hd = 256)
+// Dequantize every KV head of a TQ4 KV cache ([nk][n_head_kv][136]) into rotated fp16 [n_head_kv][nk][hd]
+// (hd = 256), one launch, the q8 kernel's layout
 __global__ void __launch_bounds__(256) k_attn_tq4_to_f16(const uint8_t * __restrict__ src, __half * __restrict__ dst,
-                                                         int g, int n_head_kv, int hd) {
+                                                         int nk, int n_head_kv, int hd) {
     const int t = threadIdx.x;
-    const int64_t row_idx = (int64_t) blockIdx.x;
+    const int g = (int) (blockIdx.x / (unsigned) nk);
+    const int64_t row_idx = (int64_t) (blockIdx.x % (unsigned) nk);
     const uint8_t * row = src + (row_idx * n_head_kv + g) * TQ4_RB;
     const float d = __half2float(((const __half *) row)[t >> 6]);
     const int q = tq4_nibble_i8(tq4_get_nibble(row + 8, t));
-    dst[row_idx * hd + t] = __float2half((float) q * d);
+    dst[((int64_t) g * nk + row_idx) * hd + t] = __float2half((float) q * d);
 }
 
 // the score + probability budget of the prefill attention (S + P bytes a tile; G9_ATTN_PF_MB)
@@ -1856,8 +1861,8 @@ void Gemm::attn_reserve(int nt_max, int nk_max, int n_head, int n_head_kv, int h
     grow(ap_, (size_t) G * tb * nk_max * 2, st_);
     grow(ao_, (size_t) G * tb * hd * 4, st_);
     if (kv_type != 0) {
-        grow(ak_, (size_t) nk_max * hd * 2, st_);
-        grow(av_, (size_t) nk_max * hd * 2, st_);
+        grow(ak_, (size_t) n_head_kv * nk_max * hd * 2, st_);
+        grow(av_, (size_t) n_head_kv * nk_max * hd * 2, st_);
     }
 }
 
@@ -1872,8 +1877,17 @@ void Gemm::attn(const float * q, const void * kc, const void * vc, const float *
     grow(ap_, (size_t) G * tb * nkmax * 2, st_);
     grow(ao_, (size_t) G * tb * hd * 4, st_);
     if (kv_type != 0) {
-        grow(ak_, (size_t) nkmax * hd * 2, st_);
-        grow(av_, (size_t) nkmax * hd * 2, st_);
+        grow(ak_, (size_t) n_head_kv * nkmax * hd * 2, st_);
+        grow(av_, (size_t) n_head_kv * nkmax * hd * 2, st_);
+        // one launch unpacks every KV head into [g][nkmax][hd] (the per-head loop used to launch 2 * n_head_kv of them)
+        const unsigned blocks = (unsigned) nkmax * (unsigned) n_head_kv;
+        if (kv_type == 1) {
+            k_attn_q8_to_f16<<<blocks, (unsigned) hd, 0, st_>>>((const uint8_t *) kc, ak_.as<__half>(), (int) nkmax, n_head_kv, hd);
+            k_attn_q8_to_f16<<<blocks, (unsigned) hd, 0, st_>>>((const uint8_t *) vc, av_.as<__half>(), (int) nkmax, n_head_kv, hd);
+        } else if (kv_type == 2) {
+            k_attn_tq4_to_f16<<<blocks, (unsigned) hd, 0, st_>>>((const uint8_t *) kc, ak_.as<__half>(), (int) nkmax, n_head_kv, hd);
+            k_attn_tq4_to_f16<<<blocks, (unsigned) hd, 0, st_>>>((const uint8_t *) vc, av_.as<__half>(), (int) nkmax, n_head_kv, hd);
+        }
     }
     rocblas_handle h = (rocblas_handle) h_;
     const float one = 1.0f, zero = 0.0f;
@@ -1881,17 +1895,9 @@ void Gemm::attn(const float * q, const void * kc, const void * vc, const float *
         const __half * kh = (const __half *) kc + (int64_t) g * hd;
         const __half * vh = (const __half *) vc + (int64_t) g * hd;
         rocblas_int ldkv = (rocblas_int) L;
-        if (kv_type == 1) {
-            k_attn_q8_to_f16<<<(unsigned) nkmax, (unsigned) hd, 0, st_>>>((const uint8_t *) kc, ak_.as<__half>(), g, n_head_kv, hd);
-            k_attn_q8_to_f16<<<(unsigned) nkmax, (unsigned) hd, 0, st_>>>((const uint8_t *) vc, av_.as<__half>(), g, n_head_kv, hd);
-            kh = ak_.as<__half>();
-            vh = av_.as<__half>();
-            ldkv = (rocblas_int) hd;
-        } else if (kv_type == 2) {
-            k_attn_tq4_to_f16<<<(unsigned) nkmax, (unsigned) hd, 0, st_>>>((const uint8_t *) kc, ak_.as<__half>(), g, n_head_kv, hd);
-            k_attn_tq4_to_f16<<<(unsigned) nkmax, (unsigned) hd, 0, st_>>>((const uint8_t *) vc, av_.as<__half>(), g, n_head_kv, hd);
-            kh = ak_.as<__half>();
-            vh = av_.as<__half>();
+        if (kv_type != 0) {   // head g's [nkmax][hd] block of the unpacked scratch, ld hd
+            kh = ak_.as<__half>() + (int64_t) g * nkmax * hd;
+            vh = av_.as<__half>() + (int64_t) g * nkmax * hd;
             ldkv = (rocblas_int) hd;
         }
         for (int t0 = 0; t0 < nt; t0 += tb) {
