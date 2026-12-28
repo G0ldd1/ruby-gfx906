@@ -49,6 +49,7 @@ print(("PASS %s all %d replies equal to the previous release" % (c, len(B))) if 
 PY
 }
 SRV_IMG_SAVE=$IMG
+declare -A ENDED
 while read -r name dir file env; do
   case "$name" in ""|\#*) continue ;; esac
   [ -z "$ONLY" ] || [[ ",$ONLY," == *",$name,"* ]] || continue
@@ -66,14 +67,16 @@ while read -r name dir file env; do
     fi
   elif [ -n "$ptools" ]; then dws=cur
   fi
+  ENDED=(); ra=0; rc=0; rs=0; rt2=0
   for w in $dws; do
     IMG=$SRV_IMG_SAVE; [ $w = prev ] && IMG=$PREV
     if ! srv_start "$name-D-$w" "$(dirname "$M")" "$(basename "$M")" $env; then res D.$name.start-$w FAIL "server did not come up"; srv_stop "$name-D-$w"; continue; fi
     ! part T || skips $name tools q || timeout 5400 python3 -I "$T/tools.py" $PORT "$OUT/D-$name-tools-$w.json" $tq ${TPART:+--part $TPART} > "$OUT/D-$name-tools-$w.txt" 2>&1
-    ! part D || timeout 1800 python3 -I "$T/agent.py" $PORT "$OUT" "D-$name-agent-$w" > "$OUT/D-$name-agent-$w.txt" 2>&1
-    ! part D || skips $name chat q || timeout 2700 python3 -I "$T/chatdemo.py" $PORT "$OUT" "D-$name-chat-$w" > "$OUT/D-$name-chat-$w.txt" 2>&1
-    ! part D || skips $name sdk q || [ ! -x "$NODE" ] || timeout 1800 "$NODE" "$T/sdk.mjs" $PORT > "$OUT/D-$name-sdk-$w.txt" 2>&1
-    ! part D || skips $name sdk q || [ ! -x "$NODE" ] || timeout 1800 "$NODE" "$T/sdk-anthropic.mjs" $PORT >> "$OUT/D-$name-sdk-$w.txt" 2>&1
+    ! part D || timeout 1800 python3 -I "$T/agent.py" $PORT "$OUT" "D-$name-agent-$w" > "$OUT/D-$name-agent-$w.txt" 2>&1; ra=$?
+    ! part D || skips $name chat q || timeout 2700 python3 -I "$T/chatdemo.py" $PORT "$OUT" "D-$name-chat-$w" > "$OUT/D-$name-chat-$w.txt" 2>&1; rc=$?
+    ! part D || skips $name sdk q || [ ! -x "$NODE" ] || timeout 1800 "$NODE" "$T/sdk.mjs" $PORT > "$OUT/D-$name-sdk-$w.txt" 2>&1; rs=$?
+    ! part D || skips $name sdk q || [ ! -x "$NODE" ] || timeout 1800 "$NODE" "$T/sdk-anthropic.mjs" $PORT >> "$OUT/D-$name-sdk-$w.txt" 2>&1; rt2=$?
+    [ "$w" = cur ] && { ENDED[agent]=$ra; ENDED[chat]=$rc; ENDED[sdk]=$(( rs > rt2 ? rs : rt2 )); }
     if part D && [ "$w" = cur ] && ! skips "$name" sdk q && [ -x "$NODE" ]; then
       responses_log="$OUT/D-$name-responses-cur.txt"
       if ! timeout 1800 "$NODE" "$T/sdk-responses.mjs" "$PORT" > "$responses_log" 2>&1 ||
@@ -99,7 +102,7 @@ while read -r name dir file env; do
   for k in agent sdk chat; do
     part D || break
     skips $name $k q && continue
-    [ -s "$OUT/D-$name-$k-cur.txt" ] || { res D.$name.$k FAIL "no output (D-$name-$k-cur.txt)"; continue; }
+    ended D.$name.$k-end "$OUT/D-$name-$k-cur.txt" "${ENDED[$k]:-1}"
     while read -r st c detail; do   # a check failing here and on the previous release is not a regression: PASS, noted
       [ "$st" = FAIL ] && grep -q "^FAIL $c " "$OUT/D-$name-$k-prev.txt" 2>/dev/null && { st=PASS; detail="fails on the previous release too: $detail"; }
       res "${c/D./D.$name.}" "$st" "$detail"
@@ -116,8 +119,9 @@ while read -r name dir file env; do
     for w in $ws; do
       IMG=$SRV_IMG_SAVE; [ $w = prev ] && { IMG=$PREV; al=alone; }
       if SRV_VOL="-v $(models_dir):/all:ro" srv_start "$name-E-$w" "$(dirname "$M")" "$(basename "$M")" $env $([ -z "$al" ] && echo SLOTS=2 CTX=16384) MMPROJ="/all/$si"; then
-        timeout 1800 python3 -I "$T/vision_busy.py" $PORT "$OUT/E-$name-image-$w.json" "$T/img" $al > "$OUT/E-$name-image-$w.txt" 2>&1
-        [ $w = cur ] && while read -r st c detail; do res "${c/E./E.$name.}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-image-cur.txt" || echo "FAIL E.image no result")
+        timeout 1800 python3 -I "$T/vision_busy.py" $PORT "$OUT/E-$name-image-$w.json" "$T/img" $al > "$OUT/E-$name-image-$w.txt" 2>&1; rc=$?
+        [ $w = cur ] && while read -r st c detail; do res "${c/E./E.$name.}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-image-cur.txt")
+        [ $w != cur ] || ended E.$name.image-end "$OUT/E-$name-image-cur.txt" $rc
       else res E.$name.start-$w FAIL "server did not come up"; fi
       srv_stop "$name-E-$w"; gpu_clean "after $name E $w" || break 2
     done
@@ -129,16 +133,20 @@ while read -r name dir file env; do
     for w in cur prev; do
       IMG=$SRV_IMG_SAVE; [ $w = prev ] && IMG=$PREV
       if ! SRV_VOL="-v $(models_dir):/all:ro" srv_start "$name-E-$w" "$(dirname "$M")" "$(basename "$M")" $env MMPROJ="/all/$mp"; then res E.$name.start-$w FAIL "server did not come up"; srv_stop "$name-E-$w"; continue; fi
-      timeout 1800 python3 -I "$T/vision.py" $PORT "$OUT/E-$name-$w.json" "$T/img" > "$OUT/E-$name-$w.txt" 2>&1
-      timeout 900 python3 -I "$T/chatdemo.py" $PORT "$OUT" "E-$name-chat-$w" image > "$OUT/E-$name-chat-$w.txt" 2>&1
-      [ $w = cur ] && [[ $name == qwen* ]] && timeout 1800 python3 -I "$T/video.py" $PORT "$OUT/E-$name-video.json" "$T/img" > "$OUT/E-$name-video.txt" 2>&1
+      timeout 1800 python3 -I "$T/vision.py" $PORT "$OUT/E-$name-$w.json" "$T/img" > "$OUT/E-$name-$w.txt" 2>&1; rc=$?
+      [ $w != cur ] || ENDED[vision]=$rc
+      timeout 900 python3 -I "$T/chatdemo.py" $PORT "$OUT" "E-$name-chat-$w" image > "$OUT/E-$name-chat-$w.txt" 2>&1; rc=$?
+      [ $w != cur ] || ENDED[vchat]=$rc
+      [ $w = cur ] && [[ $name == qwen* ]] && { timeout 1800 python3 -I "$T/video.py" $PORT "$OUT/E-$name-video.json" "$T/img" > "$OUT/E-$name-video.txt" 2>&1; ENDED[video]=$?; }
       srv_stop "$name-E-$w"; gpu_clean "after $name E $w" || break 2
     done
     IMG=$SRV_IMG_SAVE
     while read -r st c detail; do res "${c/E./E.$name.}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-cur.txt")
     while read -r st c detail; do res "${c/D.chat./E.$name.chat-}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-chat-cur.txt")
+    ended E.$name.vision-end "$OUT/E-$name-cur.txt" "${ENDED[vision]:-1}"
+    ended E.$name.chat-end "$OUT/E-$name-chat-cur.txt" "${ENDED[vchat]:-1}"
     if [[ $name == qwen* ]]; then   # video (new in 2.0: no previous-release comparison; the checks are exact on their own)
-      grep -qE '^(PASS|FAIL) ' "$OUT/E-$name-video.txt" 2>/dev/null || res E.$name.video FAIL "no result (E-$name-video.txt)"
+      ended E.$name.video-end "$OUT/E-$name-video.txt" "${ENDED[video]:-1}"
       while read -r st c detail; do res "${c/V./E.$name.video.}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-video.txt" 2>/dev/null)
     fi
     read -r st c detail < <(cmpjson E.$name.same-as-prev "$OUT/E-$name-cur.json" "$OUT/E-$name-prev.json"); res "$c" "$st" "$detail"
@@ -318,8 +326,7 @@ else
   # checkpoints and the server keeps going (PR 16)
   if part IK; then
   if SRV_DOCKER="--memory=8g" srv_start qwen4-I-ckpt "$(dirname "$M")" "$(basename "$M")" $env; then
-    timeout 2400 python3 -I "$T/ckpt_spill.py" $PORT > "$OUT/I-ckpt.txt" 2>&1
-    while read -r st c detail; do res "$c" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/I-ckpt.txt")
+    checks I.ckpt.end "$OUT/I-ckpt.txt" "" timeout 2400 python3 -I "$T/ckpt_spill.py" $PORT
     s=$(docker inspect -f '{{.State.Running}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}}' $TPRE-qwen4-I-ckpt 2>&1)
     [[ "$s" == "true oom=false"* ]] && res I.ckpt.alive PASS "server still up under --memory=8g" || res I.ckpt.alive FAIL "server state after: $s"
   else res I.ckpt.start FAIL "server did not come up under --memory=8g"; fi

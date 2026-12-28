@@ -1,9 +1,10 @@
-# tools.py PORT OUT.json [--quick] [--part I/N] : tool calling through g9-server, checked against the schemas.
+# tools.py PORT OUT.json [--quick] [--part I/N] [--list] : tool calling through g9-server, checked against the schemas.
 # Single requests (greedy + sampled, thinking off/on, plain and streamed) and multi-turn agent loops.
 # A request FAILS if: HTTP error; tool-call markup left in the content; a call to an unknown tool; arguments not JSON,
 # missing a required one, an unknown one, or a wrong type / enum; no call where one was clearly asked for; a call where
 # none was; the expected argument values not carried over (greedy and sampled alike, listed apart as "values").
 # --part I/N: every Nth case / loop, starting at the Ith (two cards, half the requests each); tests/tools_merge.py adds the parts up.
+# --list: no server; print the key of every request the run would make, for tests/tools_merge.py.
 import json, sys, time, urllib.request, collections
 port, out = sys.argv[1], sys.argv[2]
 S, I, N, B = {"type": "string"}, {"type": "integer"}, {"type": "number"}, {"type": "boolean"}
@@ -93,6 +94,7 @@ def rec(kind, cid, temp, seed, think, stream, probs, values, calls, content, fin
     res.append(r)
     print("%-6s %-9s t%-3s s%-2d think%d %s: %s%s" % (kind, cid, temp, seed, think, "stream" if stream else "plain ", "FAIL " + "; ".join(probs)[:250] if probs else "ok", "" if not values else " | values: " + "; ".join(values)[:200]), flush=True)
 def single(cid, prompt, exp, vals, subs, temp, seed, think, stream, parallel=False, choice=None, kind="one"):
+    if LIST: keys.append([kind, cid, temp, seed, think, stream]); return None
     try: calls, content, fin, _ = post(body([{"role": "user", "content": prompt}], temp, seed, think, parallel, choice), stream)
     except Exception as e: rec(kind, cid, temp, seed, think, stream, ["http: " + str(e)[:150]], [], [], "", None); return None
     probs = check_calls(calls, content if exp else "")
@@ -113,7 +115,7 @@ def single(cid, prompt, exp, vals, subs, temp, seed, think, stream, parallel=Fal
     elif calls: values.append("called %s though told not to / not needed" % calls[0][0])
     rec(kind, cid, temp, seed, think, stream, probs, values, calls, content, fin)
     return calls, content
-quick = "--quick" in sys.argv
+quick, LIST, keys = "--quick" in sys.argv, "--list" in sys.argv, []
 PI, PN = map(int, sys.argv[sys.argv.index("--part") + 1].split("/")) if "--part" in sys.argv else (1, 1)
 units = 0
 def mine():   # is the next case / loop in this part?
@@ -163,6 +165,7 @@ for ti, task in enumerate(TASKS):
     for temp, seed in grid:
         for think in (False, True):
             if not mine(): continue
+            if LIST: keys.append(["loop", "task%d" % ti, temp, seed, think, False]); continue
             FILES.clear(); FILES.update(START)
             msgs = [{"role": "system", "content": "You are a coding agent. Use the tools. Work step by step."}, {"role": "user", "content": task}]
             probs, turns, ncall, content, fin = [], 0, 0, "", None
@@ -186,6 +189,7 @@ for ti, task in enumerate(TASKS):
             if ncall == 0 and not probs: probs.append("agent made no call at all")
             if not probs and not content.strip(): probs.append("ended with an empty reply")
             rec("loop", "task%d" % ti, temp, seed, think, False, probs, [], [["turns", str(turns)], ["calls", str(ncall)]], content, fin)
+if LIST: print(json.dumps(keys)); sys.exit()
 json.dump(res, open(out, "w"), ensure_ascii=False)
 k = collections.Counter(r["kind"] for r in res); f = collections.Counter(r["kind"] for r in res if r["probs"])
 v = sum(1 for r in res if r["values"] and not r["probs"])

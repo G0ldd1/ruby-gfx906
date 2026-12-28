@@ -43,30 +43,24 @@ if [ -n "${G9_SKIP_BUILD:-}" ] || bash scripts/build.sh $UNIT > "$OUT/A-build.lo
   done
 else res A.build FAIL "build failed (A-build.log)"; fi
 # Host-only fixtures run against this exact tree, without inference devices or outside services.
-for suite in kit_test plan224_test update224_test console224_test console_profiles224_test install224_test playground224_test ops224_router_test api81_management_test api81_smoke_test profile224_test; do
+for suite in kit_test plan224_test update224_test console224_test console_profiles224_test gate_test install224_test playground224_test ops224_router_test api81_management_test api81_smoke_test profile224_test; do
   if timeout 120 python3 -IB "$T/$suite.py" > "$OUT/A-$suite.txt" 2>&1; then
     res "A.$suite" PASS "$(grep '^Ran ' "$OUT/A-$suite.txt" | tail -1)"
   else
     res "A.$suite" FAIL "see A-$suite.txt"
   fi
 done
-timeout 900 python3 -I "$T/harness_unit.py" > "$OUT/A-harness.txt" 2>&1   # Ruby-Harness against stub servers (no GPU)
-grep -qE "^(PASS|FAIL) " "$OUT/A-harness.txt" || res A.harness FAIL "no result (A-harness.txt)"
-while read -r st c detail; do res "$c" "$st" "$detail"; done < <(grep -E "^(PASS|FAIL) " "$OUT/A-harness.txt")
+checks A.harness "$OUT/A-harness.txt" "" timeout 900 python3 -I "$T/harness_unit.py"   # Ruby-Harness against stub servers (no GPU)
 
 fi
 # ---- B. image contents
 if part B; then layer B "image contents"
-python3 -I "$T/image.py" "$IMG" "$ROOT" "$OUT" > "$OUT/B-image.txt" 2>&1 || res B.image-py FAIL "image.py stopped (B-image.txt)"
-grep -qE "^(PASS|FAIL) " "$OUT/B-image.txt" || res B.image-py FAIL "no results (B-image.txt)"
-while read -r st name detail; do res "$name" "$st" "$detail"; done < <(grep -E "^(PASS|FAIL) " "$OUT/B-image.txt")
+checks B.image-py "$OUT/B-image.txt" "" python3 -I "$T/image.py" "$IMG" "$ROOT" "$OUT"
 fi
 # ---- EP. the plug-in point for engines, on the CPU with a made-up engine
 if part EP; then layer EP "engine plug-in point (CPU)"
 Q4M=$(models_dir)/$(models_conf | awk '$1 == "qwen4" { print $2 "/" $3 }')
-PLUG_MODEL=$Q4M bash "$T/plug_cpu.sh" "$OUT" > "$OUT/EP-lines.txt" 2>&1 < /dev/null
-grep -qE "^(PASS|FAIL) " "$OUT/EP-lines.txt" || res EP.plug FAIL "no results (EP-lines.txt)"
-while read -r st name detail; do res "$name" "$st" "$detail"; done < <(grep -E "^(PASS|FAIL) " "$OUT/EP-lines.txt")
+checks EP.plug "$OUT/EP-lines.txt" "" env PLUG_MODEL="$Q4M" bash "$T/plug_cpu.sh" "$OUT"
 fi
 
 fi
@@ -79,13 +73,12 @@ while read -r name dir file env; do
   if [ ! -f "$M" ]; then res C.$name.model FAIL "model file missing: $M"; continue; fi
   if ! srv_start "$name" "$(dirname "$M")" "$(basename "$M")" $env; then res C.$name.start FAIL "server did not come up ($name-server.log)"; srv_stop "$name"; continue; fi
   res C.$name.start PASS "ready in ${SRV_S}s"
-  python3 -I "$T/contract.py" $PORT "$name" "$T/golden/$name.json" "$OUT" $([ $BLESS = 1 ] && echo --bless) \
-    | while read -r st cname detail; do res "$cname" "$st" "$detail"; done
-  python3 -I "$T/rag_check.py" off http://127.0.0.1:$PORT | while read -r st cname detail; do res "C.$name.$cname" "$st" "$detail"; done
-  timeout 1800 python3 -I "$T/api.py" $PORT "$name" | while read -r st cname detail; do res "$cname" "$st" "$detail"; done
-  timeout 1800 python3 -I "$T/sampler.py" $PORT "$name" | while read -r st cname detail; do res "$cname" "$st" "$detail"; done
+  checks C.$name.contract-end "$OUT/C-$name-contract.txt" "" timeout 3600 python3 -I "$T/contract.py" $PORT "$name" "$T/golden/$name.json" "$OUT" $([ $BLESS = 1 ] && echo --bless)
+  checks C.$name.rag-off-end "$OUT/C-$name-rag-off.txt" "C.$name." timeout 600 python3 -I "$T/rag_check.py" off http://127.0.0.1:$PORT
+  checks C.$name.api-end "$OUT/C-$name-api.txt" "" timeout 1800 python3 -I "$T/api.py" $PORT "$name"
+  checks C.$name.sampler-end "$OUT/C-$name-sampler.txt" "" timeout 1800 python3 -I "$T/sampler.py" $PORT "$name"
   srv_stop "$name"
-  python3 -I "$T/loadlog.py" "$OUT/$name-server.log" "$M" "$ROOT/tune" "$name" | while read -r st cname detail; do res "$cname" "$st" "$detail"; done
+  checks C.$name.loadlog-end "$OUT/C-$name-loadlog.txt" "" python3 -I "$T/loadlog.py" "$OUT/$name-server.log" "$M" "$ROOT/tune" "$name"
   gpu_clean "after $name" || break
 done < <(models_conf)
 fi
@@ -93,7 +86,7 @@ fi
 if [ "$COMMON" = 1 ]; then
 # ---- M. model management: ruby pull plans and downloads (from a fake hub), ruby serve (fake backends; full: real ones)
 if part M; then layer M "model management (ruby pull / list / serve)"
-python3 "$T/models_test.py" --image "$IMG" --out "$OUT" $([ $QUICK = 1 ] && echo --no-gpu) 2> "$OUT/M.log"   | while read -r st name detail; do res "$name" "$st" "$detail"; done
+checks M.end "$OUT/M.txt" "" timeout 3600 python3 "$T/models_test.py" --image "$IMG" --out "$OUT" $([ $QUICK = 1 ] && echo --no-gpu)
 gpu_clean "after M" || finish
 fi
 # ---- R. embeddings and reranking: an EMBED + RERANK server (no chat model) against llama.cpp's vectors and scores
@@ -106,7 +99,7 @@ elif ! srv_start rag "$RAGD" "" EMBED=$RAGE RERANK=$RAGR; then res R.start FAIL 
 else
   res R.start PASS "ready in ${SRV_S}s"
   for k in embed rerank; do
-    timeout 900 python3 -I "$T/rag_check.py" check $k http://127.0.0.1:$PORT "$T/golden/rag-$k.json" | while read -r st cname detail; do res "R.$cname" "$st" "$detail"; done
+    checks R.$k-end "$OUT/R-$k.txt" "R." timeout 900 python3 -I "$T/rag_check.py" check $k http://127.0.0.1:$PORT "$T/golden/rag-$k.json"
   done
   srv_stop rag
   gpu_clean "after rag"

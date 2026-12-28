@@ -21,6 +21,18 @@ waiver() {   # "check  YYYY-MM-DD(expiry)  reason" lines; prints the reason of a
   [ -f "$T/waivers.txt" ] || return 1
   awk -v c="$1" -v today="$(date +%F)" '$1 == c && $2 >= today { $1 = ""; $2 = ""; sub(/^ +/, ""); print; f = 1; exit } END { exit !f }' "$T/waivers.txt"
 }
+# A check program's lines count only when it also ended properly: a crash, a timeout or an empty log is a FAIL by itself.
+ended() {   # ended NAME LOG EXIT
+  local name=$1 log=$2 rc=$3
+  if ! grep -qE '^(PASS|FAIL) ' "$log" 2>/dev/null; then res "$name" FAIL "no results, exit $rc ($(basename "$log"))"
+  elif [ "$rc" -ge 124 ] || { [ "$rc" != 0 ] && ! grep -q '^FAIL ' "$log"; }; then res "$name" FAIL "stopped before its end, exit $rc ($(basename "$log"))"; fi
+}
+checks() {   # checks NAME LOG PREFIX COMMAND...: run it, report its lines as PREFIX<check>, and that it ended
+  local name=$1 log=$2 pre=$3 rc st c detail; shift 3
+  "$@" > "$log" 2> "$log.err" < /dev/null; rc=$?
+  while read -r st c detail; do res "$pre$c" "$st" "$detail"; done < <(grep -E '^[A-Z]+ ' "$log")
+  ended "$name" "$log" "$rc"
+}
 layer() { echo "-- $1. $2" | tee -a "$OUT/SUMMARY.txt"; }
 finish() {
   docker ps -aq --filter label=ruby.test=$TLAB | xargs -r docker rm -f > /dev/null 2>&1
