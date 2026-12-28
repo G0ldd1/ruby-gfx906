@@ -33,6 +33,7 @@
 #include <sys/uio.h>
 #include <linux/io_uring.h>
 #include <cerrno>
+#include <csignal>
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -4026,15 +4027,28 @@ int Qwen35::mv_split(const std::string & name, const float * x, int64_t K, float
     return ks;
 }
 
-// G9_PARTS=1: an event after each part of q4_body; the time since the event before goes to that part. Printed at exit, by card and
-// columns, the cost of an event itself taken off (PNIL: two in a row)
+// G9_PARTS=1: an event after each part of a pass (q4_body, and since r2b the dense prefill's layer loop); the time since
+// the event before goes to that part. Printed by card and columns, the cost of an event itself taken off (PNIL: two in a
+// row). The old print ran in this struct's destructor, which nothing reaches: g9-server dies on SIGTERM's default
+// disposition and g9-lab quits through exit(), which skips the heap-held models. So a live instance registers itself here
+// and a dump runs from an atexit handler, from SIGUSR1 (print, keep running: a mid-run flush), and from SIGTERM (print,
+// then the default disposition ends the process as before). The handlers are installed when the first part() fires, so
+// nothing changes without G9_PARTS=1. fprintf under a signal is not async-signal-safe: the print can interleave or tear
+// if the signal lands mid-line elsewhere -- accepted for a debug-only probe (the events already on the books are
+// completed passes, so no HIP calls happen in the handler).
 enum { PMIX, PGDN, PATT, PFFN, PJOIN, POTHER, PNIL, PN };
 struct PartProf {
     std::vector<hipEvent_t> ev; std::vector<int> kind; size_t n = 0; int rank, nt = 0;
     struct Sum { double us[PN] = {}; long cnt[PN] = {}, passes = 0; };
     std::map<int, Sum> by;
-    explicit PartProf(int r) : rank(r) {}
+    explicit PartProf(int r) : rank(r) { live().push_back(this); }
     ~PartProf() {
+        for (size_t i = 0; i < live().size(); ++i) if (live()[i] == this) { live()[i] = live().back(); live().pop_back(); break; }
+        show("at exit");
+    }
+    void show(const char * when) const {
+        if (by.empty() || shown) return;
+        shown = true;
         static const char * nm[] = {"mixers", "gdn", "attention", "ffn", "exchange", "other"};
         for (auto & b : by) {
             const Sum & s = b.second; const double nil = s.cnt[PNIL] ? s.us[PNIL] / s.cnt[PNIL] : 0; double all = 0;
@@ -4042,11 +4056,31 @@ struct PartProf {
             for (int k = 0; k < PNIL; ++k) { const double ms = (s.us[k] - nil * s.cnt[k]) / 1e3 / s.passes; all += ms; char c[96]; snprintf(c, 96, "  %s %.3f (%.0f)", nm[k], ms, (double) s.cnt[k] / s.passes); l += c; }
             fprintf(stderr, "parts: card %d, %d columns, %ld passes, ms a pass %.3f:%s  [event %.1f us]\n", rank, b.first, s.passes, all, l.c_str(), nil);
         }
+        fprintf(stderr, "parts: card %d: the lines above (%s)\n", rank, when);
+    }
+    mutable bool shown = false;
+    static std::vector<PartProf *> & live() { static std::vector<PartProf *> v; return v; }
+    static void dump(const char * when) {
+        for (const PartProf * p : live()) p->show(when);
+        if (!live().empty()) fprintf(stderr, "parts: dump (%s), %zu instance(s) still live\n", when, live().size());
+    }
+    static void on_sigusr1(int) { dump("SIGUSR1"); }
+    static void on_sigterm(int) {
+        dump("SIGTERM");
+        signal(SIGTERM, SIG_DFL);
+        raise(SIGTERM);
+    }
+    static void install() {
+        std::atexit([] { dump("atexit"); });
+        signal(SIGUSR1, on_sigusr1);
+        signal(SIGTERM, on_sigterm);
     }
 };
 void Qwen35::part(int kind, bool end) {
     static const bool on = getenv("G9_PARTS") && atoi(getenv("G9_PARTS")) != 0;
     if (!on) return;
+    static const bool hooked = [] { PartProf::install(); fprintf(stderr, "parts: dump on SIGUSR1 (keep running) or SIGTERM (prints, then stops); again at exit\n"); return true; } ();
+    (void) hooked;
     if (!parts_) parts_ = std::make_shared<PartProf>(ts_rank_);
     PartProf & P = *parts_;
     auto rec = [&](int k) {
@@ -4971,25 +5005,33 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
             cap_done_ = true;
         }
         go_far();
-        gemm_->begin();   // weights of the next matmul dequantise while this one runs
+        gemm_->begin();
+        part(-P);   // G9_PARTS: one pass a chunk; on a layer split the events cross the hop, so the intervals are completion times on whichever card
         for (int i = 0; i < P; ++i) embed_row(f_, *emb_, toks[s + i], hrow_.data() + (size_t) i * E);
         G9_CK(hipMemcpyAsync(xres_[cur_].p, hrow_.data(), (size_t) P * E * 4, hipMemcpyHostToDevice, st_));
+        part(POTHER);
         const int pp0 = n_past_ + pos_off_;
         int pos4[4] = {pp0, pp0, pp0, pp0};
         const float * pend = nullptr;
         for (int il = 0; il < c.n_layer; ++il) {
             if (il) pf_yield(true);
             if (split_ && il == split_) { hop_x(pend, P); pend = nullptr; gemm_->begin(); }
+            part(POTHER);   // the tail of the last layer (ts_sum, the hop) lands here
             norm_q8(pend, Vv(L(il, "attn_norm.weight")), P);
+            part(PMIX);   // the norm is the dense analogue of q4_body's mixer (part label convention there)
             if (c.is_recr(il)) layer_gdn_pf(il, P); else layer_attn(il, pos4, P, n_past_);
+            part(c.is_recr(il) ? PGDN : PATT);
             ts_sum(t_.as<float>(), (size_t) P * E);
             norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), P);
+            part(PMIX);
             layer_ffn(il, P);
+            part(PFFN);
             ts_sum(t_.as<float>(), (size_t) P * E);
             pend = t_.as<float>();
         }
         norm_q8(pend, Vv("output_norm.weight"), P);
         G9_CK(hipMemcpyAsync(hbuf_.p, xn_.p, (size_t) P * E * 4, hipMemcpyDeviceToDevice, st_));
+        part(PMIX, true);   // one chunk's trunk done: sync + book it (the output head / MTP fill below belong to no pass)
         if (all_logits)
             for (int r = 0; r < P; r += NMAX) {
                 const int k = std::min(NMAX, P - r);
