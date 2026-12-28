@@ -58,31 +58,25 @@ branch (same source as the branch's PR build). Fixed 4007-token prompt (4033 tok
 Files: `Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf` (Q8_0), `Huihui-Qwen3.8-27B-abliterated-UD-DW-Q4_K_M.gguf` (Q4_K_M),
 `Qwen3.8-27B-UD-Q4_K_XL.gguf` (Q4_K_XL).
 
-**Layer split** (prefill-oriented). `G9_SPLIT=0,1:32 G9_PCHUNK=192 G9_ATTN_PF_Q8=1`, `--ctx 65536 --kv q8_0 --mtp 3
---mtp-gap 2`. Stock 2.2.4 accepts this configuration too; this branch adds `G9_ATTN_PF_MAX=0`, which does not act on a
-4033-token prompt (cap 4096) and only matters past 4096. **The branch therefore changes nothing in layer-split prefill
-below 4096 tokens: the two builds are the same within run noise (< 1 %).** The gain over Ruby defaults comes from the
-configuration: stock 2.2.4 with the automatic K (35) gave 618.0 t/s prefill on Q8_0, and 2.2.3 gave 768.4 / 53.3.
+| Model | Build | Layer split* | Tensor split fp32 | Tensor split bf16 |
+|---|---|--:|--:|--:|
+| Q8_0 | stock 2.2.4 | 862.7 / 51.37 | 553.0 / 82.94 | – |
+| Q8_0 | **this branch** | 859.3 / 51.03 | 556.2 / 87.57 | **619.9 / 90.15** |
+| Q4_K_M | stock 2.2.4 | 474.5 / 55.67 | 433.9 / 68.77 | – |
+| Q4_K_M | **this branch** | 474.8 / 55.42 | 437.1 / 76.82 | **477.5 / 81.26** |
+| Q4_K_XL | stock 2.2.4 | 471.6 / 51.25 | 427.5 / 65.33 | – |
+| Q4_K_XL | **this branch** | 471.8 / 52.42 | 433.7 / 74.98 | **474.5 / 77.80** |
 
-| Model | Stock 2.2.4 (same config) | This branch | Difference |
-|---|--:|--:|--:|
-| Q8_0 | 862.7 / 51.37 | 859.3 / 51.03 | −0.4 % (run noise) |
-| Q4_K_M | 474.5 / 55.67 | 474.8 / 55.42 | +0.1 % (run noise) |
-| Q4_K_XL | 471.6 / 51.25 | 471.8 / 52.42 | +0.1 % (run noise) |
+Prefill / decode, tok/s.
 
-**Tensor split** (decode-oriented). Every row uses `--ctx 262144 --kv q8_0 --mtp 4 --mtp-gap 2 --mtp-file none`. Stock
-2.2.4 row: `G9_TSPLIT=0,1 G9_ATTN_PF_Q8=1 G9_ATTNQ_Q8=1` (fp32 exchange; the stock TS path). This branch fp32 row adds
-`G9_TS_KB=4096 G9_DRAFT_SHORTLIST=1 G9_ATTN_PF_MAX=0`; the bf16 row adds `G9_TS_EXCH=bf16` on top. The layer split
-reads prompts faster, the tensor split writes replies faster.
-
-| Model | Stock 2.2.4 | This branch, fp32 | This branch, bf16 |
-|---|--:|--:|--:|
-| Q8_0 | 553.0 / 82.94 | 556.2 / 87.57 | **619.9 / 90.15** |
-| Q4_K_M | 433.9 / 68.77 | 437.1 / 76.82 | **477.5 / 81.26** |
-| Q4_K_XL | 427.5 / 65.33 | 433.7 / 74.98 | **474.5 / 77.80** |
-
-- Against stock 2.2.4, this branch's tensor split with bf16 gives +12.1 % / +10.1 % / +11.0 % prefill and
-  +8.7 % / +18.2 % / +19.1 % decode on Q8_0 / Q4_K_M / Q4_K_XL.
+- **Layer split***: `G9_SPLIT=0,1:32 G9_PCHUNK=192 G9_ATTN_PF_Q8=1`, `--ctx 65536 --kv q8_0 --mtp 3 --mtp-gap 2`. Stock
+  2.2.4 accepts this same configuration; this branch adds `G9_ATTN_PF_MAX=0`, which does not act on a 4033-token prompt
+  (cap 4096) and only matters past 4096. The two builds are the same within run noise (< 1 %); the gain over Ruby
+  defaults is the configuration (stock 2.2.4 with the automatic K=35 gave 618.0 prefill on Q8_0; 2.2.3 gave 768.4 / 53.3).
+- **Tensor split** (`--ctx 262144 --kv q8_0 --mtp 4 --mtp-gap 2 --mtp-file none`): stock 2.2.4 uses `G9_TSPLIT=0,1
+  G9_ATTN_PF_Q8=1 G9_ATTNQ_Q8=1` (fp32 exchange); this branch's fp32 column adds `G9_TS_KB=4096 G9_DRAFT_SHORTLIST=1
+  G9_ATTN_PF_MAX=0`; the bf16 column adds `G9_TS_EXCH=bf16` on top. Against stock 2.2.4, the bf16 column gives
+  +12.1 % / +10.1 % / +11.0 % prefill and +8.7 % / +18.2 % / +19.1 % decode on Q8_0 / Q4_K_M / Q4_K_XL.
 - The exchange is the tensor split's largest cost: `G9_TS_EXCH=bf16` cuts the per-layer all-reduce from 8 to 6 bytes
   an element and adds about 11-12 % prefill (Q8_0 556.2 -> 619.9, Q4_K_M 437.1 -> 477.5, Q4_K_XL 433.7 -> 474.5) on
   top of the shortlist / `G9_TS_KB` gains. `G9_TS_EXCH=i8` (2.1 bytes an element, per-32 group scale) passes the KLD
