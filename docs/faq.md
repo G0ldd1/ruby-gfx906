@@ -138,7 +138,7 @@ a [known issue](https://github.com/G0ldd1/ruby-gfx906/issues/24). The [README](.
 | Qwen3.8-27B UD-IQ3_XXS | upstream llama.cpp, decode | 36.7 tok/s (58.8 with MTP) | 18.9 tok/s |
 | Qwen3.8-27B UD-IQ3_XXS | llama.cpp-gfx906 (mi50-playground kernels), decode, older run at 190 W | 38.9 tok/s (57.6 with MTP) | 30.3 tok/s |
 | Inkling 2 Mini UD-Q4_K_XL | upstream llama.cpp, decode | 92.4 tok/s | 42.2 tok/s |
-| Muse Glimmer 1.5 30B Q4_K_M | upstream llama.cpp, decode | 31.6 tok/s | 24.6 tok/s |
+| Muse Glimmer 1.5 30B Q4_K_M | upstream llama.cpp, decode | 31.8 tok/s (58.9 with DFlash-2, Ruby 2.2.3) | 24.6 tok/s |
 | Qwen3.5-9B IQ4_XS | upstream llama.cpp, decode | 104 tok/s | 85.8 tok/s |
 
 The figures with MTP are against llama.cpp without speculative decoding. Users have measured both with MTP: on two
