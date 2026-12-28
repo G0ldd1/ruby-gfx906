@@ -23,7 +23,7 @@
 
 ### Fixed
 
-From a check of the whole code. Most of these are in 2.2.3 too.
+From a check of the whole code. Most of these bugs are in 2.2.3 too.
 
 - A reply that isn't streamed ends when its client leaves, on every model. It used to run to its end.
 - `tool_choice: "required"` without a tool that can be called gives an error instead of an endless or empty reply.
