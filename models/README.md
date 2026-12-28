@@ -15,14 +15,16 @@
 ## Chat benchmarks
 
 [Ruby 2.2.0 measurements](../bench/2.2.0.md) cover five models, including quality checks for Inkling.
-The table below is Ruby 2.2.2 against upstream llama.cpp at 150 W. The pages it links to have older measurements, with their dates.
+The table below is Ruby against upstream llama.cpp at 150 W: Ruby 2.2.4 for NemoChonk and Nemotron Cascade-3, 2.2.2 for the rest. The pages it links to have older measurements, with their dates.
 
 | Model | Decode, Ruby vs llama.cpp | Folder |
 |---|--:|---|
-| Qwen3.5 9B and 4B (IQ4_XS) | 104 vs 85.8 tok/s (1.2×) and 164 vs 115 tok/s (1.4×) | [qwen3.5](qwen3.5/README.md) |
+| NemoChonk Nano 95B-A7B (UD-IQ2_XXS) | 65.5 vs 55.1 tok/s (1.2×); 75.0 with MTP (1.4×) | [nemochonk](nemochonk/README.md) |
 | Qwen4-35B-A3B (UD-Q4_K_XL; 7 quants on its page) | 139 vs 69.4 tok/s (2.0×); 257 with MTP (3.7×) | [qwen4-35b-a3b](qwen4-35b-a3b) |
+| Nemotron-Labs-Cascade-3 30B-A3B (IQ4_NL) | 130 vs 111 tok/s (1.2×) | [nemotron-cascade3](nemotron-cascade3/README.md) |
 | Qwen3.8-27B (UD-IQ3_XXS) | 36.7 vs 18.9 tok/s (1.9×); 58.8 with MTP (3.1×) | [qwen3.8-27b](qwen3.8-27b) |
 | Inkling 2 Mini (UD-Q4_K_XL) | 92.4 vs 42.2 tok/s (2.2×) | [inkling-2-mini](inkling-2-mini) |
+| Qwen3.5 9B and 4B (IQ4_XS) | 104 vs 85.8 tok/s (1.2×) and 164 vs 115 tok/s (1.4×) | [qwen3.5](qwen3.5/README.md) |
 
 [`kld.sh`](kld.sh) is the quality gate for any file; each folder's `bench.sh` runs its speed comparison. The
 benchmark results are in [bench/](../bench/README.md). Model files are not in this repository: each folder links to where
@@ -38,7 +40,9 @@ Decode feeds one token at a time, prefill a whole prompt at once.
 
 | Model | File | Decode KLD (same top) | Prefill KLD (same top) | 128K decode KLD (same top) | 128K prefill KLD (same top) |
 |---|---|--:|--:|--:|--:|
+| NemoChonk Nano 95B-A7B | [unsloth UD-IQ2_XXS](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) | 0.00297 (98.1 %) | 0.00281 (97.8 %) | | |
 | Qwen4-35B-A3B | [unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | 0.01641 (96.1 %) | 0.01757 (96.0 %) | | |
+| Nemotron-Labs-Cascade-3 30B-A3B | [Xylolabs IQ4_NL](https://huggingface.co/Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-GGUF) | 0.00778 (96.4 %) | 0.00778 (96.4 %) | | |
 | Qwen3.8-27B | [unsloth UD-IQ3_XXS](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | 0.00052 (98.0 %) | 0.00049 (98.4 %) | 0.00311 (98.9 %) | 0.00315 (98.6 %) |
 | Qwen3.8-27B | [GSQ-RCO IQ2_S](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) | 0.00033 (98.8 %) | 0.00034 (99.1 %) | | |
 | Qwen3.8-27B | [GSQ-RCO IQ3_XXS](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) | 0.00045 (98.0 %) | 0.00045 (98.3 %) | | |

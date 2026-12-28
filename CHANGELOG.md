@@ -16,7 +16,7 @@ Text, one chat, on one 32 GB card. Both keep the chat between turns, call tools 
 
 Faster kernels, and less work before a prompt is read. The replies stay the same. Thanks to Bram Mittendorff ([@pescheck-bram](https://github.com/pescheck-bram)) for [#119](https://github.com/G0ldd1/ruby-gfx906/pull/119).
 
-- Long prompts and prompts after a long chat are read faster, and replies in long chats are a little faster.
+- Prompts are read 18 to 20 % faster than in 2.2.3 (UD-Q4_K_XL on one MI50, 2,048 and 8,192 tokens, and 2,048 more at 32,768). Replies in long chats are a little faster.
 - A follow-up in a long chat starts sooner: only the new part is turned into tokens (`G9_TOK_CACHE`), the place where the system prompt ends is remembered (`G9_SYS_CACHE`), and the chat template runs twice a request instead of three times.
 - An edited last reply no longer copies the whole old chat to RAM first (`G9_ARCH_TAIL`).
 - Each part has [its own switch](docs/env.md).
@@ -51,6 +51,7 @@ From a check of the whole code. Most of these bugs are in 2.2.3 too.
 - A reply cut off inside a tool call no longer repeats its thinking in the answer, when it isn't streamed.
 - `tool_choice: "required"` without a tool that can be called gives an error instead of an endless or empty reply.
 - Tool calls that a grammar forces keep to it when every likely token is refused. With a `seed`, such a reply can differ from 2.2.3's. `G9_GRAMMAR_FULL=0` goes back.
+- A JSON answer that contains `</parameter>` keeps its schema.
 - The last prompt that fits still gets a token. Longer ones are refused.
 - Stop texts that overlap end a Flint or Glimmer reply at the first one.
 - `--chat-template` with a name Ruby doesn't know is refused at start. Glimmer uses `--chat-template-kwargs`.
