@@ -18,6 +18,7 @@ static constexpr int CHUNK = 1024;               // QwenOptions::prefill_chunk d
 static constexpr size_t SPARE = 512 * MB;        // safety margin (measured peak: weights + KV + ~2.1 GB at chunk 1024)
 static constexpr size_t MISC = 384 * MB;         // logits, split-K partials, top-k, rocBLAS workspace
 
+size_t fit_left = SIZE_MAX;
 static double gb(size_t b) { return b / 1e9; }
 
 // audit 2 (split) switches: 0 gives 2.1.2's behaviour
@@ -277,6 +278,7 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv
                                  (n_slots > 1 ? " per slot" : "") + ".\n  --kv q8_0 halves the KV cache, and fewer --slots need less.");
     }
     line(pp.first, a, "far", ctx); line(pp.second, b, "home", ctx);
+    for (const FitPlan * p : {&pp.first, &pp.second}) { const size_t n = p->need(ctx, n_slots); fit_left = std::min(fit_left, p->free > n ? p->free - n : 0); }
     fprintf(stderr, "fit: layer split: most that fits --ctx %d%s\n", mx, n_slots > 1 ? " per slot" : "");
     if (n_ctx > mx) fprintf(stderr, "fit: --ctx %d does not fit on the two cards; using --ctx %d (the most that fits)\n", n_ctx, mx);
     return ctx;
@@ -446,8 +448,10 @@ int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std
                 gb(p.weights), gb(p.fixed + (size_t) n_slots * p.per_slot), (p.per_token + p.per_token_all) / 1024.0, ctx,
                 n_slots > 1 ? " x slots" : "", gb(p.need(ctx, n_slots)), gb(p.free), mx);
     };
-    if (p.need(n_ctx, n_slots) <= p.free) { summary(n_ctx); return n_ctx; }
+    const auto left = [&](int ctx) { const size_t n = p.need(ctx, n_slots); fit_left = p.free > n ? p.free - n : 0; };
+    if (p.need(n_ctx, n_slots) <= p.free) { summary(n_ctx); left(n_ctx); return n_ctx; }
     if (!ctx_given) {
+        left(mx);
         summary(mx);
         fprintf(stderr, "fit: --ctx %d does not fit in %.1f GB free; using --ctx %d (the most that fits%s)\n", n_ctx, gb(p.free), mx,
                 n_slots > 1 ? ", per slot" : "");

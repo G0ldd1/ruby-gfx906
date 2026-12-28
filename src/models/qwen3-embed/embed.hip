@@ -3,8 +3,10 @@
 // below. Every text of a pass shares the matmuls: tokens of all texts are stacked into one [T][n_embd] batch.
 #include "embed.h"
 #include "gemm.h"
+#include "fit.h"
 #include <hip/hip_fp16.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -173,6 +175,7 @@ EmbedModel::EmbedModel(const std::string & path, int max_tokens) : path_(path), 
         for (int r = 0; r < c_.n_cls_out; ++r) embed_row(f_, cls, r, cls_.data() + (size_t) r * c_.n_embd);
     }
     gemm_ = std::make_unique<Gemm>(st_);
+    run({std::vector<int32_t>((size_t) std::min(max_t_, 2048), 0)});   // a pass of ordinary size has its scratch before the chat model is fitted
     fprintf(stderr, "g9: %s: %s, weights %.0f MiB, up to %d tokens a text, loaded in %.1f s\n", path.c_str(), c_.summary().c_str(),
             w_.bytes() / 1048576.0, max_t_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
@@ -192,8 +195,13 @@ size_t EmbedModel::row_bytes() const {
 
 // The chat model beside this one was given the rest of the card, and an allocation that fails ends the server. So a pass that needs
 // more scratch than is free is not started: this buffer's growth, the matrix multiplies' own (fp16 rows), and 256 MB left over.
+// What is free now can be the chat model's: part of its buffers come with its first long prompt. So growth also stays within what the
+// memory check left over (fit_left); before 2.2.4 a long text could take that part, and the next long chat ended the server.
+static std::atomic<size_t> grown{0};   // by all embedding models since that check
+
 bool EmbedModel::room(int T) const {
     if (T <= cap_) return true;
+    if (fit_left != SIZE_MAX && grown + (size_t) (T - cap_) * (row_bytes() + row_bytes() / 2) > fit_left) return false;
     size_t f = 0, t = 0;
     G9_CK(hipMemGetInfo(&f, &t));
     return f + (size_t) cap_ * row_bytes() >= (size_t) T * (row_bytes() + row_bytes() / 2) + ((size_t) 256 << 20);
@@ -213,6 +221,7 @@ void EmbedModel::ensure(int T) {
     pos_.alloc((size_t) n * 4);
     idx_.alloc((size_t) n * 4);
     pool_.alloc((size_t) n * E * 4);
+    if (fit_left != SIZE_MAX) grown += (size_t) (n - cap_) * (row_bytes() + row_bytes() / 2);
     cap_ = n;
 }
 

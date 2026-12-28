@@ -33,7 +33,7 @@ From a check of the whole code. Most of these are in 2.2.3 too.
 - `--chat-template` with a name Ruby doesn't know is refused at start. Glimmer uses `--chat-template-kwargs`.
 - An engine plug-in that dies no longer takes the server with it.
 - Memory checks before loading count an adapter, each card of a tensor split, checkpoints kept in VRAM (`G9_GL_CKPT_VRAM`) and a host KV cache that a short context doesn't use.
-- An embedding request that doesn't fit beside the chat model gets an error. It used to end the server.
+- Embeddings beside a chat model: a text that doesn't fit gets an error. It could take the chat model's memory, and the next long chat ended the server.
 - Split models: a missing part no longer shifts the parts after it, a moved n-gram table opens (`G9_PLE`), and the tokenizer needs only the first file.
 - An adapter that changes only one of a layer's two gate matrices works.
 - `--cards` with `G9_RSPLIT` is refused at start. Inkling with `--kv tq4` reports the 8-bit cache it uses. `--dflash` without drafting isn't loaded.

@@ -149,6 +149,9 @@ to the model servers.
 `--ctx` on `ruby pull` / `ruby add` of these models is their `--embed-ctx` (the most tokens a text; default 8192,
 capped at the model's training context).
 
+In one server with a chat model (`g9-server MODEL --embed FILE`), texts up to 2,048 tokens always have room. A longer one gets an error
+when the chat model has the rest of the card; a smaller `--ctx` leaves more.
+
 The VRAM numbers are estimates from each quant's fit check (for the embedding and reranker models, from the file
 size: not measured yet). `g9-server` still runs its own fit check on every load,
 and a model that fails to load answers with the tail of its server log.

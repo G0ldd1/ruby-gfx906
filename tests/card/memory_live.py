@@ -106,14 +106,17 @@ class Test:
             most = int(FIT.search(s.text())[3])
         with self.server(name, Q4B, [*args, "--ctx", most], env) as s:
             before = s.chat(ASK, 48)
-            for n, chars in (("short", 200), ("long", 80000)):
+            for n, chars in (("short", 200), ("ordinary", 5000), ("long", 80000), ("long 2", 60000), ("long 3", 45000), ("long 4", 30000), ("long 5", 15000), ("long 6", 8000)):
                 try:
                     r = s.post("/v1/embeddings", {"model": "embed", "input": [TEXT[:chars]]}, 120)
                     d = "%d numbers" % len(r["data"][0]["embedding"])
                     self.say(True, "%s %s" % (name, n), d)
                 except RuntimeError as e:      # an HTTP error: the server lives
-                    self.say(n == "long", "%s %s" % (name, n), str(e)[:200])
+                    self.say(n.startswith("long"), "%s %s" % (name, n), str(e)[:200])
             self.say(card.said(s.chat(ASK, 48)) == card.said(before), name + " chat after it", "the same reply (--ctx %d)" % most)
+            free = (int(next(iter(card.cards().values())).joinpath("mem_info_vram_total").read_text()) - max(used()) * 1e9) / 1e9
+            r = s.chat(TEXT[:int(most * 2.3)] + "\n\n" + ASK, 32, timeout=600)      # the chat model's own memory for a long prompt is still there
+            self.say(True, name + " long chat after it", "%d tokens read, %.2f GB were free before" % (r["usage"]["prompt_tokens"], free))
             self.clean(s, name)
 
     def gates(self, name):
