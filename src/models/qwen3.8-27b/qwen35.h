@@ -440,7 +440,8 @@ private:
     // ---- two-card layer split. One object drives both cards: every scratch buffer in reg_ has a copy on each card and
     // swap_side() exchanges them (with the stream and the GEMM) at the split layer; weights and per-layer state live on the
     // card that runs the layer. The head card (home) is the current one between calls, so stream() and every device
-    // pointer the callers read are home's. The residual crosses through pinned host memory (no peer copies).
+    // pointer the callers read are home's. The residual crosses through pinned host memory (G9_SPLIT_P2P=1: one peer
+    // copy, off by default).
     int split_ = 0, dev_far_ = -1, dev_home_ = -1;
     bool far_ = false;                     // the far card's buffers are swapped in
     Weights wf_;                           // the far card's layers
@@ -452,6 +453,8 @@ private:
     int nr_far_ = 0;
     float * xfer_ = nullptr;               // pinned: the residual rows of a hop
     hipEvent_t ev_far_ = nullptr, ev_home_ = nullptr;
+    bool p2p_ = false;                     // G9_SPLIT_P2P: the hop as one peer copy (hop_src_ holds the far side's rows)
+    const void * hop_src_ = nullptr;
     int owner(int il) const { return split_ && il < split_ ? dev_far_ : dev_home_; }
     void swap_side();
     void go_far() { if (split_ && !far_) swap_side(); }

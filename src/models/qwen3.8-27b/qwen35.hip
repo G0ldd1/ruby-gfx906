@@ -3587,6 +3587,34 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         }
         G9_CK(hipEventCreateWithFlags(&ev_home_, hipEventDisableTiming));
         G9_CK(hipHostMalloc((void **) &xfer_, NB * HW * 4, hipHostMallocDefault));
+        // G9_SPLIT_P2P=1 (experimental): the hop as one hipMemcpyPeerAsync instead of a D2H + H2D through xfer_ (one
+        // pass over the link, no host stop; a token saves two small copies, a prefill chunk one). The tensor split
+        // keeps its all-reduce on host memory either way: peer copies segfaulted on a 16 GB BAR one-side box there,
+        // and the layer-split hop has never tried them -- a box with that BAR may crash at the probe below. The stock
+        // pair stays the fallback: peer access refused or the probe failed here, a failed copy at run time (hop_in
+        // takes the stock route from that hop on), or the switch at 0.
+        static const bool want_p2p = getenv("G9_SPLIT_P2P") && atoi(getenv("G9_SPLIT_P2P")) != 0;
+        if (want_p2p) {
+            int can_f = 0, can_h = 0;
+            if (hipDeviceCanAccessPeer(&can_f, dev_far_, dev_home_) != hipSuccess) { (void) hipGetLastError(); can_f = 0; }
+            if (hipDeviceCanAccessPeer(&can_h, dev_home_, dev_far_) != hipSuccess) { (void) hipGetLastError(); can_h = 0; }
+            if (can_f && can_h) {
+                hipError_t ef = hipSuccess, eh = hipSuccess;
+                { DevScope ds(dev_far_); ef = hipDeviceEnablePeerAccess(dev_home_, 0); }
+                { DevScope ds(dev_home_); eh = hipDeviceEnablePeerAccess(dev_far_, 0); }
+                if (ef != hipSuccess && ef != hipErrorPeerAccessAlreadyEnabled) { (void) hipGetLastError(); can_f = 0; }
+                if (eh != hipSuccess && eh != hipErrorPeerAccessAlreadyEnabled) { (void) hipGetLastError(); can_h = 0; }
+            }
+            p2p_ = can_f && can_h;
+            if (p2p_) {   // one 16-byte probe copy, synced: a pair that only errors learns it here, not at the first hop
+                hipError_t pe = hipErrorInvalidValue;
+                { DevScope ds(dev_far_); pe = hipMemcpyPeerAsync(reg_[0]->p, dev_home_, alt_[0].p, dev_far_, 16, alt_st_); }   // xres_[0]'s two copies
+                if (pe == hipSuccess) pe = hipStreamSynchronize(alt_st_);
+                if (pe != hipSuccess) { (void) hipGetLastError(); p2p_ = false; }
+            }
+            fprintf(stderr, "g9: split: hop %s (G9_SPLIT_P2P, can-access-peer %d->%d %d, %d->%d %d)\n",
+                    p2p_ ? "over a peer copy" : "through host memory", dev_far_, dev_home_, can_f, dev_home_, dev_far_, can_h);
+        }
         go_far();
         nr_far_ = build_commit_table(ssm_, conv_, alt_cl_, 0, split_);   // the far card's gsv_ / qkvs_ are swapped in
         go_home();
@@ -3682,12 +3710,29 @@ void Qwen35::set_img_pos(const void * host, size_t bytes) {
 }
 
 void Qwen35::hop_out(DevBuf & b, size_t bytes) {
+    if (p2p_) { hop_src_ = b.p; G9_CK(hipEventRecord(ev_far_, st_)); return; }   // the copy runs in hop_in, on the reading card's stream (its order guards the write after the reads)
     G9_CK(hipStreamWaitEvent(st_, ev_home_, 0));   // the last hop's upload has read xfer_
     G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
     G9_CK(hipEventRecord(ev_far_, st_));
 }
 
 void Qwen35::hop_in(DevBuf & b, size_t bytes) {
+    if (p2p_) {
+        G9_CK(hipStreamWaitEvent(st_, ev_far_, 0));
+        const hipError_t e = hipMemcpyPeerAsync(b.p, dev_home_, hop_src_, dev_far_, bytes, st_);
+        if (e == hipSuccess) { G9_CK(hipEventRecord(ev_home_, st_)); return; }
+        // a copy that stopped working mid-run: the stock pair from this hop on. alt_st_ is the far card's stream here
+        // (swap_side traded the names) and its card's context for the copy out
+        (void) hipGetLastError();
+        p2p_ = false;
+        fprintf(stderr, "g9: split: peer copy failed (%s), hops through host memory again\n", hipGetErrorString(e));
+        { DevScope ds(dev_far_); G9_CK(hipMemcpyAsync(xfer_, hop_src_, bytes, hipMemcpyDeviceToHost, alt_st_)); }
+        G9_CK(hipEventRecord(ev_far_, alt_st_));
+        G9_CK(hipStreamWaitEvent(st_, ev_far_, 0));
+        G9_CK(hipMemcpyAsync(b.p, xfer_, bytes, hipMemcpyHostToDevice, st_));
+        G9_CK(hipEventRecord(ev_home_, st_));
+        return;
+    }
     G9_CK(hipStreamWaitEvent(st_, ev_far_, 0));
     G9_CK(hipMemcpyAsync(b.p, xfer_, bytes, hipMemcpyHostToDevice, st_));
     G9_CK(hipEventRecord(ev_home_, st_));
