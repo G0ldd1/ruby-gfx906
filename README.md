@@ -37,7 +37,7 @@ Inkling GGUF files with its own GPU kernels, and ships as a Docker image that sp
 UD-Q4_K_XL, one chat on an MI50 32 GB. Ruby 2.2.2 ran at 150 W with its [MTP head](docs/mtp-head.md). llama.cpp ran without one, at 190 W and with other prompts, on 9 December.
 [Settings and all six tasks](bench/2.2.2.md)
 
-**New in 2.2.3:** works with Codex and Gemini apps, nine `ruby` commands for setup, LoRA adapters, and several Muse Glimmer chats at once. [What changed](CHANGELOG.md#223)
+**New in 2.2.4:** a [web dashboard](docs/console.md), switching between models, `ruby update`, and a Docker image of about 2 GB. [What changed](CHANGELOG.md#224)
 
 ## Models
 

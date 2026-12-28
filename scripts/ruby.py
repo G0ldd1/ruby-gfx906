@@ -1067,7 +1067,7 @@ def main(argv=None):
     except (AttributeError, ValueError):
         pass
     ap = argparse.ArgumentParser(prog="ruby", description="Ruby: models (pull, list, add, remove, serve) and tools")
-    ap.add_argument("--version", action="version", version="Ruby " + os.environ.get("RUBY_VERSION", "2.2.4-dev"))
+    ap.add_argument("--version", action="version", version="Ruby " + os.environ.get("RUBY_VERSION", "2.2.4"))
     sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
 
     def common(p):
