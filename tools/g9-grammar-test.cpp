@@ -106,6 +106,28 @@ int main(int argc, char ** argv) {
         d.set_tool_grammar(tx, jp);
         CHECK(!d.allowed(think) && walk(d, "{\"n\": 7}"), "response_format, thinking off: JSON right away, no <think>");
     }
+    {   // a minimum over llama.cpp's 2000 repeats: the grammar loads and holds the model to it (2.2.3: an unconstrained reply)
+        auto takes = [&](const char * schema, const std::string & text) {
+            common_chat_params jp;
+            jp.grammar = json_schema_to_grammar(common_json::parse(schema));
+            jp.grammar_lazy = false;
+            jp.generation_prompt = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+            Sampler q(sp, tx.n_vocab());
+            if (!q.set_tool_grammar(tx, jp)) return -1;
+            for (int32_t k : ids(text)) { if (!q.allowed(k)) return 0; q.accept(k); }
+            return 1;
+        };
+        const char * lo = R"({"type":"object","properties":{"t":{"type":"string","minLength":3000}},"required":["t"]})";
+        const char * both = R"({"type":"object","properties":{"t":{"type":"string","minLength":2500,"maxLength":2600}},"required":["t"]})";
+        const char * list = R"({"type":"object","properties":{"t":{"type":"array","items":{"type":"integer"},"minItems":2100}},"required":["t"]})";
+        auto str = [](int n) { return "{\"t\": \"" + std::string((size_t) n, 'a') + "\"}"; };
+        auto arr = [](int n) { std::string s = "{\"t\": [1"; for (int i = 1; i < n; ++i) s += ", 1"; return s + "]}"; };
+        CHECK(takes(lo, str(3000)) == 1 && takes(lo, str(3100)) == 1, "minLength 3000: long enough strings pass");
+        CHECK(takes(lo, str(2999)) == 0, "minLength 3000: one character short is refused");
+        CHECK(takes(both, str(2500)) == 1 && takes(both, str(2600)) == 1, "minLength 2500, maxLength 2600: both ends pass");
+        CHECK(takes(both, str(2499)) == 0 && takes(both, str(2601)) == 0, "minLength 2500, maxLength 2600: outside is refused");
+        CHECK(takes(list, arr(2100)) == 1 && takes(list, arr(2099)) == 0, "minItems 2100: held to");
+    }
     {   // tool_choice required: the tool-call grammar (tool_choice auto) not lazy, free while thinking, then a call at once
         common_chat_params rq = cp;
         rq.grammar_lazy = false;

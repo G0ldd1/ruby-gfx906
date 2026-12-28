@@ -645,7 +645,7 @@ public:
                     } else if (adapt && !S.worth.draft()) ++n_skip;
                     else {
                         const auto ta = clk::now();
-                        nd = std::min(room, dft_->draft(S.dctx, pend, m.n_past(), d, conf));
+                        nd = std::min(room, dft_->draft(S.dctx, pend, m.n_past(), d, conf, room));
                         draft_ms = std::chrono::duration<double, std::milli>(clk::now() - ta).count();
                         dfl_ms += draft_ms;
                         for (int k = 0; k < nd; ++k) if (d[k] < 0) { nd = k; break; }
@@ -973,7 +973,7 @@ private:
                         } else ++D.n_skip;
                     } else {
                         const auto ta = clk::now();
-                        nd = std::min(room, dft_->draft(S.dctx, D.pend, p.np, d, p.conf));
+                        nd = std::min(room, dft_->draft(S.dctx, D.pend, p.np, d, p.conf, room));
                         p.draft_ms = std::chrono::duration<double, std::milli>(clk::now() - ta).count();
                         D.dfl_ms += p.draft_ms;
                         draft_ms_ += (p.draft_ms - draft_ms_) * (draft_ms_ > 0 ? 0.1 : 1.0);

@@ -313,6 +313,7 @@ public:
     // wait for the stream, walk the lattice: up to n_max tokens into out (conf: the selector's probability of each)
     int draft_finish(int32_t * out, float * conf = nullptr, int n_max = -1, float p_min = -1.0f);
     int draft(DFlash2Ctx & ctx, int32_t id_last, int pos, int32_t * out, float * conf = nullptr, int n_draft = -1) {
+        if (n_draft > 0) n_draft = std::min(n_draft, opt_.n_max);   // never past the limit the drafter was made with
         draft_queue(ctx, id_last, pos, n_draft);
         return draft_finish(out, conf, n_draft);
     }

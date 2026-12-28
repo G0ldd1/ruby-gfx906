@@ -33,9 +33,9 @@ int main(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--kv") && i + 1 < argc) {
             const char * v = argv[++i];
             if (!strcmp(v, "q8_0")) kv_type = 1;
+            else if (!strcmp(v, "f16-q8_0")) kv_type = 3;   // Muse Glimmer
             else if (!strcmp(v, "tq4")) kv_type = 2;
             else if (!strcmp(v, "f16")) kv_type = 0;
-            else if (!strcmp(v, "f16-q8_0")) kv_type = 3;   // Muse Glimmer
             else { fprintf(stderr, "g9-kld: unknown --kv %s\n", v); return 1; }
         }
     }
