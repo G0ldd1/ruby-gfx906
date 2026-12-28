@@ -1306,7 +1306,7 @@ size_t NemoChonk::Impl::batch_bytes(const NemoChonkConfig & cfg, int context, bo
     return bytes;
 }
 
-FitPlan NemoChonk::fit(const GGUFFile & file, const NemoChonkConfig & cfg, const std::string & draft) {
+FitPlan NemoChonk::fit(const GGUFFile & file, const NemoChonkConfig & cfg, const std::string & draft, bool card) {
     const auto trunk = fit_nemochonk(file, cfg);
     FitPlan p;
     p.weights = trunk.weights;
@@ -1325,8 +1325,7 @@ FitPlan NemoChonk::fit(const GGUFFile & file, const NemoChonkConfig & cfg, const
         p.fixed += head.state + head.scratch + trunk.state + 2 * sizeof(float) * (10*n + cfg.streams*cfg.width + cfg.vocab +
                    top*(cfg.max_ff() + cfg.latent + 2)) + 2*top*q8_bytes((n+31)/32*32);
     }
-    p.free = device_free_bytes();
-    p.total = device_total_bytes();
+    if (card) { p.free = device_free_bytes(); p.total = device_total_bytes(); }
     return p;
 }
 

@@ -37,7 +37,7 @@ class Cascade {
     int n_past() const { return (int)history.size(); }
     std::vector<StateRegion> state_regions() const { return {{state.p, state.n}}; }
     hipStream_t stream() const;
-    static FitPlan fit(const GGUFFile &, const ModelConfig &);   // what the constructor allocates, and the card's free memory
+    static FitPlan fit(const GGUFFile &, const ModelConfig &, bool card = true);   // what the constructor allocates, and the card's free memory
     int n_vocab() const { return 131072; }
 };
 } // namespace g9

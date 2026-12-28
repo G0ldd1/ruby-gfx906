@@ -1,6 +1,7 @@
 """The engine's VRAM fit check in Python, from a GGUF's header alone: no GPU, no engine binary, no estimate from file size.
 
 A line-by-line port of src/core/fit.cpp (fit_qwen_est, fit_ink, fit_flint, fit_glimmer_est, the layer split of fit_qwen_ctx),
+Cascade::fit and NemoChonk::fit (src/models),
 with the layouts of src/core/repack.cpp and pick_layout (src/kernels/mv.hip), at the engine's default settings. When one of
 those changes, this must change with it: tests/kit_parity.py compares the two on real files.
 """
@@ -20,7 +21,7 @@ ROW = {"Q4_K", "Q5_K", "IQ4_XS", "Q6_K", "IQ4_NL", "Q3_K", "IQ3_S", "Q1_0", "Q2_
 PREFILL = {"F32", "F16", "BF16", "Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "IQ4_NL", "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K",
            "Q6_K", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M"}
 FAMILY = {"qwen35": "qwen", "qwen35moe": "qwen", "qwen4exp": "qwen", "inkling2": "inkling", "inkling2_loop": "inkling",
-          "flint": "flint", "muse-glimmer": "glimmer"}
+          "flint": "flint", "muse-glimmer": "glimmer", "nemotron_h_moe": "cascade", "nemochonk": "chonk"}
 PLE = "per_layer_token_embd.weight"
 
 
@@ -122,7 +123,7 @@ def config(m):
     c.family, c.n_ctx_train = fam, m.dim(".context_length")
     c.E = m.dim(".embedding_length")
     m.tensor("token_embd.weight")
-    {"qwen": _qwen, "inkling": _inkling, "flint": _flint, "glimmer": _glimmer}[fam](m, c)
+    {"qwen": _qwen, "inkling": _inkling, "flint": _flint, "glimmer": _glimmer, "cascade": _cascade, "chonk": _chonk}[fam](m, c)
     return c
 
 
@@ -221,6 +222,33 @@ def _glimmer(m, c):
     c.has_mtp, c.slots_max, c.kv_q8, c.can_split = False, 1, False, False
 
 
+def _cascade(m, c):
+    """Nemotron-Labs-Cascade-3-30B-A3B, the one shape of nemotron_h_moe Ruby runs (Cascade::validate)."""
+    want = {".block_count": 52, ".embedding_length": 2688, ".vocab_size": 131072, ".attention.head_count": 32, ".attention.key_length": 128,
+            ".expert_count": 128, ".expert_used_count": 6, ".expert_feed_forward_length": 1856, ".ssm.state_size": 128, ".ssm.inner_size": 4096}
+    for k, v in want.items():
+        got = m.get(k, v)
+        if (max(got) if isinstance(got, list) and got else got) != v:
+            raise Unsupported("a nemotron_h_moe model other than Cascade-3 30B (%s is not %d)" % (k[1:], v))
+    c.n_layer, c.n_vocab = 52, 131072
+    c.has_mtp, c.slots_max, c.kv_q8, c.can_split = False, 1, False, False
+
+
+def _chonk(m, c):
+    """load_nemochonk_config. The last block of a head's file is the draft's own."""
+    total = m.dim(".block_count", most=256)
+    c.nextn = m.dim(".nextn_predict_layers", 0, 1)
+    c.n_layer, c.n_vocab = total - c.nextn, m.dim(".vocab_size")
+    c.draft_only = bool(c.nextn) and "blk.0.attn_norm.weight" not in m.by_name
+    c.H, c.D = m.dim(".attention.head_count", most=64), m.dim(".attention.key_length", most=256)
+    c.IH, c.ID, c.IT = m.dim(".attention.indexer.head_count", most=8), m.dim(".attention.indexer.key_length", most=256), m.dim(".attention.indexer.top_k", most=4096)
+    c.G, c.n_expert, c.n_expert_used = m.dim(".ssm.group_count", most=64), m.dim(".expert_count", most=1024), m.dim(".expert_used_count", most=32)
+    c.latent = m.dim(".moe_latent_size", most=4096)
+    c.kv_heads = m.array(".attention.head_count_kv", total)
+    c.ff = max(m.array(".feed_forward_length", total) + m.array(".expert_feed_forward_length", total))
+    c.has_mtp, c.slots_max, c.kv_q8, c.can_split = bool(c.nextn) and not c.draft_only, 1, False, False
+
+
 # -------------------------------------------------------------------------------------------------------------------- plans
 
 class Plan:
@@ -253,7 +281,9 @@ def plan(m, c, kv="f16", slots=1, mtp=True, head=None, kv_host=False):
         return qwen_part(m, c, kv, max(1, 4 // slots), mtp and (c.has_mtp or head is not None), head, 0, c.n_layer, True, slots, kv_host)
     if c.family == "inkling":
         return _ink_plan(m, c, q8, max(1, 4 // slots) if slots > 1 else 4)
-    return _flint_plan(m, c) if c.family == "flint" else _glimmer_plan(m, c)
+    if c.family == "chonk":
+        return _chonk_plan(m, c, head if mtp else None)
+    return {"flint": _flint_plan, "glimmer": _glimmer_plan, "cascade": _cascade_plan}[c.family](m, c)
 
 
 def qwen_part(m, c, q8, ckpt, mtp, head, lo, hi, home, slots=1, kv_host=False):
@@ -359,6 +389,57 @@ def _flint_plan(m, c):
     return p
 
 
+def _cascade_plan(m, c):
+    p = Plan()
+    p.weights = sum(_pad(t.nbytes) if gguf.TYPES[t.type][0] == "F32" or t.name == "token_embd.weight" else mat_bytes(t) for t in m.tensors)
+    p.per_token, p.per_slot = 6 * 512 * 2, 23 * (4096 * 128 + 6144 * 3) * 4
+    p.fixed = 56 * MB + SPARE
+    return p
+
+
+def _chonk_part(m, c):
+    """fit_nemochonk: (weights, state, scratch, cache a token)."""
+    w = 0
+    for t in m.tensors:
+        if t.name == "token_embd.weight":
+            continue   # read from system memory
+        mat = t.name == "output.weight" or t.name.endswith(".weight") and any(s in t.name for s in (
+            ".attn_q.", ".attn_k.", ".attn_v.", ".attn_gate.", ".attn_output.", ".attn_q_b.", "indexer.proj.", "eh_proj", "ssm_alpha", "ssm_beta", "ffn_up", "ffn_down",
+            "ffn_gate_inp", "ffn_latent"))
+        n_mat = t.ne[2] * t.ne[3]
+        name = gguf.TYPES[t.type][0]   # Q8_0 has no row kernel here, not even for the few rows of ssm_alpha
+        b = (_v4_bytes if name == "Q8_0" else layout_bytes)(name, t.ne[0], t.ne[1], n_mat) if mat else t.ne[0] * t.ne[1] * n_mat * 4
+        w += (b + 255) // 256 * 256
+    n_att = 1 if c.draft_only else sum(1 for x in c.kv_heads[:c.n_layer] if x == 1) + c.nextn
+    gdp = 0 if c.draft_only else c.n_layer - sum(1 for x in c.kv_heads[:c.n_layer] if x == 1)
+    conv, n, top = c.G * (4 * 128 + 3 * 64), _chonk_width(c), c.n_expert_used
+    scratch = 4 * (8 * n + 3 * c.E + c.n_vocab + top * (c.ff + c.latent + 2) + c.IT) + top * 36 * ((n + 31) // 32) + \
+        4 * c.H * ((c.IT + 31) // 32) * (c.D + 2)
+    return w, gdp * (c.G * 128 * 64 + 3 * conv) * 4, scratch, n_att * (2 * c.D + c.ID) * 2 + 4
+
+
+def _chonk_width(c):
+    return max(c.E, c.latent, c.n_expert, c.ff, 2 * c.D + c.ID, c.H * c.D, c.G * (4 * 128 + 3 * 64), c.IH * c.ID)
+
+
+def _chonk_plan(m, c, head):
+    """NemoChonk::fit: the trunk, the batched prompt pass (Impl::batch_bytes) and, with a head, its buffers and the pair pass."""
+    p, B, n, top = Plan(), 64, _chonk_width(c), c.n_expert_used
+    q8 = lambda v: (v + 31) // 32 * 36
+    p.weights, p.per_slot, scratch, cache = _chonk_part(m, c)
+    p.per_token = cache + B * 4
+    rows, d = B * top, head is not None
+    floats = ((B + 1) * c.E if d else 0) + B * (10 * n + 3 * c.E + top + c.H * ((c.IT + 31) // 32) * (c.D + 2)) + rows * (2 * c.latent + c.ff)
+    ints = 3 * rows + 3 * c.n_expert + 1 + 4 * rows + B * c.IT
+    p.fixed = scratch + (floats + ints) * 4 + rows * q8((max(c.latent, c.ff) + 31) // 32 * 32) + 2 * SPARE
+    if d:
+        hw, hs, hx, hc = _chonk_part(head, config(head))
+        p.weights += hw
+        p.per_token += hc
+        p.fixed += hs + hx + p.per_slot + 8 * (10 * n + 3 * c.E + c.n_vocab + top * (c.ff + c.latent + 2)) + 2 * top * q8((n + 31) // 32 * 32)
+    return p
+
+
 def _glimmer_plan(m, c):
     p = Plan()
     tied = "output.weight" not in m.by_name
@@ -452,7 +533,7 @@ def row_plan(m, c, kv, slots, mtp, head):
 
 def find_head(m, c):
     """the separate MTP head g9-server would load from the model's folder: (Model or None, note)."""
-    if c.family != "qwen":
+    if c.family not in ("qwen", "chonk"):
         return None, ""
     d, ok, notes = os.path.dirname(os.path.abspath(m.path)), [], []
     try:
@@ -489,6 +570,9 @@ def head_mismatch(h, m, c):
     pre = "blk.%d." % c.n_layer
     if pre + "nextn.eh_proj.weight" not in h.by_name:
         return "no %snextn.eh_proj.weight" % pre
+    if c.family == "chonk":
+        hc = config(h)
+        return "" if hc.draft_only and (hc.n_layer, hc.n_vocab) == (c.n_layer, c.n_vocab) else "it is not a head for this model's shape"
     la = max([i for i in range(c.n_layer) if not c.recr[i]] or [-1])
     for t in h.tensors:
         if t.name.startswith(pre):
@@ -554,7 +638,7 @@ def kind(m):
         return "projector", "a vision projector: give it to a chat model with --mmproj (Docker: MMPROJ)"
     if m.arch == "dflash":
         return "drafter", "a DFlash drafter: give it to its model with --dflash"
-    if m.arch in ("qwen35", "qwen35moe", "qwen4exp") and "blk.0.attn_norm.weight" not in m.by_name and \
+    if m.arch in ("qwen35", "qwen35moe", "qwen4exp", "nemochonk") and "blk.0.attn_norm.weight" not in m.by_name and \
             not any(t.name.startswith("blk.0.") for t in m.tensors) and any(".nextn." in t.name for t in m.tensors):
         return "mtp-head", "a separate MTP head: put it next to its model (g9-server loads mtp-*.gguf from there)"
     if m.arch in FAMILY:

@@ -539,7 +539,7 @@ void Cascade::reset() {
     G9_CK(hipMemsetAsync(state.p, 0, state.n, engine->stream));
 }
 hipStream_t Cascade::stream() const { return engine->stream; }
-FitPlan Cascade::fit(const GGUFFile &f, const ModelConfig &mc) {
+FitPlan Cascade::fit(const GGUFFile &f, const ModelConfig &mc, bool card) {
     std::vector<const TensorInfo *> tensors;
     FitPlan p;
     p.weights = validate(f, mc, tensors);
@@ -547,8 +547,10 @@ FitPlan Cascade::fit(const GGUFFile &f, const ModelConfig &mc) {
     p.per_token = plan.kv_per_token;
     p.per_slot = plan.state_per_slot;
     p.fixed = plan.scratch + (size_t(512) << 20);   // the planner's reserve
-    p.free = device_free_bytes();
-    p.total = device_total_bytes();
+    if (card) {
+        p.free = device_free_bytes();
+        p.total = device_total_bytes();
+    }
     return p;
 }
 void Cascade::read(const int32_t *tokens, int n, bool logits) {

@@ -22,6 +22,7 @@
 #include "qwen35.h"
 #include "inkling.h"
 #include "glimmer.h"
+#include "nemochonk.h"
 #include "fit.h"
 #include "mtp_head.h"
 #include <cstdio>
@@ -108,6 +109,12 @@ static void fit_report(const char * path, const GGUFFile & f, const QwenConfig &
 
 // Glimmer: one card, then each rank of the tensor split (G9_TSPLIT=a,b), f16 KV, the default prefill chunk, no taps and 5
 // (DFlash2's target_layers)
+// one line in fit_report's form: a model with one f16 sequence (Cascade-3, NemoChonk)
+static void fit_line(FitPlan p, const char * mtp, int trained, double gb_free) {
+    p.free = size_t(gb_free * 1e9);
+    printf("    f16  KV, MTP %s: weights %.2f GB + buffers %.2f GB + KV %.1f KiB a token: most that fits --ctx %d\n", mtp, p.weights / 1e9,
+           (p.fixed + p.per_slot) / 1e9, p.per_token / 1024.0, std::min(p.max_ctx(1), trained));
+}
 static void fit_report_glimmer(const GGUFFile & f, const GlimmerConfig & c, double gb_free) {
     const size_t fr = (size_t) (gb_free * 1e9);
     const int chunk = GlimmerOptions().prefill_chunk;
@@ -189,18 +196,14 @@ int main(int argc, char ** argv) {
         printf("  matrices without a decode or prefill kernel: %.3f GB%s\n", gap / 1e9, gap ? " (Qwen: the load stops, G9_LOAD_CHECK; else the first prompt fails)" : "");
         if (fit) {
             if (Cascade::matches(mc)) {
-                std::vector<const TensorInfo *> tensors;
-                auto bytes = Cascade::validate(f, mc, tensors);
-                auto plan = plan_memory(mc, bytes, size_t(fit_gb * 1e9), 0, 1, KvType::F16, 0);
-                printf("  %s\n", plan.summary().c_str());
+                fit_line(Cascade::fit(f, mc, false), "off", mc.qwen.n_ctx_train, fit_gb);
             } else if (qwen || mc.arch == Arch::NEMOTRON) fit_report(argv[1], f, mc.qwen, fit_gb);
             else if (mc.arch == Arch::GLIMMER) fit_report_glimmer(f, mc.glim, fit_gb);
         }
         if (fit && mc.arch == Arch::NEMOCHONK) {
-            const auto p = fit_nemochonk(f, mc.nemo);
-            printf("  fit: weights %zu B, recurrent state %zu B, scratch %zu B, cache and scores %zu B/token, reserve %zu B, max ctx %d\n",
-                   p.weights, p.state, p.scratch, p.cache_per_token, p.reserve,
-                   p.max_ctx(size_t(fit_gb * 1e9), mc.nemo.max_ctx));
+            const std::string head = NemoChonk::find_draft(argv[1], mc.nemo, "");
+            fit_line(NemoChonk::fit(f, mc.nemo, "", false), "off", mc.nemo.max_ctx, fit_gb);
+            if (!head.empty()) fit_line(NemoChonk::fit(f, mc.nemo, head, false), "on ", mc.nemo.max_ctx, fit_gb);
         }
     } catch (std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
