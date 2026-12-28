@@ -116,24 +116,16 @@ document.addEventListener('pointermove',e=>{
  if(svg){const box=svg.getBoundingClientRect();pointer={name:svg.dataset.trace,x:600*(e.clientX-box.left)/box.width}}else pointer=null;
  if(before||pointer)readout();
 });
-// The chip with its four HBM2 stacks. Total VRAM in use fills them one after the other: the driver has no reading for each stack.
-function die(share,busy){
- const stack=(x,y,i)=>{
-  const h=44*Math.min(1,Math.max(0,4*share-i));
-  return '<rect class="stack" x="'+x+'" y="'+y+'" width="28" height="44" rx="3"/>'+(h>.4?'<rect class="fill" x="'+x+'" y="'+(y+44-h).toFixed(1)+'" width="28" height="'+h.toFixed(1)+'" rx="3"/>':'');
- };
- return '<svg class="die" viewBox="0 0 148 112" aria-hidden="true"><rect class="board" width="148" height="112" rx="8"/>'+
-  stack(8,9,0)+stack(8,59,1)+stack(112,9,2)+stack(112,59,3)+'<rect class="core" x="42" y="22" width="64" height="68" rx="4"/>'+
-  '<text x="74" y="58">'+fmt(busy)+(busy==null?'':'%')+'</text><text class="sub" x="74" y="72">busy</text></svg>';
-}
 function hardware(){
  return '<div class="cards">'+(data.cards.map(c=>{
   const s=c.sensor||{},measured=s.vram_used!=null&&s.vram_total>0;
   const used=measured?s.vram_used/2**30:c.reserved_gb*1e9/2**30;
   const cap=(measured?s.vram_total:c.capacity_bytes)/2**30;
-  return '<section class="panel gpu">'+die(cap>0?used/cap:0,s.busy_percent)+'<div><h3>GPU '+fmt(c.index)+'</h3><small>'+esc(c.label)+'</small>'+
-   '<dl><dt>'+(measured?'Memory used':'Memory reserved (estimate)')+'</dt><dd>'+fmt(used,1)+' of '+fmt(cap,1)+' GiB</dd>'+
-   '<dt>Temperature</dt><dd>'+fmt(s.edge_c)+' °C</dd></dl></div></section>';
+  return '<section class="panel gpu"><div class="row"><h2>GPU '+fmt(c.index)+'</h2><small>'+esc(c.label)+'</small></div>'+
+   '<svg class="bar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="'+(cap>0?Math.min(100,100*used/cap):0).toFixed(1)+'" height="6"/></svg>'+
+   '<dl><div><dt>'+(measured?'Memory used':'Memory reserved (estimate)')+'</dt><dd>'+fmt(used,1)+' of '+fmt(cap,1)+' GiB</dd></div>'+
+   '<div><dt>Busy</dt><dd>'+fmt(s.busy_percent)+(s.busy_percent==null?'':'%')+'</dd></div>'+
+   '<div><dt>Temperature</dt><dd>'+fmt(s.edge_c)+(s.edge_c==null?'':' °C')+'</dd></div></dl></section>';
  }).join('')||empty('No hardware data.'))+'</div>';
 }
 function speed(m){
