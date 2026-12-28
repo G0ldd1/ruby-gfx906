@@ -22,6 +22,9 @@ find_package(OpenMP REQUIRED)
 add_executable(g9-testbed fake_server.cpp
     ${R}/src/core/gguf_file.cpp ${R}/src/core/adapter.cpp ${R}/src/core/adapter_stack.cpp ${R}/src/core/config.cpp ${R}/src/core/fit.cpp ${R}/src/core/mtp_head.cpp ${R}/src/core/planner.cpp ${R}/src/core/repack.cpp
     ${R}/src/text/text.cpp ${R}/src/text/vision.cpp ${R}/src/text/video.cpp ${R}/src/text/glimmer_chat.cpp ${R}/src/text/glimmer_vision.cpp)
+add_executable(g9-grammar-test EXCLUDE_FROM_ALL ${R}/tools/g9-grammar-test.cpp ${R}/src/text/text.cpp)
+target_link_libraries(g9-grammar-test PRIVATE llama-common)
+target_include_directories(g9-grammar-test PRIVATE ${R}/src/text ${R}/tools)
 target_include_directories(g9-testbed PRIVATE shim ${R}/tools ${R}/src/core ${R}/src/kernels ${R}/src/models/qwen3.8-27b
     ${R}/src/models/qwen4-35b-a3b ${R}/src/models/inkling-2-mini ${R}/src/models/flint ${R}/src/models/qwen3-embed
     ${R}/src/models/muse-glimmer ${R}/src/models/clef ${R}/src/text ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common ${LCPP}/tools/mtmd

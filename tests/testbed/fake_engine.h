@@ -13,6 +13,7 @@
 //     hold_prefill true: stop before the first token until released;  hold_after N: stop after N tokens until released
 //     fail         error text: the engine throws it, before the first token or after fail_after tokens
 //     tools        true: only for a request with a grammar (tools or a schema), so that a client's title request does not take it
+//     callback_only true: like the engines without slots, notice a client that left only by what on_text answers
 //     finish       "stop" (default), "length" or "cancelled": how the reply ends when its text is used up
 //   POST /release  {id}: let a held script go on
 //   GET  /log      every request: slot, prompt, sampling, reply so far, how it ended, what the grammar thought of it
@@ -31,7 +32,7 @@ namespace testbed {
 
 struct Script {
     int id = 0, times = 1, delay_ms = 0, prefill_ms = 0, hold_after = -1, fail_after = 0;
-    bool hold_prefill = false, released = false, tools = false;
+    bool hold_prefill = false, released = false, tools = false, callback_only = false;
     std::string match, text, think, fail, finish = "stop";
 };
 struct Record {
@@ -86,7 +87,7 @@ public:
 
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
         if (T.empty()) throw std::runtime_error("empty prompt");
-        if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
+        if (room_left(n_ctx_, T.size()) < 1) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
         std::string prompt;
         for (int32_t t : T) prompt += t >= 0 ? tx->piece(t, true) : std::string("<image row>");
         Record * rec;
@@ -98,11 +99,11 @@ public:
             rec->temp = r.sp.temp; rec->top_p = r.sp.top_p; rec->top_k = r.sp.top_k; rec->seed = r.sp.seed; rec->stop = r.stop;
             rec->grammar = (bool) r.grammar; rec->grammar_lazy = r.grammar && r.grammar->grammar_lazy;
         }
-        const auto gone = [&] { return r.gone && r.gone->load(); };
+        Script sc;
+        const auto gone = [&] { return !sc.callback_only && r.gone && r.gone->load(); };
         GenOut out;
         out.n_prompt = (int) T.size();
         int s = -1;
-        Script sc;
         const auto t0 = clk::now();
         {   // a slot, first come first served; a client that leaves the queue is dropped from it
             std::unique_lock<std::mutex> lk(g_mu);
@@ -173,7 +174,7 @@ public:
         }
         size_t maxstop = 0;
         for (auto & x : r.stop) maxstop = std::max(maxstop, x.size());
-        const int limit = std::min(r.max_tokens, n_ctx_ - (int) T.size() - 1);
+        const int limit = std::min(r.max_tokens, room_left(n_ctx_, T.size()));
         for (int32_t t : tx->tokenize(say, false, true)) {
             if (!nap(sc.delay_ms)) return stop_now("cancelled", "cancelled");
             if (sc.hold_after >= 0 && out.n_gen == sc.hold_after) { if (!hold("held")) return stop_now("cancelled", "cancelled"); state("writing"); }
@@ -192,7 +193,7 @@ public:
             { std::lock_guard<std::mutex> lk(g_mu); rec->n_gen = out.n_gen; rec->text = out.text; }
             if (trim_new_stop(out.text, before, r.stop, out.stop_word)) return stop_now("done", "stop");
             const bool last = out.n_gen >= limit;
-            const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
+            const size_t safe = r.whole ? 0 : utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
             if (!on_text(out.text.substr(0, safe), false)) return stop_now("cancelled", "cancelled");
             if (last) return stop_now("done", "length");
         }
@@ -263,13 +264,13 @@ static void control(int port) {
     });
     c.Post("/script", [js](const httplib::Request & rq, httplib::Response & res) {
         const json b = json::parse(rq.body);
-        static const std::set<std::string> known = {"match", "text", "think", "times", "delay_ms", "prefill_ms", "hold_prefill", "hold_after", "fail", "fail_after", "finish", "tools"};
+        static const std::set<std::string> known = {"match", "text", "think", "times", "delay_ms", "prefill_ms", "hold_prefill", "hold_after", "fail", "fail_after", "finish", "tools", "callback_only"};
         for (auto & kv : b.items()) if (!known.count(kv.key())) throw std::runtime_error("unknown field " + kv.key());
         Script s;
         s.match = b.at("match").get<std::string>(); s.text = b.value("text", ""); s.think = b.value("think", "");
         s.times = b.value("times", 1); if (s.times == 0) s.times = -1;
         s.delay_ms = b.value("delay_ms", 0); s.prefill_ms = b.value("prefill_ms", 0);
-        s.hold_prefill = b.value("hold_prefill", false); s.tools = b.value("tools", false); s.hold_after = b.value("hold_after", -1);
+        s.hold_prefill = b.value("hold_prefill", false); s.tools = b.value("tools", false); s.callback_only = b.value("callback_only", false); s.hold_after = b.value("hold_after", -1);
         s.fail = b.value("fail", ""); s.fail_after = b.value("fail_after", 0); s.finish = b.value("finish", "stop");
         std::lock_guard<std::mutex> lk(g_mu);
         s.id = g_next++;

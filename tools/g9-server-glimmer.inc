@@ -305,7 +305,7 @@ public:
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
         const auto t_in = clk::now();
         if (T.empty()) throw std::runtime_error("empty prompt");
-        if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
+        if (room_left(n_ctx_, T.size()) < 1) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
         const int E = mc_.glim.n_embd;
         for (auto & im : r.imgs) {   // image rows at sequential positions, inside the prompt, never its last token
             if (!im.seq || im.ny != 1 || !im.embd) throw std::runtime_error("internal: Glimmer takes sequential image rows only");
@@ -410,7 +410,7 @@ public:
             out.img_rows += im.nx;
             out.img_rows_reused += std::max(0, std::min((int) L, im.at + im.nx) - im.at);
         }
-        const int max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
+        const int max_new = std::min(r.max_tokens, room_left(n_ctx_, N));
         LiveSlot & live = S.live;
         live.id_task.store(g_live_seq_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         live.n_prompt_tokens.store(N, std::memory_order_relaxed);
@@ -524,17 +524,13 @@ public:
             // on_text may wait for a slow client
             auto emit = [&](int32_t y) {
                 if (glimmer_end(y) || r.fim.stops(y)) { out.finish = "stop"; return false; }
+                const size_t before_piece = out.text.size();
                 out.text += tx->piece(y, !r.plain_completion);   // <|start|>, <|message|>, <|eom|> are the parser's delimiters
                 ++out.n_gen;
                 live.n_decoded.store(out.n_gen, std::memory_order_relaxed);
-                for (auto & s : r.stop) {
-                    if (s.empty()) continue;
-                    const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
-                    const size_t p = out.text.find(s, from);
-                    if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; out.finish = "stop"; return false; }
-                }
+                if (trim_new_stop(out.text, before_piece, r.stop, out.stop_word)) { out.finish = "stop"; return false; }
                 if (out.n_gen >= max_new) return false;
-                const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
+                const size_t safe = r.whole ? 0 : utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
                 if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; return false; }
                 return true;
             };

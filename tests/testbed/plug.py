@@ -467,6 +467,17 @@ def a_failed_step_ends_one_request():
 
 
 @check
+def a_dead_engine_does_not_take_the_server():
+    """a step and the reset after it both fail while other slots write: every request ends with an error, the server stays"""
+    with serve("saves,break=dead", "--mtp", "0", slots=3) as s:
+        b = lambda k: {"model": "m", "messages": [{"role": "user", "content": words(30, k)}], "max_tokens": 600, "temperature": 0}
+        with concurrent.futures.ThreadPoolExecutor(3) as ex: got = list(ex.map(lambda k: s.raw("POST", CHAT, b(k)), range(3)))
+        assert all(st >= 500 and b"card" in d for st, _, d in got), [(st, d[:200]) for st, _, d in got]
+        st, _, d = s.raw("POST", CHAT, b(4)); assert st >= 500 and b"restart the server" in d, (st, d)
+        assert s.p.poll() is None and s.raw("GET", "/v1/models")[0] == 200, "the server is gone"
+
+
+@check
 def sessions_stay_apart():
     t = words(700, 1)
     with serve("saves", "--mtp", "auto") as s:

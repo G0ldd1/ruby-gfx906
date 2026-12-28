@@ -54,5 +54,18 @@ with tempfile.TemporaryDirectory() as d:
                        ("enable_thinking as text", ("--chat-template-kwargs", '{"enable_thinking": "yes"}'))):
         try: server(*args).stop(); check(name + " stops the start", False, "it started")
         except SystemExit as e: check(name + " stops the start", "stopped at start" in str(e), str(e)[:300])
+GL = "/mnt/models/glimmer/Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
+if Path(GL).is_file():   # Glimmer has a renderer of its own: the server's settings hold there too
+    def prompts(args, *asks):
+        s = Server(model=GL, slots=2, args=args)
+        try: return [ask(s, **a) for a in asks]
+        finally: s.stop()
+    (_, plain), (_, off), (_, high), (st, _) = prompts((), {}, {"enable_thinking": False}, {"reasoning_effort": "high"}, {"chat_template_kwargs": [1]})
+    check("Glimmer: template settings not an object: 400", st == 400, st)
+    (_, a), (_, b) = prompts(("--chat-template-kwargs", '{"enable_thinking": false}'), {}, {"enable_thinking": True})
+    check("Glimmer: the server turns thinking off", len(a) == len(off) and len(a) != len(plain), a[-200:]); check("Glimmer: a request turns it on again", len(b) == len(plain), b[-200:])
+    (_, a), (_, b), (_, c) = prompts(("--chat-template-kwargs", '{"reasoning_effort": "high"}'), {}, {"enable_thinking": False}, {"reasoning_effort": "low"})
+    check("Glimmer: the server's effort", a.count("strength: 256") == 1 == high.count("strength: 256"), a[:300]); check("Glimmer: thinking off beats the server's effort", len(b) == len(off), b[-200:]); check("Glimmer: a request's effort wins", "strength: 8." in c, c[:300])
+else: print("SKIP  Glimmer's settings: no Glimmer file here")
 print("OK" if not bad else "FAILED: %d" % bad)
 sys.exit(bool(bad))

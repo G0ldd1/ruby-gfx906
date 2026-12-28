@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A full, stuck or stopping server, and chat options Ruby does not have (tools/g9-server-guard.h). CPU test server only."""
-import json, os, signal, sys, threading, time
+import json, os, signal, socket, sys, threading, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "testbed"))
 from harness import Server
@@ -201,7 +201,58 @@ def stop_now():
         check(s.p.wait(3) == 130, "a second signal ends it at once", s.p.returncode)
 
 
-jobs = {f.__name__: f for f in (options, full, crowd, stuck, stop, stop_cut, stop_now)}
+def left():
+    """a client that goes away from a request without a stream, on an engine that hears of it only through the callback"""
+    with Server(slots=1) as s:
+        for name in ("chat", "responses", "anthropic", "ollama", "completions", "gemini"):
+            s.engine.reset()
+            script(s, match="LEAVE", text="word " * 1500, delay_ms=10, callback_only=True)
+            path, b, _ = PATHS[name]
+            b = json.loads(json.dumps(b).replace('"hi"', '"LEAVE"'))
+            if name == "ollama":
+                b["stream"] = False
+            b.pop("max_tokens", None)
+            if name == "anthropic":
+                b["max_tokens"] = 4000
+            h = socket.create_connection(("127.0.0.1", s.port))
+            data = json.dumps(b).encode()
+            h.sendall(("POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nAuthorization: Bearer %s\r\nContent-Length: %d\r\n\r\n" % (path, s.key, len(data))).encode() + data)
+            ok = wait(lambda: [r for r in s.engine.log() if r["state"] == "writing" and r["n_gen"] > 5])
+            h.close()
+            check(ok and wait(lambda: s.engine.log()[-1]["state"] == "cancelled", 4), "left: %s stops writing" % name, s.engine.log()[-1:])
+
+
+HOSTED = {"chat": [], "responses": [{"type": "web_search"}], "anthropic": [{"type": "web_search_20250305", "name": "web_search"}]}
+
+
+def rules():
+    """a required call without a callable tool; a prompt that leaves no room; a template name; overlapping stops"""
+    with Server(slots=1, ctx=4096) as s:
+        for name, tools in HOSTED.items():
+            path, b, _ = PATHS[name]
+            for t in ([], tools):
+                choice = {"type": "any"} if name == "anthropic" else "required"
+                st, _, text = req(s, path, dict(b, tools=t, tool_choice=choice))
+                check(st == 400 and "no tool that can be called" in text, "required call, no tool: %s refuses" % name, (st, text[:300]))
+            st, _, text = req(s, path, dict(b, tools=tools, tool_choice={"type": "auto"} if name == "anthropic" else "auto"))
+            check(st == 200, "no call needed: %s answers" % name, (st, text[:300]))
+        got = {}
+        for k in range(4060, 4096):   # the prompt's length one token at a time, over the point where it is refused
+            st, _, text = req(s, "/v1/completions", {"model": "m", "prompt": " a" * k, "max_tokens": 5})
+            got[k] = (st, json.loads(text)["usage"]["completion_tokens"] if st == 200 else 0)
+        last = max((k for k in got if got[k][0] == 200), default=0)
+        check(last == 4096 - 9 and got[last][1] == 1 and all(got[k][0] == 400 for k in got if k > last), "the last prompt taken still gets a token, the next is refused", {k: got[k] for k in range(4084, 4092)})
+    for name in ("llama3", "chatglm4"):
+        try:
+            Server(slots=1, args=("--chat-template", name)).stop()
+            check(False, "template %s: refused at start" % name, "it started")
+        except SystemExit as e:
+            check("unknown chat template '%s'" % name in str(e), "template %s: refused at start" % name, str(e)[-300:])
+    with Server(slots=1, args=("--chat-template", "chatml")) as s:
+        check(req(s, "/v1/chat/completions", body())[0] == 200, "template chatml works")
+
+
+jobs = {f.__name__: f for f in (left, rules, options, full, crowd, stuck, stop, stop_cut, stop_now)}
 if sys.argv[1:] == ["--list"]:
     sys.exit(print(*jobs))
 for n in sys.argv[1:] or jobs:

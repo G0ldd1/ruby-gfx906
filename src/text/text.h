@@ -52,7 +52,7 @@ public:
     ~Text();
 
     // Resolve a chat template override from a file path (is_file=true), an existing file path,
-    // an inline Jinja template, or a llama.cpp built-in template name.
+    // an inline Jinja template, or "chatml".
     static std::string resolve_chat_template(const std::string & spec, bool is_file = false, std::string * label = nullptr);
     const std::string & chat_template_label() const { return tmpl_label_; }
 
@@ -132,6 +132,10 @@ public:
     bool constrained() const { return gmr_ && !in_think_; }
     bool allowed(int32_t tok) const;
     int topk_allowed(const float * logits, int k, int32_t * ids, float * vals);   // returns how many (<= k)
+    // After a refusal: the sampler's pick over every token the grammar allows; `refused` when it allows none. Without
+    // penalties and with a top_k of 64 or less the 64 largest are enough. G9_GRAMMAR_FULL=0: always those 64 (2.2.3, where a
+    // penalty or a wide sampler could lose the right token).
+    int32_t sample_allowed(const float * logits, int32_t refused);
     // The model wants `wanted`, which the grammar refuses, right after a "</parameter>" line, and it is not on its way
     // to another parameter or the end of the call: the value itself holds that line, and forcing the grammar would run
     // a silently cut-off call. Then the grammar is dropped for the rest of the reply (true), which comes out as text.
@@ -139,6 +143,7 @@ public:
 private:
     const Text * tx_ = nullptr;
     std::string tail_;   // the last bytes of the reply
+    bool xml_ = false, in_call_ = false;   // the grammar has XML tool calls (Qwen's); the reply is inside one
     llama_sampler * gmr_ = nullptr;
     bool in_think_ = false;
     bool think_first_ = false;   // a grammar that is not lazy: <think> is allowed until the first constrained token

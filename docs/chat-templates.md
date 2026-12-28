@@ -31,7 +31,7 @@ The server doesn't start if the file is missing or empty.
 | `g9-server` | Docker | What it takes |
 |---|---|---|
 | `--chat-template-file FILE` | `CHAT_TEMPLATE_FILE` | A Jinja file. In Docker: a name in `/models`, or a full path |
-| `--chat-template VALUE` | `CHAT_TEMPLATE` | The Jinja text itself, a path, or the name of a template built into llama.cpp, such as `chatml` |
+| `--chat-template VALUE` | `CHAT_TEMPLATE` | The Jinja text itself, a path, or `chatml`. Any other name is refused (2.2.3 sent the name to the model as the whole prompt) |
 | `--chat-template-kwargs JSON` | `CHAT_TEMPLATE_KWARGS` | Default values for the template's own options |
 
 In Docker, `CHAT_TEMPLATE_FILE` wins when both are set.

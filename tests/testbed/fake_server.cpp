@@ -25,6 +25,10 @@ V4Layout pick_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) { return 
 bool flint_is_mat(const TensorInfo & t) { return t.name.find("exps.weight") != std::string::npos || t.name.find("output.weight") != std::string::npos; }
 size_t device_free_bytes() { size_t f, t; hipMemGetInfo(&f, &t); return f; }
 size_t device_total_bytes() { size_t f, t; hipMemGetInfo(&f, &t); return t; }
+GlimmerKvMode parse_glimmer_kv(const std::string &) { return GlimmerKvMode::F16; }   // glimmer.hip's names, for a Glimmer file's start
+GlimmerKvMode glimmer_kv_of(int) { return GlimmerKvMode::F16; }
+GlimmerKvMode glimmer_kv_env(int) { return GlimmerKvMode::F16; }
+const char * glimmer_kv_name(GlimmerKvMode) { return "f16"; }
 bool kernels_match_device(int, std::string &) { return true; }   // fit.cpp asks before it plans: the stand-in card is one the build fits
 }
 

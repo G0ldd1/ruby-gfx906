@@ -5,7 +5,8 @@
 //     keep      goes back to the end of any pass by itself;  without it only saved states help (as recurrent models)
 //     batch     several slots a step;  plain: no top(), no drafts
 //     nofit, noload, vocab, api    turns the start down, throws in load(), loads with another vocabulary, is written for another version
-//     break=X   a fault for the checks to find: draft, commit, save, slot, top, back, throw (the 40th step)
+//     break=X   a fault for the checks to find: draft, commit, save, slot, top, back, throw (the 40th step), dead (every step
+//                from the 40th, and the way back to an empty slot)
 //     native-decline, native-late-decline, native-bad-token, native-overrun, native-throw,
 //     native-bad-result, native-bad-accepted: inject a fault once, then allow recovery
 //     native-overdraft: guess as many tokens a round as info() offers, whatever the request allows
@@ -66,6 +67,7 @@ public:
     void step(const g9plug::Run * r, int n, int) override {
         here();
         if (word("break=throw") && ++steps_ == 40) throw std::runtime_error("toy: the card fell over");
+        if (word("break=dead") && ++steps_ >= 40) throw std::runtime_error("toy: the card is gone");
         rows_.clear();
         if (n < 1 || n > i_.batch) throw std::runtime_error("toy: runs");
         for (Slot & x : S_) x.run = 0;
@@ -199,6 +201,7 @@ public:
     }
     void go_back(int s, int n) override {
         here();
+        if (word("break=dead") && steps_ >= 40) throw std::runtime_error("toy: the card does not answer");
         if (n != 0 && can_go_back(s, n) != n) throw std::runtime_error("toy: back to " + std::to_string(n));
         cut(S_.at(s), n);
     }

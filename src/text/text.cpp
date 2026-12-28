@@ -49,6 +49,9 @@ std::string Text::resolve_chat_template(const std::string & spec, bool is_file, 
                                 (spec.size() > 6 && spec.compare(spec.size() - 6, 6, ".jinja") == 0);
         if (looks_path)
             throw std::runtime_error("Text: chat template file not found: " + spec);
+        // a word that is neither: llama.cpp would take it as the template's text and send it to the model for every chat
+        if (spec != "chatml")
+            throw std::runtime_error("Text: unknown chat template '" + spec.substr(0, 64) + "': give a Jinja file, the template's own text, or chatml");
     }
     if (label) *label = (!looks_inline && spec.size() <= 64) ? spec : "inline";
     return spec;
@@ -431,6 +434,8 @@ bool Sampler::set_tool_grammar(const Text & tx, const common_chat_params & p) {
     // a grammar that is not lazy, after a prompt that neither opened nor closed the thinking: the model may open it
     think_first_ = !p.grammar_lazy && a == std::string::npos && b == std::string::npos && think_start_ >= 0;
     tx_ = &tx;
+    xml_ = p.grammar.find("<parameter=") != std::string::npos;
+    in_call_ = false;
     return true;
 }
 
@@ -453,6 +458,25 @@ int Sampler::topk_allowed(const float * logits, int k, int32_t * ids, float * va
     std::partial_sort(c, c + n, end, [](const llama_token_data & x, const llama_token_data & y) { return x.logit > y.logit; });
     for (int i = 0; i < n; ++i) { ids[i] = c[i].id; vals[i] = c[i].logit; }
     return n;
+}
+
+int32_t Sampler::sample_allowed(const float * logits, int32_t refused) {
+    static const bool full = !getenv("G9_GRAMMAR_FULL") || atoi(getenv("G9_GRAMMAR_FULL")) != 0;
+    if (k_need_ > 0 || !full) {
+        int32_t ids[64]; float vals[64];
+        const int n = topk_allowed(logits, 64, ids, vals);
+        return n ? sample_topk(ids, vals, n) : refused;
+    }
+    auto * c = (llama_token_data *) cand_.data();
+    for (int i = 0; i < n_vocab_; ++i) c[i] = {i, logits[i], 0.f};
+    llama_token_data_array a{c, (size_t) n_vocab_, -1, false};
+    llama_sampler_apply(gmr_, &a);
+    size_t n = 0;   // in id order, as sample() has them
+    for (int i = 0; i < n_vocab_; ++i) if (c[i].logit > -INFINITY) c[n++] = c[i];
+    if (!n) return refused;
+    a = {c, n, -1, false};
+    llama_sampler_apply(chain_, &a);
+    return ctr_ ? draw_ctr(a) : a.data[a.selected].id;
 }
 
 int32_t Sampler::sample(const float * logits) {
@@ -539,7 +563,7 @@ int32_t Sampler::draw_ctr(const llama_token_data_array & a) {
 }
 
 bool Sampler::release_if_cut(int32_t wanted) {
-    if (!constrained()) return false;
+    if (!constrained() || !xml_ || !in_call_) return false;   // JSON text may hold a </parameter> too
     static const std::string close = "</parameter>";
     const size_t at = tail_.rfind(close);
     if (at == std::string::npos || tail_.size() - at - close.size() > 24) return false;
@@ -561,12 +585,18 @@ bool Sampler::release_if_cut(int32_t wanted) {
 // 0: as 2.1.2.
 bool Sampler::pen_once() { static const bool on = !getenv("G9_PEN_ONCE") || atoi(getenv("G9_PEN_ONCE")) != 0; return on; }
 
+static size_t rpos(const std::string & s, const char * w) { const size_t p = s.rfind(w); return p == std::string::npos ? 0 : p + 1; }
+
 void Sampler::accept(int32_t tok) {
     if (pen_ && !pen_once()) llama_sampler_accept(chain_, tok);
     if (gmr_) {
         tail_ += tx_->piece(tok, true);
+        if (!in_think_ && xml_) {
+            const size_t a = std::max(rpos(tail_, "<tool_call>"), rpos(tail_, "<function=")), b = rpos(tail_, "</tool_call>");
+            if (a || b) in_call_ = a > b;
+        }
         if (tail_.size() > 64) tail_.erase(0, tail_.size() - 64);
-        if (tok == think_end_) in_think_ = false;
+        if (tok == think_end_) { in_think_ = false; tail_.clear(); }   // tags the thinking named open no call
         else if (tok == think_start_) { in_think_ = true; think_first_ = false; }
         else if (!in_think_ && allowed(tok)) {
             think_first_ = false;

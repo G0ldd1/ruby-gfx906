@@ -124,11 +124,14 @@ struct GenReq {
     int32_t think_start = -1, think_end = -1;
     int tool_prefix = 0;         // before a generation suffix the next turn can omit
     int sys_end = 0;             // --sys-checkpoint: prompt tokens of the system prompt and tools (0: none found)
-    std::shared_ptr<std::atomic<bool>> gone;   // streaming: set once the client has left (KeepAlive)
+    std::shared_ptr<std::atomic<bool>> gone;   // set once the client has left (KeepAlive)
+    bool whole = false;          // no stream: nobody reads the text before the end, so the callback gets none until then
     // whose request it is (session_key(); empty: no session). Muse Glimmer with G9_GL_PREFIX_SHARE=session copies a prompt
     // prefix from another slot only for the session that put it there (g9-share.h)
     std::string session;
 };
+// How many tokens a reply can have after a prompt of n: the same for taking a request and for generating it.
+static int room_left(int n_ctx, size_t n) { return n_ctx - (int) n - 8; }
 // The request's session key: the X-Ruby-Session header as it came (empty: none). The one place that reads it: a server
 // with per-session caches has its own notion of a session, and that is what belongs here.
 static std::string session_key(const httplib::Request & rq) { return rq.get_header_value("X-Ruby-Session"); }
@@ -578,7 +581,7 @@ public:
 
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
         if (T.empty()) throw std::runtime_error("empty prompt");
-        if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
+        if (room_left(n_ctx_, T.size()) < 1) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
         for (auto & im : r.imgs) if (im.seq) throw std::runtime_error("internal: sequential image rows on the M-RoPE engine");
         auto j = std::make_shared<Job>();
         j->T = T; j->r = r;
@@ -687,7 +690,7 @@ private:
             if (!S.done && j.in_think && j.n_think >= j.think_budget && utf8_ok(out.text) == out.text.size()) { j.wrap = true; S.done = true; }
         }
         // hold back a possible stop-string start and an unfinished UTF-8 character
-        const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), S.maxstop ? S.maxstop - 1 : 0)));
+        const size_t safe = j.r.whole ? 0 : utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), S.maxstop ? S.maxstop - 1 : 0)));
         publish(j, out.text.substr(0, safe), false);
         return !S.done;
     }
@@ -750,19 +753,12 @@ private:
         S.used = ++tick_;
     }
 
-    // the 64 best tokens of logits row `row` (device) that the tool-call grammar allows
-    int allowed_row(Slot & S, const float * row, std::vector<int32_t> & ki, std::vector<float> & kv) {
-        std::vector<float> lg(m_->n_vocab());
-        m_->row_to_host(row, lg.data());
-        ki.resize(64); kv.resize(64);
-        return S.smp->topk_allowed(lg.data(), 64, ki.data(), kv.data());
-    }
     // t if the grammar allows it, else the sampler's pick among the allowed tokens
     int32_t constrain(Slot & S, int32_t t, const float * row) {
         if (S.smp->allowed(t) || S.smp->release_if_cut(t)) return t;
-        std::vector<int32_t> ki; std::vector<float> kv;
-        const int n = allowed_row(S, row, ki, kv);
-        return n ? S.smp->sample_topk(ki.data(), kv.data(), n) : t;
+        std::vector<float> lg(m_->n_vocab());
+        m_->row_to_host(row, lg.data());
+        return S.smp->sample_allowed(lg.data(), t);
     }
     // G9_PEN_MTP (default 1): requests with penalties take MTP drafts, checked by the sampler's own draws (mode 2), and
     // read the top logits of a row when they are enough (Sampler::sample_top). 0: plain decode on full rows, as before
@@ -812,7 +808,7 @@ private:
         out.n_prompt = N;
         gone_check(s);   // before anything of the slot changes
         S.kept = 0;
-        S.max_new = j.gen0 + std::min(j.r.max_tokens - j.gen0, n_ctx_ - N - 8);
+        S.max_new = j.gen0 + std::min(j.r.max_tokens - j.gen0, room_left(n_ctx_, N));
         if (j.gen0) out.n_prompt = j.n_prompt0;
         else if (j.r.think_room && j.r.think_end >= 0 && j.r.logprobs < 0) {
             // Reserve half of short replies for closing and answering. Leave tiny caps alone.
@@ -2526,7 +2522,7 @@ public:
     int n_embd() const override { return mc_.ink.n_embd; }
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
         if (T.empty()) throw std::runtime_error("empty prompt");
-        if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
+        if (room_left(n_ctx_, T.size()) < 1) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
         for (auto & im : r.imgs) {   // image rows: sequential spans only (Vision::sequential), inside the prompt, not its last token
             if (!im.seq || im.ny != 1 || !im.embd) throw std::runtime_error("internal: Inkling takes sequential image rows only");
             if (im.at < 0 || im.at + im.nx >= (int) T.size()) throw std::runtime_error("internal: an image span outside the prompt");
@@ -2630,7 +2626,7 @@ public:
             fetch();
             auto t1 = clk::now();
             out.t_prompt = std::chrono::duration<double>(t1 - t0).count();
-            const int max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
+            const int max_new = std::min(r.max_tokens, room_left(n_ctx_, N));
             size_t maxstop = 0;
             for (auto & x : r.stop) maxstop = std::max(maxstop, x.size());
             out.finish = "length";
@@ -2653,11 +2649,7 @@ public:
                     y = tkK > 0 ? smp.sample_topk(tki, tkv, tkK) : smp.sample(lg.data());
                 if (r.ink_call >= 0 && (y == r.ink_text || (y == r.ink_think && thought))) y = r.ink_call;
                 if (y == r.ink_think) thought = true;
-                if (!smp.allowed(y)) {   // the grammar refuses it: the sampler's pick among the allowed tokens
-                    int32_t ki[64]; float kv[64];
-                    const int n = smp.topk_allowed(lg.data(), 64, ki, kv);
-                    if (n) y = smp.sample_topk(ki, kv, n);
-                }
+                if (!smp.allowed(y)) y = smp.sample_allowed(lg.data(), y);   // the grammar refuses it: the sampler's pick among the allowed tokens
                 smp.accept(y);
                 if (tx->is_eog(y) || r.fim.stops(y)) { out.finish = "stop"; break; }
                 if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
@@ -2673,7 +2665,7 @@ public:
                 stopped = trim_new_stop(out.text, before_piece, r.stop, out.stop_word, r.plain_completion ? 0 : in_text ? tb + TXB.size() : std::string::npos);
                 if (stopped) { out.finish = "stop"; break; }
                 if (out.n_gen >= max_new) break;
-                const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
+                const size_t safe = r.whole ? 0 : utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
                 if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; break; }
                 if (chain) continue;   // decoded already (cur_ below)
                 m.decode(y);
@@ -2773,7 +2765,7 @@ public:
     int n_embd() const override { return mc_.flint.n_embd; }
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
         if (T.empty()) throw std::runtime_error("empty prompt");
-        if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
+        if (room_left(n_ctx_, T.size()) < 1) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
         if (!r.imgs.empty()) throw std::runtime_error("Flint takes text only");
         std::lock_guard<std::mutex> lk(mu_);
         g9native::RunningSlot native_slot(native_active_);
@@ -2824,7 +2816,7 @@ public:
             m.logits_to_host(lg.data());
             auto t1 = clk::now();
             out.t_prompt = std::chrono::duration<double>(t1 - t0).count();
-            const int max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
+            const int max_new = std::min(r.max_tokens, room_left(n_ctx_, N));
             size_t maxstop = 0;
             for (auto & x : r.stop) maxstop = std::max(maxstop, x.size());
             out.finish = "length";
@@ -2848,11 +2840,7 @@ public:
             // the sampler's token for a logits row (the tool grammar's pick when it refuses the plain one)
             auto pick = [&]() {
                 int32_t y = smp.sample(lg.data());
-                if (!smp.allowed(y)) {
-                    int32_t ki[64]; float kv[64];
-                    const int n = smp.topk_allowed(lg.data(), 64, ki, kv);
-                    if (n) y = smp.sample_topk(ki, kv, n);
-                }
+                if (!smp.allowed(y)) y = smp.sample_allowed(lg.data(), y);
                 return y;
             };
             // the reply takes token y (picked on lg): false when it ends there (out.finish set)
@@ -2861,13 +2849,10 @@ public:
                 fs_.tok(y);
                 if (tx->is_eog(y) || r.fim.stops(y)) { out.finish = "stop"; return false; }
                 if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
+                const size_t before_piece = out.text.size();
                 out.text += tx->piece(y, std::binary_search(r.keep.begin(), r.keep.end(), y));
                 ++out.n_gen;
-                for (auto & s : r.stop) {
-                    const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
-                    const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
-                    if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; out.finish = "stop"; return false; }
-                }
+                if (trim_new_stop(out.text, before_piece, r.stop, out.stop_word)) { out.finish = "stop"; return false; }
                 if (out.n_gen >= max_new) return false;
                 if (think_budget > 0) {
                     if (y == r.think_end) in_think = false;
@@ -2875,7 +2860,7 @@ public:
                     else if (in_think) ++n_think;
                     if (in_think && n_think >= think_budget && utf8_ok(out.text) == out.text.size()) wrap_now = true;
                 }
-                const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
+                const size_t safe = r.whole ? 0 : utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
                 if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; return false; }
                 return true;
             };
@@ -3053,7 +3038,7 @@ public:
     int n_embd() const override { return mc_.ink.n_embd; }
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
         if (T.empty()) throw std::runtime_error("empty prompt");
-        if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
+        if (room_left(n_ctx_, T.size()) < 1) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
         auto j = std::make_shared<Job>();
         j->T = T; j->r = r;
         { std::lock_guard<std::mutex> lk(qm_); q_.push_back(j); }
@@ -3107,9 +3092,7 @@ private:
         if (y == r.ink_think) S.thought = true;
         if (!S.smp->allowed(y)) {   // the grammar refuses it: the sampler's pick among the allowed tokens
             if (S.tkK > 0) m_->logits_to_host(lg.data(), b);
-            int32_t ai[64]; float av[64];
-            const int n = S.smp->topk_allowed(lg.data(), 64, ai, av);
-            if (n) y = S.smp->sample_topk(ai, av, n);
+            y = S.smp->sample_allowed(lg.data(), y);
         }
         S.smp->accept(y);
         return y;
@@ -3133,7 +3116,7 @@ private:
         const bool in_text = tb != std::string::npos && out.text.compare(tb, TXB.size(), TXB) == 0;
         if (trim_new_stop(out.text, before_piece, r.stop, out.stop_word, r.plain_completion ? 0 : in_text ? tb + TXB.size() : std::string::npos)) { out.finish = "stop"; S.done = true; return false; }
         if (out.n_gen >= S.max_new) { out.finish = "length"; S.done = true; return false; }
-        const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), S.maxstop ? S.maxstop - 1 : 0)));
+        const size_t safe = r.whole ? 0 : utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), S.maxstop ? S.maxstop - 1 : 0)));
         publish(j, out.text.substr(0, safe), false);
         return true;
     }
@@ -3158,7 +3141,7 @@ private:
         const int N = (int) T.size();
         out.n_prompt = N;
         out.finish = "length";
-        S.max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
+        S.max_new = std::min(r.max_tokens, room_left(n_ctx_, N));
         S.maxstop = 0;
         for (auto & x : r.stop) S.maxstop = std::max(S.maxstop, x.size());
         S.done = false; S.thought = false;
@@ -3258,9 +3241,7 @@ private:
         if (y == r.ink_think) S.thought = true;
         if (!S.smp->allowed(y)) {
             m_->logits_to_host(lg.data(), 0);
-            int32_t ai[64]; float av[64];
-            const int n = S.smp->topk_allowed(lg.data(), 64, ai, av);
-            if (n) y = S.smp->sample_topk(ai, av, n);
+            y = S.smp->sample_allowed(lg.data(), y);
         }
         S.smp->accept(y);
         return y;
@@ -3449,7 +3430,9 @@ static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request *
     if (rq && p.g.gone && whole_probe())
         watch = std::make_unique<KeepAlive>([](const char *, size_t) { return true; }, std::chrono::milliseconds(0), "", p.g.gone,
                                             [rq] { return !rq->is_connection_closed(); });
-    r.o = gen_counted(eng, p.toks, p.g, [](const std::string &, bool) { return true; });
+    GenReq g = p.g;
+    g.whole = true;
+    r.o = gen_counted(eng, p.toks, g, [&g](const std::string &, bool) { return !(g.gone && g.gone->load()); });
     watch.reset();
     StreamGuard guard;
     guard.consumed_end = p.consumed;
@@ -4099,6 +4082,7 @@ int main(int argc, char ** argv) {
     };
     // An OpenAI request's tools (Chat or Responses); names: the Responses tools that are not plain functions.
     struct OpenAITools { const json * names = nullptr; };
+    static const char * const no_tool_msg = "tool_choice requires a call, but the request has no tool that can be called here (hosted tools such as web search are skipped)";
     auto prepare = [&](json body, const OpenAITools * openai = nullptr) {
         Prep p;
         GenReq & g = p.g;
@@ -4133,6 +4117,7 @@ int main(int argc, char ** argv) {
             json tools = body.contains("tools") && body["tools"].is_array() ? body["tools"] : json::array();
             const std::string tchoice = body.contains("tool_choice") && body["tool_choice"].is_string() ? body["tool_choice"].get<std::string>() : "auto";
             if (tchoice == "none") tools = json::array();
+            else if (tchoice == "required" && tools.empty()) throw std::invalid_argument(no_tool_msg);
             else if (tchoice == "required" && !tools.empty()) {
                 static std::once_flag once;
                 std::call_once(once, [] { fprintf(stderr, "g9-server: Muse Glimmer: tool_choice required is not enforced (no grammar): the model may answer in text\n"); });
@@ -4141,10 +4126,14 @@ int main(int argc, char ** argv) {
             ro.current_date = glim_date;
             ro.deferred = gl::DeferMode::Omit;   // defer_loading tools: not in the system prompt (cache stays)
             if (!schema.is_null()) ro.response_format = json{{"type", "json_schema"}, {"json_schema", {{"schema", schema}}}};
-            bool think = think_default, think_set = false;
+            if (body.contains("chat_template_kwargs") && !body["chat_template_kwargs"].is_object())
+                throw std::invalid_argument("chat_template_kwargs must be a JSON object");
+            bool think = think_default, think_set = false;   // the server's own settings give way to the request's, as below
+            if (default_tmpl_kwargs.contains("enable_thinking")) think = default_tmpl_kwargs["enable_thinking"].get<bool>();
             if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("enable_thinking")) { think = body["chat_template_kwargs"]["enable_thinking"].get<bool>(); think_set = true; }
             if (body.contains("enable_thinking")) { think = body["enable_thinking"].get<bool>(); think_set = true; }
             json re;
+            if (default_tmpl_kwargs.contains("reasoning_effort") && !think_set) re = default_tmpl_kwargs["reasoning_effort"];
             if (body.contains("reasoning_effort")) re = body["reasoning_effort"];
             if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("reasoning_effort")) re = body["chat_template_kwargs"]["reasoning_effort"];
             if (re.is_number()) {   // the Inkling 0 .. 0.99 scale: 0 off, above 0 medium
@@ -4306,6 +4295,7 @@ int main(int argc, char ** argv) {
         }
         const bool ink_tools = ink_chat && !in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
         // tool_choice required (or one named function): the reply must be a call
+        if (in.tools.empty() && in.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) throw std::invalid_argument(no_tool_msg);
         const bool need_call = !in.tools.empty() && in.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
         // Qwen: the template's required grammar lets text come before the call (and then the model cannot stop);
         // instead its tool-call grammar (tool_choice auto) applies from the first answer token, not lazily
@@ -4527,12 +4517,12 @@ int main(int argc, char ** argv) {
     // cut inside the thinking (`length`, no answer) until its prompt no longer fits at all. With it the agent compacts
     // its chat at once. N is held to half the context.
     static const int ctx_room = getenv("G9_CTX_ROOM") ? std::max(0, atoi(getenv("G9_CTX_ROOM"))) : 0;
-    auto reply_room = [&](const Prep & p) { return std::max(8, std::min({ctx_room, (int) n_ctx / 2, (int) p.g.max_tokens})); };
-    auto too_long = [&](const Prep & p) { return ctx_400 && (int) p.toks.size() + reply_room(p) > (int) n_ctx; };
+    auto reply_room = [&](const Prep & p) { return std::max(1, std::min({ctx_room, (int) n_ctx / 2, (int) p.g.max_tokens})); };
+    auto too_long = [&](const Prep & p) { return ctx_400 && room_left(n_ctx, p.toks.size()) < reply_room(p); };
     auto too_long_msg = [&](const Prep & p) {
         fprintf(stderr, "g9-server: prompt of %zu tokens refused: the context holds %d and a reply needs %d of them (400)\n", p.toks.size(),
-                (int) n_ctx, reply_room(p));
-        return "This model's maximum context length is " + std::to_string(n_ctx) + " tokens, and a reply needs at least " + std::to_string(reply_room(p)) +
+                (int) n_ctx, reply_room(p) + 8);
+        return "This model's maximum context length is " + std::to_string(n_ctx) + " tokens, and a reply needs at least " + std::to_string(reply_room(p) + 8) +
                " of them. However, your messages resulted in " +
                std::to_string(p.toks.size()) + " tokens. Please reduce the length of the messages.";
     };

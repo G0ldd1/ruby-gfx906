@@ -347,5 +347,15 @@ class Harness(Offline):
         self.assertEqual(self.search(one, vectors), "cat.txt:1")
 
 
+class Stops(unittest.TestCase):
+    def test_every_engine_uses_the_shared_stop_search(self):
+        """stop strings that overlap: the earliest one in the text ends the reply, whatever the order they were sent in. The
+        search itself is tested in g9-stream-test; Flint and Glimmer had a loop of their own that took the first in the list"""
+        for f in ("g9-server.cpp", "g9-server-glimmer.inc", "g9-server-plug.inc"):
+            s = (ROOT / "tools" / f).read_text()
+            self.assertNotRegex(s, r"for \(auto & \w+ : (j\.)?r\.stop\) *\{", f)
+            self.assertIn("trim_new_stop(", s, f)
+
+
 if __name__ == "__main__":
     unittest.main()

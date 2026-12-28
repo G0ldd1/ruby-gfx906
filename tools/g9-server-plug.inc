@@ -241,7 +241,7 @@ private:
         S.T = j.T;
         S.smp = std::make_unique<Sampler>(j.r.sp, i_.n_vocab);
         if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
-        S.max_new = std::min(j.r.max_tokens, i_.n_ctx - N - 8);
+        S.max_new = std::min(j.r.max_tokens, room_left(i_.n_ctx, N));
         S.maxstop = 0;
         for (auto & x : j.r.stop) S.maxstop = std::max(S.maxstop, x.size());
         // G9_THINK_ROOM, as Engine: the thinking closes at three quarters of max_tokens or at the client's budget
@@ -365,9 +365,7 @@ private:
         else { ki_.resize(K); kv_.resize(K); e_->top(row, K, ki_.data(), kv_.data()); t = S.smp->sample_topk(ki_.data(), kv_.data(), K); }
         if (!S.smp->allowed(t) && !S.smp->release_if_cut(t)) {
             if (!whole) { lg_.resize(i_.n_vocab); e_->logits(row, lg_.data()); }
-            int32_t ai[64]; float av[64];
-            const int n = S.smp->topk_allowed(lg_.data(), 64, ai, av);
-            if (n) t = S.smp->sample_topk(ai, av, n);
+            t = S.smp->sample_allowed(lg_.data(), t);
         }
         if (r.logprobs >= 0) S.lp = token_logprob(lg_.data(), i_.n_vocab, t, r.logprobs);
         return t;
@@ -393,7 +391,7 @@ private:
             else if (j.in_think) ++j.n_think;
             if (j.in_think && j.n_think >= j.think_budget && utf8_ok(o.text) == o.text.size()) j.wrap = true;
         }
-        publish(j, o.text.substr(0, utf8_ok(o.text.substr(0, o.text.size() - std::min(o.text.size(), S.maxstop ? S.maxstop - 1 : 0)))), false);
+        publish(j, j.r.whole ? std::string() : o.text.substr(0, utf8_ok(o.text.substr(0, o.text.size() - std::min(o.text.size(), S.maxstop ? S.maxstop - 1 : 0)))), false);
         return true;
     }
     // t is the reply's next token and not in the state yet
@@ -432,7 +430,7 @@ private:
             if (S.job->cancel || S.job->gone()) { S.job->out.finish = "cancelled"; end(S); continue; }
             v.push_back(&S);
         }
-        for (size_t a = 0; a < v.size();) {
+        for (size_t a = 0; a < v.size() && dead_.empty();) {   // a dead engine has ended every request in v
             const size_t n = std::min<size_t>(i_.batch, v.size() - a);
             const std::vector<Slot *> g(v.begin() + a, v.begin() + a + n);
             guard(g, [&] { step(g); });
