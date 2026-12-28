@@ -3391,9 +3391,11 @@ static json cache_snapshot() {   // GET /ruby/v1/cache: the session counters. No
 
 static GenOut gen_counted(GenEngine & eng, const std::vector<int32_t> & T, const GenReq & r,
                           const std::function<bool(const std::string &, bool)> & on_text) {
-    struct In { In() { ++g_met.inflight; } ~In() { --g_met.inflight; } } in;
+    struct In { In() { g9guard::beat(); ++g_met.inflight; } ~In() { --g_met.inflight; } } in;
+    const g9guard::Running run(r.gone);
     try {
-        GenOut o = eng.generate(T, r, on_text);
+        GenOut o = eng.generate(T, r, [&](const std::string & t, bool fin) { g9guard::beat(); return on_text(t, fin); });
+        if (g9guard::ended && o.finish == "cancelled") throw std::runtime_error("ended");
         std::lock_guard<std::mutex> lk(g_met.mu);
         ++g_met.req_ok; g_met.n_prompt += o.n_prompt - o.n_reused; g_met.n_reused += o.n_reused; g_met.n_gen += o.n_gen;
         if (r.scope && r.scope->keyed) {
@@ -3403,7 +3405,12 @@ static GenOut gen_counted(GenEngine & eng, const std::vector<int32_t> & T, const
         }
         g_met.t_prompt += o.t_prompt; g_met.t_gen += o.t_gen;
         return o;
-    } catch (...) { std::lock_guard<std::mutex> lk(g_met.mu); ++g_met.req_err; throw; }
+    } catch (...) {
+        { std::lock_guard<std::mutex> lk(g_met.mu); ++g_met.req_err; }
+        if (!g9guard::ended) throw;
+        if (r.gone) r.gone->store(false);   // the server ended it, the client is still there: it gets the error
+        throw std::runtime_error("the server is stopping; the reply is not complete");
+    }
 }
 
 static std::string rand_id(const char * pre) {
@@ -3524,6 +3531,7 @@ int clef_main(int argc, char ** argv);
 int main(int argc, char ** argv) {
     if (argc>1 && std::string(argv[1])=="--clef") return clef_main(argc,argv);
     std::string cards_arg = getenv("G9_CARDS") ? getenv("G9_CARDS") : "";   // --cards A,B
+    g9guard::install();
     g9diag::log_init();   // stderr unchanged; its last 200 lines kept for /v1/diag
     if (const char * e = getenv("G9_EDIT_CHECKPOINT")) edit_checkpoint = atoi(e) != 0;   // --edit-checkpoint also turns it on
     if (const char * e = getenv("G9_SYS_CHECKPOINT")) sys_checkpoint = atoi(e) != 0;     // --sys-checkpoint also turns it on
@@ -3892,8 +3900,9 @@ int main(int argc, char ** argv) {
     }
     g9api::ResponseState response_state(state_enabled);
     httplib::Server svr;
+    std::function<httplib::Server::HandlerResponse(const httplib::Request &, httplib::Response &)> auth;
     if (!api_key.empty())   // every route but /health needs "Authorization: Bearer KEY" or "x-api-key: KEY" (compared in constant time)
-        svr.set_pre_routing_handler([&](const httplib::Request & rq, httplib::Response & res) {
+        auth = [&](const httplib::Request & rq, httplib::Response & res) {
             if (rq.path == "/health") return httplib::Server::HandlerResponse::Unhandled;
             auto same = [](const std::string & h, const std::string & want) {
                 unsigned diff = (unsigned) (h.size() ^ want.size());
@@ -3914,9 +3923,37 @@ int main(int argc, char ** argv) {
                                 "application/json");
             }
             return httplib::Server::HandlerResponse::Handled;
-        });
+        };
     else if (host != "127.0.0.1" && host != "localhost" && host != "::1")
         fprintf(stderr, "g9-server: warning: listening on %s with no --api-key; anyone who can reach this port can use it\n", host.c_str());
+    // full, stuck, stopping: g9-server-guard.h
+    const int queue_max = g9guard::env_int("G9_QUEUE_MAX", 256), stall_s = g9guard::env_int("G9_HEALTH_STALL", 300);
+    const int places_max = queue_max ? eng.n_slots() + queue_max : 0;
+    svr.set_pre_routing_handler([&](const httplib::Request & rq, httplib::Response & res) {
+        using R = httplib::Server::HandlerResponse;
+        if (auth && auth(rq, res) == R::Handled) return R::Handled;
+        const bool stop = g9guard::stopping;
+        if (rq.path == "/health" || (!stop && !g9api::generates(rq.method, rq.path))) return R::Unhandled;
+        if (!stop && g9guard::enter(places_max)) return R::Unhandled;
+        const std::string m = stop ? "the server is stopping" : "the server is busy: " + std::to_string(queue_max) + " requests are already waiting; try again shortly";
+        res.set_header("Retry-After", "5");
+        const char a = api_of(rq.path);
+        if (a == 'g') gemini_error(res, stop ? 503 : 429, m);
+        else if (a == 'l') ollama_err(res, 503, m);
+        else if (a == 'a') anth_err(res, stop ? 503 : 529, m, "overloaded_error");
+        else oai_err(res, stop ? 503 : 429, m, stop ? "server_error" : "rate_limit_error");
+        return R::Handled;
+    });
+    svr.set_post_routing_handler([](const httplib::Request &, httplib::Response & res) {
+        if (!g9guard::holds) return;
+        if (!res.content_provider_) { g9guard::leave(); return; }   // the answer is ready; a stream keeps its place to the end
+        res.content_provider_resource_releaser_ = [old = std::move(res.content_provider_resource_releaser_)](bool ok) { if (old) old(ok); g9guard::leave(); };
+    });
+    if (places_max)   // a thread for every request that may wait, and some for /health, /metrics and the rest
+        svr.new_task_queue = [places_max] {
+            const size_t n = CPPHTTPLIB_THREAD_POOL_COUNT;
+            return new httplib::ThreadPool(n, std::max(n * 4, (size_t) places_max + 32));
+        };
     // Native runtime API: register on the chat listener after its common authentication guard.
     const g9native::Capabilities native_caps{arch_name, n_ctx, eng.n_slots(),
                                             (vis && arch != Arch::FLINT) || bool(gvis),
@@ -3953,7 +3990,11 @@ int main(int argc, char ** argv) {
         else oai_err(res, 500, m, "server_error");
     });
     svr.Get("/", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
-    svr.Get("/health", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
+    svr.Get("/health", [stall_s](const httplib::Request &, httplib::Response & res) {
+        const int s = g9guard::stalled_s(g_met.inflight.load(), stall_s);
+        if (g9guard::stopping || s) res.status = 503;
+        res.set_content((g9guard::stopping ? json{{"status", "stopping"}} : s ? json{{"status", "stuck"}, {"seconds", s}} : json{{"status", "ok"}}).dump(), "application/json");
+    });
     svr.Get("/slots", [&](const httplib::Request &, httplib::Response & res) {
         res.set_content(eng.slots_json().dump(), "application/json");
     });
@@ -4523,6 +4564,7 @@ int main(int argc, char ** argv) {
         static const OpenAITools chat;
         try {
             const auto cache = cache_request(rq, body);
+            g9api::check_chat_options(body);
             p = prepare(body, &chat);
             cache_bind(cache, p);
         } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
@@ -5045,6 +5087,7 @@ int main(int argc, char ** argv) {
     // httplib sets SO_REUSEPORT only (Linux): a restart could not bind over the last server's TIME_WAIT connections,
     // and two servers could share one port. SO_REUSEADDR: rebind after a restart, a live listener still blocks it.
     svr.set_socket_options([](auto s) { int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *) &one, sizeof one); });
+    g9guard::serving = true;
     if (!svr.listen(host, port)) { fprintf(stderr, "g9-server: cannot listen on %s:%d\n", host.c_str(), port); return 1; }
     return 0;
 }
