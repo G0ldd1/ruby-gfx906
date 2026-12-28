@@ -28,8 +28,10 @@ static size_t ts_piece() {
 // replies). "f16" (or 1): a rank stores half(partial) in the exchange buffer and, after the peer's flag, adds
 // to_f32(its half) + to_f32(the peer's) in fp32 -- both ranks run that same formula, so the fp32 add's commutativity keeps
 // them bit-identical; neither rank reuses its unrounded fp32 value (x + round(other) and round(other) + x differ when
-// round(x) != x, and the ranks would drift). Halves the exchange bytes (with G9_RS_P2P rank B moves 12 -> 6 bytes an
-// element over the link); the numbers change at the f16 mantissa. "bf16": the same with bf16 (round to nearest even).
+// round(x) != x, and the ranks would drift). The write halves its bytes; the add now reads both halves (2 + 2 instead of
+// the peer's 4), so through host memory the exchange goes 8 -> 6 bytes an element, and with G9_RS_P2P rank B's 12 -> 6
+// (the gfx906 test box refuses peer access: 8 -> 6 there). The numbers change at the f16 mantissa. "bf16": the same with
+// bf16 (round to nearest even).
 static int ts_exch() {
     static const int m = [] {
         const char * e = getenv("G9_TS_EXCH");
