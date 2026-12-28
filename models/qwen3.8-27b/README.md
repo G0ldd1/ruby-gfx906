@@ -49,30 +49,38 @@ At 128K context (UD-IQ3_XXS, one 131,072-token window scored at its end): decode
 MTP is lossless: `g9-gen --check-n --mtp 1` runs several tokens in one pass and checks every column against
 one-token decode, 0 of 2,113 columns differ. Log: [kld-mi50.txt](kld-mi50.txt).
 
-## Two MI50 cards (Q8_0)
+## Two MI50 cards (Q8_0, Q4_K_M, Q4_K_XL)
 
-Measured on two MI50 32 GB cards (ROCm 7.11), `Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf`, Ruby 2.2.4 plus this
-branch, 2026-12-29. Fixed 4007-token prompt, temperature 1.0, `max_tokens 128`, 1 warm-up + 3 runs; decode from the
-same runs. Log: [dual-mi50.txt](dual-mi50.txt).
+Measured in one session on two MI50 32 GB cards (ROCm 7.11), 2026-12-29, stock Ruby 2.2.4 (`26383db`) against this
+branch (same source as the branch's PR build). Fixed 4007-token prompt, temperature 1.0, `max_tokens 128`, 1 warm-up +
+3 runs; prefill and decode from the same runs. Log: [dual-mi50.txt](dual-mi50.txt).
 
-| Configuration | Prefill (tok/s) | Decode (tok/s) |
-|---|--:|--:|
-| Layer split, recommended prefill config | **884.9** | 52.40 |
-| Tensor split, fp32 exchange | 559.3 | 86.26 |
-| Tensor split, `G9_TS_EXCH=bf16` | 622.3 | **87.07** |
-| Tensor split, `G9_TS_EXCH=bf16`, 8.2K-token prompt | 603.2 | 82.04 |
+Prefill / decode, tok/s:
 
-- Layer split: `G9_SPLIT=0,1:32 G9_PCHUNK=192 G9_ATTN_PF_Q8=1 G9_ATTN_PF_MAX=0`, `--ctx 65536 --kv q8_0 --mtp 3 --mtp-gap 2`.
-  On 2.2.3 the same config gave 768.4 / 53.3; on 2.2.4 with the automatic K (35) it gave 618.0 prefill.
-- Tensor split: `G9_TSPLIT=0,1 G9_ATTN_PF_Q8=1 G9_TS_KB=4096 G9_DRAFT_SHORTLIST=1 G9_ATTNQ_Q8=1 G9_ATTN_PF_MAX=0`,
-  `--ctx 262144 --kv q8_0 --mtp 4 --mtp-gap 2 --mtp-file none`; add `G9_TS_EXCH=bf16` for the last two rows.
-  The two architectures differ: the layer split reads prompts faster, the tensor split writes replies faster.
+| Model | Build | Layer split | Tensor split fp32 | Tensor split bf16 |
+|---|---|--:|--:|--:|
+| Q8_0 (Huihui) | stock 2.2.4 | 862.7 / 51.37 | 553.0 / 82.94 | – |
+| Q8_0 (Huihui) | **this branch** | 859.3 / 51.03 | 556.2 / 87.57 | **619.9 / 90.15** |
+| Q4_K_M (Huihui UD-DW) | stock 2.2.4 | 474.5 / 55.67 | 433.9 / 68.77 | – |
+| Q4_K_M (Huihui UD-DW) | **this branch** | 474.8 / 55.42 | 437.1 / 76.82 | **477.5 / 81.26** |
+| Q4_K_XL (unsloth UD) | stock 2.2.4 | 471.6 / 51.25 | 427.5 / 65.33 | – |
+| Q4_K_XL (unsloth UD) | **this branch** | 471.8 / 52.42 | 433.7 / 74.98 | **474.5 / 77.80** |
+
+- Files: `Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf`, `Huihui-Qwen3.8-27B-abliterated-UD-DW-Q4_K_M.gguf`,
+  `Qwen3.8-27B-UD-Q4_K_XL.gguf`.
+- Layer split (same settings on both builds): `G9_SPLIT=0,1:32 G9_PCHUNK=192 G9_ATTN_PF_Q8=1`, `--ctx 65536 --kv q8_0
+  --mtp 3 --mtp-gap 2`; this branch adds `G9_ATTN_PF_MAX=0` (no effect on a 4033-token prompt; it matters past 4096).
+  On 2.2.3 the Q8_0 config gave 768.4 / 53.3; on stock 2.2.4 with the automatic K (35) it gave 618.0 prefill.
+- Tensor split stock: `G9_TSPLIT=0,1 G9_ATTN_PF_Q8=1 G9_ATTNQ_Q8=1`, `--ctx 262144 --kv q8_0 --mtp 4 --mtp-gap 2
+  --mtp-file none`. Branch fp32 column adds `G9_TS_KB=4096 G9_DRAFT_SHORTLIST=1 G9_ATTN_PF_MAX=0`; the bf16 column adds
+  `G9_TS_EXCH=bf16`. The layer split reads prompts faster, the tensor split writes replies faster.
 - The exchange is the tensor split's largest cost: `G9_TS_EXCH=bf16` cuts the per-layer all-reduce from 8 to 6 bytes
-  an element and adds about 11 % prefill at about the same decode speed. `G9_TS_EXCH=i8` (2.1 bytes a element,
-  per-32 group scale) passes the KLD gate but measures 538 t/s prefill (compute-bound on gfx906); `G9_TS_EXCH=f16`
-  measures 574 t/s.
+  an element and adds about 11-12 % prefill (Q8_0 556.2 -> 619.9, Q4_K_M 437.1 -> 477.5, Q4_K_XL 433.7 -> 474.5) on
+  top of the shortlist / `G9_TS_KB` gains. `G9_TS_EXCH=i8` (2.1 bytes an element, per-32 group scale) passes the KLD
+  gate but measures 538 t/s prefill on Q8_0 (compute-bound on gfx906); `G9_TS_EXCH=f16` measures 574 t/s.
+- Q8_0 8.2K-token prompt with tensor split bf16: prefill 603.2 t/s, decode 82.04 t/s.
 
-Quality on the tensor split (same KLD gate as above; `g9-kld --chunks 4`):
+Quality on the tensor split (Q8_0, same KLD gate as above; `g9-kld --chunks 4`):
 
 | Exchange | Mean KLD (same top) |
 |---|--:|
