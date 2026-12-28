@@ -62,6 +62,7 @@ def is_gemini(path):
 
 
 KEYED = ("G9_RESPONSES_STATE", "G9_RESPONSES_COMPACT", "G9_RESPONSES_WS")
+SNAPSHOT = {"/ruby/v1/capabilities", "/ruby/v1/slots", "/ruby/v1/cache", "/ruby/v1/telemetry", "/ruby/v1/scheduler"}
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
        "transfer-encoding", "upgrade", "content-length", "host", "authorization", "x-api-key", "x-goog-api-key",
        "x-ruby-model-admin-key", "x-ruby-request-id", "x-ruby-strict-mode", "x-ruby-require-strict",
@@ -1081,6 +1082,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             n = live[0].name if live else None
         if not n:
             return self.error(503, "no model is loaded; send a request with \"model\" first, or ?model=NAME")
+        if u.path in SNAPSHOT and u.query:
+            self.path = u.path                   # native snapshots refuse query parameters; ?model= only picked the backend
         self.proxy(n, b"")
 
     def do_DELETE(self):
