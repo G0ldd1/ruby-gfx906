@@ -1,6 +1,7 @@
 // tools/g9-fit-test.cpp: the per-position cache charge the fit plan uses, on the eight-block DSA shape of ticket 3
 // and on the raw-key term the live QSA path charges. No GPU and no model needed.
 #include "fit.h"
+#include "ram.h"
 #include <cstdio>
 #include <string>
 
@@ -31,6 +32,15 @@ int main() {
     check("the same helper gives the live QSA raw-key term", qsa.indexer == 16 * 128 * 2 && qsa.kv == 0, std::to_string(qsa.indexer) + " B");
     const g9::CacheCharge none = g9::cache_charge(0, 512, 128, 1);
     check("a model with no sparse blocks charges nothing", none.total() == 0, "0 B");
+
+    // Qwen4's n-gram table is read through the file cache: a machine without room for it is told so at the start (silent up to 2.2.4)
+    const size_t table = 11500000000ull;
+    check("MemAvailable is read, in bytes", g9::mem_available("MemTotal: 1 kB\nMemAvailable:   12000000 kB\n") == 12288000000, "");
+    check("a machine without the line is not judged", g9::mem_available("MemTotal: 1 kB\n") == -1 && g9::table_ram_note(table, -1).empty(), "");
+    check("room for the table and 1 GB more: nothing is said", g9::table_ram_note(table, 12500000000).empty(), "");
+    const std::string note = g9::table_ram_note(table, 6000000000);
+    check("too little RAM: both sizes and the setting are named", note.find("11.5 GB") != std::string::npos && note.find("6.0 GB") != std::string::npos &&
+          note.find("G9_PLE_IO=direct") != std::string::npos, note);
 
     printf("== fit-test: %d/%d checks as expected\n", ran - bad, ran);
     return bad ? 1 : 0;

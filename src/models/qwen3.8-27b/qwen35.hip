@@ -4,6 +4,7 @@
 // drift. Order of a layer, from llama.cpp src/models/qwen35.cpp:
 //   x += mixer(rms(x) * attn_norm); x += mlp(rms(x) * post_attention_norm); logits = output(rms(x) * output_norm)
 #include "qwen35.h"
+#include "ram.h"
 #include "../clef/clef.h"
 #include "gemm.h"
 #include "kv_tq4.cuh"
@@ -3429,6 +3430,10 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             else ple_io_.reset();
         }
         if (pemb_t_ && !ple_io_) fprintf(stderr, "qwen4: n-gram table %s, %.2f GB (host mmap)\n", pf_ ? pf_->path().c_str() : f.path().c_str(), pemb_t_->nbytes / 1e9);
+        if (pemb_t_ && !ple_io_ && !o.share) {   // said once, by the first copy of the model
+            const std::string note = table_ram_note(pemb_t_->nbytes, ram_free());
+            if (!note.empty()) fprintf(stderr, "qwen4: WARNING: %s\n", note.c_str());
+        }
         if (pemb_t_ && !ple_io_ && getenv("G9_PLE_LOCK") && atoi(getenv("G9_PLE_LOCK")) != 0) {   // keep it in RAM: no prompt waits for the disk again
             const auto t0 = std::chrono::steady_clock::now();
             const uintptr_t a = (uintptr_t) (pf_ ? *pf_ : f).data(*pemb_t_), a0 = a & ~(uintptr_t) 4095;
