@@ -244,22 +244,33 @@ __global__ void scan(float *out, float *st, const float *z, const float *x, cons
             out[i] = (s + x[i] * D[h]) * (z[i] / (1 + expf(-z[i])));
     }
 }
-// The same recurrence for a run of prompt tokens, a head (64 inner channels) a group. A lane is a channel and a wave holds 32 of
-// the head's 128 states in registers, so nothing but the inputs is read per token; the four parts of a row's sum meet in LDS every
-// eight rows. The sum's order differs from scan's: G9_CASCADE_GEMM=0 keeps scan.
-__global__ void __launch_bounds__(256) scan_wide(float *out, float *st, const float *z, const float *x, const float *A,
-                                                 const float *D, const float *bias, int batch) {
+// The same recurrence for a run of prompt tokens, bit for bit, a head (64 inner channels) a group. A lane is a channel and a wave
+// holds 32 of the head's 128 states in registers, so nothing but the inputs is read per token. scan's sum is a tree over j = 0 .. 63
+// that pairs j with j ^ 32 first and j ^ 1 last: wave w takes the j with j % 4 = w, so it sums whole subtrees and the last two
+// levels meet in LDS, eight rows at a time. scan_order first lays each row's b and c out in that order.
+__global__ void scan_order(float *out, const float *x) {
+    const int g = blockIdx.x, row = blockIdx.y;
+    for (int i = threadIdx.x; i < 256; i += 64) {
+        const int w = i / 64, m = i % 16, part = i / 16 % 4;   // part: b of j, b of j + 64, c of j, c of j + 64
+        out[size_t(row) * 2048 + g * 256 + i] =
+            x[size_t(row) * 6144 + 4096 + 128 * g + 4 * m + w + 64 * (part % 2) + 1024 * (part / 2)];
+    }
+}
+__global__ void __launch_bounds__(256) scan_rows(float *out, float *st, const float *z, const float *x, const float *order,
+                                                 const float *A, const float *D, const float *bias, int batch) {
     constexpr int rows = 8;
     __shared__ float part[4][rows][64];
     typedef const __attribute__((address_space(4))) float *Uniform;
     const int h = blockIdx.x, g = h / 8, lane = threadIdx.x % 64, i = h * 64 + lane;
     const int w = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
     float v[32];
-    float *cell = st + 128 * i + 32 * w;
+    float *cell = st + 128 * i + w;
 #pragma unroll
-    for (int k = 0; k < 32; k++)
-        v[k] = cell[k];
-    const Uniform xb = (Uniform)(x + 4096 + 128 * g + 32 * w);
+    for (int m = 0; m < 16; m++) {
+        v[m] = cell[4 * m];
+        v[16 + m] = cell[4 * m + 64];
+    }
+    const Uniform in0 = (Uniform)(order + 256 * g + 64 * w);
     const float a = A[h], b0 = bias[h], d = D[h];
     for (int r0 = 0; r0 < batch; r0 += rows) {
         const int n = min(rows, batch - r0);
@@ -269,27 +280,35 @@ __global__ void __launch_bounds__(256) scan_wide(float *out, float *st, const fl
             if (dt < 20)
                 dt = log1pf(expf(dt));
             const float decay = expf(dt * a), in = x[row * 6144 + i] * dt;
-            const Uniform b = xb + row * 6144;
-            float s = 0;
+            const Uniform b = in0 + row * 2048, c = b + 32;
+            float leaf[16];
 #pragma unroll
-            for (int k = 0; k < 32; k++) {
-                v[k] = fmaf(v[k], decay, in * b[k]);
-                s = fmaf(v[k], b[1024 + k], s);
-            }
-            part[w][r][lane] = s;
+            for (int m = 0; m < 32; m++)
+                v[m] = fmaf(v[m], decay, in * b[m]);
+#pragma unroll
+            for (int m = 0; m < 16; m++)
+                leaf[m] = fmaf(v[16 + m], c[16 + m], v[m] * c[m]);
+#pragma unroll
+            for (int step = 8; step; step /= 2)
+#pragma unroll
+                for (int m = 0; m < step; m++)
+                    leaf[m] += leaf[m + step];
+            part[w][r][lane] = leaf[0];
         }
         __syncthreads();
         for (int r = w; r < n; r += 4) {
             const size_t row = r0 + r;
-            const float s = (part[0][r][lane] + part[1][r][lane]) + (part[2][r][lane] + part[3][r][lane]);
+            const float s = (part[0][r][lane] + part[2][r][lane]) + (part[1][r][lane] + part[3][r][lane]);
             const float gate = z[row * 10304 + i];
-            out[row * 4096 + i] = (s + x[row * 6144 + i] * d) * (gate / (1 + expf(-gate)));
+            out[row * 4096 + i] = fmaf(x[row * 6144 + i], d, s) * (gate / (1 + expf(-gate)));
         }
         __syncthreads();
     }
 #pragma unroll
-    for (int k = 0; k < 32; k++)
-        cell[k] = v[k];
+    for (int m = 0; m < 16; m++) {
+        cell[4 * m] = v[m];
+        cell[4 * m + 64] = v[16 + m];
+    }
 }
 // Online softmax, no positional rotation in Nemotron-H.
 // Eight independent segments per query. Each wave carries an unnormalised
@@ -676,9 +695,10 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
             if (l.in) {
                 dense(l.in, a, y, batch);
                 conv<<<96, 64, 0, stream>>>(b, st, a + 4096, l.conv, l.bias, batch);
-                if (batch >= 16 && e.wide)
-                    scan_wide<<<64, 256, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt, batch);
-                else
+                if (batch >= 16) {
+                    scan_order<<<dim3(8, batch), 64, 0, stream>>>(y, b);
+                    scan_rows<<<64, 256, 0, stream>>>(c, st + 6144 * 3, a, b, y, l.a, l.d, l.dt, batch);
+                } else
                     scan<<<4096, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt, batch);
                 norm<<<8 * batch, 64, 0, stream>>>(b, c, l.groupNorm, 512, 8);
                 dense(l.out, z, b, batch);
