@@ -3613,7 +3613,8 @@ int main(int argc, char ** argv) {
             if (v == "f16") kv_type = 0;
             else if (v == "q8_0") kv_type = 1;
             else if (v == "tq4") kv_type = 2;
-            else { fprintf(stderr, "g9-server: unknown --kv %s (expected f16, q8_0, or tq4)\n", v.c_str()); return 1; }
+            else if (v == "f16-q8_0") kv_type = 3;   // Muse Glimmer: only V in q8_0
+            else { fprintf(stderr, "g9-server: unknown --kv %s (expected f16, q8_0, tq4, or f16-q8_0 for Muse Glimmer)\n", v.c_str()); return 1; }
         }
         else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
         else if (a == "--batch-max") { bmax = std::max(1, std::stoi(next())); bmax_given = true; }
@@ -3723,7 +3724,7 @@ int main(int argc, char ** argv) {
                 fit_extra = (size_t) sd.st_size + DFlash2Drafter::scratch_bytes(mc.glim.n_vocab) + (size_t) n_slots * DFlash2Ctx::bytes() + ((size_t) 64 << 20);
             }
             const int chunk = getenv("G9_PCHUNK") ? std::max(Glimmer::NMAX + 1, atoi(getenv("G9_PCHUNK"))) : GlimmerOptions().prefill_chunk;
-            n_ctx = fit_glimmer_ctx(ff, mc.glim, chunk, dflash_path.empty() ? 0 : dfl2::NTAP, n_ctx, ctx_given, argv[1], n_slots);
+            n_ctx = fit_glimmer_ctx(ff, mc.glim, chunk, dflash_path.empty() ? 0 : dfl2::NTAP, n_ctx, ctx_given, argv[1], n_slots, (int) glimmer_kv_of(kv_type));
             mtp_d = dflash_path.empty() ? 0 : dfl_n_max;   // the log line's "mtp": DFlash-2 drafts a cycle
         }
         if (arch == Arch::FLINT) {
@@ -3802,7 +3803,7 @@ int main(int argc, char ** argv) {
 #endif
         if (arch == Arch::QWEN35 && cards.size() > 1) engp = std::make_unique<Cards>(argv[1], n_ctx, mtp_d, mtp_file, kv_type, n_slots, bmax, cards);
         else
-        if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max, n_slots);
+        if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max, n_slots, glimmer_kv_of(kv_type));
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_type != 0, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_type != 0, ink_dev);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
@@ -3835,7 +3836,7 @@ int main(int argc, char ** argv) {
         strftime(b, sizeof b, "%Y-%m-%d", &lt);
         glim_date = getenv("G9_GL_DATE") ? getenv("G9_GL_DATE") : b;
     }
-    g9diag::Diag diag({argv[1], alias, arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35", kv_type == 2 ? "tq4" : kv_type == 1 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
+    g9diag::Diag diag({argv[1], alias, arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35", glim ? glimmer_kv_name(glimmer_kv_env(kv_type)) : kv_type == 2 ? "tq4" : kv_type == 1 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });
 

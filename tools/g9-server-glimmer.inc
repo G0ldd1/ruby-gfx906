@@ -178,7 +178,7 @@ class GlimmerEngine : public GenEngine {
     };
 
 public:
-    GlimmerEngine(const std::string & path, int n_ctx, const std::string & dflash, int dfl_n_max, int n_slots = 1) : n_ctx_(n_ctx), gate_(std::max(1, std::min(8, n_slots))) {
+    GlimmerEngine(const std::string & path, int n_ctx, const std::string & dflash, int dfl_n_max, int n_slots = 1, GlimmerKvMode kv = GlimmerKvMode::F16) : n_ctx_(n_ctx), gate_(std::max(1, std::min(8, n_slots))) {
         tx = std::make_unique<Text>(path);
         f_.open(path);
         mc_ = load_config(f_);
@@ -186,6 +186,7 @@ public:
         GlimmerOptions o;
         o.n_ctx = n_ctx;
         o.n_slots = gate_.n();
+        o.kv = kv;
         if (const char * e = getenv("G9_PCHUNK")) o.prefill_chunk = std::max(Glimmer::NMAX + 1, atoi(e));
         if (const char * e = getenv("G9_GL_SLOT_KEEP")) slot_keep_ = std::max(0, std::min(100, atoi(e)));
         // batched decode: on with several slots (G9_GL_BATCH=1: with one slot too, =0: the turns), columns a pass G9_GL_BATCH_COLS

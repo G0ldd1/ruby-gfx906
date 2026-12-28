@@ -95,11 +95,12 @@ static int glimmer_lookup(const std::vector<int32_t> & h, int32_t * out, int nma
 // that give the same state print the same line), --pp N (prefill bench).
 static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const std::vector<int32_t> & toks, const std::string & prompt,
                        const char * path, bool chat, bool pfile, int n_gen, int n_ctx, SamplerParams sp, bool check_n, bool check_pf_, int pp,
-                       bool lookup, const std::string & dflash, int dfl_n_max, bool unsupported) {
+                       bool lookup, const std::string & dflash, int dfl_n_max, GlimmerKvMode kv, bool unsupported) {
     if (unsupported) { fprintf(stderr, "g9-gen: Muse Glimmer runs plain decode, --lookup, --dflash-file, --check-n, --check-pf and --pp (no --batch, --depth, --image)\n"); return 1; }
     auto is_end = [](int32_t t) { return t == glimmer::tok::kEot || t == glimmer::tok::kEos; };
     try {
         GlimmerOptions go;
+        go.kv = kv;
         go.n_ctx = std::max(n_ctx, (int) toks.size() + n_gen + Glimmer::NMAX);
         if (pp > 0) go.n_ctx = std::max(go.n_ctx, pp + 64);
         if (!dflash.empty()) {   // the drafter beside the model on the home card
@@ -109,7 +110,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
         }
         if (g_check_multi > 0) { go.n_slots = std::max(1, std::min(8, g_check_multi)); go.n_batch = Glimmer::BMAX; }
         if (g_check_copy) go.n_slots = 2;
-        go.n_ctx = fit_glimmer_ctx(f, gc, go.prefill_chunk, dflash.empty() ? 0 : dfl2::NTAP, go.n_ctx, true, path, go.n_slots);
+        go.n_ctx = fit_glimmer_ctx(f, gc, go.prefill_chunk, dflash.empty() ? 0 : dfl2::NTAP, go.n_ctx, true, path, go.n_slots, (int) go.kv);
         Glimmer m(f, gc, go);
         G9_CK(hipSetDevice(m.home_device()));
         std::unique_ptr<DFlash2Drafter> dft;
@@ -492,7 +493,8 @@ int main(int argc, char ** argv) {
             if (v == "f16") kv_type = 0;
             else if (v == "q8_0") kv_type = 1;
             else if (v == "tq4") kv_type = 2;
-            else { fprintf(stderr, "g9-gen: unknown --kv %s (expected f16, q8_0, or tq4)\n", v.c_str()); return 1; }
+            else if (v == "f16-q8_0") kv_type = 3;   // Muse Glimmer: only V in q8_0
+            else { fprintf(stderr, "g9-gen: unknown --kv %s (expected f16, q8_0, tq4, or f16-q8_0 for Muse Glimmer)\n", v.c_str()); return 1; }
         }            // KV cache type: f16 (default), q8_0, or tq4
         else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF; "none": no auto-pickup (mtp_head.h)            // forward_n / commit vs decode(), logits bit for bit
         else if (a == "--dflash") dflash = next();   // Qwen4, greedy: drafts from a DFlash2 GGUF (Muse Glimmer: as --dflash-file)
@@ -787,7 +789,7 @@ int main(int argc, char ** argv) {
         if (mtp_d == 0) dflash.clear();   // --mtp 0: no drafter (A/B)
         else if (mtp_d > 0) dfl_n_max = std::min(dfl_n_max, mtp_d);
         return run_glimmer(f, mc.glim, tx, toks, prompt, argv[1], chat, pfile, n_gen, n_ctx, sp, check_n, check_pf_, pp, lookup, dflash,
-                           dfl_n_max, batch || depth || !image.empty());
+                           dfl_n_max, glimmer_kv_of(kv_type), batch || depth || !image.empty());
     }
     if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-gen: unsupported architecture\n"); return 1; }
     if (kv_host) setenv("G9_KV_HOST", "1", 1);   // fit_qwen and the constructor read it

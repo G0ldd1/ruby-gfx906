@@ -53,7 +53,8 @@ their slot to another one.
 - Ruby runs one chat at a time by default and queues concurrent requests. `--slots N` (up to 8) keeps N chats, each with
   its own KV cache of `--ctx` tokens, so memory for the cache grows with N. Chats that write at the same time share each
   decode pass, and a chat's reply is the one it would get alone. Files with Q8_0 attention, such as Q4_K_M, give each chat a pass in turn
-  unless you set `G9_GL_BATCH_Q8_ATTN=1` on one card. The KV cache uses f16.
+  unless you set `G9_GL_BATCH_Q8_ATTN=1` on one card. The KV cache uses f16 unless you ask for `--kv f16-q8_0` or `--kv q8_0`
+  (or `G9_KV`): smaller, and a little less exact. They work with several chats, chat resume and two cards.
 - With several slots, a new chat that starts with the same tokens as a chat in another slot (one long system prompt for
   several agents, a conversation that forks) normally reads those tokens again. `G9_GL_PREFIX_SHARE` lets it copy them
   from the other slot's cache on the cards instead. It is off by default, because a copy shows: the reply starts sooner

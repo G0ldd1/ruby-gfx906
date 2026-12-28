@@ -1,5 +1,6 @@
 #include "fit.h"
 #include "flint.h"
+#include "glimmer.h"
 #include "glimmer_ts.h"
 #include "device.h"
 #include "mv.h"
@@ -319,7 +320,8 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
     return p;
 }
 
-FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank) {
+FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank, int kv_mode) {
+    if (const char * e = getenv("G9_KV"); kv_mode == 0 && e && *e) kv_mode = (int) parse_glimmer_kv(e);
     const GlimmerConfig c = rank >= 0 ? glimmer_ts_config(c0) : c0;
     const bool tied = f.find("output.weight") == nullptr;
     FitPlan p;
@@ -340,7 +342,8 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     big = std::max({2 * F * E, (2 * HQ + 2 * HK) * E, F * E});
     (void) lm;
     const size_t T = (size_t) std::max(chunk, 24), NMAX = 24;
-    const size_t row = HK * 2 * 2;   // K + V of a position, f16
+    const size_t q8r = (size_t) c.n_head_kv * 136;   // a q8_0 row: 128 bytes and 4 scales a head (glimmer.hip GlKvQ8Head)
+    const size_t row = (kv_mode == 2 ? q8r : HK * 2) + (kv_mode ? q8r : HK * 2);   // K + V of a position: f16, f16-q8_0, q8_0
     p.per_token = (size_t) c.n_global() * row;
     // SWA layers: a window of n_swa - 1 rows plus a pass (chunk) and the shift scratch (glimmer.hip swa_slide)
     p.per_slot = (size_t) c.n_swa_layers() * (c.n_swa + T) * row + (size_t) c.n_swa * row;
@@ -354,7 +357,7 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
 }
 
 int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path,
-                    int n_slots) {
+                    int n_slots, int kv_mode) {
     n_slots = std::max(1, n_slots);
     // several slots decode in one pass of up to 64 columns (Glimmer::forward_multi): 40 more rows of logits and attention partials
     auto wide = [&](FitPlan & p, const GlimmerConfig & cr, bool lm, int nch) {
@@ -362,7 +365,7 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
     };
     const char * tse = getenv("G9_TSPLIT");
     if (!(tse && *tse)) {
-        FitPlan p = fit_glimmer_est(f, c, chunk, n_taps, -1);
+        FitPlan p = fit_glimmer_est(f, c, chunk, n_taps, -1, kv_mode);
         wide(p, c, true, 128);
         p.free = device_free_bytes();
         p.total = device_total_bytes();
@@ -374,7 +377,7 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
     int prev = 0;
     G9_CK(hipGetDevice(&prev));
     for (int r = 0; r < 2; ++r) {
-        pr[r] = fit_glimmer_est(f, c, chunk, n_taps, r);
+        pr[r] = fit_glimmer_est(f, c, chunk, n_taps, r, kv_mode);
         wide(pr[r], glimmer_ts_config(c), r == 0, 256);
         G9_CK(hipSetDevice(r ? b : a));
         pr[r].free = device_free_bytes();
