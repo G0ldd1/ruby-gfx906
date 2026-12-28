@@ -140,6 +140,20 @@ int main(int argc, char ** argv) {
                        Cascade::matches(lm) ? "Cascade-3 uses packed projections and native embedding rows" : "unknown Nemotron geometry");
                 return 0;
             }
+            if (lm.arch == Arch::NEMOCHONK) {
+                printf("# arch nemochonk tied 0 n_expert_used %d\n", lm.nemo.active_experts);
+                for (const auto & w : plan_nemochonk_weights(f, lm.nemo)) {
+                    const auto & t = *w.tensor;
+                    const auto & mat = w.layout;
+                    if (!mat.blck) continue;
+                    const int b = block_of(t.name);
+                    const char * role = b < 0 ? "head" : b >= lm.nemo.layers ? "mtp" : "trunk";
+                    printf("M\t%s\t%d\t%s\t%lld\t%lld\t%lld\t%d\t1\t%s\tv4\t%d\t0\n",
+                           t.name.c_str(), int(t.type), type_name(t.type), (long long) mat.K, (long long) mat.N,
+                           (long long) mat.n_mat, mat.n_mat > 1 ? lm.nemo.active_experts : 1, role, int(mat.type));
+                }
+                return 0;
+            }
             layouts(f, lm); return 0;
         }
         printf("%s\n  arch %s, %zu tensors, %.2f GB\n", f.path().c_str(), f.arch().c_str(), f.tensors().size(), f.file_size() / 1e9);
@@ -181,6 +195,12 @@ int main(int argc, char ** argv) {
                 printf("  %s\n", plan.summary().c_str());
             } else if (qwen || mc.arch == Arch::NEMOTRON) fit_report(argv[1], f, mc.qwen, fit_gb);
             else if (mc.arch == Arch::GLIMMER) fit_report_glimmer(f, mc.glim, fit_gb);
+        }
+        if (fit && mc.arch == Arch::NEMOCHONK) {
+            const auto p = fit_nemochonk(f, mc.nemo);
+            printf("  fit: weights %zu B, recurrent state %zu B, scratch %zu B, cache and scores %zu B/token, reserve %zu B, max ctx %d\n",
+                   p.weights, p.state, p.scratch, p.cache_per_token, p.reserve,
+                   p.max_ctx(size_t(fit_gb * 1e9), mc.nemo.max_ctx));
         }
     } catch (std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());

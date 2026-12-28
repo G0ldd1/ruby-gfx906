@@ -12,6 +12,7 @@
 #include "flint.h"
 #include "glimmer.h"
 #include "cascade.h"
+#include "nemochonk.h"
 #include <memory>
 #include "device.h"
 #include <cstdio>
@@ -71,6 +72,7 @@ int main(int argc, char ** argv) {
     std::unique_ptr<Flint> fm;
     std::unique_ptr<Glimmer> gm;
     std::unique_ptr<Cascade> cm;
+    std::unique_ptr<NemoChonk> nm;
     if (mc.arch == Arch::FLINT) {
         FlintOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true;   // --prefill: chunks of G9_FLINT_UB (1024) tokens through Flint::forward
         if (getenv("G9_FLINT_UB")) o.n_ubatch = atoi(getenv("G9_FLINT_UB"));
@@ -84,12 +86,16 @@ int main(int argc, char ** argv) {
     } else if (Cascade::matches(mc)) {
         if (pf) { fprintf(stderr, "g9-kld: Cascade-3 only supports sequential scoring\n"); return 2; }
         cm = std::make_unique<Cascade>(f, (int) n_ctx);
+    } else if (mc.arch == Arch::NEMOCHONK) {
+        if (pf) { fprintf(stderr, "g9-kld: NemoChonk only supports sequential scoring\n"); return 2; }
+        try { nm = std::make_unique<NemoChonk>(f, n_ctx); }
+        catch (const std::exception & e) { fprintf(stderr, "g9-kld: %s\n", e.what()); return 1; }
     } else {
         InkOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true;   // --prefill: chunks of G9_INK_UB (1024) tokens through Inkling::forward
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         im.reset(new Inkling(f, mc.ink, o));
     }
-    const int m_vocab = fm ? fm->n_vocab() : gm ? gm->n_vocab() : qm ? qm->n_vocab() : cm ? cm->n_vocab() : im->n_vocab();
+    const int m_vocab = fm ? fm->n_vocab() : gm ? gm->n_vocab() : qm ? qm->n_vocab() : cm ? cm->n_vocab() : nm ? mc.nemo.vocab : im->n_vocab();
     if (m_vocab != n_vocab) { fprintf(stderr, "vocab %d vs base %d\n", m_vocab, n_vocab); return 1; }
     printf("kld: %s vs %s\n  n_ctx %u, %d chunks (running %d), vocab %d, add_bos %d, scored %d per chunk (from position %d)\n", argv[1], argv[2],
            n_ctx, n_chunk, std::min(n_chunk, max_chunks), n_vocab, add_bos, nscore, first);
@@ -103,7 +109,7 @@ int main(int argc, char ** argv) {
     for (int ch = 0; ch < std::min(n_chunk, max_chunks); ++ch) {
         in.read((char *) base.data(), base.size() * 2);
         if (!in) { fprintf(stderr, "short read at chunk %d\n", ch); return 1; }
-        if (fm) fm->reset(); else if (gm) gm->reset(); else if (qm) qm->reset(); else if (cm) cm->reset(); else im->reset();
+        if (fm) fm->reset(); else if (gm) gm->reset(); else if (qm) qm->reset(); else if (cm) cm->reset(); else if (nm) nm->reset(); else im->reset();
         const int32_t * tk = tokens.data() + (size_t) ch * n_ctx;
         double c_kld = 0; long c_same = 0;
         if (pf) {
@@ -132,10 +138,14 @@ int main(int argc, char ** argv) {
         }
         for (int j = 0; j < (int) n_ctx - 1; ++j) {
             const int tok = (j == 0 && add_bos) ? bos : tk[j];
-            if (!pf) { if (fm) fm->decode(tok); else if (gm) gm->decode(tok); else if (qm) qm->decode(tok); else if (cm) cm->decode(tok); else im->decode(tok); }
+            if (!pf) { if (nm) lg = nm->decode(tok); else if (fm) fm->decode(tok); else if (gm) gm->decode(tok); else if (qm) qm->decode(tok); else if (cm) cm->decode(tok); else im->decode(tok); }
             if (j < first) continue;
             if (pf) memcpy(lg.data(), all.data() + (size_t) (j - off) * n_vocab, (size_t) n_vocab * 4);
-            else if (fm) fm->logits_to_host(lg.data()); else if (gm) gm->logits_to_host(lg.data()); else if (qm) qm->logits_to_host(lg.data()); else if (cm) cm->logits_to_host(lg.data()); else im->logits_to_host(lg.data());
+            else if (fm) fm->logits_to_host(lg.data()); else if (gm) gm->logits_to_host(lg.data()); else if (qm) qm->logits_to_host(lg.data()); else if (cm) cm->logits_to_host(lg.data()); else if (im) im->logits_to_host(lg.data());
+            if (nm && std::any_of(lg.begin(), lg.end(), [](float x) { return !std::isfinite(x); })) {
+                fprintf(stderr, "g9-kld: NemoChonk chunk %d position %d: non-finite logits\n", ch, j);
+                return 1;
+            }
             const uint16_t * bp = base.data() + (size_t) (j - first) * nv;
             float scale, minlp;
             memcpy(&scale, bp, 4); memcpy(&minlp, bp + 2, 4);

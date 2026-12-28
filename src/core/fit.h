@@ -19,6 +19,12 @@ struct FitPlan {
     size_t need(int n_ctx, int n_slots) const;
     int max_ctx(int n_slots) const;   // largest context (a multiple of 1024) that fits; 0: not even the weights fit
 };
+// One context position across a set of blocks: the K/V rows each block caches, plus the indexer key each block keeps.
+struct CacheCharge {
+    size_t kv = 0, indexer = 0;
+    size_t total() const { return kv + indexer; }
+};
+CacheCharge cache_charge(int n_blocks, int kv_elements_per_block, int indexer_elements_per_block, int bytes_per_element);
 
 // Resolve the Qwen KV format before choosing an engine, estimating memory or loading weights.
 // As in the native loader, a nonzero format takes precedence over G9_KV.
