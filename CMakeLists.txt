@@ -150,6 +150,8 @@ g9_tool(g9-repack-test)
 g9_tool(g9-mvtest)
 g9_tool(g9-shortlist-test)   # the draft head's shortlist kernels alone: identity, survival, time against the whole head
 g9_tool(g9-dqtest)
+g9_tool(g9-iq-skinny-test)   # reads of 1 .. 16 tokens: the fused kernels against the CPU, and their time against the usual route
+g9_tool(g9-q2route)          # Q2_0 matrices: every dequantized value against ggml's
 g9_tool(g9-kld llama-common)
 g9_tool(g9-gen g9text)
 g9_tool(g9-vbench g9text)   # check passes of 1 .. 8 columns: ms a pass, logits against decode()

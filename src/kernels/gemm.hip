@@ -10,8 +10,10 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace g9 {
 
@@ -27,9 +29,12 @@ struct DqP {
     int64_t ldo;           // trans: fp16 values between k rows of out
 };
 
-static __device__ __forceinline__ uint32_t ld16(const uint8_t * p) { return (uint32_t) p[0] | (uint32_t) p[1] << 8; }
-static __device__ __forceinline__ uint32_t ld32(const uint8_t * p) { return ld16(p) | ld16(p + 2) << 16; }
-static __device__ __forceinline__ float ldh(const uint8_t * p) { __half_raw h; h.x = (uint16_t) ld16(p); return __half2float(__half(h)); }
+template <class Bytes>
+static __device__ __forceinline__ uint32_t ld16(Bytes p) { return (uint32_t) p[0] | (uint32_t) p[1] << 8; }
+template <class Bytes>
+static __device__ __forceinline__ uint32_t ld32(Bytes p) { return ld16(p) | ld16(p + 2) << 16; }
+template <class Bytes>
+static __device__ __forceinline__ float ldh(Bytes p) { __half_raw h; h.x = (uint16_t) ld16(p); return __half2float(__half(h)); }
 
 // byte offset of (row, superblock sb, word w) in a v4 matrix (repack.h v4_word_offset)
 static __device__ __forceinline__ size_t v4_off(const DqP & p, int64_t row, int64_t sb, int w) {
@@ -51,7 +56,17 @@ template <ggml_type T> struct DQ;
     static __device__ __forceinline__ void run(const uint8_t * b, int s, float * y); }; \
     __device__ __forceinline__ void DQ<T>::run(const uint8_t * b, int s, float * y)
 
-G9_DQ(GGML_TYPE_Q8_0, 32, 34) { const float d = ldh(b); for (int j = 0; j < 32; ++j) y[j] = (float) (int8_t) b[2 + j] * d; }
+// These decoders also accept a v4 byte reader so the fused path only
+// loads fields used by its sub-block, without a thread-local block copy.
+#define G9_DQ_BYTES(T, QK, BS) template <> struct DQ<T> { static constexpr int qk = QK, bs = BS; \
+    template <class Bytes, class Values> static __device__ __forceinline__ void run(Bytes b, int s, Values y); }; \
+    template <class Bytes, class Values> __device__ __forceinline__ void DQ<T>::run(Bytes b, int s, Values y)
+
+G9_DQ_BYTES(GGML_TYPE_Q8_0, 32, 34) {
+    const float d = ldh(b);
+#pragma unroll
+    for (int j = 0; j < 32; ++j) y[j] = (float) (int8_t) b[2 + j] * d;
+}
 G9_DQ(GGML_TYPE_Q4_0, 32, 18) {
     const float d = ldh(b);
     for (int j = 0; j < 16; ++j) { y[j] = ((int) (b[2 + j] & 0xF) - 8) * d; y[j + 16] = ((int) (b[2 + j] >> 4) - 8) * d; }
@@ -78,12 +93,22 @@ G9_DQ(GGML_TYPE_IQ4_NL, 32, 18) {
     const float d = ldh(b);
     for (int j = 0; j < 16; ++j) { y[j] = d * kvalues_iq4nl[b[2 + j] & 0xF]; y[j + 16] = d * kvalues_iq4nl[b[2 + j] >> 4]; }
 }
-G9_DQ(GGML_TYPE_IQ4_XS, 256, 136) {
+G9_DQ_BYTES(GGML_TYPE_IQ4_XS, 256, 136) {
     const float d = ldh(b);
     const int ls = ((b[4 + s / 2] >> 4 * (s % 2)) & 0xF) | (((ld16(b + 2) >> 2 * s) & 3) << 4);
     const float dl = d * (ls - 32);
-    const uint8_t * q = b + 8 + 16 * s;
+    const auto q = b + 8 + 16 * s;
+#pragma unroll
     for (int j = 0; j < 16; ++j) { y[j] = dl * kvalues_iq4nl[q[j] & 0xF]; y[j + 16] = dl * kvalues_iq4nl[q[j] >> 4]; }
+}
+// Q2_0 (ggml-common.h QK2_0 = 64): one fp16 scale, then 16 packed bytes - 64 two-bit codes, so 18 B a block and two
+// 32-value sub-blocks. Codes 00, 01, 10, 11 give -d, 0, +d, +2d (ggml-quants.c dequantize_row_q2_0). A block spans two
+// sub-blocks, so a caller whose tile covers several blocks must hand over the BLOCK's first byte: see k_dqt's QK == 64
+// arm. b is that byte, s is the sub-block inside it (0 or 1) - the same contract every other body here has.
+G9_DQ(GGML_TYPE_Q2_0, 64, 18) {
+    const float d = ldh(b);
+    const uint8_t * q = b + 2 + 8 * s;
+    for (int j = 0; j < 32; ++j) y[j] = (float) ((int) ((q[j >> 2] >> (2 * (j & 3))) & 3) - 1) * d;
 }
 G9_DQ(GGML_TYPE_Q2_K, 256, 84) {
     const float d = ldh(b + 80), mn = ldh(b + 82);
@@ -113,15 +138,17 @@ G9_DQ(GGML_TYPE_Q3_K, 256, 110) {
         for (int l = 0; l < 16; ++l) y[16 * h + l] = dl * ((int8_t) ((q[l] >> sh) & 3) - ((hm[l] & m) ? 0 : 4));
     }
 }
-static __device__ __forceinline__ void scale_min_k4(int j, const uint8_t * q, int & d, int & m) {
+template <class Bytes>
+static __device__ __forceinline__ void scale_min_k4(int j, Bytes q, int & d, int & m) {
     if (j < 4) { d = q[j] & 63; m = q[j + 4] & 63; }
     else { d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
 }
-G9_DQ(GGML_TYPE_Q4_K, 256, 144) {
+G9_DQ_BYTES(GGML_TYPE_Q4_K, 256, 144) {
     const float d = ldh(b), mn = ldh(b + 2);
     int sc, m; scale_min_k4(s, b + 4, sc, m);
     const float d1 = d * sc, m1 = mn * m;
-    const uint8_t * q = b + 16 + 32 * (s / 2);
+    const auto q = b + 16 + 32 * (s / 2);
+#pragma unroll
     for (int l = 0; l < 32; ++l) y[l] = d1 * ((s & 1) ? q[l] >> 4 : q[l] & 0xF) - m1;
 }
 G9_DQ(GGML_TYPE_Q5_K, 256, 176) {
@@ -131,55 +158,64 @@ G9_DQ(GGML_TYPE_Q5_K, 256, 176) {
     const uint8_t * q = b + 48 + 32 * (s / 2), * qh = b + 16;
     for (int l = 0; l < 32; ++l) y[l] = d1 * (((s & 1) ? q[l] >> 4 : q[l] & 0xF) + ((qh[l] >> s) & 1 ? 16 : 0)) - m1;
 }
-G9_DQ(GGML_TYPE_Q6_K, 256, 210) {
+G9_DQ_BYTES(GGML_TYPE_Q6_K, 256, 210) {
     const float d = ldh(b + 208);
     const int n = s / 4, k = s % 4;
-    const uint8_t * ql = b + 64 * n + (k & 1) * 32, * qh = b + 128 + 32 * n;
-    const int8_t * sc = (const int8_t *) (b + 192 + 8 * n);
+    const auto ql = b + 64 * n + (k & 1) * 32, qh = b + 128 + 32 * n;
+    const auto sc = b + 192 + 8 * n;
+#pragma unroll
     for (int l = 0; l < 32; ++l) {
         const int nib = k >= 2 ? ql[l] >> 4 : ql[l] & 0xF;
         const int q = (int8_t) ((nib | (((qh[l] >> (2 * k)) & 3) << 4))) - 32;
-        y[l] = d * sc[l / 16 + 2 * k] * q;
+        y[l] = d * (int8_t) sc[l / 16 + 2 * k] * q;
     }
 }
-G9_DQ(GGML_TYPE_IQ2_XXS, 256, 66) {
+G9_DQ_BYTES(GGML_TYPE_IQ2_XXS, 256, 66) {
     const float d = ldh(b);
     const uint32_t a0 = ld32(b + 2 + 8 * s), a1 = ld32(b + 6 + 8 * s);
     const float db = d * (0.5f + (a1 >> 28)) * 0.25f;
+#pragma unroll
     for (int l = 0; l < 4; ++l) {
         const uint8_t * grid = (const uint8_t *) (iq2xxs_grid + ((a0 >> 8 * l) & 255));
         const uint8_t signs = ksigns_iq2xs[(a1 >> 7 * l) & 127];
+#pragma unroll
         for (int j = 0; j < 8; ++j) y[8 * l + j] = db * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
     }
 }
-G9_DQ(GGML_TYPE_IQ2_XS, 256, 74) {
+G9_DQ_BYTES(GGML_TYPE_IQ2_XS, 256, 74) {
     const float d = ldh(b);
     const float db[2] = {d * (0.5f + (b[66 + s] & 0xF)) * 0.25f, d * (0.5f + (b[66 + s] >> 4)) * 0.25f};
+#pragma unroll
     for (int l = 0; l < 4; ++l) {
         const uint32_t q = ld16(b + 2 + 2 * (4 * s + l));
         const uint8_t * grid = (const uint8_t *) (iq2xs_grid + (q & 511));
         const uint8_t signs = ksigns_iq2xs[q >> 9];
+#pragma unroll
         for (int j = 0; j < 8; ++j) y[8 * l + j] = db[l / 2] * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
     }
 }
-G9_DQ(GGML_TYPE_IQ2_S, 256, 82) {
+G9_DQ_BYTES(GGML_TYPE_IQ2_S, 256, 82) {
     const float d = ldh(b);
     const float db[2] = {d * (0.5f + (b[74 + s] & 0xF)) * 0.25f, d * (0.5f + (b[74 + s] >> 4)) * 0.25f};
-    const uint8_t * qs = b + 2 + 4 * s, * sg = b + 34 + 4 * s;
+    const auto qs = b + 2 + 4 * s, sg = b + 34 + 4 * s;
     const uint32_t qh = b[66 + s];
+#pragma unroll
     for (int l = 0; l < 4; ++l) {
         const uint8_t * grid = (const uint8_t *) (iq2s_grid + (qs[l] | ((qh << (8 - 2 * l)) & 0x300)));
+#pragma unroll
         for (int j = 0; j < 8; ++j) y[8 * l + j] = db[l / 2] * grid[j] * (sg[l] & kmask_iq2xs[j] ? -1.f : 1.f);
     }
 }
-G9_DQ(GGML_TYPE_IQ3_XXS, 256, 98) {
+G9_DQ_BYTES(GGML_TYPE_IQ3_XXS, 256, 98) {
     const float d = ldh(b);
-    const uint8_t * qs = b + 2 + 8 * s;
+    const auto qs = b + 2 + 8 * s;
     const uint32_t a = ld32(b + 66 + 4 * s);
     const float db = d * (0.5f + (a >> 28)) * 0.5f;
+#pragma unroll
     for (int l = 0; l < 4; ++l) {
         const uint8_t signs = ksigns_iq2xs[(a >> 7 * l) & 127];
         const uint8_t * g1 = (const uint8_t *) (iq3xxs_grid + qs[2 * l]), * g2 = (const uint8_t *) (iq3xxs_grid + qs[2 * l + 1]);
+#pragma unroll
         for (int j = 0; j < 4; ++j) {
             y[8 * l + j] = db * g1[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
             y[8 * l + j + 4] = db * g2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f);
@@ -228,20 +264,26 @@ G9_DQ(GGML_TYPE_IQ1_M, 256, 56) {
     }
 }
 
-// R4 super-block (repack.h): d, 2 zero bytes, scales, then 16 code bytes a sub-block
-static __device__ __forceinline__ void dq_r4(const uint8_t * b, int kind, int s, float * y) {
+// R4 super-block (repack.h): d, 2 zero bytes, scales, then 16 code bytes a sub-block.
+static __device__ __forceinline__ float r4_value(int kind, float d, int scale, int code) {
+    const float db = kind == 1 ? d * (0.5f + (float) scale) * 0.5f :
+                     kind == 2 ? d * (float) (1 + 2 * scale) : d * (0.5f + (float) scale) * 0.25f;
+    const int mi = code & 7;
+    const int mag = kind == 1 ? (mi == 7 ? 62 : 4 + 8 * mi) :
+                    kind == 2 ? 1 + 2 * mi : (mi == 0 ? 8 : mi == 1 ? 25 : 43);   // repack.cpp MX / MS / M2
+    return db * (float) (code & 8 ? -mag : mag);
+}
+
+template <class Values>
+static __device__ __forceinline__ void dq_r4(const uint8_t * b, int kind, int s, Values y) {
     const float d = ldh(b);
     const bool H = kind >= 4;
-    int s0, s1;
-    if (H) { s0 = b[4 + s] & 15; s1 = b[4 + s] >> 4; }
-    else   { s0 = s1 = (ld32(b + 4) >> 4 * s) & 15; }
+    const int scales = H ? b[4 + s] : (ld32(b + 4) >> (4 * s)) & 15;
     const uint8_t * q = b + (H ? 16 : 8) + 16 * s;
     for (int j = 0; j < 32; ++j) {
-        const int sh = j < 16 ? s0 : s1;
-        const float db = kind == 1 ? d * (0.5f + (float) sh) * 0.5f : kind == 2 ? d * (float) (1 + 2 * sh) : d * (0.5f + (float) sh) * 0.25f;
-        const int code = (q[j & 15] >> (j < 16 ? 0 : 4)) & 15, mi = code & 7;
-        const int mag = kind == 1 ? (mi == 7 ? 62 : 4 + 8 * mi) : kind == 2 ? 1 + 2 * mi : (mi == 0 ? 8 : mi == 1 ? 25 : 43);   // repack.cpp MX / MS / M2
-        y[j] = db * (float) (code & 8 ? -mag : mag);
+        const int shift = j < 16 ? 0 : 4;
+        const int scale = (H ? scales >> shift : scales) & 15;
+        y[j] = r4_value(kind, d, scale, (q[j & 15] >> shift) & 15);
     }
 }
 
@@ -283,6 +325,9 @@ __global__ void __launch_bounds__(256) k_dq(const uint8_t * __restrict__ mat, Dq
     put32(out, p, n, s, y, trans);
 }
 
+#undef G9_DQ_BYTES
+#include "gemm_skinny.inc"
+
 // transposed dequant of ROW / R4 matrices, tiled: a block takes 64 rows x 256 k; the tile's raw bytes are staged in LDS
 // with coalesced 16-bit loads (each row's 256 k are contiguous), then wave w decodes sub-blocks 2w, 2w + 1 of every
 // row (lane = row) and stores them as [k][N] (a wave writes 128 contiguous bytes an instruction).
@@ -307,7 +352,8 @@ __global__ void __launch_bounds__(256) k_dqt(const uint8_t * __restrict__ mat, D
         float y[32];
         if (R4) dq_r4(rb, p.r4, sl, y);
         else if (QK == 32) DQ<T>::run(rb + sl * BS, 0, y);
-        else DQ<T>::run(rb, sl, y);
+        else if (QK == 64) DQ<T>::run(rb + (sl >> 1) * BS, sl & 1, y);   // a 256-k tile is 4 blocks of 18 B: hand over the block, pass the sub-block
+        else DQ<T>::run(rb, sl, y);                                       // QK == 256: a 256-k tile IS one block, so rb is already its first byte
         __half * o = out + (kt * 256 + sl * 32) * p.ldo + n0 + r;
 #pragma unroll
         for (int j = 0; j < 32; ++j) o[(int64_t) j * p.ldo] = __float2half(y[j]);
@@ -378,7 +424,8 @@ bool dq_supported(ggml_type t) {
         case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16: case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS: case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S:
-        case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M: return true;
+        case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_Q2_0: return true;
         default: return false;
     }
 }
@@ -407,7 +454,7 @@ void dq_f16(const DevMat & W, int64_t m, void * outv, bool trans, hipStream_t st
             G9_C(GGML_TYPE_Q8_0) G9_C(GGML_TYPE_Q4_0) G9_C(GGML_TYPE_Q4_1) G9_C(GGML_TYPE_Q5_0) G9_C(GGML_TYPE_Q5_1) G9_C(GGML_TYPE_IQ4_NL)
             G9_C(GGML_TYPE_IQ4_XS) G9_C(GGML_TYPE_Q2_K) G9_C(GGML_TYPE_Q4_K) G9_C(GGML_TYPE_Q5_K) G9_C(GGML_TYPE_Q6_K)
             G9_C(GGML_TYPE_IQ2_XXS) G9_C(GGML_TYPE_IQ2_XS) G9_C(GGML_TYPE_IQ2_S) G9_C(GGML_TYPE_IQ3_XXS) G9_C(GGML_TYPE_IQ3_S)
-            G9_C(GGML_TYPE_IQ1_S) G9_C(GGML_TYPE_IQ1_M)
+            G9_C(GGML_TYPE_IQ1_S) G9_C(GGML_TYPE_IQ1_M) G9_C(GGML_TYPE_Q2_0)
 #undef G9_C
             default: break;
         }
@@ -417,7 +464,7 @@ void dq_f16(const DevMat & W, int64_t m, void * outv, bool trans, hipStream_t st
         G9_C(GGML_TYPE_Q8_0) G9_C(GGML_TYPE_Q4_0) G9_C(GGML_TYPE_Q4_1) G9_C(GGML_TYPE_Q5_0) G9_C(GGML_TYPE_Q5_1) G9_C(GGML_TYPE_IQ4_NL)
         G9_C(GGML_TYPE_IQ4_XS) G9_C(GGML_TYPE_Q2_K) G9_C(GGML_TYPE_Q3_K) G9_C(GGML_TYPE_Q4_K) G9_C(GGML_TYPE_Q5_K) G9_C(GGML_TYPE_Q6_K)
         G9_C(GGML_TYPE_IQ2_XXS) G9_C(GGML_TYPE_IQ2_XS) G9_C(GGML_TYPE_IQ2_S) G9_C(GGML_TYPE_IQ3_XXS) G9_C(GGML_TYPE_IQ3_S)
-        G9_C(GGML_TYPE_IQ1_S) G9_C(GGML_TYPE_IQ1_M)
+        G9_C(GGML_TYPE_IQ1_S) G9_C(GGML_TYPE_IQ1_M) G9_C(GGML_TYPE_Q2_0)
 #undef G9_C
         case GGML_TYPE_F32:  k_dq_f<0><<<gr, 256, 0, st>>>(mat, p, out, tr); break;
         case GGML_TYPE_F16:  k_dq_f<1><<<gr, 256, 0, st>>>(mat, p, out, tr); break;
@@ -1225,6 +1272,8 @@ Gemm::Gemm(hipStream_t s, bool own_queue) : st_(s) {
     G9_RB(rocblas_set_stream(h, s));
     h_ = h;
     prof_ = getenv("G9_GEMM_PROF") != nullptr;
+    const char * skinny = getenv("G9_GEMM_SKINNY");
+    skinny_ = skinny && !strcmp(skinny, "1");
     pipe_ = getenv("G9_GEMM_SYNC") == nullptr && !prof_;
     { if (own_queue) sdq_ = stream_own_queue(0); else G9_CK(hipStreamCreateWithFlags(&sdq_, hipStreamNonBlocking)); }
     for (int i = 0; i < 2; ++i) { G9_CK(hipEventCreateWithFlags(&ev_dq_[i], hipEventDisableTiming)); G9_CK(hipEventCreateWithFlags(&ev_mm_[i], hipEventDisableTiming)); }
@@ -1235,6 +1284,9 @@ void Gemm::set_stream(hipStream_t s) {
 }
 
 Gemm::~Gemm() {
+    if (getenv("G9_GEMM_SKINNY_TRACE")) {
+        std::fprintf(stderr, "gemm: fused skinny launches %llu\n", skinny_dispatches_);
+    }
     if (h_) rocblas_destroy_handle((rocblas_handle) h_);
     for (int i = 0; i < 2; ++i) { (void) hipEventDestroy(ev_dq_[i]); (void) hipEventDestroy(ev_mm_[i]); }
     if (sdq_) (void) hipStreamDestroy(sdq_);
@@ -1312,6 +1364,14 @@ void Gemm::begin() {
 }
 
 void Gemm::run(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt) {
+    if (ldo != W.L.N && ldo >= W.L.N && skinny_ && !xjoin && (skinny_force_ || int8_path(W))) {
+        const auto route = skinny_route(W.L, ldx, nt, skinny_force_);
+        if (route != SkinnyRoute::None) {
+            run_skinny(W, x, ldx, out, ldo, nt, route, st_);
+            ++skinny_dispatches_;
+            return;
+        }
+    }
     if (ldo != W.L.N) throw std::runtime_error("gemm: ldo != N");
     const DevMat * w1 = &W;
     run_multi(&w1, 1, x, ldx, &out, nt);
@@ -1328,6 +1388,21 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
         g.w[j] = W[j];
         if (W[j]->L.K != W[0]->L.K) throw std::runtime_error("gemm: K differs in a group");
         g.i8 = g.i8 && dq8_supported(W[j]->L.type);
+    }
+    // Benchmark controls can force a route. Normal dispatch admits the
+    // entire group against the native int8 crossover before any launch.
+    if (skinny_ && !xjoin && (skinny_force_ || g.i8)) {
+        SkinnyRoute routes[4];
+        bool supported = true;
+        for (int j = 0; j < nw; ++j) {
+            routes[j] = skinny_route(W[j]->L, ldx, nt, skinny_force_);
+            supported &= routes[j] != SkinnyRoute::None;
+        }
+        if (supported) {
+            for (int j = 0; j < nw; ++j) run_skinny(*W[j], x, ldx, out[j], W[j]->L.N, nt, routes[j], st_);
+            skinny_dispatches_ += nw;
+            return;
+        }
     }
     if (g.i8)
         for (int j = 0; j < nw; ++j) { if (dq8_s16(W[j]->L)) g.sp = 2; if (dq8_min(W[j]->L)) g.mn = true; }

@@ -69,6 +69,9 @@ public:
     // run_i8, if it is on exactly that x (ldx K, nt rows, no xjoin), skip its k_qx. Any other run_i8 drops it.
     void qx_for(int nt, int64_t K, int8_t ** xq, float ** xd, float ** xs);
     void preq(const float * x, int nt, int64_t K) { pq_x_ = x; pq_nt_ = nt; pq_K_ = K; }
+    // Opt into the fused routes for reads of a few tokens (G9_GEMM_SKINNY=1, gemm_skinny.inc). force: any supported shape,
+    // for the measuring tool, also where it is not faster.
+    void set_skinny(bool on, bool force = false) { skinny_ = on; skinny_force_ = on && force; }
     void set_stream(hipStream_t s);   // the old one must be idle
     // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over a KV cache (kv_type: 0 f16, 1 q8_0):
     // ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
@@ -98,6 +101,9 @@ private:
     DevBuf qx_;                    // int8 path: activations (int8, scales, 16-sums)     // attention: q fp16, scores fp32, probabilities fp16, output fp32
     DevBuf lra_, lrb_, lry_;       // low_rank: A and B in fp32, A x
     DevBuf qh_;                    // xjoin: this card's half of qx_
+    bool skinny_force_ = false;
+    unsigned long long skinny_dispatches_ = 0;
+    bool skinny_ = false;          // gfx906 fused float GEMV/GEMM, G9_GEMM_SKINNY=1
     DevBuf slot_[2];               // fp16 weights: prefetched (slot i & 1 for matmul i), or dequantised in place (slot 0)
     Grp slot_mat_[2];
     int slot_pos_[2] = {-1, -1};

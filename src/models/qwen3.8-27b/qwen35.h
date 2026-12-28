@@ -49,6 +49,13 @@ class Gemm;
 struct LowRankMul;
 
 bool qwen35_is_mat(const TensorInfo & t, bool qwen4);   // the tensors Qwen35 uploads as matrices (Weights::load is_mat)
+// The types Qwen35 routes through the fp16 dequant prefill: its fused wide-batch group, its wide-batch single matrix,
+// and the load-time kernel check that refuses a matrix with no prefill route. Narrower than gemm.h dq_supported by
+// Q2_0: that dequantiser exists, but the route it would take has not been compared with the matvec-chunk path it
+// replaces (BL-114). Until that comparison exists every Qwen file keeps the numbers, timings and load-time refusals it
+// has today. Q2_0 experts, output.weight / token_embd.weight and the raw GDN rows do not come here at all: they are
+// exempt in matrix_kernel_gap before the route is asked, and mv() never sees them as prefill matrices.
+bool qwen35_prefill_route(ggml_type t);
 struct TsGroup;
 struct TsComm;
 
