@@ -49,6 +49,64 @@ At 128K context (UD-IQ3_XXS, one 131,072-token window scored at its end): decode
 MTP is lossless: `g9-gen --check-n --mtp 1` runs several tokens in one pass and checks every column against
 one-token decode, 0 of 2,113 columns differ. Log: [kld-mi50.txt](kld-mi50.txt).
 
+## Two MI50 cards (Q8_0)
+
+Measured on two MI50 32 GB cards (ROCm 7.11), `Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf`, Ruby 2.2.4 plus this
+branch, 2026-12-29. Fixed 4007-token prompt, temperature 1.0, `max_tokens 128`, 1 warm-up + 3 runs; decode from the
+same runs. Log: [dual-mi50.txt](dual-mi50.txt).
+
+| Configuration | Prefill (tok/s) | Decode (tok/s) |
+|---|--:|--:|
+| Layer split, recommended prefill config | **884.9** | 52.40 |
+| Tensor split, fp32 exchange | 559.3 | 86.26 |
+| Tensor split, `G9_TS_EXCH=bf16` | 622.3 | **87.07** |
+| Tensor split, `G9_TS_EXCH=bf16`, 8.2K-token prompt | 603.2 | 82.04 |
+
+- Layer split: `G9_SPLIT=0,1:32 G9_PCHUNK=192 G9_ATTN_PF_Q8=1 G9_ATTN_PF_MAX=0`, `--ctx 65536 --kv q8_0 --mtp 3 --mtp-gap 2`.
+  On 2.2.3 the same config gave 768.4 / 53.3; on 2.2.4 with the automatic K (35) it gave 618.0 prefill.
+- Tensor split: `G9_TSPLIT=0,1 G9_ATTN_PF_Q8=1 G9_TS_KB=4096 G9_DRAFT_SHORTLIST=1 G9_ATTNQ_Q8=1 G9_ATTN_PF_MAX=0`,
+  `--ctx 262144 --kv q8_0 --mtp 4 --mtp-gap 2 --mtp-file none`; add `G9_TS_EXCH=bf16` for the last two rows.
+  The two architectures differ: the layer split reads prompts faster, the tensor split writes replies faster.
+- The exchange is the tensor split's largest cost: `G9_TS_EXCH=bf16` cuts the per-layer all-reduce from 8 to 6 bytes
+  an element and adds about 11 % prefill at about the same decode speed. `G9_TS_EXCH=i8` (2.1 bytes a element,
+  per-32 group scale) passes the KLD gate but measures 538 t/s prefill (compute-bound on gfx906); `G9_TS_EXCH=f16`
+  measures 574 t/s.
+
+Quality on the tensor split (same KLD gate as above; `g9-kld --chunks 4`):
+
+| Exchange | Mean KLD (same top) |
+|---|--:|
+| fp32 (default) | 0.000456 (99.314 %) |
+| f16 | 0.000503 (98.824 %) |
+| bf16 | 0.000415 (99.118 %) |
+| i8 | 0.000957 (98.529 %) |
+
+`tests/tsum_check.sh` runs `g9-vbench --check` for all four exchange modes: every width checked is bit-identical to
+one-token decode (0 columns differ). `tests/qwen38_ts_opts.sh` checks the greedy text stays identical with
+`G9_ATTN_PF_MAX=0`, `G9_DRAFT_SHORTLIST=1` and `G9_ATTNQ_Q8=1`, and gates f16 / bf16 / i8 with `g9-kld`.
+
+Two chats at once on the tensor split: `tests/qwen38_ts_conc.py` sends two identical greedy chats together and checks
+both match one chat alone; both streams overlap (neither waits for the other to finish), and a streaming chat keeps
+writing while a ~1.7K-token prompt is read on the other slot (the read yields between chunks). With the scheduler
+fix in this branch, two 60-token chats finish together in 2.07 s (before, the second waited for the first to finish
+at 0.85 s and started at 1.27 s).
+
+Reproduce:
+
+```bash
+# layer split (prefill-oriented)
+G9_SPLIT=0,1:32 G9_PCHUNK=192 G9_ATTN_PF_Q8=1 G9_ATTN_PF_MAX=0 ./build/bin/g9-server Qwen3.8-27B-Q8_0.gguf \
+  --port 8020 --ctx 65536 --kv q8_0 --mtp 3 --mtp-gap 2 --slots 2 --batch-max 4 --alias qwen38 --api-key KEY
+# tensor split (decode-oriented)
+G9_TSPLIT=0,1 G9_ATTN_PF_Q8=1 G9_TS_KB=4096 G9_DRAFT_SHORTLIST=1 G9_ATTNQ_Q8=1 G9_ATTN_PF_MAX=0 G9_TS_EXCH=bf16 \
+  ./build/bin/g9-server Qwen3.8-27B-Q8_0.gguf --port 8030 --ctx 262144 --kv q8_0 --mtp 4 --mtp-gap 2 \
+  --mtp-file none --slots 2 --batch-max 4 --alias qwen38 --api-key KEY
+# checks (from the repository root)
+tests/tsum_check.sh build/bin Qwen3.8-27B-Q8_0.gguf --widths 1,2,4
+TS_KLD_BASE=qwen38.kldbase tests/qwen38_ts_opts.sh build/bin Qwen3.8-27B-Q8_0.gguf
+RUBY_API_KEY=KEY python3 tests/qwen38_ts_conc.py http://127.0.0.1:8030 qwen38
+```
+
 ## Fine-tunes
 
 These Qwen3.8-27B files pass the same KLD gate, a speed check against llama.cpp-gfx906 on the same file, and a
