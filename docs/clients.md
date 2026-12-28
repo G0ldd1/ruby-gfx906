@@ -238,15 +238,16 @@ For Google's SDK, see the [Gemini API](gemini.md).
 
 ### Thinking budgets
 
-On Qwen, start the server with `G9_THINK_ROOM=1` to
+On Qwen and Muse Glimmer, start the server with `G9_THINK_ROOM=1` to
 ask the model to wrap up its reasoning before it runs out of output tokens. With 2,048 tokens available,
 Ruby starts closing the thinking block after 1,536 reasoning tokens at the latest. The closing text also
 uses tokens. A smaller `reasoning_budget_tokens` value on a chat request or `thinking.budget_tokens` on
 an Anthropic request with thinking enabled brings that point forward. This still counts towards the
 request's total output limit. Requests for log probabilities skip this mechanism.
 
-On Qwen3.5 4B, thinking with structured JSON output reserves space by default. Set `G9_THINK_ROOM=0`
-to disable the reserve for all requests.
+On Qwen3.5 4B, thinking with structured JSON output reserves space by default. On Muse Glimmer, explicit
+client budgets (`reasoning_budget_tokens` / `thinking.budget_tokens`) are honoured by default without
+setting `G9_THINK_ROOM=1`. Set `G9_THINK_ROOM=0` to disable the reserve and budgets for all requests.
 
 ### Many requests with the same system prompt
 

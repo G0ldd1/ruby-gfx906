@@ -46,11 +46,13 @@
 // keeps 5 - 15 tokens a pass on code and tool calls, so a weak 6-token coincidence that verifies 23 drafts to keep 1 costs
 // more than it gains (an edit task: lookup 42 of 1012 drafts kept over 44 passes, DFlash-2 660 of 660).
 // How many of DFlash-2's drafts a pass verifies: g9-draftlen.h (G9_GL_DRAFT_ADAPT, default 1; 0: all of them, as before).
+// Each token of a reply, its grammar and its thinking budget: g9-glimmer-reply.h.
 // Stops on <|eot|> (200008) and <|end_of_text|> (200001), never on <|eom|> (200007): the turn goes on after a message.
 
 #include "read_cuts.h"
 #include "glimmer.h"
 #include "glimmer_chat.h"
+#include "g9-glimmer-reply.h"
 #include "glimmer_vision.h"
 #include "../src/models/muse-glimmer/dflash2.h"
 #include "g9-turn.h"
@@ -62,14 +64,11 @@
 #include <optional>
 #include <unordered_map>
 
-static bool glimmer_end(int32_t t) { return t == g9::glimmer::tok::kEot || t == g9::glimmer::tok::kEos; }
-
 // lookup drafts a pass at most (G9_GL_LOOKUP_N): GLW4_NT - 1 (15) fits pend + drafts in one k_gl_w4 weight read
 static int gl_lookup_n() {
     static const int n = std::max(1, std::min(Glimmer::NMAX - 1, getenv("G9_GL_LOOKUP_N") ? atoi(getenv("G9_GL_LOOKUP_N")) : GLW4_NT - 1));
     return n;
 }
-
 // lookup vs DFlash-2, per cycle in which both have drafts. It only picks drafts: the reply is plain decoding's either way.
 //   - a match shorter than min_len (G9_GL_LK_MIN, 8) leaves the cycle to DFlash-2
 //   - a lookup pass that keeps fewer than min(poor, its drafts) tokens (G9_GL_LK_POOR, a quarter of G9_GL_LOOKUP_N) starts a back-off: the next 2, 4,
@@ -429,7 +428,12 @@ public:
             const int V = m.n_vocab();
             Sampler smp(r.sp, V);
             const bool lp = r.logprobs >= 0;
-            const int tkK = !lp ? smp.topk_needed() : 0;   // 1: greedy, 2..64: GPU top-k, 0: full logits
+            GlReply<Text, Sampler> rp(*tx, smp, lp);
+            if (r.grammar) rp.grammar(*r.grammar);
+            if (r.think_room) rp.budget(max_new, r.think_max, r.gl_recipient, r.gl_wrap);
+            if (r.fim.prefix >= 0 || r.fim.suffix >= 0 || r.fim.middle >= 0 || r.fim.pad >= 0)
+                rp.extra_stop([fim = r.fim](int32_t y) { return fim.stops(y); });
+            const int tkK = rp.topk();   // 1: greedy, 2..64: GPU top-k, 0: full logits
             const bool greedy = tkK == 1;
             const int spec = lp ? 0 : spec_mode;
             mode = spec == 0 ? "plain" : greedy ? "greedy" : "sampled";
@@ -492,20 +496,19 @@ public:
             if (!turn) throw std::runtime_error("internal: the prompt's last chunk left its turn");
             set_tap(true);
 
-            // the token row i of the last pass gives: full-logit fallback when tkK == 0
-            auto draw = [&](int i) {
-                if ((int) lg.size() < V) lg.resize(V);
-                m.row_to_host(m.logits_n(i), lg.data());
-                const int32_t y = smp.sample(lg.data());
-                if (lp && !glimmer_end(y)) out.lps.push_back(token_logprob(lg.data(), V, y, r.logprobs));
-                return y;
+            // the last pass's first n rows, as far as the card reads them for all at once; full logits come row by row
+            auto rows_in = [&](int n) {
+                if (tkK == 1) m.argmax_rows(n, ids.data());
+                else if (tkK > 1) m.topk_rows(m.logits_n(0), n, tkK, ki.data(), kv.data());
             };
-            int32_t pend;
-            if (greedy) m.argmax_rows(1, &pend);
-            else if (tkK > 1) { m.topk_rows(m.logits_n(0), 1, tkK, ki.data(), kv.data()); pend = smp.sample_topk(ki.data(), kv.data(), tkK); }
-            else pend = draw(0);
+            const GlRows lr{ids.data(), ki.data(), kv.data(), [&](int i) { lg.resize((size_t) V); m.row_to_host(m.logits_n(i), lg.data()); return (const float *) lg.data(); }};
+            // the token after the state's last one, from a prefill's or a plain step's only row
+            auto draw = [&] {
+                rows_in(1);
+                return rp.draw(lr, 0, [&](const float * row, int32_t y) { if (lp && !rp.ends(y)) out.lps.push_back(token_logprob(row, V, y, r.logprobs)); });
+            };
+            int32_t pend = draw();
             turn.reset();
-            smp.accept(pend);
             live_guard.pf_open = false;
             g_pf.end(si);
             S.cur_imgs = req;
@@ -517,7 +520,7 @@ public:
             // one token's text: false when the reply ends here (a stop string, max_tokens, the client gone). Never in a turn:
             // on_text may wait for a slow client
             auto emit = [&](int32_t y) {
-                if (glimmer_end(y) || r.fim.stops(y)) { out.finish = "stop"; return false; }
+                if (rp.ends(y)) { out.finish = "stop"; return false; }
                 const size_t before_piece = out.text.size();
                 out.text += tx->piece(y, !r.plain_completion);   // <|start|>, <|message|>, <|eom|> are the parser's delimiters
                 ++out.n_gen;
@@ -545,13 +548,13 @@ public:
                 // batched decode (batch_loop): the loop feeds pend and the drafts of every decoding slot in one pass and hands
                 // each slot its tokens; this thread only gives them to the client, in order, and says when it has enough
                 Dec D;
-                D.S = &S; D.smp = &smp; D.alt = &alt;
+                D.S = &S; D.rp = &rp; D.alt = &alt;
                 D.greedy = greedy; D.tkK = tkK; D.lp = lp; D.spec = spec; D.logprobs = r.logprobs; D.max_new = max_new;
                 D.sl = sl;
                 S.lat_pos = -1;
                 D.pend = pend;
                 D.q.push_back(pend);
-                D.fin = glimmer_end(pend) || ++D.n_out >= max_new;
+                D.fin = rp.ends(pend) || ++D.n_out >= max_new;
                 struct Leave {   // however this block ends, the loop lets go of D (and of the slot) before D dies
                     GlimmerEngine & e; Dec & d; bool in = false;
                     ~Leave() {
@@ -580,7 +583,7 @@ public:
                         fin = D.fin;
                     }
                     for (int32_t y : ys) {
-                        if (got > 0 && !glimmer_end(y)) ++n_lp;
+                        if (got > 0 && !rp.ends(y)) ++n_lp;
                         ++got;
                         if (!emit(y)) { go = false; break; }
                     }
@@ -603,10 +606,31 @@ public:
                 if (D.n_car > 0)
                     fprintf(stderr, "g9-server: %sMuse Glimmer drafts: %ld passes with drafts from an earlier draft's lattice, %ld/%ld kept\n", sl.c_str(), D.n_car,
                             D.acc_car, D.dr_car);
-            } else while (emit(pend)) {
-                // a cycle, one turn: the drafts, the pass, its readback, commit and the drafter's ingest
-                turn.emplace(*this, S);
-                const auto tc = clk::now();   // the turn's own time: the gate's rates are not the other slots' waits
+            } else {
+                bool live = emit(pend);
+                // the reasoning reached its budget at pend: pend, the closing sentence and the next header go into the state
+                // together (their taps to DFlash-2, as a prompt's), and the next token is drawn behind them
+                auto close_think = [&] {
+                    const std::vector<int32_t> v = rp.close(pend, max_new - out.n_gen);
+                    if (v.empty()) return;
+                    fprintf(stderr, "g9-server: %sMuse Glimmer: thinking closed at %d tokens, %d left for the answer\n", sl.c_str(), rp.think_tokens(),
+                            max_new - out.n_gen - (int) v.size() + 1);
+                    turn.emplace(*this, S);
+                    m.prefill(v.data(), (int) v.size());
+                    S.cuts.sync(S.cur.size());
+                    S.cur.insert(S.cur.end(), v.begin(), v.end());
+                    S.cuts.pass(S.cur.size());
+                    for (size_t k = 1; k < v.size(); ++k) rp.note(v[k]);
+                    const int32_t next_pend = draw();
+                    turn.reset();
+                    for (size_t k = 1; k < v.size() && live; ++k) live = emit(v[k]);
+                    if (live) live = emit(pend = next_pend);
+                };
+                while (live) {
+                    if (rp.due()) { close_think(); if (!live) break; }
+                    // a cycle, one turn: the drafts, the pass, its readback, commit and the drafter's ingest
+                    turn.emplace(*this, S);
+                    const auto tc = clk::now();   // the turn's own time: the gate's rates are not the other slots' waits
                 // drafts after pend, which is not in the state yet (it is the next pass's first column)
                 const int room = std::min({Glimmer::NMAX - 1, max_new - out.n_gen, n_ctx_ - m.n_past() - 2});
                 int nd = 0, src = 0;   // 1 lookup, 2 DFlash-2
@@ -668,30 +692,8 @@ public:
                 // verify: drafts 0 .. a - 1 equal the tokens drawn from the rows before them
                 int a = 0;
                 int32_t next;
-                if (greedy) {
-                    m.argmax_rows(1 + nd, ids.data());
-                    a = greedy_accepted(ids.data(), in.data(), nd, glimmer_end);
-                    next = ids[a];
-                    for (int j = 0; j < a; ++j) smp.accept(in[1 + j]);
-                    smp.accept(next);
-                } else if (tkK > 1) {
-                    m.topk_rows(m.logits_n(0), 1 + nd, tkK, ki.data(), kv.data());
-                    for (int i = 0;; ++i) {
-                        const int32_t y = smp.sample_topk(&ki[(size_t) i * tkK], &kv[(size_t) i * tkK], tkK);
-                        smp.accept(y);
-                        if (i < nd && y == in[1 + i] && !glimmer_end(y)) { ++a; continue; }
-                        next = y;
-                        break;
-                    }
-                } else {
-                    for (int i = 0;; ++i) {
-                        const int32_t y = draw(i);
-                        smp.accept(y);
-                        if (i < nd && y == in[1 + i] && !glimmer_end(y)) { ++a; continue; }
-                        next = y;
-                        break;
-                    }
-                }
+                if (nd == 0) next = draw();
+                else { rows_in(1 + nd); a = rp.verify(lr, in.data() + 1, nd, next); }
                 const double pass_ms = std::chrono::duration<double, std::milli>(clk::now() - tv).count();
                 if (nd > 0) {
                     m.commit(1 + a);
@@ -715,10 +717,9 @@ public:
                 ++out.cycles; out.accepted += a;
                 if (src == 1) { ++n_lk; dr_lk += nd; acc_lk += a; } else if (src == 2) { ++n_dfl; dr_dfl += nd; acc_dfl += a; } else ++n_plain;
                 if (dfl_ok && lk_len > 0 && (src == 1 || src == 2)) gate.seen(lk_len, src == 1, nd, a, cyc_ms);
-                bool go = true;
-                for (int j = 0; j < a && go; ++j) go = emit(in[1 + j]);
-                if (!go) break;
-                pend = next;
+                for (int j = 0; j < a && live; ++j) live = emit(in[1 + j]);
+                if (live) live = emit(pend = next);
+                }
             }
             out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
             if (n_lk + n_dfl > 0)
@@ -768,7 +769,7 @@ private:
     // and write its own cache (forward_multi), its tokens are drawn from its own rows by its own sampler.
     struct Dec {
         Slot * S = nullptr;
-        Sampler * smp = nullptr;
+        GlReply<Text, Sampler> * rp = nullptr;
         const std::vector<int32_t> * alt = nullptr;
         bool greedy = false, lp = false;
         int tkK = 0, spec = 0, logprobs = -1, max_new = 0;
@@ -877,7 +878,7 @@ private:
     // hand y to d's request: false when the reply ends with it (as emit() in generate decides: an end token, max_tokens)
     static bool hand(Dec & d, int32_t y) {
         d.q.push_back(y);
-        if (glimmer_end(y)) { d.fin = true; return false; }
+        if (d.rp->ends(y)) { d.fin = true; return false; }
         if (++d.n_out >= d.max_new) { d.fin = true; return false; }
         return true;
     }
@@ -902,6 +903,49 @@ private:
                 }
                 A.push_back(d);
             }
+        }
+        if (A.empty()) return;
+        // thinking budget: any slot whose pending token reached its budget closes its reasoning with one prefill before the
+        // shared pass (same prefill as the turn loop, so the reply is identical in both)
+        for (size_t i = 0; i < A.size();) {
+            Dec & D = *A[i];
+            if (!D.rp->due()) { ++i; continue; }
+            const std::vector<int32_t> v = D.rp->close(D.pend, D.max_new - D.n_out);
+            if (v.empty()) { ++i; continue; }
+            Slot & S = *D.S;
+            fprintf(stderr, "g9-server: %sMuse Glimmer: thinking closed at %d tokens, %d left for the answer\n", D.sl.c_str(), D.rp->think_tokens(),
+                    D.max_new - D.n_out - (int) v.size() + 1);
+            {
+                struct Act { GlimmerEngine & e; ~Act() { e.act_ = nullptr; } } act{*this};
+                m.select(S.id);
+                act_ = &S;
+                m.prefill(v.data(), (int) v.size());
+            }
+            S.cuts.sync(S.cur.size());
+            S.cur.insert(S.cur.end(), v.begin(), v.end());
+            S.cuts.pass(S.cur.size());
+            S.np = m.n_past(); S.min_rw = m.min_rewind();
+            S.lat_pos = -1; S.lat_next = -1;
+            for (size_t k = 1; k < v.size(); ++k) D.rp->note(v[k]);
+            int32_t id0 = 0;
+            if (D.tkK == 1) m.argmax_rows(1, &id0);
+            else if (D.tkK > 1) {
+                bki_.resize((size_t) Glimmer::NMAX * 64); bkv_.resize((size_t) Glimmer::NMAX * 64);
+                m.topk_rows(m.logits_n(0), 1, D.tkK, bki_.data(), bkv_.data());
+            }
+            const GlRows lr{&id0, bki_.data(), bkv_.data(), [&](int r) { blg_.resize((size_t) m.n_vocab()); m.row_to_host(m.logits_n(r), blg_.data()); return (const float *) blg_.data(); }};
+            const int32_t next_pend = D.rp->draw(lr, 0);
+            bool stay = false;
+            {
+                std::lock_guard<std::mutex> lk(bm_);
+                bool go = true;
+                for (size_t k = 1; k < v.size() && go; ++k) go = hand(D, v[k]);
+                if (go) { D.pend = next_pend; go = hand(D, D.pend); }
+                stay = go && !D.quit && !D.fin && D.q.size() - D.taken < (size_t) backlog_;
+                D.cv.notify_all();
+            }
+            if (stay) ++i;
+            else A.erase(A.begin() + i);
         }
         if (A.empty()) return;
         const auto tc = clk::now();
@@ -1035,36 +1079,21 @@ private:
         for (int i = 0; i < n; ++i) {
             Part & p = part[(size_t) i];
             Dec & D = *p.d;
-            Sampler & smp = *D.smp;
-            int a = 0;
-            if (D.greedy) {
-                const int32_t * id = ids.data() + p.col0;
-                a = greedy_accepted(id, p.in, p.nd, glimmer_end);
-                next[(size_t) i] = id[a];
-                for (int j = 0; j < a; ++j) smp.accept(p.in[1 + j]);
-                smp.accept(id[a]);
-            } else if (D.tkK > 1) {
+            GlReply<Text, Sampler> & rp = *D.rp;
+            const int V = m.n_vocab();
+            if (D.tkK > 1) {
                 bki_.resize((size_t) Glimmer::NMAX * 64); bkv_.resize((size_t) Glimmer::NMAX * 64);
                 m.topk_rows(m.logits_n(p.col0), 1 + p.nd, D.tkK, bki_.data(), bkv_.data());
-                for (int k = 0;; ++k) {
-                    const int32_t y = smp.sample_topk(&bki_[(size_t) k * D.tkK], &bkv_[(size_t) k * D.tkK], D.tkK);
-                    smp.accept(y);
-                    if (k < p.nd && y == p.in[1 + k] && !glimmer_end(y)) { ++a; continue; }
-                    next[(size_t) i] = y;
-                    break;
-                }
+            }
+            const GlRows lr{D.greedy ? ids.data() + p.col0 : nullptr, bki_.data(), bkv_.data(),
+                            [&](int k) { blg_.resize((size_t) V); m.row_to_host(m.logits_n(p.col0 + k), blg_.data()); return (const float *) blg_.data(); }};
+            int a = 0;
+            if (p.nd == 0) {
+                next[(size_t) i] = rp.draw(lr, 0, [&](const float * row, int32_t y) {
+                    if (D.lp && !rp.ends(y)) D.lps.push_back(token_logprob(row, V, y, D.logprobs));
+                });
             } else {
-                const int V = m.n_vocab();
-                blg_.resize((size_t) V);
-                for (int k = 0;; ++k) {
-                    m.row_to_host(m.logits_n(p.col0 + k), blg_.data());
-                    const int32_t y = smp.sample(blg_.data());
-                    if (D.lp && !glimmer_end(y)) D.lps.push_back(token_logprob(blg_.data(), V, y, D.logprobs));
-                    smp.accept(y);
-                    if (k < p.nd && y == p.in[1 + k] && !glimmer_end(y)) { ++a; continue; }
-                    next[(size_t) i] = y;
-                    break;
-                }
+                a = rp.verify(lr, p.in + 1, p.nd, next[(size_t) i]);
             }
             p.a = a;
             keep[(size_t) i] = 1 + a;
