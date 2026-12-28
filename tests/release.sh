@@ -51,6 +51,18 @@ for suite in kit_test plan224_test update224_test console224_test console_profil
   fi
 done
 checks A.harness "$OUT/A-harness.txt" "" timeout 900 python3 -I "$T/harness_unit.py"   # Ruby-Harness against stub servers (no GPU)
+# What the engine reads out of a GGUF, on made-up files (CPU): layer kinds and KV counts, refused hybrid configurations, header checks
+mkdir -p build
+if [ -n "${G9_SKIP_BUILD:-}" ] || bash scripts/build.sh g9-info g9-ggufscan g9-loader-test g9-fit-test > "$OUT/A-build-gguf.log" 2>&1; then
+  for suite in kindcontract configneg gguf_scan models_qualify_test; do
+    W="$ROOT/build/$suite-$TLAB"; [ $suite = gguf_scan ] && W="$ROOT/build"   # inside the tree, so scripts/run.sh sees the files
+    if G9_CPU_TEST=1 G9_CONTRACT_WORK="$W" G9_CFG_WORK="$W" G9_SCAN_WORK="$W" timeout 900 python3 -IB "$T/$suite.py" > "$OUT/A-$suite.txt" 2>&1; then
+      res "A.$suite" PASS "$(grep -E '^(== |Ran )' "$OUT/A-$suite.txt" | head -1 | cut -c1-140)"
+    else
+      res "A.$suite" FAIL "see A-$suite.txt"
+    fi
+  done
+else res A.build-gguf FAIL "build failed (A-build-gguf.log)"; fi
 
 fi
 # ---- B. image contents
