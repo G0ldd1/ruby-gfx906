@@ -223,6 +223,18 @@ struct GlCol16 { GlCol c[16]; };
 struct GlKv { void * k, * v; };
 __global__ void k_gl_cols(GlCol * __restrict__ dst, GlCol16 v, int n) { for (int i = 0; i < n; ++i) dst[i] = v.c[i]; }
 __global__ void k_gl_kvt(GlKv * __restrict__ dst, void * k, void * v) { dst->k = k; dst->v = v; }
+// around a captured step (docs/dev/decode-graphs.md): the input rows from mapped host memory, a tap row, and an empty launch that a
+// copy to the host waits for (ROCm 7.10: a copy right after a replayed graph can start before the graph's last kernel is done)
+__global__ void __launch_bounds__(256) k_gl_take_in(const float * __restrict__ src, float * __restrict__ dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+__global__ void __launch_bounds__(256) k_gl_tap(const float * __restrict__ src, float * __restrict__ dst, int E, int nj, int ti) {
+    const int64_t r = blockIdx.y;
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < E) dst[(r * nj + ti) * E + i] = src[r * E + i];
+}
+__global__ void k_gl_after(int * p) { if (threadIdx.x > 0) *p = 0; }
 
 // per (head, token): q / k head rms norm * attn_q_norm / attn_k_norm; RoPE NORM (consecutive pairs) on sliding-window
 // layers (rope_pattern = is_swa); K and V rows (f16, or q8_0: KQ8 / VQ8; k_rb / v_rb bytes each) at row gl_row(p, base, W). Blocks 0 .. Hq - 1 the q heads (in place),
@@ -804,6 +816,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     attn_f16_ = env_int("G9_GL_ATTN_F16", 1) != 0;
     pf_f16_ = env_int("G9_GL_PF_F16", 1) != 0;
     attn_dec_f16_ = env_int("G9_GL_ATTN_F16_DEC", 1) != 0;
+    graph_en_ = DGraphs::enabled() && env_int("G9_GL_GRAPH", 0) != 0;
     kv_ = o_.kv;   // the pipeline's halves and rank 1 get the same options
     if (const char * e = getenv("G9_KV"); kv_ == GlimmerKvMode::F16 && e && *e) kv_ = parse_glimmer_kv(e);
     k_q8_ = kv_ == GlimmerKvMode::Q8_0;
@@ -887,7 +900,8 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     nchmax_ = env_int("G9_GL_NCH", comm_ ? 256 : 128);
     part_.alloc((size_t) nb_ * Hq * nchmax_ * (HD + 2) * 4);
     att_budget_ = (size_t) env_int("G9_GL_ATTN_MB", 256) << 20;
-    G9_CK(hipHostMalloc((void **) &pin_, T * E * 4, hipHostMallocDefault));
+    G9_CK(hipHostMalloc((void **) &pin_, T * E * 4, hipHostMallocMapped | hipHostMallocCoherent));
+    G9_CK(hipHostGetDevicePointer((void **) &pind_, pin_, 0));
     G9_CK(hipEventCreateWithFlags(&pin_ev_, hipEventDisableTiming));
     G9_CK(hipEventRecord(pin_ev_, st_));
     amax_.alloc(nb_ * 4);
@@ -954,6 +968,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
 Glimmer::~Glimmer() {
     pipe_.reset();   // before the ranks its stages run on
     if (st_) (void) hipStreamSynchronize(st_);
+    dg_.invalidate();
     ts_.reset();   // rank 1 (its worker joined first)
     if (blas_) (void) rocblas_destroy_handle((rocblas_handle) blas_);
     gemm_.reset();
@@ -1117,6 +1132,8 @@ void Glimmer::set_tap_layers(std::vector<int> layers) {
     if ((int) layers.size() > MAX_TAPS) throw std::runtime_error("glimmer: more than 8 tap layers");
     for (int il : layers) if (il < 0 || il >= c_.n_layer) throw std::runtime_error("glimmer: tap layer " + std::to_string(il) + " out of range");
     G9_CK(hipStreamSynchronize(st_));
+    dg_.invalidate();
+    gwarmed_.clear();
     taps_ = std::move(layers);
     tap_of_.assign(c_.n_layer, -1);
     for (size_t j = 0; j < taps_.size(); ++j) {
@@ -1132,6 +1149,10 @@ const float * Glimmer::tap_buffer() const { return tapb_.as<float>(); }
 void Glimmer::tap(int il, int nt) {
     if (!tap_on_ || rank_ != 0 || tap_of_[il] < 0) return;
     const size_t E = c_.n_embd, nj = taps_.size();
+    if (graph_) {   // in a captured step every launch is a kernel
+        k_gl_tap<<<dim3((unsigned) ((E + 255) / 256), (unsigned) nt), 256, 0, st_>>>(xres_[cur_].as<float>(), tapb_.as<float>(), (int) E, (int) nj, tap_of_[il]);
+        return;
+    }
     G9_CK(hipMemcpy2DAsync(tapb_.as<float>() + (size_t) tap_of_[il] * E, nj * E * 4, xres_[cur_].as<float>(), E * 4, E * 4, nt,
                            hipMemcpyDeviceToDevice, st_));
 }
@@ -1143,6 +1164,35 @@ const float * Glimmer::V(int il, const char * n) const { return w_.vec("blk." + 
 
 void Glimmer::embed_host(const int32_t * toks, int n, float * out) const {
     for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], out + (size_t) i * c0_.n_embd);
+}
+
+// PR 109's captured steps, on the table kernels of forward_multi: position, ring wrap and the chat's K and V come from cols_ and
+// kvt_, which are written before each replay, so one graph serves every chat and a graph never holds a chat's cache address. The
+// key: columns, which logits, taps, and the attention's key chunks rounded up to powers of two (empty chunks add nothing).
+// false: not captured (the caller runs the step launch by launch).
+bool Glimmer::graph_step(const float * rows, int nt, int lm, const void * colv) {
+    const GlCol16 * cv = (const GlCol16 *) colv;
+    if (!graph_en_ || comm_ || !cols_.p || nt > NMAX) return false;
+    for (int & n : mnch_) { int r = 1; while (r < n && r < nchmax_) r <<= 1; n = std::min(r, nchmax_); }
+    const bool taps = tap_on_ && !taps_.empty() && rank_ == 0;
+    const uint64_t key = DGraphs::key(nt, mnch_[0] << 16 | mnch_[1] << 4 | lm << 1 | (taps ? 1 : 0));
+    if (!dg_.has(key) && (gwarmed_.insert(key).second || dg_.captures() >= GRAPHS_MAX)) return false;   // the first time uncaptured: lazy set-up is done then
+    const int64_t n = (int64_t) nt * c_.n_embd;
+    G9_CK(hipEventSynchronize(pin_ev_));
+    if (rows != pin_) memcpy(pin_, rows, (size_t) n * 4);
+    for (int k = 0; k < nt; k += 16) k_gl_cols<<<1, 1, 0, st_>>>(cols_.as<GlCol>() + k, cv[k / 16], std::min(16, nt - k));
+    k_gl_take_in<<<(unsigned) ((n + 255) / 256), 256, 0, st_>>>(pind_, t_.as<float>(), n);
+    G9_CK(hipEventRecord(pin_ev_, st_));
+    struct Off { bool & a, & b; ~Off() { a = b = false; } } off{multi_, graph_};
+    multi_ = graph_ = true;
+    dg_.launch(key, st_, [&] {
+        launch_mix<0, false, false, true>(nt, c_.n_embd, t_.as<float>(), nullptr, nullptr, c_.eps, xres_[cur_].as<float>(),
+            V(0, "attn_norm.weight"), c_.eps, xn_.p, (gl_q8_1 *) q8_.p, st_);
+        for (int il = 0; il < c_.n_layer; ++il) layer(il, nt, 0, false, false);
+        pass_head(nt, lm, nullptr);
+    });
+    k_gl_after<<<1, 1, 0, st_>>>(amax_.as<int>());
+    return true;
 }
 
 void Glimmer::upload_rows(const float * rows, int nt) {
@@ -1509,6 +1559,19 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host, bo
                         (int64_t) (c.n_head + c.n_head_kv) * HD <= c.n_ff && c.n_embd <= 2 * c.n_ff;
     if (gemm) gemm_->begin();
     swa_ring(p0, nt);
+    if (graph_en_ && !gemm && !host && nt <= NMAX) {
+        GlCol16 cv[(NMAX + 15) / 16] = {};
+        for (int j = 0; j < nt; ++j) cv[j / 16].c[j % 16] = GlCol{p0 + j, ring_, sel_, 0};
+        mnch_[0] = dec_nch(nt, p0, 0);
+        mnch_[1] = dec_nch(nt, p0, c.n_swa);
+        if (graph_step(rows, nt, lm, cv)) {
+            if (tap_on_ && !taps_.empty() && rank_ == 0) {
+                tap_n_ = nt; tap_p0_ = p0;
+                if (on_tap) on_tap(tapb_.as<float>(), nt, p0);
+            }
+            return logits_.as<float>() + (lm == 2 ? (size_t) (nt - 1) * c.n_vocab : 0);
+        }
+    }
     upload_rows(rows, nt);
     // x = rms(embd) (no weight); xn = rms(x) * attn_norm of layer 0
     if (pf_f16)
@@ -1609,6 +1672,11 @@ void Glimmer::pass_multi(const MultiSeg * segs, int nseg, int nt) {
         mnch_[0] = std::max(mnch_[0], dec_nch(segs[i].n, p0, 0));
         mnch_[1] = std::max(mnch_[1], dec_nch(segs[i].n, p0, c.n_swa));
         for (int j = 0; j < segs[i].n; ++j, ++k) cv[k / 16].c[k % 16] = GlCol{p0 + j, ring, sl, 0};
+    }
+    if (graph_step(pin_, nt, 2, cv)) {
+        tap_n_ = (!tap_on_ || taps_.empty() || rank_ != 0) ? 0 : nt;
+        tap_p0_ = -1;
+        return;
     }
     struct Off { bool & m; ~Off() { m = false; } } off{multi_};
     multi_ = true;

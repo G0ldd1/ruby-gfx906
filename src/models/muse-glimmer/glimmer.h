@@ -59,6 +59,8 @@
 #include "gguf_file.h"
 #include "model.h"
 #include "gl_w4.h"
+#include "dgraph.h"
+#include <set>
 
 namespace g9 {
 
@@ -216,6 +218,7 @@ private:
     // mvp: on the matvecs and the split-K attention whatever nt (up to nb_ rows; lm 0 or 1), as a decode of each row
     const float * pass(const float * rows, int nt, int lm, float * host, bool mvp = false);
     void pass_multi(const MultiSeg * segs, int nseg, int nt);
+    bool graph_step(const float * rows, int nt, int lm, const void * colv);   // colv: GlCol16 [(nt + 15) / 16]
     // every Q4_K product of a pass on k_gl_w4 at any width: a matvec pass's row has decode()'s bits
     bool mv_exact() const { return batch_layout_ok_ && w4min_ == 1 && vgemm_ == 0; }
     const float * pass_head(int nt, int lm, float * host);
@@ -285,6 +288,11 @@ private:
     // by layer (kvt_ [n_layer][n_slots], fixed: select swaps the buffers' owners, not their addresses)
     DevBuf cols_, kvt_;
     bool multi_ = false;                      // a forward_multi pass is being launched (layer / attn_dec)
+    // G9_GL_GRAPH: decode and verify steps as captured graphs (graph_step)
+    static constexpr int GRAPHS_MAX = 96;     // captured steps at most; other shapes run launch by launch
+    DGraphs dg_;
+    std::set<uint64_t> gwarmed_;              // shapes that ran once uncaptured
+    bool graph_en_ = false, graph_ = false;   // graph_: a step is being captured
     int mnch_[2] = {1, 1};                    // its key chunks: global / sliding-window layers
     std::vector<MultiSeg> mseg_;              // the last forward_multi's segments (commit_multi)
     int W_ = 0, sbase_ = 0, ring_ = 0;        // ring_: gl_row's wrap base for the running pass
@@ -297,6 +305,7 @@ private:
     int nchmax_ = 128;                        // split-K attention: chunks a token at most (G9_GL_NCH)
     int cur_ = 0;
     float * pin_ = nullptr;                   // pinned input rows (T_ x n_embd)
+    float * pind_ = nullptr;                  // its device address
     hipEvent_t pin_ev_ = nullptr;
     DevBuf as_, ap_, aq_, ao2_;               // prefill attention scratch
     DevBuf ml_, ao_acc_, tile_w_;             // K-tiled online softmax scratch
