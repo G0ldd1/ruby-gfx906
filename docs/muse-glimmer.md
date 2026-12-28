@@ -99,6 +99,8 @@ Pass these with `-e` in Docker.
 | `G9_GL_VTHREADS` | Automatic | CPU threads for the image encoder |
 | `G9_GL_VCACHE_MB` | 1024 | System RAM, in MiB, for encoded images, so a repeated image isn't encoded again |
 | `G9_DFL_COMPACT` | 1 | Compact DFlash-2 body and head, packing only the drafted rows |
+| `G9_GL_ATTN_V2` | 0 | `1`: experimental single-sequence decode and verify attention for long contexts (`--slots` runs chats in turn; `forward_multi` falls back to the default kernel). One K/V load serves 16 query heads of up to 4 columns, in packed fp16. Logits differ from the default kernel in the last bits. Speed on MI50 isn't measured yet |
+| `G9_GL_NCH` | 128 (256 on two cards) | Most key chunks a column's attention is split into. `G9_GL_ATTN_V2=1` uses 128 on two cards too unless this is set. With 3 or more columns it runs up to 2 blocks a CU at once, so 60 and 120 are worth trying on an MI50 (60 CUs) |
 
 ### Image encoder on the GPU
 
