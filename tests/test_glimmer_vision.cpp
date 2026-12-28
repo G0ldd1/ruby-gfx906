@@ -248,7 +248,7 @@ int main(int argc, char ** argv) {
                                      (opt.max_tokens == 1024 ? "" : "-max" + std::to_string(opt.max_tokens)) + ".f32";
             std::ifstream f;
             if (!cache.empty()) f.open(file, std::ios::binary);
-            if (f) {
+            if (f.is_open()) {   // a stream that was never opened is no error
                 c.n_embd = enc.n_embd_out();
                 c.n_tokens = enc.n_output_tokens(w, h, video);
                 c.embd.resize((size_t) c.n_tokens * c.n_embd);

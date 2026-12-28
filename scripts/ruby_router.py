@@ -406,9 +406,12 @@ class Router:
             # outside the lock
             if act[0] == "evict":
                 try:
+                    cards = {i for v in act[1] for i in v.cards}
+                    before, gone = self._vram(cards), sum(v.need * len(v.cards) for v in act[1])
                     for v in act[1]:
                         log("unloading %s (least recently used) to make room for %s" % (v.name, name))
-                        self._stop(v, settle=v is act[1][-1])   # nothing loads before the last one: busy is set
+                        self._stop(v, settle=False)   # nothing loads before all are gone: busy is set
+                    self._settle(cards, before, gone)
                 except (OSError, subprocess.SubprocessError):
                     raise ruby_ops.RequestError(503, "unload_failed", "Could not stop a backend.",
                                                 "Ask the operator to check the backend process.") from None
@@ -594,10 +597,42 @@ class Router:
                 p.kill()
             p.wait(10)
 
+    def _vram(self, cards):
+        """bytes in use on those cards, None when a card does not say."""
+        total = 0
+        try:
+            for i in cards:
+                with open(self.cards[i]["sysfs"] + "/mem_info_vram_used") as f:
+                    total += int(f.read())
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            return None
+        return total if cards else None
+
+    def _settle(self, cards, before, gone):
+        """waits until the driver has handed back the VRAM of backends that ended: before is what the cards held while they ran,
+        gone the GB they had reserved. Done when most of it is back and no more comes, or when nothing has moved for a second."""
+        now = self._vram(cards) if before is not None else None
+        if now is None:
+            time.sleep(1.0)
+            return
+        start = still = time.monotonic()
+        while time.monotonic() - start < 15:
+            time.sleep(0.05)
+            v = self._vram(cards)
+            if v is None:
+                return
+            if v != now:
+                now, still = v, time.monotonic()
+            if time.monotonic() - still >= (0.2 if before - now >= gone * 0.6e9 else 1.0):
+                return
+        log("the VRAM of an unloaded model was not back after 15 s")
+
     def _stop(self, b, settle=True):
+        cards, gone = list(b.cards), b.need * len(b.cards)
+        before = self._vram(cards) if settle else None
         self._kill(b)
         if settle:
-            time.sleep(1.0)                # let the driver hand the VRAM back
+            self._settle(cards, before, gone)
         with self.cond:
             b.state, b.cards, b.proc, b.need = "unloaded", [], None, 0.0
             b.failure_code = None

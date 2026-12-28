@@ -10,6 +10,7 @@ Correctness tests for work that comes after 2.2.2. They need one graphics card a
 | `api_tools_live.py` | the four APIs, cancelling, cache isolation, tool calls, the ruby tools and Codex on a live server | this branch or later |
 | `spec_observe.py` | tokens drafted, accepted, rejected and emitted per MTP cycle | any |
 | `tool_prefix.py --model 4b` | Qwen3.5: the turn after a tool call reads only what is new, and the first turn keeps every bit | this branch or later |
+| `memory_live.py leave\|memory\|split` | a client that leaves an unstreamed reply; the memory check before loading against what the cards held, with adapters, KV in RAM and two cards; an embedding request without room; gate matrices of two types | 2.2.4 or later; `split` needs two cards |
 | `split_cancel.py` | Qwen3.8-27B on two cards (`G9_TSPLIT`): how long the cards work for a client that left mid-prompt, and that the next replies equal a fresh server's | this branch or later; two cards |
 | `lookup_copy.py --quant Q` | copying after an edit (`G9_LOOKUP_TRAIL`) off against on: the same text for an edit, a rename, `grep -n`, a patch, a picture and two chats, then the speed of the four files | this branch or later |
 | `launch_args_safety.py --lib FILE` | whether launch arguments in card memory change text, leak or hang | any, plus the library |

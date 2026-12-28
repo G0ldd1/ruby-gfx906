@@ -226,6 +226,36 @@ class RouterSelection(Offline):
             r._stop(r.backends["b"])
         self.assertEqual(sleep.call_count, 1)
 
+    def test_an_unload_waits_until_the_memory_is_back(self):
+        """the driver took 1.0 s for some models and longer for others (28 Dec): the next model saw a card that was still full"""
+        r, b = self.router("a"), None
+        b = r.backends["a"]
+        r.cards[0]["sysfs"] = "/card"
+        for after, least, most in ((3.0, 3.0, 3.5), (0.1, 0.1, 0.5), (99, 1.0, 1.2), (None, 1.0, 1.0)):
+            now = [0.0]
+
+            def sleep(s):
+                now[0] += s
+
+            def used(cards):
+                return None if after is None else int(20e9 if now[0] < after else 1e9) if after != 3.0 else int(20e9 - 19e9 * min(1, now[0] / after))
+            b.cards, b.need, b.state = [0], 19.0, "ready"
+            with patch.object(rr, "time", Mock(time=lambda: now[0], monotonic=lambda: now[0], sleep=sleep)), patch.object(r, "_kill"), patch.object(r, "_vram", used):
+                r._stop(b)
+            self.assertGreaterEqual(now[0] + 1e-6, least, after)
+            self.assertLessEqual(now[0] - 1e-6, most, after)
+            self.assertEqual(b.state, "unloaded")
+
+    def test_vram_in_use_is_read_from_the_card(self):
+        r = self.router("a")
+        self.assertIsNone(r._vram([0]))
+        d = self.tmp / "card"
+        d.mkdir()
+        (d / "mem_info_vram_used").write_text("123456\n")
+        r.cards[0]["sysfs"] = str(d)
+        self.assertEqual(r._vram({0}), 123456)
+        self.assertIsNone(r._vram([]))
+
 
 class Harness(Offline):
     def setUp(self):
