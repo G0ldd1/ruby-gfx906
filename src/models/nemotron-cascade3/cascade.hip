@@ -62,6 +62,26 @@ __device__ float readw(const float *w, int t, size_t i) {
     return half_at(b) * scale * q - half_at(b + 2) * minv;
 }
 
+__global__ void fp32_dot(const float *w, int type, const float *x, float *out, int K, int N,
+                         const int *ids, bool relu) {
+    int row = blockIdx.x, z = blockIdx.y;
+    int expert = ids ? ids[z] : 0;
+    const float *xr = x + size_t(z) * K;
+    size_t woff = (size_t(expert) * N + row) * K;
+    float s = 0;
+    for (int i = threadIdx.x; i < K; i += 64) {
+        float v = xr[i];
+        if (relu) {
+            v = fmaxf(v, 0.f);
+            v *= v;
+        }
+        s = fmaf(v, readw(w, type, woff + i), s);
+    }
+    s = sum64(s);
+    if (!threadIdx.x)
+        out[size_t(z) * N + row] = s;
+}
+
 __global__ void embed(float *x, const float *w, int t, const int *tokens) {
     int id = tokens[blockIdx.y];
     x += blockIdx.y * 2688;
@@ -407,19 +427,25 @@ struct Cascade::Engine {
     struct Layer {
         const float *norm, *conv, *bias, *dt, *a, *d, *groupNorm, *router, *correction;
         const DevMat *in, *out, *q, *k, *v, *up, *down, *sharedUp, *sharedDown;
+        const float *inRaw = nullptr, *outRaw = nullptr, *downRaw = nullptr, *sharedDownRaw = nullptr;
+        int inType = 0, outType = 0, downType = 0, sharedDownType = 0;
         int upWidth, downWidth;
         bool affine;
     } layers[52]{};
     Weights weights;
     DevBuf embedding, input;
+    std::vector<DevBuf> rawBufs;
     int type;
     const float *finalNorm;
-    const DevMat *head;
+    const DevMat *head = nullptr;
+    const float *headRaw = nullptr;
+    int headType = 0;
     hipStream_t stream = nullptr;
     std::unique_ptr<Gemm> gemm;
     DGraphs graph;
     DStepBuf step;
     bool wide, even, mixed;
+    bool fp32Down = false, fp32Head = false, fp32Ssm = false;
     Engine(const GGUFFile &f) {
         auto &emb = f.at("token_embd.weight");
         // The mixed Q5_0/Q5_1 family needs separate affine offsets. Uniform
@@ -427,13 +453,43 @@ struct Cascade::Engine {
         type = emb.type;
         mixed = type == GGML_TYPE_Q5_0;
         even = type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1;
+        const char *fp32env = getenv("G9_CASCADE_FP32");
+        std::string fp32s = fp32env ? fp32env : "";
+        auto has_flag = [&](const char *name) {
+            return fp32s == "all" || fp32s == "1" || fp32s.find(name) != std::string::npos;
+        };
+        fp32Down = has_flag("down");
+        fp32Head = has_flag("head");
+        fp32Ssm = has_flag("ssm");
+        if (fp32Down || fp32Head || fp32Ssm)
+            fprintf(stderr, "Cascade fp32 ablation: down=%d head=%d ssm=%d\n", fp32Down, fp32Head, fp32Ssm);
+        rawBufs.reserve(100);
+        auto is_raw = [&](const TensorInfo &t) {
+            if (t.name == "token_embd.weight") return true;
+            if (fp32Head && t.name == "output.weight") return true;
+            if (fp32Down && (t.name.find("ffn_down_exps.weight") != std::string::npos ||
+                             t.name.find("ffn_down_shexp.weight") != std::string::npos)) return true;
+            if (fp32Ssm && (t.name.find("ssm_in.weight") != std::string::npos ||
+                            t.name.find("ssm_out.weight") != std::string::npos)) return true;
+            return false;
+        };
+        auto load_raw = [&](const std::string &name, int &outType) -> const float * {
+            auto &t = f.at(name);
+            outType = t.type;
+            rawBufs.emplace_back();
+            rawBufs.back().alloc(t.nbytes);
+            upload_pageable(rawBufs.back().p, f.data(t), t.nbytes, nullptr);
+            return rawBufs.back().as<float>();
+        };
         embedding.alloc(emb.nbytes);
         upload_pageable(embedding.p, f.data(emb), emb.nbytes, nullptr);
         weights.load(
-            f, [](const TensorInfo &t) { return t.type != GGML_TYPE_F32; },
-            [](const TensorInfo &t) { return t.name == "token_embd.weight"; });
+            f, [](const TensorInfo &t) { return t.type != GGML_TYPE_F32; }, is_raw);
         finalNorm = weights.vec("output_norm.weight");
-        head = &weights.mat("output.weight");
+        if (fp32Head)
+            headRaw = load_raw("output.weight", headType);
+        else
+            head = &weights.mat("output.weight");
         for (int i = 0; i < 52; i++) {
             auto &l = layers[i];
             auto p = "blk." + std::to_string(i) + ".";
@@ -441,8 +497,13 @@ struct Cascade::Engine {
             auto vec = [&](const char *name) { return weights.vec(p + name); };
             l.norm = vec("attn_norm.weight");
             if (pattern[i] == 'S') {
-                l.in = mat("ssm_in");
-                l.out = mat("ssm_out");
+                if (fp32Ssm) {
+                    l.inRaw = load_raw(p + "ssm_in.weight", l.inType);
+                    l.outRaw = load_raw(p + "ssm_out.weight", l.outType);
+                } else {
+                    l.in = mat("ssm_in");
+                    l.out = mat("ssm_out");
+                }
                 l.conv = vec("ssm_conv1d.weight");
                 l.bias = vec("ssm_conv1d.bias");
                 l.dt = vec("ssm_dt.bias");
@@ -456,14 +517,20 @@ struct Cascade::Engine {
                 l.out = mat("attn_output");
             } else {
                 l.up = mat("ffn_up_exps");
-                l.down = mat("ffn_down_exps");
                 l.sharedUp = mat("ffn_up_shexp");
-                l.sharedDown = mat("ffn_down_shexp");
                 l.router = vec("ffn_gate_inp.weight");
                 l.correction = vec("exp_probs_b.bias");
-                l.affine = mixed && l.down->L.type == GGML_TYPE_Q5_1;
                 l.upWidth = mv_q8_items_nt(*l.up);
-                l.downWidth = mv_q8_items_nt(*l.down);
+                if (fp32Down) {
+                    l.downRaw = load_raw(p + "ffn_down_exps.weight", l.downType);
+                    l.sharedDownRaw = load_raw(p + "ffn_down_shexp.weight", l.sharedDownType);
+                    l.downWidth = l.upWidth;
+                } else {
+                    l.down = mat("ffn_down_exps");
+                    l.sharedDown = mat("ffn_down_shexp");
+                    l.affine = mixed && l.down->L.type == GGML_TYPE_Q5_1;
+                    l.downWidth = mv_q8_items_nt(*l.down);
+                }
                 if (!l.upWidth || !l.downWidth || l.upWidth > 8 || l.downWidth > 8)
                     throw std::runtime_error("Cascade needs packed expert weights");
             }
@@ -611,12 +678,20 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
         auto cache = kv.as<__half>();
         for (auto &l : e.layers) {
             norm<<<batch, 64, 0, stream>>>(y, x, l.norm, 2688);
-            if (l.in) {
-                dense(l.in, a, y, batch);
+            if (l.in || l.inRaw) {
+                if (e.fp32Ssm)
+                    fp32_dot<<<dim3(10304, batch), 64, 0, stream>>>(l.inRaw, l.inType, y, a, 2688, 10304, nullptr,
+                                                                    false);
+                else
+                    dense(l.in, a, y, batch);
                 conv<<<96, 64, 0, stream>>>(b, st, a + 4096, l.conv, l.bias, batch);
                 scan<<<4096, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt, batch);
                 norm<<<8 * batch, 64, 0, stream>>>(b, c, l.groupNorm, 512, 8);
-                dense(l.out, z, b, batch);
+                if (e.fp32Ssm)
+                    fp32_dot<<<dim3(2688, batch), 64, 0, stream>>>(l.outRaw, l.outType, b, z, 4096, 2688, nullptr,
+                                                                   false);
+                else
+                    dense(l.out, z, b, batch);
                 st += recurrent;
             } else if (l.q) {
                 if (batch >= 16 && e.wide) {
@@ -638,7 +713,13 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                 router<<<dim3(128, batch), 64, 0, stream>>>(a, y, l.router);
                 route<<<batch, 64, 0, stream>>>(a, l.correction, ids, scores);
                 quant(y, qbuf, 2688, batch);
-                if (l.affine) {
+                if (e.fp32Down) {
+                    for (int j = 0; j < batch; j++)
+                        mv_q8_ids(*l.up, ids + 6 * j, 6, (Activation *)qbuf + 84 * j, 0, b + 6 * j * 1856,
+                                  1856, stream);
+                    fp32_dot<<<dim3(2688, 6 * batch), 64, 0, stream>>>(l.downRaw, l.downType, b, c, 1856, 2688,
+                                                                       ids, true);
+                } else if (l.affine) {
                     if (l.up->L.type == GGML_TYPE_Q5_1)
                         affine_dot<<<dim3(1856 / 8, 6 * batch), 64, 0, stream>>>(l.up->d, (Activation *)qbuf, b,
                                                                                  2688, 1856, ids, true);
@@ -671,18 +752,27 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                     mv_q8_items(*l.down, (int *)idn, n / l.downWidth, tmp, 1856 / 32, c, 2688, stream);
                 }
                 dense(l.sharedUp, a, y, batch, true);
-                if (batch >= 16 && e.wide)
-                    square<<<(batch * 3712 + 255) / 256, 256, 0, stream>>>(a, batch * 3712);
-                else
-                    quant(a, qbuf, 3712, batch, true);
-                dense(l.sharedDown, z, a, batch, true);
+                if (e.fp32Down) {
+                    fp32_dot<<<dim3(2688, batch), 64, 0, stream>>>(l.sharedDownRaw, l.sharedDownType, a, z, 3712,
+                                                                   2688, nullptr, true);
+                } else {
+                    if (batch >= 16 && e.wide)
+                        square<<<(batch * 3712 + 255) / 256, 256, 0, stream>>>(a, batch * 3712);
+                    else
+                        quant(a, qbuf, 3712, batch, true);
+                    dense(l.sharedDown, z, a, batch, true);
+                }
             }
             residual<<<dim3(42, batch), 64, 0, stream>>>(x, z, l.up ? c : nullptr, scores,
-                                                         batch > 1 && !l.affine ? perm : nullptr);
+                                                         batch > 1 && !l.affine && !e.fp32Down ? perm : nullptr);
         }
         if (output) {
             norm<<<1, 64, 0, stream>>>(y, x + (batch - 1) * 2688, e.finalNorm, 2688);
-            dense(e.head, logits, y, 1);
+            if (e.fp32Head)
+                fp32_dot<<<dim3(131072, 1), 64, 0, stream>>>(e.headRaw, e.headType, y, logits, 2688, 131072,
+                                                             nullptr, false);
+            else
+                dense(e.head, logits, y, 1);
         }
     };
     if (batch == 1 && DGraphs::enabled())
