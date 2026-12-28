@@ -25,6 +25,7 @@ V4Layout pick_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) { return 
 bool flint_is_mat(const TensorInfo & t) { return t.name.find("exps.weight") != std::string::npos || t.name.find("output.weight") != std::string::npos; }
 size_t device_free_bytes() { size_t f, t; hipMemGetInfo(&f, &t); return f; }
 size_t device_total_bytes() { size_t f, t; hipMemGetInfo(&f, &t); return t; }
+bool kernels_match_device(int, std::string &) { return true; }   // fit.cpp asks before it plans: the stand-in card is one the build fits
 }
 
 std::unique_ptr<GenEngine> g9_test_engine(const char * gguf, int n_ctx, int n_slots) { return std::make_unique<testbed::FakeEngine>(gguf, n_ctx, n_slots); }
