@@ -3855,6 +3855,8 @@ Qwen35::~Qwen35() {
     for (int g = 0; g < 2; ++g) {
         if (mpin_[g]) (void) hipHostFree(mpin_[g]);
         if (mpev_[g]) (void) hipEventDestroy(mpev_[g]);
+        if (epin_[g]) (void) hipHostFree(epin_[g]);
+        if (epev_[g]) (void) hipEventDestroy(epev_[g]);
         if (gtk_[g]) (void) hipHostFree(gtk_[g]);
         if (gin_[g]) (void) hipHostFree(gin_[g]);
         if (gev_[g]) (void) hipEventDestroy(gev_[g]);
@@ -4044,7 +4046,7 @@ struct PartProf {
     explicit PartProf(int r) : rank(r) { live().push_back(this); }
     ~PartProf() {
         for (size_t i = 0; i < live().size(); ++i) if (live()[i] == this) { live()[i] = live().back(); live().pop_back(); break; }
-        show("at exit");
+        show("destructor");
     }
     void show(const char * when) const {
         if (by.empty() || shown) return;
@@ -4199,6 +4201,29 @@ static bool attn2_on() {
     static const bool on = !getenv("G9_ATTN2") || atoi(getenv("G9_ATTN2")) != 0;
     return on;
 }
+// G9_ATTN_PF_Q8 (exact string "1") and its position cap G9_ATTN_PF_MAX (default 4096, 0: none). The cap's story lives at
+// its use in layer_attn; shared here so the prefill's G9_PF_PIPE reserve can size the attention buffers only when that
+// path can actually run a prompt of this length.
+static bool apf_q8_on() {
+    static const bool on = getenv("G9_ATTN_PF_Q8") && !strcmp(getenv("G9_ATTN_PF_Q8"), "1");
+    return on;
+}
+static int apf_pos_max() {
+    static const int v = getenv("G9_ATTN_PF_MAX") ? atoi(getenv("G9_ATTN_PF_MAX")) : 4096;
+    return v;
+}
+static bool apf_runs(int kv_type, int pbase, int nt) { return kv_type == KV_F16 || (apf_q8_on() && (apf_pos_max() <= 0 || pbase + nt <= apf_pos_max())); }
+// G9_PF_PIPE=1 (experimental, off by default): on a layer split the chunk boundaries stop hosting a blocking copy, so the
+// far card runs chunk i + 1's first layers while the home card still runs chunk i's last ones. The two streams and the
+// hop's event pair are already there (hop_out/hop_in, G9_SPLIT_P2P's comment); what kept the cards serial was the chunk's
+// embed upload -- hrow_ is a pageable vector, and a 20 MB pageable copy is the one host-blocking op left in the loop (the
+// repo met it before: core/upload.h keeps pageable transfers under ROCclr's 64 KiB registration threshold, and mtp_upload
+// moved to a pinned ring because a big pageable copy "holds the host until the stream gets there"). Off: the stock path,
+// bit for bit. nch == 1 has nothing to overlap; the only difference is the pinned upload itself.
+static bool pf_pipe_on() {
+    static const bool on = getenv("G9_PF_PIPE") && atoi(getenv("G9_PF_PIPE")) != 0;
+    return on;
+}
 
 // G9_WARM=N (layer split): each card waits while the other one works, and its first layers after the wait run slow. A small
 // random-read kernel (one block, 16 threads, N iterations) on a stream of its own keeps both cards reading memory. About 12 ms
@@ -4330,14 +4355,12 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         return;
     }
     static const bool apf_old = getenv("G9_ATTN_PF_OLD") != nullptr;
-    static const bool apf_q8 = getenv("G9_ATTN_PF_Q8") && !strcmp(getenv("G9_ATTN_PF_Q8"), "1");
-    // G9_ATTN_PF_MAX (default 4096): cap on pbase + nt for the q8_0 / tq4 unpack-to-f16 path. The 4096 is where the first
+    // G9_ATTN_PF_MAX (default 4096, apf_pos_max): cap on pbase + nt for the q8_0 / tq4 unpack-to-f16 path. The 4096 is where the first
     // quality check of the path stopped (commit 81d6ce3, 4K tokens; its note lives in env.md), not a memory bound: the
     // score buffers below already follow G9_ATTN_PF_MB and only the two unpack buffers grow with the context (512 bytes
     // a key row). The later check ran 12K tokens and stayed inside the limits (commit 6dba39e, KLD 0.0180 vs 0.0183).
     // 0: no cap. tq4 stayed over the limits even at 4K (0.0280), so raising the cap is a q8_0 recommendation only.
-    static const int apf_max = getenv("G9_ATTN_PF_MAX") ? atoi(getenv("G9_ATTN_PF_MAX")) : 4096;
-    if (nt > NMAX && gemm_ && (kv_type_ == KV_F16 || (apf_q8 && (apf_max <= 0 || pbase + nt <= apf_max))) && !attn_old_ && !apf_old) {   // prefill chunk: attention as GEMMs
+    if (nt > NMAX && gemm_ && apf_runs(kv_type_, pbase, nt) && !attn_old_ && !apf_old) {   // prefill chunk: attention as GEMMs
         gemm_->attn(q_.as<float>(), kv_k_[il].p, kv_v_[il].p, kv_type_ == KV_TQ4 ? nullptr : gate_.as<float>(), ao_.as<float>(), nt, pbase, c.n_head, c.n_head_kv, hd,
                     c.attn_scale, kv_type_);
         if (kv_type_ == KV_TQ4) k_tq4_inv_gate<<<nt * c.n_head, 256, 0, st_>>>(ao_.as<float>(), gate_.as<float>(), nt * c.n_head);
@@ -4996,6 +5019,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
     int P = 0;
     const auto tp0 = std::chrono::steady_clock::now();
     const int nch = (n + pm_ - 1) / pm_;   // equal chunks (each pays a dequant of every matrix)
+    const bool pipe = split_ && pf_pipe_on();
     for (int s = 0, ci = 0; s < n; s += P, ++ci) {
         if (ci) pf_yield(false);
         P = grid ? std::min(n - s, pm_ - n_past_ % pm_) : (n - s + nch - ci - 1) / (nch - ci);
@@ -5006,16 +5030,28 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
         }
         go_far();
         gemm_->begin();
+        // G9_PF_PIPE: one grow of the attention buffers a chunk would put a hipStreamSynchronize back between the chunks
+        // (Gemm::grow), and on the far card that stream's tail is the hop, whose copy-out waits for the peer's upload --
+        // i.e. the serial schedule again. The first chunk sizes them for the whole prompt instead (a no-op once grown);
+        // only when the GEMM attention can run this prompt at all (apf_runs; otherwise the buffers stay out of the way).
+        if (pipe && ci == 0 && apf_runs(kv_type_, n_past_, n)) gemm_->attn_reserve(pm_, n_past_ + n, c.n_head, c.n_head_kv, c.head_dim, kv_type_);
         part(-P);   // G9_PARTS: one pass a chunk; on a layer split the events cross the hop, so the intervals are completion times on whichever card
-        for (int i = 0; i < P; ++i) embed_row(f_, *emb_, toks[s + i], hrow_.data() + (size_t) i * E);
-        G9_CK(hipMemcpyAsync(xres_[cur_].p, hrow_.data(), (size_t) P * E * 4, hipMemcpyHostToDevice, st_));
+        float * edst = pipe ? pf_embed_slot() : hrow_.data();
+        for (int i = 0; i < P; ++i) embed_row(f_, *emb_, toks[s + i], edst + (size_t) i * E);
+        G9_CK(hipMemcpyAsync(xres_[cur_].p, edst, (size_t) P * E * 4, hipMemcpyHostToDevice, st_));
+        if (pipe) G9_CK(hipEventRecord(epev_[epi_], st_));   // the copy that reads this slot (the next one waits for it)
         part(POTHER);
         const int pp0 = n_past_ + pos_off_;
         int pos4[4] = {pp0, pp0, pp0, pp0};
         const float * pend = nullptr;
         for (int il = 0; il < c.n_layer; ++il) {
             if (il) pf_yield(true);
-            if (split_ && il == split_) { hop_x(pend, P); pend = nullptr; gemm_->begin(); }
+            if (split_ && il == split_) {
+                hop_x(pend, P);
+                pend = nullptr;
+                gemm_->begin();
+                if (pipe && ci == 0 && apf_runs(kv_type_, n_past_, n)) gemm_->attn_reserve(pm_, n_past_ + n, c.n_head, c.n_head_kv, c.head_dim, kv_type_);   // the home card's Gemm now
+            }
             part(POTHER);   // the tail of the last layer (ts_sum, the hop) lands here
             norm_q8(pend, Vv(L(il, "attn_norm.weight")), P);
             part(PMIX);   // the norm is the dense analogue of q4_body's mixer (part label convention there)
@@ -6064,6 +6100,26 @@ void Qwen35::mtp_upload(const float * rows, int n) {
     memcpy(mpin_[mpi_], rows, bytes);
     G9_CK(hipMemcpyAsync(mtpe_.p, mpin_[mpi_], bytes, hipMemcpyHostToDevice, st_));
     G9_CK(hipEventRecord(mpev_[mpi_], st_));
+}
+
+// G9_PF_PIPE: the pinned ring slot for this chunk's embed rows (mtp_upload's mpin_ pattern, same reasons -- hrow_ is
+// pageable and its 20 MB copy holds the host at every chunk edge). The caller fills the slot, uploads from it, and
+// records epev_[epi_]; the slot is handed out again only once that upload has been through it, so a nested prefill (a
+// yield_fn(false) reading another prompt) cannot overwrite an upload in flight either. Falls back to hrow_ once if the
+// pinned pair cannot be had (then the chunk edges block again, as without the switch).
+float * Qwen35::pf_embed_slot() {
+    if (!epin_[0] && epi_ >= 0) {
+        if (pin_upload_pair(epin_, (size_t) pm_ * c_.n_embd * 4)) {
+            for (auto & ev : epev_) { G9_CK(hipEventCreateWithFlags(&ev, hipEventDisableTiming)); G9_CK(hipEventRecord(ev, st_)); }
+        } else {
+            fprintf(stderr, "g9: pf pipe: pinned staging unavailable, chunk embeds stay pageable (G9_PF_PIPE)\n");
+            epi_ = -1;   // do not retry the allocation every chunk
+        }
+    }
+    if (epi_ < 0) return hrow_.data();
+    epi_ ^= 1;
+    G9_CK(hipEventSynchronize(epev_[epi_]));   // its upload two chunks ago
+    return epin_[epi_];
 }
 
 const float * Qwen35::up_rows(const float * rows, int n) {
