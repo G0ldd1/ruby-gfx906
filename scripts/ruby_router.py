@@ -148,6 +148,18 @@ class Router:
         self.load_timeout = float(os.environ.get("RUBY_LOAD_TIMEOUT", "900"))
         self.queue_timeout = float(os.environ.get("RUBY_QUEUE_TIMEOUT", "600"))
         os.makedirs(log_dir, exist_ok=True)
+        # RUBY_BACKEND_KEY=1: the model servers get a private API key (key file, never in argv or logs) and the
+        # router sends it on every backend request. Clients still authenticate to the router; the keyed features
+        # (X-Ruby-Session prompt cache, Responses history/compaction) then work behind ruby serve. Off by default:
+        # 2.2.4 starts its model servers without a key.
+        self.backend_key = None
+        self.backend_key_file = None
+        if os.environ.get("RUBY_BACKEND_KEY") == "1":
+            self.backend_key = os.environ.get("RUBY_BACKEND_API_KEY") or secrets.token_hex(32)
+            self.backend_key_file = os.path.join(log_dir, ".backend-key")
+            with open(self.backend_key_file, "w") as kf:
+                kf.write(self.backend_key)
+            os.chmod(self.backend_key_file, 0o600)
 
     @staticmethod
     def _free_port(p):
@@ -449,15 +461,22 @@ class Router:
         e = b.entry
         args, env_extra = ruby.server_args(e, self.mdir, host="127.0.0.1", port=b.port)
         argv = shlex.split(self.server_bin) + args + (["--alias", b.name] if self.typ(b.name) == "chat" else [])
+        if self.backend_key and "--api-key" not in argv and "--api-key-file" not in argv:
+            argv += ["--api-key-file", self.backend_key_file]
         env = dict(os.environ)
         env.pop("G9_VRAM_LIMIT_GB", None)            # the router plans the cards; a ballast per process would stack
         env.pop("API_KEY", None)
         env.update(env_extra)
         env.pop("RUBY_MODEL_ADMIN_KEY", None)
         # The key is checked here, not in the model servers, and a server refuses to start with these and no key.
+        # With a backend key the server has one, so keep the HTTP ones; WebSocket needs an Upgrade tunnel the router
+        # does not provide.
         for k in KEYED:
             if env.pop(k, None) == "1":
-                log("%s has no effect behind ruby serve (docs/api.md)" % k)
+                if self.backend_key and k != "G9_RESPONSES_WS":
+                    env[k] = "1"
+                else:
+                    log("%s has no effect behind ruby serve (docs/api.md)" % k)
         if all(self.cards[c].get("hip_env") is not None for c in b.cards):
             # the card's number among every GPU this process's ROCR_VISIBLE_DEVICES shows (a display Radeon counts)
             cards = [str(self.cards[c]["hip_env"]) for c in b.cards]
@@ -558,7 +577,8 @@ class Router:
         try:
             c = http.client.HTTPConnection("127.0.0.1", b.port, timeout=5)
             try:
-                c.request("GET", "/v1/models")
+                hdrs = {"Authorization": "Bearer " + self.backend_key} if self.backend_key else {}
+                c.request("GET", "/v1/models", headers=hdrs)
                 r = c.getresponse()
                 d = json.loads(r.read(1 << 20))["data"][0]
             finally:
@@ -1210,6 +1230,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             up = http.client.HTTPConnection("127.0.0.1", b.port, timeout=self.request_timeout)
             hdr = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
             hdr["Content-Length"] = str(len(body))
+            if R.backend_key:
+                hdr["Authorization"] = "Bearer " + R.backend_key
             if native_fim:
                 hdr = {k: v for k, v in hdr.items() if k.lower() != "accept-encoding"}
             up.connect()

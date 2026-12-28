@@ -1041,6 +1041,8 @@ def cmd_add(args):
          "split": args.split, "vram": vram, "files": [args.file] + ([args.mmproj] if args.mmproj else []), "source": "added"}
     if args.env:
         e["env"] = dict(x.split("=", 1) for x in args.env)
+    if getattr(args, "args", None):
+        e["args"] = shlex.split(args.args)
     update_registry(rpath, lambda r: r["models"].update({args.name: e}))
     print("Recorded %r (%s) in %s%s" % (args.name, args.file, rpath, " (VRAM need estimated from the file size)" if vram.get("estimate") else ""))
     print_command(e, args.name, mdir)
@@ -1103,6 +1105,7 @@ def main(argv=None):
     p.add_argument("--type", choices=["chat", "embed", "rerank"], help="embed / rerank: an embedding or reranker model (Qwen3-Embedding, Qwen3-Reranker)")
     p.add_argument("--embed-ctx", type=int, help="embed / rerank: most tokens a text (g9-server --embed-ctx; default 8192)")
     p.add_argument("--env", action="append", help="K=V for this model's g9-server (repeatable)")
+    p.add_argument("--args", help="extra g9-server arguments for this model (one shell-quoted string, e.g. \"--batch-max 4 --mtp-gap 2\")")
     common(p)
     p = sub.add_parser("remove", help="forget a recorded model (files are kept)")
     p.add_argument("name")
