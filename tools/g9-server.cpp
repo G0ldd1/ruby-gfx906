@@ -504,7 +504,9 @@ public:
         split_fifo_ = share && m_->split() && (!getenv("G9_SPLIT_FIFO") || atoi(getenv("G9_SPLIT_FIFO")) != 0);
         // G9_READ_TRAIN=1 (default 0, opt-in; see loop): measured (issue 37) no gain; a reply beside 3 agents 79.9 tok/s instead of 86.6
         split_train_ = share && m_->split() && getenv("G9_READ_TRAIN") && atoi(getenv("G9_READ_TRAIN")) != 0;
-        m_->yield_fn = [this, share](bool in_chunk) { if (in_chunk) gone_mid(m_->slot()); else gone_edge(m_->slot(), *m_); if (share && (!m_->tsplit() || m_->rsplit())) breathe(in_chunk); };   // tensor split: only the client check; the other chats wait for the read, as in 2.2.2
+        // tensor split yields between chunks too (ts_run's Join keeps the outer ticket for calls fanned out inside the yield):
+        // the other chats' steps and waiting prompts share the read, as on a row split
+        m_->yield_fn = [this, share](bool in_chunk) { if (in_chunk) gone_mid(m_->slot()); else gone_edge(m_->slot(), *m_); if (share) breathe(in_chunk); };
         m_->yield_want = [this, share] { gone_mid(m_->slot()); return share && !decoding().empty(); };
         m_->chunk_done = [this] { mark_read(m_->slot(), m_->n_past()); g_pf.mark(pf_off_ + m_->slot(), m_->n_past()); };
         open_reader(o);
@@ -2125,6 +2127,9 @@ private:
     void breathe(bool in_chunk) {
         Qwen35 & m = *m_;
         const int s = m.slot();
+        // tensor split: share the chunk gaps with the other chats' decode only; waiting prompts are admitted (and read)
+        // after this read ends, not nested inside it
+        if (!in_chunk && m.tsplit()) { pay(); m.use_slot(s); return; }
         if (in_chunk) { in_chunk_ = true; pay(); in_chunk_ = false; }
         else {
             if (!split_hop_) pay();
@@ -2294,6 +2299,14 @@ private:
                 const int p = next_prompt(SIZE_MAX);
                 if (p >= 0) {
                     mark_ = clk::now(); read_prompt(p);
+                    admit();   // requests that arrived during the read take a free slot
+                    // another prompt waits for its read: keep the decode debt and read it before paying it out, so a short
+                    // read's debt cannot finish the other slot's whole reply with the waiting chat still untouched
+                    if (next_prompt(SIZE_MAX) >= 0) {
+                        const double d = std::chrono::duration<double, std::milli>(clk::now() - mark_).count();
+                        owed_ += d * share_ / (1 - share_);
+                        continue;
+                    }
                     // G9_READ_TRAIN (layer split): the waiting short prompts are read straight after, the decoding slots then
                     // get the share of them all in one go (one sync and one round instead of one a prompt)
                     for (int q, k = 0; split_train_ && k < 3 && (q = next_prompt(TRAIN_MAX)) >= 0; ++k) read_prompt(q);
