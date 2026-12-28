@@ -158,5 +158,21 @@ class Bench6(unittest.TestCase):
         self.assertNotEqual(a[1], c[1])
 
 
+class Vision(unittest.TestCase):
+    def lines(self, text):
+        reply = json.dumps({"choices": [{"message": {"content": text}}]}).encode()
+        with tempfile.TemporaryDirectory() as d:
+            log = io.StringIO()
+            with patch("urllib.request.urlopen", side_effect=lambda *a, **k: io.BytesIO(reply)), redirect_stdout(log), \\
+                    patch.object(sys, "argv", ["vision.py", "0", os.path.join(d, "o.json"), str(ROOT / "tests/img")]):
+                runpy.run_path(str(ROOT / "tests/vision.py"))
+            return log.getvalue()
+
+    def test_every_picture_case_reports_its_result(self):   # full.sh takes a log without results for a crash
+        good, bad = self.lines("A red circle."), self.lines("")
+        self.assertEqual((good.count("PASS E."), good.count("FAIL")), (4, 0), good)
+        self.assertEqual((bad.count("PASS"), bad.count("FAIL E.")), (0, 4), bad)
+
+
 if __name__ == "__main__":
     unittest.main()
