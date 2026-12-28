@@ -102,8 +102,9 @@ use. `json_object` allows any JSON object. Ollama's `format` (`"json"` or a sche
 - The JSON grammar starts after `</think>`. On Qwen3.5 4B, Ruby automatically reserves room for the JSON answer when thinking is on. Set `G9_THINK_ROOM=0` to disable the reserve.
 - The schema features are llama.cpp's: types, `properties`, `required`, `additionalProperties`, `enum`, `const`,
   `items`, `minItems` / `maxItems`, string `pattern` and `format` (subset), `anyOf` / `oneOf`, `$ref` within the schema.
-  A schema that cannot be converted gets 400. A few schemas convert but give a grammar that does not load, for example
-  `minLength` 3000: the reply is then not constrained, and the server log says `the response_format grammar did not parse`.
+  A schema that cannot be converted gets 400. A minimum above 2000 (`minLength`, `minItems`) is enforced; a maximum above
+  2000 isn't, if the minimum is 2000 or less. If a grammar still does not load, the reply is not constrained, and the server log says
+  `the response_format grammar did not parse`.
 - A reply cut off by `max_tokens` is incomplete JSON (`finish_reason: "length"`).
 - With `tools` in the same request (as `codex exec --output-schema` sends), the reply is either tool calls or the JSON
   answer, with no other text. `tool_choice: required` allows only the calls.

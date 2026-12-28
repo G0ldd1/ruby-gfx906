@@ -354,10 +354,55 @@ Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
 
 Sampler::~Sampler() { if (chain_) llama_sampler_free(chain_); if (gmr_) llama_sampler_free(gmr_); }
 
+// llama.cpp refuses a grammar with a repeat of more than 2000 as a minimum (a JSON schema's minLength 3000): x{3000,} is written
+// as x{2000}x{1000,}, which means the same. A grammar without one comes back as it is.
+static std::string split_repeats(const std::string & g) {
+    constexpr size_t MAX = 2000, LIMIT = 100000;
+    std::string out;
+    size_t atom = std::string::npos;      // where the last whole item starts in out
+    std::vector<size_t> open;             // the items that open groups start
+    for (size_t i = 0; i < g.size();) {
+        const char c = g[i];
+        if (c == '#') { while (i < g.size() && g[i] != '\n') out += g[i++]; continue; }
+        if (c == '"' || c == '[') {
+            const char end = c == '"' ? '"' : ']';
+            atom = out.size(); out += g[i++];
+            while (i < g.size() && g[i] != end) { if (g[i] == '\\' && i + 1 < g.size()) out += g[i++]; out += g[i++]; }
+            if (i < g.size()) out += g[i++];
+            continue;
+        }
+        if (c == '(') { open.push_back(out.size()); out += g[i++]; continue; }
+        if (c == ')') { if (!open.empty()) { atom = open.back(); open.pop_back(); } out += g[i++]; continue; }
+        if (isalnum((unsigned char) c) || c == '-' || c == '_') {
+            atom = out.size();
+            while (i < g.size() && (isalnum((unsigned char) g[i]) || g[i] == '-' || g[i] == '_')) out += g[i++];
+            continue;
+        }
+        if (c == '{' && atom != std::string::npos) {
+            const size_t e = g.find('}', i);
+            unsigned long long lo = 0, hi = 0; int n = 0;
+            const std::string b = e == std::string::npos ? "" : g.substr(i + 1, e - i - 1);
+            const bool range = b.find(',') != std::string::npos;
+            const int got = range ? sscanf(b.c_str(), "%llu , %llu%n", &lo, &hi, &n) : sscanf(b.c_str(), "%llu", &lo);
+            if (got >= 1 && lo > MAX && lo <= LIMIT && (got < 2 || hi >= lo)) {
+                const std::string x = out.substr(atom);
+                out.resize(atom);
+                for (; lo > MAX; lo -= MAX, hi -= got == 2 ? MAX : 0) out += x + "{2000} ";
+                out += x + "{" + std::to_string(lo) + (range ? "," : "") + (got == 2 ? std::to_string(hi) : "") + "}";
+                i = e + 1;
+                continue;
+            }
+        }
+        out += g[i++];
+    }
+    return out;
+}
+
 bool Sampler::set_tool_grammar(const Text & tx, const common_chat_params & p) {
     if (p.grammar.empty()) return false;
+    const std::string grammar = split_repeats(p.grammar);
     if (!p.grammar_lazy) {   // response_format: the whole answer (after any thinking) follows the grammar
-        gmr_ = llama_sampler_init_grammar(llama_model_get_vocab(tx.model()), p.grammar.c_str(), "root");
+        gmr_ = llama_sampler_init_grammar(llama_model_get_vocab(tx.model()), grammar.c_str(), "root");
         if (!gmr_) { fprintf(stderr, "g9: the response_format grammar did not parse: sampling without it\n"); return false; }
     }
     std::vector<std::string> pats;
@@ -374,7 +419,7 @@ bool Sampler::set_tool_grammar(const Text & tx, const common_chat_params & p) {
     std::vector<const char *> pc;
     for (auto & s : pats) pc.push_back(s.c_str());
     if (p.grammar_lazy) {
-        gmr_ = llama_sampler_init_grammar_lazy_patterns(llama_model_get_vocab(tx.model()), p.grammar.c_str(), "root",
+        gmr_ = llama_sampler_init_grammar_lazy_patterns(llama_model_get_vocab(tx.model()), grammar.c_str(), "root",
                                                         pc.data(), pc.size(), toks.data(), toks.size());
         if (!gmr_) { fprintf(stderr, "g9: the tool-call grammar did not parse: sampling without it\n"); return false; }
     }
