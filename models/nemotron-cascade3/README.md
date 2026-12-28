@@ -30,14 +30,8 @@ build/bin/g9-server ./Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL.gguf --host 127.0.0
 - llama.cpp reads prompts faster: 1,075 tok/s against 612 on 512 tokens.
 - Long prompts take a while: 5,500 tokens took 11 s to read, 16,400 took 46 s and 32,750 took 152 s. The next turn reads only what is new.
 - F16 KV cache and one slot. `--kv` and `--slots` have no other choice here.
-- **Leave thinking on for tools.** With thinking on, all 113 single tool requests worked. With it off, 84 of 131 answered in text instead of calling the tool. In 10 of 15 longer tasks with thinking on, the model was still calling tools after ten turns.
+- **Leave thinking on for tools.** With thinking on, all 113 single tool requests worked. With it off, 84 of 131 answered in text instead of calling the tool. llama.cpp does the same: on ten kinds of request with thinking off it called the tool 40 of 140 times, Ruby 38. In 10 of 15 longer tasks with thinking on, the model was still calling tools after ten turns.
 - Only IQ4_NL is tested. Ruby also reads Q4_0, Q4_1, IQ4_XS, Q2_K, Q3_K, IQ2 and IQ3 weights in this model.
 - It has no MTP head.
 
 [`ruby plan`](../../docs/planning.md) and `g9-info MODEL.gguf --fit` show the context that fits before you load it.
-
-## Tool calls
-
-Leave thinking on when you use tools. With it on, none of 113 test requests failed. With it off, 84 of 143 did, mostly because
-the model answered in text instead of calling the tool. llama.cpp does the same with thinking off: on ten kinds of request it called
-the tool 40 of 140 times, Ruby 38.
