@@ -163,7 +163,7 @@ class Vision(unittest.TestCase):
         reply = json.dumps({"choices": [{"message": {"content": text}}]}).encode()
         with tempfile.TemporaryDirectory() as d:
             log = io.StringIO()
-            with patch("urllib.request.urlopen", side_effect=lambda *a, **k: io.BytesIO(reply)), redirect_stdout(log), \\
+            with patch("urllib.request.urlopen", side_effect=lambda *a, **k: io.BytesIO(reply)), redirect_stdout(log), \
                     patch.object(sys, "argv", ["vision.py", "0", os.path.join(d, "o.json"), str(ROOT / "tests/img")]):
                 runpy.run_path(str(ROOT / "tests/vision.py"))
             return log.getvalue()
