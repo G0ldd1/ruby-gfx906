@@ -59,6 +59,7 @@ From a check of the whole code. Most of these bugs are in 2.2.3 too.
 - Split models: a missing part no longer shifts the parts after it, a moved n-gram table opens (`G9_PLE`), and the tokenizer needs only the first file.
 - An adapter that changes only one of a layer's two gate matrices works.
 - `--cards` with `G9_RSPLIT` is refused at start. Inkling with `--kv tq4` reports the 8-bit cache it uses. `--dflash` without drafting isn't loaded.
+- `G9_R23_KARG=1` works on systems that refused it with "invalid argument", and `g9-gen --pp` counts its prompt in the context. Thanks to pescheck-bram for both reports ([#118](https://github.com/G0ldd1/ruby-gfx906/issues/118)).
 - `g9-gen` fills the context to its end with drafting on, and checks images against it first.
 - `ruby pull` and `ruby add` at the same time no longer lose each other's models, and names that differ only in capitals stay apart.
 - `ruby configure` and `ruby plan` refuse a context outside 4,096 to 4,194,304, and count a full card as full.
@@ -90,9 +91,10 @@ About 2 GB instead of 9.8 GB: Ubuntu, Ruby and the part of ROCm it loads, withou
 
 ### Muse Glimmer
 
+- Tool calls and JSON schemas are enforced, including `tool_choice` and `strict`, and a client can set how long the model thinks. Thanks to brabsmit for [#120](https://github.com/G0ldd1/ruby-gfx906/pull/120).
 - 8-bit KV cache, `--kv q8_0` and `--kv f16-q8_0`. Thanks to akashskypatel for [#108](https://github.com/G0ldd1/ruby-gfx906/pull/108).
 - DFlash-2 drafts only as far as the reply has room, with a compact body and head. Thanks to akashskypatel for [#110](https://github.com/G0ldd1/ruby-gfx906/pull/110).
-- Off by default: a prompt start copied from another chat (`G9_GL_PREFIX_SHARE`, randomdreft, [#107](https://github.com/G0ldd1/ruby-gfx906/pull/107)), one image on two cards (`G9_VISION_DUAL=1`, brabsmit, [#106](https://github.com/G0ldd1/ruby-gfx906/pull/106)), and recorded GPU steps (`G9_GL_GRAPH=1`, akashskypatel, [#109](https://github.com/G0ldd1/ruby-gfx906/pull/109)).
+- Off by default: attention kernels for long contexts (`G9_GL_ATTN_V2=1`, brabsmit, [#121](https://github.com/G0ldd1/ruby-gfx906/pull/121)), a prompt start copied from another chat (`G9_GL_PREFIX_SHARE`, randomdreft, [#107](https://github.com/G0ldd1/ruby-gfx906/pull/107)), one image on two cards (`G9_VISION_DUAL=1`, brabsmit, [#106](https://github.com/G0ldd1/ruby-gfx906/pull/106)), and recorded GPU steps (`G9_GL_GRAPH=1`, akashskypatel, [#109](https://github.com/G0ldd1/ruby-gfx906/pull/109)). Also from #109: `G9_GL_IQ2_ROW` and `G9_GL_IQ3_LM_V4`, two memory layouts for the IQ2 and IQ3 files.
 
 ### Also
 
