@@ -17,7 +17,7 @@
   if(job.stage==='complete')return '<p role="status">Saved <b>'+esc(job.model)+'</b>. Restart the router to make it available.</p>';
   const labels={preparing:'Preparing',downloading:'Downloading',verifying:'Verifying',registering:'Saving to the model library'};
   const detail=labels[job.stage]+(job.file?' '+job.file:'');
-  return '<p>'+esc(detail)+' · '+fmt(job.files_done)+' / '+fmt(job.files_total)+' files</p>'+
+  return '<p>'+esc(detail)+', '+fmt(job.files_done)+' / '+fmt(job.files_total)+' files</p>'+
    (job.download_bytes?'<progress aria-label="Catalog download" max="'+esc(job.download_bytes)+'" value="'+esc(job.received_bytes)+'"></progress>'+
     '<small>'+size(job.received_bytes)+' / '+size(job.download_bytes)+'</small>':'');
  }
@@ -45,7 +45,7 @@
   const labels={missing:'Download',present:'Verify existing file',conflict:'Filename conflict'};
   const conflicts=preview.files.some(file=>file.status==='conflict');
   const active=job&&job.stage!=='complete'&&job.stage!=='failed';
-  return '<p><b>'+esc(preview.title)+'</b> · '+esc(preview.quant)+' · '+size(preview.download_bytes)+
+  return '<p><b>'+esc(preview.title)+'</b>, '+esc(preview.quant)+', '+size(preview.download_bytes)+
    ' to download. Register as <b>'+esc(preview.name)+'</b>.</p>'+
    table(['File','Size','Action'],preview.files.map(file=>[esc(file.file),size(file.bytes),esc(labels[file.status])]))+
    (conflicts?'<p>A file conflicts with the catalog. Check it on the host before installing.</p>':

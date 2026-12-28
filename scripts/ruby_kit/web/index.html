@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ruby · Console</title>
+<title>Ruby console</title>
 <link rel="icon" href="/gem.svg"><link rel="stylesheet" href="/app.css">
 <script defer src="/install.js"></script>
 <script defer src="/profiles.js"></script>
@@ -12,19 +12,19 @@
 </head>
 <body>
 <section id="connect">
+  <div id="gem"><img src="/gem.svg" alt=""></div>
   <form id="login">
-    <img src="/gem.svg" width="42" alt="">
-    <h1>Ruby console</h1>
-    <p>Connect to this server. Keys stay in this tab until you disconnect or reload.</p>
+    <h1>Connect to Ruby</h1>
+    <p>Your keys stay in this tab until you disconnect or reload.</p>
     <label>Server API key<input name="key" type="password" autocomplete="off" required></label>
-    <label>Model admin key <span>Optional</span><input name="admin" type="password" autocomplete="off"></label>
+    <label><b>Model admin key <span>(optional)</span></b><input name="admin" type="password" autocomplete="off"></label>
     <p id="error" role="alert"></p>
     <button class="primary">Connect</button>
   </form>
 </section>
 <div id="shell" hidden>
   <aside>
-    <div class="brand"><img src="/gem.svg" width="31" alt="">Ruby</div>
+    <div class="brand"><img src="/gem.svg" width="29" alt="">Ruby</div>
     <nav aria-label="Main"></nav>
     <div class="account">
       <div id="version"></div>

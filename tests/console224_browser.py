@@ -39,7 +39,8 @@ def run():
             expect(p.locator('header h1')).to_have_text('Overview')
             expect(p.locator('#status')).to_contain_text('simulation')
             expect(p.locator('#model')).to_have_value('qwen4-35b')
-            expect(p.locator('.chart')).to_be_visible(timeout=9000)
+            expect(p.locator('.chart').first).to_be_visible(timeout=9000)
+            assert p.locator('.chart').count() == 2 and p.locator('.die').count() == 2
             if len(sys.argv)>1:
                 p.screenshot(path=str(Path(sys.argv[1]) / ("console-%s.png" % w)),full_page=True)
             p.route('**/ruby/v1/overview', lambda route: route.abort())

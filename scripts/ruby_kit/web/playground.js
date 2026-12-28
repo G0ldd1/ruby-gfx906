@@ -24,7 +24,7 @@ const chat = (() => {
  function bubble(role,content) {
   const text = typeof content==='string'?content:content[0].text;
   return '<article class="turn '+role+'"><strong>'+(role==='user'?'You':'Ruby')+
-   (typeof content==='string'?'':' · Image attached')+'</strong><div>'+esc(text)+'</div></article>';
+   (typeof content==='string'?'':', with an image')+'</strong><div>'+esc(text)+'</div></article>';
  }
  function transcript(thread) {
   return thread.messages.map(m=>bubble(m.role,m.content)).join('');
@@ -34,18 +34,19 @@ const chat = (() => {
   if(!model)return panel('Chat',empty('Add a chat model to use the Playground.'));
   selected = model.id;
   const thread = state(selected);
-  return panel('Conversation','<div class="fields"><label>Model<select name="model" form="play" id="chatModel">'+modelOpts(selected,true)+'</select></label>'+
-   '<label>Reply format<select name="format" form="play">'+opts(['Chat','JSON object','Tool call'].map(s=>[s,s]),thread.format)+'</select></label></div>'+
-   '<div id="conversation" aria-label="Conversation history"><div id="history">'+transcript(thread)+'</div>'+
+  return '<div class="talk">'+panel('Conversation','<div id="conversation" aria-label="Conversation history"><div id="history">'+transcript(thread)+'</div>'+
    '<div id="pending"></div><div id="incoming" hidden><strong>Ruby</strong><div id="reply" role="log"></div></div></div>'+
+   '<p class="hello">Send a message to try '+esc(selected)+'.</p>'+
    '<p id="turnNote" role="status">'+esc(thread.note)+'</p>'+
-   '<form class="fields" id="play"><label class="full">Message<textarea name="prompt" rows="3" placeholder="Write a message" required>'+esc(thread.draft)+'</textarea></label>'+
-   '<label class="full">Optional image · PNG, JPEG or WebP up to 4 MiB<input name="image" type="file" accept="image/png,image/jpeg,image/webp"></label>'+
-   '<div class="actions full"><button class="primary">Send</button><button type="button" data-act="stop" disabled>Stop</button>'+
-   '<small>Ctrl + Enter to send. Each model keeps its chat in this tab until you disconnect or reload.</small></div></form>',
+   '<form id="play"><textarea name="prompt" rows="3" aria-label="Message" placeholder="Write a message" required>'+esc(thread.draft)+'</textarea>'+
+   '<div class="actions"><label class="attach"><span>Image, up to 4 MiB</span><input name="image" type="file" accept="image/png,image/jpeg,image/webp"></label>'+
+   '<div class="actions"><button type="button" data-act="stop" disabled>Stop</button><button class="primary">Send</button></div></div></form>',
    btn('new-chat','New chat'))+
-   panel('Connect a client','<p>Use your inference server address. Tool calls in the Playground are displayed only.</p><pre>ruby client claude --url http://127.0.0.1:'+
-   (Number.isInteger(data.inference_port)?data.inference_port:8080)+'</pre>');
+   '<div class="side">'+panel('Setup','<div class="fields"><label>Model<select name="model" form="play" id="chatModel">'+modelOpts(selected,true)+'</select></label>'+
+   '<label>Reply format<select name="format" form="play">'+opts(['Chat','JSON object','Tool call'].map(s=>[s,s]),thread.format)+'</select></label>'+
+   '<small>Press Ctrl and Enter to send. Each model keeps its own chat until you disconnect or reload. Tool calls are shown, never run.</small></div>')+
+   panel('Connect a client','<p>Run this on the machine your client uses.</p><pre>ruby client claude --url http://127.0.0.1:'+
+   (Number.isInteger(data.inference_port)?data.inference_port:8080)+'</pre>')+'</div></div>';
  }
  function scroll(){
   const box=$('#conversation');

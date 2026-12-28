@@ -56,10 +56,11 @@ async function refresh(force=false){
   if(stamp!==session)return;
   if(!data){$('#error').textContent=e.message;auth={};$('#login input').focus();}
   else if(e.status===401){logout();$('#error').textContent=e.message;}
-  else{$('#status').innerHTML=tag('offline')+' · last sample '+new Date(data.observed_at*1000).toLocaleTimeString();}
+  else{$('#status').innerHTML=tag('offline')+' Last reading '+new Date(data.observed_at*1000).toLocaleTimeString();}
  }finally{loading=false}
 }
 function logout(){
+ traces.clear();pointer=null;
  chat.reset();profiles.reset();installReset();filters={model:'',state:'',id:''};session++;auth={};inspection='';data=selected=active=confirmAction=null;
  $('dialog').close();v.replaceChildren();notice('');$('#shell').hidden=true;$('#connect').hidden=false;
  $('#login').reset();$('#error').textContent='';$('#login input').focus();
@@ -75,52 +76,75 @@ window.addEventListener('hashchange',()=>{if(data)render(true)});
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});
 setInterval(()=>refresh(),2000);
 
-function graph(samples,kind,id){
+// One rate over time. The labels are HTML, so the drawing can stretch to any width. No inline styles: the page's policy refuses them.
+const traces=new Map();
+function graph(samples,kind,name){
  const rows=(samples||[]).slice(-60);
- while(rows.length && rows[0][kind]==null)rows.shift();
- const scale=Math.max(1,...rows.map(p=>p[kind]||0));
- if(rows.filter(p=>p[kind]!=null).length<2)return empty('Waiting for two consecutive readings.');
- const max=Math.ceil(scale/4)*4, left=42, width=matchMedia('(max-width:600px)').matches?310:590, w=width-52, bottom=117;
- const color=kind===1?'#bd2452':'#7752af';
- let grid='',points=[],paths='';
- for(let i=0;i<=4;i++){
-  const y=bottom-i*26;
-  grid+='<path d="M42 '+y+'H'+(width-10)+'" stroke="#e7e1ea"/><text class="axis" x="33" y="'+(y+4)+'" text-anchor="end">'+fmt(max*i/4)+'</text>';
+ while(rows.length&&rows[0][kind]==null)rows.shift();
+ const seen=rows.filter(p=>p[kind]!=null);
+ if(seen.length<2)return empty('Waiting for two consecutive readings.');
+ const max=Math.max(4,Math.ceil(Math.max(...seen.map(p=>p[kind]))/20)*20), start=rows[0][0], span=Math.max(.01,rows.at(-1)[0]-start);
+ const points=rows.map(p=>p[kind]==null?null:[600*(p[0]-start)/span,100-100*p[kind]/max,p[kind],rows.at(-1)[0]-p[0]]);
+ let paths='',run=[];
+ for(const p of [...points,null]){
+  if(p){run.push(p);continue}
+  if(run.length){
+   const d='M'+run.map(q=>q[0].toFixed(1)+' '+q[1].toFixed(1)).join('L');
+   paths+='<path class="area" d="'+d+'V100H'+run[0][0].toFixed(1)+'Z"/><path class="line" d="'+d+'"/>';
+  }
+  run=[];
  }
- const flush=()=>{
-  if(!points.length)return;
-  const d='M'+points.map(p=>p.join(' ')).join('L');
-  paths+='<path d="'+d+'V117H'+points[0][0]+'Z" fill="url(#'+id+')"/><path d="'+d+'" fill="none" stroke="'+color+'" stroke-width="2.2"/>';
-  points=[];
+ traces.set(name,points.filter(Boolean));
+ const secs=Math.round(span), label=kind===1?'Generation':'Prompt reading';
+ return '<figure class="plot '+name+'"><div class="ticks" aria-hidden="true"><span>'+fmt(max)+'</span><span>'+fmt(max/2)+'</span><span>0</span></div>'+
+  '<svg class="chart" data-trace="'+name+'" role="img" aria-label="'+label+' in tokens per second over '+secs+' seconds, highest '+fmt(Math.max(...seen.map(p=>p[kind])),1)+'" viewBox="0 0 600 100" preserveAspectRatio="none">'+
+  '<path class="rule" d="M0 0H600M0 50H600M0 100H600"/>'+paths+'<line class="cursor" y1="0" y2="100" visibility="hidden"/></svg>'+
+  '<figcaption><span>'+secs+' s ago</span><output></output><span>Now</span></figcaption></figure>';
+}
+let pointer=null;
+function readout(){
+ for(const svg of document.querySelectorAll('.chart')){
+  const line=svg.querySelector('.cursor'),out=svg.parentNode.querySelector('output'),points=traces.get(svg.dataset.trace)||[];
+  if(!pointer||pointer.name!==svg.dataset.trace||!points.length){line.setAttribute('visibility','hidden');out.textContent='';continue}
+  const p=points.reduce((a,b)=>Math.abs(b[0]-pointer.x)<Math.abs(a[0]-pointer.x)?b:a);
+  line.setAttribute('x1',p[0]);line.setAttribute('x2',p[0]);line.setAttribute('visibility','visible');
+  out.textContent=fmt(p[2],1)+' tok/s, '+fmt(p[3])+' s ago';
+ }
+}
+document.addEventListener('pointermove',e=>{
+ const svg=e.target.closest?.('.chart'), before=pointer;
+ if(svg){const box=svg.getBoundingClientRect();pointer={name:svg.dataset.trace,x:600*(e.clientX-box.left)/box.width}}else pointer=null;
+ if(before||pointer)readout();
+});
+// The chip with its four HBM2 stacks. Total VRAM in use fills them one after the other: the driver has no reading for each stack.
+function die(share,busy){
+ const stack=(x,y,i)=>{
+  const h=44*Math.min(1,Math.max(0,4*share-i));
+  return '<rect class="stack" x="'+x+'" y="'+y+'" width="28" height="44" rx="3"/>'+(h>.4?'<rect class="fill" x="'+x+'" y="'+(y+44-h).toFixed(1)+'" width="28" height="'+h.toFixed(1)+'" rx="3"/>':'');
  };
- rows.forEach(([t,...vals],i)=>{
-  const val=vals[kind-1];if(val==null){flush();return}
-  points.push([left+(t-rows[0][0])*w/Math.max(.01,rows.at(-1)[0]-rows[0][0]),bottom-104*val/max]);
- });flush();
- const secs=Math.round(rows.at(-1)[0]-rows[0][0]);
- return '<svg class="chart" role="img" aria-label="'+(kind===1?'Generation':'Prompt reading')+' in tokens per second over '+secs+' seconds" viewBox="0 0 '+width+' 148" preserveAspectRatio="none"><defs><linearGradient id="'+id+'" x1="0" x2="0" y1="0" y2="1"><stop stop-color="'+color+'" stop-opacity=".22"/><stop offset="1" stop-color="'+color+'" stop-opacity=".015"/></linearGradient></defs>'+grid+paths+'<text class="axis" x="42" y="140">'+secs+'s ago</text><text class="axis" x="'+(width-10)+'" y="140" text-anchor="end">Now</text></svg>';
+ return '<svg class="die" viewBox="0 0 148 112" aria-hidden="true"><rect class="board" width="148" height="112" rx="8"/>'+
+  stack(8,9,0)+stack(8,59,1)+stack(112,9,2)+stack(112,59,3)+'<rect class="core" x="42" y="22" width="64" height="68" rx="4"/>'+
+  '<text x="74" y="58">'+fmt(busy)+(busy==null?'':'%')+'</text><text class="sub" x="74" y="72">busy</text></svg>';
 }
 function hardware(){
- return panel('Graphics cards',data.cards.map(c=>{
+ return '<div class="cards">'+(data.cards.map(c=>{
   const s=c.sensor||{},measured=s.vram_used!=null&&s.vram_total>0;
   const used=measured?s.vram_used/2**30:c.reserved_gb*1e9/2**30;
   const cap=(measured?s.vram_total:c.capacity_bytes)/2**30;
-  return '<div class="gpu"><div class="row"><div class="device">'+svg('gpu')+'<strong>GPU '+fmt(c.index)+'</strong></div><span class="temp">'+fmt(s.edge_c)+' °C</span></div>'+
-  '<div class="row"><span>'+(measured?'VRAM':'Reserved estimate')+'</span><strong>'+fmt(used,1)+' / '+fmt(cap,1)+' GiB</strong></div>'+
-  '<div class="meter" aria-hidden="true">'+Array.from({length:32},(_,i)=>'<i class="'+(i<Math.round(32*used/cap)?'on':'')+'"></i>').join('')+'</div>'+
-  '<div class="row"><small>'+esc(c.label)+'</small><small>'+fmt(s.busy_percent)+'% busy</small></div></div>';
- }).join('')||empty('No hardware data.'));
+  return '<section class="panel gpu">'+die(cap>0?used/cap:0,s.busy_percent)+'<div><h3>GPU '+fmt(c.index)+'</h3><small>'+esc(c.label)+'</small>'+
+   '<dl><dt>'+(measured?'Memory used':'Memory reserved (estimate)')+'</dt><dd>'+fmt(used,1)+' of '+fmt(cap,1)+' GiB</dd>'+
+   '<dt>Temperature</dt><dd>'+fmt(s.edge_c)+' °C</dd></dl></div></section>';
+ }).join('')||empty('No hardware data.'))+'</div>';
 }
-let chartType=1;
 function speed(m){
- return panel('Throughput','<div class="metrics">'+metric('Generation',fmt(m.decode_tps,1),'tok/s')+metric('Prompt reading',fmt(m.prefill_tps,1),'tok/s')+metric('In flight',fmt(m.inflight))+'</div>'+
- graph(m.history,chartType,'rate')+'<div class="row"><span class="legend"><i class="dot '+(chartType===1?'decode':'prefill')+'"></i>'+(chartType===1?'Generation':'Prompt reading')+'</span>'+btn('chart',chartType===1?'See prompt reading':'See generation')+'</div>',
- '<select id="model" aria-label="Chart model">'+modelOpts(m.id)+'</select>');
+ return panel('Speed now','<div class="speeds"><div class="main">'+metric('Generation',fmt(m.decode_tps,1),'tok/s')+graph(m.history,1,'decode')+'</div>'+
+  '<div>'+metric('Prompt reading',fmt(m.prefill_tps,1),'tok/s')+graph(m.history,2,'prefill')+'</div></div>',
+  '<div class="actions"><small>'+fmt(m.inflight)+' in progress</small><select id="model" aria-label="Model shown">'+modelOpts(m.id)+'</select></div>');
 }
 function modelTable(full){
  return '<div class="models">'+panel(full?'Model library':'Models',table(['Model','Quant','State','Cards','Context','Slots',full?'Manage':'Generation'],data.models.map(m=>[
   esc(m.id),esc(m.quant||'—'),tag(m.state),m.cards.length?m.cards.map(n=>'GPU '+fmt(n)).join(', '):'—',fmt(m.ctx),fmt(m.slots),
-  full?(m.type==='chat'?btn('configure','Plan',m.id):'')+(data.admin?' '+btn('files','Files',m.id):'')+(data.admin&&m.type==='chat'&&m.state==='ready'&&(!data.ops.selected||data.ops.selected===m.id)&&data.models.some(x=>x.type==='chat'&&x.id!==m.id)? ' '+btn('switch','Switch',m.id):''):fmt(m.decode_tps,1)+' tok/s'
+  full?(m.type==='chat'?btn('configure','Plan',m.id):'')+(data.admin?' '+btn('files','Files',m.id):'')+(data.admin&&m.type==='chat'&&m.state==='ready'&&(!data.ops.selected||data.ops.selected===m.id)&&data.models.some(x=>x.type==='chat'&&x.id!==m.id)? ' '+btn('switch','Switch',m.id):''):(m.decode_tps==null?'—':fmt(m.decode_tps,1)+' tok/s')
  ])),full?'':'<a href="#Models">Manage models</a>')+'</div>';
 }
 let filters={model:'',state:'',id:''};
@@ -159,9 +183,10 @@ function performance(m){
  const drafts=samples.map(q=>q.timings?.draft?.mtp).filter(d=>d?.drafted>0&&Number.isFinite(d.accepted));
  const drafted=drafts.reduce((a,d)=>a+d.drafted,0);
  const accepted=drafts.reduce((a,d)=>a+d.accepted,0);
- const detail=drafted?'<p>Draft acceptance <strong>'+fmt(100*accepted/drafted,1)+'%</strong> · '+fmt(accepted)+' of '+fmt(drafted)+' draft tokens across '+fmt(drafts.length)+' recent replies.</p>':'';
+ const detail=drafted?'<p>Draft acceptance <strong>'+fmt(100*accepted/drafted,1)+'%</strong>, '+fmt(accepted)+' of '+fmt(drafted)+' draft tokens across '+fmt(drafts.length)+' recent replies.</p>':'';
  return speed(m)+panel('Cache and drafting','<div class="metrics">'+metric('Tokens read',fmt(m.read))+metric('Tokens reused',fmt(m.reused))+metric('Requested depth',fmt(m.requested_mtp))+metric('Reported depth',fmt(m.mtp))+'</div>'+detail+'<p>Counts cover the current backend lifetime. A dash means the server has no reading.</p>'+m.advice.map(a=>'<p>'+esc(a)+'</p>').join(''));
 }
+const shape=s=>fmt(s.ctx)+' tokens a chat, '+(s.slots===1?'one chat at a time':fmt(s.slots)+' chats at once');
 let fitNumber=0;
 function invalidatePlan(){
  fitNumber++;profiles.reset();
@@ -185,6 +210,17 @@ function settings(m){
  '<div class="full actions"><button class="primary">Check fit</button><small>Check the estimate before saving. Active chats stay unchanged.</small></div></form>')+
  '<div id="result" aria-live="polite"></div><div id="profile" aria-live="polite"></div>';
 }
+const parts=[['weights_gib','Weights','weights'],['kv_gib','KV cache','kv'],['work_gib','Buffers','work']];
+function fitBars(cards){
+ return cards.map(c=>{
+  if(!(c.budget_gib>0)||parts.some(([k])=>!Number.isFinite(c[k])))return '';
+  const total=Math.max(c.budget_gib,parts.reduce((sum,[k])=>sum+c[k],0));
+  let x=0;
+  const bars=parts.map(([k,,name])=>{const w=600*c[k]/total,out='<rect class="m-'+name+'" x="'+x.toFixed(1)+'" y="0" width="'+Math.max(0,w-2).toFixed(1)+'" height="26"/>';x+=w;return out}).join('');
+  return '<div class="fit"><div class="row"><strong>GPU '+fmt(c.index)+'</strong><span>'+(c.free_gib<0?fmt(-c.free_gib,1)+' GiB too much for ':fmt(c.free_gib,1)+' GiB free of ')+fmt(c.budget_gib,1)+' GiB</span></div>'+
+   '<svg viewBox="0 0 600 26" preserveAspectRatio="none" aria-hidden="true">'+bars+'</svg></div>';
+ }).join('')+'<div class="key" aria-hidden="true">'+parts.map(([,label,name])=>'<span><i class="m-'+name+'"></i>'+label+'</span>').join('')+'<span><i class="m-free"></i>Free</span></div>';
+}
 async function plan(form){
  invalidatePlan();
  const sequence=fitNumber;
@@ -202,9 +238,9 @@ async function plan(form){
  if(!form.isConnected||stamp!==session||sequence!==fitNumber)return;
  const title=result.fits==null?'More information needed':result.fits?'Estimated to fit':'Does not fit this configuration';
  $('#result').innerHTML=panel(title,
- '<p>'+esc(result.tradeoff)+'</p>'+table(['Card','Budget','Weights','KV','Buffers','Free'],result.cards.map(c=>['GPU '+fmt(c.index),...['budget_gib','weights_gib','kv_gib','work_gib','free_gib'].map(k=>fmt(c[k],2)+' GiB')]))+
+ '<p>'+esc(result.tradeoff)+'</p>'+fitBars(result.cards)+table(['Card','Budget','Weights','KV','Buffers','Free'],result.cards.map(c=>['GPU '+fmt(c.index),...['budget_gib','weights_gib','kv_gib','work_gib','free_gib'].map(k=>fmt(c[k],2)+' GiB')]))+
  '<p>Estimated host allocations '+(result.host_gib==null?'unknown':fmt(result.host_gib,2)+' GiB')+'. '+(result.limiting_card==null?'':'Limiting card is GPU '+fmt(result.limiting_card)+'.')+'</p>'+
- '<dl><dt>Active settings</dt><dd>'+esc(row.id)+' · '+fmt(row.ctx)+' tokens · '+fmt(row.slots)+' slots</dd><dt>Proposed settings</dt><dd>'+esc(result.settings.layout)+' · '+fmt(result.settings.ctx)+' tokens · '+fmt(result.settings.slots)+' slots</dd></dl>'+
+ '<dl><dt>Active settings</dt><dd>'+esc(row.id)+', '+shape(row)+'</dd><dt>Proposed settings</dt><dd>'+esc(result.settings.layout)+' layout, '+shape(result.settings)+'</dd></dl>'+
  result.warnings.map(w=>'<p>'+esc(w)+'</p>').join('')+
  '<p>'+btn('saveplan','Download plan')+'</p>');
  $('#result button').onclick=()=>saveJSON({model:row.id,request,result},'ruby-plan.json');
@@ -217,7 +253,7 @@ async function runDoctor(button){
  try {
   const report=await api('doctor',{});
   if(target.isConnected && stamp===session){
-   target.innerHTML='<dl>'+report.checks.map(row=>'<dt>'+esc(row.area)+' · '+tag(row.level)+'</dt><dd>'+esc(row.summary)+'</dd>').join('')+'</dl>';
+   target.innerHTML='<dl>'+report.checks.map(row=>'<dt>'+esc(row.area)+' '+tag(row.level)+'</dt><dd>'+esc(row.summary)+'</dd>').join('')+'</dl>';
   }
  }catch(e){if(target.isConnected)target.textContent=e.message}
  finally{button.disabled=false}
@@ -238,7 +274,7 @@ function render(force){
  if(!changed&&!force&&v.contains(document.activeElement)&&document.activeElement.matches('select,button:focus-visible'))return;
  if(changed){
   chat.stop();profiles.reset();inspection='';
-  active=p;notice('');document.title=p+' · Ruby';$('header h1').textContent=p;
+  active=p;notice('');document.title=p+' - Ruby';$('header h1').textContent=p;
   for(const a of document.querySelectorAll('nav a')){
    if(a.hash==='#'+p)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');
   }
@@ -259,11 +295,12 @@ function render(force){
   return;
  }
  const views={
-  Overview:()=>'<div class="grid">'+speed(m)+hardware()+'</div>'+modelTable(false),
+  Overview:()=>speed(m)+hardware()+modelTable(false),
   Models:()=>'<div id="registry">'+modelTable(true)+inspection+'</div>'+(installer||panel('Local library','<p>Connect with the model admin key to install models. You can also use <code>ruby add</code> or <code>ruby pull</code> on the host.</p>')),
   Requests:requests,Performance:()=>performance(m),Settings:()=>settings(m),Playground:chat.view,Diagnostics:diagnostics
  };
  v.innerHTML=views[p]();
+ readout();
  if(p==='Models'&&data.admin)void installTick();
  if(p==='Playground')chat.mount();
 }
@@ -278,7 +315,7 @@ function confirmOperation(action,id){
   form.querySelector('p').append(extra);
   const show=()=>{
    const from=data.models.find(x=>x.id===id), to=data.models.find(x=>x.id===form.elements.target.value);
-   extra.textContent=fmt(from?.inflight)+' active on '+id+' · Target '+to.state+' · '+fmt(to.slots)+' slots · '+fmt(to.ctx)+' context per slot.';
+   extra.textContent=fmt(from?.inflight)+' active on '+id+'. The new model is '+to.state+', with '+shape(to)+'.';
   };
   form.elements.target.onchange=show;show();
  }
@@ -289,7 +326,7 @@ function confirmOperation(action,id){
    const r=await api('action',payload);
    if(stamp!==session)return;
    if(r.outcome==='switched')selected=r.target;
-   notice(r.code? r.outcome+' · '+r.code.replaceAll('_',' '):r.outcome==='switched'?'Default model changed to '+r.target+'.':'Request updated.');
+   notice(r.code? r.outcome+': '+r.code.replaceAll('_',' '):r.outcome==='switched'?'Default model changed to '+r.target+'.':'Request updated.');
    await refresh(true);
  };
  $('dialog').showModal();
@@ -317,7 +354,6 @@ document.addEventListener('click',async e=>{
  try{
   if(act==='refresh'){inspection='';notice('');await refresh(true)}
   if(act==='logout')logout();
-  if(act==='chart'){chartType=chartType===1?2:1;render(true)}
   if(act==='files'){
    const stamp=session;
    notice('Checking registered files...');
