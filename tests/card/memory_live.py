@@ -99,14 +99,14 @@ class Test:
         return int(m[3]) if m else 0
 
     def embed(self, name):
-        args = ["--embed", EMB, "--embed-ctx", 8192, "--slots", 1]
+        args = ["--embed", EMB, "--embed-ctx", 32768, "--slots", 1]
         env = {"G9_VRAM_LIMIT_GB": 8}
         most = 0
         with self.server(name + "-most", Q4B, [*args, "--ctx", 8192], env) as s:
             most = int(FIT.search(s.text())[3])
         with self.server(name, Q4B, [*args, "--ctx", most], env) as s:
             before = s.chat(ASK, 48)
-            for n, chars in (("short", 200), ("long", 21000)):
+            for n, chars in (("short", 200), ("long", 80000)):
                 try:
                     r = s.post("/v1/embeddings", {"model": "embed", "input": [TEXT[:chars]]}, 120)
                     d = "%d numbers" % len(r["data"][0]["embedding"])
