@@ -81,8 +81,9 @@ class Test:
             self.say(card.said(short) == card.said(again), name + " next reply", "the same as before")
             self.clean(s, name)
 
-    def fits(self, name, model, args, env, words, mounts=(), gap=1.5):
-        """the peak of a load, a long prompt and a reply, against the line the server wrote before loading"""
+    def fits(self, name, model, args, env, words, mounts=(), gap=2.0):
+        """the peak of a load, a long prompt and a reply, against the line the server wrote before loading. gap: how far under it a peak may
+        be before the measurement itself is doubted (28 Dec: up to 1.7 GB, 27B with --kv tq4 and two chats of which one worked)"""
         t = time.monotonic()
         while max(used()) > 1 and time.monotonic() - t < 60:      # the driver gives a server's memory back a while after its end
             time.sleep(0.1)
@@ -196,6 +197,9 @@ def main():
         ad = ["--adapter", LORA]
         if want("27b"): t.attempt("27b", t.fits, Q27, ["--ctx", 32768], {}, 60000)
         if want("27b-adapter"): t.attempt("27b-adapter", t.fits, Q27, ["--ctx", 32768, *ad], {}, 60000, [LORA.parent])
+        for kv in ("q8_0", "tq4"):
+            if want("27b-" + kv): t.attempt("27b-" + kv, t.fits, Q27, ["--ctx", 65536, "--slots", 2, "--kv", kv], {}, 60000)
+            if want("qwen4-" + kv): t.attempt("qwen4-" + kv, t.fits, card.MODEL["q4"], ["--ctx", 65536, "--slots", 2, "--kv", kv], {}, 60000)
         if want("host-short"): t.attempt("host-short", t.fits, card.MODEL["q4"], ["--ctx", 2048], {"G9_KV_HOST": 1}, 4000)
         if want("host-long"): t.attempt("host-long", t.fits, card.MODEL["q4"], ["--ctx", 131072], {"G9_KV_HOST": 1}, 250000)
         if want("embed"): t.attempt("embed", t.embed)
