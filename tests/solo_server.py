@@ -59,7 +59,7 @@ def said(r):
 
 
 def cached(r):
-    return ((r.get("usage") or {}).get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+    return (r.get("timings") or {}).get("cache_n", 0)
 
 
 def main():
@@ -84,10 +84,11 @@ def main():
     # Batches cut in other places round differently, so the wording may differ: both must answer from the text.
     first = [{"role": "system", "content": "You answer questions about the text. The password is heron-52.\n" + DOC[:24000]}, user("In one sentence, what is the text about?")]
     second = first + [{"role": "assistant", "content": "It is a long sample text used for testing."}, user("What is the password? Reply with the password only.")]
-    chat(first, 40)
-    kept = chat(second, 400)
+    plain = dict(chat_template_kwargs={"enable_thinking": False})   # with thinking on, Cascade-3 ends such a turn at once, in llama.cpp too
+    chat(first, 40, **plain)
+    kept = chat(second, 400, **plain)
     chat([user("Say hello.")], 20)
-    fresh = chat(second, 400)
+    fresh = chat(second, 400, **plain)
     n = (kept.get("usage") or {}).get("prompt_tokens", 0)
     res(cached(kept) > n * .8, "second-turn-reuse", "%d of %d tokens reused" % (cached(kept), n))
     res(all("heron-52" in said(x)[1] for x in (kept, fresh)), "kept-and-fresh-answer", (cached(kept), said(kept), cached(fresh), said(fresh)))

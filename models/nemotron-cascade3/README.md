@@ -28,6 +28,7 @@ build/bin/g9-server ./Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL.gguf --host 127.0.0
 - One 32 GB card. A 16 GB card is too small, and it can't be split over two cards.
 - Text only: a picture is refused with an error.
 - F16 KV cache and one slot. `--kv` and `--slots` have no other choice here.
+- **Leave thinking on for tools.** With thinking on, all 113 single tool requests worked. With it off, 84 of 131 answered in text instead of calling the tool. In 10 of 15 longer tasks with thinking on, the model was still calling tools after ten turns.
 - Only IQ4_NL is tested. Ruby also reads Q4_0, Q4_1, IQ4_XS, Q2_K, Q3_K, IQ2 and IQ3 weights in this model.
 - It has no MTP head.
 
