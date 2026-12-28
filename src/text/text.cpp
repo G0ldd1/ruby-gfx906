@@ -76,8 +76,17 @@ Text::Text(const std::string & path, const std::string & chat_template_override)
                 snprintf(o.key, sizeof(o.key), "general.architecture");
                 snprintf(o.val_str, sizeof(o.val_str), "%s", arch == "clef2" ? "qwen35" : "inkling2");
                 ov.push_back(o);
-                ov.push_back(llama_model_kv_override{});   // terminator: empty key
             }
+            // the vocabulary is in file 1: the other parts are not opened (a Qwen4 n-gram table may be elsewhere: G9_PLE)
+            if (const int64_t n = gguf_find_key(g, "split.count"), i = gguf_find_key(g, "split.no");
+                n >= 0 && (i < 0 || (gguf_get_kv_type(g, i) == GGUF_TYPE_UINT16 && gguf_get_val_u16(g, i) == 0))) {
+                llama_model_kv_override o{};
+                o.tag = LLAMA_KV_OVERRIDE_TYPE_INT;
+                snprintf(o.key, sizeof(o.key), "split.count");
+                o.val_i64 = 1;
+                ov.push_back(o);
+            }
+            if (!ov.empty()) ov.push_back(llama_model_kv_override{});   // terminator: empty key
             gguf_free(g);
         }
     }

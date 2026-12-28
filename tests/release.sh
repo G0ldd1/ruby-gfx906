@@ -37,7 +37,7 @@ if [ -n "${G9_SKIP_BUILD:-}" ] || bash scripts/build.sh $UNIT > "$OUT/A-build.lo
   for u in $UNIT; do
     if [ ! -x build/bin/$u ]; then res A.$u FAIL "not built"; continue; fi
     case $u in   # the programs that need a model file or its chat template
-      g9-grammar-test|g9-q4bool-test) args="$Q4M" ;; g9-q4tools-test) args="$OUT/qwen4.jinja $Q4M" ;; g9-q4fuzz) args="$OUT/qwen4.jinja" ;; *) args="" ;; esac
+      g9-grammar-test|g9-q4bool-test|g9-loader-test) args="$Q4M" ;; g9-q4tools-test) args="$OUT/qwen4.jinja $Q4M" ;; g9-q4fuzz) args="$OUT/qwen4.jinja" ;; *) args="" ;; esac
     G9_CPU_TEST=1 timeout 600 bash scripts/run.sh build/bin/$u $args > "$OUT/A-$u.log" 2>&1 < /dev/null
     rc=$?; [ $rc = 0 ] && res A.$u PASS "$(tail -1 "$OUT/A-$u.log" | cut -c1-100)" || res A.$u FAIL "exit $rc (A-$u.log)"
   done

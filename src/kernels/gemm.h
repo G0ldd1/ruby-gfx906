@@ -80,7 +80,7 @@ private:
         bool q8v = false;              // int8: Q8_0 v4 weights read by k_mmq itself (no dequant, no slot)
         size_t bytes() const;          // slot bytes
         int64_t N() const { int64_t s = 0; for (int j = 0; j < n; ++j) s += w[j]->L.N; return s; }
-        bool operator==(const Grp & o) const { if (n != o.n) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
+        bool operator==(const Grp & o) const { if (n != o.n || i8 != o.i8 || mn != o.mn || v3 != o.v3 || sp != o.sp || q8v != o.q8v) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
     };
     void prefetch(int i);
     void run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt);

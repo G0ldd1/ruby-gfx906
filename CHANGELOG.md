@@ -21,6 +21,26 @@
 - The loader checks a GGUF byte by byte before it uses it, and refuses a card the kernels weren't built for. Thanks to akashskypatel for [#113](https://github.com/G0ldd1/ruby-gfx906/pull/113) and [#114](https://github.com/G0ldd1/ruby-gfx906/pull/114).
 - `G9_TOOL_CHECKPOINT=1` covers ordinary chats on Qwen3.5 and Qwen3.8 too, not only requests with tools. Off by default.
 
+### Fixed
+
+From a check of the whole code. Most of these are in 2.2.3 too.
+
+- A reply that isn't streamed ends when its client leaves, on every model. It used to run to its end.
+- `tool_choice: "required"` without a tool that can be called gives an error instead of an endless or empty reply.
+- Tool calls that a grammar forces keep to it when every likely token is refused. With a `seed`, such a reply can differ from 2.2.3's. `G9_GRAMMAR_FULL=0` goes back.
+- The last prompt that fits still gets a token. Longer ones are refused.
+- Stop texts that overlap end a Flint or Glimmer reply at the first one.
+- `--chat-template` with a name Ruby doesn't know is refused at start. Glimmer uses `--chat-template-kwargs`.
+- An engine plug-in that dies no longer takes the server with it.
+- Memory checks before loading count an adapter, each card of a tensor split, checkpoints kept in VRAM (`G9_GL_CKPT_VRAM`) and a host KV cache that a short context doesn't use.
+- An embedding request that doesn't fit beside the chat model gets an error. It used to end the server.
+- Split models: a missing part no longer shifts the parts after it, a moved n-gram table opens (`G9_PLE`), and the tokenizer needs only the first file.
+- An adapter that changes only one of a layer's two gate matrices works.
+- `--cards` with `G9_RSPLIT` is refused at start. Inkling with `--kv tq4` reports the 8-bit cache it uses. `--dflash` without drafting isn't loaded.
+- `g9-gen` fills the context to its end with drafting on, and checks images against it first.
+- `ruby serve`, `ruby configure` and `ruby plan`: fixes for models that share a card, saved settings and contexts that don't fit.
+- Loading pins 64 MiB of RAM instead of a buffer as large as the largest matrix (`G9_LOAD_STAGE_MB`).
+
 ### The `ruby` commands
 
 New: `update`, `library`, `compare`, `plan` and `--version`. `ruby top --all` watches every model, and `ruby doctor --support` writes a report without private data. [Guide](docs/utilities.md)

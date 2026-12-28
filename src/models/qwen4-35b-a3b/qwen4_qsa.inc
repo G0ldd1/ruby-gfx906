@@ -712,9 +712,11 @@ int Qwen35::qsa_read_group() const {
     return g == 0 ? 0 : kvh_ ? qsa_group() : std::max(g, qsa_group());
 }
 
+bool Qwen35::qsa_host(const QwenConfig & c, const QwenOptions & o) { return qsa_active(c, o.n_ctx) && (o.kv_host || qsa_kv_host_env()); }
+
 // rows of an attention layer's K / V buffers: n_ctx, or (host KV) the ring and the cache slots
 size_t Qwen35::qsa_kv_rows(const QwenConfig & c, const QwenOptions & o) {
-    if (!(c.qwen4 && c.idx_pool > 0 && (o.kv_host || qsa_kv_host_env()))) return (size_t) o.n_ctx;
+    if (!qsa_host(c, o)) return (size_t) o.n_ctx;
     return (size_t) 2 * qsa_half(o) + (size_t) c.idx_pool * qsa_slots();
 }
 
@@ -722,9 +724,8 @@ size_t Qwen35::qsa_kv_rows(const QwenConfig & c, const QwenOptions & o) {
 void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
     const QwenConfig & c = c_;
     const int nl = (int) kv_k_.size(), P = c.idx_pool, DI = c.idx_dim;
-    const int lim = c.idx_topk + P - 1;
-    qsa_on_ = o.n_ctx > lim && !qsa_dense_ && !(getenv("G9_QSA") && atoi(getenv("G9_QSA")) == 0);
-    kvh_ = qsa_on_ && (o.kv_host || qsa_kv_host_env());
+    qsa_on_ = qsa_active(c, o.n_ctx);
+    kvh_ = qsa_host(c, o);
     if (!qsa_on_ && (o.kv_host || qsa_kv_host_env()))
         fprintf(stderr, "qwen4: host KV off (context %d fits the dense-exact range, or G9_QSA=0)\n", o.n_ctx);
     if (qsa_on_) idx_on_ = true;

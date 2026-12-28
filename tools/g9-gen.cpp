@@ -830,6 +830,9 @@ int main(int argc, char ** argv) {
         const auto t1 = clk::now();
         const float * lg = nullptr;
         int ntok = 0, nimg = 0;
+        size_t rows = 0;
+        for (auto & s : segs) rows += s.image ? (size_t) s.nx * s.ny : s.toks.size();
+        if (rows + (size_t) n_gen > (size_t) n_ctx) { fprintf(stderr, "g9-gen: the image and the prompt take %zu rows; with -n %d that exceeds ctx %d\n", rows, n_gen, n_ctx); return 1; }
         for (auto & s : segs) {
             if (s.image) { lg = m.prefill_embd(s.embd.data(), s.nx, s.ny, mtp_d > 0); ntok += s.nx * s.ny; ++nimg;
                            fprintf(stderr, "image: %d x %d = %d rows, position advances %d\n", s.nx, s.ny, s.nx * s.ny, std::max(s.nx, s.ny)); }
@@ -1095,6 +1098,12 @@ int main(int argc, char ** argv) {
             for (int k = 0; k < a; ++k) emit(d[k]);
             y = ys[a]; emit(y);
         }
+        // the last positions of the context, where a cycle of drafts has no room: one token at a time
+        while (!done && m.n_past() < n_ctx) {
+            float v;
+            m.topk_rows(m.decode(y), 0, 1, 1, &y, &v);
+            emit(y);
+        }
         auto t2 = clk::now();
         const double tp = ms_of(t0, t1) / 1e3, tg = ms_of(t1, t2) / 1e3;
         fprintf(stderr, "\n\nprefill %d tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", P, tp, P / tp, n_out, tg, n_out / tg);
@@ -1294,6 +1303,12 @@ int main(int argc, char ** argv) {
             ctl.tok(y);
             ph = m.h_n(0);
             pt.assign(d.begin(), d.begin() + a); pt.push_back(y);
+        }
+        // the last positions of the context, where a cycle of drafts has no room: one token at a time
+        while (!done && m.n_past() < n_ctx) {
+            float v;
+            m.topk_rows(m.decode(y), 0, 1, 1, &y, &v);
+            emit(y);
         }
         auto t2 = clk::now();
         const double tp = std::chrono::duration<double>(t1 - t0).count(), tg = std::chrono::duration<double>(t2 - t1).count();

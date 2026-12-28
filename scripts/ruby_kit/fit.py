@@ -82,8 +82,8 @@ def layout_bytes(name, K, N, n_mat, v4=False):
 def mat_bytes(t, v4=False):
     name, n_mat = gguf.TYPES[t.type][0], t.ne[2] * t.ne[3]
     if t.n_dims >= 2:
-        if t.ne[1] <= 64 and n_mat == 1 and name != "Q8_0" and ("ssm_alpha" in t.name or "ssm_beta" in t.name):
-            b = _row_bytes("BF16" if name == "BF16" else "F32", t.ne[0], t.ne[1], 1)
+        if t.ne[1] <= 64 and n_mat == 1 and (name != "Q8_0" or t.f32) and ("ssm_alpha" in t.name or "ssm_beta" in t.name):
+            b = _row_bytes("BF16" if name == "BF16" and not t.f32 else "F32", t.ne[0], t.ne[1], 1)
         elif "ssm_conv1d" not in t.name:
             b = layout_bytes(name, t.ne[0], t.ne[1], n_mat, v4)
         else:
@@ -154,14 +154,19 @@ def _qwen(m, c):
         iv = m.dim(".full_attention_interval", 4, 4096) or 4
         c.recr = [i < c.n_layer and (i + 1) % iv != 0 for i in range(c.n_layer_all)]
     c.has_mtp = nextn > 0 and "blk.%d.nextn.eh_proj.weight" % c.n_layer in m.by_name
-    c.idx_dim = c.idx_pool = 0
+    for t in m.tensors:                             # alpha and beta of two types: both load as fp32 rows (GGUFFile::pair_types)
+        other = m.by_name.get(t.name.replace("ssm_alpha.", "ssm_beta.")) if "ssm_alpha.weight" in t.name else None
+        if other is not None:
+            t.f32 = other.f32 = ({8: 0, 30: 1}.get(t.type, 2) != {8: 0, 30: 1}.get(other.type, 2))
+    c.idx_dim = c.idx_pool = c.qsa_from = 0
     c.ple_layer = -1
     if c.qwen4:
         c.ple_layer = max([block(t.name) for t in m.tensors if t.name.endswith(".ple_key.weight")] or [-1])
         if m.key(".attention.indexer.head_count") in m.meta:
-            c.idx_dim = m.dim(".attention.indexer.key_length", most=4096)
+            c.idx_dim, topk = m.dim(".attention.indexer.key_length", most=4096), m.dim(".attention.indexer.top_k", 0)
             r = m.meta.get(m.key(".attention.compress_ratios"))
             c.idx_pool = max([int(x) for x in (r if isinstance(r, list) else [r]) if isinstance(x, (int, float))] or [0])
+            c.qsa_from = topk + c.idx_pool          # the first context that uses the sparse attention, and with it the host KV
     c.slots_max = 8     # one card or a layer split; the tensor split (G9_TSPLIT) takes 4
     c.kv_q8, c.can_split = True, True
 
@@ -366,6 +371,48 @@ def _glimmer_plan(m, c):
     p.fixed = (T * (4 * E * 4 + max(E, F) // 32 * 36 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + 24 * c.n_vocab * 4 +
                1024 * 16 * 130 * 4 + 256 * MB + 2 * (big * 3 // 2) + SPARE + MISC)
     return p
+
+
+def _ts_cut(c, t):
+    """tsplit_cut.h: which side of a tensor the tensor split halves, 0 the row, 1 the rows, None for a whole copy a card."""
+    if block(t.name) < 0:
+        return None
+    n = t.name.split(".", 2)[2]
+    if n in ("attn_q.weight", "attn_k.weight", "attn_v.weight", "ffn_gate.weight", "ffn_up.weight"):
+        return 1
+    if n in ("attn_output.weight", "ffn_down.weight"):
+        return 0
+    if c.recr[block(t.name)]:
+        if n in ("attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight", "ssm_conv1d.weight", "ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight"):
+            return 1
+        if n in ("ssm_dt.bias", "ssm_a", "ssm_out.weight"):
+            return 0
+    return None
+
+
+def tensor_plans(m, c, kv="f16", slots=1, mtp=True, head=None):
+    """both cards of G9_TSPLIT on the dense Qwen model (fit_qwen_est's ts_rank): half of what is cut, the head on the first."""
+    if c.family != "qwen" or c.moe:
+        raise Unsupported("the tensor split plan covers the dense Qwen model")
+    rank = copy(c)
+    for key in ("H", "HK", "kh", "vh", "inner", "F"):
+        if getattr(c, key) % 2:
+            raise Unsupported("tensor split needs even head counts and widths")
+        setattr(rank, key, getattr(c, key) // 2)
+    out = []
+    for r in (0, 1):
+        half = copy(m)
+        half._mat = []
+        for t in m.tensors:
+            if t.name == PLE or r and t.name in ("output.weight", "token_embd.weight"):
+                continue
+            side = _ts_cut(c, t)
+            if side is not None:
+                t = copy(t)
+                t.ne = [n // 2 if i == side else n for i, n in enumerate(t.ne)]
+            half._mat.append((t.name, block(t.name), mat_bytes(t)))
+        out.append(plan(half, rank, kv, slots, mtp, head))
+    return out
 
 
 def split_plan(m, c, free_far, free_home, kv="f16", slots=1, mtp=True, head=None):

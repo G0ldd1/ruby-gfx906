@@ -65,6 +65,10 @@ struct QwenConfig {
     size_t moe_token_bytes() const;   // MoE scratch a token: router logits, ids / weights / shared gate, shared expert out
 };
 
+// Whether Qwen4's sparse attention runs at this context: below its top-k window (or with G9_QSA=0 / G9_QSA_DENSE=1) attention is
+// dense and every row stays on the card, so the host KV (G9_KV_HOST) is off too. The loader and the fit check both ask here.
+bool qsa_active(const QwenConfig & c, int n_ctx);
+
 // Shared by the row-split loader and pre-load memory planner. Indexer dimensions stay whole.
 QwenConfig rs_config(const QwenConfig & c);
 

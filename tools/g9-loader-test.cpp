@@ -11,6 +11,9 @@
 #include "model.h"
 #include "mtp_head.h"
 #include "qwen35.h"
+#include "fit.h"
+#include "repack.h"
+#include "text.h"
 #include <functional>
 #include <algorithm>
 #include <cmath>
@@ -274,6 +277,151 @@ int main(int argc, char ** argv) {
         check(!matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_Q8_K, 4096, 1)).empty(), "Q8_K: no kernel");
         check(matrix_kernel_gap(mk("output.weight", GGML_TYPE_Q2_0, 248320, 1)).empty(), "Q2_0 output.weight: decode only, fine");
         check(matrix_kernel_gap(mk("blk.0.ssm_beta_alpha.weight", GGML_TYPE_Q4_K, 64, 1)).empty(), "GDN alpha / beta: raw rows");
+    }
+
+    // ---- split files with a part missing in the middle: the parts after it keep their own bytes; the moved part opens alone (G9_PLE)
+    {
+        auto part = [](const char * n, const std::vector<T> & ts, void (*kv)(gguf_context *)) { write_gguf(tmp(n), "qwen4exp", ts, kv); };
+        part("p3-00001-of-00003.gguf", two, [](gguf_context * g) {
+            gguf_set_val_u16(g, "split.count", 3); gguf_set_val_u16(g, "split.no", 0); gguf_set_val_i32(g, "split.tensors.count", 4); });
+        part("p3-00002-of-00003.gguf", {{"per_layer_token_embd.weight", GGML_TYPE_F32, 16, 4, 1}},
+             [](gguf_context * g) { gguf_set_val_u16(g, "split.count", 3); gguf_set_val_u16(g, "split.no", 1); });
+        part("p3-00003-of-00003.gguf", {{"blk.0.attn_q.weight", GGML_TYPE_F32, 64, 32, 1}},
+             [](gguf_context * g) { gguf_set_val_u16(g, "split.count", 3); gguf_set_val_u16(g, "split.no", 2); });
+        std::vector<uint8_t> want;
+        { GGUFFile f; f.open(tmp("p3-00001-of-00003.gguf")); const TensorInfo & t = f.at("blk.0.attn_q.weight"); want.assign(f.data(t), f.data(t) + t.nbytes); }
+        rename(tmp("p3-00002-of-00003.gguf").c_str(), tmp("moved-table.gguf").c_str());
+        check(in_child([&] {
+            GGUFFile f; f.open(tmp("p3-00001-of-00003.gguf"));
+            const TensorInfo & t = f.at("blk.0.attn_q.weight");
+            return f.n_missing() == 1 && !memcmp(f.data(t), want.data(), want.size()) ? 0 : 3;
+        }) == 0, "part 2 of 3 missing: a matrix of part 3 keeps its bytes");
+        check(in_child([] {
+            GGUFFile f; f.open_part(tmp("moved-table.gguf"));
+            const TensorInfo & t = f.at("per_layer_token_embd.weight");
+            return t.offset + t.nbytes <= f.file_size() ? 0 : 3;
+        }) == 0, "part 2, moved and renamed: opens on its own (G9_PLE)");
+        check(in_child([] { return try_open(tmp("moved-table.gguf")); }) == 99, "part 2 as the model: refused");
+    }
+
+    // ---- GDN alpha and beta in two types: both load as fp32 rows, and one of them changed by an adapter too
+    {
+        write_gguf(tmp("gdn.gguf"), "qwen35", {{"blk.0.ssm_alpha.weight", GGML_TYPE_Q8_0, 256, 32, 1}, {"blk.0.ssm_beta.weight", GGML_TYPE_BF16, 256, 32, 1},
+                                               {"blk.1.ssm_alpha.weight", GGML_TYPE_Q8_0, 256, 32, 1}, {"blk.1.ssm_beta.weight", GGML_TYPE_Q8_0, 256, 32, 1},
+                                               {"blk.2.ssm_alpha.weight", GGML_TYPE_F32, 256, 32, 1}, {"blk.2.ssm_beta.weight", GGML_TYPE_Q4_K, 256, 32, 1}});
+        GGUFFile f; f.open(tmp("gdn.gguf"));
+        auto raw = [&](int l, const char * w) { const TensorInfo & t = f.at("blk." + std::to_string(l) + ".ssm_" + w + ".weight"); return gdn_ab_raw(t.type, t.name, t.ne[1], 1, t.f32); };
+        check(raw(0, "alpha") == GGML_TYPE_F32 && raw(0, "beta") == GGML_TYPE_F32, "alpha Q8_0, beta BF16: both fp32");
+        check(raw(1, "alpha") == GGML_TYPE_COUNT && raw(1, "beta") == GGML_TYPE_COUNT, "alpha and beta Q8_0: as they are");
+        check(raw(2, "alpha") == GGML_TYPE_F32 && raw(2, "beta") == GGML_TYPE_F32, "alpha F32, beta Q4_K: both fp32, as before");
+        f.replace("blk.1.ssm_beta.weight", GGML_TYPE_F32, std::vector<uint8_t>(256 * 32 * 4));
+        check(raw(1, "alpha") == GGML_TYPE_F32 && raw(1, "beta") == GGML_TYPE_F32, "beta replaced by another type: both fp32");
+    }
+
+    // ---- packing a matrix in pieces gives the same bytes as packing it whole (Weights::load's staging buffer)
+    {
+        std::mt19937 rng(11);
+        bool same = true, small = true;
+        int n = 0;
+        for (ggml_type ty : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, GGML_TYPE_BF16})
+            for (int64_t N : {1, 63, 64, 65, 200})
+                for (int64_t m : {1, 5})
+                    for (int lay = 0; lay < 3; ++lay) {
+                        if (lay == 2 && !r4_type(ty)) continue;
+                        if (lay == 0 && !v4_supported(ty)) continue;
+                        const V4Layout L = lay == 0 ? v4_layout(ty, 512, N, m) : lay == 1 ? row_layout(ty, 512, N, m) : row4_layout(ty, 512, N, m);
+                        std::vector<uint8_t> src(ggml_row_size(ty, 512) * (size_t) (N * m)), a(L.bytes, 0xAA), b(L.bytes, 0x55);
+                        for (auto & x : src) x = (uint8_t) (rng() & 0x3F);
+                        v4_pack(L, src.data(), a.data());
+                        if (lay != 1) {   // no byte is left as it was
+                            std::vector<uint8_t> z(L.bytes, 0x55);
+                            v4_pack(L, src.data(), z.data());
+                            same &= a == z;
+                        }
+                        for (size_t limit : {(size_t) 1, (size_t) 40000, (size_t) 1 << 30}) {
+                            std::fill(b.begin(), b.end(), 0x55);
+                            for (const PackPiece & p : v4_pieces(L, limit)) {
+                                std::vector<uint8_t> h(p.L.bytes, 0x33);
+                                v4_pack(p.L, src.data() + p.src, h.data());
+                                small &= p.L.bytes <= limit || p.L.N <= 64 || (m > 1 && p.L.n_mat == 1);   // one group of rows, or one matrix of a stack
+                                memcpy(b.data() + p.dst, h.data(), h.size());
+                            }
+                            same &= a == b; ++n;
+                        }
+                    }
+        check(same && n > 300, "matrices packed in pieces: the same bytes, " + std::to_string(n) + " cases");
+        check(small, "packed pieces stay under the limit");
+    }
+
+    // ---- the memory check (fit.h) against what the loader allocates
+    {
+        QwenConfig c;
+        c.qwen4 = c.moe = true; c.n_layer = c.n_layer_all = 40; c.n_embd = 2048; c.n_head = 16; c.n_head_kv = 2; c.head_dim = 256; c.n_ff = c.expert_ff = 512;
+        c.ssm_v_heads = 32; c.ssm_k_heads = 16; c.ssm_state = 128; c.ssm_inner = 4096; c.ssm_conv = 4; c.n_expert = 256; c.n_expert_used = 8;
+        c.idx_pool = 4; c.idx_dim = 128; c.idx_topk = 2048;
+        for (int i = 0; i < 40; ++i) c.is_recr.push_back(i % 4 != 3);
+        GGUFFile f; f.open(tmp("ok.gguf"));
+        // host KV: at a context the sparse attention does not use, every KV row is on the card (n_ctx rows, not a window)
+        for (const char * v : {"G9_QSA", "G9_QSA_DENSE", "G9_KV_HOST"}) unsetenv(v);
+        const size_t kv = 10 * 2 * 2 * 256 * 2;   // 10 attention layers, K and V, fp16
+        auto est = [&](int n) { return fit_qwen_est(f, c, false, 0, 0, "", 0, 40, true, nullptr, n); };
+        auto rows = [&](int n) { QwenOptions o; o.n_ctx = n; return Qwen35::qsa_kv_rows(c, o); };
+        const size_t dev = est(2048).per_token;
+        setenv("G9_KV_HOST", "1", 1);
+        check(est(2048).per_token == dev && rows(2048) == 2048, "host KV, --ctx 2048: rows counted on the card, as they are allocated");
+        check(est(2051).per_token == dev && rows(2051) == 2051, "host KV, the last context without the sparse attention");
+        check(est(2052).per_token + kv <= dev && est(32768).per_token + kv <= dev && est(0).per_token + kv <= dev, "host KV above it: rows on the host");
+        setenv("G9_QSA", "0", 1);
+        check(est(65536).per_token == dev && rows(65536) == 65536, "host KV with G9_QSA=0: every row on the card, the buffer holds the context");
+        unsetenv("G9_QSA"); unsetenv("G9_KV_HOST");
+
+        // an adapter is counted before the engine applies it
+        auto lora = [](gguf_context * g) {
+            gguf_set_val_str(g, "general.type", "adapter"); gguf_set_val_str(g, "adapter.type", "lora"); gguf_set_val_f32(g, "adapter.lora.alpha", 4.0f); };
+        write_gguf(tmp("fm.gguf"), "qwen35", {{"output.weight", GGML_TYPE_Q8_0, 512, 64, 1}, {"blk.0.ffn_up.weight", GGML_TYPE_Q4_K, 512, 1024, 1},
+            {"blk.0.attn_output.weight", GGML_TYPE_Q4_K, 512, 1024, 1}, {"blk.0.ffn_down.weight", GGML_TYPE_Q4_K, 1024, 512, 1}});
+        write_gguf(tmp("fa.gguf"), "qwen35", {{"blk.0.ffn_up.weight.lora_a", GGML_TYPE_F16, 512, 6, 1}, {"blk.0.ffn_up.weight.lora_b", GGML_TYPE_F16, 6, 1024, 1}}, lora);
+        QwenConfig d;
+        d.n_layer = d.n_layer_all = 1; d.n_embd = 512; d.n_head = 2; d.n_head_kv = 2; d.head_dim = 256; d.n_ff = 1024; d.is_recr = {false};
+        d.ssm_v_heads = d.ssm_k_heads = 2; d.ssm_state = 128; d.ssm_inner = 256; d.ssm_conv = 4;
+        for (const char * v : {"G9_ADAPTER", "G9_ADAPTER_SCALE", "G9_ADAPTER_BESIDE"}) unsetenv(v);
+        setenv("G9_ADAPTER", tmp("fa.gguf").c_str(), 1);
+        for (int beside : {1, 0}) {
+            setenv("G9_ADAPTER_BESIDE", beside ? "1" : "0", 1);
+            GGUFFile m0, m1, m2;
+            m0.open(tmp("fm.gguf")); m1.open(tmp("fm.gguf")); m2.open(tmp("fm.gguf"));
+            adapter_plan(m1); adapter_from_env(m2);
+            const size_t w0 = fit_qwen_est(m0, d, false, 0, 0, "", 0, 1, true).weights, w1 = fit_qwen_est(m1, d, false, 0, 0, "", 0, 1, true).weights,
+                         w2 = fit_qwen_est(m2, d, false, 0, 0, "", 0, 1, true).weights;
+            const size_t beside_bytes = 8 * (512 + 1024) * 2;   // rank 6, in rows of four
+            check(beside ? w1 >= w0 + beside_bytes && w1 >= w2 : w1 == w2 && w1 > w0,
+                  std::string("--adapter counted before it is applied, ") + (beside ? "beside the matrix" : "in the matrix"));
+            check(!m1.at("blk.0.ffn_up.weight").own && m1.low_rank.empty(), "the plan changes no tensor");
+        }
+        unsetenv("G9_ADAPTER"); unsetenv("G9_ADAPTER_BESIDE");
+
+        // the tensor split: each card holds half of what is cut, the head on the first only
+        GGUFFile m; m.open(tmp("fm.gguf"));
+        const FitPlan w = fit_qwen_est(m, d, false, 0, 0, "", 0, 1, true), r0 = fit_qwen_est(m, d, false, 0, 0, "", 0, 1, true, nullptr, 0, 0),
+                      r1 = fit_qwen_est(m, d, false, 0, 0, "", 0, 1, true, nullptr, 0, 1);
+        const size_t head = r0.weights - r1.weights;
+        check(head > 512 * 64 && head < 512 * 64 * 2, "tensor split: the output matrix on the first card only");
+        check(r0.weights + r1.weights >= w.weights && r0.weights + r1.weights < w.weights + 8192 && r0.per_token * 2 == w.per_token, "tensor split: half the matrices and half the KV a card");
+    }
+
+    // ---- the vocabulary of a split model is in file 1: the other parts are not needed
+    if (argc > 1) {   // the given model's header, tokenizer included, as file 1 of 3; parts 2 and 3 are not there
+        gguf_init_params gp = {true, nullptr};
+        gguf_context * s = gguf_init_from_file(argv[1], gp);
+        check(s != nullptr, "the given model's header opens");
+        if (s) {
+            gguf_context * g = gguf_init_empty();
+            gguf_set_kv(g, s);
+            gguf_set_val_u16(g, "split.count", 3); gguf_set_val_u16(g, "split.no", 0); gguf_set_val_i32(g, "split.tensors.count", 5);
+            gguf_write_to_file(g, tmp("voc-00001-of-00003.gguf").c_str(), true);
+            gguf_free(g); gguf_free(s);
+            check(in_child([] { Text t(tmp("voc-00001-of-00003.gguf")); return t.tokenize("hello", false, false).empty() ? 3 : 0; }) == 0, "file 1 alone: the tokenizer loads");
+        }
     }
 
     // ---- a real Qwen4 file 1 (CPU: header, config, kernels, MTP head match)

@@ -281,6 +281,9 @@ def selected(a, loaded, cards, mm):
         raise KitError("The LoRA file or directory is missing.")
     ctx, slots, kv, mtp = (settings[key] for key in ("ctx", "slots", "kv", "mtp"))
     layout, host = settings["layout"], settings["kv_host"]
+    dense = host and ctx < c.qsa_from
+    if dense:
+        host = False    # the engine keeps every KV row on the card below that context (qsa_active)
     if layout in ("layer", "row", "tensor") and len(cards) < 2:
         raise KitError("This layout needs two cards. Specify two budgets or choose single.")
 
@@ -291,19 +294,20 @@ def selected(a, loaded, cards, mm):
         if layout == "tensor" and (model.arch != "qwen35" or c.n_layer != 64):
             raise KitError("Tensor fit planning is available for Qwen3.8-27B. Choose single or use the backend fit check.")
         f = planner.one_card(loaded, order[0], kv, bool(mtp), slots)
+        f.cards = sorted(card["index"] for card in order[:2])
+        f.free = {card["index"]: planner.free(card) for card in order[:2]}
+        head = loaded.head if mtp else None
         if layout == "row":
             rank = fit.row_plan(model, c, kv, slots, bool(mtp), loaded.head if mtp else None)
             trunk = fit.row_plan(model, c, kv, slots, False, None)
         else:
-            # RC2's tensor startup fit runs the single-card bound on rank zero.
-            # Use that bound on both ranks and avoid claiming their actual use.
-            rank = next(iter(f.plans.values()))
-            trunk = fit.plan(model, c, kv, slots, False)
-        f.cards = sorted(card["index"] for card in order[:2])
-        f.plans = {i: rank for i in f.cards}
-        f.free = {card["index"]: planner.free(card) for card in order[:2]}
-        f.max_ctx = min(rank.max_ctx(min(f.free.values()), slots), c.n_ctx_train or 1 << 22)
-        draft_by_card = {i: rank.weights - trunk.weights for i in f.cards}
+            rank = fit.tensor_plans(model, c, kv, slots, bool(mtp), head)    # the first card also holds the output matrix
+            trunk = fit.tensor_plans(model, c, kv, slots, False)
+        if layout == "row":
+            rank, trunk = [rank] * 2, [trunk] * 2
+        f.plans = dict(zip(f.cards, rank))
+        f.max_ctx = min([f.plans[i].max_ctx(f.free[i], slots) for i in f.cards] + [c.n_ctx_train or 1 << 22])
+        draft_by_card = {i: p.weights - t.weights for i, p, t in zip(f.cards, rank, trunk)}
     else:
         split = False if layout == "single" or host or a.lora else True if layout == "layer" else None
         choices = planner.ways(loaded, cards, kv=kv, mtp=bool(mtp), slots=slots, split=split, kv_host=host)
@@ -327,7 +331,9 @@ def selected(a, loaded, cards, mm):
         settings["first_home_layer"] = f.K
     notes = ["GGUF header estimate. Confirm peak memory and selected paths at backend startup."]
     if layout == "tensor":
-        notes.append("The per-rank numbers are conservative whole-model bounds. Actual tensor rank allocation is unknown.")
+        notes.append("Each card holds half of every split matrix and the whole KV cache of its half of the heads. The first card also holds the output matrix.")
+    if dense:
+        notes.append("Host KV has no effect below %d tokens. The cache stays on the card." % c.qsa_from)
     if adapter_bytes and layout == "layer":
         notes.append("The adapter's full allocation is reserved on each card as a conservative bound.")
     if a.lora:
@@ -360,7 +366,7 @@ def selected(a, loaded, cards, mm):
             - fit.qwen_part(model, c, kv, 0, False, None, lo, hi, is_home, slots).per_slot
             for lo, hi, is_home in ((0, f.K, False), (f.K, c.n_layer, True))) * slots / plan224.GIB
     result = plan224.evaluate(rows, settings, [by_index[i] for i in f.cards], notes, sum(host_parts.values()),
-                              quality="conservative-bound" if layout == "tensor" else "gguf-estimate", tradeoff=tradeoff)
+                              quality="gguf-estimate", tradeoff=tradeoff)
     result.update(host_breakdown=host_parts, largest_uncertain_allocation="temporary work buffers and backend allocations",
                   max_context=f.max_ctx, support="estimated")
     if result["fits"] and ctx > f.max_ctx:

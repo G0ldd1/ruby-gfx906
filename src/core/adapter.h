@@ -27,6 +27,10 @@ AdapterInfo apply_adapter(GGUFFile & f, const std::string & path, float scale = 
 // G9_ADAPTER=FILE (G9_ADAPTER_SCALE, default 1; G9_ADAPTER_BESIDE: beside, 0 also lifts max_grow): apply_adapter and one line on stderr. Unset, empty or "off": nothing.
 bool adapter_from_env(GGUFFile & f);
 
+// Before the fit check: what adapter_from_env will add to f on the card (GGUFFile::planned_type / planned_beside), from the headers
+// alone. Same refusals; f's tensors stay as they are.
+void adapter_plan(GGUFFile & f);
+
 struct AdapterSpec { std::string path; float scale = 1.0f; };
 float adapter_stack_scale(const std::string & value);
 AdapterSpec adapter_stack_spec(const std::string & value);

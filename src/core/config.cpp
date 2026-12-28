@@ -4,6 +4,7 @@
 #include <set>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <climits>
 
@@ -15,6 +16,11 @@ static void need(bool c, const std::string & what) {
 // a 2.1.3 check of a crafted or mismatched file (G9_LOAD_CHECK=0: skipped, as 2.1.2)
 static void need2(bool c, const std::string & what) {
     if (load_checks()) need(c, what);
+}
+
+bool qsa_active(const QwenConfig & c, int n_ctx) {
+    const char * q = getenv("G9_QSA"), * d = getenv("G9_QSA_DENSE");
+    return c.qwen4 && c.idx_pool > 0 && n_ctx > c.idx_topk + c.idx_pool - 1 && !(d && atoi(d)) && !(q && atoi(q) == 0);
 }
 
 // the row split's config of a rank: half the attention and GDN heads (each with its own KV rows and state), the rest whole

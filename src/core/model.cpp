@@ -1,7 +1,9 @@
 #include "model.h"
 #include "repack.h"
 #include "gemm.h"
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -12,7 +14,7 @@ static size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 V4Layout weight_layout(const TensorInfo & t) {
     V4Layout L = pick_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]);
     // GDN alpha / beta: raw bf16 / fp32 rows for the fused k_gdn_head (qwen35.hip; gdn_ab_raw in repack.h)
-    const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3]);
+    const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3], t.f32);
     if (raw != GGML_TYPE_COUNT) L = row_layout(raw, t.ne[0], t.ne[1], 1);
     return L;
 }
@@ -24,6 +26,8 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
     std::string gap_why;
     if (!kernels_match_device(gap_why)) throw std::runtime_error("load: " + gap_why);
     auto t0 = std::chrono::steady_clock::now();
+    // pinned staging: a matrix goes up in pieces of about this much, not in one buffer as large as the largest (O5). G9_LOAD_STAGE_MB
+    static const size_t STAGE = (size_t) std::max(1, getenv("G9_LOAD_STAGE_MB") ? atoi(getenv("G9_LOAD_STAGE_MB")) : 64) << 20;
     struct Item { const TensorInfo * t; bool mat; V4Layout L; size_t off, bytes; bool deq = false; TensorSlice cut; TensorInfo sh; };
     std::vector<Item> items;
     size_t total = 0, stage = 0, repacked = 0;
@@ -50,7 +54,7 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
             }
             if (it.cut.dim == 1 && it.cut.same) it.L.cut = 2;
             // fp32 rows of a GDN alpha / beta of another type (Q4_K, ...): dequantised by ggml at load (gdn_ab_raw)
-            const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3]);
+            const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3], t.f32);
             it.deq = raw != GGML_TYPE_COUNT && raw != t.type;
             it.bytes = it.L.bytes;
             if (!r11.empty() && r11.count(t.name)) {
@@ -63,7 +67,8 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         }
         it.off = total;
         total += align256(it.bytes) + 256;   // slack: kernels may read a full superblock past a partial one
-        stage = std::max(stage, it.bytes);
+        if (it.mat && !it.deq) for (const PackPiece & p : v4_pieces(it.L, STAGE)) stage = std::max(stage, p.L.bytes);
+        else stage = std::max(stage, it.bytes);
         items.push_back(it);
     }
     arena_.alloc(total);
@@ -94,9 +99,13 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
             }
             src = cutbuf.data();
         }
+        uint8_t * d = arena_.as<uint8_t>() + it.off;
         if (it.mat) {
             if (it.deq) ggml_get_type_traits(t.type)->to_float(src, (float *) h, t.ne[0] * t.ne[1]);
-            else v4_pack(it.L, src, h);
+            else for (const PackPiece & p : v4_pieces(it.L, STAGE)) {
+                v4_pack(p.L, src + p.src, h);
+                G9_CK(hipMemcpy(d + p.dst, h, p.L.bytes, hipMemcpyHostToDevice));
+            }
         } else {
             const int64_t n = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
             if (t.type == GGML_TYPE_F32) memcpy(h, src, n * 4);
@@ -106,8 +115,7 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
                 tr->to_float(src, (float *) h, n);
             }
         }
-        uint8_t * d = arena_.as<uint8_t>() + it.off;
-        G9_CK(hipMemcpy(d, h, it.bytes, hipMemcpyHostToDevice));
+        if (!it.mat || it.deq) G9_CK(hipMemcpy(d, h, it.bytes, hipMemcpyHostToDevice));
         if (it.t->name != "token_embd.weight" && it.t->name != "per_layer_token_embd.weight" && it.t->nbytes >= 65536)
             f.discard_pages(*it.t);
         if (it.mat) mats_[t.name] = DevMat{it.L, d};
@@ -160,7 +168,7 @@ std::string matrix_kernel_gap(const TensorInfo & t) {
     if (!v4_supported(t.type)) return "no kernel for " + ty + " matrices";
     if (n_mat > 1) return ggml_blck_size(t.type) > 1 ? "" : "no grouped expert kernel for " + ty + " experts";
     if (t.name == "output.weight" || t.name == "token_embd.weight") return "";
-    if (gdn_ab_raw(t.type, t.name, t.ne[1], n_mat) != GGML_TYPE_COUNT) return "";
+    if (gdn_ab_raw(t.type, t.name, t.ne[1], n_mat, t.f32) != GGML_TYPE_COUNT) return "";
     if (t.type == GGML_TYPE_Q8_0 && t.ne[1] <= 64) return "";   // pick_layout: raw rows for the fused GDN kernel
     return dq_supported(t.type) ? "" : "decode only: the prefill has no kernel for " + ty + " matrices";
 }

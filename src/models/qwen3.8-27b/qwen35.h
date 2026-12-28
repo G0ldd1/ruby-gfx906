@@ -606,6 +606,7 @@ private:
     void kvh_flush();
     void kvh_rewind(int n);
     static bool qsa_kv_host_env();
+    static bool qsa_host(const QwenConfig & c, const QwenOptions & o);   // host KV asked for, and the context uses it
     static int qsa_half(const QwenOptions & o);
     static int qsa_slots();
     static int qsa_group();

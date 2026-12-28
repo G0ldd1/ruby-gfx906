@@ -28,10 +28,11 @@ class GGUFError(ValueError):
 
 
 class Tensor:
-    __slots__ = ("name", "type", "n_dims", "ne", "nbytes", "offset")
+    __slots__ = ("name", "type", "n_dims", "ne", "nbytes", "offset", "f32")
 
     def __init__(self, name, typ, ne, nbytes, offset):
         self.name, self.type, self.nbytes, self.offset = name, typ, nbytes, offset
+        self.f32 = False      # loads as fp32 rows whatever its type is (fit.py)
         self.ne = tuple(ne) + (1,) * (4 - len(ne))
         self.n_dims = max([i + 1 for i in range(4) if self.ne[i] > 1] or [1])    # as ggml_n_dims
 

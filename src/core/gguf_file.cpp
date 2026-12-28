@@ -463,7 +463,21 @@ void GGUFFile::add_tensors(gguf_context * g, ggml_context * meta, size_t size, i
     }
 }
 
-void GGUFFile::open(const std::string & path) {
+// The fused GDN head reads alpha and beta in one type. A file, or an adapter that changes one of them, can store the two apart:
+// both are then loaded as fp32 rows.
+void GGUFFile::pair_types() {
+    for (auto & t : tensors_) {
+        const size_t p = t.name.find("ssm_alpha.weight");
+        if (p == std::string::npos) continue;
+        auto it = idx_.find(t.name.substr(0, p) + "ssm_beta.weight");
+        if (it == idx_.end()) continue;
+        TensorInfo & b = tensors_[it->second];
+        auto kind = [](ggml_type x) { return x == GGML_TYPE_Q8_0 ? 0 : x == GGML_TYPE_BF16 ? 1 : 2; };   // the rest is fp32 already
+        t.f32 = b.f32 = kind(t.type) != kind(b.type);
+    }
+}
+
+void GGUFFile::open(const std::string & path, bool alone) {
     path_ = path;
     map_ = map_file(path, fd_, size_);
     const GgufWalk w = scan_check(path, map_, size_);
@@ -473,7 +487,8 @@ void GGUFFile::open(const std::string & path) {
     arch_ = get_str("general.architecture");
     add_tensors(g_, meta_, size_, 0, path, w);
     const int64_t ns = get_int("split.count", 1), no = get_int("split.no", 0);
-    if (ns <= 1) return;
+    pair_types();
+    if (ns <= 1 || alone) return;
     // <stem>-00001-of-0000N.gguf (llama.cpp llama_split_path): the others are <stem>-0000k-of-0000N.gguf
     char tail[32];
     snprintf(tail, sizeof tail, "-of-%05d.gguf", (int) ns);
@@ -504,8 +519,9 @@ void GGUFFile::open(const std::string & path) {
         if (!e.g) throw std::runtime_error("gguf: cannot read " + p + which);
         extra_.push_back(e);
         extra_size_ += e.size;
-        add_tensors(e.g, e.meta, e.size, k - 1, p, extra_.back().walk);
+        add_tensors(e.g, e.meta, e.size, (int) extra_.size(), p, extra_.back().walk);   // its place in extra_: a part before it can be missing
     }
+    pair_types();
     if (gone.empty()) return;
     // only a Qwen4 n-gram table may be away from file 1 (the model looks for it: G9_PLE, QwenOptions::ple_path): exactly
     // one tensor missing by split.tensors.count, and no table among the tensors read
@@ -687,6 +703,7 @@ void GGUFFile::replace(const std::string & name, ggml_type type, std::vector<uin
     t.type = type;
     t.nbytes = v.size();
     t.own = v.data();
+    if (name.find("ssm_alpha.weight") != std::string::npos || name.find("ssm_beta.weight") != std::string::npos) pair_types();
 }
 
 const TensorInfo & GGUFFile::at(const std::string & name) const {

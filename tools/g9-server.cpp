@@ -3667,7 +3667,7 @@ int main(int argc, char ** argv) {
         if (!adapter_specs.empty()) {
             if (arch != Arch::QWEN35) throw std::runtime_error("lora: Qwen models only");
             fit_extra = adapter_stack_budget(ff, adapter_specs);
-        }
+        } else if (arch == Arch::QWEN35) adapter_plan(ff);   // --adapter: counted in the fit, applied by the engine
         tool_checkpoint = arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                           getenv("G9_TOOL_CHECKPOINT") && atoi(getenv("G9_TOOL_CHECKPOINT")) != 0;
         small_schema_room = arch == Arch::QWEN35 && !mc.qwen.moe && mc.qwen.n_embd == 2560 && mc.qwen.n_layer == 32;
@@ -3712,7 +3712,7 @@ int main(int argc, char ** argv) {
             if (!dflash_path.empty()) {
                 if (stat(dflash_path.c_str(), &sd) != 0) throw std::runtime_error("cannot read the DFlash-2 drafter " + dflash_path);
                 // a drafter context a slot
-                fit_extra = (size_t) sd.st_size + DFlash2Drafter::scratch_bytes(mc.glim.n_vocab) + (size_t) n_slots * DFlash2Ctx::bytes() + ((size_t) 64 << 20);
+                fit_extra = (size_t) sd.st_size + DFlash2Drafter::scratch_bytes(mc.glim.n_vocab) + (size_t) n_slots * DFlash2Ctx::bytes() * (1 + (getenv("G9_GL_CKPT_VRAM") ? std::max(0, atoi(getenv("G9_GL_CKPT_VRAM"))) : 0)) + ((size_t) 64 << 20);
             }
             const int chunk = getenv("G9_PCHUNK") ? std::max(Glimmer::NMAX + 1, atoi(getenv("G9_PCHUNK"))) : GlimmerOptions().prefill_chunk;
             n_ctx = fit_glimmer_ctx(ff, mc.glim, chunk, dflash_path.empty() ? 0 : dfl2::NTAP, n_ctx, ctx_given, argv[1], n_slots, (int) glimmer_kv_of(kv_type));
@@ -3736,7 +3736,7 @@ int main(int argc, char ** argv) {
             if (n_slots > 8) { fprintf(stderr, "g9-server: Inkling: --slots 8 at most\n"); n_slots = 8; }
             if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
             mtp_d = 0;
-            if (kv_type == 2) fprintf(stderr, "g9-server: Inkling: f16 or q8_0 KV only (--kv tq4 -> q8_0)\n");
+            if (kv_type == 2) { fprintf(stderr, "g9-server: Inkling: f16 or q8_0 KV only (--kv tq4 -> q8_0)\n"); kv_type = 1; }
             n_ctx = fit_ctx(fit_ink(ff, mc.ink, getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch,
                                     n_slots > 1 ? std::max(1, 4 / n_slots) : 4, kv_type != 0),
                             n_ctx, ctx_given, n_slots, argv[1]);
@@ -3754,6 +3754,10 @@ int main(int argc, char ** argv) {
                 fprintf(stderr, "g9-server: --mtp %d: a cycle checks at most %d drafts, so depth %d\n", mtp_d, Qwen35::NMAX - 1, Qwen35::NMAX - 1);
                 mtp_d = Qwen35::NMAX - 1;
             }
+            if (mtp_d <= 0 && !dflash_path.empty()) {   // the engine drafts only with an MTP depth: do not load what cannot run
+                fprintf(stderr, "g9-server: no MTP drafts (--mtp 0 or no head): --dflash %s is not loaded\n", dflash_path.c_str());
+                dflash_path.clear();
+            }
             if (const char * sa = getenv("G9_SPEC_ADAPT"); mtp_d > 2 && (sa ? atoi(sa) != 0 : mc.qwen.qwen4 && spec_on))
                 fprintf(stderr, "g9-server: --mtp %d: the speculation controller drafts 1 or 2 tokens a cycle and the long lookup is off "
                                 "(--mtp auto: the head file's depth; G9_SPEC_ADAPT=0: depth %d)\n", mtp_d, mtp_d);
@@ -3768,14 +3772,15 @@ int main(int argc, char ** argv) {
                 cards.push_back(std::stoi(cards_arg.substr(i, k - i)));
                 i = k + 1;
             }
+            for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT"})
+                if (const char * e = getenv(v); cards.size() > 1 && e && *e)
+                    throw std::runtime_error(std::string("--cards puts the whole model on each card: not with ") + v);
             int nd = 0;
             G9_CK(hipGetDeviceCount(&nd));
             for (size_t i = 0; i < cards.size(); ++i) {
                 if (cards[i] < 0 || cards[i] >= nd) throw std::runtime_error("--cards " + cards_arg + ": no card " + std::to_string(cards[i]));
                 for (size_t k = 0; k < i; ++k) if (cards[k] == cards[i]) throw std::runtime_error("--cards " + cards_arg + ": a card twice");
             }
-            if (cards.size() > 1 && (getenv("G9_SPLIT") || getenv("G9_TSPLIT")))
-                throw std::runtime_error("--cards puts the whole model on each card: not with G9_SPLIT or G9_TSPLIT");
             if (cards.empty()) cards.push_back(0);
             const int per = (n_slots + (int) cards.size() - 1) / (int) cards.size();
             for (size_t i = cards.size(); i-- > 0;) {   // the context every card has room for

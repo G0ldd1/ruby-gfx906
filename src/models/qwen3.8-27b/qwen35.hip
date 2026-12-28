@@ -15,6 +15,7 @@
 #include "fast_layout.h"
 #include "fit.h"
 #include "r19.h"
+#include "tsplit_cut.h"
 #include "r23_qgrid.h"
 #include "r23_tail4.h"
 #include "upload.h"
@@ -2958,7 +2959,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                 if (!fp) continue;
                 fclose(fp);
                 pf_ = std::make_unique<GGUFFile>();
-                pf_->open(q);
+                pf_->open_part(q);   // the table's file may be part 2 of the model, moved
                 if ((pemb_t_ = pf_->find("per_layer_token_embd.weight"))) break;
                 pf_.reset();
             }
@@ -3048,7 +3049,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         // fit.cpp allows 512 MiB spare + 384 MiB miscellaneous. After the sole
         // slot's KV allocation keep 1 GiB beyond estimated prefill buffers.
         const char * fit_chunk = getenv("G9_Q4_FIT_CHUNK");
-        const bool single = c.qwen4 && !split_ && !comm_ && !rs_ && !kvh_ &&
+        const bool single = c.qwen4 && !split_ && !comm_ && !rs_ && !qsa_host(c, o) &&
                             o.n_slots == 1 && o.dflash_path.empty() && !o.load_mtp;
         const size_t reserve_mb = single && (!fit_chunk || atoi(fit_chunk)) ? 1024 : 1536;
         while (pm_ > 2 * (int) NMAX && (size_t) pm_ * (row + mrow) + fixed + (reserve_mb << 20) > fr) pm_ /= 2;

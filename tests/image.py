@@ -40,6 +40,9 @@ for asset in index.html app.css app.js gem.svg install.js playground.js profiles
 say(rc == 0 and "Ruby " in o, "console", "router, web assets and CLI present" if rc == 0 else o[:100])
 rc, o = sh("ruby-entrypoint 2>&1; echo rc=$?")
 say("set MODEL" in o, "entrypoint-no-model", "explains MODEL" if "set MODEL" in o else o[:100])
+rc, o = sh('echo "$RUBY_VERSION|$RUBY_COMMIT"; ruby-entrypoint --version')   # what /v1/diag and bug reports name (docker build --build-arg)
+ver, _, commit = o.strip().split("\n")[0].partition("|")
+say(rc == 0 and ver not in ("", "dev") and commit not in ("", "unknown") and "Ruby " + ver in o, "version", o.strip().replace("\n", " ")[:100])
 for cmd in ("ruby-harness", "chat"):   # Ruby-Harness and its alias: installed, starts, explains a missing server
     rc, o = sh(f"{cmd} --version 2>&1; PORT=1 {cmd} -p hi 2>&1")
     say(o.startswith("ruby-harness 2.") and "cannot reach http://127.0.0.1:1" in o, cmd, "starts, explains a missing server" if "cannot reach" in o else o[:100])

@@ -18,12 +18,15 @@ struct TensorInfo {
     int         n_dims = 0;
     int64_t     ne[4] = {1, 1, 1, 1};
     size_t      offset = 0;   // from the start of its file
-    int         file = 0;     // split GGUFs: 0 the first file, k the (k + 1)-th
+    int         file = 0;     // split GGUFs: 0 the first file, k the k-th of the others that were found
     size_t      nbytes = 0;
     const uint8_t * own = nullptr;   // bytes that replace the file's (GGUFFile::replace)
+    bool        f32 = false;  // loaded as fp32 rows: a GDN alpha / beta whose partner has another type (GGUFFile::pair_types)
     int64_t     nrows() const { return ne[1] * ne[2] * ne[3]; }
     size_t      row_bytes() const { return ggml_row_size(type, ne[0]); }
 };
+
+struct TensorSlice { int dim = -1; int64_t chunk = 0; bool same = false, full = false; };   // same: sums in the whole matrix's order (V4Layout::cut); full: and in the whole matrix's layout
 
 // a LoRA pair the model multiplies beside a matrix W[N][K]: y += s * B (A x) (adapter.h). fp16
 struct LowRank {
@@ -98,7 +101,9 @@ public:
     // A Qwen4 file 1 whose n-gram table (its only tensor in the other files) is not next to it opens without it
     // (G9_GGUF_PARTS, default 1; 0: an error, as 2.1.2): n_missing() is then 1 and the model looks for the table itself
     // (G9_PLE). Any other missing file is an error.
-    void open(const std::string & path);
+    void open(const std::string & path) { open(path, false); }
+    // one file of a split model on its own, whatever its number: a Qwen4 n-gram table that was moved (G9_PLE)
+    void open_part(const std::string & path) { open(path, true); }
 
     const std::string & path() const { return path_; }
     const std::string & arch() const { return arch_; }
@@ -134,10 +139,16 @@ public:
     void replace(const std::string & name, ggml_type type, std::vector<uint8_t> && bytes);
     bool replaced() const { return !own_.empty(); }
     std::map<std::string, std::vector<LowRank>> low_rank;   // per matrix, in adapter order
+    // what an adapter that is applied later will need, for the fit check (adapter.h adapter_plan): a matrix's stored type, and the
+    // bytes beside it
+    std::map<std::string, ggml_type> planned_type;
+    std::map<std::string, size_t> planned_beside;
     bool stacked_adapters = false;   // runtime loaded through --lora/G9_LORA
     const std::string & file_path(const TensorInfo & t) const { return t.file ? extra_[t.file - 1].path : path_; }
 
 private:
+    void open(const std::string & path, bool alone);
+    void pair_types();
     std::string key_(const std::string & k) const;
     int64_t     id_(const std::string & k) const;
 

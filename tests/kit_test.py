@@ -31,9 +31,9 @@ SECRET = "sk-test-0123456789abcdef"
 # g9-info --fit 16.98 / 34.16 of ghcr.io/g0ldd1/ruby-gfx906:2.2.1 on the files of --write (CPU only):
 # (KV, MTP) -> weights GB, buffers GB, KiB a token, most context at 16.98 and at 34.16 GB free
 GOLD = {
-    "dense.gguf": {("f16", True): ("10.57", "3.78", "68.1", 36864, 283648), ("f16", False): ("10.38", "3.78", "64.1", 41984, 304128),
-                   ("q8_0", True): ("10.57", "3.78", "36.2", 70656, 533504), ("q8_0", False): ("10.38", "3.78", "34.1", 79872, 572416)},
-    "dense-q4.gguf": {("f16", False): ("14.25", "3.78", "64.1", 0, 244736), ("q8_0", False): ("14.25", "3.78", "34.1", 0, 461824)},
+    "dense.gguf": {("f16", True): ("10.60", "3.78", "68.1", 36864, 282624), ("f16", False): ("10.42", "3.78", "64.1", 41984, 303104),
+                   ("q8_0", True): ("10.60", "3.78", "36.2", 69632, 532480), ("q8_0", False): ("10.42", "3.78", "34.1", 78848, 571392)},
+    "dense-q4.gguf": {("f16", False): ("14.28", "3.78", "64.1", 0, 244736), ("q8_0", False): ("14.28", "3.78", "34.1", 0, 460800)},
     "moe.gguf": {("f16", True): ("22.48", "2.47", "25.6", 0, 351232), ("f16", False): ("21.94", "2.47", "23.2", 0, 409600),
                  ("q8_0", True): ("22.48", "2.46", "15.2", 0, 589824), ("q8_0", False): ("21.94", "2.46", "13.9", 0, 686080)},
     "moe-iq2.gguf": {("f16", True): ("15.78", "2.47", "25.6", 0, 607232), ("f16", False): ("15.40", "2.47", "23.2", 0, 684032),
@@ -434,7 +434,7 @@ class Configure(Case):
     def test_16_gb(self):
         e = self.entry("dense.gguf", "16")
         self.assertEqual((e["split"], e["kv"], e["slots"], e["mtp"], e["ctx"]), (False, "f16", 1, "auto", 36864))
-        self.assertIn("a q8_0 cache holds 69K", self.plan("dense.gguf", "16")[1])
+        self.assertIn("a q8_0 cache holds 68K", self.plan("dense.gguf", "16")[1])
         e = self.entry("dense.gguf", "15.6")                                     # f16 would leave under 32K
         self.assertEqual((e["kv"], e["mtp"]), ("q8_0", "auto"))
         self.assertGreater(e["ctx"], 32768)

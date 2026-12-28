@@ -248,6 +248,12 @@ def rules():
             check(False, "template %s: refused at start" % name, "it started")
         except SystemExit as e:
             check("unknown chat template '%s'" % name in str(e), "template %s: refused at start" % name, str(e)[-300:])
+    for split in ("G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT"):   # a copy on each card and one model over both exclude each other
+        try:
+            Server(slots=1, args=("--cards", "0,1"), env={split: "0,1"}).stop()
+            check(False, "--cards with %s: refused at start" % split, "it started")
+        except SystemExit as e:
+            check("not with " + split in str(e), "--cards with %s: refused at start" % split, str(e)[-300:])
     with Server(slots=1, args=("--chat-template", "chatml")) as s:
         check(req(s, "/v1/chat/completions", body())[0] == 200, "template chatml works")
 

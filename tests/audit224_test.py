@@ -18,7 +18,7 @@ import kit_test as kit  # noqa: E402
 import ruby  # noqa: E402
 import ruby_router as rr  # noqa: E402
 from ruby_harness import attach, core, providers, rag  # noqa: E402
-from ruby_kit import common, configure, planner  # noqa: E402
+from ruby_kit import common, configure, fit, planner  # noqa: E402
 
 
 def add_many(registry, who):
@@ -119,6 +119,25 @@ class Planner(Offline):
             with patch.object(configure, "card_live", return_value={"used": used, "total": 16 << 30}):
                 configure.cards_now([card], True)
             self.assertEqual(planner.free(card), (16 << 30) - int(0.2 * common.GB) if want is None else want)
+
+    def test_tensor_split_counts_each_card(self):
+        path = kit.write_gguf(str(self.tmp / "t.gguf"), *kit.dense(gdn="Q4_K"))
+        loaded = planner.Loaded(path)
+        whole = fit.plan(loaded.m, loaded.c, "q8_0", 1, True)
+        first, second = fit.tensor_plans(loaded.m, loaded.c, "q8_0", 1, True)
+        self.assertLess(first.weights, 0.6 * whole.weights)
+        head = next(fit.mat_bytes(t) for t in loaded.m.tensors if t.name == "output.weight")
+        self.assertEqual(first.weights - second.weights, head)
+        self.assertEqual(first.per_token - first.per_token_all, second.per_token - second.per_token_all)
+        self.assertEqual(2 * first.per_token, whole.per_token)
+        self.assertGreater(first.max_ctx(int(16e9)), whole.max_ctx(int(16e9)))    # a pair of 16 GB cards holds what one cannot
+        code, text = kit.call("configure", path, "--vram", "16,16", "--layout", "tensor", "--ctx", "65536", "--slots", "1",
+                              "--models-dir", str(self.tmp), "--registry", str(self.tmp / "registry.json"))
+        self.assertEqual(code, 0, text)
+
+    def test_host_kv_needs_the_sparse_attention(self):
+        path = kit.write_gguf(str(self.tmp / "q4.gguf"), *kit.moe("IQ2_S"))
+        self.assertEqual(planner.Loaded(path).c.qsa_from, 2052)
 
     def test_projector_with_no_vision(self):             # fixed in 8641505f
         code, text = self.command("--mmproj", "projector.gguf", "--no-vision")

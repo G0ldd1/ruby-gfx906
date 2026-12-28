@@ -33,7 +33,7 @@ static bool can_beside(const GGUFFile & f, const std::string & n) {
     return false;
 }
 
-AdapterInfo apply_adapter(GGUFFile & f, const std::string & path, float scale, int64_t max_grow, int beside) {
+static AdapterInfo adapter_run(GGUFFile & f, const std::string & path, float scale, int64_t max_grow, int beside, bool plan) {
     GGUFFile a;
     a.open(path);
     if (a.get_str("general.type") != "adapter" || a.get_str("adapter.type") != "lora")
@@ -75,6 +75,14 @@ AdapterInfo apply_adapter(GGUFFile & f, const std::string & path, float scale, i
     }
     if (in.grown > max_grow)
         throw std::runtime_error("adapter: " + path + " would make the model " + std::to_string(in.grown / 1000000) + " MB larger: use a model file with the adapter merged in");
+
+    if (plan) {
+        for (auto & [name, p] : ps) {
+            if (p.beside) f.planned_beside[name] = (size_t) (p.A->ne[1] + 3) / 4 * 4 * (size_t) (p.W->ne[0] + p.W->ne[1]) * 2;   // rows of four (lora_load)
+            else f.planned_type[name] = p.type;
+        }
+        return in;
+    }
 
     double d2 = 0, w2 = 0;
     std::map<std::string, std::vector<LowRank>> low;
@@ -136,7 +144,11 @@ AdapterInfo apply_adapter(GGUFFile & f, const std::string & path, float scale, i
     return in;
 }
 
-bool adapter_from_env(GGUFFile & f) {
+AdapterInfo apply_adapter(GGUFFile & f, const std::string & path, float scale, int64_t max_grow, int beside) {
+    return adapter_run(f, path, scale, max_grow, beside, false);
+}
+
+static bool from_env(GGUFFile & f, bool plan) {
     const char * p = getenv("G9_ADAPTER"), * s = getenv("G9_ADAPTER_SCALE");
     if (!p || !*p || !strcmp(p, "off")) return false;
     float scale = 1;
@@ -147,7 +159,8 @@ bool adapter_from_env(GGUFFile & f) {
     }
     const char * b = getenv("G9_ADAPTER_BESIDE");
     const int beside = b && *b ? atoi(b) : -1;
-    const AdapterInfo a = apply_adapter(f, p, scale, beside == 0 ? INT64_MAX : (int64_t) 1 << 30, beside);
+    const AdapterInfo a = adapter_run(f, p, scale, beside == 0 ? INT64_MAX : (int64_t) 1 << 30, beside, plan);
+    if (plan) return true;
     if (a.beside) {
         fprintf(stderr, "adapter: %s (%s): %d matrices, rank %d, %d of them beside the weights (%.0f MB)\n", a.name.c_str(), p, a.matrices, a.rank, a.beside,
                 a.beside_bytes / 1e6);
@@ -157,5 +170,8 @@ bool adapter_from_env(GGUFFile & f) {
             a.grown > 0 ? (", " + std::to_string(a.grown / 1000000) + " MB more weights").c_str() : "");
     return true;
 }
+
+bool adapter_from_env(GGUFFile & f) { return from_env(f, false); }
+void adapter_plan(GGUFFile & f) { from_env(f, true); }
 
 } // namespace g9
