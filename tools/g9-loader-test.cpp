@@ -197,6 +197,24 @@ int main(int argc, char ** argv) {
         check(f.n_missing() == 0 && f.n_files() == 2 && f.find("per_layer_token_embd.weight"), "both parts present: one table");
     }
 
+    // ---- no tensors: the first file of some split models, and vocabularies on their own. With and without the padding at the end
+    for (const char * arch : {"qwen4exp", "qwen4expx", "qwen4expxyz"}) {
+        write_gguf(tmp("bare.gguf"), arch, {});
+        const auto all = slurp(tmp("bare.gguf"));
+        ggml_context * mc = nullptr;
+        gguf_init_params gp = {true, &mc};
+        gguf_context * g = gguf_init_from_file(tmp("bare.gguf").c_str(), gp);
+        const size_t end = g ? gguf_get_data_offset(g) : 0;
+        if (g) gguf_free(g);
+        if (mc) ggml_free(mc);
+        check(end > 0 && end <= all.size(), "no tensors: written");
+        spit(tmp("bare-cut.gguf"), all.data(), std::min(end, all.size()));
+        check(in_child([] { return try_open(tmp("bare.gguf")); }) == 0, "no tensors, padded: opens");
+        check(in_child([] { return try_open(tmp("bare-cut.gguf")); }) == 0, "no tensors, no padding: opens");
+        spit(tmp("bare-short.gguf"), all.data(), end - 9);
+        check(in_child([] { return try_open(tmp("bare-short.gguf")); }) == 99, "no tensors, cut inside the keys: refused");
+    }
+
     // ---- zero head counts: a config error, not SIGFPE
     auto q4keys = [](gguf_context * g) {
         gguf_set_val_u32(g, "qwen4exp.block_count", 2); gguf_set_val_u32(g, "qwen4exp.embedding_length", 64);
