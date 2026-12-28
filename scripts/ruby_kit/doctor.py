@@ -292,9 +292,13 @@ def run(a, rb):
         if not a.fix:
             print("Run ruby doctor --fix to do it (it asks first and keeps a copy).")
         elif confirm("Do it?", a.yes):
-            for _, do in R.fixes:
-                do()
-            old = write_file(rpath, json.dumps(reg, indent=2) + "\n", 0o644)
+            with rb.registry_lock(rpath):
+                with open(rpath) as f:
+                    if json.load(f) != reg:
+                        raise KitError("%s was changed by another command in the meantime: nothing was written, run this again" % rpath)
+                for _, do in R.fixes:
+                    do()
+                old = write_file(rpath, json.dumps(reg, indent=2) + "\n", 0o644)
             print("Done. The old file is %s; restart ruby serve to use the new one." % old)
             return 0
     elif a.fix:

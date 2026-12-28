@@ -129,11 +129,13 @@ class Router:
         self.backends = {}
         self.alias = {}
         port = int(os.environ.get("RUBY_BACKEND_PORT", "39100"))
+        lower = [n.lower() for n in reg["models"]]
         for name, e in reg["models"].items():
             port = self._free_port(port)
             self.backends[name] = Backend(name, e, port)
             port += 1
-            self.alias[name.lower()] = name
+            # two names that differ in case only: each answers to its exact spelling, the lower-case form to neither
+            self.alias[name.lower()] = name if lower.count(name.lower()) == 1 else None
             for a in [e.get("model"), e.get("title"), os.path.basename(e["file"])]:
                 if a:
                     self.alias.setdefault(a.lower(), name)
@@ -187,11 +189,11 @@ class Router:
             return self.of_type("chat")
         if not isinstance(model, str):
             return None
-        m = model.lower()
-        if m in self.alias:
-            return self.alias[m]
-        if m.endswith(":latest") and m[:-7] in self.alias:   # Ollama clients add :latest
-            return self.alias[m[:-7]]
+        for m in (model, model[:-7]) if model.lower().endswith(":latest") else (model,):   # Ollama clients add :latest
+            if m in self.backends:
+                return m
+            if m.lower() in self.alias:
+                return self.alias[m.lower()]
         return None
 
     def need_gb(self, b):
@@ -329,8 +331,10 @@ class Router:
     def acquire(self, name, req=None, *, ready_only=False):
         """Lease a ready backend. Inference can load or evict unless ready_only is set."""
         b = self.backends[name]
-        wait_s = self.queue_timeout if req is not None and self.ops.queue_enabled else self.queue_timeout + self.load_timeout
-        deadline = time.monotonic() + wait_s
+        # RUBY_QUEUE_TIMEOUT counts the wait for capacity. The time this model itself takes to load, whoever asked for it,
+        # comes out of RUBY_LOAD_TIMEOUT instead.
+        deadline = time.monotonic() + self.queue_timeout
+        load_left = self.load_timeout
         loading_own_model = False
         while True:
             act = None
@@ -388,18 +392,23 @@ class Router:
                             self.busy = True
                             act = ("evict", vs)
                 if act is None:
-                    remaining = deadline - time.monotonic()
+                    began, loading = time.monotonic(), b.state == "loading"
+                    remaining = deadline - began + (load_left if loading else 0)
                     if remaining <= 0:
                         raise ruby_ops.RequestError(503, "model_busy", "Timed out waiting for model capacity.",
                                                     "Wait for other requests to finish and retry.")
                     self.cond.wait(min(remaining, 1.0))
+                    if loading:
+                        spent = min(load_left, time.monotonic() - began)
+                        load_left -= spent
+                        deadline += spent
                     continue
             # outside the lock
             if act[0] == "evict":
                 try:
                     for v in act[1]:
                         log("unloading %s (least recently used) to make room for %s" % (v.name, name))
-                        self._stop(v)
+                        self._stop(v, settle=v is act[1][-1])   # nothing loads before the last one: busy is set
                 except (OSError, subprocess.SubprocessError):
                     raise ruby_ops.RequestError(503, "unload_failed", "Could not stop a backend.",
                                                 "Ask the operator to check the backend process.") from None
@@ -413,10 +422,10 @@ class Router:
             else:
                 loading_own_model = True
                 if req is None:
+                    began = time.monotonic()
                     self._start(b)
+                    deadline += time.monotonic() - began
                 else:
-                    if self.ops.queue_enabled:
-                        deadline += self.load_timeout
                     try:
                         threading.Thread(target=self._start, args=(b,), daemon=True).start()
                     except RuntimeError:
@@ -585,9 +594,10 @@ class Router:
                 p.kill()
             p.wait(10)
 
-    def _stop(self, b):
+    def _stop(self, b, settle=True):
         self._kill(b)
-        time.sleep(1.0)                    # let the driver hand the VRAM back
+        if settle:
+            time.sleep(1.0)                # let the driver hand the VRAM back
         with self.cond:
             b.state, b.cards, b.proc, b.need = "unloaded", [], None, 0.0
             b.failure_code = None
@@ -1070,6 +1080,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 key = self.headers.get("X-Ruby-Model-Admin-Key", "")
                 if not self.models_admin_enabled or not hmac.compare_digest(key.encode(), self.models_admin_key.encode()):
                     return self.error(403, "model administration requires a separate admin key", "permission_error")
+            if not isinstance(model, str) or not model.strip():
+                return self.operational_error(ruby_ops.RequestError(
+                    400, "invalid_model", "Name the model to load or unload.", "Send {\"model\": \"NAME\"} with an ID from /v1/models."))
             n = R.resolve(model)
             if not n:
                 return self.error(404, "no such model %r" % model)
@@ -1104,6 +1117,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 400, "unsupported_model_type", "The selected model is %s model. This endpoint needs %s model." % (WANT[R.typ(n)], WANT[want]),
                 "Choose a compatible model from /v1/models."))
         strict = ruby_ops.strict_requested(j)
+        j = None                                     # the parsed copy of a long prompt is not needed while the reply runs
         if fim:
             self.path = "/v1/completions"
         if strict or u.path == "/infill":

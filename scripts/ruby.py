@@ -14,6 +14,7 @@ Models folder: --models-dir, else $RUBY_MODELS, else /models (in the image), els
 Docs: docs/models.md.
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -21,6 +22,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -325,12 +327,62 @@ def load_registry(path):
     return r
 
 
+@contextlib.contextmanager
+def registry_lock(path):
+    """one writer of the registry at a time, across processes and containers that share the folder. Hold it for a reload, one
+    change and the save; never during a download or a question."""
+    path = os.path.realpath(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # read-only where that is enough to lock: the file may belong to root (a container made it)
+    fd = os.open(path + ".lock", (os.O_RDWR if os.name == "nt" else os.O_RDONLY) | os.O_CREAT, 0o644)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:                      # LK_LOCK gives up after 10 tries, one a second
+                    continue
+        else:
+            import fcntl
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError as e:
+                raise OSError(e.errno, "this folder does not support file locks, so Ruby cannot change the model list safely "
+                                       "(RUBY_REGISTRY can name a file on another disk)", path) from None
+        yield
+    finally:
+        os.close(fd)                                 # releases the lock
+
+
 def save_registry(path, reg):
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(reg, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)
+    """replace the registry in one step. Callers hold registry_lock."""
+    path = os.path.realpath(path)
+    mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o644
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".ruby-models-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(reg, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        if os.name == "posix":
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def update_registry(path, change):
+    """apply change(registry) to the file as it is now, so another command's entries stay. Returns the new registry."""
+    with registry_lock(path):
+        reg = load_registry(path)
+        change(reg)
+        save_registry(path, reg)
+    return reg
 
 
 def model_path(mdir, p):
@@ -893,10 +945,9 @@ def cmd_pull(args):
                     continue
                 die(str(ex))
         stt = os.stat(dest)
-        reg["verified"][f["name"]] = {"size": stt.st_size, "mtime": int(stt.st_mtime), "sha256": f["sha256"]}
-        save_registry(rpath, reg)
-    reg["models"][name] = e
-    save_registry(rpath, reg)
+        seen = {"size": stt.st_size, "mtime": int(stt.st_mtime), "sha256": f["sha256"]}
+        reg = update_registry(rpath, lambda r, n=f["name"]: r["verified"].update({n: seen}))
+    update_registry(rpath, lambda r: r["models"].update({name: e}))
     print("Ready: %s, recorded as %r in %s" % (p["title"], name, rpath))
     print_command(e, name, mdir, cards, p["cards"])
     return 0
@@ -957,7 +1008,7 @@ def cmd_add(args):
     man = load_manifest()
     mdir = models_dir(args.models_dir)
     rpath = registry_path(mdir, args.registry)
-    reg = load_registry(rpath)
+    load_registry(rpath)                             # a damaged file is reported before anything else
     p = model_path(mdir, args.file)
     if not os.path.isfile(p):
         die("%s not found" % p)
@@ -977,8 +1028,7 @@ def cmd_add(args):
              "embed_ctx": args.embed_ctx or args.ctx, "vram": vram, "files": [args.file], "source": "added"}
         if args.env:
             e["env"] = dict(x.split("=", 1) for x in args.env)
-        reg["models"][args.name] = e
-        save_registry(rpath, reg)
+        update_registry(rpath, lambda r: r["models"].update({args.name: e}))
         print("Recorded %r (%s model %s) in %s" % (args.name, KIND[typ], args.file, rpath))
         print_command(e, args.name, mdir)
         return 0
@@ -991,8 +1041,7 @@ def cmd_add(args):
          "split": args.split, "vram": vram, "files": [args.file] + ([args.mmproj] if args.mmproj else []), "source": "added"}
     if args.env:
         e["env"] = dict(x.split("=", 1) for x in args.env)
-    reg["models"][args.name] = e
-    save_registry(rpath, reg)
+    update_registry(rpath, lambda r: r["models"].update({args.name: e}))
     print("Recorded %r (%s) in %s%s" % (args.name, args.file, rpath, " (VRAM need estimated from the file size)" if vram.get("estimate") else ""))
     print_command(e, args.name, mdir)
     return 0
@@ -1001,11 +1050,13 @@ def cmd_add(args):
 def cmd_remove(args):
     mdir = models_dir(args.models_dir)
     rpath = registry_path(mdir, args.registry)
-    reg = load_registry(rpath)
-    if args.name not in reg["models"]:
-        die("%r is not recorded in %s" % (args.name, rpath))
-    del reg["models"][args.name]
-    save_registry(rpath, reg)
+
+
+    def drop(reg):
+        if args.name not in reg["models"]:
+            die("%r is not recorded in %s" % (args.name, rpath))
+        del reg["models"][args.name]
+    update_registry(rpath, drop)
     print("Removed %r from %s (the files stay in %s)" % (args.name, rpath, mdir))
     return 0
 

@@ -125,7 +125,7 @@ count every AMD GPU ROCm sees, in its order), `RUBY_MTP_AUTO` (pulled entries ru
 `/api/tags` and `/api/version` itself).
 
 Other settings: `RUBY_LOAD_TIMEOUT` (seconds a model may take to load, default 900), `RUBY_QUEUE_TIMEOUT` (seconds a
-request waits for busy models to free a card, default 600), `RUBY_REQUEST_TIMEOUT` (seconds of silence from a model
+request waits for busy models to free a card, not counting its own model's load, default 600), `RUBY_REQUEST_TIMEOUT` (seconds of silence from a model
 before the request is dropped, default 3600), `RUBY_DEFAULT_MODEL` (the model for a request without one; default:
 the only loaded one, else the first recorded), `RUBY_BACKEND_PORT` (first port of the per-model servers, default
 39100). A model's own server settings (`G9_KV_HOST=1` and so on) go in its entry in `ruby-models.json` under `env`

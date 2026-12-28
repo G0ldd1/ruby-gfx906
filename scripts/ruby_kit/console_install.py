@@ -418,7 +418,7 @@ def install(server, job, selection, name, expected):
                     verified[filename] = verify(root / filename, file)
                 update(job, files_done=len(staged) + len(verified))
             update(job, stage="registering", file=None)
-            with server.management_lock:
+            with server.management_lock, ruby.registry_lock(registry_path):     # the commands write this file too
                 directory(root)
                 directory(registry_path.parent)
                 registry = load_registry(registry_path)

@@ -124,9 +124,19 @@ def ways(L, cards, kv=None, mtp=None, slots=1, split=None, kv_host=False):
     return out
 
 
+def context(ctx):
+    """a requested context: None or 0 = automatic (None), else within what a server accepts."""
+    if not ctx:
+        return None
+    if not fit.MIN_CTX <= ctx <= 1 << 22:
+        raise KitError("--ctx %d: set a context from %d to %d tokens, or 0 for an automatic one" % (ctx, fit.MIN_CTX, 1 << 22))
+    return ctx
+
+
 def pick(L, cards, ctx=None, **kw):
     """the way to run it, and its context. With ctx: the first that holds it. Without: the first that holds
     min(trained, 128K); else the first with a comfortable context; else the longest."""
+    ctx = context(ctx)
     w = ways(L, cards, **kw)
     best = max(w, key=lambda f: f.max_ctx)
     if best.max_ctx < fit.MIN_CTX:

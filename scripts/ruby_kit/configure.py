@@ -60,6 +60,7 @@ def cards_now(cards, use_free):
 
 
 def run(a, rb):
+    a.ctx = planner.context(a.ctx)
     if (a.preset or a.layout or a.kv_host or a.json or a.host_gib is not None or a.adapter or a.lora
             or a.mtp is not None or a.kv == "tq4"):
         return run_settings(a, rb)
@@ -134,10 +135,15 @@ def run(a, rb):
 
 
 def save_entry(rb, rpath, reg, name, e):
-    """put an entry in the registry, keeping a dated copy of the old file."""
+    """put an entry in the registry, keeping a dated copy of the old file. reg is the registry the user was asked about: the
+    file is read again, so entries other commands wrote since then stay."""
     import json
-    reg["models"][name] = e
-    write_file(rpath, json.dumps(reg, indent=2) + "\n", 0o644)
+    with rb.registry_lock(rpath):
+        now = rb.load_registry(rpath)
+        if now["models"].get(name) != reg["models"].get(name):
+            raise KitError("%r was changed by another command in the meantime: nothing was written, run this again" % name)
+        now["models"][name] = e
+        write_file(rpath, json.dumps(now, indent=2) + "\n", 0o644)
 
 
 def saved_environment(entry, loaded):
@@ -199,7 +205,7 @@ def parse_mtp(value):
 def add(sub, common):
     p = sub.add_parser("configure", help="the server command that fits a model to these cards")
     p.add_argument("model", help="a GGUF, or the name of a model in the models folder")
-    p.add_argument("--ctx", type=int, help="this context (default: up to 131072, what fits)")
+    p.add_argument("--ctx", type=int, help="this context, 4096 to 4194304 (0 or left out: up to 131072, what fits)")
     p.add_argument("--slots", type=int, choices=range(1, 9), metavar="N", help="requests at once, each with the full context")
     from .plan224 import KV, LAYOUTS, PRESETS
 
