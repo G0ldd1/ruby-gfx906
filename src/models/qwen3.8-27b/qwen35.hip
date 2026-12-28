@@ -3259,7 +3259,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                         // slot it is slower than one card. Fix planned for 2.0.1 (plans/tsplit-2.0.1.md).
             throw std::runtime_error("tensor split (G9_TSPLIT) is not supported on Qwen4 in this version; for two cards, "
                                      "including two 16 GB cards, use the layer split: G9_SPLIT=1,0 (docs/multi-gpu.md)");
-        ts_ = std::make_unique<TsGroup>(a, b);
+        ts_ = std::make_unique<TsGroup>(a, b, c0.n_embd);
         comm_ = &ts_->comm; ts_rank_ = 0; ts_dev_ = a;
         if (rs_) fprintf(stderr, "g9: row split: half of the heads and of every %s rows on card %d, half on card %d, the rest on both\n", c0.moe ? "expert's" : "feed-forward matrix's", a, b);
         else fprintf(stderr, "g9: tensor split: half of every layer on card %d and half on card %d\n", a, b);
