@@ -6,6 +6,8 @@
 # bench: fixed 4007-token prompt (4033 tokens on the run), temperature 1.0, max_tokens 128, 1 warm-up + 3 runs
 
 == settings
+SC  G9_ATTN_PF_Q8=1  --ctx 16384  --kv q8_0 --mtp 4 --mtp-gap 2 --mtp-file none --slots 2 --batch-max 4  (HIP_VISIBLE_DEVICES=0)
+    this branch adds G9_ATTN_PF_MAX=0 (no effect at 4033 tokens)
 LS  G9_SPLIT=0,1:32 G9_PCHUNK=192 G9_ATTN_PF_Q8=1  --ctx 65536  --kv q8_0 --mtp 3 --mtp-gap 2 --mtp-file none --slots 2 --batch-max 4
     this branch adds G9_ATTN_PF_MAX=0 (no effect at 4033 tokens; cap is 4096)
 TS stock  G9_TSPLIT=0,1 G9_ATTN_PF_Q8=1 G9_ATTNQ_Q8=1 --ctx 262144 --kv q8_0 --mtp 4 --mtp-gap 2 --mtp-file none --slots 2 --batch-max 4
@@ -13,12 +15,15 @@ TS branch fp32 adds G9_TS_KB=4096 G9_DRAFT_SHORTLIST=1 G9_ATTN_PF_MAX=0
 TS branch bf16 adds G9_TS_EXCH=bf16 too
 
 == results (prefill / decode, tok/s, mean of 3; prefill sd <= 0.7 except Q4_K_XL stock TS 6.2)
-Q8_0    stock 2.2.4  LS 862.7 / 51.37   TS fp32 553.0 / 82.94
-Q8_0    branch       LS 859.3 / 51.03   TS fp32 556.2 / 87.57   TS bf16 619.9 / 90.15
-Q4_K_M  stock 2.2.4  LS 474.5 / 55.67   TS fp32 433.9 / 68.77
-Q4_K_M  branch       LS 474.8 / 55.42   TS fp32 437.1 / 76.82   TS bf16 477.5 / 81.26
-Q4_K_XL stock 2.2.4  LS 471.6 / 51.25   TS fp32 427.5 / 65.33
-Q4_K_XL branch       LS 471.8 / 52.42   TS fp32 433.7 / 74.98   TS bf16 474.5 / 77.80
+Q8_0    stock 2.2.4  SC 486.3 / 49.37   LS 862.7 / 51.37   TS fp32 553.0 / 82.94
+Q8_0    branch       SC 481.0 / 56.23   LS 859.3 / 51.03   TS fp32 556.2 / 87.57   TS bf16 619.9 / 90.15
+Q4_K_M  stock 2.2.4  SC 333.3 / 54.23   LS 474.5 / 55.67   TS fp32 433.9 / 68.77
+Q4_K_M  branch       SC 333.8 / 50.06   LS 474.8 / 55.42   TS fp32 437.1 / 76.82   TS bf16 477.5 / 81.26
+Q4_K_XL stock 2.2.4  SC 328.2 / 50.22   LS 471.6 / 51.25   TS fp32 427.5 / 65.33
+Q4_K_XL branch       SC 329.6 / 47.86   LS 471.8 / 52.42   TS fp32 433.7 / 74.98   TS bf16 474.5 / 77.80
+# single-card prefill identical within 1 %; decode varies ~+-10 % with MTP draft acceptance (1.6-2.0 drafts/cycle
+# at temperature 1.0): runs are 3 samples each, stock/branch decode difference is run noise (branch has no
+# single-card change below 4096 tokens).
 # tensor split branch decode gains vs stock: Q8_0 +8.7 %, Q4_K_M +18.2 %, Q4_K_XL +19.1 % (bf16 column);
 # branch prefill vs stock: Q8_0 +12.1 %, Q4_K_M +10.1 %, Q4_K_XL +11.0 %.
 # layer split is unchanged between the two builds at this prompt length (the gain over default is the config:

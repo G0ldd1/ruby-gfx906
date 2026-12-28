@@ -58,17 +58,21 @@ branch (same source as the branch's PR build). Fixed 4007-token prompt (4033 tok
 Files: `Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf` (Q8_0), `Huihui-Qwen3.8-27B-abliterated-UD-DW-Q4_K_M.gguf` (Q4_K_M),
 `Qwen3.8-27B-UD-Q4_K_XL.gguf` (Q4_K_XL).
 
-| Model | Build | Layer split* | Tensor split fp32 | Tensor split bf16 |
-|---|---|--:|--:|--:|
-| Q8_0 | stock 2.2.4 | 862.7 / 51.37 | 553.0 / 82.94 | – |
-| Q8_0 | **this branch** | 859.3 / 51.03 | 556.2 / 87.57 | **619.9 / 90.15** |
-| Q4_K_M | stock 2.2.4 | 474.5 / 55.67 | 433.9 / 68.77 | – |
-| Q4_K_M | **this branch** | 474.8 / 55.42 | 437.1 / 76.82 | **477.5 / 81.26** |
-| Q4_K_XL | stock 2.2.4 | 471.6 / 51.25 | 427.5 / 65.33 | – |
-| Q4_K_XL | **this branch** | 471.8 / 52.42 | 433.7 / 74.98 | **474.5 / 77.80** |
+| Model | Build | Single card† | Layer split* | Tensor split fp32 | Tensor split bf16 |
+|---|---|--:|--:|--:|--:|
+| Q8_0 | stock 2.2.4 | 486.3 / 49.37 | 862.7 / 51.37 | 553.0 / 82.94 | – |
+| Q8_0 | **this branch** | 481.0 / 56.23 | 859.3 / 51.03 | 556.2 / 87.57 | **619.9 / 90.15** |
+| Q4_K_M | stock 2.2.4 | 333.3 / 54.23 | 474.5 / 55.67 | 433.9 / 68.77 | – |
+| Q4_K_M | **this branch** | 333.8 / 50.06 | 474.8 / 55.42 | 437.1 / 76.82 | **477.5 / 81.26** |
+| Q4_K_XL | stock 2.2.4 | 328.2 / 50.22 | 471.6 / 51.25 | 427.5 / 65.33 | – |
+| Q4_K_XL | **this branch** | 329.6 / 47.86 | 471.8 / 52.42 | 433.7 / 74.98 | **474.5 / 77.80** |
 
 Prefill / decode, tok/s.
 
+- **Single card†**: `G9_ATTN_PF_Q8=1`, `--ctx 16384 --kv q8_0 --mtp 4 --mtp-gap 2 --mtp-file none` on
+  `HIP_VISIBLE_DEVICES=0` (branch adds `G9_ATTN_PF_MAX=0`, no effect at 4033 tokens). Prefill is the same on both
+  builds within 1 %; single-card decode varies about ±10 % between runs with random draft acceptance (1.6 to 2.0
+  drafts a cycle at temperature 1.0), and the branch has no single-card change below 4096 tokens.
 - **Layer split***: `G9_SPLIT=0,1:32 G9_PCHUNK=192 G9_ATTN_PF_Q8=1`, `--ctx 65536 --kv q8_0 --mtp 3 --mtp-gap 2`. Stock
   2.2.4 accepts this same configuration; this branch adds `G9_ATTN_PF_MAX=0`, which does not act on a 4033-token prompt
   (cap 4096) and only matters past 4096. The two builds are the same within run noise (< 1 %); the gain over Ruby
