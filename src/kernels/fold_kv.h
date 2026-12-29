@@ -39,8 +39,8 @@ struct FoldKvConfig {
 
 // Contiguous SoA dyadic tree slabs on device (permanent nodes [0, max_perm) + ephemeral spine).
 struct FoldTreeDeviceView {
-    float   * k_min       = nullptr; // [total_nodes, d] ULP-widened FP32 lower bound
-    float   * k_max       = nullptr; // [total_nodes, d] ULP-widened FP32 upper bound
+    __half  * k_min       = nullptr; // [total_nodes, d] outward-rounded FP16 lower bound
+    __half  * k_max       = nullptr; // [total_nodes, d] outward-rounded FP16 upper bound
     double  * sum_k       = nullptr; // [total_nodes, d] exact post-RoPE sum of quantized K
     double  * sum_v       = nullptr; // [total_nodes, d] exact sum of quantized V
     int32_t * count       = nullptr; // [total_nodes]

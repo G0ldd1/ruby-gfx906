@@ -254,8 +254,8 @@ static int run_case(int T, bool check_cpu_oracle) {
     FOLD_CK(hipMalloc(&cold.v_alpha, (size_t) cfg.max_chunks * FOLD_CHUNK_SIZE * n_v_groups * sizeof(__half)));
 
     FoldTreeDeviceView tree{};
-    FOLD_CK(hipMalloc(&tree.k_min,       (size_t) max_nodes * d * sizeof(float)));
-    FOLD_CK(hipMalloc(&tree.k_max,       (size_t) max_nodes * d * sizeof(float)));
+    FOLD_CK(hipMalloc(&tree.k_min,       (size_t) max_nodes * d * sizeof(__half)));
+    FOLD_CK(hipMalloc(&tree.k_max,       (size_t) max_nodes * d * sizeof(__half)));
     FOLD_CK(hipMalloc(&tree.sum_k,       (size_t) max_nodes * d * sizeof(double)));
     FOLD_CK(hipMalloc(&tree.sum_v,       (size_t) max_nodes * d * sizeof(double)));
     FOLD_CK(hipMalloc(&tree.count,       (size_t) max_nodes * sizeof(int32_t)));
@@ -273,16 +273,16 @@ static int run_case(int T, bool check_cpu_oracle) {
     }
     FOLD_CK(hipDeviceSynchronize());
 
-    std::vector<float>   h_kmin((size_t) max_nodes * d, 0.0f);
-    std::vector<float>   h_kmax((size_t) max_nodes * d, 0.0f);
+    std::vector<__half>  h_kmin((size_t) max_nodes * d, __float2half(0.0f));
+    std::vector<__half>  h_kmax((size_t) max_nodes * d, __float2half(0.0f));
     std::vector<double>  h_sumk((size_t) max_nodes * d, 0.0);
     std::vector<double>  h_sumv((size_t) max_nodes * d, 0.0);
     std::vector<int32_t> h_cnt(max_nodes, 0), h_ts(max_nodes, 0), h_cs(max_nodes, 0);
     std::vector<int32_t> h_left(max_nodes, -1), h_right(max_nodes, -1);
 
     if (M > 0) {
-        FOLD_CK(hipMemcpy(h_kmin.data(), tree.k_min, (size_t) M * d * sizeof(float), hipMemcpyDeviceToHost));
-        FOLD_CK(hipMemcpy(h_kmax.data(), tree.k_max, (size_t) M * d * sizeof(float), hipMemcpyDeviceToHost));
+        FOLD_CK(hipMemcpy(h_kmin.data(), tree.k_min, (size_t) M * d * sizeof(__half), hipMemcpyDeviceToHost));
+        FOLD_CK(hipMemcpy(h_kmax.data(), tree.k_max, (size_t) M * d * sizeof(__half), hipMemcpyDeviceToHost));
         FOLD_CK(hipMemcpy(h_sumk.data(), tree.sum_k, (size_t) M * d * sizeof(double), hipMemcpyDeviceToHost));
         FOLD_CK(hipMemcpy(h_sumv.data(), tree.sum_v, (size_t) M * d * sizeof(double), hipMemcpyDeviceToHost));
         FOLD_CK(hipMemcpy(h_cnt.data(),  tree.count, (size_t) M * sizeof(int32_t), hipMemcpyDeviceToHost));
@@ -294,8 +294,10 @@ static int run_case(int T, bool check_cpu_oracle) {
     auto merge_nodes = [&](int l, int r) -> int {
         const int dst = next_nid++;
         for (int c = 0; c < d; ++c) {
-            h_kmin[(size_t) dst * d + c] = std::min(h_kmin[(size_t) l * d + c], h_kmin[(size_t) r * d + c]);
-            h_kmax[(size_t) dst * d + c] = std::max(h_kmax[(size_t) l * d + c], h_kmax[(size_t) r * d + c]);
+            const __half lmin = h_kmin[(size_t) l * d + c], rmin = h_kmin[(size_t) r * d + c];
+            const __half lmax = h_kmax[(size_t) l * d + c], rmax = h_kmax[(size_t) r * d + c];
+            h_kmin[(size_t) dst * d + c] = (__half2float(lmin) < __half2float(rmin)) ? lmin : rmin;
+            h_kmax[(size_t) dst * d + c] = (__half2float(lmax) > __half2float(rmax)) ? lmax : rmax;
             h_sumk[(size_t) dst * d + c] = h_sumk[(size_t) l * d + c] + h_sumk[(size_t) r * d + c];
             h_sumv[(size_t) dst * d + c] = h_sumv[(size_t) l * d + c] + h_sumv[(size_t) r * d + c];
         }
@@ -328,8 +330,8 @@ static int run_case(int T, bool check_cpu_oracle) {
 
     if (next_nid > M) {
         const size_t n_new = (size_t) (next_nid - M);
-        FOLD_CK(hipMemcpy(tree.k_min + (size_t) M * d, h_kmin.data() + (size_t) M * d, n_new * d * sizeof(float), hipMemcpyHostToDevice));
-        FOLD_CK(hipMemcpy(tree.k_max + (size_t) M * d, h_kmax.data() + (size_t) M * d, n_new * d * sizeof(float), hipMemcpyHostToDevice));
+        FOLD_CK(hipMemcpy(tree.k_min + (size_t) M * d, h_kmin.data() + (size_t) M * d, n_new * d * sizeof(__half), hipMemcpyHostToDevice));
+        FOLD_CK(hipMemcpy(tree.k_max + (size_t) M * d, h_kmax.data() + (size_t) M * d, n_new * d * sizeof(__half), hipMemcpyHostToDevice));
         FOLD_CK(hipMemcpy(tree.sum_k + (size_t) M * d, h_sumk.data() + (size_t) M * d, n_new * d * sizeof(double), hipMemcpyHostToDevice));
         FOLD_CK(hipMemcpy(tree.sum_v + (size_t) M * d, h_sumv.data() + (size_t) M * d, n_new * d * sizeof(double), hipMemcpyHostToDevice));
         FOLD_CK(hipMemcpy(tree.count + M,       h_cnt.data() + M,   n_new * sizeof(int32_t), hipMemcpyHostToDevice));

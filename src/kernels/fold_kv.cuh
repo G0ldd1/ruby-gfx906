@@ -217,4 +217,31 @@ static __device__ __forceinline__ void fold_rope_pair_fast(
     out1 = s * x0 + c * x1;
 }
 
+// Outward-rounded FP32 -> FP16 conversions for guaranteed-sound AABB interval bounds.
+static __host__ __device__ __forceinline__ __half fold_f32_to_f16_down(float x) {
+    __half h = __float2half(x);
+    if (__half2float(h) > x) {
+        uint16_t bits;
+        memcpy(&bits, &h, 2);
+        if ((bits & 0x7FFFu) == 0u) bits = 0x8001u;
+        else if (bits & 0x8000u)    ++bits;
+        else                        --bits;
+        memcpy(&h, &bits, 2);
+    }
+    return h;
+}
+
+static __host__ __device__ __forceinline__ __half fold_f32_to_f16_up(float x) {
+    __half h = __float2half(x);
+    if (__half2float(h) < x) {
+        uint16_t bits;
+        memcpy(&bits, &h, 2);
+        if ((bits & 0x7FFFu) == 0u) bits = 0x0001u;
+        else if (bits & 0x8000u)    --bits;
+        else                        ++bits;
+        memcpy(&h, &bits, 2);
+    }
+    return h;
+}
+
 } // namespace g9

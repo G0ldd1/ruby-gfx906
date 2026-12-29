@@ -52,8 +52,8 @@ __global__ void __launch_bounds__(64) k_fold_pack_kivi3_leaf(
     __half   * v_low_row   = cold.v_low   + ((size_t) chunk_idx * FOLD_CHUNK_SIZE + (size_t) t) * (size_t) n_v_groups;
     __half   * v_alpha_row = cold.v_alpha + ((size_t) chunk_idx * FOLD_CHUNK_SIZE + (size_t) t) * (size_t) n_v_groups;
 
-    float  * node_k_min = tree.k_min + (size_t) leaf_node_id * (size_t) d;
-    float  * node_k_max = tree.k_max + (size_t) leaf_node_id * (size_t) d;
+    __half * node_k_min = tree.k_min + (size_t) leaf_node_id * (size_t) d;
+    __half * node_k_max = tree.k_max + (size_t) leaf_node_id * (size_t) d;
     double * node_sum_k = tree.sum_k + (size_t) leaf_node_id * (size_t) d;
     double * node_sum_v = tree.sum_v + (size_t) leaf_node_id * (size_t) d;
 
@@ -139,10 +139,10 @@ __global__ void __launch_bounds__(64) k_fold_pack_kivi3_leaf(
         const double sum_r1 = fold_sum64_d(q_r1);
 
         if (t == 0) {
-            node_k_min[c0] = nextafterf(min_r0, -INFINITY);
-            node_k_max[c0] = nextafterf(max_r0,  INFINITY);
-            node_k_min[c1] = nextafterf(min_r1, -INFINITY);
-            node_k_max[c1] = nextafterf(max_r1,  INFINITY);
+            node_k_min[c0] = fold_f32_to_f16_down(nextafterf(min_r0, -INFINITY));
+            node_k_max[c0] = fold_f32_to_f16_up(nextafterf(max_r0,  INFINITY));
+            node_k_min[c1] = fold_f32_to_f16_down(nextafterf(min_r1, -INFINITY));
+            node_k_max[c1] = fold_f32_to_f16_up(nextafterf(max_r1,  INFINITY));
             node_sum_k[c0] = sum_r0;
             node_sum_k[c1] = sum_r1;
         }
@@ -250,7 +250,12 @@ __global__ void __launch_bounds__(512) k_fold_route(
     const int lane = tid & 63;  // 0..63
     const int G = cfg.n_query_heads;
     const int d = cfg.d;
-    const int d4 = d >> 2;
+    const int d8 = d >> 3;
+    const int lanes_per_node = (d <= 128) ? 16 : 32;
+    const int nodes_per_warp = 64 / lanes_per_node;
+    const int node_sub       = lane / lanes_per_node;
+    const int node_slane     = lane & (lanes_per_node - 1);
+    const int node_stride    = FOLD_ROUTE_WARPS * nodes_per_warp;
     const int J = cfg.J < FOLD_MAX_BEAM_J ? cfg.J : FOLD_MAX_BEAM_J;
 
     __shared__ alignas(16) float   s_unit_x[FOLD_MAX_G * FOLD_MAX_D];
@@ -279,6 +284,12 @@ __global__ void __launch_bounds__(512) k_fold_route(
         return;
     }
 
+    int H = 0;
+    {
+        int tmp = num_cold_chunks - 1;
+        while (tmp > 0) { tmp >>= 1; ++H; }
+    }
+
     // 1. Precompute unit(x_g) in LDS (8 warps in parallel over G heads)
     for (int g = warp; g < G; g += FOLD_ROUTE_WARPS) {
         float norm_sq = 0.0f;
@@ -296,69 +307,77 @@ __global__ void __launch_bounds__(512) k_fold_route(
     if (tid == 0) {
         s_frontier[0] = root_node_id;
         s_meta[0] = 1; // n_front
-        s_meta[1] = 0; // n_exp
         s_meta[2] = 0; // n_bins
-        s_meta[3] = 1; // nodes_visited
+        if (H == 0) {
+            s_meta[1] = 0;
+            s_meta[3] = 1;
+            s_front_tstart[0] = tree.tok_start[root_node_id];
+            s_front_cidx[0]   = tree.chunk_start[root_node_id];
+            s_is_selected[0]  = 0;
+        } else {
+            const int lch = tree.left[root_node_id];
+            if (lch < 0) {
+                s_expanded[0] = root_node_id;
+                s_meta[1] = 1;
+                s_meta[3] = 2;
+            } else {
+                s_expanded[0] = lch;
+                s_expanded[1] = tree.right[root_node_id];
+                s_meta[1] = 2;
+                s_meta[3] = 3;
+            }
+        }
     }
     __syncthreads();
 
-    int H = 0;
-    {
-        int tmp = num_cold_chunks - 1;
-        while (tmp > 0) { tmp >>= 1; ++H; }
-    }
-
-    // 2. Top-down O(J log M) dyadic AABB beam search:
-    //    8 warps score up to 8 nodes simultaneously; float4 loads keep lo/hi in VGPRs across all G heads
-    //    (zero local arrays -> zero private scratch memory spills).
+    // 2. Top-down O(J log M) dyadic FP16 AABB beam search:
+    //    Sub-warp parallel scoring (4 nodes/Wave64 for d<=128, 2 nodes/Wave64 for d<=256),
+    //    single uint4 (8 x __half) load per bound, 2 barriers/level, zero scratch spills.
     for (int lvl = 0; lvl < H; ++lvl) {
-        if (tid == 0) {
-            const int nf = s_meta[0];
-            int ne = 0;
-            for (int i = 0; i < nf; ++i) {
-                const int nid = s_frontier[i];
-                const int lch = tree.left[nid];
-                if (lch < 0) {
-                    s_expanded[ne++] = nid;
-                } else {
-                    s_expanded[ne++] = lch;
-                    s_expanded[ne++] = tree.right[nid];
-                }
-            }
-            s_meta[1] = ne;
-            s_meta[3] += ne;
-        }
-        __syncthreads();
-
         const int ne = s_meta[1];
-        for (int e = warp; e < ne; e += FOLD_ROUTE_WARPS) {
+        for (int e = warp * nodes_per_warp + node_sub; e < ne; e += node_stride) {
             const int nid = s_expanded[e];
-            const float4 * kmin4 = reinterpret_cast<const float4 *>(tree.k_min + (size_t) nid * (size_t) d);
-            const float4 * kmax4 = reinterpret_cast<const float4 *>(tree.k_max + (size_t) nid * (size_t) d);
-            const bool active_c = (lane < d4);
-            const float4 lo4 = active_c ? kmin4[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            const float4 hi4 = active_c ? kmax4[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const bool active_c = (node_slane < d8);
+            union { uint4 u4; __half2 h2[4]; } lo_u, hi_u;
+            if (active_c) {
+                lo_u.u4 = reinterpret_cast<const uint4 *>(tree.k_min + (size_t) nid * (size_t) d)[node_slane];
+                hi_u.u4 = reinterpret_cast<const uint4 *>(tree.k_max + (size_t) nid * (size_t) d)[node_slane];
+            } else {
+                lo_u.u4 = make_uint4(0u, 0u, 0u, 0u);
+                hi_u.u4 = make_uint4(0u, 0u, 0u, 0u);
+            }
+            const float2 l0 = __half22float2(lo_u.h2[0]), h0 = __half22float2(hi_u.h2[0]);
+            const float2 l1 = __half22float2(lo_u.h2[1]), h1 = __half22float2(hi_u.h2[1]);
+            const float2 l2 = __half22float2(lo_u.h2[2]), h2 = __half22float2(hi_u.h2[2]);
+            const float2 l3 = __half22float2(lo_u.h2[3]), h3 = __half22float2(hi_u.h2[3]);
 
             float best_g = -INFINITY;
             for (int g = 0; g < G; ++g) {
                 float acc = 0.0f;
                 if (active_c) {
-                    const float4 ux4 = reinterpret_cast<const float4 *>(s_unit_x + g * d)[lane];
-                    acc = fmaxf(ux4.x * lo4.x, ux4.x * hi4.x)
-                        + fmaxf(ux4.y * lo4.y, ux4.y * hi4.y)
-                        + fmaxf(ux4.z * lo4.z, ux4.z * hi4.z)
-                        + fmaxf(ux4.w * lo4.w, ux4.w * hi4.w);
+                    const float4 * ux4 = reinterpret_cast<const float4 *>(s_unit_x + g * d);
+                    const float4 u0 = ux4[node_slane * 2];
+                    const float4 u1 = ux4[node_slane * 2 + 1];
+                    acc = fmaxf(u0.x * l0.x, u0.x * h0.x) + fmaxf(u0.y * l0.y, u0.y * h0.y)
+                        + fmaxf(u0.z * l1.x, u0.z * h1.x) + fmaxf(u0.w * l1.y, u0.w * h1.y)
+                        + fmaxf(u1.x * l2.x, u1.x * h2.x) + fmaxf(u1.y * l2.y, u1.y * h2.y)
+                        + fmaxf(u1.z * l3.x, u1.z * h3.x) + fmaxf(u1.w * l3.y, u1.w * h3.y);
                 }
-                best_g = fmaxf(best_g, fold_sum64(acc));
+                acc += fold_xor1(acc);
+                acc += fold_xor2(acc);
+                acc += fold_xor4(acc);
+                acc += fold_xor8(acc);
+                if (lanes_per_node == 32) acc += fold_xor16(acc);
+                best_g = fmaxf(best_g, acc);
             }
-            if (lane == 0) {
+            if (node_slane == 0) {
                 s_exp_score[e]  = best_g;
                 s_exp_tstart[e] = tree.tok_start[nid];
             }
         }
         __syncthreads();
 
-        // Parallel Wave64 top-J selection + __popcll pruned-bin compaction (ne <= 64)
+        // Parallel Wave64 top-J selection + __popcll pruned-bin compaction + fused next-level expand
         if (warp == 0) {
             const int take = ne < J ? ne : J;
             bool active = (lane < ne);
@@ -386,21 +405,37 @@ __global__ void __launch_bounds__(512) k_fold_route(
                 s_meta[0] = take;
                 s_meta[2] = nb + __popcll(rem_mask);
             }
+#if defined(__gfx906__) && defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_wave_barrier();
+#endif
+            if (lvl + 1 < H) {
+                if (lane == 0) {
+                    int ne_next = 0;
+                    for (int i = 0; i < take; ++i) {
+                        const int nid = s_frontier[i];
+                        const int lch = tree.left[nid];
+                        if (lch < 0) {
+                            s_expanded[ne_next++] = nid;
+                        } else {
+                            s_expanded[ne_next++] = lch;
+                            s_expanded[ne_next++] = tree.right[nid];
+                        }
+                    }
+                    s_meta[1] = ne_next;
+                    s_meta[3] += ne_next;
+                }
+            } else if (lane < take) {
+                const int lnid = s_frontier[lane];
+                s_front_tstart[lane] = tree.tok_start[lnid];
+                s_front_cidx[lane]   = tree.chunk_start[lnid];
+                s_is_selected[lane]  = 0;
+            }
         }
         __syncthreads();
     }
 
     const int n_leaves = s_meta[0];
     const int cap_P = eff_P < n_leaves ? eff_P : n_leaves;
-
-    // Cache leaf tok_start & chunk_start in LDS once
-    if (tid < n_leaves) {
-        const int lnid = s_frontier[tid];
-        s_front_tstart[tid] = tree.tok_start[lnid];
-        s_front_cidx[tid]   = tree.chunk_start[lnid];
-        s_is_selected[tid]  = 0;
-    }
-    __syncthreads();
 
     // 3. Leaf radar scoring parallelized across all 512 threads over (g, leaf) pairs
     const int r_sk = cfg.sketch_rank;
@@ -873,9 +908,11 @@ __global__ void __launch_bounds__(256) k_fold_decode_split(
     }
 
     // ------------------------------------------------------------------------
-    // Case C: Summary-bin tile (tile_id == bin_tile)
+    // Case C: Multi-tile summary-bin tiles (tile_id >= bin_tile)
     // ------------------------------------------------------------------------
-    const int n_bins = route_in.counts[1];
+    const int n_bin_tiles = n_tiles - bin_tile;
+    const int b_tile      = tile_id - bin_tile;
+    const int n_bins      = route_in.counts[1];
     double m_bw = -INFINITY;
     double l_bw = 0.0;
     double lzp_w = -INFINITY;
@@ -883,22 +920,22 @@ __global__ void __launch_bounds__(256) k_fold_decode_split(
 #pragma unroll
     for (int ci = 0; ci < MAX_C_ITERS; ++ci) acc_v[ci] = 0.0f;
 
-    for (int bi = warp; bi < n_bins; bi += FOLD_DEC_WARPS) {
+    for (int bi = b_tile * FOLD_DEC_WARPS + warp; bi < n_bins; bi += n_bin_tiles * FOLD_DEC_WARPS) {
         const int nid = route_in.bin_node_ids[bi];
         const double cnt = (double) tree.count[nid];
         const double inv_cnt = 1.0 / cnt;
         const double * sk     = tree.sum_k + (size_t) nid * (size_t) d;
         const double * sv_bin = tree.sum_v + (size_t) nid * (size_t) d;
-        const float  * kmin   = tree.k_min + (size_t) nid * (size_t) d;
-        const float  * kmax   = tree.k_max + (size_t) nid * (size_t) d;
+        const __half * kmin   = tree.k_min + (size_t) nid * (size_t) d;
+        const __half * kmax   = tree.k_max + (size_t) nid * (size_t) d;
 
         double part_z = 0.0, part_lo = 0.0, part_hi = 0.0;
         for (int ci = 0; ci < c_iters; ++ci) {
             const int c = lane + ci * 64;
             const double xc = (double) s_x[c];
             part_z += xc * (sk[c] * inv_cnt);
-            const double p0 = xc * (double) kmin[c];
-            const double p1 = xc * (double) kmax[c];
+            const double p0 = xc * (double) __half2float(kmin[c]);
+            const double p1 = xc * (double) __half2float(kmax[c]);
             part_lo += p0 < p1 ? p0 : p1;
             part_hi += p0 > p1 ? p0 : p1;
         }
@@ -964,12 +1001,13 @@ __global__ void __launch_bounds__(256) k_fold_decode_split(
 }
 
 // ============================================================================
-// Kernel 2B: Combine Split-Tile Partials in FP64 + Emit Output & EM Certificate
-// Launch: <<<G, 64>>> (1 Wave64 per query head)
+// Kernel 2B (Fused): Combine Split-Tile Partials in FP64 + Emit Output, EM & W_O Layer Certs
+// Launch: <<<1, G * 64>>> (1 Wave64 per query head, zero 3rd kernel launch)
 // ============================================================================
-__global__ void __launch_bounds__(64) k_fold_decode_combine(
+__global__ void __launch_bounds__(1024) k_fold_decode_combine(
     FoldKvConfig cfg,
     const float * __restrict__ d_x_g,
+    const float * __restrict__ d_w_o_op_norms,
     int n_tiles,
     int bin_tile,
     double eps_k,
@@ -980,11 +1018,17 @@ __global__ void __launch_bounds__(64) k_fold_decode_combine(
     float           * __restrict__ d_out_y,
     FoldCertDeviceOut cert_out
 ) {
-    const int g    = blockIdx.x;
-    const int lane = threadIdx.x;
+    const int tid  = threadIdx.x;
+    const int g    = tid >> 6;
+    const int lane = tid & 63;
+    const int G    = cfg.n_query_heads;
     const int d    = cfg.d;
     const int c_iters = d >> 6;
     const size_t base_pt = (size_t) g * (size_t) n_tiles;
+
+    __shared__ double s_ynorm[FOLD_MAX_G];
+    __shared__ double s_fpb[FOLD_MAX_G];
+    __shared__ double s_kl[FOLD_MAX_G];
 
     // 1. Merge active tiles [0 .. bin_tile - 1] (hot + cold) -> exact log_z_I
     double m_act = -INFINITY;
@@ -999,11 +1043,15 @@ __global__ void __launch_bounds__(64) k_fold_decode_combine(
     }
     const double log_z_I = m_act + log(sum_exp_act);
 
-    // 2. Include summary bin tile when cfg.eta == 1
+    // 2. Merge multi-tile summary bins [bin_tile .. n_tiles - 1]
     const int n_bins = route_in.counts[1];
-    const double m_bin   = parts.m[base_pt + bin_tile];
-    const double l_bin   = parts.l[base_pt + bin_tile];
-    const double lzp_bin = parts.lzp[base_pt + bin_tile];
+    double m_bin   = -INFINITY;
+    double lzp_bin = -INFINITY;
+    for (int t = bin_tile; t < n_tiles; ++t) {
+        const double mt = parts.m[base_pt + t];
+        if (mt > m_bin) m_bin = mt;
+        lzp_bin = fold_logaddexp_d(lzp_bin, parts.lzp[base_pt + t]);
+    }
     const double log_z_plus = fold_logaddexp_d(log_z_I, lzp_bin);
 
     const bool use_bin = (cfg.eta == 1 && n_bins > 0 && m_bin != -INFINITY);
@@ -1018,6 +1066,7 @@ __global__ void __launch_bounds__(64) k_fold_decode_combine(
     const double inv_z = 1.0 / sum_exp_all;
 
     double x_norm_sq = 0.0;
+    double y_norm_sq = 0.0;
     for (int ci = 0; ci < c_iters; ++ci) {
         const int c = lane + ci * 64;
         double sum_c = 0.0;
@@ -1028,11 +1077,15 @@ __global__ void __launch_bounds__(64) k_fold_decode_combine(
                 sum_c += (double) parts.acc[(base_pt + t) * (size_t) d + (size_t) c] * wt;
             }
         }
-        d_out_y[g * d + c] = (float) (sum_c * inv_z);
+        const float yv = (float) (sum_c * inv_z);
+        d_out_y[g * d + c] = yv;
+        const double yd = (double) yv;
+        y_norm_sq += yd * yd;
         const double xc = (double) d_x_g[g * d + c];
         x_norm_sq += xc * xc;
     }
     const double x_norm = sqrt(fold_sum64_d(x_norm_sq));
+    const double y_norm = sqrt(fold_sum64_d(y_norm_sq));
 
     if (lane == 0) {
         const double log_z_hat = use_bin ? (m_all + log(sum_exp_all)) : log_z_I;
@@ -1043,6 +1096,33 @@ __global__ void __launch_bounds__(64) k_fold_decode_combine(
         if (cert_out.log_z_plus)  cert_out.log_z_plus[g]  = log_z_plus;
         if (cert_out.kl_upper_L)  cert_out.kl_upper_L[g]  = kl_L;
         if (cert_out.fp_l2_bound) cert_out.fp_l2_bound[g] = fp_b;
+        s_ynorm[g] = y_norm;
+        s_fpb[g]   = fp_b;
+        s_kl[g]    = kl_L;
+    }
+
+    if (cert_out.layer_abs_l2 != nullptr && d_w_o_op_norms != nullptr) {
+        __syncthreads();
+        if (tid == 0) {
+            double abs_b = 0.0;
+            double ref_norm_lo = 0.0;
+            double max_kl = 0.0;
+            bool rel_ok = true;
+            for (int hg = 0; hg < G; ++hg) {
+                const double wg = (double) d_w_o_op_norms[hg];
+                const double eb = s_fpb[hg];
+                const double kl = s_kl[hg];
+                abs_b += wg * eb;
+                if (kl > max_kl) max_kl = kl;
+                if (rel_ok) {
+                    if (s_ynorm[hg] > eb) ref_norm_lo += wg * (s_ynorm[hg] - eb);
+                    else                  rel_ok = false;
+                }
+            }
+            cert_out.layer_abs_l2[0]  = abs_b;
+            cert_out.layer_rel_l2[0]  = (rel_ok && ref_norm_lo > 0.0) ? (abs_b / ref_norm_lo) : -1.0;
+            cert_out.max_head_kl_L[0] = max_kl;
+        }
     }
 }
 
@@ -1088,49 +1168,6 @@ struct FoldSplitScratchBuf {
 };
 
 static FoldSplitScratchBuf g_fold_split_scratch;
-
-// Aggregate per-head certificates into layer-level W_O absolute & dimensionless relative bounds (v3.1).
-__global__ void __launch_bounds__(64) k_fold_layer_cert(
-    int G,
-    int d,
-    const float  * __restrict__ d_out_y,
-    const float  * __restrict__ d_w_o_op_norms,
-    FoldCertDeviceOut cert_out
-) {
-    const int lane = threadIdx.x;
-    double abs_b = 0.0;
-    double ref_norm_lo = 0.0;
-    double max_kl = 0.0;
-    bool rel_ok = true;
-
-    for (int g = 0; g < G; ++g) {
-        double y_sq = 0.0;
-        for (int c = lane; c < d; c += 64) {
-            const double yv = (double) d_out_y[g * d + c];
-            y_sq += yv * yv;
-        }
-        const double y_norm = sqrt(fold_sum64_d(y_sq));
-        if (lane == 0) {
-            const double wg = (double) d_w_o_op_norms[g];
-            const double eb = cert_out.fp_l2_bound[g];
-            const double kl = cert_out.kl_upper_L[g];
-            abs_b += wg * eb;
-            if (kl > max_kl) max_kl = kl;
-            if (rel_ok) {
-                if (y_norm > eb) {
-                    ref_norm_lo += wg * (y_norm - eb);
-                } else {
-                    rel_ok = false;
-                }
-            }
-        }
-    }
-    if (lane == 0) {
-        cert_out.layer_abs_l2[0]  = abs_b;
-        cert_out.layer_rel_l2[0]  = (rel_ok && ref_norm_lo > 0.0) ? (abs_b / ref_norm_lo) : -1.0;
-        cert_out.max_head_kl_L[0] = max_kl;
-    }
-}
 
 } // namespace
 
@@ -1206,7 +1243,8 @@ hipError_t fold_kv_decode(
     const int hot_per_tile = ((n_hot + n_hot_tiles - 1) / n_hot_tiles + 63) & ~63;
     const int max_sel      = std::min(cfg.P, FOLD_MAX_BEAM_J);
     const int bin_tile     = n_hot_tiles + max_sel;
-    const int n_tiles      = bin_tile + 1;
+    const int n_bin_tiles  = 4;
+    const int n_tiles      = bin_tile + n_bin_tiles;
 
     const size_t total_tiles = (size_t) cfg.n_query_heads * (size_t) n_tiles;
     hipError_t err = g_fold_split_scratch.ensure(total_tiles, total_tiles * (size_t) cfg.d);
@@ -1229,21 +1267,11 @@ hipError_t fold_kv_decode(
     if (err != hipSuccess) return err;
 
     hipLaunchKernelGGL(
-        k_fold_decode_combine, dim3(cfg.n_query_heads), dim3(64), 0, stream,
-        cfg, d_x_g, n_tiles, bin_tile, eps_k, eps_v, v_delta,
+        k_fold_decode_combine, dim3(1), dim3(cfg.n_query_heads * 64), 0, stream,
+        cfg, d_x_g, d_w_o_op_norms, n_tiles, bin_tile, eps_k, eps_v, v_delta,
         route_in, parts, d_out_y, cert_out
     );
-    err = hipGetLastError();
-    if (err != hipSuccess) return err;
-
-    if (cert_out.layer_abs_l2 != nullptr && d_w_o_op_norms != nullptr) {
-        hipLaunchKernelGGL(
-            k_fold_layer_cert, dim3(1), dim3(64), 0, stream,
-            cfg.n_query_heads, cfg.d, d_out_y, d_w_o_op_norms, cert_out
-        );
-        return hipGetLastError();
-    }
-    return hipSuccess;
+    return hipGetLastError();
 }
 
 // ============================================================================
@@ -1278,8 +1306,10 @@ __global__ void __launch_bounds__(64) k_fold_merge_tree_node(
 ) {
     const int lane = threadIdx.x;
     for (int c = lane; c < d; c += 64) {
-        tree.k_min[(size_t) dst_nid * d + c] = fminf(tree.k_min[(size_t) l_nid * d + c], tree.k_min[(size_t) r_nid * d + c]);
-        tree.k_max[(size_t) dst_nid * d + c] = fmaxf(tree.k_max[(size_t) l_nid * d + c], tree.k_max[(size_t) r_nid * d + c]);
+        const __half lmin = tree.k_min[(size_t) l_nid * d + c], rmin = tree.k_min[(size_t) r_nid * d + c];
+        const __half lmax = tree.k_max[(size_t) l_nid * d + c], rmax = tree.k_max[(size_t) r_nid * d + c];
+        tree.k_min[(size_t) dst_nid * d + c] = (__half2float(lmin) < __half2float(rmin)) ? lmin : rmin;
+        tree.k_max[(size_t) dst_nid * d + c] = (__half2float(lmax) > __half2float(rmax)) ? lmax : rmax;
         tree.sum_k[(size_t) dst_nid * d + c] = tree.sum_k[(size_t) l_nid * d + c] + tree.sum_k[(size_t) r_nid * d + c];
         tree.sum_v[(size_t) dst_nid * d + c] = tree.sum_v[(size_t) l_nid * d + c] + tree.sum_v[(size_t) r_nid * d + c];
     }
@@ -1468,8 +1498,8 @@ bool FoldKvCache::init(int n_head, int n_head_kv, int head_dim, int max_ctx) {
             !ok(hipMalloc(&hb.cold.v_codes, (size_t) cfg.max_chunks * FOLD_CHUNK_SIZE * words * sizeof(uint32_t))) ||
             !ok(hipMalloc(&hb.cold.v_low,   (size_t) cfg.max_chunks * FOLD_CHUNK_SIZE * n_v_groups * sizeof(__half))) ||
             !ok(hipMalloc(&hb.cold.v_alpha, (size_t) cfg.max_chunks * FOLD_CHUNK_SIZE * n_v_groups * sizeof(__half))) ||
-            !ok(hipMalloc(&hb.tree.k_min,       (size_t) impl_->max_nodes * head_dim * sizeof(float))) ||
-            !ok(hipMalloc(&hb.tree.k_max,       (size_t) impl_->max_nodes * head_dim * sizeof(float))) ||
+            !ok(hipMalloc(&hb.tree.k_min,       (size_t) impl_->max_nodes * head_dim * sizeof(__half))) ||
+            !ok(hipMalloc(&hb.tree.k_max,       (size_t) impl_->max_nodes * head_dim * sizeof(__half))) ||
             !ok(hipMalloc(&hb.tree.sum_k,       (size_t) impl_->max_nodes * head_dim * sizeof(double))) ||
             !ok(hipMalloc(&hb.tree.sum_v,       (size_t) impl_->max_nodes * head_dim * sizeof(double))) ||
             !ok(hipMalloc(&hb.tree.count,       (size_t) impl_->max_nodes * sizeof(int32_t))) ||
