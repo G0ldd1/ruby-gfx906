@@ -103,6 +103,7 @@ Pass these with `-e` in Docker.
 | `G9_GL_IQ3_LM_V4` | 0 | `1`: another memory layout for a large IQ3_S output head, which saves some VRAM. Replies can be worded differently |
 | `G9_GL_ATTN_V2` | 0 | `1`: other attention kernels for writing, meant for long contexts, with one chat or several. It needs the F16 KV cache and turns `G9_GL_GRAPH` off. Replies can be worded differently. On one MI50 with one chat I measured little or no gain: 31.0 tok/s instead of 30.3 at 5K tokens, and the same speed at 15K |
 | `G9_GL_TS_LM` | 0 | Two cards only (`G9_TSPLIT`): `1` splits the output head (`output.weight`) across both cards instead of keeping it on card 0. Same replies, bit for bit. Frees half of the output head on card 0 and halves its compute time |
+| `G9_DFL_TS` | 0 | Two cards only (`G9_TSPLIT` with `G9_GL_TS_LM=1`): `1` splits the DFlash-2 drafter's weights, rings and draft pass across both cards instead of keeping the drafter on card 0. Frees roughly half of the drafter's VRAM on card 0 and speeds up drafting |
 | `G9_GL_NCH` | 128 (256 on two cards) | Most pieces a token's attention is split into. With `G9_GL_ATTN_V2=1` it is 128 on two cards too |
 
 ### Image encoder on the GPU

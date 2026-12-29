@@ -1300,6 +1300,43 @@ void Glimmer::ts_sum_h(const void * x_in, float * out, size_t n) {
 }
 
 hipStream_t Glimmer::peer_stream() const { return ts_ ? ts_->peer->st_ : nullptr; }
+int Glimmer::peer_device() const { return ts_ ? ts_->comm.dev[1] : -1; }
+int64_t Glimmer::v_loc_rank(int rank) const { return (rank == 1 && ts_) ? ts_->peer->v_loc_ : v_loc_; }
+int64_t Glimmer::v_off_rank(int rank) const { return (rank == 1 && ts_) ? ts_->peer->v_off_ : v_off_; }
+
+void Glimmer::ts_sum_ext(int rank, float * x, size_t n, hipStream_t st) {
+    if (!comm_) return;
+    comm_->sum(rank, x, n, st);
+}
+
+void Glimmer::ts_exec(const std::function<void()> & f0, const std::function<void()> & f1) {
+    if (!ts_) { f0(); return; }
+    GlTsGroup & g = *ts_;
+    G9_CK(hipSetDevice(dev_));
+    struct Join {
+        GlTsGroup & g;
+        int uncaught = std::uncaught_exceptions();
+        ~Join() {
+            std::exception_ptr e = g.worker->wait();
+            if (e && std::uncaught_exceptions() == uncaught) {
+                try { std::rethrow_exception(e); } catch (const std::exception & x) { fprintf(stderr, "g9: glimmer tensor split: card 2: %s\n", x.what()); }
+                abort();
+            }
+            g.comm.check();
+        }
+    } join{g};
+    g.worker->post(f1);
+    f0();
+}
+
+void Glimmer::lm_head_local_rank(int rank, const float * d_h, const void * hq8, int n, float * d_out, int64_t ld, hipStream_t st) {
+    if (rank == 1) {
+        if (!ts_) throw std::runtime_error("glimmer: lm_head_local_rank: no rank 1");
+        ts_->peer->lm_head_local(d_h, hq8, n, d_out, ld, st);
+        return;
+    }
+    lm_head_local(d_h, hq8, n, d_out, ld, st);
+}
 
 // ------------------------------------------------------------------ state
 
@@ -1410,6 +1447,18 @@ void Glimmer::copy_seq(int from, int n, bool rings) {
 
 // ------------------------------------------------------------------ taps
 
+void Glimmer::set_tap_both(bool on) {
+    if (ts_fan()) { ts_run([=](Glimmer & r) { r.set_tap_both(on); }, 0); return; }
+    tap_both_ = on;
+    if (on && rank_ != 0 && !taps_.empty() && tapb_.n == 0)
+        tapb_.alloc((size_t) T_ * taps_.size() * c_.n_embd * 4);
+}
+
+void Glimmer::set_on_tap_rank(std::function<void(int rank, const float * rows, int n, int pos0)> fn) {
+    if (ts_fan()) { ts_run([fn](Glimmer & r) { r.set_on_tap_rank(fn); }, 0); return; }
+    on_tap_rank_ = std::move(fn);
+}
+
 void Glimmer::set_tap_layers(std::vector<int> layers) {
     if (ts_fan()) { ts_run([layers](Glimmer & r) { r.set_tap_layers(layers); }, 0); return; }
     if ((int) layers.size() > MAX_TAPS) throw std::runtime_error("glimmer: more than 8 tap layers");
@@ -1424,13 +1473,14 @@ void Glimmer::set_tap_layers(std::vector<int> layers) {
         tap_of_[taps_[j]] = (int) j;
     }
     tap_n_ = 0;
-    if (rank_ == 0) tapb_.alloc(taps_.empty() ? 0 : (size_t) T_ * taps_.size() * c_.n_embd * 4);
+    if (rank_ == 0 || tap_both_) tapb_.alloc(taps_.empty() ? 0 : (size_t) T_ * taps_.size() * c_.n_embd * 4);
 }
 
 const float * Glimmer::tap_buffer() const { return tapb_.as<float>(); }
+const float * Glimmer::tap_buffer_rank(int rank) const { return (rank == 1 && ts_) ? ts_->peer->tapb_.as<float>() : tapb_.as<float>(); }
 
 void Glimmer::tap(int il, int nt) {
-    if (!tap_on_ || rank_ != 0 || tap_of_[il] < 0) return;
+    if (!tap_on_ || (rank_ != 0 && !tap_both_) || tap_of_[il] < 0) return;
     const size_t E = c_.n_embd, nj = taps_.size();
     if (graph_) {   // in a captured step every launch is a kernel
         k_gl_tap<<<dim3((unsigned) ((E + 255) / 256), (unsigned) nt), 256, 0, st_>>>(xres_[cur_].as<float>(), tapb_.as<float>(), (int) E, (int) nj, tap_of_[il]);
@@ -1896,9 +1946,10 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host, bo
         launch_mix<0, false, false, true>(nt, c.n_embd, t_.as<float>(), nullptr, nullptr, c.eps, xres_[cur_].as<float>(),
             V(0, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_);
     for (int il = 0; il < c.n_layer; ++il) layer(il, nt, p0, gemm, pf_f16);
-    if (tap_on_ && !taps_.empty() && rank_ == 0) {
+    if (tap_on_ && !taps_.empty() && (rank_ == 0 || tap_both_)) {
         tap_n_ = nt; tap_p0_ = p0;
-        if (on_tap) on_tap(tapb_.as<float>(), nt, p0);
+        if (on_tap_rank_) on_tap_rank_(rank_, tapb_.as<float>(), nt, p0);
+        else if (rank_ == 0 && on_tap) on_tap(tapb_.as<float>(), nt, p0);
     }
     return pass_head(nt, lm, host);
 }
@@ -2006,7 +2057,7 @@ void Glimmer::pass_multi(const MultiSeg * segs, int nseg, int nt) {
     launch_mix<0, false, false, true>(nt, c.n_embd, t_.as<float>(), nullptr, nullptr, c.eps, xres_[cur_].as<float>(),
         V(0, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_);
     for (int il = 0; il < c.n_layer; ++il) layer(il, nt, 0, false, false);
-    tap_n_ = (!tap_on_ || taps_.empty() || rank_ != 0) ? 0 : nt;
+    tap_n_ = (!tap_on_ || taps_.empty() || (rank_ != 0 && !tap_both_)) ? 0 : nt;
     tap_p0_ = -1;   // rows of several sequences: the caller knows which
     pass_head(nt, 2, nullptr);
 }

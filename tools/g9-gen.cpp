@@ -149,12 +149,28 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
             DFlash2Target tg;
             tg.embed = DFlash2Target::embed_from(f, f.at("token_embd.weight"));
             tg.lm_head = [&m](const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { m.lm_head_raw(h, hq8, rows, lg, ld, st); };
+            if (m.tsplit() && m.lm_split()) {
+                tg.peer.dev0 = m.home_device(); tg.peer.dev1 = m.peer_device(); tg.peer.st1 = m.peer_stream();
+                tg.peer.lm_split = true;
+                tg.peer.v_loc0 = m.v_loc_rank(0); tg.peer.v_loc1 = m.v_loc_rank(1); tg.peer.v_off1 = m.v_off_rank(1);
+                tg.peer.tap_max_rows = m.tap_max_rows();
+                tg.peer.ts_sum = [&m](int r, float * x, size_t n, hipStream_t s) { m.ts_sum_ext(r, x, n, s); };
+                tg.peer.ts_exec = [&m](const std::function<void()> & f0, const std::function<void()> & f1) { m.ts_exec(f0, f1); };
+                tg.peer.lm_head_local = [&m](int r, const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t s) {
+                    m.lm_head_local_rank(r, h, hq8, rows, lg, ld, s);
+                };
+                tg.peer.tap_buffer_rank = [&m](int r) { return m.tap_buffer_rank(r); };
+            }
             DFlash2Drafter::Opts op;
             op.n_max = std::max(1, std::min(dfl2::P, dfl_n_max));
             dft = std::make_unique<DFlash2Drafter>(dflash, m.n_vocab(), tg, m.stream(), op);
             if (!getenv("G9_DFL_GEMM") || atoi(getenv("G9_DFL_GEMM")) != 0) dft->set_gemm(m.gemm_ptr());
+            if (dft->tsplit()) m.set_tap_both(true);
             m.set_tap_layers(std::vector<int>(dft->taps(), dft->taps() + dfl2::NTAP));
-            m.on_tap = [&](const float * rows, int n, int pos0) { if (!defer_tap) dft->ingest(dctx, rows, n, pos0); };
+            if (dft->tsplit())
+                m.set_on_tap_rank([&](int rank, const float * rows, int n, int pos0) { if (!defer_tap) dft->ingest_rank(rank, dctx, rows, n, pos0); });
+            else
+                m.on_tap = [&](const float * rows, int n, int pos0) { if (!defer_tap) dft->ingest(dctx, rows, n, pos0); };
             fprintf(stderr, "g9-gen: DFlash-2 drafter %s, up to %d drafts a cycle\n", dflash.c_str(), op.n_max);
         }
         print_vram_use("g9-gen");
