@@ -271,7 +271,7 @@ __global__ void group(const int *ids, int count, int width, int up, int down, in
 // emit (e | nr << 16, r0) items up to upMax / dnMax with (0, 0) fillers (no host sync).
 __global__ void group_mmq(const int *ids, int count, int up, int down, int upMax, int dnMax, int *perm, int *src,
                           int2 *iu, int2 *idn, int *total) {
-    __shared__ int counts[128], offset[128], begin[128], upOff[128], dnOff[128];
+    __shared__ int counts[128], offset[128], begin[128], uTotalS, dTotalS;
     int e = threadIdx.x;
     counts[e] = 0;
     offset[e] = 0;
@@ -289,25 +289,21 @@ __global__ void group_mmq(const int *ids, int count, int up, int down, int upMax
     int p = (counts[e] + 7) & ~7;
     int end = start + p;
     begin[e] = start;
-    upOff[e] = u0;
-    dnOff[e] = d0;
     for (int i = start, k = u0; i < end; i += up, k++)
         iu[k] = make_int2(e | (min(up, end - i) << 16), i);
     for (int i = start, k = d0; i < end; i += down, k++)
         idn[k] = make_int2(e | (min(down, end - i) << 16), i);
     for (int i = start + counts[e]; i < end; i++)
         src[i] = 0;
-    int uTotal = u0 + (p + up - 1) / up;
-    int dTotal = d0 + (p + down - 1) / down;
     if (e == 127) {
         *total = end;
-        upOff[0] = uTotal;
-        dnOff[0] = dTotal;
+        uTotalS = u0 + (p + up - 1) / up;
+        dTotalS = d0 + (p + down - 1) / down;
     }
     __syncthreads();
-    for (int k = upOff[0] + e; k < upMax; k += 128)
+    for (int k = uTotalS + e; k < upMax; k += 128)
         iu[k] = make_int2(0, 0);
-    for (int k = dnOff[0] + e; k < dnMax; k += 128)
+    for (int k = dTotalS + e; k < dnMax; k += 128)
         idn[k] = make_int2(0, 0);
     for (int j = e; j < count; j += 128) {
         int h = ids[j], r = begin[h] + atomicAdd(offset + h, 1);
