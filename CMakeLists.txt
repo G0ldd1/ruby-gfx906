@@ -323,6 +323,11 @@ if (G9_GLIMMER_TESTS)
     add_executable(test_share tests/test_share.cpp)
     target_include_directories(test_share PRIVATE tools)
     set_target_properties(test_share PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    # CPU only, no model: Glimmer tensor-split lm_head (G9_GL_TS_LM) slice/skip rules and split argmax/top-k merge
+    add_executable(test_glimmer_ts_lm tests/test_glimmer_ts_lm.cpp)
+    target_include_directories(test_glimmer_ts_lm PRIVATE src/models/muse-glimmer src/models/nemochonk src/models/nemotron-cascade3 src/core src/kernels ${LCPP}/ggml/include)
+    target_link_libraries(test_glimmer_ts_lm PRIVATE hip::host)
+    set_target_properties(test_glimmer_ts_lm PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
 # CPU only, no model: greedy acceptance, the image cache and size check, the two-card wait message
 if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)
