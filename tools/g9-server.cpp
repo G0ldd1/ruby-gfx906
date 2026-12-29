@@ -421,7 +421,7 @@ public:
         mc_ = load_config(f_);
         if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: only qwen35 so far");
         if (n_slots < 1) n_slots = 1;
-        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_type == 1; o.kv_type = kv_type; o.n_slots = n_slots; o.dflash_path = dflash_path;
+        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_type == 1; o.kv_type = kv_type; o.kv_fold = fold_kv_enabled(kv_type); o.n_slots = n_slots; o.dflash_path = dflash_path;
         o.fit_draft_vocab = draft_vocab;
         o.replicas = replicas;
         o.fit_checkpoints = std::max(1, 4 / n_slots);
@@ -3636,8 +3636,10 @@ static int run(int argc, char ** argv) {
             else if (v == "q8_0") kv_type = 1;
             else if (v == "tq4") kv_type = 2;
             else if (v == "f16-q8_0") kv_type = 3;   // Muse Glimmer: only V in q8_0
+            else if (v == "fold") kv_type = 4;       // Qwen: optional Fold-KV v3.1 decode path
             else { fprintf(stderr, "g9-server: unknown --kv %s (expected f16, q8_0, tq4, or f16-q8_0 for Muse Glimmer)\n", v.c_str()); return 1; }
         }
+        else if (a == "--fold-kv") kv_type = 4;
         else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
         else if (a == "--batch-max") { bmax = std::max(1, std::stoi(next())); bmax_given = true; }
         else if (a == "--mmproj") {
@@ -3710,7 +3712,7 @@ static int run(int argc, char ** argv) {
             kv_type = 0;
             if (chat_resume_mb > 0) { fprintf(stderr, "g9-server: %s: --chat-resume is not used\n", nm); chat_resume_mb = 0; }
         }
-        if (arch == Arch::QWEN35) kv_type = qwen_kv_type(kv_type);
+        if (arch == Arch::QWEN35 && kv_type != 4) kv_type = qwen_kv_type(kv_type);
         if (!adapter_specs.empty()) {
             if (arch != Arch::QWEN35) throw std::runtime_error("lora: Qwen models only");
             fit_extra = adapter_stack_budget(ff, adapter_specs);
@@ -3735,6 +3737,7 @@ static int run(int argc, char ** argv) {
             if (not_for.empty() && !adapter_specs.empty()) not_for = "--lora";
             // The plug-in ABI can only request f16 or q8_0.
             if (not_for.empty() && kv_type == 2) not_for = "--kv tq4";
+            if (not_for.empty() && fold_kv_enabled(kv_type)) not_for = "--kv fold";
             g9plug::Want w;
             w.path = argv[1]; w.file = &ff; w.n_ctx = n_ctx; w.ctx_given = ctx_given; w.slots = n_slots; w.drafts = mtp_d < 0 ? -1 : mtp_d;
             w.mtp_file = mtp_file; w.kv_q8 = (kv_type == 1); w.hip_in_use = rag.any();
@@ -3896,7 +3899,7 @@ static int run(int argc, char ** argv) {
         glim_date = getenv("G9_GL_DATE") ? getenv("G9_GL_DATE") : b;
     }
     const std::string arch_label = cascade ? "nemotron_h_moe" : arch == Arch::NEMOCHONK ? "nemochonk" : arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35";
-    g9diag::Diag diag({argv[1], alias, arch_label, glim ? glimmer_kv_name(glimmer_kv_env(kv_type)) : kv_type == 2 ? "tq4" : kv_type == 1 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
+    g9diag::Diag diag({argv[1], alias, arch_label, glim ? glimmer_kv_name(glimmer_kv_env(kv_type)) : fold_kv_enabled(kv_type) ? "fold" : kv_type == 2 ? "tq4" : kv_type == 1 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });
 

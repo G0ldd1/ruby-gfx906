@@ -30,6 +30,10 @@ CacheCharge cache_charge(int n_blocks, int kv_elements_per_block, int indexer_el
 // As in the native loader, a nonzero format takes precedence over G9_KV.
 int qwen_kv_type(int kv_type);
 
+// Optional MonoidFoldCache (Fold-KV v3.1) decode attention kernel flag (off by default).
+// Enabled by kv_type == 4 (--kv fold), G9_KV=fold, or G9_FOLD_KV=1.
+bool fold_kv_enabled(int kv_type = 0);
+
 // ckpt_per_slot: recurrent-state checkpoints a slot keeps in VRAM (g9-server); mtp_path: a separate MTP GGUF (--mtp-file)
 // kv_type: 0 = f16, 1 = q8_0, 2 = tq4 (bool kv_q8 converts implicitly to 0/1)
 FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv_type, int ckpt_per_slot, const std::string & mtp_path = "",

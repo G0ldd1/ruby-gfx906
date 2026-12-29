@@ -187,7 +187,7 @@ static __host__ __device__ __forceinline__ double fold_certified_fp_l2_d(
     return eps_v + v_delta * (b1 < b2 ? b1 : b2);
 }
 
-// Rotate pair (x0, x1) by angle ang = pos * theta_m.
+// Rotate pair (x0, x1) by angle ang = pos * theta_m (FP64 trig, used in chunk packing).
 static __host__ __device__ __forceinline__ void fold_rope_pair(
     float x0, float x1, double ang, float & out0, float & out1
 ) {
@@ -195,6 +195,16 @@ static __host__ __device__ __forceinline__ void fold_rope_pair(
     const double s = sin(ang);
     out0 = (float) (c * (double) x0 - s * (double) x1);
     out1 = (float) (s * (double) x0 + c * (double) x1);
+}
+
+// Fast FP32 hardware trig RoPE rotation for decode (angle reduced in FP64 before sincosf).
+static __device__ __forceinline__ void fold_rope_pair_fast(
+    float x0, float x1, double ang, float & out0, float & out1
+) {
+    float s, c;
+    sincosf((float) ang, &s, &c);
+    out0 = c * x0 - s * x1;
+    out1 = s * x0 + c * x1;
 }
 
 } // namespace g9

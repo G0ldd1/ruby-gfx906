@@ -41,7 +41,16 @@ int FitPlan::max_ctx(int n_slots) const {
     return (int) std::min<size_t>(((free - base) / per) / 1024 * 1024, 1 << 22);
 }
 
+bool fold_kv_enabled(int kv_type) {
+    if (kv_type == 4) return true;
+    const char * f = getenv("G9_FOLD_KV");
+    if (f && *f && atoi(f) != 0) return true;
+    const char * e = getenv("G9_KV");
+    return e && !strcmp(e, "fold");
+}
+
 int qwen_kv_type(int kv_type) {
+    if (kv_type == 4) return 0;   // Fold-KV keeps base FP16 prefill/hot buffers
     if (kv_type) return kv_type;
     const char * e = getenv("G9_KV");
     if (e && !strcmp(e, "tq4")) return 2;

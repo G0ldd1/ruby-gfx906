@@ -38,6 +38,7 @@ int main(int argc, char ** argv) {
             if (!strcmp(v, "q8_0")) kv_type = 1;
             else if (!strcmp(v, "f16-q8_0")) kv_type = 3;   // Muse Glimmer
             else if (!strcmp(v, "tq4")) kv_type = 2;
+            else if (!strcmp(v, "fold")) kv_type = 4;
             else if (!strcmp(v, "f16")) kv_type = 0;
             else { fprintf(stderr, "g9-kld: unknown --kv %s\n", v); return 1; }
         }
@@ -82,7 +83,7 @@ int main(int argc, char ** argv) {
         GlimmerOptions o; o.n_ctx = (int) n_ctx; o.prefill_chunk = std::min((int) n_ctx, 1024); o.kv = glimmer_kv_of(kv_type);
         gm.reset(new Glimmer(f, mc.glim, o));
     } else if (mc.arch == Arch::QWEN35) {
-        QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0; o.kv_q8 = kv_type == 1; o.kv_type = kv_type;
+        QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0; o.kv_q8 = kv_type == 1; o.kv_type = kv_type; o.kv_fold = fold_kv_enabled(kv_type);
         qm.reset(new Qwen35(f, mc.qwen, o));
     } else if (Cascade::matches(mc)) {
         if (pf) { lead = true; pf = false; }

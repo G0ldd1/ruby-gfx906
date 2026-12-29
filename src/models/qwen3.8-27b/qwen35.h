@@ -27,6 +27,7 @@ namespace g9 {
 namespace clef { struct Record; }
 class DFlash2;
 struct DflState;
+class FoldKvCache;
 
 struct QwenOptions {
     int fit_draft_vocab = 0;  // zero includes adaptive vocabularies
@@ -36,7 +37,8 @@ struct QwenOptions {
     std::string mtp_path;   // a GGUF holding blk.<n_layer> (nextn), for files without one
     std::string dflash_path;   // Qwen4 on one card or the row split: a DFlash2 drafter GGUF (dflash2.h)
     bool kv_q8 = false;     // q8_0 KV cache (272-byte rows; G9_KV=q8_0 also turns it on)
-    int kv_type = 0;        // 0: f16, 1: q8_0, 2: tq4 (136-byte rotated 4-bit rows; G9_KV=tq4 also turns it on)
+    int kv_type = 0;        // 0: f16, 1: q8_0, 2: tq4, 4: fold (G9_KV=tq4|fold or G9_FOLD_KV=1)
+    bool kv_fold = false;   // MonoidFoldCache (Fold-KV v3.1) optional decode attention kernel (off by default)
     bool kv_host = false;   // qwen4exp: K / V in pinned host RAM, a VRAM cache of the selected blocks (G9_KV_HOST=1 also)
     int prefill_chunk = 1024;  // batched GEMM prefill: tokens a chunk, halved until it fits in memory (0: off; G9_PCHUNK sets it exactly)
     int n_slots = 1;        // independent sequences, each with its own KV cache, GDN / conv state and MTP h (use_slot)
@@ -380,6 +382,8 @@ private:
     bool attn_old_ = false;                // G9_ATTN_OLD=1: the one-block-a-head kernel
     bool kvq8_ = false;                    // q8_0 KV rows (QwenOptions::kv_q8)
     int kv_type_ = 0;                      // 0: f16, 1: q8_0, 2: tq4
+    bool kv_fold_ = false;                 // optional Fold-KV v3.1 decode path (G9_FOLD_KV=1 / --kv fold)
+    std::vector<std::unique_ptr<FoldKvCache>> fold_kv_;
     int64_t kv_rb_ = 0;                    // bytes a (position, kv head) KV row
     DevBuf gpf_;   // GDN prefill scratch
     DevBuf hbuf_, gsv_, qkvs_, cl_, mtpe_, cat_, mtph_, mtplog_, hpend_, hcat_;   // forward_n / commit / MTP

@@ -34,6 +34,7 @@ struct FoldKvConfig {
     int   radar_mode        = FOLD_RADAR_HYBRID;
     float hybrid_sketch_w   = 0.5f;
     int   max_chunks        = 1024;
+    bool  post_rope_keys    = false; // true when hot/cold keys are already RoPE-rotated (e.g. g9core KV cache)
 };
 
 // Contiguous SoA dyadic tree slabs on device (permanent nodes [0, max_perm) + ephemeral spine).
@@ -147,5 +148,36 @@ hipError_t fold_kv_decode(
     FoldCertDeviceOut    cert_out,
     hipStream_t          stream
 );
+
+// Stateful per-attention-layer Fold-KV v3.1 runtime for g9core integration (optional flag G9_FOLD_KV=1 / --kv fold).
+// Operates on post-RoPE FP16 KV slabs [n_kv, n_head_kv, head_dim] produced by g9core's k_attn_prep.
+class FoldKvCache {
+public:
+    FoldKvCache();
+    ~FoldKvCache();
+    FoldKvCache(const FoldKvCache &) = delete;
+    FoldKvCache & operator=(const FoldKvCache &) = delete;
+
+    // Initialize device slabs for one attention layer (n_head, n_head_kv, head_dim, max_ctx).
+    bool init(int n_head, int n_head_kv, int head_dim, int max_ctx);
+    void reset();
+
+    // Run Fold-KV decode for a single token (n_kv keys in K/V). Returns false if n_kv is still within
+    // the hot-window threshold (caller falls back to dense FP16 FlashDecode); returns true when handled.
+    bool decode_attn(
+        const float  * d_q,        // [n_head, head_dim]
+        const __half * d_K,        // [n_kv, n_head_kv, head_dim] (post-RoPE FP16)
+        const __half * d_V,        // [n_kv, n_head_kv, head_dim] (FP16)
+        const float  * d_gate,     // [n_head, head_dim] (nullable; applies sigmoid gate if non-null)
+        float        * d_out,      // [n_head, head_dim]
+        int            n_kv,
+        float          attn_scale,
+        hipStream_t    stream
+    );
+
+private:
+    struct Impl;
+    Impl * impl_ = nullptr;
+};
 
 } // namespace g9

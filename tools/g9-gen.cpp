@@ -523,8 +523,10 @@ static int run(int argc, char ** argv) {
             else if (v == "q8_0") kv_type = 1;
             else if (v == "tq4") kv_type = 2;
             else if (v == "f16-q8_0") kv_type = 3;   // Muse Glimmer: only V in q8_0
-            else { fprintf(stderr, "g9-gen: unknown --kv %s (expected f16, q8_0, tq4, or f16-q8_0 for Muse Glimmer)\n", v.c_str()); return 1; }
-        }            // KV cache type: f16 (default), q8_0, or tq4
+            else if (v == "fold") kv_type = 4;       // Qwen: optional Fold-KV v3.1 decode path
+            else { fprintf(stderr, "g9-gen: unknown --kv %s (expected f16, q8_0, tq4, fold, or f16-q8_0 for Muse Glimmer)\n", v.c_str()); return 1; }
+        }
+        else if (a == "--fold-kv") kv_type = 4;
         else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF; "none": no auto-pickup (mtp_head.h)            // forward_n / commit vs decode(), logits bit for bit
         else if (a == "--dflash") dflash = next();   // Qwen4, greedy: drafts from a DFlash2 GGUF (Muse Glimmer: as --dflash-file)
         else if (a == "--dflash-file") dflash = next();   // Muse Glimmer, greedy: DFlash-2 drafts (dflash-Muse-Glimmer-1.5-*.gguf)
@@ -927,7 +929,7 @@ static int run(int argc, char ** argv) {
         if (!sl || !*sl)   // a slice is smaller than the whole model fit_qwen sizes
             fit_qwen_ctx(f, mc.qwen, mtp_d > 0, kv_type, 0, mtp_file, n_ctx, true, batch > 0 ? batch : 1, argv[1]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
-    QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_type == 1; o.kv_type = kv_type;
+    QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_type == 1; o.kv_type = kv_type; o.kv_fold = fold_kv_enabled(kv_type);
     o.fit_draft_vocab = ms.vocab;
     if (batch > 0) o.n_slots = batch;
     o.dflash_path = dflash;

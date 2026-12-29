@@ -7,6 +7,7 @@
 #include "../clef/clef.h"
 #include "gemm.h"
 #include "kv_tq4.cuh"
+#include "fold_kv.h"
 #include "../qwen4-35b-a3b/dflash2.h"
 #include <cstdio>
 #include <cstdlib>
@@ -3439,6 +3440,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     }
     const int hd = c.head_dim;
     kv_type_ = qwen_kv_type(o.kv_type ? o.kv_type : (int) o.kv_q8);
+    kv_fold_ = (o.kv_fold || fold_kv_enabled(o.kv_type)) && kv_type_ == KV_F16 && !o.reader;
     kvq8_ = kv_type_ == KV_Q8;
     if (kv_type_ != KV_F16 && (c.head_dim != 256 || c.n_head / c.n_head_kv > 8))
         throw std::runtime_error("qwen35: q8_0/tq4 KV needs head_dim 256, gqa <= 8");
@@ -3447,6 +3449,10 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     if (o.reader && (!o.share || split_ || comm_)) throw std::runtime_error("qwen35: a reader shares another instance's weights on one card");
     const size_t kvr = o.reader ? 1 : qsa_kv_rows(c, o);   // a reader works on lent slots
     kv_k_.resize(nl); kv_v_.resize(nl); ssm_.resize(nl); conv_.resize(nl);
+    if (kv_fold_) {
+        fold_kv_.resize(nl);
+        fprintf(stderr, "qwen35: Fold-KV v3.1 decode path enabled (opt-in, max_ctx=%d, hd=%d, gqa=%d)\n", o.n_ctx, hd, c.n_head / c.n_head_kv);
+    }
     if (drafter) {   // only blk.<n_layer> (the nextn block); embedding and LM head come from the trunk
         if (!mf_) { // FAST may already have mapped and verified this exact file
             mf_ = std::make_unique<GGUFFile>();
@@ -3468,6 +3474,10 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             if (il >= c.n_layer && (!o.load_mtp || drafter)) continue;   // drafter: its KV is allocated with mw_
             kv_k_[il].alloc(kvr * c.n_head_kv * kv_rb_);
             kv_v_[il].alloc(kvr * c.n_head_kv * kv_rb_);
+            if (kv_fold_ && il < c.n_layer) {
+                fold_kv_[il] = std::make_unique<FoldKvCache>();
+                if (!fold_kv_[il]->init(c.n_head, c.n_head_kv, hd, o.n_ctx)) fold_kv_[il].reset();
+            }
         } else {
             ssm_[il].alloc((size_t) c.ssm_v_heads * c.ssm_state * c.ssm_state * 4);
             conv_[il].alloc((size_t) c.conv_dim() * (c.ssm_conv - 1) * 4 * 2);   // ping-pong halves (k_gdn_head; the old path uses half 0)
@@ -3832,6 +3842,7 @@ void Qwen35::reset() {
     ptok_.assign(std::max(0, c_.ple_ngram - 1), -1);
     n_past_ = 0; pos_off_ = 0;
     if (dst_) dst_->clear();
+    for (auto & fk : fold_kv_) if (fk) fk->reset();
     kvh_reset();
     G9_CK(hipStreamSynchronize(st_));
 }
@@ -4219,6 +4230,13 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         return;
     }
     if (c.qwen4 && q4_attn_cols(il, nt, pbase, r8)) { out_attn(il, nt); return; }
+    if (kv_fold_ && nt == 1 && !gpos_dev_ && il < (int) fold_kv_.size() && fold_kv_[il]) {
+        if (fold_kv_[il]->decode_attn(q_.as<float>(), kv_k_[il].as<__half>(), kv_v_[il].as<__half>(),
+                                      gate_.as<float>(), ao_.as<float>(), pbase + 1, c.attn_scale, st_)) {
+            out_attn(il, 1);
+            return;
+        }
+    }
     for (int tk = 0; tk < nt; ++tk) {   // token tk sees keys 0 .. pbase + tk (its own launch: decode()'s chunking)
     const int n_kv = pbase + tk + 1;
     const size_t qo = (size_t) tk * c.n_head * hd;
