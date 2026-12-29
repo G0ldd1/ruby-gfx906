@@ -38,7 +38,7 @@ By iskyun ([#125](https://github.com/G0ldd1/ruby-gfx906/pull/125)). The settings
 Both by urani-dev, for Qwen4. The replies stay the same.
 
 - `G9_RS_FFN6=1`: a row split's expert kernel that needs fewer registers ([#122](https://github.com/G0ldd1/ruby-gfx906/pull/122)).
-- `G9_WARM=10000`: a layer split keeps both cards' memory busy while they wait. It adds power and heat ([#123](https://github.com/G0ldd1/ruby-gfx906/pull/123)).
+- `G9_WARM=10000`, or `2500` without MTP: a layer split keeps both cards' memory busy while they wait. It adds power and heat ([#123](https://github.com/G0ldd1/ruby-gfx906/pull/123)).
 
 ### Building
 
