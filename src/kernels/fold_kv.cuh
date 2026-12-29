@@ -134,6 +134,16 @@ static __device__ __forceinline__ float fold_min64(float v) {
     return v;
 }
 
+static __device__ __forceinline__ int32_t fold_min64_i32(int32_t v) {
+    v = min(v, __shfl_xor(v, 32, 64));
+    v = min(v, __shfl_xor(v, 16, 64));
+    v = min(v, __shfl_xor(v, 8, 64));
+    v = min(v, __shfl_xor(v, 4, 64));
+    v = min(v, __shfl_xor(v, 2, 64));
+    v = min(v, __shfl_xor(v, 1, 64));
+    return v;
+}
+
 static __device__ __forceinline__ double fold_sum64_d(double v) {
     v += __shfl_xor(v, 32, 64);
     v += __shfl_xor(v, 16, 64);
