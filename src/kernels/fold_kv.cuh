@@ -21,6 +21,13 @@ static constexpr int FOLD_V_GROUP_SIZE = 32;   // KIVI per-token V quantization 
 static constexpr int FOLD_MAX_D        = 256;  // max supported head_dim
 static constexpr int FOLD_MAX_G        = 8;    // max GQA query heads per KV head in split-K decode
 static constexpr int FOLD_MAX_K        = 32;   // max adaptive unfolded cold pages per KV head
+static constexpr int FOLD_HOT_SINK_CAP = 4;    // sink tokens [0..S-1]
+static constexpr int FOLD_HOT_RING_LEN = 1024; // power-of-2 hot ring length (>> W*64 + 64)
+static constexpr int FOLD_HOT_RING_CAP = FOLD_HOT_SINK_CAP + FOLD_HOT_RING_LEN; // 1028 rows
+
+static __host__ __device__ __forceinline__ int fold_hot_slot(int pos, int S) {
+    return (pos < S) ? pos : (S + ((pos - S) & (FOLD_HOT_RING_LEN - 1)));
+}
 
 // 10 x 3-bit codes per uint32_t word (bits [3*k .. 3*k+2], k=0..9).
 static __host__ __device__ __forceinline__ int fold_kivi3_words(int d) {

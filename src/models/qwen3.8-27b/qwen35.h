@@ -382,8 +382,9 @@ private:
     bool attn_old_ = false;                // G9_ATTN_OLD=1: the one-block-a-head kernel
     bool kvq8_ = false;                    // q8_0 KV rows (QwenOptions::kv_q8)
     int kv_type_ = 0;                      // 0: f16, 1: q8_0, 2: tq4
-    bool kv_fold_ = false;                 // optional Fold-KV v3.1 decode path (G9_FOLD_KV=1 / --kv fold)
+    bool kv_fold_ = false;                 // optional Fold-KV v4 decode path (G9_FOLD_KV=1 / --kv fold)
     std::vector<std::unique_ptr<FoldKvCache>> fold_kv_;
+    DevBuf fold_pf_k_[2], fold_pf_v_[2];   // shared 1-layer FP16 prefill scratch for Fold-KV (per GPU on split_)
     int64_t kv_rb_ = 0;                    // bytes a (position, kv head) KV row
     DevBuf gpf_;   // GDN prefill scratch
     DevBuf hbuf_, gsv_, qkvs_, cl_, mtpe_, cat_, mtph_, mtplog_, hpend_, hcat_;   // forward_n / commit / MTP

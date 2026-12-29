@@ -3440,7 +3440,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     }
     const int hd = c.head_dim;
     kv_type_ = qwen_kv_type(o.kv_type ? o.kv_type : (int) o.kv_q8);
-    kv_fold_ = (o.kv_fold || fold_kv_enabled(o.kv_type)) && kv_type_ == KV_F16 && !o.reader;
+    kv_fold_ = (o.kv_fold || fold_kv_enabled(o.kv_type)) && kv_type_ == KV_F16 && !o.reader && !c.qwen4;
     kvq8_ = kv_type_ == KV_Q8;
     if (kv_type_ != KV_F16 && (c.head_dim != 256 || c.n_head / c.n_head_kv > 8))
         throw std::runtime_error("qwen35: q8_0/tq4 KV needs head_dim 256, gqa <= 8");
@@ -3451,8 +3451,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     kv_k_.resize(nl); kv_v_.resize(nl); ssm_.resize(nl); conv_.resize(nl);
     if (kv_fold_) {
         fold_kv_.resize(nl);
-        fprintf(stderr, "qwen35: Fold-KV v4 decode path enabled (opt-in, max_ctx=%d, hd=%d, gqa=%d, rope_dims=%d)\n",
-                o.n_ctx, hd, c.n_head / c.n_head_kv, c.rope_dims);
+        fprintf(stderr, "qwen35: Fold-KV v4.1 ring-hot enabled (opt-in, max_ctx=%d, hot_ring=%d, hd=%d, gqa=%d, rope_dims=%d)\n",
+                o.n_ctx, FOLD_HOT_RING_CAP, hd, c.n_head / c.n_head_kv, c.rope_dims);
     }
     if (drafter) {   // only blk.<n_layer> (the nextn block); embedding and LM head come from the trunk
         if (!mf_) { // FAST may already have mapped and verified this exact file
@@ -3473,11 +3473,27 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         DevScope ds(owner(il));
         if (!c.is_recr(il)) {
             if (il >= c.n_layer && (!o.load_mtp || drafter)) continue;   // drafter: its KV is allocated with mw_
-            kv_k_[il].alloc(kvr * c.n_head_kv * kv_rb_);
-            kv_v_[il].alloc(kvr * c.n_head_kv * kv_rb_);
+            // Fold-KV allocates compact hot ring + shared prefill scratch; dense allocates full kvr
+            // (see branch below)
             if (kv_fold_ && il < c.n_layer) {
+                const int fdev = split_ ? owner(il) : 0;
+                if (!fold_pf_k_[fdev].p) {
+                    fold_pf_k_[fdev].alloc(kvr * c.n_head_kv * kv_rb_);
+                    fold_pf_v_[fdev].alloc(kvr * c.n_head_kv * kv_rb_);
+                }
                 fold_kv_[il] = std::make_unique<FoldKvCache>();
-                if (!fold_kv_[il]->init(c.n_head, c.n_head_kv, hd, o.n_ctx, c.rope_dims, c.rope_base)) fold_kv_[il].reset();
+                if (fold_kv_[il]->init(c.n_head, c.n_head_kv, hd, o.n_ctx, c.rope_dims, c.rope_base)) {
+                    const size_t hrows = std::min<size_t>(kvr, (size_t) FOLD_HOT_RING_CAP);
+                    kv_k_[il].alloc(hrows * c.n_head_kv * kv_rb_);
+                    kv_v_[il].alloc(hrows * c.n_head_kv * kv_rb_);
+                } else {
+                    fold_kv_[il].reset();
+                    kv_k_[il].alloc((size_t) kvr * c.n_head_kv * kv_rb_);
+                    kv_v_[il].alloc((size_t) kvr * c.n_head_kv * kv_rb_);
+                }
+            } else {
+                kv_k_[il].alloc((size_t) kvr * c.n_head_kv * kv_rb_);
+                kv_v_[il].alloc((size_t) kvr * c.n_head_kv * kv_rb_);
             }
         } else {
             ssm_[il].alloc((size_t) c.ssm_v_heads * c.ssm_state * c.ssm_state * 4);
@@ -4159,8 +4175,15 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     }
     if (pbase + nt > o_.n_ctx) throw std::runtime_error("qwen35: context full");
     if (c.qwen4 && !r8 && q4_attn(il, pos4, nt, pbase, false)) return;   // QSA past the dense-exact range (qwen4_qsa.inc)
-    uint8_t * kc = (uint8_t *) kv_k_[il].p + (gpos_dev_ ? 0 : (size_t) pbase * c.n_head_kv * kv_rb_);
-    uint8_t * vc = (uint8_t *) kv_v_[il].p + (gpos_dev_ ? 0 : (size_t) pbase * c.n_head_kv * kv_rb_);
+    const bool use_fold = kv_fold_ && !gpos_dev_ && il < (int) fold_kv_.size() && fold_kv_[il];
+    const int fold_dev = split_ ? owner(il) : 0;
+    const bool fold_prefill = use_fold && nt > 1;
+    uint8_t * kc = fold_prefill ? ((uint8_t *) fold_pf_k_[fold_dev].p + (size_t) pbase * c.n_head_kv * kv_rb_)
+                 : use_fold     ? ((uint8_t *) kv_k_[il].p + (size_t) fold_hot_slot(pbase, FOLD_HOT_SINK_CAP) * c.n_head_kv * kv_rb_)
+                                : ((uint8_t *) kv_k_[il].p + (gpos_dev_ ? 0 : (size_t) pbase * c.n_head_kv * kv_rb_));
+    uint8_t * vc = fold_prefill ? ((uint8_t *) fold_pf_v_[fold_dev].p + (size_t) pbase * c.n_head_kv * kv_rb_)
+                 : use_fold     ? ((uint8_t *) kv_v_[il].p + (size_t) fold_hot_slot(pbase, FOLD_HOT_SINK_CAP) * c.n_head_kv * kv_rb_)
+                                : ((uint8_t *) kv_v_[il].p + (gpos_dev_ ? 0 : (size_t) pbase * c.n_head_kv * kv_rb_));
     RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
     if (r8 && idx_on_) {
         const Q4R8Index ix{kidx_.as<float>(), ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")),
@@ -4183,10 +4206,18 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
             c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kv_type_, img_pos_);
     }
     if (mtp_fill_) return;
-    if (kv_fold_ && nt > 1 && !gpos_dev_ && il < (int) fold_kv_.size() && fold_kv_[il]) fold_kv_[il]->ingest(kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), pbase + nt, st_);
+    if (fold_prefill) {
+        __half * pfk = fold_pf_k_[fold_dev].as<__half>();
+        __half * pfv = fold_pf_v_[fold_dev].as<__half>();
+        if (pbase > 0) fold_kv_[il]->materialize_prefill(pfk, pfv, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), pbase, st_);
+        fold_kv_[il]->ingest_prefill(pfk, pfv, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), pbase, nt, st_);
+    }
     auto chf = [](int n) { return 32 * (((n + 31) / 32 + attn_nch() - 1) / attn_nch()); };   // decode()'s chunk size for n keys
     const bool a2 = attn2_on() && c.n_head / c.n_head_kv == 6;   // k_attn_split2 (decode, multi-query, prefill groups)
-    const uint8_t * Kp = (const uint8_t *) kv_k_[il].p, * Vp = (const uint8_t *) kv_v_[il].p;
+    void * Kp_raw = fold_prefill ? fold_pf_k_[fold_dev].p : kv_k_[il].p;
+    void * Vp_raw = fold_prefill ? fold_pf_v_[fold_dev].p : kv_v_[il].p;
+    const uint8_t * Kp = (const uint8_t *) Kp_raw, * Vp = (const uint8_t *) Vp_raw;
+    const __half * Khp = (const __half *) Kp_raw, * Vhp = (const __half *) Vp_raw;
     static const bool pertok = getenv("G9_ATTN_PERTOK") != nullptr;
     constexpr int AQN = 5;   // query tokens a launch of the kernels below (their local memory: 8 do not fit)
     static const bool aq8 = getenv("G9_ATTNQ_Q8") != nullptr;   // q8_0 multi-query: compute-bound, +3 % at 32K, -4 % at 258K: opt-in
@@ -4196,7 +4227,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
 #define G9_AQ(NQ) if (a2) { if (kvq8_) k_attn_split2<6, true, 1, NQ><<<gr, 256, 0, st_>>>(q_.as<float>(), Kp, Vp, attn_part_.as<float>(), n0, c.n_head_kv, CH, c.attn_scale, c.n_head); \
                           else k_attn_split2<6, false, 1, NQ><<<gr, 256, 0, st_>>>(q_.as<float>(), Kp, Vp, attn_part_.as<float>(), n0, c.n_head_kv, CH, c.attn_scale, c.n_head); } \
                   else if (kvq8_) k_attn_splitq_q8<6, NQ><<<gr, 256, 0, st_>>>(q_.as<float>(), (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), n0, c.n_head_kv, CH, c.attn_scale, c.n_head); \
-                  else k_attn_splitq<6, NQ><<<gr, 256, 0, st_>>>(q_.as<float>(), kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), n0, c.n_head_kv, CH, c.attn_scale, c.n_head)
+                  else k_attn_splitq<6, NQ><<<gr, 256, 0, st_>>>(q_.as<float>(), Khp, Vhp, attn_part_.as<float>(), n0, c.n_head_kv, CH, c.attn_scale, c.n_head)
         switch (nt) { case 2: G9_AQ(2); break; case 3: G9_AQ(3); break; case 4: G9_AQ(4); break; default: G9_AQ(5); break; }
 #undef G9_AQ
         attn_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), nch, nt * c.n_head);
@@ -4206,7 +4237,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     static const bool apf_old = getenv("G9_ATTN_PF_OLD") != nullptr;
     static const bool apf_q8 = getenv("G9_ATTN_PF_Q8") && !strcmp(getenv("G9_ATTN_PF_Q8"), "1");
     if (nt > NMAX && gemm_ && (kv_type_ == KV_F16 || (apf_q8 && pbase + nt <= 4096)) && !attn_old_ && !apf_old) {   // prefill chunk: attention as GEMMs
-        gemm_->attn(q_.as<float>(), kv_k_[il].p, kv_v_[il].p, kv_type_ == KV_TQ4 ? nullptr : gate_.as<float>(), ao_.as<float>(), nt, pbase, c.n_head, c.n_head_kv, hd,
+        gemm_->attn(q_.as<float>(), Kp_raw, Vp_raw, kv_type_ == KV_TQ4 ? nullptr : gate_.as<float>(), ao_.as<float>(), nt, pbase, c.n_head, c.n_head_kv, hd,
                     c.attn_scale, kv_type_);
         if (kv_type_ == KV_TQ4) k_tq4_inv_gate<<<nt * c.n_head, 256, 0, st_>>>(ao_.as<float>(), gate_.as<float>(), nt * c.n_head);
         out_attn(il, nt);
@@ -4222,7 +4253,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
 #define G9_AP(NQ) if (a2) { if (kvq8_) k_attn_split2<6, true, 1, NQ><<<gr, 256, 0, st_>>>(qp, Kp, Vp, attn_part_.as<float>(), n0, c.n_head_kv, CH, c.attn_scale, c.n_head); \
                           else k_attn_split2<6, false, 1, NQ><<<gr, 256, 0, st_>>>(qp, Kp, Vp, attn_part_.as<float>(), n0, c.n_head_kv, CH, c.attn_scale, c.n_head); } \
                   else if (kvq8_) k_attn_splitq_q8<6, NQ><<<gr, 256, 0, st_>>>(qp, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), n0, c.n_head_kv, CH, c.attn_scale, c.n_head); \
-                  else k_attn_splitq<6, NQ><<<gr, 256, 0, st_>>>(qp, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), n0, c.n_head_kv, CH, c.attn_scale, c.n_head)
+                  else k_attn_splitq<6, NQ><<<gr, 256, 0, st_>>>(qp, Khp, Vhp, attn_part_.as<float>(), n0, c.n_head_kv, CH, c.attn_scale, c.n_head)
             switch (nq) { case 1: G9_AP(1); break; case 2: G9_AP(2); break; case 3: G9_AP(3); break; case 4: G9_AP(4); break; default: G9_AP(5); break; }
 #undef G9_AP
             const size_t qo = (size_t) g0 * c.n_head * hd;
@@ -4232,9 +4263,10 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         return;
     }
     if (c.qwen4 && q4_attn_cols(il, nt, pbase, r8)) { out_attn(il, nt); return; }
-    if (kv_fold_ && nt == 1 && !gpos_dev_ && il < (int) fold_kv_.size() && fold_kv_[il]) {
+    if (use_fold && nt == 1) {
         if (fold_kv_[il]->decode_attn(q_.as<float>(), kv_k_[il].as<__half>(), kv_v_[il].as<__half>(),
-                                      gate_.as<float>(), ao_.as<float>(), pbase + 1, c.attn_scale, st_)) {
+                                      gate_.as<float>(), ao_.as<float>(), pbase + 1, c.attn_scale, st_,
+                                      /*is_ring=*/true)) {
             out_attn(il, 1);
             return;
         }
@@ -4243,7 +4275,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     const int n_kv = pbase + tk + 1;
     const size_t qo = (size_t) tk * c.n_head * hd;
     if (attn_old_) {
-        k_attn_decode<<<c.n_head, hd, 0, st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), gate_.as<float>() + qo,
+        k_attn_decode<<<c.n_head, hd, 0, st_>>>(q_.as<float>() + qo, Khp, Vhp, gate_.as<float>() + qo,
             ao_.as<float>() + qo, scores_.as<float>(), n_kv, c.n_head_kv, hd, c.n_head / c.n_head_kv, c.attn_scale, o_.n_ctx);
     } else {   // chunks of a multiple of 32 keys, at most 256 of them
         const int CH = gpos_dev_ ? 32 : 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch());
@@ -4253,7 +4285,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         const int cap = c.n_head_kv == 2 && c.n_head == 16 ? (nch == 8 ? 8 : nch == 3 ? 4 : 0) : 0;
 #define G9_AS(G) if (kv_type_ == KV_TQ4) k_attn_split_tq4<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head, gpos_dev_); \
                  else if (kvq8_) k_attn_split_q8<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head); \
-                 else k_attn_split<G><<<gr, 256, r19_lds(cap, 256, 9312), st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head)
+                 else k_attn_split<G><<<gr, 256, r19_lds(cap, 256, 9312), st_>>>(q_.as<float>() + qo, Khp, Vhp, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head)
         static const bool a2_q4 = getenv("G9_ATTN2_Q4") && atoi(getenv("G9_ATTN2_Q4")) != 0;
         if (a2 && kv_type_ != KV_TQ4) {
             if (kvq8_) k_attn_split2<6, true, 1, 1><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head);
@@ -5205,7 +5237,7 @@ std::vector<StateRegion> Qwen35::seq_regions(int n) {
     auto sv = [&](size_t il) -> hipStream_t { return split_ && (int) il < split_ ? far_st() : nullptr; };
     const size_t kb = (size_t) n * c_.n_head_kv * kv_rb_;
     for (size_t il = 0; il < kv_k_.size(); ++il)
-        if (kv_k_[il].p) { r.push_back({kv_k_[il].p, kb, sv(il)}); r.push_back({kv_v_[il].p, kb, sv(il)}); }
+        if (kv_k_[il].p) { r.push_back({kv_k_[il].p, std::min(kb, kv_k_[il].n), sv(il)}); r.push_back({kv_v_[il].p, std::min(kb, kv_v_[il].n), sv(il)}); }
     if (idx_on_) {
         const size_t DI = c_.idx_dim, P = c_.idx_pool;
         for (size_t il = 0; il < ik_.size(); ++il) if (ik_[il].p) r.push_back({ik_[il].p, (size_t) n * DI * 2, sv(il)});
