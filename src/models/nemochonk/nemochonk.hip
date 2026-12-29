@@ -1754,6 +1754,38 @@ void test_indexed_attention(int rows, int top) {
     compare("indexed MQA", fetch_f32(out), values);
 }
 
+// Gemm::index_scores against the sums in double: the queries are rounded to fp16, and keys a query must not see stay as they were
+void test_index_gemm() {
+    constexpr int d = 128, heads = 4, queries = 5, rows = 9001, base = rows - queries;
+    std::vector<float> q(queries * heads * d), w(queries * heads), k(size_t(rows) * d);
+    uint32_t seed = 23;
+    auto next = [&] { seed = seed * 1664525u + 1013904223u; return float(int(seed >> 12) % 2001 - 1000) * 1e-3f; };
+    for (auto * x : {&q, &w, &k}) for (auto & e : *x) e = next();
+    auto dq = upload_f32(q), dw = upload_f32(w), dk = upload_f32(k);
+    auto got_dev = upload_f32(std::vector<float>(size_t(queries) * rows, 77.0f));
+    DevBuf kh(k.size() * 2);
+    put_half<<<grid(rows * d), block>>>(dk.as<float>(), kh.as<__half>(), rows * d);
+    Gemm gemm(nullptr);
+    gemm.index_scores(dq.as<float>(), dw.as<float>(), kh.p, got_dev.as<float>(), queries, rows, base, heads, d);
+    G9_CK(hipDeviceSynchronize());
+    const auto got = fetch_f32(got_dev);
+    double worst = 0;
+    for (int t = 0; t < queries; ++t)
+        for (int r = 0; r < rows; ++r) {
+            const float seen = got[size_t(t) * rows + r];
+            if (r > base + t) { if (seen != 77.0f) throw std::runtime_error("index_scores wrote past a query's last key"); continue; }
+            double score = 0;
+            for (int h = 0; h < heads; ++h) {
+                double dot = 0;
+                for (int i = 0; i < d; ++i) dot += double(q[(t * heads + h) * d + i]) * ggml_fp16_to_fp32(ggml_fp32_to_fp16(k[size_t(r) * d + i]));
+                score += std::max(0.0, dot) * w[t * heads + h];
+            }
+            worst = std::max(worst, std::fabs(score / std::sqrt(double(d * heads)) - seen));
+        }
+    if (!(worst < 1e-3)) throw std::runtime_error("index_scores is off by " + std::to_string(worst));
+    fprintf(stderr, "PASS index scores as one matrix product, max_abs=%.3g\n", worst);
+}
+
 // select_keys on several queries at once, with many equal scores, both zeros and lengths around a block's: the best `top` of each, the
 // earlier of equal ones, in rising order
 void test_select_keys() {
@@ -1833,6 +1865,7 @@ void test_nemochonk_gpu_math() {
     test_indexed_attention(16384, 2048);
     test_route();
     test_select_keys();
+    test_index_gemm();
     test_activation();
 }
 

@@ -27,6 +27,12 @@ PY
   done
   srv_stop "$name"
   gpu_clean "after $name" || break
+  # the kernels of long chats on their own: the short KLD below never gets that far
+  if [ "$name" = nemochonk ]; then
+    [ -x build/bin/g9-nemochonk-test ] || bash scripts/build.sh g9-nemochonk-test > "$OUT/SO-build-kernels.log" 2>&1
+    if timeout 300 bash scripts/run.sh build/bin/g9-nemochonk-test --gpu-math > "$OUT/SO-$name-kernels.txt" 2>&1 < /dev/null; then res SO.$name.kernels PASS "$(grep -c PASS "$OUT/SO-$name-kernels.txt") checks"
+    else res SO.$name.kernels FAIL "$(tail -1 "$OUT/SO-$name-kernels.txt" | cut -c1-200)"; fi
+  fi
   if [ ! -f "$kb" ]; then res SO.$name.kld FAIL "no KLD base $kb"; continue; fi
   G9_ENV="${G9_ENV:-} -v $dir:$dir:ro -v $(dirname "$kb"):$(dirname "$kb"):ro" timeout 1200 bash scripts/run.sh build/bin/g9-kld "$M" "$kb" --prefill --chunks 8 > "$OUT/SO-$name-kld.txt" 2>&1 < /dev/null
   k=$(grep -oE 'Mean KLD[^0-9]*[0-9.]+' "$OUT/SO-$name-kld.txt" | grep -oE '[0-9.]+$' | head -1)

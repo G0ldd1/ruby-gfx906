@@ -9,6 +9,7 @@ Not released yet.
 - **NemoChonk** reads a prompt of 5,115 tokens in 9.4 s, down from 20.1 s. Replies can be worded slightly differently from 2.2.4's. `G9_NEMO_UB=64` goes back.
 - **Nemotron Cascade-3** reads 5,000 tokens in 8.2 s with the same replies as before. `G9_CASCADE_GEMM=1` takes 3.6 s, and can change the wording.
 - The kernels for IQ2 and IQ3 experts behind both are by glock2how.
+- **NemoChonk in long chats:** past 2,048 tokens it chooses the earlier tokens to look at 4 to 6 times faster, for prompts and for every reply token, with the same choice. Prompts score them in one matrix product (`G9_NEMO_SCORES`). Both by akashskypatel ([#126](https://github.com/G0ldd1/ruby-gfx906/pull/126)).
 - **Qwen3.5 4B and 9B** keep the chat between turns with thinking off. They used to read all of it again. At 20,000 tokens the next turn is read in 1.0 s instead of 15.3 s on the 4B, and 1.5 s instead of 27.6 s on the 9B. The reply is the same as after reading everything again. In prompts over 1,024 tokens it can be worded differently from 2.2.4's. `G9_TOOL_CHECKPOINT=0` goes back.
 
 ### Fixed
@@ -38,6 +39,10 @@ Both by urani-dev, for Qwen4. The replies stay the same.
 
 - `G9_RS_FFN6=1`: a row split's expert kernel that needs fewer registers ([#122](https://github.com/G0ldd1/ruby-gfx906/pull/122)).
 - `G9_WARM=10000`: a layer split keeps both cards' memory busy while they wait. It adds power and heat ([#123](https://github.com/G0ldd1/ruby-gfx906/pull/123)).
+
+### Building
+
+- A repeated `docker build` reuses compiled C and C++ code through ccache. By akashskypatel ([#127](https://github.com/G0ldd1/ruby-gfx906/pull/127)).
 
 ### Release checks
 

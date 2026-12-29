@@ -221,6 +221,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
 | `G9_CASCADE_GEMM` | 0 | Cascade-3: the faster prompt kernels for runs of 16 tokens and more. They round differently from decode. | 0: every prompt row bit for bit as decode computes it. | opt-in |
+| `G9_NEMO_SCORES` | 1 | NemoChonk prompts past 2,048 tokens: the index scores as one matrix product, from [#126](https://github.com/G0ldd1/ruby-gfx906/pull/126). Unused with `G9_NEMO_UB=64`. | 0: a kernel launch for each key. Slower on long prompts, and the wording can differ slightly. | default |
 | `G9_NEMO_UB` | 512 | NemoChonk: prompt tokens a pass, 64 to 1,024. Above 64 the faster prompt kernels run. A nearly full card uses smaller passes by itself. | 64: the prompt kernels up to 2.2.4, which use about 0.7 GB less. | default |
 | `G9_GEMM_SKINNY` | 0 | Any model: `1` reads a few prompt tokens at a time with fused kernels, from [#114](https://github.com/G0ldd1/ruby-gfx906/pull/114). | New, no gain measured yet. | optional |
 
