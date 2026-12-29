@@ -528,9 +528,52 @@ __global__ void __launch_bounds__(512) k_fold_route(
                   + 0.5f * var_term;
         }
         s_scores[idx] = sc_sk;
-        s_scores_ir[idx] = (radar.ir_scores != nullptr)
-            ? radar.ir_scores[g * cfg.max_chunks + c_idx]
-            : sc_sk;
+        if (radar.ir_scores != nullptr) {
+            s_scores_ir[idx] = radar.ir_scores[g * cfg.max_chunks + c_idx];
+        } else if (cfg.radar_mode == FOLD_RADAR_INT8_SKETCH) {
+            s_scores_ir[idx] = sc_sk;
+        }
+    }
+    if (radar.ir_scores == nullptr && cfg.radar_mode != FOLD_RADAR_INT8_SKETCH) {
+        // Compute exact per-head leaf AABB upper bound (hot in L2 from final tree level)
+        // so sharp single-token needle outliers are not diluted by 64-token chunk-mean averaging.
+        for (int j = warp * nodes_per_warp + node_sub; j < n_leaves; j += node_stride) {
+            const int lnid = s_frontier[j];
+            const bool active_c = (node_slane < d8);
+            union { uint4 u4; __half2 h2[4]; } lo_u, hi_u;
+            if (active_c) {
+                lo_u.u4 = reinterpret_cast<const uint4 *>(tree.k_min + (size_t) lnid * (size_t) d)[node_slane];
+                hi_u.u4 = reinterpret_cast<const uint4 *>(tree.k_max + (size_t) lnid * (size_t) d)[node_slane];
+            } else {
+                lo_u.u4 = make_uint4(0u, 0u, 0u, 0u);
+                hi_u.u4 = make_uint4(0u, 0u, 0u, 0u);
+            }
+            const float2 l0 = __half22float2(lo_u.h2[0]), h0 = __half22float2(hi_u.h2[0]);
+            const float2 l1 = __half22float2(lo_u.h2[1]), h1 = __half22float2(hi_u.h2[1]);
+            const float2 l2 = __half22float2(lo_u.h2[2]), h2 = __half22float2(hi_u.h2[2]);
+            const float2 l3 = __half22float2(lo_u.h2[3]), h3 = __half22float2(hi_u.h2[3]);
+
+            for (int g = 0; g < G; ++g) {
+                float acc = 0.0f;
+                if (active_c) {
+                    const float4 * ux4 = reinterpret_cast<const float4 *>(s_unit_x + g * d);
+                    const float4 u0 = ux4[node_slane * 2];
+                    const float4 u1 = ux4[node_slane * 2 + 1];
+                    acc = fmaxf(u0.x * l0.x, u0.x * h0.x) + fmaxf(u0.y * l0.y, u0.y * h0.y)
+                        + fmaxf(u0.z * l1.x, u0.z * h1.x) + fmaxf(u0.w * l1.y, u0.w * h1.y)
+                        + fmaxf(u1.x * l2.x, u1.x * h2.x) + fmaxf(u1.y * l2.y, u1.y * h2.y)
+                        + fmaxf(u1.z * l3.x, u1.z * h3.x) + fmaxf(u1.w * l3.y, u1.w * h3.y);
+                }
+                acc += fold_xor1(acc);
+                acc += fold_xor2(acc);
+                acc += fold_xor4(acc);
+                acc += fold_xor8(acc);
+                if (lanes_per_node == 32) acc += fold_xor16(acc);
+                if (node_slane == 0) {
+                    s_scores_ir[g * n_leaves + j] = acc;
+                }
+            }
+        }
     }
     __syncthreads();
 
