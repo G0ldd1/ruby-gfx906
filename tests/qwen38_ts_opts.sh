@@ -68,7 +68,8 @@ else
     log="$TMP/kld_$mode.log"
     timeout 1800 "${BASE[@]}" G9_TS_EXCH="$mode" "$KLD" "$MODEL" "$KLD_BASE" --chunks 4 > "$log" 2>&1
     rc=$?
-    if [ $rc -eq 0 ] && grep -q 'KLD GATE PASS' "$log"; then
+    if ! grep -aq "$mode.* all-reduce exchange" "$log"; then echo "FAIL kld[$mode] the exchange was not switched on (an old g9-kld?)"; fail=1
+    elif [ $rc -eq 0 ] && grep -q 'KLD GATE PASS' "$log"; then
       mean=$(grep -a 'Mean KLD:' "$log" | tail -1 | sed 's/^ *//')
       top=$(grep -a 'Same top p:' "$log" | tail -1 | sed 's/^ *//')
       echo "PASS kld[$mode] $mean | $top"
