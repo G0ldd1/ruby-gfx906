@@ -2,6 +2,7 @@
 #include "fold_kv.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -1585,6 +1586,13 @@ bool FoldKvCache::decode_attn(
     const int cold_end = s + M * cfg.C;
     const int tail_n   = n_kv - cold_end;
     const int n_hot    = s + tail_n;
+
+    static bool s_logged_active = false;
+    if (!s_logged_active) {
+        s_logged_active = true;
+        fprintf(stderr, "fold_kv: active decode (n_kv=%d, cold_chunks=%d, n_hot=%d, d=%d, G=%d, n_kv_heads=%d)\n",
+                n_kv, M, n_hot, d, G, impl_->n_head_kv);
+    }
 
     for (int kvh = 0; kvh < impl_->n_head_kv; ++kvh) {
         auto & hb = impl_->heads[kvh];
