@@ -1751,6 +1751,44 @@ void test_indexed_attention(int rows, int top) {
     compare("indexed MQA", fetch_f32(out), values);
 }
 
+// select_keys on several queries at once, with many equal scores, both zeros and lengths around a block's: the best `top` of each, the
+// earlier of equal ones, in rising order
+void test_select_keys() {
+    for (const int top : {7, 256, 1024})
+        for (const int rows : {1024, 1025, 1279, 1280, 5003, 16385}) {
+            constexpr int queries = 5;
+            std::vector<float> scores(size_t(queries) * rows);
+            uint32_t seed = 17 + rows + top;
+            for (int q = 0; q < queries; ++q)
+                for (int i = 0; i < rows; ++i) {
+                    seed = seed * 1664525u + 1013904223u;
+                    // few values (many ties), all equal, all different, rising
+                    const int r = int(seed >> 16);
+                    scores[size_t(q) * rows + i] = q == 0 ? float(r % 5 - 2) * 0.5f : q == 1 ? 0.25f : q == 2 ? (r & 1 ? 0.0f : -0.0f) :
+                                                   q == 3 ? float(r) * 1e-3f : float(i);
+                }
+            auto dev = upload_f32(scores);
+            DevBuf got(size_t(queries) * top * sizeof(int));
+            const int base = rows - queries;   // query q sees base + q + 1 rows
+            select_keys<<<queries, block>>>(dev.as<float>(), got.as<int>(), nullptr, top, base, rows);
+            G9_CK(hipGetLastError());
+            std::vector<int> observed(size_t(queries) * top);
+            G9_CK(hipMemcpy(observed.data(), got.p, got.n, hipMemcpyDeviceToHost));
+            for (int q = 0; q < queries; ++q) {
+                const int count = base + q + 1, keep = std::min(top, count);
+                const float * s = &scores[size_t(q) * rows];
+                std::vector<int> want(count);
+                std::iota(want.begin(), want.end(), 0);
+                std::stable_sort(want.begin(), want.end(), [&](int a, int b) { return s[a] > s[b]; });
+                std::sort(want.begin(), want.begin() + keep);
+                if (!std::equal(want.begin(), want.begin() + keep, observed.begin() + size_t(q) * top))
+                    throw std::runtime_error("select_keys: wrong positions (query " + std::to_string(q) + ", " + std::to_string(count) +
+                                             " rows, top " + std::to_string(top) + ")");
+            }
+        }
+    fprintf(stderr, "select_keys: 90 selections with ties, as a stable sort\n");
+}
+
 void test_activation() {
     const std::vector<float> inputs{-32, -16, -1, 0, 0.5f, 4, 8, 16, 24, 32};
     auto values = upload_f32(inputs);
@@ -1791,6 +1829,7 @@ void test_nemochonk_gpu_math() {
     test_indexed_attention(8192, 2048);
     test_indexed_attention(16384, 2048);
     test_route();
+    test_select_keys();
     test_activation();
 }
 
