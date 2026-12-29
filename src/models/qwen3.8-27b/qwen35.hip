@@ -3451,7 +3451,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     kv_k_.resize(nl); kv_v_.resize(nl); ssm_.resize(nl); conv_.resize(nl);
     if (kv_fold_) {
         fold_kv_.resize(nl);
-        fprintf(stderr, "qwen35: Fold-KV v3.1 decode path enabled (opt-in, max_ctx=%d, hd=%d, gqa=%d)\n", o.n_ctx, hd, c.n_head / c.n_head_kv);
+        fprintf(stderr, "qwen35: Fold-KV v4 decode path enabled (opt-in, max_ctx=%d, hd=%d, gqa=%d, rope_dims=%d)\n",
+                o.n_ctx, hd, c.n_head / c.n_head_kv, c.rope_dims);
     }
     if (drafter) {   // only blk.<n_layer> (the nextn block); embedding and LM head come from the trunk
         if (!mf_) { // FAST may already have mapped and verified this exact file
@@ -3476,7 +3477,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             kv_v_[il].alloc(kvr * c.n_head_kv * kv_rb_);
             if (kv_fold_ && il < c.n_layer) {
                 fold_kv_[il] = std::make_unique<FoldKvCache>();
-                if (!fold_kv_[il]->init(c.n_head, c.n_head_kv, hd, o.n_ctx)) fold_kv_[il].reset();
+                if (!fold_kv_[il]->init(c.n_head, c.n_head_kv, hd, o.n_ctx, c.rope_dims, c.rope_base)) fold_kv_[il].reset();
             }
         } else {
             ssm_[il].alloc((size_t) c.ssm_v_heads * c.ssm_state * c.ssm_state * 4);
