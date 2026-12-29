@@ -1395,6 +1395,15 @@ void FoldKvCache::gather_kv(const int32_t * d_positions, int n_pos,
     size_t hot_rs, hot_hs;
     resolve_layout(hot_layout, Hkv, d, hot_rs, hot_hs);
 
+    if (impl_->packed_chunks > 0) {
+        static bool s_logged_gather = false;
+        if (!s_logged_gather) {
+            s_logged_gather = true;
+            fprintf(stderr, "fold_kv: active decode (v4.1 gather_kv, n_kv=%d, cold_pages=%d, n_pos=%d, d=%d, n_kv_heads=%d, ring=%d)\n",
+                    n_kv, impl_->packed_chunks, n_pos, d, Hkv, is_ring ? 1 : 0);
+        }
+    }
+
     hipLaunchKernelGGL(
         k_fold_v4_gather_kv, dim3(n_pos, Hkv), dim3(256), 0, stream,
         d_positions, d_K_hot, d_V_hot,
