@@ -205,6 +205,29 @@ template <bool Relu, bool Even> __global__ void pack(const float *x, Activation 
     if (!(i % 32))
         out[i / 32].ds = make_half2(d, d * total);
 }
+template <bool Relu, bool Even>
+__global__ void pack_dev(const float *x, Activation *out, int cols, const int *rows) {
+    int n = (*rows) * cols;
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n)
+        return;
+    float v = x[i];
+    if constexpr (Relu) {
+        v = fmaxf(v, 0.f);
+        v *= v;
+    }
+    float a = fabsf(v);
+    for (int j = 16; j; j >>= 1)
+        a = fmaxf(a, __shfl_xor(a, j, 32));
+    float d = a / 127.f;
+    int q = a ? (Even ? nearbyintf(v * (127.f / a)) : roundf(v / d)) : 0;
+    int total = q;
+    for (int j = 16; j; j >>= 1)
+        total += __shfl_xor(total, j, 32);
+    out[i / 32].q[i % 32] = q;
+    if (!(i % 32))
+        out[i / 32].ds = make_half2(d, d * total);
+}
 __global__ void square(float *x, int n) {
     int i = blockIdx.x * 256 + threadIdx.x;
     if (i < n) {
@@ -244,8 +267,63 @@ __global__ void group(const int *ids, int count, int width, int up, int down, in
         src[r] = j / 6;
     }
 }
+// Device-side MoE grouping for mv_mmq_items: pad each expert to a multiple of 8,
+// emit (e | nr << 16, r0) items up to upMax / dnMax with (0, 0) fillers (no host sync).
+__global__ void group_mmq(const int *ids, int count, int up, int down, int upMax, int dnMax, int *perm, int *src,
+                          int2 *iu, int2 *idn, int *total) {
+    __shared__ int counts[128], offset[128], begin[128], upOff[128], dnOff[128];
+    int e = threadIdx.x;
+    counts[e] = 0;
+    offset[e] = 0;
+    __syncthreads();
+    for (int j = e; j < count; j += 128)
+        atomicAdd(counts + ids[j], 1);
+    __syncthreads();
+    int start = 0, u0 = 0, d0 = 0;
+    for (int j = 0; j < e; j++) {
+        int p = (counts[j] + 7) & ~7;
+        start += p;
+        u0 += (p + up - 1) / up;
+        d0 += (p + down - 1) / down;
+    }
+    int p = (counts[e] + 7) & ~7;
+    int end = start + p;
+    begin[e] = start;
+    upOff[e] = u0;
+    dnOff[e] = d0;
+    for (int i = start, k = u0; i < end; i += up, k++)
+        iu[k] = make_int2(e | (min(up, end - i) << 16), i);
+    for (int i = start, k = d0; i < end; i += down, k++)
+        idn[k] = make_int2(e | (min(down, end - i) << 16), i);
+    for (int i = start + counts[e]; i < end; i++)
+        src[i] = 0;
+    int uTotal = u0 + (p + up - 1) / up;
+    int dTotal = d0 + (p + down - 1) / down;
+    if (e == 127) {
+        *total = end;
+        upOff[0] = uTotal;
+        dnOff[0] = dTotal;
+    }
+    __syncthreads();
+    for (int k = upOff[0] + e; k < upMax; k += 128)
+        iu[k] = make_int2(0, 0);
+    for (int k = dnOff[0] + e; k < dnMax; k += 128)
+        idn[k] = make_int2(0, 0);
+    for (int j = e; j < count; j += 128) {
+        int h = ids[j], r = begin[h] + atomicAdd(offset + h, 1);
+        perm[j] = r;
+        src[r] = j / 6;
+    }
+}
 __global__ void gather(const int *src, const int *x, int *out) {
     int t = blockIdx.x;
+    for (int i = threadIdx.x; i < 756; i += 256)
+        out[t * 756 + i] = x[src[t] * 756 + i];
+}
+__global__ void gather_dev(const int *src, const int *x, int *out, const int *total) {
+    int t = blockIdx.x;
+    if (t >= *total)
+        return;
     for (int i = threadIdx.x; i < 756; i += 256)
         out[t * 756 + i] = x[src[t] * 756 + i];
 }
@@ -262,6 +340,25 @@ __global__ void conv(float *out, float *past, const float *in, const float *w, c
         p2 = x;
         out[i] = v / (1 + expf(-v));
     }
+    past[3 * i + 0] = p0;
+    past[3 * i + 1] = p1;
+    past[3 * i + 2] = p2;
+}
+__global__ void conv_par(float *out, const float *past, const float *in, const float *w, const float *b) {
+    int i = blockIdx.x * 64 + threadIdx.x;
+    int t = blockIdx.y;
+    float x0 = t >= 3 ? in[size_t(t - 3) * 10304 + i] : past[3 * i + t];
+    float x1 = t >= 2 ? in[size_t(t - 2) * 10304 + i] : past[3 * i + t + 1];
+    float x2 = t >= 1 ? in[size_t(t - 1) * 10304 + i] : past[3 * i + t + 2];
+    float x3 = in[size_t(t) * 10304 + i];
+    float v = b[i] + x3 * w[4 * i + 3] + x0 * w[4 * i + 0] + x1 * w[4 * i + 1] + x2 * w[4 * i + 2];
+    out[size_t(t) * 6144 + i] = v / (1 + expf(-v));
+}
+__global__ void conv_save(float *past, const float *in, int batch) {
+    int i = blockIdx.x * 64 + threadIdx.x;
+    float p0 = batch >= 3 ? in[size_t(batch - 3) * 10304 + i] : past[3 * i + batch];
+    float p1 = batch >= 2 ? in[size_t(batch - 2) * 10304 + i] : past[3 * i + batch + 1];
+    float p2 = in[size_t(batch - 1) * 10304 + i];
     past[3 * i + 0] = p0;
     past[3 * i + 1] = p1;
     past[3 * i + 2] = p2;
@@ -439,7 +536,7 @@ struct Cascade::Engine {
     struct Layer {
         const float *norm, *conv, *bias, *dt, *a, *d, *groupNorm, *router, *correction;
         const DevMat *in, *out, *q, *k, *v, *up, *down, *sharedUp, *sharedDown;
-        int upWidth, downWidth;
+        int upWidth, downWidth, upMmq, downMmq;
         bool affine;
     } layers[52]{};
     Weights weights;
@@ -496,6 +593,8 @@ struct Cascade::Engine {
                 l.affine = mixed && l.down->L.type == GGML_TYPE_Q5_1;
                 l.upWidth = mv_q8_items_nt(*l.up);
                 l.downWidth = mv_q8_items_nt(*l.down);
+                l.upMmq = mv_mmq_cols(*l.up);
+                l.downMmq = mv_mmq_cols(*l.down);
                 if (!l.upWidth || !l.downWidth || l.upWidth > 8 || l.downWidth > 8)
                     throw std::runtime_error("Cascade needs packed expert weights");
             }
@@ -508,7 +607,7 @@ struct Cascade::Engine {
         wide = !getenv("G9_CASCADE_GEMM") || atoi(getenv("G9_CASCADE_GEMM")) != 0;
         if (wide) {
             try {
-                gemm = std::make_unique<Gemm>(stream);
+                gemm = std::make_unique<Gemm>(stream, true);
             } catch (...) {
                 (void)hipStreamDestroy(stream);
                 throw;
@@ -675,7 +774,12 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
             norm<<<batch, 64, 0, stream>>>(y, x, l.norm, 2688);
             if (l.in) {
                 dense(l.in, a, y, batch);
-                conv<<<96, 64, 0, stream>>>(b, st, a + 4096, l.conv, l.bias, batch);
+                if (batch > 1) {
+                    conv_par<<<dim3(96, batch), 64, 0, stream>>>(b, st, a + 4096, l.conv, l.bias);
+                    conv_save<<<96, 64, 0, stream>>>(st, a + 4096, batch);
+                } else {
+                    conv<<<96, 64, 0, stream>>>(b, st, a + 4096, l.conv, l.bias, batch);
+                }
                 scan<<<4096, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt, batch);
                 norm<<<8 * batch, 64, 0, stream>>>(b, c, l.groupNorm, 512, 8);
                 dense(l.out, z, b, batch);
@@ -724,6 +828,21 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                     mv_q8_ids(*l.up, ids, 6, qbuf, 0, b, 1856, stream);
                     quant(b, tmp, 1856, 6, true);
                     mv_q8_ids(*l.down, ids, 6, tmp, 1856 / 32, c, 2688, stream);
+                } else if (e.wide && l.upMmq && l.downMmq) {
+                    const int upMax = 6 * batch / l.upMmq + 128;
+                    const int dnMax = 6 * batch / l.downMmq + 128;
+                    const int maxRows = 6 * batch + 128 * 7;
+                    group_mmq<<<1, 128, 0, stream>>>(ids, 6 * batch, l.upMmq, l.downMmq, upMax, dnMax, perm, src, iu,
+                                                     idn, used);
+                    gather_dev<<<maxRows, 256, 0, stream>>>(src, (int *)qbuf, (int *)tmp, used);
+                    mv_mmq_items(*l.up, (int *)iu, upMax, tmp, 2688 / 32, b, 1856, stream);
+                    if (e.even)
+                        pack_dev<true, true><<<(maxRows * 1856 + 255) / 256, 256, 0, stream>>>(b, (Activation *)tmp,
+                                                                                               1856, used);
+                    else
+                        pack_dev<true, false><<<(maxRows * 1856 + 255) / 256, 256, 0, stream>>>(b, (Activation *)tmp,
+                                                                                                1856, used);
+                    mv_mmq_items(*l.down, (int *)idn, dnMax, tmp, 1856 / 32, c, 2688, stream);
                 } else {
                     int width = std::max(l.upWidth, l.downWidth), n = 0;
                     group<<<1, 128, 0, stream>>>(ids, 6 * batch, width, l.upWidth, l.downWidth, perm, src, iu, idn,

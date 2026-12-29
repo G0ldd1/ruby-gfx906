@@ -640,17 +640,20 @@ bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int
 int mv_mmq_cols(const DevMat & W) {
     static const int env = getenv("G9_MMQ_NC") ? atoi(getenv("G9_MMQ_NC")) : 16;   // measured: 16 > 8 > 32 > 64 (Inkling UD prefill)
     const V4Layout & L = W.L;
-    static const bool iq4 = !getenv("G9_MMQ_IQ4") || atoi(getenv("G9_MMQ_IQ4")) != 0;   // 0: IQ4_XS experts on the items matvec
+    static const bool iq4 = !getenv("G9_MMQ_IQ4") || atoi(getenv("G9_MMQ_IQ4")) != 0;   // 0: IQ4_XS / IQ4_NL experts on the items matvec
     static const bool iq3 = !getenv("G9_MMQ_IQ3") || atoi(getenv("G9_MMQ_IQ3")) != 0;   // 0: IQ3_XXS / IQ3_S experts on the items matvec
-    // a partial superblock: k_mmqk_items' one-block tail of a two-block K-quant (Q6_K, IQ3_XXS, IQ3_S; e.g. Inkling K = 2304 / 768)
+    static const bool iq2 = !getenv("G9_MMQ_IQ2") || atoi(getenv("G9_MMQ_IQ2")) != 0;   // 0: IQ2_XXS experts on the items matvec
+    // a partial superblock: k_mmqk_items' one-block tail of a two-block K-quant (Q6_K, IQ3_XXS, IQ3_S, IQ2_XXS; e.g. Inkling K = 2304 / 768)
     const bool tail1 = L.rem == 1 && !L.r11 && g_mmq_k &&
-                       (L.type == GGML_TYPE_Q6_K || (iq3 && (L.type == GGML_TYPE_IQ3_XXS || L.type == GGML_TYPE_IQ3_S)));
+                       (L.type == GGML_TYPE_Q6_K || (iq3 && (L.type == GGML_TYPE_IQ3_XXS || L.type == GGML_TYPE_IQ3_S)) ||
+                        (iq2 && L.type == GGML_TYPE_IQ2_XXS));
     if (L.row || !W.quant() || (L.rem != 0 && !tail1) || g_generic) return 0;
     static const bool k32 = getenv("G9_MMQ_K32") && !strcmp(getenv("G9_MMQ_K32"), "1");   // 0: Q3_K / Q2_K experts on the items matvec
     const bool kq = L.type == GGML_TYPE_Q4_K || L.type == GGML_TYPE_Q5_K || L.type == GGML_TYPE_Q6_K || (iq4 && L.type == GGML_TYPE_IQ4_XS) ||
                     (k32 && (L.type == GGML_TYPE_Q3_K || L.type == GGML_TYPE_Q2_K)) ||
-                    (iq3 && (L.type == GGML_TYPE_IQ3_XXS || L.type == GGML_TYPE_IQ3_S));
-    if (L.type != GGML_TYPE_NVFP4 && L.type != GGML_TYPE_Q8_0 && !(kq && g_mmq_k)) return 0;
+                    (iq3 && (L.type == GGML_TYPE_IQ3_XXS || L.type == GGML_TYPE_IQ3_S)) ||
+                    (iq2 && L.type == GGML_TYPE_IQ2_XXS);
+    if (L.type != GGML_TYPE_NVFP4 && L.type != GGML_TYPE_Q8_0 && !(iq4 && L.type == GGML_TYPE_IQ4_NL) && !(kq && g_mmq_k)) return 0;
     if (tune_get(TUNE_MMQ_ON, L.type, L.N, L.K) == 0) return 0;
     const int tv = tune_get(TUNE_MMQ_NC, L.type, L.N, L.K);
     int nc = (tv == 8 || tv == 16 || tv == 32 || tv == 64) ? tv : (env == 8 || env == 32 || env == 64 ? env : 16);
@@ -675,6 +678,7 @@ bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, in
     switch (W.L.type) {
         case GGML_TYPE_NVFP4: mvk_mmq<GGML_TYPE_NVFP4>(W, nc, it, n, yb, ys, out, os, s); return true;
         case GGML_TYPE_Q8_0:  mvk_mmq<GGML_TYPE_Q8_0>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_IQ4_NL: mvk_mmq<GGML_TYPE_IQ4_NL>(W, nc, it, n, yb, ys, out, os, s); return true;
         case GGML_TYPE_Q2_K:  mvk_mmqk<GGML_TYPE_Q2_K>(W, nc, it, n, yb, ys, out, os, s); return true;
         case GGML_TYPE_Q3_K:  mvk_mmqk<GGML_TYPE_Q3_K>(W, nc, it, n, yb, ys, out, os, s); return true;
         case GGML_TYPE_Q4_K:  mvk_mmqk<GGML_TYPE_Q4_K>(W, nc, it, n, yb, ys, out, os, s); return true;
@@ -683,6 +687,7 @@ bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, in
         case GGML_TYPE_IQ4_XS: mvk_mmqk<GGML_TYPE_IQ4_XS>(W, nc, it, n, yb, ys, out, os, s); return true;
         case GGML_TYPE_IQ3_XXS: mvk_mmqk<GGML_TYPE_IQ3_XXS>(W, nc, it, n, yb, ys, out, os, s); return true;
         case GGML_TYPE_IQ3_S: mvk_mmqk<GGML_TYPE_IQ3_S>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_IQ2_XXS: mvk_mmqk<GGML_TYPE_IQ2_XXS>(W, nc, it, n, yb, ys, out, os, s); return true;
         default: return false;
     }
 }

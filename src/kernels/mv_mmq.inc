@@ -88,6 +88,35 @@ template <> struct Mmq<GGML_TYPE_Q8_0> {
         }
     }
 };
+
+// ---- IQ4_NL (g = 2, W = 9): two 18-byte blocks of 32 weights (d @0, qs[16] @2; low nibbles 0..15, high 16..31)
+template <> struct Mmq<GGML_TYPE_IQ4_NL> {
+    static constexpr bool ok = true;
+    static constexpr int NS = 2;
+    static __device__ __forceinline__ void decode(const uint32_t * w, int (&q)[16], float (&d)[NS]) {
+        const uint32_t t[4] = {0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u};   // kvalues_iq4nl
+#pragma unroll
+        for (int ib = 0; ib < 2; ++ib) {
+            const int bo = ib * 18;
+            d[ib] = h2f_bits(rd16_(w, bo));
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t v = rd32_(w, bo + 2 + 4 * l);
+                q[8 * ib + l]     = tab16(v & 0x0F0F0F0Fu, t);
+                q[8 * ib + l + 4] = tab16((v >> 4) & 0x0F0F0F0Fu, t);
+            }
+        }
+    }
+    static __device__ __forceinline__ void dot(const int (&q)[16], const float (&d)[NS], const CAS int * yq, float & acc) {
+#pragma unroll
+        for (int ib = 0; ib < 2; ++ib) {
+            int s = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s = __builtin_amdgcn_sdot4(q[8 * ib + i], MQ(ib, i), s, false);
+            acc = fmaf(d[ib] * MD(ib), (float) s, acc);
+        }
+    }
+};
 #undef MQ
 #undef MD
 
@@ -380,6 +409,7 @@ template <> struct Mmqk<GGML_TYPE_Q2_K> {
 template <ggml_type T> constexpr int mmqk_lds = 0;
 template <> inline constexpr int mmqk_lds<GGML_TYPE_IQ3_XXS> = 256;
 template <> inline constexpr int mmqk_lds<GGML_TYPE_IQ3_S> = 512;
+template <> inline constexpr int mmqk_lds<GGML_TYPE_IQ2_XXS> = 512;
 
 // IQ3_XXS (98 bytes): d (half) @0, qs[64] @2 (grid indices, 8 a sub-block), aux32[8] @66 (4 x 7 sign bits + 4-bit ls).
 // Sub-block j: 8 grid words (4 weights each), signs from aux_j; scale d (ls + 0.5) / 2 (ggml dequant). No mins.
@@ -429,9 +459,43 @@ template <> struct Mmqk<GGML_TYPE_IQ3_S> {
         s[2] = s[3] = 0.0f;
     }
 };
+// IQ2_XXS (66 bytes): d @0, 8 sub-blocks of 8 bytes @2+8j (4 grid index bytes + aux32: 4x7 sign bits + 4-bit ls).
+template <> struct Mmqk<GGML_TYPE_IQ2_XXS> {
+    static constexpr bool ok = true;
+    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[4], const uint32_t * lds) {
+        const float d = h2f_bits(rd16_(w, B0));
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int j = 2 * c + k;
+            const uint32_t q2 = rd32_(w, B0 + 2 + 8 * j), aux = rd32_(w, B0 + 2 + 8 * j + 4);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t gi = (q2 >> (8 * l)) & 0xFF;
+                const uint32_t s8 = ksigns8(__builtin_amdgcn_ubfe(aux, 7 * l, 7));
+                q[8 * k + 2 * l]     = apply_sgn(lds[2 * gi],     s8 & 15);
+                q[8 * k + 2 * l + 1] = apply_sgn(lds[2 * gi + 1], s8 >> 4);
+            }
+            s[k] = d * (float) ((aux >> 27) | 1) * 0.125f;
+        }
+        s[2] = s[3] = 0.0f;
+    }
+    static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], const CAS int * yq, float & acc) {
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            int sum = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sum = __builtin_amdgcn_sdot4(q[8 * k + i], MQ(k, i), sum, false);
+            acc = fmaf(s[k] * MD(k), (float) sum, acc);
+        }
+    }
+};
 template <ggml_type T> static __device__ __forceinline__ void mmqk_lds_init(uint32_t * lds) {
     if constexpr (T == GGML_TYPE_IQ3_XXS) for (int i = threadIdx.x; i < 256; i += blockDim.x) lds[i] = iq3xxs_grid[i];
     if constexpr (T == GGML_TYPE_IQ3_S) for (int i = threadIdx.x; i < 512; i += blockDim.x) lds[i] = iq3s_grid[i];
+    if constexpr (T == GGML_TYPE_IQ2_XXS) {
+        const uint32_t * g = (const uint32_t *) iq2xxs_grid;
+        for (int i = threadIdx.x; i < 512; i += blockDim.x) lds[i] = g[i];
+    }
 }
 
 #undef MQ

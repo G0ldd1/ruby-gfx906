@@ -21,7 +21,7 @@ namespace {
 constexpr int block = 256;
 __global__ void mtp_embedding(const uint8_t *, float *, int, bool);
 __global__ void mtp_argmax(const float *, int, int *);
-int grid(int n) { return (n + block - 1) / block; }
+unsigned grid(size_t n) { return unsigned((n + block - 1) / block); }
 
 template<int N>
 __device__ float sum_block(float value, float * scratch) {
@@ -317,6 +317,137 @@ __global__ void convolve_rows(const float * q, const float * k, const float * v,
     history[i] = a;
     history[n+i] = b;
     history[2*n+i] = c;
+}
+
+__global__ void convolve_rows_par(const float * q, const float * k, const float * v, int nq, int nk, int nv,
+                                  const float * weights, const float * history, float * y) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, n = nq + nk + nv;
+    if (i >= n) return;
+    const int t = blockIdx.y;
+    const float * input = i < nq ? q + i : i < nq + nk ? k + i - nq : v + i - nq - nk;
+    const int stride = i < nq ? nq : i < nq + nk ? nk : nv;
+    const float * w = weights + 4 * i;
+    const float a = t >= 3 ? input[size_t(t - 3) * stride] : history[size_t(t) * n + i];
+    const float b = t >= 2 ? input[size_t(t - 2) * stride] : history[size_t(t + 1) * n + i];
+    const float c = t >= 1 ? input[size_t(t - 1) * stride] : history[size_t(t + 2) * n + i];
+    const float x = input[size_t(t) * stride];
+    y[size_t(t) * n + i] = silu(a * w[0] + b * w[1] + c * w[2] + x * w[3]);
+}
+
+__global__ void convolve_history_save(const float * q, const float * k, const float * v, int nq, int nk, int nv,
+                                      float * history, int rows) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, n = nq + nk + nv;
+    if (i >= n) return;
+    const float * input = i < nq ? q + i : i < nq + nk ? k + i - nq : v + i - nq - nk;
+    const int stride = i < nq ? nq : i < nq + nk ? nk : nv;
+    const float a = rows >= 3 ? input[size_t(rows - 3) * stride] : history[size_t(rows) * n + i];
+    const float b = rows >= 2 ? input[size_t(rows - 2) * stride] : history[size_t(rows + 1) * n + i];
+    const float c = input[size_t(rows - 1) * stride];
+    history[i] = a;
+    history[n + i] = b;
+    history[2 * n + i] = c;
+}
+
+struct NemoQ8Block {
+    __half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(NemoQ8Block) == 36);
+
+template <bool ReluSquare>
+__global__ void pack_q8_1_dev(const float * __restrict__ x, NemoQ8Block * __restrict__ y, int K, const int * __restrict__ total_rows) {
+    const int64_t n = int64_t(*total_rows) * K;
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float xi = x[i];
+    if constexpr (ReluSquare) {
+        const float r = fmaxf(0.0f, 16.0f * tanhf(xi / 16.0f));
+        xi = r * r;
+    }
+    float amax = fabsf(xi);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+    const float d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    int sum = q;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+    NemoQ8Block * b = y + (i >> 5);
+    b->qs[i & 31] = q;
+    if ((i & 31) == 0) b->ds = make_half2(d, d * sum);
+}
+
+// Device-side MoE grouping for mv_mmq_items (experts <= 1024, no host sync).
+__global__ void __launch_bounds__(1024) moe_group_mmq(const int * __restrict__ ids, int items, int top, int experts,
+        int up_nc, int dn_nc, int up_max, int dn_max, int * __restrict__ inverse, int * __restrict__ row_src,
+        int2 * __restrict__ up_tiles, int2 * __restrict__ dn_tiles, int * __restrict__ sizes) {
+    __shared__ int c[1024], off[1025], ou[1025], od[1025], ws[3][16];
+    const int tid = threadIdx.x, ln = tid & 63, wv = tid >> 6;
+    if (tid < experts) c[tid] = 0;
+    __syncthreads();
+    for (int i = tid; i < items; i += 1024) atomicAdd(&c[ids[i]], 1);
+    __syncthreads();
+    int v[3] = {0, 0, 0}, s[3];
+    if (tid < experts) {
+        const int p = (c[tid] + 7) & ~7;
+        v[0] = p;
+        v[1] = (p + up_nc - 1) / up_nc;
+        v[2] = (p + dn_nc - 1) / dn_nc;
+    }
+#pragma unroll
+    for (int a = 0; a < 3; ++a) {
+        int x = v[a];
+#pragma unroll
+        for (int o = 1; o < 64; o <<= 1) { const int y = __shfl_up(x, o, 64); if (ln >= o) x += y; }
+        s[a] = x;
+        if (ln == 63) ws[a][wv] = x;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int a = 0; a < 3; ++a) {
+        int pre = 0;
+        for (int w = 0; w < wv; ++w) pre += ws[a][w];
+        s[a] += pre;
+    }
+    if (tid < experts) {
+        off[tid] = s[0] - v[0];
+        ou[tid]  = s[1] - v[1];
+        od[tid]  = s[2] - v[2];
+    }
+    if (tid == experts - 1) {
+        off[experts] = s[0];
+        ou[experts]  = s[1];
+        od[experts]  = s[2];
+        sizes[0] = s[0];
+    }
+    __syncthreads();
+    if (tid < experts) {
+        const int e = tid, r0 = off[e], r1 = off[e + 1];
+        for (int r = r0 + c[e]; r < r1; ++r) row_src[r] = 0;
+        for (int r = r0, k = ou[e]; r < r1; r += up_nc, ++k)
+            up_tiles[k] = make_int2(e | (min(up_nc, r1 - r) << 16), r);
+        for (int r = r0, k = od[e]; r < r1; r += dn_nc, ++k)
+            dn_tiles[k] = make_int2(e | (min(dn_nc, r1 - r) << 16), r);
+    }
+    for (int k = ou[experts] + tid; k < up_max; k += 1024) up_tiles[k] = make_int2(0, 0);
+    for (int k = od[experts] + tid; k < dn_max; k += 1024) dn_tiles[k] = make_int2(0, 0);
+    __syncthreads();
+    if (tid < experts) c[tid] = off[tid];
+    __syncthreads();
+    for (int i = tid; i < items; i += 1024) {
+        const int r = atomicAdd(&c[ids[i]], 1);
+        inverse[i] = r;
+        row_src[r] = i / top;
+    }
+}
+
+__global__ void gather_rows_dev(const float * __restrict__ x, const int * __restrict__ row_src,
+                                float * __restrict__ grouped, int width, const int * __restrict__ total_rows) {
+    const int row = blockIdx.x;
+    if (row >= *total_rows) return;
+    const int tok = row_src[row];
+    for (int i = threadIdx.x; i < width; i += blockDim.x)
+        grouped[size_t(row) * width + i] = x[size_t(tok) * width + i];
 }
 
 __global__ void count_experts_zero(int * counts, int * used_counts, int experts) {
@@ -669,7 +800,7 @@ private:
     };
     int batch_size = NemoChonk::max_chunk;
     struct Batch {
-        explicit Batch(hipStream_t s) : gemm(s) {}
+        explicit Batch(hipStream_t s) : gemm(s, true) {}
         Gemm gemm;
         PinnedBuffer<float> tokens, draft_tokens;
         float * hidden = nullptr;   // with an MTP head: the trunk's output before each token, one row more than a chunk
@@ -678,7 +809,7 @@ private:
         float *work[10]{}, *streams = nullptr, *route_weights = nullptr;
         float *grouped = nullptr, *up = nullptr, *down = nullptr, *scores = nullptr, *partials = nullptr;
         int *ids = nullptr, *inverse = nullptr, *counts_dev = nullptr, *used_counts = nullptr, *offsets = nullptr, *positions = nullptr;
-        int *tail_offsets = nullptr, *tail_ids = nullptr;
+        int *tail_offsets = nullptr, *tail_ids = nullptr, *row_src = nullptr;
         int2 *up_tiles = nullptr, *down_tiles = nullptr;
         void * quant = nullptr;
     };
@@ -1000,7 +1131,7 @@ private:
         if (bs <= 0) return false;
         batch_size = bs;
         const size_t n = cfg.scratch_width(), e = cfg.width, top = cfg.active_experts;
-        const size_t max_rows = size_t(batch_size) * top;
+        const size_t max_rows = size_t(batch_size) * top + size_t(cfg.experts) * 7;
         const size_t sparse_rows = std::min(size_t(batch_size), size_t(sparse_tile));
         const size_t partials_per_row = size_t(cfg.heads) * ((cfg.index_top + attention_tile - 1) / attention_tile) *
                                         (cfg.head_dim + 2);
@@ -1024,6 +1155,7 @@ private:
         batch->offsets = reinterpret_cast<int *>(take(cfg.experts));
         batch->tail_offsets = reinterpret_cast<int *>(take(cfg.experts));
         batch->tail_ids = reinterpret_cast<int *>(take(size_t(batch_size) * top));
+        batch->row_src = reinterpret_cast<int *>(take(max_rows));
         if (reinterpret_cast<uintptr_t>(next) % alignof(int2)) take(1);
         batch->up_tiles = reinterpret_cast<int2 *>(take(2 * max_rows));
         batch->down_tiles = reinterpret_cast<int2 *>(take(2 * max_rows));
@@ -1058,9 +1190,12 @@ private:
         auto * x = b.work[0];
         batch_project(x, {{w.attn_q, b.work[2]}, {w.attn_k, b.work[3]}, {w.attn_v, b.work[4]}}, nt);
         batch_project(x, {{w.ssm_alpha, b.work[5]}, {w.ssm_beta, b.work[6]}, {w.attn_gate, b.work[7]}}, nt);
-        convolve_rows<<<grid(cfg.conv_channels()), block, 0, s()>>>(
+        convolve_rows_par<<<dim3(grid(cfg.conv_channels()), nt), block, 0, s()>>>(
             b.work[2], b.work[3], b.work[4], d*h, 3*d*h, 3*v*h,
-            w.ssm_conv1d, cache.history, b.work[8], nt);
+            w.ssm_conv1d, cache.history, b.work[8]);
+        convolve_history_save<<<grid(cfg.conv_channels()), block, 0, s()>>>(
+            b.work[2], b.work[3], b.work[4], d*h, 3*d*h, 3*v*h,
+            cache.history, nt);
         gdp<<<dim3(h, v), d, 0, s()>>>(cache.state, b.work[8], b.work[5], b.work[6], w.ssm_a,
                                       w.ssm_dt_bias, cfg.decay_min, b.work[7], b.work[9], h, nt);
         norm<<<h*nt, block, 0, s()>>>(b.work[9], nullptr, nullptr, cfg.rms_eps, v);
@@ -1120,32 +1255,53 @@ private:
         batch_project(b.work[1], {{w.ffn_gate_inp, b.work[3]}, {w.ffn_latent_down, latent}}, nt);
         route<<<nt, block, 0, s()>>>(b.work[3], w.exp_probs_b_bias, cfg.experts, top,
             cfg.norm_experts, cfg.bias_on_logits, cfg.expert_scale, b.ids, b.route_weights);
-        const int up_tile = mv_q8_items_nt(*w.ffn_up_exps), down_tile = mv_q8_items_nt(*w.ffn_down_exps);
-        if (!up_tile || !down_tile || up_tile > 8 || down_tile > 8)
-            throw std::runtime_error("NemoChonk batched experts require supported v4 items");
-        count_experts_zero<<<grid(cfg.experts), block, 0, s()>>>(b.counts_dev, b.used_counts, cfg.experts);
-        count_experts_add<<<grid(items), block, 0, s()>>>(b.ids, items, b.counts_dev);
-        expert_tiles<<<1,1,0,s()>>>(b.counts_dev, cfg.experts, up_tile, down_tile, b.offsets,
-                                     b.tail_offsets, b.up_tiles, b.down_tiles, b.sizes.as<int>());
-        G9_CK(hipMemcpyAsync(b.counts.data, b.sizes.p, b.sizes.n, hipMemcpyDeviceToHost, s()));
-        G9_CK(hipStreamSynchronize(s()));
-        const int * sizes = b.counts.data;
-        const int full = sizes[0], tail = items - full;
-        if (full < 0 || tail < 0) throw std::logic_error("invalid NemoChonk expert tile count");
-        group_experts<<<items, block, 0, s()>>>(latent, b.ids, b.counts_dev, b.offsets, b.tail_offsets,
-            b.used_counts, b.inverse, b.tail_ids, b.grouped, l, top, std::max(up_tile, down_tile), full);
-        auto experts = [&](const DevMat & w, const int2 * tiles, int count, int k, int n, float * out) {
-            const bool groups_ok = !count || mv_q8_items(w, reinterpret_cast<const int *>(tiles), count,
-                                                       b.quant, k/32, out, n, s());
-            const auto * tail_input = static_cast<const uint8_t *>(b.quant) + size_t(full)*q8_bytes(k);
-            const bool tails_ok = !tail || mv_q8_ids(w, b.tail_ids, tail, tail_input, k/32, out + size_t(full)*n, n, s());
-            if (!groups_ok || !tails_ok) throw std::runtime_error("NemoChonk batched expert layout refused");
-        };
-        quantize_q8_1(b.grouped, b.quant, l, items, s());
-        experts(*w.ffn_up_exps, b.up_tiles, sizes[1], l, h, b.up);
-        relu_square<<<dim3(grid(h), items), block, 0, s()>>>(b.up, h);
-        quantize_q8_1(b.up, b.quant, h, items, s());
-        experts(*w.ffn_down_exps, b.down_tiles, sizes[2], h, l, b.down);
+        const int up_mmq = mv_mmq_cols(*w.ffn_up_exps), down_mmq = mv_mmq_cols(*w.ffn_down_exps);
+        if (up_mmq && down_mmq && cfg.experts <= 1024) {
+            const int up_max = items / up_mmq + cfg.experts;
+            const int dn_max = items / down_mmq + cfg.experts;
+            const int max_padded = items + cfg.experts * 7;
+            int * total_rows = b.sizes.as<int>();
+            moe_group_mmq<<<1, 1024, 0, s()>>>(b.ids, items, top, cfg.experts, up_mmq, down_mmq, up_max, dn_max,
+                b.inverse, b.row_src, b.up_tiles, b.down_tiles, total_rows);
+            gather_rows_dev<<<max_padded, block, 0, s()>>>(latent, b.row_src, b.grouped, l, total_rows);
+            pack_q8_1_dev<false><<<grid(size_t(max_padded) * l), block, 0, s()>>>(
+                b.grouped, static_cast<NemoQ8Block *>(b.quant), l, total_rows);
+            if (!mv_mmq_items(*w.ffn_up_exps, reinterpret_cast<const int *>(b.up_tiles), up_max,
+                              b.quant, l / 32, b.up, h, s()))
+                throw std::runtime_error("NemoChonk MMQ expert up refused");
+            pack_q8_1_dev<true><<<grid(size_t(max_padded) * h), block, 0, s()>>>(
+                b.up, static_cast<NemoQ8Block *>(b.quant), h, total_rows);
+            if (!mv_mmq_items(*w.ffn_down_exps, reinterpret_cast<const int *>(b.down_tiles), dn_max,
+                              b.quant, h / 32, b.down, l, s()))
+                throw std::runtime_error("NemoChonk MMQ expert down refused");
+        } else {
+            const int up_tile = mv_q8_items_nt(*w.ffn_up_exps), down_tile = mv_q8_items_nt(*w.ffn_down_exps);
+            if (!up_tile || !down_tile || up_tile > 8 || down_tile > 8)
+                throw std::runtime_error("NemoChonk batched experts require supported v4 items");
+            count_experts_zero<<<grid(cfg.experts), block, 0, s()>>>(b.counts_dev, b.used_counts, cfg.experts);
+            count_experts_add<<<grid(items), block, 0, s()>>>(b.ids, items, b.counts_dev);
+            expert_tiles<<<1,1,0,s()>>>(b.counts_dev, cfg.experts, up_tile, down_tile, b.offsets,
+                                         b.tail_offsets, b.up_tiles, b.down_tiles, b.sizes.as<int>());
+            G9_CK(hipMemcpyAsync(b.counts.data, b.sizes.p, b.sizes.n, hipMemcpyDeviceToHost, s()));
+            G9_CK(hipStreamSynchronize(s()));
+            const int * sizes = b.counts.data;
+            const int full = sizes[0], tail = items - full;
+            if (full < 0 || tail < 0) throw std::logic_error("invalid NemoChonk expert tile count");
+            group_experts<<<items, block, 0, s()>>>(latent, b.ids, b.counts_dev, b.offsets, b.tail_offsets,
+                b.used_counts, b.inverse, b.tail_ids, b.grouped, l, top, std::max(up_tile, down_tile), full);
+            auto experts = [&](const DevMat & w, const int2 * tiles, int count, int k, int n, float * out) {
+                const bool groups_ok = !count || mv_q8_items(w, reinterpret_cast<const int *>(tiles), count,
+                                                           b.quant, k/32, out, n, s());
+                const auto * tail_input = static_cast<const uint8_t *>(b.quant) + size_t(full)*q8_bytes(k);
+                const bool tails_ok = !tail || mv_q8_ids(w, b.tail_ids, tail, tail_input, k/32, out + size_t(full)*n, n, s());
+                if (!groups_ok || !tails_ok) throw std::runtime_error("NemoChonk batched expert layout refused");
+            };
+            quantize_q8_1(b.grouped, b.quant, l, items, s());
+            experts(*w.ffn_up_exps, b.up_tiles, sizes[1], l, h, b.up);
+            relu_square<<<dim3(grid(h), items), block, 0, s()>>>(b.up, h);
+            quantize_q8_1(b.up, b.quant, h, items, s());
+            experts(*w.ffn_down_exps, b.down_tiles, sizes[2], h, l, b.down);
+        }
         ungroup_experts<<<dim3(grid(l), nt), block, 0, s()>>>(b.down, b.inverse, b.route_weights, latent, l, top);
         norm<<<nt, block, 0, s()>>>(latent, w.ffn_routed_norm, nullptr, cfg.rms_eps, l);
         batch_mv(w.ffn_latent_up, latent, routed, nt);
@@ -1331,8 +1487,8 @@ void NemoChonk::pair_logits(int row, float * dst) { impl_->pair_logits(row, dst)
 
 size_t NemoChonk::Impl::batch_bytes(const NemoChonkConfig & cfg, int context, bool with_draft, int chunk_size) {
     const size_t n = cfg.scratch_width(), e = cfg.width, top = cfg.active_experts;
-    // Full expert tiles and the individual tail rows share a compact arena.
-    const size_t max_rows = size_t(chunk_size) * top;
+    // Full expert tiles (padded up to 8 rows per expert for MMQ) share a compact arena.
+    const size_t max_rows = size_t(chunk_size) * top + size_t(cfg.experts) * 7;
     const size_t sparse_rows = std::min(size_t(chunk_size), size_t(sparse_tile));
     const size_t partials_per_row = size_t(cfg.heads) * ((cfg.index_top + attention_tile - 1) / attention_tile) *
                                     (cfg.head_dim + 2);
@@ -1340,7 +1496,7 @@ size_t NemoChonk::Impl::batch_bytes(const NemoChonkConfig & cfg, int context, bo
                           size_t(chunk_size) * (10 * n + 3 * e + top) +
                           sparse_rows * (size_t(context) + partials_per_row) +
                           max_rows * (2 * cfg.latent + cfg.max_ff());
-    const size_t integers = 3 * size_t(chunk_size) * top + 4 * cfg.experts + 1 + 4 * max_rows + sparse_rows * cfg.index_top;
+    const size_t integers = 3 * size_t(chunk_size) * top + 4 * cfg.experts + 1 + 5 * max_rows + sparse_rows * cfg.index_top;
     const size_t qbytes = max_rows * q8_bytes((std::max(cfg.latent, cfg.max_ff()) + 31) / 32 * 32);
     const size_t bytes = floats * sizeof(float) + integers * sizeof(int) + qbytes;
     return bytes;
