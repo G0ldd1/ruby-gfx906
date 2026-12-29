@@ -1055,7 +1055,7 @@ bool FoldKvCache::decode_attn(
     static bool s_logged_active = false;
     if (!s_logged_active) {
         s_logged_active = true;
-        fprintf(stderr, "fold_kv: v4 active decode (n_kv=%d, cold_pages=%d, n_hot=%d, d=%d, G=%d, n_kv_heads=%d, rope_dims=%d, k_eff=[%d,%d], subblocks=%d)\n",
+        fprintf(stderr, "fold_kv: active decode (v4, n_kv=%d, cold_pages=%d, n_hot=%d, d=%d, G=%d, n_kv_heads=%d, rope_dims=%d, k_eff=[%d,%d], subblocks=%d)\n",
                 n_kv, M, n_hot, d, G, Hkv, cfg.rope_dims, cfg.k_min, cfg.k_max, FOLD_SUBBLOCKS);
     }
 
