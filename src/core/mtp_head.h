@@ -18,6 +18,7 @@ struct MtpHead {
     bool depth_up = false;   // the file's depth 3 raised to 4 (Qwen4, resolve_mtp_head)
     float gap = 0;       // recommended G9_MTP_GAP
     int def_depth = 0;   // --mtp auto's depth when no head file gives one (Qwen4: 2, the speculation controller picks 1 or 2)
+    bool fixed = false;  // the model's drafts run at that fixed depth (or --mtp N) with the full draft vocab: no speculation controller
     float def_gap = 0;   // the model's default gap at depth >= 3 when nothing else sets one (Qwen3.8-27B: 2)
     int vocab = 0;       // recommended draft vocab
     std::string note;    // what was found or skipped, for the log (may be empty)
@@ -29,7 +30,8 @@ MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, con
 // the effective draft settings: explicit flag > environment > head file > the model's default > off. Returns the log line.
 // spec: run the speculation controller where the model has one (Qwen4). Off when the depth is a head file's: its
 // recorded depth / gap / draft vocab were tuned for that head (fixed depth 3 + gap 4 + vocab 65536 for the 12-07 Qwen4
-// head beat the controller on code / edits / tool calls), so --mtp auto with a head file keeps 2.0's behaviour.
+// head beat the controller on code / edits / tool calls), so --mtp auto with a head file keeps 2.0's behaviour. Also off for
+// Flash-Next over two cards (MtpHead::fixed). G9_SPEC_ADAPT=1 turns it on anyway.
 struct MtpSettings { int depth; float gap; int vocab; bool spec = true; };
 std::string mtp_settings(const MtpHead & h, bool has_head, int depth_arg, float gap_arg, int vocab_arg, bool greedy_only,
                          bool greedy, MtpSettings & s);

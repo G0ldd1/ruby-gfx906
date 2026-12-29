@@ -62,6 +62,10 @@ public:
     // half and xjoin exchanges the int8 form (the 32-blocks are independent: the whole row's numbers). Set for one run().
     std::function<void(const void * src, void * dst, int w, int n)> xjoin;   // n rows of w ints -> this half's places in n rows of 2 w
     int xj_kd = 0;
+    // row split: which part of a cut matrix (V4Layout::cut) this card holds (rows cut_rank N .. of the file's Nf). The
+    // affine members' min term (rocblas_sgemm) runs at the whole matrix's row count so rocBLAS picks the whole matrix's
+    // kernel (another M took another reduction order: Flash-Next blk.7 attn_k Q4_K, 256 of 512 rows, an ulp apart)
+    int cut_rank = 0;
     static bool int8_path(const DevMat & W);
     void low_rank(const LowRankMul & m, const float * x, int nt);   // a prefill chunk: fp32 GEMMs
     // G9_HC_PQ: a kernel before the GEMM can write x's int8 rows itself. qx_for gives their places for nt rows of K
@@ -77,6 +81,9 @@ public:
     // ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
     void attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
               int n_head, int n_head_kv, int hd, float scale, int kv_type = 0);
+    // attn's scratch at its largest for chunks of up to nt tokens and up to nkmax keys, allocated now: a model that
+    // sizes a cache from the VRAM left (the expert cache) must not find it taken by the first long prompt. Returns bytes
+    size_t reserve_attn(int nt, int nkmax, int n_head, int n_head_kv, int hd);
     double dq_ms = 0, mm_ms = 0;   // G9_GEMM_PROF=1: per-phase times (synchronising; turns the overlap off)
 private:
     struct Grp {
@@ -104,6 +111,7 @@ private:
     bool skinny_force_ = false;
     unsigned long long skinny_dispatches_ = 0;
     bool skinny_ = false;          // gfx906 fused float GEMV/GEMM, G9_GEMM_SKINNY=1
+    DevBuf mpad_;                  // row split: the min term's weights and output at the whole matrix's rows (cut_rank)
     DevBuf slot_[2];               // fp16 weights: prefetched (slot i & 1 for matmul i), or dequantised in place (slot 0)
     Grp slot_mat_[2];
     int slot_pos_[2] = {-1, -1};

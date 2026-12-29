@@ -54,8 +54,8 @@ add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
 set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
-set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/adapter_stack.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp src/core/launch_vram.cpp src/models/nemochonk/nemochonk_config.cpp)
-foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/gemm.hip src/core/model.cpp
+set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/adapter_stack.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp src/core/launch_vram.cpp src/core/cpu_expert.cpp src/models/nemochonk/nemochonk_config.cpp)
+foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/core/offload.hip src/kernels/gemm.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
           src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip src/models/nemotron-cascade3/cascade.hip src/models/nemochonk/nemochonk.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
@@ -64,7 +64,7 @@ foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dg
 endforeach()
 # the matvecs: mv.hip (the dispatch) and their kernels by family and quant type, so that they compile in parallel. A kernel is
 # instantiated in exactly one of these (src/kernels/mv_common.cuh).
-set(G9_MV_UNITS src/kernels/mv.hip src/kernels/mv_wide.hip src/kernels/mv_ink.hip src/kernels/mv_rs_fold.hip)
+set(G9_MV_UNITS src/kernels/mv.hip src/kernels/mv_xg.hip src/kernels/mv_wide.hip src/kernels/mv_ink.hip src/kernels/mv_rs_fold.hip)
 foreach(u
     generic_small generic_k245 generic_iq1 generic_iq2_x generic_iq2_s generic_iq3_s generic_iq3_xxs generic_q3_k
     generic_q3_k_moe generic_q6_k generic_q6_k_moe fast_iq3_xxs fast_iq3_xxs_moe fast_iq3_s fast_iq3_s_moe fast_iq2_s
@@ -153,6 +153,8 @@ g9_tool(g9-repack-test)
 g9_tool(g9-mvtest)
 g9_tool(g9-shortlist-test)   # the draft head's shortlist kernels alone: identity, survival, time against the whole head
 g9_tool(g9-dqtest)
+g9_tool(g9-typetest)   # every weight type x every MoE matvec path vs ggml CPU dequant (no model file)
+g9_tool(g9-cttest)     # the CPU expert tier's math vs ggml's dequant, and its speed (--bench T); no GPU
 g9_tool(g9-iq-skinny-test)   # reads of 1 .. 16 tokens: the fused kernels against the CPU, and their time against the usual route
 g9_tool(g9-q2route)          # Q2_0 matrices: every dequantized value against ggml's
 g9_tool(g9-kld llama-common)

@@ -454,3 +454,34 @@ These select an older or alternative path that measured slower or equal. They st
 - `G9_ROW_RNC`, `G9_V4_SPILL`
 
 Any of them may be removed once the path it guards has gone a release without a regression.
+
+## Experts in system RAM (Qwen3.8-Flash-Next)
+
+Ruby picks these itself when the model doesn't fit in VRAM ([flash-next.md](flash-next.md)).
+
+| Variable | Default | What it does | When to set it | Status |
+|---|---|---|---|---|
+| `G9_EXP_HOST` | set by the fit check | Comma list of layers whose experts live in pinned system RAM. Ignored with the row split, which keeps them all in VRAM. | Placing layers by hand. | opt-in |
+| `G9_EXP_CACHE` | set by the fit check (one card) | `1`: the most used of those experts are cached in the VRAM left. `0`: whole layers only. Never used with the layer split. | Comparing. | default |
+| `G9_EXP_CACHE_GB` | unset | Most VRAM the cache may take, in GB. | Leaving VRAM for something else. | opt-in |
+| `G9_EXP_CACHE_RESERVE_MB` | g9-server: 1536 + the chats' checkpoints | VRAM the cache leaves free. | Out of GPU memory on a long prompt: raise it. | default |
+| `G9_EXP_PROFILE` | unset | A routing profile file to fill the cache from at load. One for another model is ignored. | If you have one for this model. | opt-in |
+| `G9_CPU_TIER` | 0 | `1`: the CPU computes the experts that miss the cache. | A fast CPU and a slow PCIe link. Try both. | opt-in |
+| `G9_CARDS_HOST` | 0 | `1`: allow `--cards` with experts in RAM. Each card then pins its own copy. | Plenty of RAM. | opt-in |
+| `G9_FIT_PIN_CHECK` | 1 | Refuses to start when the experts to pin don't fit under the [GPU-mapped memory](#gpu-mapped-memory) limit, and names the setting to change. `0`: try anyway. | - | default |
+| `G9_HOST_RAM_GB` | unset | Plans as if the machine had this much RAM (GiB). | Testing a smaller machine's placement. | debug |
+| `G9_HOST_PIN_GB` | half of `G9_HOST_RAM_GB` | That machine's GPU-mapped limit (GiB). | With `G9_HOST_RAM_GB`. | debug |
+| `G9_PLE_DIRECT` | on for tables over 16 GB | Reads the n-gram table straight from disk, not through the page cache. | Comparing. | default |
+| `G9_QSA_G12` | 1 | Flash-Next's attention past token 2051. `0` gives wrong output there. | Never. | debug |
+
+### GPU-mapped memory
+
+Experts in system RAM are pinned for the GPU. Linux limits that, by default to half of your RAM. To see the limit in GB:
+
+```bash
+echo $(( $(cat /sys/module/ttm/parameters/pages_limit) * 4096 / 1000000000 ))
+```
+
+The Coder version of Flash-Next on a 16 GB card needs about 22 GB (estimate), so a machine with 32 GB of RAM needs a
+higher limit. Add `ttm.pages_limit=7340032` (28 GiB) to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, run
+`sudo update-grub` and reboot. That leaves 4 GiB for everything else. I haven't tried this on a real 32 GB machine yet.

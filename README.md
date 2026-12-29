@@ -24,6 +24,8 @@
   <a href="https://ko-fi.com/g0ldd1"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/Ko--fi-support%20Ruby-ff5e5b?logo=ko-fi&logoColor=white"></a>
 </p>
 
+> **You are on the `flash-next` branch:** Ruby 2.2.4 plus unfinished Qwen3.8-Flash-Next support. It is messy and more or less abandoned. See [docs/flash-next.md](docs/flash-next.md).
+
 **Ruby** is an inference engine for the AMD Instinct MI50 and MI60, Radeon VII and Radeon Pro VII (gfx906). It runs Qwen, Muse Glimmer, NemoChonk,
 Nemotron Cascade and Inkling GGUF files with its own GPU kernels, and ships as a Docker image that speaks the OpenAI, Ollama, Anthropic and Gemini APIs.
 

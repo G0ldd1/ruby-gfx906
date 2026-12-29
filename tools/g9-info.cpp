@@ -12,6 +12,11 @@
 // the pair as one fused gate + up + SWIGLU kernel (mv_q8_glu), else 0. G9_LAYOUT / G9_R4 / G9_NO_FUSE apply as in
 // the engine; a tune table (G9_TUNE) is not loaded, so tuned kernel choices are not shown. One card, no split.
 // No GPU needed.
+// --fit-sim CARDS [--ram GIB] [--pin GIB] [--slots N] [--ctx N] [--mtp FILE] [--kv q8_0]: fit_qwen_ctx's own decision (expert
+//   tier, expert cache, hybrid, layer split K, context) for a machine that is not here, on the CPU: CARDS the cards' sizes in
+//   GiB ("16", "16,16": two cards are a layer split, G9_SPLIT=0,1), --ram the RAM (GiB, default 32; 4 of it for the OS), --pin
+//   the GPU-mapped cap (GiB, the kernel's ttm pages_limit: default half the RAM). A card starts with its size less 0.2 GB
+//   free. Then the expert cache each card would get (an estimate). One machine a run: G9_EXP_HOST / G9_SPLIT are set here.
 #include "gguf_file.h"
 #include "config.h"
 #include "../src/models/nemotron-cascade3/cascade.h"
@@ -129,8 +134,102 @@ static void fit_report_glimmer(const GGUFFile & f, const GlimmerConfig & c, doub
         }
 }
 
+// one card's expert cache as ExpertOffload::xc_init would size it (estimate): what the fit left free at the load, the
+// engine's margins (SPARE + MISC are not allocated) back, less xc_init's reserve as g9-server sets it (1024 + 512 MB +
+// the VRAM checkpoints, G9_EXP_RESERVE_AUTO); C experts in each host layer
+static void sim_cache(const GGUFFile & f, const QwenConfig & c, const FitPlan & p, int ctx, int slots, int lo, int hi, int card) {
+    size_t per = 0, host = 0;
+    int nl = 0;
+    for (auto & t : f.tensors()) {
+        if (t.name.rfind("blk.", 0) != 0 || !exp_host(t.name)) continue;
+        const int il = atoi(t.name.c_str() + 4);
+        if (il < lo || il >= hi) continue;
+        try { per += weight_layout(t).mat_bytes; host += t.nbytes; } catch (std::exception &) {}
+        nl += t.name.find("ffn_down_exps") != std::string::npos;
+    }
+    if (!nl) { printf("  card %d: every routed expert of its layers in VRAM\n", card); return; }
+    const char * ce = getenv("G9_EXP_CACHE");
+    const bool cache = ce && atoi(ce);
+    const int n_recr = c.n_layer - c.n_attn_layers();
+    const double st = (double) c.gdn_state_bytes() + (double) std::max(0, n_recr) * c.conv_dim() * (c.ssm_conv - 1) * 4;
+    const double res = (1024.0 + 512.0) * 1048576.0 + (double) slots * std::max(1, 4 / slots) * st, left = (double) p.free - (double) p.need(ctx, slots) + (512.0 + 384.0) * 1048576.0;
+    const double budget = std::max(0.0, left - res);
+    const int C = cache && budget > per ? (int) std::min<double>((budget - per) / per, c.n_expert) : 0;
+    printf("  card %d: %d layers' routed experts in pinned host RAM (%.1f GB); %s\n", card, nl, host / 1e9,
+           cache ? "" : "no expert cache (whole layers read over PCIe)");
+    if (cache)
+        printf("  card %d: expert cache (estimate): %d of %d experts a host layer in VRAM (%.1f GB; %.1f GB free after the load less the %.1f GB reserve)\n",
+               card, C, c.n_expert, C * (double) per / 1e9, budget / 1e9, res / 1e9);
+}
+
+static int fit_sim(const char * path, int argc, char ** argv) {
+    std::vector<double> cards;
+    double ram = 32, pin = -1;
+    int slots = 1, ctx = 262144;
+    bool ctx_given = false, kv_q8 = false;
+    std::string mtp;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&]() -> const char * { if (i + 1 >= argc) throw std::runtime_error(a + " needs a value"); return argv[++i]; };
+        if (a == "--fit-sim") { for (const char * q = next(); *q;) { char * e; cards.push_back(strtod(q, &e)); q = *e == ',' ? e + 1 : e; if (e == q && *q) break; } }
+        else if (a == "--ram") ram = atof(next());
+        else if (a == "--pin") pin = atof(next());
+        else if (a == "--slots") slots = std::max(1, atoi(next()));
+        else if (a == "--ctx") { ctx = atoi(next()); ctx_given = true; }
+        else if (a == "--mtp") mtp = next();
+        else if (a == "--kv") kv_q8 = std::string(next()) == "q8_0";
+    }
+    if (cards.empty() || cards.size() > 2) throw std::runtime_error("--fit-sim wants one or two card sizes in GiB (16 or 16,16)");
+    if (pin < 0) pin = ram / 2;
+    FitSim sim;
+    for (double g : cards) { sim.total.push_back((size_t) (g * 1073741824.0)); sim.free.push_back((size_t) (g * 1073741824.0 - 0.2e9)); }
+    sim.ram_gib = ram; sim.pin_gib = pin;
+    fit_sim_set(&sim);
+    if (cards.size() == 2) setenv("G9_SPLIT", "0,1", 1);
+    GGUFFile f;
+    f.open(path);
+    const ModelConfig mc = load_config(f);
+    if (mc.arch != Arch::QWEN35) throw std::runtime_error("--fit-sim: Qwen models only");
+    const QwenConfig & c = mc.qwen;
+    const bool m = !mtp.empty() && mtp != "0";
+    const int ck = std::max(1, 4 / slots);   // g9-server: VRAM checkpoints a slot
+    printf("fit-sim: %s\n  cards", path);
+    for (double g : cards) printf(" %g GiB", g);
+    printf(" (%s), RAM %g GiB, GPU-mapped cap %g GiB, %d slot%s, KV %s, MTP %s, ctx %s\n", cards.size() == 2 ? "layer split" : "one card", ram, pin,
+           slots, slots > 1 ? "s" : "", kv_q8 ? "q8_0" : "f16", m ? mtp.c_str() : "off", ctx_given ? std::to_string(ctx).c_str() : "default");
+    fflush(stdout);
+    int got = 0;
+    try { got = fit_qwen_ctx(f, c, m, kv_q8, ck, m ? mtp : std::string(), ctx, ctx_given, slots, path); }
+    catch (std::exception & e) { fflush(stderr); printf("  verdict: DOES NOT FIT\n  error: %s\n", e.what()); return 2; }
+    fflush(stderr);
+    const char * eh = getenv("G9_EXP_HOST");
+    printf("  verdict: FITS, ctx %d%s; G9_SPLIT=%s G9_EXP_HOST=%s G9_EXP_CACHE=%s\n", got, slots > 1 ? " a slot" : "",
+           getenv("G9_SPLIT") ? getenv("G9_SPLIT") : "-", eh && *eh ? eh : "-", getenv("G9_EXP_CACHE") ? getenv("G9_EXP_CACHE") : "-");
+    if (cards.size() == 1) {
+        const FitPlan p = fit_qwen(f, c, m, kv_q8, ck, m ? mtp : std::string());
+        printf("  pinned host RAM: %.1f GB of experts; RAM in use about %.1f GB (with 3 GiB for the process and 4 GiB for the OS)\n", p.host / 1e9,
+               (p.host + (7.0 * 1073741824.0)) / 1e9);
+        sim_cache(f, c, p, got, slots, 0, c.n_layer, 0);
+    } else {
+        int a = 0, b = 1, k = 0;
+        sscanf(getenv("G9_SPLIT"), "%d,%d:%d", &a, &b, &k);
+        const FitPlan pf = fit_qwen_part(f, c, m, kv_q8, ck, m ? mtp : std::string(), 0, k, false, 0);
+        const FitPlan ph = fit_qwen_part(f, c, m, kv_q8, ck, m ? mtp : std::string(), k, c.n_layer, true, 1);
+        printf("  pinned host RAM: %.1f GB of experts; RAM in use about %.1f GB (with 3 GiB for the process and 4 GiB for the OS)\n", (pf.host + ph.host) / 1e9,
+               (pf.host + ph.host + 7.0 * 1073741824.0) / 1e9);
+        sim_cache(f, c, pf, got, slots, 0, k, 0);
+        sim_cache(f, c, ph, got, slots, k, c.n_layer, 1);
+    }
+    return 0;
+}
+
 int main(int argc, char ** argv) {
-    if (argc < 2) { fprintf(stderr, "usage: g9-info MODEL.gguf [--keys] [--tensors] [--layouts] [--fit [GB]]\n"); return 1; }
+    if (argc < 2) { fprintf(stderr, "usage: g9-info MODEL.gguf [--keys] [--tensors] [--layouts] [--fit [GB]] [--fit-sim CARDS ...]\n"); return 1; }
+    for (int i = 2; i < argc; ++i)
+        if (!strcmp(argv[i], "--fit-sim")) {
+            try { return fit_sim(argv[1], argc, argv); }
+            catch (std::exception & e) { fprintf(stderr, "error: %s\n", e.what()); return 1; }
+        }
     bool keys = false, tens = false, lays = false, fit = false;
     double fit_gb = 16.0 * 1.073741824 - 0.2;   // as ruby pull: the card less 0.2 GB
     for (int i = 2; i < argc; ++i) {

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <functional>
 #include <thread>
+#include "offload.h"
 #include <memory>
 #include <initializer_list>
 #include <string>
@@ -272,6 +273,7 @@ private:
     void rs_lm(const float * x, float * out, int nt, int64_t ids = 0);   // ids: only the first ids of them
     void rs_row(bool mtp, int64_t off, float * out) const;     // this card's half of a row -> its places in out
     bool q4_attn_cols(int il, int nt, int pbase, bool r8);     // forward_n's dense attention, all columns in one launch
+    bool fn_attn(int il, int nt, int n_kv0, size_t qo);        // G9_FN_ATTN: k_attn_decode's work for gqa 12 (Flash-Next), nt columns
     bool ts_fan() const;                   // a public call to run on both ranks
     template <class F> auto ts_run(F f);   // f(rank 1) on the worker thread, f(*this) here
     void ts_sum(float * x, size_t n);      // the two ranks' partial block outputs, added (no-op without tensor split)
@@ -408,10 +410,22 @@ private:
     // (decode / forward_n: the (token, slot) pairs z = t K + k; a prefill chunk: rows grouped by expert, padded to 8):
     // q8_1 input (myq_), gate / up out, h (q8_1), down out; the shared expert's out; the row tables (prefill)
     DevBuf mlog_, msel_, myq_, mg_, mu_, mhq_, mdn_, msh_, mrow_;
+    DevBuf xgc_;   // G9_FN_XG: the row groups' counters of xg_dn (0 between launches)
     std::vector<int> mids_h_, mrow_h_;
     int mrows_max_ = 0, mnb_ = 0;
     bool moe_check_ = false;               // G9_MOE_CHECK=1 (debug): grouped expert matvecs vs one mv_q8 an expert, first decode step
     std::set<int> moe_checked_;            // the layers G9_MOE_CHECK has checked
+    // the MoE offload engine (src/core/offload.hip): expert cache, prefill staging, CPU expert tier; null when unused
+    std::unique_ptr<ExpertOffload> off_, alt_off_;   // alt_off_: a layer split's other card's (swap_side)
+    bool xc_on(int il) const { return off_ && off_->xc_on(il); }
+    const int * xc_remap(int il, const int * ids, int nz) { return off_ ? off_->xc_remap(il, ids, nz) : nullptr; }
+    void xc_count(int il, const int * ids, int nz) { if (off_) off_->xc_count(il, ids, nz); }
+    bool xs_begin(int il, const DevMat ** Wm, DevMat * xs) { return off_ && off_->xs_begin(il, Wm, xs); }
+    void xs_end() { if (off_) off_->xs_end(); }
+    int xs_dec(int il, DevMat * xd) { return off_ ? off_->xs_dec(il, xd) : -1; }
+    int ct_begin(int il, int nt, const int * ids) { return off_ ? off_->ct_begin(il, nt, ids, xn_.as<float>()) : 0; }
+    const int * ct_gids() const { return off_->ct_gids(); }
+    void ct_end(int il, int nt) { off_->ct_end(il, nt, mdn_.as<float>()); }
     struct SlotState {                     // a parked slot's sequence state (the current slot's lives in the members)
         std::vector<DevBuf> kv_k, kv_v, ssm, conv;
         DevBuf hpend, cl, alt_cl;          // alt_cl: layer split, the far card's commit table
@@ -588,9 +602,20 @@ private:
     DevBuf q4_pool_pos_alt_;   // layer split: the other card's copy (swap_side swaps them)
     DevBuf q4_pool_pos_;   // position of each QSA pool’s first KV row; allocated on first image
     void qsa_index(int il, int nt, int pbase, bool defer);       // indexer cache: raw + pooled keys (phase 2 groundwork)
+    std::shared_ptr<struct FnPleDirect> pd_;                       // n-gram table read with O_DIRECT (qwen4_pledirect.inc), or null
+    bool pd_sub_ = false;                                        // the pending step's rows are queued
+    void pd_init();
+    void pd_submit();
+    std::shared_ptr<struct PleCache> pc_;                        // G9_FN_HST: the table read through one shared row cache (qwen4_plecache.inc), or null
+    std::vector<int32_t> pc_pin_;                                // its entries of the pending step, in gather order (pinned until ple_gather)
+    bool pc_init(int fd, size_t rb);
+    void ple_hint(const int32_t * toks, int n, int pos0);        // G9_PLE_HINT: an MTP call's tokens of the next forward_n, their rows asked for
+    struct PleHint { int np = -1; std::vector<int32_t> t; };
+    std::vector<PleHint> hint_;                                  // by slot: those tokens so far (column j at np + j)
     std::unique_ptr<GGUFFile> pf_;                               // the file holding per_layer_token_embd (null: the model file)
     const TensorInfo * pemb_t_ = nullptr;
-    DevBuf hres_, hxn_, hli_, hlo2_, hgate_, hinj_;              // hc residual [NB][hc E]; mixer: norms, down_inject out, silu(lo), gate, inject
+    DevBuf hres_, hxn_, hli_, hlo2_, hgate_, hinj_, hinjr_;              // hc residual [NB][hc E]; mixer: norms, down_inject out, silu(lo), gate, inject
+    DevBuf hc_part_[16];                                                 // hc_pre split-K partials (G9_HC_PART_OWN: this instance's own, one a card: the layer split runs it on both)
     DevBuf pemb_, pkey_, pval_, pg_, pn_, pconv_;                // PLE: n-gram rows, key, value, gated value, conv input; conv history (2 halves)
     int pcp_ = 0;                                                // the current pconv_ half
     std::vector<int32_t> ptok_;                                  // the last ngram - 1 committed tokens, oldest first (-1: none)

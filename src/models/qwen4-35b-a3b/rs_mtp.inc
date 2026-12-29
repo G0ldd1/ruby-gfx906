@@ -17,6 +17,13 @@
 //    weighted sum) and its router is k_q4_router(_b)'s, as for the trunk: bit for bit. A head's pairs over more than
 //    mv_cols_ columns (prompt chunks) take layer_moe's row-split path, as the trunk's do.
 //    G9_RS_MTP_MOE=0: the experts stay whole (part 1 only).
+// 3. A head on a model k_ffn does not take (G9_RS_MTP_GEN, default on with G9_RS_MTP): Flash-Next (512 experts, top 10,
+//    ff 640, E 2560; its head file's routed experts are Q8_0, 3 x 0.89 GB mirrored on both cards today) has them cut
+//    by output rows as the trunk's, and layer_moe's generic row-split path runs them (grouped matvecs on this card's
+//    half rows, SwiGLU on Fr rows, the halves joined before down: the trunk's path on such a model, branch fn-rs).
+//    Each number is still computed whole by one card with the one-card kernel, so the drafts are those of the mirrored
+//    head; each card holds half (~1.34 GB a card back). Without that generic path (fn-2card alone) a cut head throws
+//    as the trunk does. G9_RS_MTP_GEN=0: mirrored, as before.
 
 static bool rs_mtp_on() {
     static const bool on = !getenv("G9_RS_MTP") || atoi(getenv("G9_RS_MTP")) != 0;
@@ -25,6 +32,19 @@ static bool rs_mtp_on() {
 static bool rs_mtp_moe_on() {
     static const bool on = rs_mtp_on() && (getenv("G9_RS_MTP_MOE") && atoi(getenv("G9_RS_MTP_MOE")) != 0);
     return on;
+}
+static bool rs_mtp_gen_on() {
+    static const bool on = rs_mtp_on() && (!getenv("G9_RS_MTP_GEN") || atoi(getenv("G9_RS_MTP_GEN")) != 0);
+    return on;
+}
+// the experts k_ffn takes (Qwen4's): their MTP block is cut under G9_RS_MTP_MOE; any other qwen4 MoE model's under
+// G9_RS_MTP_GEN (part 3)
+static bool rs_mtp_kffn_shape(const QwenConfig & c) {
+    return c.n_expert == rs::NE && c.n_expert_used == rs::KX && c.expert_ff == rs::FF && c.n_embd == Q4_E;
+}
+static bool rs_mtp_cut_on(const QwenConfig & c) {
+    if (!c.qwen4 || !c.moe || c.gate_up_merged) return false;
+    return rs_mtp_kffn_shape(c) ? rs_mtp_moe_on() : rs_mtp_gen_on() && c.expert_ff % 128 == 0;   // Fr: whole 64-row groups
 }
 
 namespace rsm {
@@ -41,10 +61,10 @@ __global__ void __launch_bounds__(256) k_rs_mtp_h(const float * __restrict__ s, 
     if (i < n) d[i] = s[i] + 0.0f;
 }
 
-// rs_slice's hook: the MTP block's routed experts of an all-Q8_0 head (the types and sizes k_ffn takes), cut as the trunk's
+// rs_slice's hook: the MTP block's routed experts, cut as the trunk's: an all-Q8_0 head of k_ffn's shape (part 2), any quantized head of another qwen4 MoE model (part 3)
 static bool rs_mtp_cut(const QwenConfig & c, const TensorInfo & t) {
-    if (!rs_mtp_moe_on() || !c.qwen4 || !c.moe || c.gate_up_merged || t.type != GGML_TYPE_Q8_0) return false;
-    if (c.n_expert != rs::NE || c.n_expert_used != rs::KX || c.expert_ff != rs::FF || c.n_embd != Q4_E) return false;
+    if (!rs_mtp_cut_on(c)) return false;
+    if (rs_mtp_kffn_shape(c) ? t.type != GGML_TYPE_Q8_0 : !ggml_is_quantized(t.type)) return false;   // k_ffn: Q8_0; the generic path: any quant
     if (t.name.rfind("blk.", 0) != 0 || std::stoi(t.name.substr(4)) != c.n_layer) return false;
     const std::string & n = t.name;
     auto ends = [&](const char * s) { const size_t k = strlen(s); return n.size() >= k && n.compare(n.size() - k, k, s) == 0; };
@@ -73,7 +93,7 @@ const float * Qwen35::rs_mtp_h(const float * h, size_t n) {
 
 // layer_moe's hook: the MTP block's experts were cut at load (rs_mtp_cut): its FFN runs as a row-split layer
 bool Qwen35::rs_mtp_moe(int il) const {
-    if (!rs_ || il != c_.n_layer || !rs_mtp_moe_on() || c_.gate_up_merged) return false;
+    if (!rs_ || il != c_.n_layer || !rs_mtp_cut_on(c_)) return false;
     const std::string n = L(il, "ffn_gate_exps.weight");
     const DevMat * W = w_.find_mat(n);
     if (!W && mf_) W = mw_.find_mat(n);

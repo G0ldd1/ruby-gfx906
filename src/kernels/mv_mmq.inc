@@ -36,6 +36,9 @@ static __device__ __forceinline__ void mmq_load(const uint8_t * sb, int lane, ui
 #define MD(ib) h2f_bits((uint32_t) yq[(ib) * 9] & 0xFFFFu)
 
 template <ggml_type T> struct Mmq { static constexpr bool ok = false; };
+// 64-weight parts a superblock (decoded and dotted one at a time): 1, Q2_0 2 (its blocks are 64 weights, g = 2)
+template <ggml_type T> constexpr int mmq_parts = 1;
+template <> inline constexpr int mmq_parts<GGML_TYPE_Q2_0> = 2;
 
 // ---- NVFP4 (g = 1, W = 9): d[4] ue4m3 @0 (one a 16 weights), qs[32] @4. Sub-block is (16 weights): bytes 4 + 8 is ..
 // + 7, low nibbles weights 0..7, high nibbles 8..15 (Fast<NVFP4>::block). q[8 ib + i] pairs with the q8_1 int MQ(ib, i).
@@ -88,6 +91,63 @@ template <> struct Mmq<GGML_TYPE_Q8_0> {
         }
     }
 };
+// ---- IQ4_NL (g = 2, W = 9): block 0 d @0, qs[16] @2 (unaligned: alignbyte); block 1 d @18, qs @20 (aligned). qs byte i:
+// low nibble = weight i, high nibble = weight 16 + i, each an index into kvalues_iq4nl (Fast<IQ4_NL>::block's tab16).
+// One integer sum a q8_1 block (the matvec sums its two 16-weight halves in float), then acc += (d dy) * float(sum) as Q8_0.
+template <> struct Mmq<GGML_TYPE_IQ4_NL> {
+    static constexpr bool ok = true;
+    static constexpr int NS = 2;
+    static __device__ __forceinline__ void decode(const uint32_t * w, int (&q)[16], float (&d)[NS]) {
+        const uint32_t t[4] = {0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u};   // kvalues_iq4nl
+#pragma unroll
+        for (int ib = 0; ib < 2; ++ib)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t v = rd32_(w, 18 * ib + 2 + 4 * i);
+                q[8 * ib + i] = tab16(v & 0x0F0F0F0Fu, t);              // weights 4i .. 4i + 3       <-> MQ(ib, i)
+                q[8 * ib + 4 + i] = tab16((v >> 4) & 0x0F0F0F0Fu, t);   // weights 16 + 4i .. 19 + 4i <-> MQ(ib, 4 + i)
+            }
+        d[0] = h2f_bits(w[0] & 0xFFFFu);
+        d[1] = h2f_bits(w[4] >> 16);
+    }
+    static __device__ __forceinline__ void dot(const int (&q)[16], const float (&d)[NS], const CAS int * yq, float & acc) {
+        Mmq<GGML_TYPE_Q8_0>::dot(q, d, yq, acc);
+    }
+};
+
+// ---- Q2_0 (g = 2, W = 9): 64-weight blocks, so a superblock is 4 q8_1 blocks, taken as two parts (mmq_parts = 2), part
+// p = block p: d @18p, qs[16] @18p + 2 (block 0 unaligned: alignbyte). Crumb k of qs byte m = weight 4m + k, value
+// crumb - 1 (ggml's vec_dot_q2_0_q8_1 table 0x020100FF); q[m] = byte m's 4 weights (MQ(m / 8, m % 8)): the crumbs of a
+// word's 4 bytes split by k, mapped, then a 4 x 4 byte transpose (v_perm). acc += (d dy) * float(sum) a q8_1 block.
+template <> struct Mmq<GGML_TYPE_Q2_0> {
+    static constexpr bool ok = true;
+    static constexpr int NS = 1;
+    static __device__ __forceinline__ void decode(const uint32_t * w, int p, int (&q)[16], float (&d)[NS]) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t v = rd32_(w, 18 * p + 2 + 4 * i);   // qs bytes 4i .. 4i + 3
+            uint32_t c[4];   // byte b of c[k] = crumb k of byte b of v, as int8 crumb - 1
+#pragma unroll
+            for (int k = 0; k < 4; ++k) c[k] = __builtin_amdgcn_perm(0x020100FFu, 0x020100FFu, (v >> (2 * k)) & 0x03030303u);
+            const uint32_t lo01 = __builtin_amdgcn_perm(c[1], c[0], 0x05010400u), hi01 = __builtin_amdgcn_perm(c[1], c[0], 0x07030602u);
+            const uint32_t lo23 = __builtin_amdgcn_perm(c[3], c[2], 0x05010400u), hi23 = __builtin_amdgcn_perm(c[3], c[2], 0x07030602u);
+            q[4 * i + 0] = (int) __builtin_amdgcn_perm(lo23, lo01, 0x05040100u);   // byte 4i:     crumbs 0..3
+            q[4 * i + 1] = (int) __builtin_amdgcn_perm(lo23, lo01, 0x07060302u);   // byte 4i + 1
+            q[4 * i + 2] = (int) __builtin_amdgcn_perm(hi23, hi01, 0x05040100u);   // byte 4i + 2
+            q[4 * i + 3] = (int) __builtin_amdgcn_perm(hi23, hi01, 0x07060302u);   // byte 4i + 3
+        }
+        d[0] = h2f_bits(p == 0 ? (w[0] & 0xFFFFu) : (w[4] >> 16));
+    }
+    static __device__ __forceinline__ void dot(const int (&q)[16], const float (&d)[NS], const CAS int * yq, float & acc) {
+#pragma unroll
+        for (int ib = 0; ib < 2; ++ib) {
+            int s = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s = __builtin_amdgcn_sdot4(q[8 * ib + i], MQ(ib, i), s, false);
+            acc = fmaf(d[0] * MD(ib), (float) s, acc);
+        }
+    }
+};
 #undef MQ
 #undef MD
 
@@ -97,7 +157,7 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQ_
         size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
         int N, int nsb, size_t rg_bytes) {
     constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4, BPQ = QT<T>::qk / QK8_1, SBQ = G * BPQ;
-    static_assert(SBQ == 2 && W * 4 == G * BS, "MMQ: a superblock is 64 weights, whole words");
+    static_assert(SBQ == 2 * mmq_parts<T> && mmq_parts<T> <= 2 && W * 4 == G * BS, "MMQ: a superblock is one or two 64-weight parts, whole words");
     const int2 it = items[blockIdx.y];
     const int e = it.x & 0xFFFF, nr = it.x >> 16, r0 = it.y;
     if (nr == 0) return;   // a (0, 0) filler item: item lists built on the device, launched with an upper-bound count
@@ -114,13 +174,22 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQ_
         if (j + 1 < nsb) mmq_load<W>(base + (size_t) (j + 1) * W * 256, lane, wb);
         int q[16];
         float d[Mmq<T>::NS];
-        Mmq<T>::decode(wa, q, d);
+        if constexpr (mmq_parts<T> == 1) Mmq<T>::decode(wa, q, d);
+        else Mmq<T>::decode(wa, 0, q, d);
         const CAS int * yj = y0 + (int64_t) j * SBQ * 9;
 #pragma unroll
         for (int c = 0; c < NC / 8; ++c)
             if (c * 8 < nr)   // uniform: nr is a multiple of 8 (rows padded by expert)
 #pragma unroll
                 for (int t = 0; t < 8; ++t) Mmq<T>::dot(q, d, yj + (int64_t) (c * 8 + t) * yc, acc[c * 8 + t]);
+        if constexpr (mmq_parts<T> == 2) {   // Q2_0: the superblock's second 64-weight part (one part: the code above only)
+            Mmq<T>::decode(wa, 1, q, d);
+#pragma unroll
+            for (int c = 0; c < NC / 8; ++c)
+                if (c * 8 < nr)
+#pragma unroll
+                    for (int t = 0; t < 8; ++t) Mmq<T>::dot(q, d, yj + 2 * 9 + (int64_t) (c * 8 + t) * yc, acc[c * 8 + t]);
+        }
 #pragma unroll
         for (int w = 0; w < W; ++w) wa[w] = wb[w];
     }
@@ -166,7 +235,8 @@ static __device__ __forceinline__ void mmqk_scale_min(const uint32_t * w, int S,
 // = sub-block 2c (q8_1 block 0 of the chunk), high nibbles = sub-block 2c + 1.
 template <> struct Mmqk<GGML_TYPE_Q4_K> {
     static constexpr bool ok = true;
-    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[4]) {
+    static constexpr int NS = 4;   // scale array size (the caller's float s[NS])
+    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[NS]) {
         const uint32_t dm = rd32_(w, B0);
         const float d = h2f_bits(dm & 0xFFFFu), dmin = h2f_bits(dm >> 16);
 #pragma unroll
@@ -182,7 +252,7 @@ template <> struct Mmqk<GGML_TYPE_Q4_K> {
             s[k] = d * (float) sc; s[2 + k] = dmin * (float) m;
         }
     }
-    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], YP yq, float & acc) {
+    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[NS], YP yq, float & acc) {
 #pragma unroll
         for (int ib = 0; ib < 2; ++ib) {
             int t = 0;
@@ -198,7 +268,8 @@ template <> struct Mmqk<GGML_TYPE_Q4_K> {
 // | bit 2c of qh[l] << 4; of sub-block 2c + 1: high nibble | bit 2c + 1 of qh[l] << 4.
 template <> struct Mmqk<GGML_TYPE_Q5_K> {
     static constexpr bool ok = true;
-    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[4]) {
+    static constexpr int NS = 4;   // scale array size (the caller's float s[NS])
+    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[NS]) {
         const uint32_t dm = rd32_(w, B0);
         const float d = h2f_bits(dm & 0xFFFFu), dmin = h2f_bits(dm >> 16);
 #pragma unroll
@@ -214,7 +285,7 @@ template <> struct Mmqk<GGML_TYPE_Q5_K> {
             s[k] = d * (float) sc; s[2 + k] = dmin * (float) m;
         }
     }
-    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], YP yq, float & acc) {
+    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[NS], YP yq, float & acc) {
         Mmqk<GGML_TYPE_Q4_K>::dot(q, s, yq, acc);
     }
 };
@@ -225,7 +296,8 @@ template <> struct Mmqk<GGML_TYPE_Q5_K> {
 // Chunk c = 2n + hi: q8_1 block 0 = q1 (hi 0) / q3 (hi 1), block 1 = q2 / q4.
 template <> struct Mmqk<GGML_TYPE_Q6_K> {
     static constexpr bool ok = true;
-    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[4]) {
+    static constexpr int NS = 4;   // scale array size (the caller's float s[NS])
+    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[NS]) {
         const int n = c >> 1, hi = c & 1;
         const float d = h2f_bits(rd16_(w, B0 + 208));
 #pragma unroll
@@ -240,7 +312,7 @@ template <> struct Mmqk<GGML_TYPE_Q6_K> {
 #pragma unroll
         for (int k = 0; k < 4; ++k) s[k] = d * (float) (int8_t) rd8_(w, B0 + 192 + o + k);
     }
-    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], YP yq, float & acc) {
+    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[NS], YP yq, float & acc) {
 #pragma unroll
         for (int ib = 0; ib < 2; ++ib) {
             int ta = 0, tb = 0;
@@ -265,7 +337,8 @@ static __device__ __forceinline__ int iq4nl_lut(uint32_t q) {
 }
 template <> struct Mmqk<GGML_TYPE_IQ4_XS> {
     static constexpr bool ok = true;
-    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[4]) {
+    static constexpr int NS = 4;   // scale array size (the caller's float s[NS])
+    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[NS]) {
         const uint32_t w0 = rd32_(w, B0), sl = rd32_(w, B0 + 4);
         const float d = h2f_bits(w0 & 0xFFFFu);
         const uint32_t sh = w0 >> 16;
@@ -283,7 +356,7 @@ template <> struct Mmqk<GGML_TYPE_IQ4_XS> {
         }
         s[2] = s[3] = 0.0f;
     }
-    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], YP yq, float & acc) {
+    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[NS], YP yq, float & acc) {
 #pragma unroll
         for (int ib = 0; ib < 2; ++ib) {
             int t = 0;
@@ -380,6 +453,9 @@ template <> struct Mmqk<GGML_TYPE_Q2_K> {
 template <ggml_type T> constexpr int mmqk_lds = 0;
 template <> inline constexpr int mmqk_lds<GGML_TYPE_IQ3_XXS> = 256;
 template <> inline constexpr int mmqk_lds<GGML_TYPE_IQ3_S> = 512;
+template <> inline constexpr int mmqk_lds<GGML_TYPE_IQ2_XXS> = 512;
+template <> inline constexpr int mmqk_lds<GGML_TYPE_IQ2_XS> = 1024;
+template <> inline constexpr int mmqk_lds<GGML_TYPE_IQ2_S> = 2048;
 
 // IQ3_XXS (98 bytes): d (half) @0, qs[64] @2 (grid indices, 8 a sub-block), aux32[8] @66 (4 x 7 sign bits + 4-bit ls).
 // Sub-block j: 8 grid words (4 weights each), signs from aux_j; scale d (ls + 0.5) / 2 (ggml dequant). No mins.
@@ -429,9 +505,106 @@ template <> struct Mmqk<GGML_TYPE_IQ3_S> {
         s[2] = s[3] = 0.0f;
     }
 };
+// IQ2_XXS / IQ2_XS / IQ2_S (codebook grids of 8 magnitudes, two words a grid entry in LDS): the integer scale math of
+// Fast<T>::block (the matvec path), so each sub-block's integer sum is the same; s[4] = d, the ls values in s[0..3]
+// (NS = 6; the other types keep NS = 4, so their code is unchanged).
+// IQ2_XXS (66 bytes): d @0, per sub-block j 8 bytes @2 + 8j: 4 grid indices + aux32 (4 x 7 sign bits, ls in the top 4).
+template <> struct Mmqk<GGML_TYPE_IQ2_XXS> {
+    static constexpr bool ok = true;
+    static constexpr int NS = 6;
+    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[NS], const uint32_t * lds) {
+        s[4] = h2f_bits(rd16_(w, B0));
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int j = 2 * c + k;
+            const uint32_t q2 = rd32_(w, B0 + 2 + 8 * j), aux = rd32_(w, B0 + 6 + 8 * j);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t gi = (q2 >> (8 * l)) & 0xFF;
+                const uint32_t s8 = ksigns8(__builtin_amdgcn_ubfe(aux, 7 * l, 7));
+                q[8 * k + 2 * l] = apply_sgn(lds[2 * gi], s8 & 15);
+                q[8 * k + 2 * l + 1] = apply_sgn(lds[2 * gi + 1], s8 >> 4);
+            }
+            s[k] = (float) (int) (aux >> 27 | 1);
+        }
+    }
+    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[NS], YP yq, float & acc) {
+#pragma unroll
+        for (int ib = 0; ib < 2; ++ib) {
+            int t = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) t = __builtin_amdgcn_sdot4(q[8 * ib + i], MQ(ib, i), t, false);
+            const int sumi = t * (int) s[ib] / 8;
+            acc = fmaf(s[4] * (float) sumi, MD(ib), acc);
+        }
+    }
+};
+// two 16-weight halves a sub-block, ls0 / ls1 (s[2k], s[2k + 1]): (s0 ls0 + s1 ls1 + (s0 + s1) / 2) / 4
+template <class YP> static __device__ __forceinline__ void mmqk_iq2_dot(const int (&q)[16], const float (&s)[6], YP yq, float & acc) {
+#pragma unroll
+    for (int ib = 0; ib < 2; ++ib) {
+        int s0 = 0, s1 = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s0 = __builtin_amdgcn_sdot4(q[8 * ib + i], MQ(ib, i), s0, false);
+#pragma unroll
+        for (int i = 4; i < 8; ++i) s1 = __builtin_amdgcn_sdot4(q[8 * ib + i], MQ(ib, i), s1, false);
+        const int sumi = (s0 * (int) s[2 * ib] + s1 * (int) s[2 * ib + 1] + (s0 + s1) / 2) / 4;
+        acc = fmaf(s[4] * (float) sumi, MD(ib), acc);
+    }
+}
+// IQ2_XS (74 bytes): d @0, qs[32] u16 @2 (9-bit grid index | 7 sign bits << 9), scales[8] @66 (ls0 low nibble, ls1 high).
+template <> struct Mmqk<GGML_TYPE_IQ2_XS> {
+    static constexpr bool ok = true;
+    static constexpr int NS = 6;
+    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[NS], const uint32_t * lds) {
+        s[4] = h2f_bits(rd16_(w, B0));
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int j = 2 * c + k;
+            const uint32_t qa = rd32_(w, B0 + 2 + 8 * j), qb = rd32_(w, B0 + 6 + 8 * j), sc = rd8_(w, B0 + 66 + j);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t v = ((l < 2 ? qa : qb) >> (16 * (l & 1))) & 0xFFFF;
+                const uint32_t gi = v & 0x1FF, s8 = ksigns8(v >> 9);
+                q[8 * k + 2 * l] = apply_sgn(lds[2 * gi], s8 & 15);
+                q[8 * k + 2 * l + 1] = apply_sgn(lds[2 * gi + 1], s8 >> 4);
+            }
+            s[2 * k] = (float) (int) (sc & 0x0F);
+            s[2 * k + 1] = (float) (int) (sc >> 4);
+        }
+    }
+    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[NS], YP yq, float & acc) { mmqk_iq2_dot(q, s, yq, acc); }
+};
+// IQ2_S (82 bytes): d @0, qs[32] @2 (grid low bytes), signs[32] @34, qh[8] @66 (2 high index bits each), scales[8] @74.
+template <> struct Mmqk<GGML_TYPE_IQ2_S> {
+    static constexpr bool ok = true;
+    static constexpr int NS = 6;
+    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[NS], const uint32_t * lds) {
+        s[4] = h2f_bits(rd16_(w, B0));
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int j = 2 * c + k;
+            const uint32_t qs = rd32_(w, B0 + 2 + 4 * j), sg = rd32_(w, B0 + 34 + 4 * j);
+            const uint32_t qh = rd8_(w, B0 + 66 + j), sc = rd8_(w, B0 + 74 + j);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t gi = ((qs >> (8 * l)) & 0xFF) | ((qh << (8 - 2 * l)) & 0x300);
+                const uint32_t sp = (sg >> (8 * l)) & 0xFF;
+                q[8 * k + 2 * l] = apply_sgn(lds[2 * gi], sp & 15);
+                q[8 * k + 2 * l + 1] = apply_sgn(lds[2 * gi + 1], sp >> 4);
+            }
+            s[2 * k] = (float) (int) (sc & 0x0F);
+            s[2 * k + 1] = (float) (int) (sc >> 4);
+        }
+    }
+    template <class YP> static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[NS], YP yq, float & acc) { mmqk_iq2_dot(q, s, yq, acc); }
+};
 template <ggml_type T> static __device__ __forceinline__ void mmqk_lds_init(uint32_t * lds) {
     if constexpr (T == GGML_TYPE_IQ3_XXS) for (int i = threadIdx.x; i < 256; i += blockDim.x) lds[i] = iq3xxs_grid[i];
     if constexpr (T == GGML_TYPE_IQ3_S) for (int i = threadIdx.x; i < 512; i += blockDim.x) lds[i] = iq3s_grid[i];
+    if constexpr (T == GGML_TYPE_IQ2_XXS) for (int i = threadIdx.x; i < 512; i += blockDim.x) lds[i] = ((const uint32_t *) iq2xxs_grid)[i];
+    if constexpr (T == GGML_TYPE_IQ2_XS) for (int i = threadIdx.x; i < 1024; i += blockDim.x) lds[i] = ((const uint32_t *) iq2xs_grid)[i];
+    if constexpr (T == GGML_TYPE_IQ2_S) for (int i = threadIdx.x; i < 2048; i += blockDim.x) lds[i] = ((const uint32_t *) iq2s_grid)[i];
 }
 
 #undef MQ
@@ -461,7 +634,7 @@ static __device__ __forceinline__ void mmqk_load(const uint8_t * sb, int lane, u
 #include "qwen4_r11.inc"
 #undef G9_R11_MMQ
 
-template <ggml_type T> constexpr int mmqk_ns = (T == GGML_TYPE_Q2_K ? 8 : 4);
+template <ggml_type T> constexpr int mmqk_ns = (T == GGML_TYPE_Q2_K ? 8 : T == GGML_TYPE_IQ2_XXS || T == GGML_TYPE_IQ2_XS || T == GGML_TYPE_IQ2_S ? 6 : 4);
 template <ggml_type T> constexpr bool mmqk_iq3 = T == GGML_TYPE_IQ3_XXS || T == GGML_TYPE_IQ3_S;
 
 template <ggml_type T, class YP>

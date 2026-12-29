@@ -85,26 +85,43 @@ def banner(t):
     return svg(W, H, "".join(b), "Ruby: fast LLM inference for AMD gfx906 GPUs")
 
 
+SOCIAL_LINES = [
+    ("Fast LLM inference for AMD gfx906 GPUs", FONT, 30, "ink"),
+    ("AMD gfx906 GPU 向けの高速 LLM 推論",
+     "'Noto Sans CJK JP','Hiragino Sans','Yu Gothic UI','Meiryo',sans-serif", 26, "ink2"),
+    ("面向 AMD gfx906 GPU 的高速 LLM 推理",
+     "'Noto Sans CJK SC','PingFang SC','Microsoft YaHei',sans-serif", 26, "ink2"),
+    ("Быстрый инференс LLM на GPU AMD gfx906", FONT, 26, "ink2"),
+]
+
+
 def social():
+    """GitHub social card: logo, the tagline in English, Japanese, Chinese and Russian, the supported cards."""
     t = THEMES["dark"]
     W, H = 1280, 640
-    lw = 640
+    lw = 520
     lx = (W - lw) / 2
-    logo, lh = place(t["logo"], lx, 140, lw)
-    chips = ["MTP speculative decoding", "int8 prefill GEMMs", "OpenAI-compatible server", "KLD-gated quality"]
-    cw = [26 + 10.2 * len(c) for c in chips]
-    gap = 14
+    ly = 64
+    logo, lh = place(t["logo"], lx, ly, lw)
+    y = ly + lh + 66
+    txt = []
+    for s, fam, size, ink in SOCIAL_LINES:
+        txt.append(f'<text x="{W / 2}" y="{y:.0f}" font-size="{size}" font-family="{fam}" '
+                   f'text-anchor="middle" fill="{t[ink]}">{s}</text>')
+        y += size + 22
+    chips = ["Instinct MI50", "Instinct MI60", "Radeon VII", "Radeon Pro VII"]
+    cw = [40 + 10.2 * len(c) for c in chips]
+    gap = 12
     cx = (W - sum(cw) - gap * (len(chips) - 1)) / 2
-    cy = 140 + lh + 104
+    cy = y + 6
     ch = []
     for c, w in zip(chips, cw):
-        ch.append(f'<rect x="{cx:.1f}" y="{cy}" width="{w:.1f}" height="40" rx="20" fill="{t["card"]}" stroke="{t["line"]}"/>'
-                  f'<text x="{cx + w / 2:.1f}" y="{cy + 26}" font-size="18" text-anchor="middle" fill="{t["ink2"]}">{c}</text>')
+        ch.append(f'<rect x="{cx:.1f}" y="{cy:.0f}" width="{w:.1f}" height="36" rx="18" fill="{t["card"]}" stroke="{t["line"]}"/>'
+                  f'<text x="{cx + w / 2:.1f}" y="{cy + 24:.0f}" font-size="18" text-anchor="middle" fill="{t["ink2"]}">{c}</text>')
         cx += w + gap
     b = [f'<rect width="{W}" height="{H}" fill="{t["bg"]}"/>',
-         traces(W, H, t["trace"], 11, n=40, keep_out=(lx - 80, 100, lx + lw + 80, cy + 60)), logo,
-         f'<text x="{W / 2}" y="{140 + lh + 62}" font-size="32" text-anchor="middle" fill="{t["ink"]}">'
-         f'Fast LLM inference for AMD gfx906 GPUs (Instinct MI50)</text>', "".join(ch)]
+         traces(W, H, t["trace"], 11, n=40, keep_out=(lx - 140, 40, lx + lw + 140, cy + 56)), logo,
+         "".join(txt), "".join(ch)]
     return svg(W, H, "".join(b), "Ruby: fast LLM inference for AMD gfx906 GPUs")
 
 

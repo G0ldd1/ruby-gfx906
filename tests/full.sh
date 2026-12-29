@@ -28,10 +28,10 @@ if [ -z "$PREV" ]; then res full.prev FAIL "layers D-I compare with the last rel
 docker image inspect "$PREV" > /dev/null 2>&1 || { res full.prev FAIL "no image $PREV"; finish; }
 [ -x "$NODE" ] && [ -f "$G9_TEST_OPENAI" ] || res D.sdk.setup FAIL "node ($NODE) or the OpenAI SDK (G9_TEST_OPENAI=$G9_TEST_OPENAI) missing"
 [ -f "$G9_TEST_ANTHROPIC" ] || res D.sdk.setup-anthropic FAIL "the Anthropic SDK (G9_TEST_ANTHROPIC=$G9_TEST_ANTHROPIC) missing"
-gen() {   # gen WHICH(cur|prev) MODELPATH ARGS...: g9-gen from the image, the model's folder at /models
+gen() {   # gen WHICH(cur|prev) MODELPATH ARGS...: g9-gen from the image, the model's folder at /models, with the model line's switches ($env)
   local im=$IMG; [ "$1" = prev ] && im=$PREV; local m=$2; shift 2
   timeout 1800 docker run --rm --label ruby.test=$TLAB --device=/dev/kfd --device=/dev/dri --group-add video --group-add "$(getent group render | cut -d: -f3)" \
-    --security-opt seccomp=unconfined -v "$(dirname "$m"):/models:ro" "$im" g9-gen "/models/$(basename "$m")" "$@" < /dev/null
+    --security-opt seccomp=unconfined -v "$(dirname "$m"):/models:ro" $(sw_args $env) "$im" g9-gen "/models/$(basename "$m")" "$@" < /dev/null
 }
 cool() {   # wait (up to 10 min) for the GPU edge under 45 C: speed numbers come from a cool card
   local c h i; c=$(gpu_card); h=$(ls "$c"/hwmon/hwmon*/temp1_input 2>/dev/null | head -1); [ -n "$h" ] || return 0
@@ -130,14 +130,18 @@ while read -r name dir file env; do
     else res E.$name.image.same-as-prev FAIL "differs from the previous release ($pj)"; fi
   elif [ "$mp" != - ] && [ -n "$mp" ]; then
     layer E "vision: $name"
-    for w in cur prev; do
+    # Qwen3.8-Flash-Next: the previous release image cannot load it, so this image only, the encoder on the GPU
+    # (G9_VISION_GPU=1, G9_VISION_FIT), compared with tests/golden/E-NAME.json (--bless writes it); video too
+    fn=; ews="cur prev"; eenv=; [[ $name == flash-next* ]] && { fn=1; ews=cur; eenv=G9_VISION_GPU=1; }
+    for w in $ews; do
       IMG=$SRV_IMG_SAVE; [ $w = prev ] && IMG=$PREV
-      if ! SRV_VOL="-v $(models_dir):/all:ro" srv_start "$name-E-$w" "$(dirname "$M")" "$(basename "$M")" $env MMPROJ="/all/$mp"; then res E.$name.start-$w FAIL "server did not come up"; srv_stop "$name-E-$w"; continue; fi
+      if ! SRV_VOL="-v $(models_dir):/all:ro" srv_start "$name-E-$w" "$(dirname "$M")" "$(basename "$M")" $env $eenv MMPROJ="/all/$mp"; then res E.$name.start-$w FAIL "server did not come up"; srv_stop "$name-E-$w"; continue; fi
       timeout 1800 python3 -I "$T/vision.py" $PORT "$OUT/E-$name-$w.json" "$T/img" > "$OUT/E-$name-$w.txt" 2>&1; rc=$?
       [ $w != cur ] || ENDED[vision]=$rc
       timeout 900 python3 -I "$T/chatdemo.py" $PORT "$OUT" "E-$name-chat-$w" image > "$OUT/E-$name-chat-$w.txt" 2>&1; rc=$?
       [ $w != cur ] || ENDED[vchat]=$rc
-      [ $w = cur ] && [[ $name == qwen* ]] && { timeout 1800 python3 -I "$T/video.py" $PORT "$OUT/E-$name-video.json" "$T/img" > "$OUT/E-$name-video.txt" 2>&1; ENDED[video]=$?; }
+      [ $w = cur ] && [[ $name == qwen* || -n $fn ]] && { timeout 1800 python3 -I "$T/video.py" $PORT "$OUT/E-$name-video.json" "$T/img" > "$OUT/E-$name-video.txt" 2>&1; ENDED[video]=$?; }
+      [ -n "$fn" ] && docker logs "$TPRE-$name-E-$w" 2>&1 | grep -E "encoder|Vision:|^fit:" > "$OUT/E-$name-encoder-$w.txt"
       srv_stop "$name-E-$w"; gpu_clean "after $name E $w" || break 2
     done
     IMG=$SRV_IMG_SAVE
@@ -145,11 +149,20 @@ while read -r name dir file env; do
     while read -r st c detail; do res "${c/D.chat./E.$name.chat-}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-chat-cur.txt")
     ended E.$name.vision-end "$OUT/E-$name-cur.txt" "${ENDED[vision]:-1}"
     ended E.$name.chat-end "$OUT/E-$name-chat-cur.txt" "${ENDED[vchat]:-1}"
-    if [[ $name == qwen* ]]; then   # video (new in 2.0: no previous-release comparison; the checks are exact on their own)
+    if [[ $name == qwen* || -n $fn ]]; then   # video (new in 2.0: no previous-release comparison; the checks are exact on their own)
       ended E.$name.video-end "$OUT/E-$name-video.txt" "${ENDED[video]:-1}"
       while read -r st c detail; do res "${c/V./E.$name.video.}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-video.txt" 2>/dev/null)
     fi
+    if [ -n "$fn" ]; then   # GPU encoder in use (the log says which), replies equal to the blessed ones
+      if grep -q "ROCm" "$OUT/E-$name-encoder-cur.txt" 2>/dev/null; then res E.$name.gpu-encoder PASS "images encoded on $(grep -m1 -o "ROCm[0-9]*" "$OUT/E-$name-encoder-cur.txt")"
+      else res E.$name.gpu-encoder FAIL "the encoder did not run on the GPU (E-$name-encoder-cur.txt)"; fi
+      eg="$T/golden/E-$name.json"
+      if [ "${BLESS:-0}" = 1 ] && [ -s "$OUT/E-$name-cur.json" ]; then cp "$OUT/E-$name-cur.json" "$eg"; res E.$name.golden PASS "blessed $eg"
+      elif [ ! -f "$eg" ]; then res E.$name.golden FAIL "no $eg (release.sh --bless writes it)"
+      else read -r st c detail < <(cmpjson E.$name.golden "$OUT/E-$name-cur.json" "$eg"); res "$c" "$st" "$detail"; fi
+    else
     read -r st c detail < <(cmpjson E.$name.same-as-prev "$OUT/E-$name-cur.json" "$OUT/E-$name-prev.json"); res "$c" "$st" "$detail"
+    fi
   fi
 
   if ! part G || skips $name numerics; then :; else
@@ -191,7 +204,7 @@ while read -r name dir file env; do
     case "$kb" in /*) ;; *) kb=$KLDD/$kb ;; esac
     if [ ! -f "$kb" ] || [ ! -x build/bin/g9-kld ]; then res G.$name.kld FAIL "no KLD base $kb or no build/bin/g9-kld"
     else
-      timeout 3600 bash scripts/run.sh build/bin/g9-kld "$M" "$kb" --chunks 8 > "$OUT/G-$name-kld.txt" 2>&1 < /dev/null
+      G9_ENV="${G9_ENV:-}$(sw_args $env)" timeout 3600 bash scripts/run.sh build/bin/g9-kld "$M" "$kb" --chunks 8 > "$OUT/G-$name-kld.txt" 2>&1 < /dev/null
       k=$(grep -oE 'Mean KLD[^0-9]*[0-9.]+' "$OUT/G-$name-kld.txt" | grep -oE '[0-9.]+$' | head -1)
       if [ -z "$k" ]; then res G.$name.kld FAIL "no Mean KLD (G-$name-kld.txt)"
       elif [ $BLESS = 1 ]; then res G.$name.kld PASS "mean KLD $k (bless: put $(python3 -c "print(round($k*1.05+0.0002,6))") in gate.conf)"
@@ -200,6 +213,7 @@ while read -r name dir file env; do
       else res G.$name.kld FAIL "mean KLD $k over the bound $kmax"; fi
     fi
   fi
+  card_layout P.$name-G.layout "$env" "$OUT/G-$name-text-cur.err" "$OUT/G-$name-checkn.txt" "$OUT/G-$name-kld.txt"
   fi
 
   if part IE && [ $name = inkling ]; then   # --edit-checkpoint with slots: edits reuse the prompt, the first prompt again gives the same reply
@@ -245,6 +259,7 @@ PY
     [ -n "$st" ] || { st=FAIL; d="no verdict (the comparison printed nothing; H-$name-$t-*.txt)"; }
     res H.$name.$t "$st" "$d"
   done
+  card_layout P.$name-H.layout "$env" "$OUT"/H-$name-*-cur.txt
   fi
   gpu_clean "after $name G/H" || break
 done < <(models_conf)

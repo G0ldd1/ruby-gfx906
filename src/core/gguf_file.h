@@ -145,6 +145,7 @@ public:
     std::map<std::string, size_t> planned_beside;
     bool stacked_adapters = false;   // runtime loaded through --lora/G9_LORA
     const std::string & file_path(const TensorInfo & t) const { return t.file ? extra_[t.file - 1].path : path_; }
+    int fd_of(const TensorInfo & t) const { return t.file ? extra_[t.file - 1].fd : fd_; }   // the open file holding t
 
 private:
     void open(const std::string & path, bool alone);

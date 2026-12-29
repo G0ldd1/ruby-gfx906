@@ -109,6 +109,12 @@ MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, con
     // Qwen4: --mtp auto is depth 2 with spec_ctl.h's controller (depth 1 or 2 by acceptance, plus prompt lookup); measured
     // vs fixed depth 1 on 6 workloads (scratch/q4brink/spec s4): -0.3 % (chat with thinking) to +27 % (proofreading)
     if (c.qwen4) h.def_depth = 2;
+    // Flash-Next (hyper-connections) over two cards: fixed depth 3, full draft vocab. Row split, shared Q8_0 head, UD-IQ3_XXS,
+    // a chat prompt, one kmap a setting, untraced tok/s (2026-12-18): the controller 80.4 (full vocab 78.8), fixed depth 2 / 3 / 4
+    // 77.7 / 89.7 / 80.8. Draft 1's acceptance (~0.8) sits below the controller's 0.85, so it stays at depth 1 half the time.
+    // One card (experts offloaded) keeps the controller: not measured there
+    auto set = [](const char * n) { const char * v = getenv(n); return v && *v; };
+    if (c.qwen4 && c.hc > 1 && (set("G9_SPLIT") || set("G9_RSPLIT"))) { h.def_depth = 3; h.fixed = true; }
     // the 12-07 head's recorded depth 3 was picked when a 5-column pass cost a second launch over the dense matrices
     // (mv.hip mv_wide); with one launch depth 4 is faster: a replayed agent session 187 -> 193 tok/s, 5 texts 192 -> 201
     if (c.qwen4 && h.depth == 3 && (!getenv("G9_MV_NC6") || atoi(getenv("G9_MV_NC6")) != 0)) { h.depth = 4; h.depth_up = true; }
@@ -118,6 +124,7 @@ MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, con
 std::string mtp_settings(const MtpHead & h, bool has_head, int depth_arg, float gap_arg, int vocab_arg, bool greedy_only,
                          bool greedy, MtpSettings & s) {
     const bool rec = !h.path.empty();   // recommendations come only from a head file in use
+    s.spec = !h.fixed;
     const char * ds;
     if (depth_arg >= 0) { s.depth = depth_arg; ds = "--mtp"; }
     else if (depth_arg == -2) {   // --mtp auto
@@ -141,7 +148,7 @@ std::string mtp_settings(const MtpHead & h, bool has_head, int depth_arg, float 
     std::string head = rec ? h.path + (h.autop ? " (found next to the model)" : " (--mtp-file)") : has_head ? "built-in" : "none";
     char b[256];
     snprintf(b, sizeof b, " | depth %d (%s), gap %g (%s), draft vocab %d (%s)%s", s.depth, ds, s.gap, gs, s.vocab, vs,
-             !s.spec && h.def_depth > 0 ? ", controller off (the head file's settings)" : "");
+             s.spec || h.def_depth <= 0 ? "" : h.fixed ? ", controller off (fixed depth on this model)" : ", controller off (the head file's settings)");
     std::string r = "MTP head: " + head + b;
     if (!h.note.empty()) r += "\n  " + h.note;
     return r;

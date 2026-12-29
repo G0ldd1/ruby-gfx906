@@ -295,4 +295,18 @@ void v4_unpack(const V4Layout & L, const uint8_t * src, uint8_t * dst) {
     }
 }
 
+const uint8_t * v4_gather_row(const V4Layout & L, const uint8_t * mat, int64_t r, uint8_t * buf) {
+    if (L.row) return mat + (size_t) r * L.row_bytes;
+    size_t o = 0;
+    const int Q = L.W / 4;
+    for (int64_t sb = 0; sb < L.nsb(); ++sb) {
+        const int nw = L.words(sb);
+        int w = 0;
+        if (sb < L.nsb_full)
+            for (; w < 4 * Q; w += 4, o += 16) memcpy(buf + o, mat + v4_word_offset(L, r, sb, w), 16);
+        for (; w < nw; ++w, o += 4) memcpy(buf + o, mat + v4_word_offset(L, r, sb, w), 4);
+    }
+    return buf;
+}
+
 } // namespace g9

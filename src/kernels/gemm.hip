@@ -1761,7 +1761,21 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         const float one = 1.0f;
         for (int j = 0; j < g.n; ++j) {
             if (!dq8_min(g.w[j]->L)) continue;
-            const int Nj = (int) g.w[j]->L.N, K16 = (int) (K / 16);
+            const int Nj = (int) g.w[j]->L.N, K16 = (int) (K / 16), Nf = (int) g.w[j]->L.Nf();
+            // G9_GEMM_MIN_FULL (default 1): a cut matrix's term at the whole row count, this card's rows in their place
+            static const bool mfull = !getenv("G9_GEMM_MIN_FULL") || atoi(getenv("G9_GEMM_MIN_FULL")) != 0;
+            if (mfull && Nf != Nj && cut_rank >= 0 && (int64_t) (cut_rank + 1) * Nj <= Nf) {
+                const size_t r0 = (size_t) cut_rank * Nj, wb = (size_t) Nf * K16 * 4, cb = (size_t) Nf * nt * 4;
+                grow(mpad_, wb + cb, st_);
+                float * wp2 = mpad_.as<float>(), * cp = wp2 + (size_t) Nf * K16;
+                G9_CK(hipMemsetAsync(wp2, 0, wb + cb, st_));
+                G9_CK(hipMemcpyAsync(wp2 + r0 * K16, wm + (size_t) so.c0[j] * K16, (size_t) Nj * K16 * 4, hipMemcpyDeviceToDevice, st_));
+                G9_CK(hipMemcpy2DAsync(cp + r0, (size_t) Nf * 4, out[j], (size_t) Nj * 4, (size_t) Nj * 4, nt, hipMemcpyDeviceToDevice, st_));
+                G9_RB(rocblas_sgemm(h, rocblas_operation_transpose, rocblas_operation_none, Nf, nt, K16, &one, wp2, K16,
+                                    xs, K16, &one, cp, Nf));
+                G9_CK(hipMemcpy2DAsync(out[j], (size_t) Nj * 4, cp + r0, (size_t) Nf * 4, (size_t) Nj * 4, nt, hipMemcpyDeviceToDevice, st_));
+                continue;
+            }
             G9_RB(rocblas_sgemm(h, rocblas_operation_transpose, rocblas_operation_none, Nj, nt, K16, &one, wm + (size_t) so.c0[j] * K16, K16,
                                 xs, K16, &one, out[j], Nj));
         }
@@ -1838,11 +1852,31 @@ __global__ void __launch_bounds__(256) k_attn_tq4_to_f16(const uint8_t * __restr
     dst[row_idx * hd + t] = __float2half((float) q * d);
 }
 
+static size_t attn_budget() {   // S + P bytes of an attention block
+    static const size_t b = (size_t) (getenv("G9_ATTN_PF_MB") ? atoll(getenv("G9_ATTN_PF_MB")) : 512) << 20;
+    return b;
+}
+
+size_t Gemm::reserve_attn(int nt, int nkmax, int n_head, int n_head_kv, int hd) {
+    const size_t budget = attn_budget();
+    const int64_t G = n_head / n_head_kv;
+    int64_t tbk = 0, tbm = 0;   // the largest tb x keys and tb over every key count attn can see (as it picks tb)
+    for (int64_t nk = 1; nk <= nkmax; ++nk) {
+        const int64_t tb = std::min<int64_t>(nt, std::max<int64_t>(1, (int64_t) (budget / ((size_t) G * nk * 6))));
+        tbk = std::max(tbk, tb * nk); tbm = std::max(tbm, tb);
+    }
+    grow(aq_, (size_t) G * tbm * hd * 2, st_);
+    grow(as_, (size_t) G * tbk * 4, st_);
+    grow(ap_, (size_t) G * tbk * 2, st_);
+    grow(ao_, (size_t) G * tbm * hd * 4, st_);
+    return aq_.n + as_.n + ap_.n + ao_.n;
+}
+
 void Gemm::attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
                 int n_head, int n_head_kv, int hd, float scale, int kv_type) {
     const int G = n_head / n_head_kv;
     const int64_t L = (int64_t) n_head_kv * hd, nkmax = pbase + nt;
-    static const size_t budget = (getenv("G9_ATTN_PF_MB") ? atoll(getenv("G9_ATTN_PF_MB")) : 512) << 20;   // S + P bytes
+    const size_t budget = attn_budget();
     int tb = (int) std::min<int64_t>(nt, std::max<int64_t>(1, (int64_t) (budget / ((size_t) G * nkmax * 6))));
     grow(aq_, (size_t) G * tb * hd * 2, st_);
     grow(as_, (size_t) G * tb * nkmax * 4, st_);

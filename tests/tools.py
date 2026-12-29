@@ -123,6 +123,12 @@ def mine():   # is the next case / loop in this part?
     units += 1
     return (units - 1) % PN == PI - 1
 grid = [(0, 1)] + ([] if quick else [(0.7, 11), (0.7, 12), (1.2, 21), (1.2, 22)])
+def argval(t):   # a call's arguments for comparison: parsed JSON, or the raw text when it is not JSON (a cut-off call)
+    t = t or "{}"
+    try: return json.loads(t) if t.strip().startswith("{") else t
+    except ValueError: return t
+
+
 for cid, prompt, exp, vals, subs in CASES:
     if not mine(): continue
     for temp, seed in grid:
@@ -132,7 +138,7 @@ for cid, prompt, exp, vals, subs in CASES:
     for think in (False, True):
         a = single(cid, prompt, exp, vals, subs, 0, 1, think, True)
         p = next((r for r in res if r["case"] == cid and r["temp"] == 0 and r["think"] == think and not r["stream"] and r["kind"] == "one"), None)
-        if a and p and ([c[0] for c in a[0]] != [c[0] for c in p["calls"]] or [json.loads(c[1] or "{}") if c[1].strip().startswith("{") else c[1] for c in a[0]] != [json.loads(c[1] or "{}") if c[1].strip().startswith("{") else c[1] for c in p["calls"]]):
+        if a and p and ([c[0] for c in a[0]] != [c[0] for c in p["calls"]] or [argval(c[1]) for c in a[0]] != [argval(c[1]) for c in p["calls"]]):
             rec("same", cid, 0, 1, think, True, ["streamed calls differ from the plain reply"], [], a[0], a[1], None)
     single(cid, prompt, exp, vals, subs, 0.7, 31, False, True)
 # parallel tool calls, and tool_choice required / none

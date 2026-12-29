@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <vector>
+#include <functional>
 
 namespace g9 {
 
@@ -23,9 +25,133 @@ static double gb(size_t b) { return b / 1e9; }
 
 // audit 2 (split) switches: 0 gives 2.1.2's behaviour
 static bool fit_sw(const char * name, bool def) { const char * e = getenv(name); return e && *e ? atoi(e) != 0 : def; }
+// ---------------------------------------------------------------- expert tier (G9_EXP_HOST)
+
+static std::vector<char> & host_layers() {
+    static std::vector<char> v;
+    static bool init = false;
+    if (!init) {
+        init = true;
+        const char * e = getenv("G9_EXP_HOST");
+        for (const char * q = e ? e : ""; *q;) {
+            char * end;
+            const long a = strtol(q, &end, 10);
+            if (end == q) throw std::runtime_error(std::string("G9_EXP_HOST=") + e + ": want layers like 20-23,46");
+            long b = a;
+            q = end;
+            if (*q == '-') { b = strtol(q + 1, &end, 10); q = end; }
+            for (long i = a; i <= b && i >= 0 && i < 4096; ++i) { if ((long) v.size() <= i) v.resize(i + 1, 0); v[i] = 1; }
+            if (*q == ',') ++q;
+        }
+    }
+    return v;
+}
+
+bool exp_host_layer(int il) { const auto & v = host_layers(); return il >= 0 && il < (int) v.size() && v[il]; }
+
+bool exp_host(const std::string & n) {
+    if (n.rfind("blk.", 0) != 0 || n.find("_exps.weight") == std::string::npos) return false;
+    if (n.find("ffn_gate_exps") == std::string::npos && n.find("ffn_up_exps") == std::string::npos && n.find("ffn_down_exps") == std::string::npos &&
+        n.find("ffn_gate_up_exps") == std::string::npos)
+        return false;
+    return exp_host_layer(std::stoi(n.substr(4)));
+}
+
+static void exp_host_set(const std::vector<int> & ls) {
+    auto & v = host_layers();
+    std::string e;
+    for (int il : ls) {
+        if ((int) v.size() <= il) v.resize(il + 1, 0);
+        v[il] = 1;
+        e += (e.empty() ? "" : ",") + std::to_string(il);
+    }
+    setenv("G9_EXP_HOST", e.c_str(), 1);
+}
+
+static void exp_host_clear() { host_layers().clear(); unsetenv("G9_EXP_HOST"); }
+
+// ---------------------------------------------------------------- a simulated machine (g9-info --fit-sim)
+static const FitSim * sim = nullptr;
+static int sim_dev = 0;
+void fit_sim_set(const FitSim * s) { sim = s; sim_dev = 0; }
+static int fs_count() { int n = 0; if (sim) return (int) sim->free.size(); G9_CK(hipGetDeviceCount(&n)); return n; }
+static int fs_get() { int d = 0; if (sim) return sim_dev; G9_CK(hipGetDevice(&d)); return d; }
+static void fs_set(int d) { if (sim) sim_dev = d; else G9_CK(hipSetDevice(d)); }
+static size_t fs_free() { return sim ? sim->free.at(sim_dev) : device_free_bytes(); }
+static size_t fs_total() { return sim ? sim->total.at(sim_dev) : device_total_bytes(); }
+
+// host RAM this process may still take: MemAvailable, and a container's memory limit (cgroup v2 or v1) less its use
+static double hrf_avail = 0, hrf_cap = -1;   // the last host_ram_free's MemAvailable / container bound and GPU-mapped cap (GB)
+static size_t host_ram_free() {
+    if (sim) {   // a fresh machine of ram_gib, 4 GiB of it for the OS; the GPU-mapped cap less 4 GiB, as below
+        const double avail = std::max(0.0, (sim->ram_gib - 4.0) * 1073741824.0), cap = std::max(0.0, (sim->pin_gib - 4.0) * 1073741824.0);
+        hrf_avail = avail / 1e9; hrf_cap = cap / 1e9;
+        return (size_t) std::min(avail, cap);
+    }
+    size_t avail = 0;
+    if (FILE * m = fopen("/proc/meminfo", "r")) {
+        char k[64], u[16];
+        unsigned long long v = 0;
+        while (fscanf(m, "%63s %llu %15s", k, &v, u) >= 2) if (!strcmp(k, "MemAvailable:")) { avail = (size_t) v * 1024; break; }
+        fclose(m);
+    }
+    auto rd = [](const char * p) -> long long {
+        FILE * f = fopen(p, "r");
+        if (!f) return -1;
+        char b[64] = {0};
+        long long v = -1;
+        if (fgets(b, sizeof b, f) && strncmp(b, "max", 3)) v = atoll(b);
+        fclose(f);
+        return v;
+    };
+    long long lim = rd("/sys/fs/cgroup/memory.max"), cur = rd("/sys/fs/cgroup/memory.current");
+    if (lim < 0) {
+        lim = rd("/sys/fs/cgroup/memory/memory.limit_in_bytes");
+        cur = rd("/sys/fs/cgroup/memory/memory.usage_in_bytes");
+        if (lim > (1LL << 50)) lim = -1;   // v1: "no limit" is a huge number
+    }
+    if (lim > 0) avail = std::min(avail, (size_t) (lim > cur ? lim - std::max(0LL, cur) : 0));
+    // G9_HOST_RAM_GB: a machine's RAM (GiB) as the budget, 4 GiB of it for the OS and desktop. A container limit does not
+    // see HIP-pinned memory (the driver's pages: measured 319 MB anon charged with 25.1 GB of experts pinned), so a
+    // smaller machine is modelled here, not with --memory.
+    // G9_HOST_PIN_GB (default: half of G9_HOST_RAM_GB, as the kernel's default ttm pages_limit): that machine's GPU-mapped
+    // cap (GiB), less 4 GiB as below. Before, the model kept this machine's cap (66 GB here), so "16 GB card + 32 GB RAM"
+    // pinned 25 GB of experts where a real 32 GB machine has ~12.9 GB of GPU-mapped room. G9_HOST_PIN_GB=0: as before.
+    long long mcap = -1;   // the modelled machine's GPU-mapped cap less 4 GiB
+    if (const char * hb = getenv("G9_HOST_RAM_GB"))
+        if (atof(hb) > 0) {
+            avail = std::min(avail, (size_t) std::max(0.0, (atof(hb) - 4.0) * 1073741824.0));
+            const char * pg = getenv("G9_HOST_PIN_GB");
+            const double pin = pg && *pg ? atof(pg) : atof(hb) / 2;
+            if (pin > 0) mcap = std::max(0LL, (long long) (pin * 1073741824.0) - (4LL << 30));
+        }
+    // GPU-mapped host memory has a kernel-wide cap (ttm pages_limit, half the RAM by default) shared by every process
+    // and card: pinning past it stalls (measured: 59.5 GB with another process holding GTT did not finish loading in 20
+    // min). What is left of it, less 4 GB, also bounds what the tier may pin.
+    const long long pl = rd("/sys/module/ttm/parameters/pages_limit");
+    if (pl > 0) {
+        long long used = 0;
+        for (int i = 0; i < 16; ++i) {
+            char p[96];
+            snprintf(p, sizeof p, "/sys/class/drm/card%d/device/mem_info_gtt_used", i);
+            const long long u = rd(p);
+            if (u > 0) used += u;
+        }
+        long long cap = std::max(0LL, pl * 4096 - used - (4LL << 30));
+        if (mcap >= 0) cap = std::min(cap, mcap);
+        hrf_avail = avail / 1e9; hrf_cap = cap / 1e9;   // GB, as gb()
+        avail = std::min(avail, (size_t) cap);
+    } else if (mcap >= 0) {
+        hrf_avail = avail / 1e9; hrf_cap = mcap / 1e9;
+        avail = std::min(avail, (size_t) mcap);
+    }
+    return avail;
+}
+static constexpr size_t RAM_SPARE = (size_t) 3 << 30;   // the rest of the process (PLE rows, staging, the runtime)
 
 // the same device eligibility the weight loader enforces: a plan is only for a card this build can run on
 static void fit_device_eligible(int dev) {
+    if (sim) return;   // g9-info --fit-sim: no card to check
     std::string why;
     if (!kernels_match_device(dev, why)) throw std::runtime_error("fit: " + why);
 }
@@ -65,12 +191,13 @@ FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv
 FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv_type, int ckpt_per_slot, const std::string & mtp_path,
                       int lo, int hi, bool head, int dev, int n_ctx) {
     FitPlan p = fit_qwen_est(f, c, load_mtp, kv_type, ckpt_per_slot, mtp_path, lo, hi, head, nullptr, n_ctx);
+    if (head) p.weights += fit_vision;   // the GPU vision encoder runs on the head's card (one card, the layer split's home)
     fit_device_eligible(dev);
     int prev = -1;
-    if (dev >= 0) { G9_CK(hipGetDevice(&prev)); G9_CK(hipSetDevice(dev)); }
-    p.free = device_free_bytes();
-    p.total = device_total_bytes();
-    if (dev >= 0) G9_CK(hipSetDevice(prev));
+    if (dev >= 0) { prev = fs_get(); fs_set(dev); }
+    p.free = fs_free();
+    p.total = fs_total();
+    if (dev >= 0) fs_set(prev);
     return p;
 }
 
@@ -90,6 +217,7 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, i
     // weights: the same tensors and layouts as Weights::load in the Qwen35 constructor (layer split: blk.<lo..hi-1> here,
     // everything else, the MTP block included, with the head)
     const bool tied = f.find("output.weight") == nullptr;
+    std::vector<size_t> hl(c.n_layer, 0);   // host-tier expert bytes a layer
     for (auto & t0 : f.tensors()) {
         TensorInfo t = t0;
         if (ts_rank == 1 && (t.name == "output.weight" || t.name == "token_embd.weight")) continue;   // the head: the first card
@@ -101,12 +229,20 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, i
         if (const auto x = f.planned_type.find(t.name); x != f.planned_type.end()) t.type = x->second;
         if (const auto x = f.planned_beside.find(t.name); x != f.planned_beside.end()) { p.weights += x->second; beside = true; }
         if (ts_rank >= 0) if (const TensorSlice s = ts_slice(c0, t); s.dim >= 0) t.ne[s.dim] /= 2;
+        if (il >= 0 && il < c.n_layer && exp_host(t.name)) { p.host += mat_bytes(t); hl[il] += mat_bytes(t); continue; }
         p.weights += mat_bytes(t);
         if (const auto l = f.low_rank.find(t.name); l != f.low_rank.end())
             for (const auto & m : l->second)
                 p.weights += f.stacked_adapters ? (size_t) ((m.r + 3) / 4 * 4) * (m.K + m.N) * 2 : m.bytes();
     }
     if (beside) p.weights += 8 * MB;   // A x (Qwen35::lora_load), as adapter_stack_budget
+    // prefill staging (ExpertOffload::xs_init) streams a host layer's experts through two VRAM buffers on every card that
+    // holds host layers: one card, and each card of a layer split (its own offload engine). G9_FIT_STAGE_SPLIT (default 1):
+    // a split card's two buffers counted too (2.1.3 counted one card's only, so a layer split with host layers allocated
+    // 2 x 1.2 GB (IQ3_XXS) to 2 x 1.8 GB (UD-IQ4_XS) a card past the fit). 0: one card only, as before.
+    const bool one_card = lo == 0 && hi == c.n_layer && head;   // the whole trunk here (fit_qwen_est has no card index)
+    if ((one_card || fit_sw("G9_FIT_STAGE_SPLIT", true)) && !(getenv("G9_EXP_STAGE") && !atoi(getenv("G9_EXP_STAGE"))))
+        p.weights += 2 * *std::max_element(hl.begin(), hl.end());
     // KV: the attention layers of the trunk here, plus the MTP block when loaded (from this file or --mtp-file)
     int n_attn = 0, n_recr = 0, n_ffn = 0;
     for (int il = lo; il < hi; ++il) (c.is_attn(il) ? n_attn : c.is_recr(il) ? n_recr : n_ffn) += 1;
@@ -165,6 +301,7 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, i
 }
 
 size_t fit_extra = 0;
+size_t fit_vision = 0;
 int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv_type, int ckpt_per_slot, const std::string & mtp_path,
                  int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {
     const char * sp = getenv("G9_SPLIT");
@@ -176,6 +313,10 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv
         if (sscanf(rs, "%d,%d", &a, &b) != 2 || a == b || a < 0 || b < 0 || a >= nd || b >= nd)
             throw std::runtime_error("G9_RSPLIT requires two distinct visible cards");
 
+        if (getenv("G9_EXP_HOST") && *getenv("G9_EXP_HOST")) {   // the loader keeps a cut tensor in VRAM
+            fprintf(stderr, "fit: row split: G9_EXP_HOST=%s ignored (the row split keeps every routed expert in VRAM)\n", getenv("G9_EXP_HOST"));
+            exp_host_clear();
+        }
         // Both ranks hold every slot. Use the loader's head counts for KV, GDN and scratch.
         // The QSA indexer keys and scores depend on idx_dim/pool, not the KV head count.
         auto p = fit_qwen_est(f, rs_config(c), load_mtp, kv_type, ckpt_per_slot, mtp_path, 0, c.n_layer, true, nullptr, ctx_given ? n_ctx : 0);
@@ -205,6 +346,37 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv
         G9_CK(hipSetDevice(prev));
         return fit_ctx(p, n_ctx, ctx_given, n_slots, model_path);
     }
+    // the expert tier, when none is named: move the routed experts of a card's last layers (within [lo, hi)) to host
+    // RAM, one layer at a time, until the card fits the context asked for (default: up to 16K)
+    const bool auto_host = c.moe && !(getenv("G9_EXP_HOST") && *getenv("G9_EXP_HOST"));
+    const int want = ctx_given ? n_ctx : std::min(n_ctx, 16384);
+    std::vector<int> moved;
+    auto tier = [&](int lo, int hi, const std::function<FitPlan()> & plan) {
+        if (!auto_host) return;
+        for (int il = hi - 1; il >= lo && plan().max_ctx(n_slots) < want; --il) { moved.push_back(il); exp_host_set(moved); }
+    };
+    // G9_FIT_PIN_CHECK (default 1): routed experts in host RAM past the room host_ram_free gives (free RAM and the kernel's
+    // GPU-mapped cap) are refused here, with the fixes, instead of a load that stalls or aborts (2.1.3: the whole-layer
+    // tier and the layer split pinned past the cap; only the expert cache checked it). 0: as before.
+    auto pin_check = [&](size_t host) {
+        if (!host || !fit_sw("G9_FIT_PIN_CHECK", true)) return;
+        const size_t ram = host_ram_free();
+        if (host + RAM_SPARE <= ram) return;
+        const std::string name = model_path.substr(model_path.find_last_of('/') + 1);
+        const bool capb = hrf_cap >= 0 && hrf_cap < hrf_avail;
+        char b[1024];
+        snprintf(b, sizeof b, "%s does not fit: %.1f GB of its routed experts must go to pinned host RAM (+ %.1f GB for the rest of the "
+                              "process) and %.1f GB is free%s.\n  %s", name.c_str(), gb(host), gb(RAM_SPARE), gb(ram),
+                 capb ? " under the GPU-mapped memory cap (the kernel's ttm pages_limit, half the RAM by default)" : "",
+                 capb ? "Raise that cap (kernel parameter ttm.pages_limit, in 4 KiB pages; docs/env.md), add or use a bigger card, or use a smaller quant."
+                      : "Close programs using RAM, add or use a bigger card, or use a smaller quant.");
+        throw std::runtime_error(b);
+    };
+    auto tier_note = [&]() {
+        if (moved.empty()) return;
+        fprintf(stderr, "fit: expert tier: the routed experts of %zu layer%s in host RAM (G9_EXP_HOST=%s)\n", moved.size(),
+                moved.size() > 1 ? "s" : "", getenv("G9_EXP_HOST"));
+    };
     if (!sp || !*sp || (ts && *ts)) {
         if (ts && *ts && fit_sw("G9_FIT_TSPLIT", true)) {   // each card holds its half (tsplit_cut.h) and every slot
             int a = -1, b = -1, nd = 0, prev = 0;
@@ -229,14 +401,79 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv
             fprintf(stderr, "fit: tensor split: card %d most that fits --ctx %d, card %d --ctx %d\n", a, m0, b, m1);
             return fit_ctx(r[m0 <= m1 ? 0 : 1], n_ctx, ctx_given, n_slots, model_path);
         }
-        auto p = fit_qwen(f, c, load_mtp, kv_type, ckpt_per_slot, mtp_path, ctx_given ? n_ctx : 0);
-        p.weights += fit_extra;
-        return fit_ctx(p, n_ctx, ctx_given, n_slots, model_path);
+        auto one = [&]() {
+            auto p = fit_qwen(f, c, load_mtp, kv_type, ckpt_per_slot, mtp_path, ctx_given ? n_ctx : 0);
+            p.weights += fit_extra;
+            return p;
+        };
+        bool cache = false;
+        if (!(ts && *ts)) {
+            // one card: when the model does not fit, every layer's routed experts go to host RAM if it holds them, and the
+            // expert cache (Qwen35::xc_init) keeps the most-routed ones in the VRAM left; else whole layers (tier).
+            // G9_EXP_CACHE=0: whole layers only.
+            const char * ce = getenv("G9_EXP_CACHE");
+            if (auto_host && c.moe && !(ce && *ce && !atoi(ce)) && one().max_ctx(n_slots) < want) {
+                std::vector<int> all;
+                for (int il = 0; il < c.n_layer; ++il) all.push_back(il);
+                exp_host_set(all);
+                const FitPlan pa = one();
+                const size_t ram = host_ram_free();
+                if (pa.host + RAM_SPARE <= ram && pa.max_ctx(n_slots) >= want) {
+                    cache = true;
+                    setenv("G9_EXP_CACHE", "1", 1);
+                    fprintf(stderr, "fit: expert cache: the routed experts of every layer in host RAM (%.1f GB; %.1f GB free), "
+                                    "the most-routed in the VRAM left\n", gb(pa.host), gb(ram));
+                }
+                // every layer's experts overshoot the host RAM free (on this box: the GPU-mapped cap): keep the routed experts
+                // of the first K layers whole in VRAM and cache the rest, the smallest K that fits host RAM and the context.
+                // Far better than whole layers: a cached layer still serves its most-routed experts from VRAM.
+                // G9_EXP_CACHE_HYBRID=0: whole layers instead.
+                const char * hy = getenv("G9_EXP_CACHE_HYBRID");
+                for (int k = 1; !cache && !(hy && *hy && !atoi(hy)) && k < c.n_layer / 2; ++k) {
+                    std::vector<int> rest;
+                    for (int il = k; il < c.n_layer; ++il) rest.push_back(il);
+                    exp_host_clear();   // exp_host_set only adds layers
+                    exp_host_set(rest);
+                    const FitPlan pk = one();
+                    if (getenv("G9_FIT_DEBUG"))
+                        fprintf(stderr, "fit: hybrid K=%d: host %.2f GB + spare %.2f GB vs %.2f GB free; max ctx %d (want %d)\n", k,
+                                gb(pk.host), gb(RAM_SPARE), gb(ram), pk.max_ctx(n_slots), want);
+                    if (pk.max_ctx(n_slots) < want) break;   // more VRAM layers only leave less context
+                    if (pk.host + RAM_SPARE <= ram) {
+                        cache = true;
+                        setenv("G9_EXP_CACHE", "1", 1);
+                        fprintf(stderr, "fit: expert cache: the routed experts of layers %d-%d in host RAM (%.1f GB; %.1f GB free), "
+                                        "the most-routed in the VRAM left; layers 0-%d whole in VRAM (all %.1f GB do not fit)\n",
+                                k, c.n_layer - 1, gb(pk.host), gb(ram), k - 1, gb(pa.host));
+                    }
+                }
+                if (!cache) {
+                    exp_host_clear();
+                    fprintf(stderr, "fit: expert cache: the %.1f GB of routed experts do not fit the %.1f GB of host RAM free; "
+                                    "whole layers in host RAM instead\n", gb(pa.host), gb(ram));
+                    if (hrf_cap >= 0 && hrf_cap < hrf_avail)   // the bound is the kernel's GPU-mapped cap, not free RAM
+                        fprintf(stderr, "fit: host RAM free = the GPU-mapped memory cap (ttm pages_limit, less GTT in use and 4 GB): "
+                                        "%.1f GB, with %.1f GB of RAM available; a larger pages_limit lifts it\n", hrf_cap, hrf_avail);
+                }
+            }
+            if (!cache) tier(0, c.n_layer, one);
+        }
+        tier_note();
+        if (!cache) pin_check(one().host);
+        if (const char * hb = getenv("G9_HOST_RAM_GB")) {   // the budget: pinned experts + the process (RAM_SPARE) + 4 GiB OS
+            const FitPlan fp = one();
+            const double tot = atof(hb) * 1073741824.0, used = (double) fp.host + RAM_SPARE + 4.0 * 1073741824.0;
+            fprintf(stderr, "fit: host RAM budget %.1f GB: %.1f GB pinned experts + %.1f GB process + 4.3 GB OS = %.1f GB (%s)\n",
+                    tot / 1e9, gb(fp.host), gb(RAM_SPARE), used / 1e9, used <= tot ? "fits" : "does NOT fit");
+            if (used > tot) throw std::runtime_error("fit: the model does not fit G9_HOST_RAM_GB=" + std::string(hb) + " with this card");
+        }
+        // with the cache, VRAM not taken by the KV cache holds experts: without --ctx, the tier's context (16K at most)
+        return fit_ctx(one(), cache && !ctx_given ? want : n_ctx, ctx_given, n_slots, model_path);
     }
     // layer split: layers [0, K) on card far, the rest and the head on card home. Checkpoints are kept in host RAM
     // (a VRAM copy would cross cards), so none in VRAM. No K: the K that fits the most context (ties: the most even weights).
-    int a = -1, b = -1, k = 0, nd = 0;
-    G9_CK(hipGetDeviceCount(&nd));
+    int a = -1, b = -1, k = 0;
+    const int nd = fs_count();
     const int n = sscanf(sp, "%d,%d:%d", &a, &b, &k);
     if (n < 2 || a == b || a < 0 || b < 0 || a >= nd || b >= nd)
         throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": want far,home or far,home:K with two of the " + std::to_string(nd) + " visible cards");
@@ -266,11 +503,16 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv
     } else if (k < k_lo || k > k_hi) {
         throw std::runtime_error("G9_SPLIT=" + std::string(sp) + ": K must be " + std::to_string(k_lo) + " .. " + std::to_string(k_hi));
     }
+    tier(0, k, [&]() { return plans(k).first; });
+    tier(k, c.n_layer, [&]() { return plans(k).second; });
+    tier_note();
     const auto pp = plans(k);
+    pin_check(pp.first.host + pp.second.host);
     const int mx = std::min(pp.first.max_ctx(n_slots), pp.second.max_ctx(n_slots));
     auto line = [&](const FitPlan & p, int d, const char * what, int ctx) {
         fprintf(stderr, "fit: card %d (%s): weights %.1f GB + buffers %.1f GB + KV %.0f KiB a token x %d tokens: %.1f of %.1f GB free\n", d, what,
                 gb(p.weights), gb(p.fixed + (size_t) n_slots * p.per_slot), (p.per_token + p.per_token_all) / 1024.0, ctx, gb(p.need(ctx, n_slots)), gb(p.free));
+        if (p.host) fprintf(stderr, "fit: card %d: + %.1f GB of experts in host RAM\n", d, gb(p.host));
     };
     if (mx <= 0) {
         line(pp.first, a, "far", 0); line(pp.second, b, "home", 0);

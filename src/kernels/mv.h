@@ -28,6 +28,11 @@ void quantize_q8_1(const float * x, void * y, int64_t K, int nt, hipStream_t s);
 void mv_q8(const DevMat & W, int64_t mat, const void * y, int64_t y_stride_blocks, float * out, int64_t out_stride, int nt, hipStream_t s,
            int ks = 1, int64_t ps = 0);
 void mv_f32(const DevMat & W, int64_t mat, const float * x, int64_t x_stride, float * out, int64_t out_stride, int nt, hipStream_t s);
+int mv_f_waves(const DevMat & W);   // the waves a block mv_f32 / mv_f32_splitk launch for W (a kernel that copies their sums checks it)
+// mv_f32 with K split over ks blocks a row group (for few row groups and a long K: Flash-Next's hc_*_down, 5 groups x
+// 10240) and the ks partials summed in order: part holds ks x nt x out_stride floats. Other sums than mv_f32.
+void mv_f32_splitk(const DevMat & W, int64_t mat, const float * x, int64_t x_stride, float * out, int64_t out_stride, int nt, int ks,
+                   float * part, hipStream_t s, bool sum = true);   // sum false: the partials only (part[k][t][row]), nt 1, 2 or 4
 
 // Inkling decode. One plan (8 ids per writer) can serve both projections.
 void ink_plan_groups(const int * ids, int n, int * plan, hipStream_t s);
@@ -39,14 +44,18 @@ bool ink_mv_grouped(const DevMat & W, const int * plan, int writers, bool gate,
 bool mv_q8_gate8(const DevMat & W, const int * ids, int rows, const void * y, float * out, hipStream_t s);
 bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s);
 // mv_q8_ids of two matrices of one type and layout (MoE gate and up) in one launch, each with mv_q8_ids's arithmetic:
-// oa + z oz = A[ids[z]] . y_z, ob + z oz = B[ids[z]] . y_z. false (nothing run) otherwise or G9_IDS2=0.
+// oa + z oz = A[ids[z]] . y_z, ob + z oz = B[idb[z]] . y_z (idb null: ids). false (nothing run) otherwise or G9_IDS2=0.
 bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y, int64_t yz, float * oa, float * ob, int64_t oz,
-                hipStream_t s);
+                hipStream_t s, const int * idb = nullptr);
 // Qwen4 IQ4_XS gate + up + SwiGLU to q8_1. Input and output are in token and routed row order respectively.
 bool mv_iq4_gu(const DevMat & gate, const DevMat & up, const int * ids, int nt, const void * y, void * hq, hipStream_t s);
 // Only for a single-device Qwen4 gate/up pair. False leaves dispatch to mv_q8_ids2.
 bool mv_q6_static_pair(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y,
                        int64_t yz, float * oa, float * ob, int64_t oz, hipStream_t s);
+// G9_FN_DN4 (fn_dn4.inc), Flash-Next's MTP verify, nt 2 .. 5, each column's sums those of mv_q8: n <= 3 matrices of 2560 columns
+// on one q8_1 input in one launch (out[i], os[i] floats between columns) / one matrix of 2560 or 6144. false: nothing ran.
+bool mv_fn_dn(const DevMat * const * W, float * const * out, const int64_t * os, int n, const void * y, int64_t ys, int nt, hipStream_t s);
+bool mv_fn_out(const DevMat & W, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s);
 // two one-column matvecs in one launch (blockIdx.z = which): oa = A . ya, ob = B . yb, each with mv_q8's arithmetic.
 // v4 layouts with a fast kernel, A and B of one type and layout only: false (nothing run) otherwise. G9_PAIR=0: off.
 bool mv_q8_pair(const DevMat & A, const void * ya, float * oa, const DevMat & B, const void * yb, float * ob, hipStream_t s);
@@ -70,6 +79,7 @@ bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int
 int mv_mmq_cols(const DevMat & W);
 // K-quant experts (Q4_K / Q5_K / Q6_K) on the MMQ items too (off by default; the Qwen MoE models turn it on). G9_MMQ_K=0: off.
 void mv_set_mmq_k(bool on);
+void mv_set_mmq_fn(bool on);   // Flash-Next: the non-exact MoE prefill MMQ (IQ2, Q2_0 / IQ4_NL) on by default
 bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s);
 
 // The layout a matrix is uploaded in: ROW (the fork's kernel, mv_row.inc) or v4. G9_LAYOUT=v4|row overrides; the

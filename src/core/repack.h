@@ -69,6 +69,9 @@ void v4_pack(const V4Layout & L, const uint8_t * src, uint8_t * dst);
 struct PackPiece { V4Layout L; size_t src = 0, dst = 0; };
 std::vector<PackPiece> v4_pieces(const V4Layout & L, size_t limit);
 void v4_unpack(const V4Layout & L, const uint8_t * src, uint8_t * dst);
+// one row of a matrix as ggml bytes: ROW: the row itself; v4: its words gathered into buf (>= v4_row_buf(L) bytes)
+inline size_t v4_row_buf(const V4Layout & L) { return ((size_t) L.nsb_full * L.W + (size_t) L.W_tail) * 4 + 64; }
+const uint8_t * v4_gather_row(const V4Layout & L, const uint8_t * mat, int64_t r, uint8_t * buf);
 
 // byte offset of (row, superblock, word) inside one matrix
 inline size_t v4_word_offset(const V4Layout & L, int64_t row, int64_t sb, int w) {

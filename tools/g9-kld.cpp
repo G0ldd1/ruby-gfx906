@@ -4,10 +4,13 @@
 // long chunk are scored, so a 128K check fits in RAM and on disk).
 // We run the same chunks (state reset per chunk, BOS rule as perplexity) one token at a time and report llama.cpp's
 // statistics: mean KLD (+- err), median/p99/max, same-top-p, PPL of both, RMS of delta p.
+// --save OUT: also write our own log-probs as a base file of the same format (same tokens, chunks run, scored
+// positions), so a non-exact switch can be measured against the exact path: save with it off, run with it on.
 #include "gguf_file.h"
 #include "adapter.h"
 #include "config.h"
 #include "qwen35.h"
+#include "fit.h"
 #include "inkling.h"
 #include "flint.h"
 #include "glimmer.h"
@@ -26,13 +29,15 @@
 using namespace g9;
 
 int main(int argc, char ** argv) {
-    if (argc < 3) { fprintf(stderr, "usage: g9-kld MODEL.gguf BASE.kldbase [--chunks N] [--prefill] [--kv f16|q8_0|tq4]\n"); return 1; }
+    if (argc < 3) { fprintf(stderr, "usage: g9-kld MODEL.gguf BASE.kldbase [--chunks N] [--prefill] [--kv f16|q8_0|tq4] [--save OUT.kldbase]\n"); return 1; }
     int max_chunks = 1 << 30, kv_type = 0;
     bool lead = false;   // --prefill on Cascade-3 / NemoChonk: the tokens before the first scored one in batches, as a server reads a prompt
     bool pf = false;   // --prefill: every chunk through Qwen35::prefill (GEMM), all logits from it
+    const char * save = nullptr;   // --save OUT: our log-probs as a base file
     for (int i = 3; i < argc; ++i) {
         if (!strcmp(argv[i], "--chunks")) max_chunks = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--prefill")) pf = true;
+        else if (!strcmp(argv[i], "--save") && i + 1 < argc) save = argv[++i];
         else if (!strcmp(argv[i], "--kv") && i + 1 < argc) {
             const char * v = argv[++i];
             if (!strcmp(v, "q8_0")) kv_type = 1;
@@ -82,6 +87,9 @@ int main(int argc, char ** argv) {
         GlimmerOptions o; o.n_ctx = (int) n_ctx; o.prefill_chunk = std::min((int) n_ctx, 1024); o.kv = glimmer_kv_of(kv_type);
         gm.reset(new Glimmer(f, mc.glim, o));
     } else if (mc.arch == Arch::QWEN35) {
+        vram_limit_from_env();   // G9_VRAM_LIMIT_GB, as g9-gen / g9-server
+        // MoE: fit picks the expert tier / cache when the model does not fit the card (g9-gen does the same)
+        if (mc.qwen.moe) fit_qwen_ctx(f, mc.qwen, false, kv_type, 0, "", (int) n_ctx, true, 1, argv[1]);
         QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0; o.kv_q8 = kv_type == 1; o.kv_type = kv_type;
         qm.reset(new Qwen35(f, mc.qwen, o));
     } else if (Cascade::matches(mc)) {
@@ -102,6 +110,16 @@ int main(int argc, char ** argv) {
            n_ctx, n_chunk, std::min(n_chunk, max_chunks), n_vocab, add_bos, nscore, first);
 
     std::vector<uint16_t> base((size_t) nscore * nv);
+    std::ofstream sv;
+    std::vector<uint16_t> mine(save ? (size_t) nv : 0);
+    if (save) {   // the header as the input's, with the chunks this run scores
+        const int nc = std::min(n_chunk, max_chunks);
+        sv.open(save, std::ios::binary);
+        sv.write(magic, 8); sv.write((const char *) &n_ctx, 4); sv.write((const char *) &n_vocab, 4); sv.write((const char *) &nc, 4);
+        sv.write((const char *) tokens.data(), (size_t) n_ctx * nc * 4);
+        if (tail) sv.write((const char *) &first, 4);
+        if (!sv) { fprintf(stderr, "cannot write %s\n", save); return 1; }
+    }
     std::vector<float> lg(n_vocab), all(pf ? (size_t) (n_ctx - 1 - off) * n_vocab : 0);
     std::vector<double> klds;
     double s_nll = 0, s_nll_base = 0, s_pd2 = 0;
@@ -166,6 +184,18 @@ int main(int argc, char ** argv) {
             for (int i = 1; i < n_vocab; ++i) if (lg[i] > mx) { mx = lg[i]; imax = i; }
             double se = 0; for (int i = 0; i < n_vocab; ++i) se += expf(lg[i] - mx);
             const float lse = (float) log(se);
+            if (save) {   // log-probs in 16 bits over [max(min, -16), max]: scale, min, then one value a token
+                float lo = 0, hi = -1e30f;
+                for (int i = 0; i < n_vocab; ++i) { const float lp = lg[i] - mx - lse; hi = std::max(hi, lp); lo = std::min(lo, lp); }
+                lo = std::max(lo, -16.f);
+                const float sc = std::max(hi - lo, 1e-6f) / 65535.f;
+                memcpy(mine.data(), &sc, 4); memcpy(mine.data() + 2, &lo, 4);
+                for (int i = 0; i < nv - 4; ++i) {
+                    const float lp = i < n_vocab ? lg[i] - mx - lse : lo;
+                    mine[4 + i] = (uint16_t) std::min(65535.f, std::max(0.f, nearbyintf((lp - lo) / sc)));
+                }
+                sv.write((const char *) mine.data(), (size_t) nv * 2);
+            }
             const int nt = tk[j + 1];
             const float nll = mx + lse - lg[nt];
             const float nll_base = -(scale * bp[nt] + minlp);
@@ -199,6 +229,7 @@ int main(int argc, char ** argv) {
            sk[(size_t) (0.99 * (cnt - 1))], sk.back());
     printf("  Same top p: %.3f %%\n  PPL(ours) %.4f  PPL(base) %.4f  RMS dp %.4f %%\n", 100.0 * same / cnt, exp(s_nll / cnt),
            exp(s_nll_base / cnt), 100.0 * sqrt(s_pd2 / cnt));
+    if (save) { sv.close(); printf("saved our log-probs as a base: %s\n", save); }
     const bool pass = mean <= 0.01 && (double) same / cnt >= 0.95;
     printf("KLD GATE %s (mean <= 0.01, same top >= 95%%)\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 2;

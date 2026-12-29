@@ -124,6 +124,278 @@
                  "why": "UD-Q4_K_XL (17.6 GB) does not fit a 16 GB card; the GSQ-RCO IQ3_S file (11.4 GB, quality close to UD-Q4_K_XL) does"}
       }
     },
+    "qwen3.8-flash-next": {
+      "title": "Qwen3.8-Flash-Next (preview)",
+      "type": "chat",
+      "sampling": {"temp": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "why": "Qwen's recommended thinking-mode settings (model card and generation_config.json @ 812d96e)"},
+      "aliases": [
+        "qwen3.8-flash-next",
+        "flash-next",
+        "qwen38-flash-next"
+      ],
+      "repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+      "revision": "ed59f92082b1e93c0e96d60a8b11aab089b52f09",
+      "arch": "qwen4",
+      "slots_max": 4,
+      "image": "ruby",
+      "mtp": 0,
+      "notes": "Preview: 512 experts a layer (Coder: 256), text and images. Bigger than one card: the routed experts that do not fit go to host RAM, pinned against the GPU-mapped memory cap (ttm pages_limit, half the RAM by default). Shard 2 (the 28.8 GB n-gram table) is read from disk, not held in RAM. MTP: on with two 32 GB cards, off by default otherwise.",
+      "mmproj": {
+        "path": "mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+        "repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "revision": "ed59f92082b1e93c0e96d60a8b11aab089b52f09",
+        "size": 907543008,
+        "sha256": "b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0"
+      },
+      "mtp_head": {
+        "path": "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
+        "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+        "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+        "size": 2786568256,
+        "sha256": "5ff54097406a905cf3a724c709124ceb0e3e10235ee862298969e91c96fa96e6",
+        "optional": true,
+        "why_optional": "optional, not downloaded: MTP is off by default with experts in host RAM; ruby pull --mtp-head adds it (g9-server then runs --mtp auto)",
+        "why": "unsloth's shared MTP layer for Flash-Next (Q8_0); g9-server loads it from the model's folder"
+      },
+      "quants": {
+        "IQ3_XXS": {
+          "offload": true,
+          "vram": {
+            "weights_gb": 47.0,
+            "buffers_gb": 2.6,
+            "kv_kib": 28
+          },
+          "files": [
+            {
+              "path": "IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+              "size": 47039860096,
+              "sha256": "219ea929900dfa9ef091f3aa473fdba6874b65fcb36526d7d851ac9e95856d15"
+            },
+            {
+              "size": 28800138432,
+              "sha256": "316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113",
+              "host": true,
+              "path": "IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"
+            }
+          ]
+        },
+        "Coder-IQ1_M": {
+          "offload": true,
+          "repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF",
+          "revision": "bba88856f8c3c0c9e40e45f82d05e228b814ac43",
+          "vram": {
+            "weights_gb": 29.6,
+            "buffers_gb": 3.1,
+            "kv_kib": 28
+          },
+          "files": [
+            {
+              "path": "IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf",
+              "size": 29608446496,
+              "sha256": "bfa3644db4adfff072fc946c20994f2909d2cf89879d83f80a4c811d4016c211"
+            },
+            {
+              "size": 28800138432,
+              "sha256": "316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113",
+              "host": true,
+              "path": "IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00002-of-00002.gguf"
+            }
+          ]
+        },
+        "UD-IQ4_XS": {
+          "offload": true,
+          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "revision": "38bb39ee97821de2c9009abb7e93950eec396e66",
+          "vram": {
+            "weights_gb": 64.9,
+            "buffers_gb": 2.6,
+            "kv_kib": 28
+          },
+          "files": [
+            {
+              "path": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf",
+              "size": 10946624,
+              "sha256": "5ce89370720f8bf90890f439361282104c1aa1482d4013bb9a50923e758e71a4"
+            },
+            {
+              "path": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00002-of-00003.gguf",
+              "size": 49835229856,
+              "sha256": "577a38a2392b40ca2193cea502e1d92f60b8cd370675d308e0ec21885d9daaa7"
+            },
+            {
+              "path": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00003-of-00003.gguf",
+              "size": 43836407744,
+              "sha256": "d4634e6d84f0ebb0940be15c90d3790bf6464e3dea3a1cddc567dc0e83ad8833"
+            }
+          ]
+        }
+      },
+      "tiers": {
+        "2x32": {
+          "options": [
+            {
+              "quant": "IQ3_XXS",
+              "split": true, "rsplit": true, "mtp_head": true,
+              "ctx": 131072,
+              "ram_gb": 16,
+              "pin_gb": 0,
+              "vram": {
+                "weights_gb": 51.4,
+                "buffers_gb": 2.7,
+                "kv_kib": 32
+              },
+              "layout": "all 512 experts a layer in VRAM, half of every expert on each card",
+              "why": "the whole model fits two 32 GB cards, with the MTP head: no experts in host RAM"
+            },
+            {
+              "quant": "UD-IQ4_XS",
+              "explicit": true,
+              "split": true,
+              "ram_gb": 24,
+              "pin_gb": 17,
+              "vram": {
+                "weights_gb": 55.0,
+                "buffers_gb": 2.6,
+                "kv_kib": 28
+              },
+              "layout": "layers split across the two cards, the experts of about 7 layers whole in host RAM",
+              "why": "your --quant UD-IQ4_XS"
+            }
+          ]
+        },
+        "1x32": {
+          "options": [
+            {
+              "quant": "IQ3_XXS",
+              "ram_gb": 32,
+              "pin_gb": 28,
+              "vram": {
+                "weights_gb": 29.5,
+                "buffers_gb": 3.1,
+                "kv_kib": 28
+              },
+              "layout": "the routed experts that do not fit the card in host RAM (pinned), the most-routed of them cached in the VRAM left; the server's fit check picks how many",
+              "ctx_note": "16384 tokens (the fit check's default with experts in host RAM: the VRAM left goes to the expert cache); --ctx N for more, at the cost of cache",
+              "why": "the full model: the experts that do not fit the card in host RAM"
+            },
+            {
+              "quant": "Coder-IQ1_M",
+              "ram_gb": 16,
+              "pin_gb": 0,
+              "vram": {
+                "weights_gb": 29.6,
+                "buffers_gb": 3.1,
+                "kv_kib": 28
+              },
+              "layout": "all 256 experts a layer in VRAM",
+              "why": "too little GPU-mapped RAM for the full model's experts: the Coder version (half the experts, kept for code, tools and images) fits the card whole"
+            },
+            {
+              "quant": "UD-IQ4_XS",
+              "explicit": true,
+              "ram_gb": 64,
+              "pin_gb": 63,
+              "vram": {
+                "weights_gb": 29.5,
+                "buffers_gb": 3.1,
+                "kv_kib": 28
+              },
+              "layout": "the routed experts that do not fit the card in host RAM (pinned), the most-routed of them cached in the VRAM left; the server's fit check picks how many",
+              "ctx_note": "16384 tokens (the fit check's default with experts in host RAM: the VRAM left goes to the expert cache); --ctx N for more, at the cost of cache",
+              "why": "your --quant UD-IQ4_XS"
+            }
+          ]
+        },
+        "2x16": {
+          "options": [
+            {
+              "quant": "IQ3_XXS",
+              "split": true,
+              "ram_gb": 40,
+              "pin_gb": 31,
+              "vram": {
+                "weights_gb": 27.5,
+                "buffers_gb": 2.6,
+                "kv_kib": 28
+              },
+              "layout": "layers split across the two cards, the experts of about 26 layers whole in host RAM",
+              "why": "the full model split across both cards"
+            },
+            {
+              "quant": "Coder-IQ1_M",
+              "split": true,
+              "ram_gb": 16,
+              "pin_gb": 12,
+              "vram": {
+                "weights_gb": 27.5,
+                "buffers_gb": 2.6,
+                "kv_kib": 28
+              },
+              "layout": "layers split across the two cards, the experts of about 7 layers whole in host RAM",
+              "why": "too little GPU-mapped RAM for the full model: the Coder version split across both cards"
+            },
+            {
+              "quant": "UD-IQ4_XS",
+              "explicit": true,
+              "split": true,
+              "ram_gb": 64,
+              "pin_gb": 51,
+              "vram": {
+                "weights_gb": 27.5,
+                "buffers_gb": 2.6,
+                "kv_kib": 28
+              },
+              "layout": "layers split across the two cards, the experts of about 35 layers whole in host RAM",
+              "why": "your --quant UD-IQ4_XS"
+            }
+          ]
+        },
+        "1x16": {
+          "options": [
+            {
+              "quant": "IQ3_XXS",
+              "ram_gb": 64,
+              "pin_gb": 51,
+              "vram": {
+                "weights_gb": 13.1,
+                "buffers_gb": 3.1,
+                "kv_kib": 28
+              },
+              "layout": "the routed experts that do not fit the card in host RAM (pinned), the most-routed of them cached in the VRAM left; the server's fit check picks how many",
+              "ctx_note": "16384 tokens (the fit check's default with experts in host RAM: the VRAM left goes to the expert cache); --ctx N for more, at the cost of cache",
+              "why": "the full model: most experts in host RAM (not tested on a real 16 GB card)"
+            },
+            {
+              "quant": "Coder-IQ1_M",
+              "ram_gb": 32,
+              "pin_gb": 30,
+              "vram": {
+                "weights_gb": 13.1,
+                "buffers_gb": 3.1,
+                "kv_kib": 28
+              },
+              "layout": "the routed experts that do not fit the card in host RAM (pinned), the most-routed of them cached in the VRAM left; the server's fit check picks how many",
+              "ctx_note": "16384 tokens (the fit check's default with experts in host RAM: the VRAM left goes to the expert cache); --ctx N for more, at the cost of cache",
+              "why": "the Coder version (half the experts): fits 32 GB of RAM once the GPU-mapped cap is raised"
+            },
+            {
+              "quant": "UD-IQ4_XS",
+              "explicit": true,
+              "ram_gb": 128,
+              "pin_gb": 67,
+              "vram": {
+                "weights_gb": 13.1,
+                "buffers_gb": 3.1,
+                "kv_kib": 28
+              },
+              "layout": "the routed experts that do not fit the card in host RAM (pinned), the most-routed of them cached in the VRAM left; the server's fit check picks how many",
+              "ctx_note": "16384 tokens (the fit check's default with experts in host RAM: the VRAM left goes to the expert cache); --ctx N for more, at the cost of cache",
+              "why": "your --quant UD-IQ4_XS"
+            }
+          ]
+        }
+      }
+    },
     "qwen3-embedding": {
       "title": "Qwen3-Embedding-0.6B",
       "type": "embed",

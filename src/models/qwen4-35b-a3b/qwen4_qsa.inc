@@ -506,8 +506,8 @@ __global__ void __launch_bounds__(256) k_attn_sel(const float * __restrict__ q, 
 #pragma unroll
         for (int h = 0; h < G; ++h) sc[h][key] = pr >= 0 ? s[h] * scale : -INFINITY;
     __syncthreads();
-    if (t < 32 * G) {   // the chunk's softmax statistics: half a wave a head
-        const int h = t >> 5, k = t & 31;
+    for (int h = t >> 5; h < G; h += 8) {   // the chunk's softmax statistics: half a wave a head (passes of 8 heads: gqa 12)
+        const int k = t & 31;
         const float x = sc[h][k];
         float mx = x;
 #pragma unroll
@@ -993,10 +993,18 @@ int Qwen35::qsa_group() { static const int g = getenv("G9_QSA_QG") ? std::max((i
 // G9_QSA_RD_Q8 (default 0): enable k_qs_e2_{q8,tq4} / k_qs_v2_{q8,tq4} for q8_0 / tq4 KV (0: fall back to k_attn_sel).
 // For q8_0 / tq4 KV the default group is 256 so qpart_ stays inside the existing QSA_NCH * QG partial allocation (0 extra VRAM).
 // Host KV keeps groups of QG (its cache slots are planned a group).
+// G9_QSA_G12 (default 1): Flash-Next's gqa 12 (24 / 2 heads) is kept off the prompt-read kernels of qwen4_qsread.inc, which
+// are built for gqa 8 (G = 8: kv head 1 read q heads 8-15, q heads 16-23 were never written), so an f16-cache prompt chunk
+// past token 2051 takes k_attn_sel<12> in QG groups as decode() does; decode_batch's columns get decode()'s launches too
+// (q4_attn_col), and a forward_n's tokens before 2051 decode()'s k_attn_decode. 0: as before (wrong attention past 2051
+// tokens on an f16 cache, decode_batch throws past 2051 or with --kv q8_0).
+static bool qsa_g12() { static const bool on = !getenv("G9_QSA_G12") || atoi(getenv("G9_QSA_G12")) != 0; return on; }
+
 int Qwen35::qsa_read_group() const {
     static const char * ev = getenv("G9_QSA_RD");
     static const int g_env = ev ? std::max(0, atoi(ev)) : -1;
     static const bool q8_on = getenv("G9_QSA_RD_Q8") && !strcmp(getenv("G9_QSA_RD_Q8"), "1");
+    if (qsa_g12() && c_.n_head != 8 * c_.n_head_kv) return 0;   // the read kernels are gqa 8 only
     if (kv_type_ != KV_F16 && !q8_on) return 0;
     const int g = g_env >= 0 ? g_env : (kv_type_ != KV_F16 ? 256 : 512);
     return g == 0 ? 0 : kvh_ ? qsa_group() : std::max(g, qsa_group());
@@ -1032,8 +1040,8 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
             ip_[il].alloc((o.reader ? 64 : q4_ip_rows(nblk)) * DI * 2);
         }
     if (!qsa_on_) return;
-    if (c.idx_heads != 4 || DI != 128 || c.n_head / c.n_head_kv != 8 || c.head_dim != 256 || P != 4)
-        throw std::runtime_error("qwen4: QSA kernels built for 4 indexer heads x 128, gqa 8, head dim 256, blocks of 4");
+    if (c.idx_heads != 4 || DI != 128 || (c.n_head / c.n_head_kv != 8 && c.n_head / c.n_head_kv != 12) || c.head_dim != 256 || P != 4)
+        throw std::runtime_error("qwen4: QSA kernels built for 4 indexer heads x 128, gqa 8 or 12, head dim 256, blocks of 4");
     const int QG = qsa_group();
     qsa_ldsc_ = (int64_t) ((nblk + 63) / 64 * 64);
     qsa_ldsel_ = qsa_kb_ + 4;
@@ -1341,6 +1349,14 @@ void Qwen35::qsa_attn_q(int il, int qt0, int a, int n, bool r8) {
     }
     const dim3 gr(c.n_head_kv, QSA_NCH, n);
     const uint8_t * Kp = (const uint8_t *) kv_k_[il].p, * Vp = (const uint8_t *) kv_v_[il].p;
+    if (nh / c.n_head_kv == 12) {   // Flash-Next: f16 or q8_0 KV only
+        if (kvq8_) k_attn_sel<12, KV_Q8><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, qpart_.as<float>(),
+                                                             c.n_head_kv, rows, c.attn_scale, nh);
+        else k_attn_sel<12, KV_F16><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, qpart_.as<float>(),
+                                                        c.n_head_kv, rows, c.attn_scale, nh);
+        attn_combine(st_, qpart_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, QSA_NCH, rows, false);
+        return;
+    }
     static const int tq4_sel_fast = getenv("G9_QSA_TQ4_FAST") ? atoi(getenv("G9_QSA_TQ4_FAST")) : 0;
     if (kv_type_ == KV_TQ4) {
         if (tq4_sel_fast >= 2) k_attn_sel<8, KV_TQ4, 2><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, qpart_.as<float>(),
@@ -1388,12 +1404,25 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
     }
     if (mtp_fill_) return true;
     const int s0 = nt > NMAX ? 0 : std::max(0, lim - pbase);
-    for (int tk = 0; tk < s0; ++tk) {   // decode()'s launch (layer_attn's per-token loop, gqa 8); rows 0 .. n_kv - 1 never wrap here
+    // G9_FN_ATTN: the same k_attn_decode bits for all s0 columns in two launches (qwen35.hip fn_attn)
+    const bool fna = s0 > 0 && attn_old_ && qsa_g12() && fn_attn(il, s0, pbase + 1, 0);
+    for (int tk = 0; tk < (fna ? 0 : s0); ++tk) {   // decode()'s launch (layer_attn's per-token loop, gqa 8); rows 0 .. n_kv - 1 never wrap here
         const int n_kv = pbase + tk + 1;
         const size_t qo = (size_t) tk * nh * hd;
+        if (attn_old_ && qsa_g12()) {   // gqa > 8 on an f16 cache: decode() runs k_attn_decode (layer_attn)
+            k_attn_decode<<<nh, hd, 0, st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), gate_.as<float>() + qo,
+                ao_.as<float>() + qo, scores_.as<float>(), n_kv, nkv, hd, nh / nkv, c.attn_scale, o_.n_ctx);
+            continue;
+        }
         const int CH = 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch()), nch = (n_kv + CH - 1) / CH;
         const dim3 gr(nkv, nch);
-        if (kv_type_ == KV_TQ4) k_attn_split_tq4<8><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p,
+        if (nh / nkv == 12) {   // Flash-Next: f16 or q8_0 KV only
+            if (kvq8_) k_attn_split_q8<12><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p,
+                                                               attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh);
+            else k_attn_split<12><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(),
+                                                      n_kv, nkv, CH, c.attn_scale, nh);
+        }
+        else if (kv_type_ == KV_TQ4) k_attn_split_tq4<8><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p,
                                                                          attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh);
         else if (kvq8_) k_attn_split_q8<8><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p,
                                                                 attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh);

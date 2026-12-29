@@ -90,7 +90,8 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
         }
         ple_B_ = B; ple_n_ = B; ple_inflight_ = false;
         if (ple_hint_inflight_ && ple_ctx_) { (void) ple_ctx_->wait_rows(); ple_hint_inflight_ = false; }
-        if (ple_io_ && ple_ctx_ && pemb_t_) {
+        if (pd_ || pc_) pd_submit();   // direct reads (qwen4_pledirect.inc / qwen4_plecache.inc)
+        else if (ple_io_ && ple_ctx_ && pemb_t_) {
             const int nh = NP * c.ple_heads_per;
             std::vector<int64_t> rows((size_t) B * nh);
             for (int b = 0; b < B; ++b)
@@ -437,7 +438,10 @@ void Qwen35::q4_attn_col(int il, int col) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, hd = c.head_dim, nh = c.n_head, nkv = c.n_head_kv, pb = n_past_, pos = pb + pos_off_;
     const int P = c.idx_pool, lim = P > 0 ? c.idx_topk + P - 1 : o_.n_ctx;
-    if (attn_old_ || nh / nkv > 8 || (attn2_on() && nh / nkv == 6)) throw std::runtime_error("qwen4: decode_batch attention path");
+    // attn_old_ on an f16 cache (gqa > 8, e.g. Flash-Next 24 / 2): k_attn_decode, the launch decode() runs, per column
+    const bool old = attn_old_ && !kvq8_;
+    const bool g12 = qsa_g12() && nh / nkv == 12;   // Flash-Next: decode()'s gqa 12 launches (qwen4_qsa.inc, G9_QSA_G12)
+    if ((attn_old_ && !old) || (!old && nh / nkv > 8 && !g12) || (attn2_on() && nh / nkv == 6)) throw std::runtime_error("qwen4: decode_batch attention path");
     RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
     const size_t qo = (size_t) col * nh * hd, rowb = (size_t) nkv * kv_rb_;
     const bool sel = qsa_on_ && pb + 1 > lim;
@@ -446,6 +450,13 @@ void Qwen35::q4_attn_col(int il, int col) {
         vv_.as<float>() + (size_t) col * nkv * hd, Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>() + qo,
         gate_.as<float>() + qo, (uint8_t *) kv_k_[il].p + row * rowb, (uint8_t *) kv_v_[il].p + row * rowb, nh, nkv, hd, c.eps, rp,
         pos, pos, pos, pos, kv_type_, img_pos_);
+    if (old && !sel) {
+        if (fn_attn(il, 1, pb + 1, qo)) return;   // G9_FN_ATTN: k_attn_decode's bits in two launches (qwen35.hip)
+        k_attn_decode<<<nh, hd, 0, st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), gate_.as<float>() + qo,
+            ao_.as<float>() + qo, scores_.as<float>(), pb + 1, nkv, hd, nh / nkv, c.attn_scale, o_.n_ctx);
+        return;
+    }
+    if (old && !g12) throw std::runtime_error("qwen4: decode_batch: QSA selection with the old attention kernel");
     if (!sel) {
         const int n_kv = pb + 1;
         const int CH = 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch()), nch = (n_kv + CH - 1) / CH;
@@ -456,7 +467,8 @@ void Qwen35::q4_attn_col(int il, int col) {
                  else k_attn_split<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const __half *) K, (const __half *) V, attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh)
         switch (nh / nkv) {
             case 1: G9_AS(1); break; case 2: G9_AS(2); break; case 3: G9_AS(3); break; case 4: G9_AS(4); break;
-            case 5: G9_AS(5); break; case 6: G9_AS(6); break; case 7: G9_AS(7); break; default: G9_AS(8); break;
+            case 5: G9_AS(5); break; case 6: G9_AS(6); break; case 7: G9_AS(7); break; case 12: if (g12) { G9_AS(12); break; } [[fallthrough]];
+            default: G9_AS(8); break;
         }
 #undef G9_AS
         attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nh, kv_type_ == KV_TQ4);

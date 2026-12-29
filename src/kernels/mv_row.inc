@@ -1453,6 +1453,86 @@ __global__ void __launch_bounds__(MAXT) mmvq1p_kernel(const void * vx, const voi
 #endif
 }
 
+// fn-dense (G9_FN_DENSE, ruby): ROW rows of 80 chunks (K = 2560, Flash-Next's n_embd). mmvq1_kernel launches 128
+// threads for them, 80 live (one chunk each): wave 1 runs 16 live lanes of 64. Here a block of 5 waves takes 4 groups
+// of RP rows: wave g (0..3) the chunks 0..63 of group g's rows, wave 4 the chunks 64..79 of all 4 groups (16 lanes a
+// group), so every lane is live and a row costs 1.25 waves instead of 2 / RP x RP. Bit-identical to mmvq1_kernel<type,
+// NC, false, false, R, 1> for any R: each chunk's value is the same code on the same bytes (acc = 0 + v); a row's
+// 64-chunk wave sum is the same pair tree (xor 32 .. 1, reduce-scatter); mmvq1's second wave holds chunks 64..79 and 48
+// dead lanes of exact zeros, so its tree is x + 0 (twice: x is never -0 after 0 + v) then xor 8 .. 1, the tree wave 4
+// builds; the row is then 0 + wave 0 + wave 1 in that order, as mmvq1's part[] sum.
+template <ggml_type type, int NC, int RP>
+__global__ void __launch_bounds__(320) mmvq1_pk80(const void * vx, const block_q8_1 * y, float * dst, int nrows, int stride_row_bytes,
+                                                  int stride_col_y, int stride_col_dst) {
+#if G906_DEVICE
+    using Q = kq<type>;
+    using Q2 = kq2<type>;
+    constexpr int N0 = RP * NC;
+    constexpr int P = N0 <= 1 ? 1 : N0 <= 2 ? 2 : N0 <= 4 ? 4 : N0 <= 8 ? 8 : 16;
+    static_assert(N0 <= 16, "pk80: at most 16 partials a lane (the 16-lane tail reduce)");
+    const int t = threadIdx.x, lane = t & 63, base = lane & ~7;
+    const int wv = __builtin_amdgcn_readfirstlane(t >> 6);
+    const bool tail = wv == 4;
+    const int g = tail ? lane >> 4 : wv;              // the row group (RP rows)
+    const int ch = tail ? 64 + (lane & 15) : lane;    // the chunk of the row
+    const int cc = ch & 7, sbk = ch >> 3;
+    const int grow0 = blockIdx.x * 4 * RP + g * RP;
+    if constexpr (ktab<type>::N > 0) ktab<type>::fill(t, blockDim.x);
+    typename Q::Y Y[NC];
+#pragma unroll
+    for (int j = 0; j < NC; ++j) Q::load_y(y + (size_t) j * stride_col_y + sbk * 8, cc, Y[j]);
+    typename Q2::Wr W[RP];
+#pragma unroll
+    for (int r = 0; r < RP; ++r) {
+        const int row = min(grow0 + r, nrows - 1);
+        Q2::load((const uint8_t *) vx + (size_t) row * stride_row_bytes + (size_t) sbk * Q::BS, cc, W[r]);
+    }
+    if constexpr (ktab<type>::N > 0) __syncthreads();
+    float acc[RP][NC];
+#pragma unroll
+    for (int r = 0; r < RP; ++r) {
+#pragma unroll
+        for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
+        typename Q::W w;
+        typename Q::S sc;
+        Q2::full(W[r], base, cc, w);
+        Q::prep(w, cc, sc);
+        if constexpr (NC > 1 && has_dec<Q>::value) {
+            int gd[8];
+            Q::dec(w, sc, gd);
+#pragma unroll
+            for (int j = 0; j < NC; ++j) acc[r][j] += dotd<Q>(gd, sc, Y[j]);
+        } else {
+#pragma unroll
+            for (int j = 0; j < NC; ++j) acc[r][j] += Q::dot(w, sc, Y[j], cc);
+        }
+    }
+    __shared__ float p0[4][N0], p1[4][N0];
+    float v[P];
+#pragma unroll
+    for (int i = 0; i < P; ++i) v[i] = i < N0 ? acc[(i < N0 ? i : 0) / NC][(i < N0 ? i : 0) % NC] : 0.0f;
+    int idx = 0;
+    if (!tail) {
+        rs_red<P, 32>::go(v, lane, idx);
+        if (idx < N0 && (lane & (64 / P - 1)) == 0) p0[g][idx] = v[0];
+    } else {
+        rs_red<P, 8>::go(v, lane, idx);
+        if (idx < N0 && (lane & (16 / P - 1)) == 0) p1[g][idx] = v[0];
+    }
+    __syncthreads();
+    if (t < 4 * N0) {
+        const int gg = t / N0, i = t - gg * N0, r = i / NC, j = i - r * NC;
+        const int row = blockIdx.x * 4 * RP + gg * RP + r;
+        if (row < nrows) {
+            float a = 0.0f;
+            a += p0[gg][i];
+            a += p1[gg][i];
+            dst[(size_t) j * stride_col_dst + row] = a;
+        }
+    }
+#endif
+}
+
 } // namespace fk
 
 template <ggml_type T> struct RowOk { static constexpr bool ok =
@@ -1460,6 +1540,13 @@ template <ggml_type T> struct RowOk { static constexpr bool ok =
     T == GGML_TYPE_Q3_K || T == GGML_TYPE_IQ3_S || T == GGML_TYPE_Q1_0 || T == GGML_TYPE_Q2_0 || T == GGML_TYPE_IQ2_S ||
     T == GGML_TYPE_IQ3_XXS || T == GGML_TYPE_IQ2_XXS || T == GGML_TYPE_IQ2_XS || T == GGML_TYPE_Q2_K || T == G9_R4X || T == G9_R4S || T == G9_R42 || T == G9_R42H ||
     T == GGML_TYPE_IQ1_S; };
+
+// G9_FN_DENSE (default 1; 0: off): Flash-Next's dense matvecs (fn-dense). ROW rows of K = 2560 (80 chunks) of these
+// types (Flash-Next's dense types) on fk::mmvq1_pk80: every lane live, the same bits as mmvq1_kernel
+static bool fn_dense_on() { static const bool on = !getenv("G9_FN_DENSE") || atoi(getenv("G9_FN_DENSE")) != 0; return on; }
+template <ggml_type T> static constexpr bool pk80_type() {
+    return T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K || T == GGML_TYPE_IQ4_XS || T == GGML_TYPE_IQ3_S || T == G9_R4S;
+}
 
 // fork launch1 (NC columns, R rows a block); false when the row is too long for the activations in registers
 template <ggml_type T, int NC, bool GATE, int R>
@@ -1470,6 +1557,13 @@ static bool row_launch1(const uint8_t * vx, const uint8_t * vgate, const block_q
     if (cpt * NC > 8) return false;
     const int tpb = ((nch + cpt - 1) / cpt + 7) / 8 * 8;
     static const int pb = getenv("G9_ROW_PERSIST") ? atoi(getenv("G9_ROW_PERSIST")) : 0;
+    // (8 rows x 2 columns only for the G9_ROW_R8 types; the K-quants get there only by G9_ROW_RNC=8, and Q5_K spilled)
+    if constexpr (!GATE && NC <= 4 && R * NC <= 16 && pk80_type<T>() && !(R == 8 && NC > 1 && T != GGML_TYPE_IQ4_XS && T != G9_R4S)) {   // fn-dense: every lane live (mmvq1_pk80)
+        if (pb == 0 && nch == 80 && fn_dense_on()) {
+            fk::mmvq1_pk80<T, NC, R><<<dim3((N + 4 * R - 1) / (4 * R)), dim3(320), 0, s>>>(vx, y, dst, N, (int) row_bytes, (int) ys, (int) os);
+            return true;
+        }
+    }
     const dim3 grid(pb > 0 ? std::min((N + R - 1) / R, 60 * pb) : (N + R - 1) / R),
                block(pb == 0 && fk::row_rs<NC>() ? (tpb + 63) / 64 * 64 : tpb);
 #define G9_L1(C) if (pb < 0) fk::mmvq1p_kernel<T, NC, GATE, false, R, C><<<dim3(std::min((N + R - 1) / R, -60 * pb)), block, 0, s>>>(vx, vgate, nullptr, y, dst, nch, N, \

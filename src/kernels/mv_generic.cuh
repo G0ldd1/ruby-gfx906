@@ -78,10 +78,10 @@ __global__ void __launch_bounds__(512) k_mv_q8_ids(const uint8_t * __restrict__ 
 template <ggml_type T>
 __global__ void __launch_bounds__(512) k_mv_q8_ids2(const uint8_t * __restrict__ Wa, const uint8_t * __restrict__ Wb, size_t mat_bytes,
         const int * __restrict__ ids, int nz, const block_q8_1 * __restrict__ y, int64_t yz, float * __restrict__ oa, float * __restrict__ ob,
-        int64_t oz, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
+        int64_t oz, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes, const int * __restrict__ idb) {
     const bool b = (int) blockIdx.z >= nz;
     const int z = b ? blockIdx.z - nz : blockIdx.z;
-    mv_q8_body<T, 1>((b ? Wb : Wa) + (size_t) ids[z] * mat_bytes, y + z * yz, 0, (b ? ob : oa) + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
+    mv_q8_body<T, 1>((b ? Wb : Wa) + (size_t) (b ? idb : ids)[z] * mat_bytes, y + z * yz, 0, (b ? ob : oa) + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
 }
 
 template <ggml_type T, int NT>
@@ -110,7 +110,7 @@ template <ggml_type T> void mvk_q8_ids G9_MVK_IDS {
     k_mv_q8_ids<T><<<grid, block, lds, s>>>(W, mat_bytes, ids, y, yz, out, oz, N, nsb_full, rem, W_tail, rg_bytes);
 }
 template <ggml_type T> void mvk_q8_ids2 G9_MVK_IDS2 {
-    k_mv_q8_ids2<T><<<grid, block, lds, s>>>(Wa, Wb, mat_bytes, ids, nz, y, yz, oa, ob, oz, N, nsb_full, rem, W_tail, rg_bytes);
+    k_mv_q8_ids2<T><<<grid, block, lds, s>>>(Wa, Wb, mat_bytes, ids, nz, y, yz, oa, ob, oz, N, nsb_full, rem, W_tail, rg_bytes, idb);
 }
 template <ggml_type T, int NT> void mvk_q8_items G9_MVK_ITEMS {
     k_mv_q8_items<T, NT><<<grid, block, lds, s>>>(W, mat_bytes, items, y, ys, out, os, N, nsb_full, rem, W_tail, rg_bytes);

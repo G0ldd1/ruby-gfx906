@@ -924,6 +924,7 @@ static int run(int argc, char ** argv) {
                 if (const char * x = getenv(v); x && *x) throw std::runtime_error(std::string("G9_LAYERS and ") + v + " exclude each other");
         }
         if (pp > 0) n_ctx = std::max(n_ctx, depth + pp + 64);   // the timed prompt needs its room, before the fit check
+        if (!image.empty()) fit_vision = vision_gpu_reserve(mmproj);   // G9_VISION_FIT: room for the GPU image encoder
         if (!sl || !*sl)   // a slice is smaller than the whole model fit_qwen sizes
             fit_qwen_ctx(f, mc.qwen, mtp_d > 0, kv_type, 0, mtp_file, n_ctx, true, batch > 0 ? batch : 1, argv[1]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
@@ -933,7 +934,7 @@ static int run(int argc, char ** argv) {
     o.dflash_path = dflash;
     Qwen35 m(f, mc.qwen, o);
     print_vram_use("g9-gen");
-    if (!image.empty()) {   // image + text prompt: vision encoder (mtmd, CPU), our prefill_embd, plain decode
+    if (!image.empty()) {   // image + text prompt: vision encoder (mtmd; G9_VISION_GPU), our prefill_embd, plain decode
         if (mmproj.empty()) { fprintf(stderr, "g9-gen: --image needs --mmproj\n"); return 1; }
         Vision vis(mmproj, tx);
         std::ifstream fi(image, std::ios::binary);
@@ -971,8 +972,8 @@ static int run(int argc, char ** argv) {
         }
         const auto t4 = clk::now();
         auto sec = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double>(b - a).count(); };
-        fprintf(stderr, "\n\nimage encode %.2f s (%d image%s, CPU)   prefill %d rows %.2f s   decode %d tokens %.2f s (%.1f tok/s)\n",
-                vis.encode_ms / 1e3, nimg, nimg == 1 ? "" : "s", ntok, sec(t1, t2), n, sec(t3, t4), n / sec(t3, t4));
+        fprintf(stderr, "\n\nimage encode %.2f s (%d image%s, %s)   prefill %d rows %.2f s   decode %d tokens %.2f s (%.1f tok/s)\n",
+                vis.encode_ms / 1e3, nimg, nimg == 1 ? "" : "s", vis.encoder_backend(), ntok, sec(t1, t2), n, sec(t3, t4), n / sec(t3, t4));
         (void) t0;
         return 0;
     }

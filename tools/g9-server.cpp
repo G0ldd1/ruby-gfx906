@@ -352,6 +352,21 @@ static PxAStat px_a_;
 // a pass beside the MTP head's; the verify is the same, so the text is too. Needs --mtp on.
 static std::string dflash_path;
 static std::vector<AdapterSpec> adapter_specs;
+// a request the engine failed (the client gets an HTTP 500 or a stream that ends with an error): the reason in the server
+// log too, at most 20 lines a minute (one bad batch fails every slot in it)
+static void fail_log(int slot, const char * what) {
+    static std::mutex mu;
+    static std::chrono::steady_clock::time_point t0;
+    static int n = 0, dropped = 0;
+    std::lock_guard<std::mutex> lk(mu);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - t0 > std::chrono::minutes(1)) {
+        if (dropped) fprintf(stderr, "g9-server: %d more failed requests not logged\n", dropped);
+        t0 = now; n = 0; dropped = 0;
+    }
+    if (++n > 20) { ++dropped; return; }
+    fprintf(stderr, "g9-server: slot %d: request failed: %s\n", slot, what && *what ? what : "(no reason given)");
+}
 // --edit-checkpoint (or G9_EDIT_CHECKPOINT=1), default off: a prompt's prefill also keeps a checkpoint 128 .. 255 tokens before
 // its end (CheckpointStore::prefill), so an edit to the last message re-prefills only the tail. It adds a prefill boundary,
 // which changes Qwen4's greedy output against an unsplit prefill; off, the prefill boundaries are the release's.
@@ -1881,6 +1896,7 @@ private:
             return;
         }
         S.job->err = what; S.cur.clear(); S.mtp_n = 0;
+        fail_log(s, what);
     }
 
     // what the decoding slots act do next, mt of them able to use MTP: one batched plain step, MTP cycles in turn, or (2
@@ -2145,6 +2161,14 @@ private:
         if (!sched_ || S_.size() < 2 || m_->split() || m_->tsplit() || m_->pchunk() <= 0) return;
         // Qwen3.8-27B: measured no gain in total (the reply slows as much as the reading speeds up): opt-in
         if (getenv("G9_OVERLAP") ? atoi(getenv("G9_OVERLAP")) == 0 : !mc_.qwen.qwen4) return;
+        // experts in host RAM (Flash-Next on 16 / 32 GB): a reader would build its own offload engine (two staging buffers of
+        // the largest host layer, and a second expert cache in the VRAM left), which reader_bytes() does not count, and its
+        // prompt reads would share PCIe with decode's cache misses. Prompts are read in turns then.
+        for (int il = 0; il < mc_.qwen.n_layer; ++il)
+            if (mc_.qwen.moe && exp_host_layer(il)) {
+                fprintf(stderr, "g9-server: prompts are read in turns with decode (experts in host RAM: no reader beside it)\n");
+                return;
+            }
         const size_t fr = device_free_bytes();
         // the reader shares the weights: it allocates only its own prefill buffers (measured 1.25 GB). G9_READER_NEED_MB
         // sets what the gate asks for (default 1280 MB); G9_READER_GATE=strict also counts it against the free VRAM.
@@ -3343,6 +3367,7 @@ private:
                 }
                 catch (const std::exception & e) {
                     S_[s].job->err = e.what(); S_[s].done = true; S_[s].cur.clear();
+                    fail_log(s, e.what());
                     m_->use_slot(s); m_->reset();
                 }
                 g_pf.end(s);
@@ -3355,7 +3380,7 @@ private:
             if (act.empty()) continue;
             try { step(act); }
             catch (const std::exception & e) {
-                for (int s : act) { S_[s].job->err = e.what(); S_[s].done = true; S_[s].cur.clear(); m_->use_slot(s); m_->reset(); }
+                for (int s : act) { S_[s].job->err = e.what(); S_[s].done = true; S_[s].cur.clear(); fail_log(s, e.what()); m_->use_slot(s); m_->reset(); }
             }
             for (int s : act) if (S_[s].job && S_[s].done) finish(s);
         }
@@ -3845,11 +3870,34 @@ static int run(int argc, char ** argv) {
             }
             if (cards.empty()) cards.push_back(0);
             const int per = (n_slots + (int) cards.size() - 1) / (int) cards.size();
+            fit_vision = vision_gpu_reserve(mmproj);   // G9_VISION_FIT: room for the GPU image encoder beside the model
             for (size_t i = cards.size(); i-- > 0;) {   // the context every card has room for
                 if (cards.size() > 1 || cards[0]) G9_CK(hipSetDevice(cards[i]));
                 struct stat sd;
                 if (!dflash_path.empty() && stat(dflash_path.c_str(), &sd) == 0) fit_extra = DFlash2::vram_bytes((size_t) sd.st_size, per);
                 n_ctx = fit_qwen_ctx(ff, mc.qwen, mtp_d > 0, kv_type, std::max(1, 4 / per), mtp_file, n_ctx, ctx_given, per, argv[1]);
+            }
+            // --cards loads the whole model on each card. Experts that fit moved to host RAM would be pinned once a card, and
+            // the fit checked one copy only. A layer split (G9_SPLIT) holds one copy across the cards.
+            if (cards.size() > 1 && mc.qwen.moe && !(getenv("G9_CARDS_HOST") && atoi(getenv("G9_CARDS_HOST")) != 0))
+                for (int il = 0; il < mc.qwen.n_layer; ++il)
+                    if (exp_host_layer(il))
+                        throw std::runtime_error("--cards " + cards_arg + ": this model's experts do not all fit in one card's VRAM, so each card would pin "
+                                                 "its own copy of them in host RAM. Split the layers across the cards instead: drop --cards and set "
+                                                 "G9_SPLIT=" + std::to_string(cards[1]) + "," + std::to_string(cards[0]) + " (docs/env.md)");
+            // The expert cache (xc_init) is sized last in the engine constructor, from the VRAM then free less
+            // G9_EXP_CACHE_RESERVE_MB (default 1024). The server allocates more after it: the VRAM checkpoints of the slots and
+            // the prefill buffers that grow with the first long prompts (measured: +337 MB over an 11K prompt). With only 1 GiB
+            // a Flash-Next IQ3_XXS server came up with 100 MB free and its first 1.1K prompt ran out of VRAM (t60). Unless the
+            // user set the reserve, it also holds those checkpoints and 512 MB of growth. G9_EXP_RESERVE_AUTO=0: 1024 MB.
+            if (!getenv("G9_EXP_CACHE_RESERVE_MB") && (!getenv("G9_EXP_RESERVE_AUTO") || atoi(getenv("G9_EXP_RESERVE_AUTO")) != 0)) {
+                const QwenConfig & q = mc.qwen;
+                const int n_recr = q.n_layer - q.n_attn_layers();
+                const size_t st = q.gdn_state_bytes() + (size_t) std::max(0, n_recr) * q.conv_dim() * (q.ssm_conv - 1) * 4;
+                const size_t ck = (size_t) per * std::max(1, 4 / per) * st;
+                char b[32];
+                snprintf(b, sizeof b, "%.0f", 1024.0 + 512.0 + ck / 1048576.0);
+                setenv("G9_EXP_CACHE_RESERVE_MB", b, 0);
             }
         }
         }

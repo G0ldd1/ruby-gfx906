@@ -327,6 +327,13 @@ bool Qwen35::rs_gdn(int il, float * zp) {
     return true;
 }
 
+// G9_RS_GDN_VP (default 0 since the kmap of 18 Dec: Flash-Next row split, MTP 3, untraced 80.2 tok/s with it, 80.9 without;
+// traced 13.72 vs 13.00 ms a token): 1 runs the fused verify (k_rsg_ver / k_rsg_ver2) at every P. Its state update compiled to
+// fma(delta, k, eg m) at P 1 and 2 where scan_c and k_rsg_head have fma(eg, m, delta k): forward_n's columns then
+// differed from decode() (Flash-Next, 24 heads a card: check-n 28 of 29). Pinned with fmaf; 0: P 4 only, the
+// scan_c path at P 1 and 2 (as 7fa0578)
+static bool rs_gdn_vp() { static const bool on = getenv("G9_RS_GDN_VP") && atoi(getenv("G9_RS_GDN_VP")) != 0; return on; }
+
 // ---- the MTP / draft verify (layer_gdn_n's column path): k_gdn_pf_scan_c + k_gdn_pf_post + the row split's exchange in
 // one launch, after k_gdn_pf_pre (unchanged). Block (h, pc) runs SV / P columns of head h over the nt tokens with
 // k_gdn_pf_scan_c<.., DPP>'s lanes, order and sums (row16_sum), the state NOT written (k_gdn_commit advances it); the
@@ -378,7 +385,7 @@ __global__ void __launch_bounds__(512) k_rsg_ver(int nt, const float * __restric
             const float delta = (v - eg * kv) * be;
             float at = 0.0f;
 #pragma unroll
-            for (int r = 0; r < RPL; ++r) { mm[pp][r] = eg * mm[pp][r] + k[r] * delta; at += mm[pp][r] * q[r]; }
+            for (int r = 0; r < RPL; ++r) { mm[pp][r] = fmaf(eg, mm[pp][r], k[r] * delta); at += mm[pp][r] * q[r]; }   // scan_c's contraction, pinned (fma(delta, k, eg m) at P 1 and 2 before)
             at = row16_sum(at);
             if (lc == 0) {
                 if constexpr (P > 1) __hip_atomic_store(sog + ((int64_t) tt * H + h) * SV + col, at * scale, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -479,8 +486,13 @@ __global__ void __launch_bounds__(512) k_rsg_ver(int nt, const float * __restric
 
 // layer il's verify (nt columns, after k_gdn_pf_pre): the fused scan + post (+ exchange) and ssm_out into t_; false:
 // not applicable, nothing run (scan_c, post and out_gdn follow). G9_RS_GDN=1 and G9_RS_GDN_V (default 1) turn it on.
+// G9_RS_GDN_V=3 (debug): k_rsg_ver runs without the exchange, its outputs (the step outputs in sog, y) are kept and false
+// is returned, so scan_c + post + out_gdn run as usual; layer_gdn_n then compares (rsv_dbg_cmp) and prints what differs
+struct RsvDbg { bool on = false; int il = 0, nt = 0, H = 0, SV = 0, P = 0; std::vector<float> so, y; long calls = 0, bad = 0; };
+static thread_local RsvDbg g_rsv;
 bool Qwen35::rs_gdn_ver(int il, int nt, const float * qs, const float * ks, const float * vs, const float * gs, const float * zp, int64_t zst) {
     static const bool von = !getenv("G9_RS_GDN_V") || atoi(getenv("G9_RS_GDN_V")) != 0;
+    static const bool vdbg = getenv("G9_RS_GDN_V") && atoi(getenv("G9_RS_GDN_V")) == 3;
     if (!rs_gdn_on() || !von || split_ || !rs_) return false;   // row split only: on one card forward_n must match decode() (gate 1217-040401 check-n)
     const QwenConfig & c = c_;
     const int H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
@@ -493,7 +505,7 @@ bool Qwen35::rs_gdn_ver(int il, int nt, const float * qs, const float * ks, cons
     const int KD = c.key_dim(), w = KD / 32 * 9, n = nt * (c.ssm_inner / KD);
     static const size_t dma = (size_t) (getenv("G9_RS_DMA") ? atoll(getenv("G9_RS_DMA")) : 128) << 10;
     static const bool jon = !getenv("G9_RS_GDN_J") || atoi(getenv("G9_RS_GDN_J")) != 0;
-    const bool join = jon && rs_ && comm_ && KD % 32 == 0 && c.ssm_inner % KD == 0 && w % 4 == 0 &&
+    const bool join = !vdbg && jon && rs_ && comm_ && KD % 32 == 0 && c.ssm_inner % KD == 0 && w % 4 == 0 &&
                       (size_t) n * w <= TS_FLOATS && !(dma && (size_t) n * w * 4 >= dma);
     const size_t cb = (size_t) c.n_layer_all * 320 * 4, need = cb + (size_t) NTM * H * SV * 4;
     if (rsg_.n < need) { rsg_.alloc(need); G9_CK(hipMemsetAsync(rsg_.p, 0, need, st_)); }
@@ -516,6 +528,14 @@ bool Qwen35::rs_gdn_ver(int il, int nt, const float * qs, const float * ks, cons
 #undef RSV_K
     kern<<<H * P, 512, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, Hk, H, 1.0f / sqrtf((float) SV), zp, zst,
         Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, c.eps, sog, cnt, J);
+    if (vdbg) {
+        G9_CK(hipStreamSynchronize(st_));
+        g_rsv.on = true; g_rsv.il = il; g_rsv.nt = nt; g_rsv.H = H; g_rsv.SV = SV; g_rsv.P = P;
+        g_rsv.so.resize((size_t) nt * H * SV); g_rsv.y.resize((size_t) nt * H * SV);
+        if (P > 1) G9_CK(hipMemcpy(g_rsv.so.data(), sog, g_rsv.so.size() * 4, hipMemcpyDeviceToHost));
+        G9_CK(hipMemcpy(g_rsv.y.data(), gn_.p, g_rsv.y.size() * 4, hipMemcpyDeviceToHost));
+        return false;
+    }
     if (!join) { out_gdn(il, nt); return true; }
     part(PGDN);
     const DevMat & Wo = M(L(il, "ssm_out.weight"));
@@ -660,7 +680,7 @@ __global__ void __launch_bounds__(512) k_rsg_ver2(int nt, const block_q8_1 * __r
             const float delta = (v - eg * kv) * be;
             float at = 0.0f;
 #pragma unroll
-            for (int r = 0; r < RPL; ++r) { mm[pp][r] = eg * mm[pp][r] + k[r] * delta; at += mm[pp][r] * q[r]; }
+            for (int r = 0; r < RPL; ++r) { mm[pp][r] = fmaf(eg, mm[pp][r], k[r] * delta); at += mm[pp][r] * q[r]; }   // scan_c's contraction, pinned (fma(delta, k, eg m) at P 1 and 2 before)
             at = row16_sum(at);
             if (lc == 0) {
                 if constexpr (P > 1) __hip_atomic_store(sog + ((int64_t) tt * H + h) * SV + col, at * scale, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -774,6 +794,9 @@ bool Qwen35::rs_gdn_ver2(int il, int nt, const float * qkvs, int64_t qst, float 
         Wa.L.type != GGML_TYPE_Q8_0 || Wb.L.type != GGML_TYPE_Q8_0 || !Wa.L.row || !Wb.L.row || E / 32 > 64 || E % 32) return false;
     static const int pe = getenv("G9_RS_GDN_P") ? atoi(getenv("G9_RS_GDN_P")) : 0;
     const int P = pe == 1 || pe == 2 || pe == 4 ? pe : H <= 16 ? 4 : H <= 32 ? 2 : 1;
+    // G9_RS_GDN_VP=0: P 4 only (P 1 and 2 take scan + post + out_gdn, as 7fa0578); G9_RS_GDN_V=2: k_rsg_ver2 at any P
+    static const bool vany = getenv("G9_RS_GDN_V") && atoi(getenv("G9_RS_GDN_V")) == 2;
+    if (P != 4 && !vany && !rs_gdn_vp()) return false;
     const int KD = c.key_dim(), w = KD / 32 * 9, n = nt * (c.ssm_inner / KD);
     static const size_t dma = (size_t) (getenv("G9_RS_DMA") ? atoll(getenv("G9_RS_DMA")) : 128) << 10;
     static const bool jon = !getenv("G9_RS_GDN_J") || atoi(getenv("G9_RS_GDN_J")) != 0;

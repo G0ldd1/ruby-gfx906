@@ -21,6 +21,15 @@ static bool q4_hc_b() { static const bool on = !getenv("G9_HC_B") || atoi(getenv
 // the kernels that read a weight once for all columns: a decode_batch step's and (G9_VERIFY_B, default 1) the MTP verify's
 static bool q4_cols() { static const bool v = !getenv("G9_VERIFY_B") || atoi(getenv("G9_VERIFY_B")) != 0; return v || g_q4_slots; }
 static int q4_hc_dm() { static const int m = getenv("G9_HC_DM") ? std::max(1, std::min(4, atoi(getenv("G9_HC_DM")))) : 3; return m; }
+// fn-hcn (G9_FN_HCN, default 1; 0: k_hc_post_norm<256> everywhere, as before): Flash-Next's rows (E 2560 = 10 x 256, hc 4)
+// take k_fn_hcnorm (fn_hc.inc), the same numbers bit for bit; every other shape keeps k_hc_post_norm<256>
+static void q4_hc_post_norm(hipStream_t st, int hc, int nt, int E, float * R, const float * bo, const float * inj, const float * w,
+                            float * y, block_q8_1 * q, float eps) {
+    static const bool on = !getenv("G9_FN_HCN") || atoi(getenv("G9_FN_HCN")) != 0;
+    if (on && E == 2560 && hc == 4 && ((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w | (uintptr_t) y) % 16 == 0)
+        k_fn_hcnorm<<<dim3(hc, nt), 320, 0, st>>>(R, bo, inj, w, y, q, eps);
+    else k_hc_post_norm<256><<<dim3(hc, nt), 256, 0, st>>>(R, bo, inj, w, y, q, E, eps);
+}
 
 // Only where R6 already owns an inject launch.
 void q4_r27_hc(int nt, const uint8_t * Wd, size_t rg_bytes, const uint8_t * Wu, size_t rgu_bytes,
@@ -30,11 +39,20 @@ void q4_r27_hc(int nt, const uint8_t * Wd, size_t rg_bytes, const uint8_t * Wu, 
 void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, HW = c.hcw(), RK = c.hc_rank;
-    const std::string dn = p + (inject ? "down_inject.weight" : "down.weight");
+    // unfused layout (Qwen3.8-Flash-Next): hc_*_down (rank rows) + hc_*_inject (F32 [hc][HW], its own matvec, exact fp32)
+    const float * ij = nullptr;
+    if (inject) {
+        const std::string jn = p + "inject.weight";
+        ij = w_.find_vec(jn);
+        if (!ij && split_) ij = wf_.find_vec(jn);
+        if (!ij && mf_) ij = mw_.find_vec(jn);
+    }
+    const bool sep = ij != nullptr;
+    const std::string dn = p + (inject && !sep ? "down_inject.weight" : "down.weight");
     const DevMat & Wd = M(dn), & Wu = M(p + "up.weight");
     const int NL = (int) Wd.L.N;   // rank (+ hc inject rows)
     static const bool slow = getenv("G9_HC_SLOW") != nullptr;   // A/B: the 8-launch mixer
-    if (!slow && q4_hc_fuse() && nt <= mv_cols_ && E == Q4_E && c.hc == Q4_HC && RK == Q4_RK && NL == RK + (inject ? c.hc : 0) &&
+    if (!slow && !sep && q4_hc_fuse() && nt <= mv_cols_ && E == Q4_E && c.hc == Q4_HC && RK == Q4_RK && NL == RK + (inject ? c.hc : 0) &&
         Wd.L.type == GGML_TYPE_Q8_0 && Wu.L.type == GGML_TYPE_Q8_0 && !Wd.L.row && !Wu.L.row && Wd.L.K == HW && Wd.L.nsb_full == HW / 64 &&
         Wd.L.rem == 0 && Wu.L.K == RK && Wu.L.N == HW && Wu.L.nsb_full == RK / 64 && Wu.L.rem == 0) {
         const int m = q4_hc_dm();
@@ -127,6 +145,92 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         q8_src_ = xn_.as<float>();
         return;
     }
+    // fn-hc (G9_FN_HC, default 1; 0: the 5 launches below): Flash-Next GSQ, one column, k_fnhc_down + k_fnhc_up
+    // (fn_hc.inc) in place of k_hc_post_norm, the split-K down, k_hc_lo_fused (k_hc_lo for the final mixer), the up and
+    // k_hc_mix, the same sums in the same order. Only where those run with the shapes and waves the kernels copy.
+    static const int fnhc_v = getenv("G9_FN_HC") ? atoi(getenv("G9_FN_HC")) : 1;
+    static const bool fnhc = fnhc_v != 0;
+    // G9_FN_HC=2 (debug): k_fnhc_down + k_fnhc_up run, their outputs are kept, R and hinj_ put back, then the old path runs
+    // (its results are used) and the two are compared on the host: a line on stderr for each mixer call that differs
+    struct FnhcDbg { bool on = false; std::string p; bool inj = false; std::vector<float> xn, hxn, lo2, R, hg, ij; long calls = 0, bad = 0; };
+    static thread_local FnhcDbg fd;
+    auto fd_get = [&](std::vector<float> & v, const void * src, size_t n) {
+        v.resize(n); G9_CK(hipMemcpy(v.data(), src, n * 4, hipMemcpyDeviceToHost)); };
+    static const bool fnhc_fu = !getenv("G9_HC_FUSE") || atoi(getenv("G9_HC_FUSE")) != 0;
+    static const bool fnhc_sk = !getenv("G9_HC_SPLITK") || atoi(getenv("G9_HC_SPLITK")) != 0;
+    if (fnhc && fnhc_fu && fnhc_sk && nt == 1 && !slow && !card_shared && nt <= mv_cols_ && c.qwen4 && E == 2560 && c.hc == 4 &&
+        RK == 320 && NL == 320 && HW == 10240 && (inject ? sep && ((uintptr_t) ij | (uintptr_t) hxn_.p) % 16 == 0 : !sep) &&
+        Wd.L.type == GGML_TYPE_BF16 && !Wd.L.row && Wd.L.cut == 1 && Wd.L.K == HW && Wd.L.N == 320 && Wd.L.n_rg == 5 && Wd.L.nsb_full == 160 &&
+        Wd.L.rem == 0 && Wd.L.W == 32 && mv_f_waves(Wd) == 8 &&
+        Wu.L.type == GGML_TYPE_BF16 && !Wu.L.row && Wu.L.cut == 1 && Wu.L.K == 320 && Wu.L.N == HW && Wu.L.n_rg == 160 && Wu.L.nsb_full == 5 &&
+        Wu.L.rem == 0 && Wu.L.W == 32 && mv_f_waves(Wu) == 5) {
+        static float * fpart[16] = {};
+        int dev = 0;
+        G9_CK(hipGetDevice(&dev));
+        const bool fdbg = fnhc_v == 2;
+        std::vector<float> dR, dI;
+        if (fdbg) { G9_CK(hipStreamSynchronize(st_)); fd_get(dR, R, (size_t) HW); fd_get(dI, hinj_.p, hinj_.n / 4); }
+        if (!fpart[dev]) G9_CK(hipMalloc(&fpart[dev], (size_t) 12 * 320 * sizeof(float)));
+        block_q8_1 * qo = (block_q8_1 *) q8_.p;
+        float * io = q4_inj(), * inn = inject ? hinj_.as<float>() + (size_t) (hinj_p_ ^ 1) * (hinj_.n / 8) : nullptr;
+        // the norm (and the previous block's combine into R) as k_hc_post_norm, a launch of its own: done inside k_fnhc_down
+        // (G9_FN_HC_NORM=1, 2 launches) its sums of squares came out an ulp apart in some calls (G9_FN_HC=2: blk.5 and
+        // blk.10's hc_attn_ on the first token), and check-n failed 29 of 29 columns on one card and both two-card layouts
+        static const bool fnorm = getenv("G9_FN_HC_NORM") && atoi(getenv("G9_FN_HC_NORM")) != 0;
+        if (!fnorm) q4_hc_post_norm(st_, c.hc, 1, E, R, bo, io, Vv(p + "norm.weight"), hxn_.as<float>(), qo, c.eps);
+        k_fnhc_down<<<dim3(5, 12), 512, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, R, bo, io, Vv(p + "norm.weight"), hxn_.as<float>(), qo,
+                                                  fpart[dev], hlo2_.as<float>(), E, c.hc, c.eps, fnorm ? 0 : 1);
+        k_fnhc_up<<<160 + (inject ? 1 : 0), 320, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hlo2_.as<float>(), R, fnorm ? bo : nullptr, io, inn, ij, hxn_.as<float>(),
+                                                          hgate_.as<float>(), xn_.as<float>(), qo, E, c.hc);
+        if (inject) hinj_p_ ^= 1;
+        q8_src_ = xn_.as<float>();
+        if (!fdbg) return;
+        G9_CK(hipStreamSynchronize(st_));
+        fd.on = true; fd.p = p; fd.inj = inject;
+        fd_get(fd.xn, xn_.p, (size_t) E); fd_get(fd.hxn, hxn_.p, (size_t) HW); fd_get(fd.lo2, hlo2_.p, (size_t) RK);
+        fd_get(fd.R, R, (size_t) HW); fd_get(fd.hg, hgate_.p, (size_t) HW);
+        if (inject) fd_get(fd.ij, q4_inj(), (size_t) c.hc);
+        G9_CK(hipMemcpy(R, dR.data(), (size_t) HW * 4, hipMemcpyHostToDevice));
+        G9_CK(hipMemcpy(hinj_.p, dI.data(), hinj_.n, hipMemcpyHostToDevice));
+        if (inject) hinj_p_ ^= 1;
+        q8_src_ = nullptr;
+    }
+    // fn-vhc (G9_FN_VHC, default 1; 0: the launches below): the same mixer for 2 .. 5 columns (MTP verify) in the nt = 1
+    // path's 3 launches, each hc weight read once for all columns: k_hc_post_norm as it is, k_fnhcv_down<nt>,
+    // k_fnhcv_up<nt> (fn_vhc.inc). Each column's sums are k_fnhc_down / k_fnhc_up's, so batch = decode bit for bit.
+    static const bool vhc = !getenv("G9_FN_VHC") || atoi(getenv("G9_FN_VHC")) != 0;
+    if (vhc && fnhc && fnhc_fu && fnhc_sk && nt >= 2 && nt <= 5 && !slow && !card_shared && nt <= mv_cols_ && c.qwen4 && E == 2560 && c.hc == 4 &&
+        RK == 320 && NL == 320 && HW == 10240 && (inject ? sep && ((uintptr_t) ij | (uintptr_t) hxn_.p) % 16 == 0 : !sep) &&
+        Wd.L.type == GGML_TYPE_BF16 && !Wd.L.row && Wd.L.cut == 1 && Wd.L.K == HW && Wd.L.N == 320 && Wd.L.n_rg == 5 && Wd.L.nsb_full == 160 &&
+        Wd.L.rem == 0 && Wd.L.W == 32 && mv_f_waves(Wd) == 8 &&
+        Wu.L.type == GGML_TYPE_BF16 && !Wu.L.row && Wu.L.cut == 1 && Wu.L.K == 320 && Wu.L.N == HW && Wu.L.n_rg == 160 && Wu.L.nsb_full == 5 &&
+        Wu.L.rem == 0 && Wu.L.W == 32 && mv_f_waves(Wu) == 5) {
+        static float * vpart[16] = {};
+        int dev = 0;
+        G9_CK(hipGetDevice(&dev));
+        if (!vpart[dev]) G9_CK(hipMalloc(&vpart[dev], (size_t) 12 * 5 * 320 * sizeof(float)));
+        float * io = q4_inj();
+        // fn-hc1 (G9_FN_HC1, default 1; 0: the 3 launches below): the whole mixer in one launch (fn_hc1.inc), same numbers.
+        // The norm's q8_1 of hxn is not made: this path never read it (hc_*_down is BF16) and the mix writes q8_ after it
+        static const bool hc1 = !getenv("G9_FN_HC1") || atoi(getenv("G9_FN_HC1")) != 0;
+        const float * nw = Vv(p + "norm.weight");
+        if (hc1 && ((uintptr_t) R | (uintptr_t) bo | (uintptr_t) nw) % 16 == 0 && ((uintptr_t) hxn_.p | (uintptr_t) hlo2_.p) % 64 == 0) {
+            fn_hc1(Hc1A{Wd.mat(0), Wu.mat(0), Wd.L.rg_bytes, Wu.L.rg_bytes, R, bo, nw, io, inject ? ij : nullptr, hxn_.as<float>(), vpart[dev],
+                        hlo2_.as<float>(), xn_.as<float>(), (block_q8_1 *) q8_.p, c.eps, 0}, nt, st_);
+            q8_src_ = xn_.as<float>();
+            return;
+        }
+        q4_hc_post_norm(st_, c.hc, nt, E, R, bo, io, nw, hxn_.as<float>(), (block_q8_1 *) q8_.p, c.eps);   // G9_FN_HCN
+        float * ijo = inject ? io : nullptr;
+#define FN_VHC(N_) case N_: \
+            k_fnhcv_down<N_><<<dim3(5, 12), 512, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, hxn_.as<float>(), vpart[dev], hlo2_.as<float>(), c.hc); \
+            k_fnhcv_up<N_><<<160 + (inject ? N_ : 0), 320, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hlo2_.as<float>(), ijo, ij, hxn_.as<float>(), \
+                hgate_.as<float>(), xn_.as<float>(), (block_q8_1 *) q8_.p, E, c.hc); break;
+        switch (nt) { FN_VHC(2) FN_VHC(3) FN_VHC(4) default: FN_VHC(5) }
+#undef FN_VHC
+        q8_src_ = xn_.as<float>();
+        return;
+    }
     const bool pn = !slow && E % 256 == 0 && E <= 16 * 256;
     // G9_HC_PQ (prompt chunks, the down GEMM on Gemm's int8 path): the norm writes the down GEMM's int8 rows and the scales,
     // k_hc_mix computes the norms again from R and writes the next GEMM's int8 rows of x; hxn is not written (qwen4.inc)
@@ -154,28 +258,77 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         q8_src_ = xn_.as<float>();
         return;
     }
-    if (pn) k_hc_post_norm<256><<<dim3(c.hc, nt), 256, 0, st_>>>(R, bo, q4_inj(), Vv(p + "norm.weight"), hxn_.as<float>(),
-                                                               nt <= mv_cols_ ? (block_q8_1 *) q8_.p : nullptr, E, c.eps);
+    if (pn) q4_hc_post_norm(st_, c.hc, nt, E, R, bo, q4_inj(), Vv(p + "norm.weight"), hxn_.as<float>(),
+                            nt <= mv_cols_ ? (block_q8_1 *) q8_.p : nullptr, c.eps);
     else {
         if (bo) k_hc_post<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(R, bo, q4_inj(), E, c.hc);
         k_hc_norm<256><<<dim3(c.hc, nt), 256, 0, st_>>>(R, Vv(p + "norm.weight"), hxn_.as<float>(), E, c.eps);
     }
     q8_src_ = nullptr;
+    float * ir = nullptr;   // sep: the raw inject rows [nt][hc] (k_router_f32: a wave a row, fp32)
+    // Flash-Next GSQ (float hc_*_down, few row groups): the inject rows, the split-K sum and k_hc_lo in one launch
+    // (k_hc_lo_fused, the same sums; G9_HC_FUSE=0: three launches)
+    static const bool hfu = !getenv("G9_HC_FUSE") || atoi(getenv("G9_HC_FUSE")) != 0;
+    static const bool hsk = !getenv("G9_HC_SPLITK") || atoi(getenv("G9_HC_SPLITK")) != 0;
+    const bool hsplit = hsk && c.qwen4 && E == 2560 && !Wd.quant() && Wd.L.n_rg <= 8 && nt <= 8;
+    const bool hfused = hfu && hsplit && sep && c.hc <= 4 && HW % 2560 == 0 && (nt == 1 || nt == 2 || nt == 4) &&
+                        ((uintptr_t) ij | (uintptr_t) hxn_.p) % 16 == 0;
+    if (sep && !hfused) { ir = hinjr_.as<float>(); router_f32(c.qwen4 && c.n_embd == 2560, ij, hxn_.as<float>(), HW, c.hc, ir, nt, st_); }
     if (pn && nt <= mv_cols_ && Wd.quant() && Wu.quant() && RK % 64 == 0 && RK <= 1024 && Wd.L.K == HW && Wu.L.K == RK) {
         // decode / forward_n: q8_ is the norm's q8_1; down split-K; partial sum + silu -> q8b_; up
         const int ks = mv_splits(Wd);
         mv_q8(Wd, 0, q8_.p, HW / QK8, hli_.as<float>(), NL, nt, st_, ks, (int64_t) nt * NL);
         k_hc_lo2<<<nt, RK, 0, st_>>>(hli_.as<float>(), ks, (int64_t) nt * NL, NL, RK, c.hc, (block_q8_1 *) q8b_.p,
-                                    inject ? q4_inj() : nullptr);
+                                    inject ? q4_inj() : nullptr, ir);
         mv_q8(Wu, 0, q8b_.p, RK / QK8, hgate_.as<float>(), Wu.L.N, nt, st_);
     } else {
-        mv(dn, hxn_.as<float>(), HW, hli_.as<float>(), nt);
-        k_hc_lo<<<nt, 256, 0, st_>>>(hli_.as<float>(), NL, RK, c.hc, hlo2_.as<float>(), inject ? q4_inj() : nullptr);
+        // Flash-Next GSQ (BF16 hc_*_down, 5 row groups of 64 x K 10240): split K over 12 blocks a group (5 blocks ran ~8 %
+        // of the card). G9_HC_SPLITK=0: the one-block-a-group matvec
+        constexpr int KS = 12;
+        static float * part[16] = {};
+        int dev = 0;
+        // G9_HC_PART_OWN (default 1): the partials in this instance's own buffer. One buffer a card was shared by every
+        // instance on it, so g9-server's prompt reader (its own stream) and the decoding instance wrote it at once (wrong hc
+        // values in both). 0: one a card, as before.
+        static const bool own = !getenv("G9_HC_PART_OWN") || atoi(getenv("G9_HC_PART_OWN")) != 0;
+        if (hsplit) G9_CK(hipGetDevice(&dev));   // the card this runs on: the layer split runs hc_pre on both
+        if (hsplit && own) {
+            if (!hc_part_[dev].p) hc_part_[dev].alloc((size_t) KS * 4 * NL * sizeof(float));
+        } else if (hsplit) {
+            if (!part[dev]) G9_CK(hipMalloc(&part[dev], (size_t) KS * 4 * NL * sizeof(float)));
+        }
+        float * const pbuf = !hsplit ? nullptr : own ? hc_part_[dev].as<float>() : part[dev];
+        if (hfused) {
+            mv_f32_splitk(Wd, 0, hxn_.as<float>(), HW, hli_.as<float>(), NL, nt, KS, pbuf, st_, false);
+            k_hc_lo_fused<<<nt, 256, 0, st_>>>(pbuf, KS, (int64_t) nt * NL, NL, RK, c.hc, hlo2_.as<float>(),
+                                              inject ? q4_inj() : nullptr, ij, hxn_.as<float>(), HW);
+        } else {
+            if (hsplit) mv_f32_splitk(Wd, 0, hxn_.as<float>(), HW, hli_.as<float>(), NL, nt, KS, pbuf, st_);
+            else mv(dn, hxn_.as<float>(), HW, hli_.as<float>(), nt);
+            k_hc_lo<<<nt, 256, 0, st_>>>(hli_.as<float>(), NL, RK, c.hc, hlo2_.as<float>(), inject ? q4_inj() : nullptr, ir);
+        }
         mv(p + "up.weight", hlo2_.as<float>(), RK, hgate_.as<float>(), nt);
     }
     // the block input, fp32 and q8_1 (the next matvecs and layer_moe's shared expert reuse q8_)
     k_hc_mix<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(hxn_.as<float>(), hgate_.as<float>(), E, c.hc, xn_.as<float>(), (block_q8_1 *) q8_.p);
     q8_src_ = xn_.as<float>();
+    if (fd.on) {
+        fd.on = false;
+        G9_CK(hipStreamSynchronize(st_));
+        std::vector<float> o;
+        char buf[512]; int k = 0; bool any = false;
+        auto cmp = [&](const char * nm, const std::vector<float> & a, const void * src) {
+            fd_get(o, src, a.size());
+            int nd = 0, first = -1; float md = 0;
+            for (size_t i = 0; i < a.size(); ++i) if (a[i] != o[i]) { if (first < 0) first = (int) i; ++nd; md = std::max(md, std::fabs(a[i] - o[i])); }
+            if (nd) any = true;
+            k += snprintf(buf + k, sizeof(buf) - k, " %s %d/%zu (max %.3g, first %d)", nm, nd, a.size(), md, first);
+        };
+        cmp("xn", fd.xn, xn_.p); cmp("hxn", fd.hxn, hxn_.p); cmp("lo2", fd.lo2, hlo2_.p); cmp("R", fd.R, R); cmp("hg", fd.hg, hgate_.p);
+        if (fd.inj) cmp("inj", fd.ij, q4_inj());
+        ++fd.calls; fd.bad += any;
+        if (any || fd.calls <= 2) fprintf(stderr, "fnhc dbg %s call %ld:%s\n", fd.p.c_str(), fd.calls, buf);
+    }
 }
 
 float * Qwen35::q4_stage(int which, int n) {
@@ -292,6 +445,8 @@ void Qwen35::ple_prep(const int32_t * toks, int n) {
         (void) ple_ctx_->wait_rows();   // harvest prior async hint into hot RAM cache
         ple_hint_inflight_ = false;
     }
+    ple_B_ = 0;
+    if (pd_ || pc_) { pd_submit(); return; }   // direct reads (qwen4_pledirect.inc / qwen4_plecache.inc): queued now, ple_gather waits
     if (pla_need_) return;   // a prefill chunk: ple_ahead's thread reads/asks ahead
     if (ple_io_ && ple_ctx_ && pemb_t_ && n <= 64) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -314,7 +469,7 @@ void Qwen35::ple_prep(const int32_t * toks, int n) {
 // With G9_PLE_IO=direct: streams O_DIRECT via io_uring into a small ring buffer (zero page-cache bloat).
 bool Qwen35::ple_ahead(const int32_t * toks, int n, PleAhead & ah) {
     static const bool on = q4_ple_pf() && (!getenv("G9_PLE_AHEAD") || atoi(getenv("G9_PLE_AHEAD")) != 0);
-    if (!on || !pemb_t_ || c_.ple_layer < 0) return false;
+    if (!on || !pemb_t_ || c_.ple_layer < 0 || pd_ || pc_) return false;   // direct reads (pd_, pc_) queue their own rows
     const int NP = c_.ple_ngram - 1;
     PleAhead * a = &ah;
     a->all.resize((size_t) NP + n);
@@ -398,7 +553,19 @@ void Qwen35::ple_gather() {
 
     const float * prepared = ple_B_ ? nullptr : ple_pre_;
     ple_pre_ = nullptr;
-    if (prepared && !ple_io_) memcpy(out_buf, prepared, (size_t) n * E * sizeof(float));
+    if (pd_ || pc_) {   // direct reads (qwen4_pledirect.inc / qwen4_plecache.inc): the rows pd_submit queued
+        if (!pd_sub_) pd_submit();
+        if (pc_) pc_->wait(pc_pin_); else pd_->wait();
+        pd_sub_ = false;
+        for (int i = 0; i < n; ++i) for (int h = 0; h < nh; ++h) {
+            float * dst = out_buf + (size_t) i * E + (size_t) h * PD;
+            const uint8_t * src = pc_ ? pc_->row(pc_pin_[(size_t) i * nh + h]) : pd_->row((size_t) i * nh + h);
+            if (pemb_t_->type == GGML_TYPE_F32) memcpy(dst, src, (size_t) PD * 4);
+            else tr->to_float(src, dst, PD);
+        }
+        if (pc_) pc_->unpin(pc_pin_);
+    }
+    else if (prepared && !ple_io_) memcpy(out_buf, prepared, (size_t) n * E * sizeof(float));
     else if (ple_io_ && pla_need_ && pla_ && pla_->direct) {
         while (pla_->at.load(std::memory_order_acquire) < pla_need_)
             std::this_thread::sleep_for(std::chrono::microseconds(50));
@@ -529,6 +696,20 @@ void Qwen35::qsa_index(int il, int nt, int pbase, bool defer) {
     // the selection itself: q4_attn (qwen4_qsa.inc)
 }
 
+// G9_PF_DUMP=FILE (debug): a prompt chunk's sublayer outputs (t_ after each mixer + GDN / attention and after each MoE, every
+// token: il, kind 0 / 1, nt, E, then nt E floats) appended to FILE by rank 0, to find where two layouts part
+static void q4_pf_dump(hipStream_t st, int ts_rank, int il, int kind, const float * t, int nt, int E) {
+    static const char * path = getenv("G9_PF_DUMP");
+    if (!path || ts_rank) return;
+    std::vector<float> h((size_t) nt * E);
+    G9_CK(hipStreamSynchronize(st));
+    G9_CK(hipMemcpy(h.data(), t, h.size() * 4, hipMemcpyDeviceToHost));
+    FILE * f = fopen(path, "ab");
+    if (!f) return;
+    const int hd[4] = {il, kind, nt, E};
+    fwrite(hd, 4, 4, f); fwrite(h.data(), 4, h.size(), f); fclose(f);
+}
+
 __global__ void k_q4_set_gpos(int * d, int pbase, int pos_off) {
     d[0] = pbase;
     d[1] = pos_off;
@@ -612,7 +793,18 @@ bool Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, int part_, 
     part(-nt);
     for (int il = part_ == 2 ? split_ : 0; il < c.n_layer; ++il) {
         if (il && mode == 2) pf_yield(true);
-        if (il == c.ple_layer) { if (pend) hc_post(nt); pend = nullptr; ple_apply(nt); }
+        if (il == c.ple_layer) {
+            if (pend) hc_post(nt);
+            pend = nullptr;
+            if (mode == 2) q4_pf_dump(st_, ts_rank_, il, 7, hres_.as<float>(), nt, HW);   // the residual before PLE
+            ple_apply(nt);
+            if (mode == 2) {   // PLE's n-gram rows, key (hc E), value (E), and the residual after it
+                q4_pf_dump(st_, ts_rank_, il, 3, pemb_.as<float>(), nt, c.n_embd);
+                q4_pf_dump(st_, ts_rank_, il, 4, pkey_.as<float>(), nt, HW);
+                q4_pf_dump(st_, ts_rank_, il, 5, pval_.as<float>(), nt, c.n_embd);
+                q4_pf_dump(st_, ts_rank_, il, 6, hres_.as<float>(), nt, HW);
+            }
+        }
         if (split_ && il == split_) {   // the combine first (as for PLE), then the hc residual crosses
             if (pend) hc_post(nt);
             pend = nullptr;
@@ -632,11 +824,14 @@ bool Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, int part_, 
         }
         part(c.is_recr(il) ? PGDN : PATT);
         ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
+        if (mode == 2) q4_pf_dump(st_, ts_rank_, il, 0, t_.as<float>(), nt, c.n_embd);
         hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), nt, true, t_.as<float>());
         part(PMIX);
+        if (mode == 2) q4_pf_dump(st_, ts_rank_, il, 2, xn_.as<float>(), nt, c.n_embd);
         layer_moe(il, nt);
         part(PFFN);
         ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
+        if (mode == 2) q4_pf_dump(st_, ts_rank_, il, 1, t_.as<float>(), nt, c.n_embd);
         pend = t_.as<float>();
     }
     hc_pre("output_hc_", hres_.as<float>(), nt, false, pend);   // the final mixer is the output norm -> xn_ (R combined in place)
@@ -654,13 +849,15 @@ const float * Qwen35::q4_decode(int token, const float * embd, const int * pos4i
     const QwenConfig & c = c_;
     const int E = c.n_embd;
     if (n_past_ + 1 > o_.n_ctx) throw std::runtime_error("qwen4: context full");
+    const int32_t tk = token;
+    const bool early = pc_ && c.ple_layer >= 0;   // G9_FN_HST: the table rows asked for first
+    if (early) ple_prep(&tk, 1);
     if (token >= 0) { embed_row(f_, *emb_, token, hrow_.data()); embd = hrow_.data(); }
     go_far();
     q4_embed(embd, 1);
     int pos4[4] = {n_past_ + pos_off_, n_past_ + pos_off_, n_past_ + pos_off_, n_past_ + pos_off_};
     if (pos4in) for (int i = 0; i < 4; ++i) pos4[i] = pos4in[i];
-    const int32_t tk = token;
-    if (c.ple_layer >= 0) ple_prep(&tk, 1);
+    if (c.ple_layer >= 0 && !early) ple_prep(&tk, 1);
     if (!q4_body(1, pos4, n_past_, 0, 0, pos4in == nullptr))
         mv(q4_lm(f_), xn_.as<float>(), E, logits_.as<float>());
     if (c.ple_layer >= 0) ple_commit(&tk, 1);
@@ -716,12 +913,14 @@ void Qwen35::q4_forward_n(const int32_t * toks, int n) {
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen4: context full");
     const bool rdy = far_ready(toks, n);   // spec_far / forward_far: only the home card's half is left
     px_pend_ = false;
+    const bool early = !rdy && pc_ && c.ple_layer >= 0;   // G9_FN_HST: the table rows asked for first
+    if (early) ple_prep(toks, n);
     if (!rdy) for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E);
     go_far();
     fwd_toks_.assign(toks, toks + n);
     if (!rdy) {
         q4_embed(hrow_.data(), n);
-        if (c.ple_layer >= 0) ple_prep(toks, n);
+        if (c.ple_layer >= 0 && !early) ple_prep(toks, n);
     }
     const int pp0 = n_past_ + pos_off_;
     int pos4[4] = {pp0, pp0, pp0, pp0};
@@ -878,7 +1077,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
     // G9_PLE_PIPE (default 0: no steady gain at 16K to 100K tokens): chunk k + 1's n-gram rows are gathered on a host thread while chunk k runs, so the GPU does
     // not wait for the host gather at the PLE layer (64K prompt, measured: 62 gaps of ~11 ms). The same rows, the same bits.
     static const bool ple_pipe = getenv("G9_PLE_PIPE") && atoi(getenv("G9_PLE_PIPE")) != 0;
-    const bool ppipe = ple_pipe && !ple_io_ && c.ple_layer >= 0 && pemb_t_ && nch > 1;
+    const bool ppipe = ple_pipe && !ple_io_ && !pd_ && !pc_ && c.ple_layer >= 0 && pemb_t_ && nch > 1;
     const int PNP = c.ple_ngram - 1;
     const std::vector<int64_t> ptok0(ptok_.end() - std::min<size_t>(ptok_.size(), (size_t) std::max(PNP, 0)), ptok_.end());
     std::vector<float> pbuf[2];
@@ -1046,7 +1245,11 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     mtp_upload(embd, n);
     const std::string nx = "blk." + std::to_string(il) + ".nextn.";
     h = rs_mtp_h(h, (size_t) n * HW);   // rs_mtp.inc: ts_h, or this rank's own copy
-    k_mtp_cat<256><<<dim3(c.hc, n), 256, r19_lds(n == 1 && c.hc == 4 ? 12 : 0, 256, 16), st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), h, Vv(nx + "hnorm.weight"), cat_.as<float>(), E, c.eps);
+    // G9_MTP_HPOOL=1: the hidden half's rms over all hc streams of a token (vLLM's MTP) instead of one a stream (llama.cpp's);
+    // default 0 (today's drafts) until its acceptance is measured. Drafts only: the output is the verify's either way
+    static const bool hpool = getenv("G9_MTP_HPOOL") && atoi(getenv("G9_MTP_HPOOL")) != 0;
+    if (hpool) k_mtp_cat_pool<256><<<dim3(c.hc, n), 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), h, Vv(nx + "hnorm.weight"), cat_.as<float>(), E, c.eps);
+    else k_mtp_cat<256><<<dim3(c.hc, n), 256, r19_lds(n == 1 && c.hc == 4 ? 12 : 0, 256, 16), st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), h, Vv(nx + "hnorm.weight"), cat_.as<float>(), E, c.eps);
     // the output rows (t, s) are the residual's layout. A decode's pairs (n <= NMAX: up to 4 NMAX columns) go through matvecs
     // of mv_cols_ columns: past mv_cols_ a call, mv() takes the prefill's path (the whole matrix to fp16, then a rocBLAS GEMM),
     // about 0.75 ms more on gfx900 for each head call with 3 or more pairs (rocprof, MTP code: a draft step 1.18 -> 0.98 ms
@@ -1198,7 +1401,8 @@ bool Qwen35::q4_moe(int il, int nt) {
     }
     else {
         k_router_f32<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, E, NE, mlog_.as<float>());
-        k_moe_route2<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
+        if (NE > 256) k_moe_route2<512><<<nt, 512, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
+        else k_moe_route2<256><<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
     }
     {   // G9_MOE_STAT=1 (measurement only, syncs): distinct routed experts a layer step for nt columns, printed at exit
         static const bool stat = getenv("G9_MOE_STAT") != nullptr;

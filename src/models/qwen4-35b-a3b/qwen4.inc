@@ -25,7 +25,9 @@ __global__ void __launch_bounds__(BS) k_hc_norm(const float * __restrict__ R, co
 // li: the down_inject (or down) matvec, NL floats a token = rank lo rows then hc inject rows. Both scaled by 1 / hc
 // (ggml_scale before the split); lo2 = silu(lo) (rank floats a token); inj (hc a token; null for the final mixers,
 // which have no inject rows). Block t.
-__global__ void k_hc_lo(const float * __restrict__ li, int NL, int rank, int hc, float * __restrict__ lo2, float * __restrict__ inj) {
+// isrc (not null): the unfused layout's inject rows, raw [t][hc] (hc_*_inject, fp32 rows, matvec), in place of li's rows rank ..
+__global__ void k_hc_lo(const float * __restrict__ li, int NL, int rank, int hc, float * __restrict__ lo2, float * __restrict__ inj,
+                        const float * __restrict__ isrc = nullptr) {
     const int t = blockIdx.x;
     const float sc = 1.0f / (float) hc;
     li += (int64_t) t * NL;
@@ -33,7 +35,7 @@ __global__ void k_hc_lo(const float * __restrict__ li, int NL, int rank, int hc,
         const float v = li[j] * sc;
         lo2[(int64_t) t * rank + j] = v / (1.0f + expf(-v));
     }
-    if (inj) for (int s = threadIdx.x; s < hc; s += blockDim.x) inj[t * hc + s] = li[rank + s] * sc;
+    if (inj) for (int s = threadIdx.x; s < hc; s += blockDim.x) inj[t * hc + s] = (isrc ? isrc[t * hc + s] : li[rank + s]) * sc;
 }
 
 // block input x[t][i] = (sum over the streams, in order, of xn[t][s][i] sigmoid(g[t][s][i])) / hc (the unfused ggml
@@ -97,6 +99,26 @@ __global__ void __launch_bounds__(BS) k_mtp_cat(const float * __restrict__ e, co
     a = block_sum<BS>(a, sh);
     b = block_sum<BS>(b, sh);
     const float sa = rsqrtf(a / E + eps), sb = rsqrtf(b / E + eps);
+    for (int i = threadIdx.x; i < E; i += BS) { o[i] = sa * er[i] * en[i]; o[E + i] = sb * hr[i] * hw[i]; }
+}
+
+// G9_MTP_HPOOL=1: k_mtp_cat with pre_fc_norm_hidden (nextn.hnorm, hc E weights) as ONE rms over all hc streams of token t
+// (vLLM's qwen4_exp MTP: RMSNorm(hc E) on the flattened streams, then each stream through eh_proj's hidden half) instead
+// of one rms a stream (llama.cpp graph_mtp). Only the drafts change: the verify decides every token. Block (s, t); each
+// block sums the token's whole hc E row itself (no exchange between blocks).
+template <int BS>
+__global__ void __launch_bounds__(BS) k_mtp_cat_pool(const float * __restrict__ e, const float * __restrict__ en, const float * __restrict__ h,
+                                                     const float * __restrict__ hn, float * __restrict__ cat, int E, float eps) {
+    __shared__ float sh[BS / 64];
+    const int s = blockIdx.x, t = blockIdx.y, hc = gridDim.x;
+    const float * er = e + (int64_t) t * E, * ht = h + (int64_t) t * hc * E, * hr = ht + (int64_t) s * E, * hw = hn + (int64_t) s * E;
+    float * o = cat + ((int64_t) t * hc + s) * 2 * E;
+    float a = 0.0f, b = 0.0f;
+    for (int i = threadIdx.x; i < E; i += BS) a += er[i] * er[i];
+    for (int i = threadIdx.x; i < hc * E; i += BS) b += ht[i] * ht[i];
+    a = block_sum<BS>(a, sh);
+    b = block_sum<BS>(b, sh);
+    const float sa = rsqrtf(a / E + eps), sb = rsqrtf(b / (hc * E) + eps);
     for (int i = threadIdx.x; i < E; i += BS) { o[i] = sa * er[i] * en[i]; o[E + i] = sb * hr[i] * hw[i]; }
 }
 
@@ -259,7 +281,7 @@ __global__ void __launch_bounds__(BS) k_hc_post_norm(float * __restrict__ R, con
 // block t, rank threads: lo = (sum of the ks partials, in order) / hc -> silu -> q8_1 (rank / 32 blocks a token);
 // inject likewise (inj null: none). li partial p, token t, row j at li[p ps + t NL + j]. rank % 64 == 0.
 __global__ void k_hc_lo2(const float * __restrict__ li, int ks, int64_t ps, int NL, int rank, int hc, block_q8_1 * __restrict__ q,
-                         float * __restrict__ inj) {
+                         float * __restrict__ inj, const float * __restrict__ isrc = nullptr) {
     const int t = blockIdx.x, j = threadIdx.x;
     const float sc = 1.0f / (float) hc;
     const float * b = li + (int64_t) t * NL;
@@ -269,7 +291,8 @@ __global__ void k_hc_lo2(const float * __restrict__ li, int ks, int64_t ps, int 
     q8_1_store(v / (1.0f + expf(-v)), q + (int64_t) t * (rank / 32), j);
     if (inj && j < hc) {
         float c = 0.0f;
-        for (int p = 0; p < ks; ++p) c += b[p * ps + rank + j];
+        if (isrc) c = isrc[t * hc + j];   // unfused inject: one raw value (no split-K partials)
+        else for (int p = 0; p < ks; ++p) c += b[p * ps + rank + j];
         inj[t * hc + j] = c * sc;
     }
 }
@@ -285,6 +308,71 @@ __global__ void __launch_bounds__(256) k_router_f32(const float * __restrict__ W
 #pragma unroll
     for (int o = 32; o > 0; o >>= 1) a += __shfl_xor(a, o, 64);
     if (l == 0) out[(int64_t) t * N + n] = a;
+}
+
+// Flash-Next (E = NV x 256, NV = 10): k_router_f32 with every float4 load of the row and of x issued before the sums
+// (the runtime-bound scalar loop waited a memory round trip an iteration: 21-37 GB/s, ~7 ms a token for the router and
+// the hc inject rows). Other sums than k_router_f32 (so Flash-Next only; Qwen4 / Inkling keep theirs bit for bit).
+template <int NV>   // rows of E = nc x NV x 256 floats (the router: nc 1; the hc inject rows over all streams: nc = hc)
+__global__ void __launch_bounds__(256) k_router_f32w(const float * __restrict__ W, const float * __restrict__ x, int E, int N, float * __restrict__ out) {
+    const int n = blockIdx.x * 4 + threadIdx.x / 64, l = threadIdx.x % 64, t = blockIdx.y;
+    if (n >= N) return;
+    const float4 * w4 = (const float4 *) (W + (int64_t) n * E), * x4 = (const float4 *) (x + (int64_t) t * E);
+    const int nc = E / (NV * 256);
+    float a = 0.0f;
+    for (int c = 0; c < nc; ++c, w4 += NV * 64, x4 += NV * 64) {
+        float4 a4[NV], b4[NV];
+#pragma unroll
+        for (int k = 0; k < NV; ++k) { a4[k] = w4[k * 64 + l]; b4[k] = x4[k * 64 + l]; }
+#pragma unroll
+        for (int k = 0; k < NV; ++k) { a += a4[k].x * b4[k].x; a += a4[k].y * b4[k].y; a += a4[k].z * b4[k].z; a += a4[k].w * b4[k].w; }
+    }
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) a += __shfl_xor(a, o, 64);
+    if (l == 0) out[(int64_t) t * N + n] = a;
+}
+
+// out[t][n] = W[n] . x[t] for nt columns: the wide kernel when `wide` (Flash-Next: qwen4 && n_embd 2560, E % 2560 == 0; G9_ROUTER_WIDE=0
+// turns it off) and both pointers are 16-byte aligned, else k_router_f32
+static inline void router_f32(bool wide, const float * W, const float * x, int E, int N, float * out, int nt, hipStream_t st) {
+    static const bool on = !getenv("G9_ROUTER_WIDE") || atoi(getenv("G9_ROUTER_WIDE")) != 0;
+    if (on && wide && E % 2560 == 0 && ((uintptr_t) W | (uintptr_t) x) % 16 == 0)
+        k_router_f32w<10><<<dim3((N + 3) / 4, nt), 256, 0, st>>>(W, x, E, N, out);
+    else k_router_f32<<<dim3((N + 3) / 4, nt), 256, 0, st>>>(W, x, E, N, out);
+}
+
+// Flash-Next GSQ hc mixer, one launch for three (the hc inject router, the split-K sum, k_hc_lo), the same arithmetic:
+// wave s < hc computes inject row s . hxn[t] as k_router_f32w<10> does; the rank lo rows are the ks partials summed in
+// k_sum_parts' order; then k_hc_lo's silu and scaling. Block t, 256 threads (hc <= 4 waves); E % 2560 == 0.
+__global__ void __launch_bounds__(256) k_hc_lo_fused(const float * __restrict__ part, int ks, int64_t ps, int NL, int rank, int hc,
+        float * __restrict__ lo2, float * __restrict__ inj, const float * __restrict__ IW, const float * __restrict__ hxn, int E) {
+    __shared__ float irow[4];
+    const int t = blockIdx.x, w = threadIdx.x / 64, l = threadIdx.x % 64;
+    constexpr int NV = 10;
+    if (inj && w < hc) {
+        const float4 * w4 = (const float4 *) (IW + (int64_t) w * E), * x4 = (const float4 *) (hxn + (int64_t) t * E);
+        const int nc = E / (NV * 256);
+        float a = 0.0f;
+        for (int c = 0; c < nc; ++c, w4 += NV * 64, x4 += NV * 64) {
+            float4 a4[NV], b4[NV];
+#pragma unroll
+            for (int k = 0; k < NV; ++k) { a4[k] = w4[k * 64 + l]; b4[k] = x4[k * 64 + l]; }
+#pragma unroll
+            for (int k = 0; k < NV; ++k) { a += a4[k].x * b4[k].x; a += a4[k].y * b4[k].y; a += a4[k].z * b4[k].z; a += a4[k].w * b4[k].w; }
+        }
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) a += __shfl_xor(a, o, 64);
+        if (l == 0) irow[w] = a;
+    }
+    const float sc = 1.0f / (float) hc;
+    for (int j = threadIdx.x; j < rank; j += blockDim.x) {
+        float a = 0.0f;
+        for (int k = 0; k < ks; ++k) a += part[k * ps + (int64_t) t * NL + j];
+        const float v = a * sc;
+        lo2[(int64_t) t * rank + j] = v / (1.0f + expf(-v));
+    }
+    __syncthreads();
+    if (inj && threadIdx.x < hc) inj[t * hc + threadIdx.x] = irow[threadIdx.x] * sc;
 }
 
 // prefill chunks: the router logits as a tiled fp32 GEMM (64 experts x 64 tokens a block, k steps of 32; 4 x 4 a
@@ -353,16 +441,19 @@ __global__ void __launch_bounds__(256) k_router_gemm(const float * __restrict__ 
 
 // k_moe_route with the top K picked by K rounds of a block argmax (larger p first, equal p: lower id) in place of the
 // O(n^2) rank count: the same ids, weights and order. n <= 256, K <= 32, block 256.
-__global__ void __launch_bounds__(256) k_moe_route2(const float * __restrict__ lg, int n, int K, float scale, const float * __restrict__ ws,
+// BS: the block (256, or 512 for 512 experts); n <= BS
+template <int BS>
+__global__ void __launch_bounds__(BS) k_moe_route2(const float * __restrict__ lg, int n, int K, float scale, const float * __restrict__ ws,
         const float * __restrict__ x, int E, int * __restrict__ ids, float * __restrict__ wts, float * __restrict__ sg) {
-    __shared__ float sh[4], pw[32], rv[4];
-    __shared__ int pid[32], ri[4];
+    constexpr int NW = BS / 64;
+    __shared__ float sh[NW], pw[32], rv[NW];
+    __shared__ int pid[32], ri[NW];
     const int e = threadIdx.x, t = blockIdx.x;
     lg += (int64_t) t * n; ids += t * K; wts += t * K;
     const float l = e < n ? lg[e] : -INFINITY;
-    const float mx = block_max<256>(l, sh);
+    const float mx = block_max<BS>(l, sh);
     const float ex = e < n ? expf(l - mx) : 0.0f;
-    const float p = ex * (1.0f / block_sum<256>(ex, sh));
+    const float p = ex * (1.0f / block_sum<BS>(ex, sh));
     float key = e < n ? p : -INFINITY;
     for (int k = 0; k < K; ++k) {
         float bv = key; int bi = e < n ? e : 0x7fffffff;
@@ -375,7 +466,7 @@ __global__ void __launch_bounds__(256) k_moe_route2(const float * __restrict__ l
         if ((e & 63) == 0) { rv[e >> 6] = bv; ri[e >> 6] = bi; }
         __syncthreads();
         bv = rv[0]; bi = ri[0];
-        for (int w = 1; w < 4; ++w) if (rv[w] > bv || (rv[w] == bv && ri[w] < bi)) { bv = rv[w]; bi = ri[w]; }
+        for (int w = 1; w < NW; ++w) if (rv[w] > bv || (rv[w] == bv && ri[w] < bi)) { bv = rv[w]; bi = ri[w]; }
         if (e == bi) { pid[k] = e; pw[k] = p; key = -INFINITY; }
     }
     __syncthreads();
@@ -387,8 +478,8 @@ __global__ void __launch_bounds__(256) k_moe_route2(const float * __restrict__ l
     if (ws) {
         x += (int64_t) t * E;
         float d = 0.0f;
-        for (int i = e; i < E; i += 256) d += ws[i] * x[i];
-        d = block_sum<256>(d, sh);
+        for (int i = e; i < E; i += BS) d += ws[i] * x[i];
+        d = block_sum<BS>(d, sh);
         if (e == 0) sg[t] = 1.0f / (1.0f + expf(-d));
     }
 }
@@ -581,3 +672,7 @@ __global__ void __launch_bounds__(512) k_hc_mix_pq4(const float * __restrict__ R
 #include "qwen4_r11.inc"     // same-size packed K experts (G9_R11_PACK)
 #include "qwen4_q6x.inc"     // stock-order all-Q6_K experts (G9_Q6_EXACT)
 #include "qwen4_mixn.inc"    // the mixer for 2 .. 8 columns in one launch
+#include "fn_route.inc"      // Flash-Next: router + route in one launch (G9_FN_ROUTE)
+#include "fn_hc.inc"         // fn-hc: the Flash-Next GSQ one-column mixer in 2 launches (G9_FN_HC)
+#include "fn_vhc.inc"        // fn-vhc: the same mixer for 2 .. 5 columns, weights read once (G9_FN_VHC)
+#include "fn_hc1.inc"        // fn-hc1: the same mixer in one launch (G9_FN_HC1)

@@ -13,6 +13,12 @@ drafts with this head instead of the one built into the model file, at the depth
       token_embd and output) and add the metadata below.
   mtp-head.py compare A.gguf B.gguf
       Compare the blk.<n_layer>.* tensors of two files byte for byte.
+  mtp-head.py experts HEAD.gguf SRC.gguf OUT.gguf
+      HEAD (a Ruby head of any qwen4 model, e.g. mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf) with its three routed-expert
+      tensors taken from SRC, a Strata tools/mtp_pack.py GGUF of the same MTP layer (mtp.layers.0.mlp.experts.gate_up_proj,
+      gate rows first, and .down_proj; Q2_0, Q4_0 or Q8_0). Every other tensor and every key of HEAD is kept, plus
+      ruby.mtp.experts (what was swapped in). Only the expert quant differs from HEAD: an A/B of expert precision for the
+      drafts at a fraction of the VRAM (Flash-Next: 2.67 GB of Q8_0 experts -> 0.71 GB of Q2_0).
 
 Metadata added: ruby.mtp.depth 3, ruby.mtp.gap 4, ruby.mtp.draft_vocab 65536 (measured best on gfx906, see docs/mtp-head.md),
 ruby.mtp.source. Needs Python 3 and numpy only.
@@ -29,7 +35,7 @@ RUBY = [("ruby.mtp.depth", 3), ("ruby.mtp.gap", 4.0), ("ruby.mtp.draft_vocab", 6
 # ---- GGUF ------------------------------------------------------------------------------------------------------------
 U8, I8, U16, I16, U32, I32, F32, BOOL, STR, ARR, U64, I64, F64 = range(13)
 FIX = {U8: 1, I8: 1, U16: 2, I16: 2, U32: 4, I32: 4, F32: 4, BOOL: 1, U64: 8, I64: 8, F64: 8}
-T_F32, T_Q8_0, T_BF16 = 0, 8, 30
+T_F32, T_Q8_0, T_BF16, T_Q4_0, T_Q2_0 = 0, 8, 30, 2, 42
 
 
 def read_gguf(path):
@@ -77,6 +83,8 @@ def tensor_nbytes(dims, t):
     if t == T_F32: return 4 * n
     if t == T_BF16: return 2 * n
     if t == T_Q8_0: return n // 32 * 34
+    if t == T_Q4_0: return n // 32 * 18
+    if t == T_Q2_0: return n // 64 * 18
     sys.exit("tensor type %d: only F32, BF16 and Q8_0 heads are handled" % t)
 
 
@@ -165,6 +173,43 @@ def cmd_compare(a):
         print("%-40s %s" % (n, "identical" if same else "DIFFERENT (type %d/%d, dims %s/%s)" % (X[n][1], Y[n][1], X[n][0], Y[n][0])))
     print("%d of %d tensors differ" % (bad, len(set(X) | set(Y))))
     sys.exit(1 if bad else 0)
+
+
+def enc_raw(key, t, raw):
+    kb = key.encode()
+    return struct.pack("<Q", len(kb)) + kb + struct.pack("<I", t) + raw
+
+
+def cmd_experts(a):
+    kvs, T, ds = read_gguf(a.head)
+    pre = "blk.%d." % n_trunk(kvs)
+    names = sorted(n for n in T if n.startswith(pre))
+    if not names: sys.exit("%s: no %s tensors" % (a.head, pre))
+    _, S, sds = read_gguf(a.src)
+    gu, dn = S.get("mtp.layers.0.mlp.experts.gate_up_proj"), S.get("mtp.layers.0.mlp.experts.down_proj")
+    if not gu or not dn: sys.exit("%s: no mtp.layers.0.mlp.experts.gate_up_proj / down_proj (not a Strata mtp_pack file)" % a.src)
+    hg, hu, hd = (T.get(pre + "ffn_%s_exps.weight" % k) for k in ("gate", "up", "down"))
+    if not hg or not hu or not hd: sys.exit("%s: separate gate / up / down experts expected" % a.head)
+    (gd, gt, go), (dd, dt, do) = gu, dn
+    if gd != [hg[0][0], 2 * hg[0][1], hg[0][2]] or dd != hd[0] or hu[0] != hg[0]:
+        sys.exit("shapes differ: SRC gate_up %s down %s, HEAD gate %s down %s" % (gd, dd, hg[0], hd[0]))
+    F = hg[0][1]
+    with open(a.src, "rb") as f:
+        f.seek(sds + go); g = np.frombuffer(f.read(tensor_nbytes(gd, gt)), np.uint8).reshape(gd[2], gd[1], -1)
+        f.seek(sds + do); d = f.read(tensor_nbytes(dd, dt))
+    rep = {pre + "ffn_gate_exps.weight": (hg[0], gt, g[:, :F].tobytes()), pre + "ffn_up_exps.weight": (hg[0], gt, g[:, F:].tobytes()),
+           pre + "ffn_down_exps.weight": (hd[0], dt, d)}
+    out = []
+    with open(a.head, "rb") as f:
+        for n in names:
+            if n in rep: out.append((n,) + rep[n]); continue
+            dims, t, o = T[n]
+            f.seek(ds + o); out.append((n, dims, t, f.read(tensor_nbytes(dims, t))))
+    tn = {T_Q2_0: "Q2_0", T_Q4_0: "Q4_0", T_Q8_0: "Q8_0"}
+    note = "gate/up %s, down %s from %s (sha256 %s)" % (tn.get(gt, gt), tn.get(dt, dt), os.path.basename(a.src), sha256(a.src)[:16])
+    kb = [enc_raw(k, t, raw) for k, t, raw in kvs if k != "ruby.mtp.experts"] + [enc_kv("ruby.mtp.experts", note)]
+    write_gguf(a.out, kb, out)
+    report(a.out)
 
 
 # ---- build from the upstream safetensors -----------------------------------------------------------------------------
@@ -296,6 +341,7 @@ def main():
     b.set_defaults(fn=cmd_build)
     t = s.add_parser("strip"); t.add_argument("src"); t.add_argument("out"); t.set_defaults(fn=cmd_strip)
     c = s.add_parser("compare"); c.add_argument("a"); c.add_argument("b"); c.set_defaults(fn=cmd_compare)
+    e = s.add_parser("experts"); e.add_argument("head"); e.add_argument("src"); e.add_argument("out"); e.set_defaults(fn=cmd_experts)
     a = p.parse_args()
     a.fn(a)
 

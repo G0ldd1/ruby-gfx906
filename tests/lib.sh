@@ -60,19 +60,42 @@ gpu_clean() {   # no test containers left, VRAM back under 1 GB (waits up to 60 
   res "clean.$1" FAIL "VRAM in use: $((u / 1048576)) MB on $(basename "$(readlink -f "$c")")"; return 1
 }
 srv_start() {   # srv_start NAME MODELDIR FILE [ENV=VAL ...]: a named, labelled server on 127.0.0.1:PORT; waits for ready
-  local name=$1 d=$2 f=$3 e="" i; shift 3
-  for i in "$@"; do e="$e -e $i"; done
+  local name=$1 d=$2 f=$3 e="" i want=""; shift 3
+  for i in "$@"; do case "$i" in EXPECT_MTP=*) want=${i#*=} ;; *) e="$e -e $i" ;; esac; done   # EXPECT_MTP=N: for mtp_head below, not the server
   docker rm -f "$TPRE-$name" > /dev/null 2>&1
   docker run -d --name "$TPRE-$name" --label ruby.test=$TLAB --device=/dev/kfd --device=/dev/dri --group-add video \
     --group-add "$(getent group render | cut -d: -f3)" --security-opt seccomp=unconfined ${SRV_DOCKER:-} -p 127.0.0.1:$PORT:8080 \
     -v "$d:/models:ro" ${SRV_VOL:-} -e MODEL="$f" -e CTX=${G9_TEST_CTX:-32768} $e "$IMG" > /dev/null || return 1
   SRV_S=0
   for i in $(seq 300); do
-    docker logs "$TPRE-$name" 2>&1 | grep -q "g9-server: .* on http://" && return 0
+    docker logs "$TPRE-$name" 2>&1 | grep -q "g9-server: .* on http://" && { [ -z "$want" ] || mtp_head "$name" "$want"; return 0; }
     [ "$(docker inspect -f '{{.State.Running}}' "$TPRE-$name" 2>/dev/null)" = true ] || return 1
     sleep 2; SRV_S=$((SRV_S + 2))
   done
   return 1
+}
+# EXPECT_MTP=N on a model's line of models.conf: its servers must load an MTP head and draft N tokens a cycle, else every check
+# on them runs without MTP and still passes (Flash-Next, 18 Dec: 23 server logs said "MTP head: none"). The check is named
+# after the server, not the model: ruby-do then keeps it a FAIL for a model that is new to the gate (its other first FAILs WARN).
+mtp_head() {   # mtp_head SERVER N
+  local l h m; case "$1" in *-prev) return 0 ;; esac
+  l=$(docker logs "$TPRE-$1" 2>&1); h=$(grep -am1 -o "MTP head: [^|]*[^| ]" <<< "$l"); m=$(grep -a "g9-server: .* on http://" <<< "$l" | grep -oE "mtp [0-9]+" | tail -1)
+  if [[ -n "$h" && "$h" != "MTP head: none"* && "$m" = "mtp $2" ]]; then res "P.$1.mtp-head" PASS "$h, $m"
+  else res "P.$1.mtp-head" FAIL "models.conf expects a head at depth $2; the server says ${h:-no MTP head line}, ${m:-no depth} ($1-server.log)"; fi
+}
+sw_args() { local i; for i in "$@"; do case "$i" in EXPECT_MTP=*) ;; *) printf ' -e %s' "$i" ;; esac; done; }   # a model line's switches as docker arguments
+# the cards a run used, from its log, against the model line's switches (until 18 Dec g9-gen and g9-kld did not get them: the
+# two-card entries' G ran on one card, unnoticed). Named like mtp-head: a FAIL stays a FAIL in ruby-do for a new model too.
+card_layout() {   # card_layout CHECK "SWITCHES" LOG...
+  local c=$1 want="one card" f got bad="" n=0; case " $2 " in *" G9_RSPLIT="*) want="row split" ;; *" G9_TSPLIT="*) want="tensor split" ;; *" G9_SPLIT="*) want="layer split" ;; esac; shift 2
+  for f in "$@"; do
+    [ -s "$f" ] || continue; n=$((n + 1))
+    got=$(grep -aoE "^g9: (row|tensor|layer) split: (half|layers)" "$f" | head -1 | grep -oE "(row|tensor|layer) split"); got=${got:-one card}
+    [ "$got" = "$want" ] || bad="$bad, $(basename "$f"): $got"
+  done
+  if [ $n = 0 ]; then res "$c" FAIL "no logs to read the card layout from"
+  elif [ -z "$bad" ]; then res "$c" PASS "$want in $n logs"
+  else res "$c" FAIL "models.conf says $want$bad"; fi
 }
 srv_stop() { docker logs "$TPRE-$1" > "$OUT/$1-server.log" 2>&1; docker rm -f "$TPRE-$1" > /dev/null 2>&1; pauses "$1"; }
 # the server's own "slow step" lines (a step of the writing chats over 250 ms; the Qwen engines log them): one over 1.5 s

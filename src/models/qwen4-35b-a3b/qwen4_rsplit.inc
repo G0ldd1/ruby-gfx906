@@ -615,6 +615,11 @@ struct Stamps {
 #include "rs_ffn5.inc"   // G9_RS_FFN5: k_ffn5
 } // namespace rs
 
+// tsplit.inc: Qwen4's routed experts, the shape k_ffn (q4_moe_rs) runs (Flash-Next: 512 / 10 / 640 / 2560, not)
+static bool rs_q4_shape(const QwenConfig & c) {
+    return c.n_expert == rs::NE && c.n_expert_used == rs::KX && c.expert_ff == rs::FF && c.n_embd == Q4_E;
+}
+
 // src [n][w ints, ss apart] is this rank's half of the rows of dst (ds apart): rank r's half starts at int r w. Both halves -> dst
 __global__ void __launch_bounds__(256) k_rs_join(const int * __restrict__ src, int64_t ss, int * __restrict__ dst, int64_t ds, int w, int n, int rank,
         int * __restrict__ mine, const int * __restrict__ other, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
@@ -651,12 +656,53 @@ __global__ void __launch_bounds__(256) k_rs_copy(const int * __restrict__ src, i
         *(int4 *) (dst + (i / w4) * ds + (i % w4) * 4) = *(const int4 *) (src + (i / w4) * ss + (i % w4) * 4);
 }
 
+// k_rs_join / k_rs_copy with int loads: a width or stride not a multiple of 4 ints (Flash-Next's MoE half rows: 320 q8_1
+// values = 90 ints). Same flags and sequence numbers; the int4 kernels above keep every other width
+__global__ void __launch_bounds__(256) k_rs_join1(const int * __restrict__ src, int64_t ss, int * __restrict__ dst, int64_t ds, int w, int n, int rank,
+        int * __restrict__ mine, const int * __restrict__ other, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
+    const int g0 = blockIdx.x * 256 + threadIdx.x, gn = gridDim.x * 256, n1 = n * w;
+    const bool put = src != dst + rank * w;
+    for (int i = g0; i < n1; i += gn) {
+        const int r = i / w, c = i % w;
+        const int v = src[r * ss + c];
+        mine[i] = v;
+        if (put) dst[r * ds + rank * w + c] = v;
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *(volatile int *) (f_mine + blockIdx.x * TS_FS) = seq;
+        __threadfence_system();
+        const volatile int * fo = f_other + blockIdx.x * TS_FS;
+        const unsigned long long t0 = wall_clock64();
+        while (*fo - seq < 0) {
+            __builtin_amdgcn_s_sleep(2);
+            if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    for (int i = g0; i < n1; i += gn) dst[(i / w) * ds + (rank ^ 1) * w + i % w] = other[i];
+}
+
+__global__ void __launch_bounds__(256) k_rs_copy1(const int * __restrict__ src, int64_t ss, int * __restrict__ dst, int64_t ds, int w, int n) {
+    const int64_t n1 = (int64_t) n * w;
+    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < n1; i += (int64_t) gridDim.x * 256)
+        dst[(i / w) * ds + i % w] = src[(i / w) * ss + i % w];
+}
+
 #include "rs_pf.inc"   // G9_RS_PF: the large exchanges out and in at once
 
 // shares TsComm::sum's buffers, flags and sequence numbers. From G9_RS_DMA KiB (default 128; 0: never) the halves move with
 // the copy engine: a kernel writes host memory at a third of the link's rate
+// A width or stride not a multiple of 4 ints takes the int kernels (k_rs_join1 / k_rs_copy1; G9_RS_JOIN1=0: refused)
 void TsComm::join(int r, const void * src, int64_t ss, void * dst, int64_t ds, int w, int n, hipStream_t s) {
-    if (rs_pf_join(*this, r, src, ss, dst, ds, w, n, s)) return;
+    const bool one = ((int64_t) w | ss | ds) % 4 != 0;
+    if (one) {
+        static const bool on1 = !getenv("G9_RS_JOIN1") || atoi(getenv("G9_RS_JOIN1")) != 0;
+        if (!on1) throw std::runtime_error("row split: an exchange of " + std::to_string(w) + " ints a row (not a multiple of 4) and G9_RS_JOIN1=0");
+    }
+    if (!one && rs_pf_join(*this, r, src, ss, dst, ds, w, n, s)) return;
     const int step = (int) (TS_FLOATS / w);
     for (int o = 0; o < n; o += step) {
         const int m = std::min(step, n - o);
@@ -669,6 +715,15 @@ void TsComm::join(int r, const void * src, int64_t ss, void * dst, int64_t ds, i
             const int * sp = (const int *) src + o * ss;
             int * dp = (int *) dst + o * ds, * out = (int *) stg[r], * in = out + TS_FLOATS;
             const unsigned gb = (unsigned) std::min<size_t>(240, (by / 16 + 255) / 256);
+            if (one) {   // the same steps with the int kernels (the n = 0 join only posts and waits for the flags)
+                if (ss != w) { k_rs_copy1<<<gb, 256, 0, s>>>(sp, ss, out, w, w, m); } else out = (int *) sp;
+                G9_CK(hipMemcpyAsync(buf[r] + slot * TS_FLOATS, out, by, hipMemcpyDeviceToHost, s));
+                k_rs_join1<<<1, 256, 0, s>>>(sp, ss, dp, ds, w, 0, r, (int *) dbuf[r][r], (const int *) dbuf[r][r ^ 1], fm, fo, (int) q, derr[r], limit[r]);
+                G9_CK(hipMemcpyAsync(in, buf[r ^ 1] + slot * TS_FLOATS, by, hipMemcpyHostToDevice, s));
+                if (sp != dp + r * w) k_rs_copy1<<<gb, 256, 0, s>>>(out, w, dp + r * w, ds, w, m);
+                k_rs_copy1<<<gb, 256, 0, s>>>(in, w, dp + (r ^ 1) * w, ds, w, m);
+                continue;
+            }
             if (ss != w) { k_rs_copy<<<gb, 256, 0, s>>>(sp, ss, out, w, w, m); } else out = (int *) sp;
             G9_CK(hipMemcpyAsync(buf[r] + slot * TS_FLOATS, out, by, hipMemcpyDeviceToHost, s));
             k_rs_join<<<1, 256, 0, s>>>(sp, ss, dp, ds, w, 0, r, (int *) dbuf[r][r], (const int *) dbuf[r][r ^ 1], fm, fo, (int) q, derr[r], limit[r]);
@@ -677,6 +732,10 @@ void TsComm::join(int r, const void * src, int64_t ss, void * dst, int64_t ds, i
             k_rs_copy<<<gb, 256, 0, s>>>(in, w, dp + (r ^ 1) * w, ds, w, m);
             continue;
         }
+        if (one)
+            k_rs_join1<<<nb, 256, 0, s>>>((const int *) src + o * ss, ss, (int *) dst + o * ds, ds, w, m, r, (int *) dbuf[r][r] + slot * TS_FLOATS,
+                                          (const int *) dbuf[r][r ^ 1] + slot * TS_FLOATS, fm, fo, (int) q, derr[r], limit[r]);
+        else
         k_rs_join<<<nb, 256, 0, s>>>((const int *) src + o * ss, ss, (int *) dst + o * ds, ds, w, m, r, (int *) dbuf[r][r] + slot * TS_FLOATS,
                                      (const int *) dbuf[r][r ^ 1] + slot * TS_FLOATS, fm, fo, (int) q, derr[r], limit[r]);
     }

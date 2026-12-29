@@ -110,6 +110,8 @@ struct DevBuf {
     void alloc(size_t bytes) {
         release();
         if (bytes) { hipError_t e = hipMalloc(&p, bytes); if (e == hipErrorOutOfMemory) out_of_vram(bytes); G9_CK(e); }
+        static const bool tr = getenv("G9_VRAM_TRACE") && atoi(getenv("G9_VRAM_TRACE"));   // every allocation of 1 MB+ and the VRAM left
+        if (tr && bytes >= (1u << 20)) { size_t f = 0, t = 0; (void) hipMemGetInfo(&f, &t); fprintf(stderr, "g9: vram alloc %.1f MB, %.0f MB free\n", bytes / 1048576.0, f / 1048576.0); }
         n = bytes;
     }
     void release() { if (p) (void) hipFree(p); p = nullptr; n = 0; }

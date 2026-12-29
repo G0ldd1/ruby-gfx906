@@ -93,7 +93,7 @@ int ids_waves(const V4Layout & L);   // and of the MoE decode kernels
 #define G9_MVK_MV (G9_MVK_LAUNCH, const uint8_t * W, const block_q8_1 * y, int64_t ys, float * out, int64_t os, G9_MVK_V4, int64_t ps)
 #define G9_MVK_IDS (G9_MVK_LAUNCH, const uint8_t * W, size_t mat_bytes, const int * ids, const block_q8_1 * y, int64_t yz, float * out, int64_t oz, G9_MVK_V4)
 #define G9_MVK_IDS2 (G9_MVK_LAUNCH, const uint8_t * Wa, const uint8_t * Wb, size_t mat_bytes, const int * ids, int nz, const block_q8_1 * y, int64_t yz, \
-                     float * oa, float * ob, int64_t oz, G9_MVK_V4)
+                     float * oa, float * ob, int64_t oz, G9_MVK_V4, const int * idb)
 #define G9_MVK_ITEMS (G9_MVK_LAUNCH, const uint8_t * W, size_t mat_bytes, const int2 * items, const block_q8_1 * y, int64_t ys, float * out, int64_t os, G9_MVK_V4)
 #define G9_MVK_PAIR (G9_MVK_LAUNCH, const uint8_t * W0, const uint8_t * W1, const block_q8_1 * y0, const block_q8_1 * y1, float * o0, float * o1, G9_MVK_V4)
 #define G9_MVK_QUAD (G9_MVK_LAUNCH, QuadArgs a, int nsb_full, int rem, int W_tail, size_t rg_bytes)

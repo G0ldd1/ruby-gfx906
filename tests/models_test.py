@@ -137,6 +137,19 @@ PLANS = [   # model, --vram, expected quant (None: does not fit), layout, contex
     ("qwen3-reranker", "32,32", "Q8_0", "one card", "context: 8192", []),
 ]
 
+FN_PLANS = [   # --vram, --ram, --pin (None: half the RAM), expected quant (None: refused), text that must be in the output
+    ("16", "32", None, None, "ttm.pages_limit=7340032"),
+    ("16", "34", "30.1", "Coder-IQ1_M", "experts: the routed experts"),
+    ("16", "68", None, "Coder-IQ1_M", "context: 16384 tokens"),
+    ("16", "137", None, "IQ3_XXS", "MTP=0"),
+    ("32", "34", None, "Coder-IQ1_M", "all 256 experts a layer in VRAM"),
+    ("32", "68", None, "IQ3_XXS", "MMPROJ=mmproj-Qwen3.8-Flash-Next-BF16.gguf"),
+    ("16,16", "34", None, "Coder-IQ1_M", "G9_SPLIT=1,0"),
+    ("16,16", "68", None, "IQ3_XXS", "G9_SPLIT=1,0"),
+    ("32,32", "34", None, "IQ3_XXS", "CTX=131072"),
+]
+FN_2X32 = ["-e MTP=auto", "-e G9_RSPLIT=0,1", "mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", "[MTP head]", "row split across cards 0,1"]
+
 
 def check_plan(tmp):
     empty = os.path.join(tmp, "plan-empty")
@@ -150,6 +163,17 @@ def check_plan(tmp):
             continue
         miss = [s for s in ["Model: ", quant, layout, ctx, "dry run"] + ["-e " + c for c in cmd] if s not in out]
         res(rc == 0 and not miss, n, ("%s, %s" % (quant, layout)) if not miss else "missing %s (rc %d): %s" % (miss, rc, out[-400:]))
+    # Qwen3.8-Flash-Next: the tier options by RAM and GPU-mapped cap (--ram / --pin; estimates from g9-info --fit-sim)
+    for vram, ram, pin, quant, want in FN_PLANS:
+        n = "plan.flash-next.%s.ram%s%s" % (vram.replace(",", "+"), ram, ".pin%s" % pin if pin else "")
+        a = ["pull", "flash-next", "-n", "--vram", vram, "--ram", ram] + (["--pin", pin] if pin else [])
+        rc, out = run_ruby(a + base, mounts=[tmp])
+        if quant is None:
+            res(rc != 0 and "does not fit" in out and want in out, n, "refused, names " + want if rc else "rc 0: " + out[-300:])
+            continue
+        miss = [x for x in ["Model: ", quant, want, "dry run", "-e ALIAS=qwen3.8-flash-next ruby\n"] + (FN_2X32 if vram == "32,32" else []) if x not in out]
+        miss += ["no " + x for x in ["ruby-gfx906:latest", "tok/s"] + (["G9_SPLIT"] if vram == "32,32" else ["G9_RSPLIT", "[MTP head]"]) if x in out]
+        res(rc == 0 and not miss, n, quant if not miss else "missing %s (rc %d): %s" % (miss, rc, out[-400:]))
     rc, out = run_ruby(["pull", "embed", "-n", "--vram", "32", "--ctx", "4096"] + base, mounts=[tmp])
     res(rc == 0 and "g9-server --embed /models/Qwen3-Embedding-0.6B-Q8_0.gguf --host 0.0.0.0 --port 8080 --embed-ctx 4096" in out
         and "--alias" not in out and "MTP" not in out, "plan.embed-command", "g9-server --embed ... --embed-ctx 4096, no chat flags")

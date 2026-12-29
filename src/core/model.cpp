@@ -16,6 +16,8 @@ V4Layout weight_layout(const TensorInfo & t) {
     // GDN alpha / beta: raw bf16 / fp32 rows for the fused k_gdn_head (qwen35.hip; gdn_ab_raw in repack.h)
     const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3], t.f32);
     if (raw != GGML_TYPE_COUNT) L = row_layout(raw, t.ne[0], t.ne[1], 1);
+    // the CPU expert tier (G9_CPU_TIER=1) reads expert matrices as ggml rows: ROW or v4 (gathered), not R4
+    if (L.r4 && t.ne[2] * t.ne[3] > 1 && getenv("G9_CPU_TIER") && atoi(getenv("G9_CPU_TIER"))) L = v4_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]);
     return L;
 }
 
@@ -28,9 +30,9 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
     auto t0 = std::chrono::steady_clock::now();
     // pinned staging: a matrix goes up in pieces of about this much, not in one buffer as large as the largest (O5). G9_LOAD_STAGE_MB
     static const size_t STAGE = (size_t) std::max(1, getenv("G9_LOAD_STAGE_MB") ? atoi(getenv("G9_LOAD_STAGE_MB")) : 64) << 20;
-    struct Item { const TensorInfo * t; bool mat; V4Layout L; size_t off, bytes; bool deq = false; TensorSlice cut; TensorInfo sh; };
+    struct Item { const TensorInfo * t; bool mat; V4Layout L; size_t off, bytes; bool deq = false; TensorSlice cut; TensorInfo sh; bool host = false; };
     std::vector<Item> items;
-    size_t total = 0, stage = 0, repacked = 0;
+    size_t total = 0, stage = 0, repacked = 0, htotal = 0;
     for (auto & t : f.tensors()) {
         if (skip(t)) continue;
         Item it{&t, is_mat(t), {}, 0, 0};
@@ -65,13 +67,21 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
             it.bytes = (size_t) t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] * 4;
         }
         }
-        it.off = total;
-        total += align256(it.bytes) + 256;   // slack: kernels may read a full superblock past a partial one
-        if (it.mat && !it.deq) for (const PackPiece & p : v4_pieces(it.L, STAGE)) stage = std::max(stage, p.L.bytes);
+        it.host = it.mat && !it.deq && it.cut.dim < 0 && host && host(*it.t);
+        size_t & tot = it.host ? htotal : total;
+        it.off = tot;
+        tot += align256(it.bytes) + 256;   // slack: kernels may read a full superblock past a partial one
+        if (it.host) {}   // packed straight into the host arena, no staging
+        else if (it.mat && !it.deq) for (const PackPiece & p : v4_pieces(it.L, STAGE)) stage = std::max(stage, p.L.bytes);
         else stage = std::max(stage, it.bytes);
         items.push_back(it);
     }
     arena_.alloc(total);
+    if (htotal) {   // read-only weights: non-coherent (cacheable) mapping; portable: a split's other card may read it
+        G9_CK(hipHostMalloc(&harena_.p, htotal, hipHostMallocMapped | hipHostMallocPortable | hipHostMallocNonCoherent));
+        G9_CK(hipHostGetDevicePointer((void **) &harena_.d, harena_.p, 0));
+        harena_.n = htotal;
+    }
     void * host = nullptr;
     G9_CK(hipHostMalloc(&host, stage));
     uint8_t * h = (uint8_t *) host;
@@ -99,6 +109,11 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
             }
             src = cutbuf.data();
         }
+        if (it.host) {   // packed straight into the host arena
+            v4_pack(it.L, src, (uint8_t *) harena_.p + it.off);
+            mats_[t.name] = DevMat{it.L, harena_.d + it.off};
+            continue;
+        }
         uint8_t * d = arena_.as<uint8_t>() + it.off;
         if (it.mat) {
             if (it.deq) ggml_get_type_traits(t.type)->to_float(src, (float *) h, t.ne[0] * t.ne[1]);
@@ -125,7 +140,9 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
     if (repacked) fprintf(stderr, "qwen4: G9_R11_PACK=1 active (%zu repacked bytes)\n", repacked);
     if (verbose) {
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        fprintf(stderr, "weights: %zu matrices + %zu arrays, %.2f GB on the device, %.1f s\n", mats_.size(), vecs_.size(), total / 1e9, s);
+        fprintf(stderr, "weights: %zu matrices + %zu arrays, %.2f GB on the device", mats_.size(), vecs_.size(), total / 1e9);
+        if (htotal) fprintf(stderr, " + %.2f GB of experts in host RAM", htotal / 1e9);
+        fprintf(stderr, ", %.1f s\n", s);
     }
 }
 

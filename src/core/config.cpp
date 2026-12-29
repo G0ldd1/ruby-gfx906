@@ -163,8 +163,8 @@ static QwenConfig load_qwen(const GGUFFile & f) {
         const double ws = f.get_f(".expert_weights_scale", 0.0);
         c.expert_weights_scale = ws != 0.0 ? (float) ws : 1.0f;   // llama.cpp applies it only when != 0 and != 1
         c.n_ff = c.shexp_ff;
-        need(c.n_expert >= 1 && c.n_expert <= 256 && c.n_expert_used >= 1 && c.n_expert_used <= 32 && c.n_expert_used <= c.n_expert,
-             "expert counts (the router kernel takes <= 256 experts, top <= 32)");
+        need(c.n_expert >= 1 && c.n_expert <= 512 && c.n_expert_used >= 1 && c.n_expert_used <= 32 && c.n_expert_used <= c.n_expert,
+             "expert counts (the router kernels take <= 512 experts, top <= 32)");
         need(c.expert_ff % 32 == 0 && c.shexp_ff % 32 == 0, "expert ff % 32");
     } else {
         c.n_ff = (int) f.get_int(".feed_forward_length");
@@ -248,7 +248,7 @@ static QwenConfig load_qwen(const GGUFFile & f) {
     // shape checks against the tensor table
     for (int il = 0; il < c.n_layer; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
-        if (c.is_recr(il) && c.qwen4) {   // merged qkv | z and beta | alpha (split into row views at load)
+        if (c.is_recr(il) && c.qwen4 && f.find(p + "attn_qkv_gate.weight")) {   // merged qkv | z and beta | alpha (row views at load)
             const TensorInfo & qz = f.at(p + "attn_qkv_gate.weight");
             need(qz.ne[0] == c.n_embd && qz.ne[1] == c.conv_dim() + c.ssm_inner, p + "attn_qkv_gate shape");
             need(c.conv_dim() % 64 == 0, "conv_dim % 64 (attn_qkv_gate split at a v4 row group)");
@@ -259,6 +259,8 @@ static QwenConfig load_qwen(const GGUFFile & f) {
             const TensorInfo & qkv = f.at(p + "attn_qkv.weight");
             need(qkv.ne[0] == c.n_embd && qkv.ne[1] == c.conv_dim(), p + "attn_qkv shape");
             need(f.at(p + "attn_gate.weight").ne[1] == c.ssm_inner, p + "attn_gate shape");
+            if (c.qwen4)   // the unfused qwen4exp layout (Qwen3.8-Flash-Next): separate beta / alpha rows
+                need(f.at(p + "ssm_beta.weight").ne[1] == c.ssm_v_heads && f.at(p + "ssm_alpha.weight").ne[1] == c.ssm_v_heads, p + "ssm_beta / ssm_alpha shape");
             need(f.at(p + "ssm_conv1d.weight").ne[0] == c.ssm_conv, p + "conv kernel");
             need(f.at(p + "ssm_out.weight").ne[0] == c.ssm_inner, p + "ssm_out shape");
         } else {
@@ -273,8 +275,14 @@ static QwenConfig load_qwen(const GGUFFile & f) {
         c.hc = (int) f.get_int(".hyper_connection.count");
         c.hc_rank = (int) f.get_int(".hyper_connection.low_rank");
         need(c.hc >= 1 && c.hc <= 8, "hyper_connection.count (the mixer kernels take <= 8 streams)");
-        const TensorInfo & di = f.at("blk.0.hc_attn_down_inject.weight");
-        need(di.ne[0] == (int64_t) c.hc * c.n_embd && di.ne[1] == c.hc_rank + c.hc, "hc_attn_down_inject shape");
+        if (const TensorInfo * di = f.find("blk.0.hc_attn_down_inject.weight"))
+            need(di->ne[0] == (int64_t) c.hc * c.n_embd && di->ne[1] == c.hc_rank + c.hc, "hc_attn_down_inject shape");
+        else {   // unfused: hc_*_down (rank rows) + hc_*_inject (hc rows: F32 in UD, BF16 in the GSQ Coder)
+            const TensorInfo & d = f.at("blk.0.hc_attn_down.weight"), & j = f.at("blk.0.hc_attn_inject.weight");
+            need(d.ne[0] == (int64_t) c.hc * c.n_embd && d.ne[1] == c.hc_rank, "hc_attn_down shape");
+            need(j.ne[0] == (int64_t) c.hc * c.n_embd && j.ne[1] == c.hc && (j.type == GGML_TYPE_F32 || j.type == GGML_TYPE_BF16 || j.type == GGML_TYPE_F16),
+               "hc_attn_inject shape / type (F32, BF16 or F16: loaded as fp32 rows)");
+        }
         need(f.at("output_hc_up.weight").ne[1] == (int64_t) c.hc * c.n_embd, "output_hc_up shape");
         // PLE: the block holding ple_key (ple.layers may be a scalar or an array; the tensors decide)
         for (int il = 0; il < c.n_layer; ++il)
@@ -306,7 +314,8 @@ static QwenConfig load_qwen(const GGUFFile & f) {
             need(c.idx_pool > 0 && c.idx_topk % c.idx_pool == 0, "indexer pool / top_k");
             need(c.idx_dim == 128 && c.idx_heads <= 8, "indexer kernels built for head dim 128, <= 8 heads");
         }
-        need(c.n_head / c.n_head_kv <= 8 && c.head_dim == 256, "qwen4 attention: gqa <= 8, head_dim 256");
+        need((c.n_head / c.n_head_kv <= 8 || c.n_head / c.n_head_kv == 12) && c.n_head % c.n_head_kv == 0 && c.head_dim == 256,
+             "qwen4 attention: gqa <= 8 or 12, head_dim 256");
     }
     return c;
 }

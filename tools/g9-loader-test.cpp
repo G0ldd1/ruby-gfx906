@@ -246,6 +246,33 @@ int main(int argc, char ** argv) {
     check(blk_index("blk.x.y") == -1 && blk_index("blk.5x.y") == -1 && blk_index("blk.-1.y") == -1 && blk_index("blk.7") == -1 &&
           blk_index("output.weight") == -1 && blk_index("blk.99999999999.y") == -1, "blk_index: not blk.<i>.");
 
+    // ---- --mtp auto: Flash-Next (hyper-connections) over two cards drafts at fixed depth 3; one card and Qwen4 keep the controller
+    {
+        auto with_env = [](const char * n, const char * v, auto fn) {   // the variable set to v (null: unset) around fn
+            const char * o = getenv(n);
+            const std::string old = o ? o : "";
+            if (v) setenv(n, v, 1); else unsetenv(n);
+            fn();
+            if (o) setenv(n, old.c_str(), 1); else unsetenv(n);
+        };
+        auto pick = [](int hc, int arg) {
+            QwenConfig c; c.qwen4 = true; c.moe = true; c.hc = hc;
+            MtpSettings s{};
+            mtp_settings(resolve_mtp_head(tmp("none/model.gguf"), GGUFFile(), c, ""), true, arg, -1, -1, false, true, s);
+            return s;
+        };
+        auto is = [](const MtpSettings & s, int depth, bool spec) { return s.depth == depth && s.spec == spec && s.vocab == 0; };
+        with_env("G9_MTP_VOCAB", nullptr, [&] { with_env("G9_SPLIT", nullptr, [&] { with_env("G9_RSPLIT", nullptr, [&] {
+            check(is(pick(4, -2), 2, true), "--mtp auto: Flash-Next on one card keeps the controller");
+            for (const char * sp : {"G9_SPLIT", "G9_RSPLIT"}) with_env(sp, "0,1", [&] {
+                check(is(pick(4, -2), 3, false), std::string("--mtp auto: Flash-Next with ") + sp + ": fixed depth 3, full vocab");
+                check(is(pick(4, 2), 2, false), std::string("--mtp 2: Flash-Next with ") + sp + ": fixed depth 2");
+                check(is(pick(1, -2), 2, true), std::string("--mtp auto: Qwen4 with ") + sp + " keeps the controller");
+            });
+            with_env("G9_RSPLIT", "", [&] { check(is(pick(4, -2), 2, true), "--mtp auto: an empty G9_RSPLIT is no split"); });
+        }); }); });
+    }
+
     // ---- the n-gram table must hold every row the heads read
     {
         QwenConfig c;

@@ -32,6 +32,10 @@ struct VisionMedia {             // one marker's media: an image file, or a vide
     VideoOpts vo;
 };
 
+// G9_VISION_FIT (default 1): the VRAM the fit should keep free for the GPU image / video encoder (the projector file and
+// its work buffers) when --mmproj is given and G9_VISION_GPU is 1 or auto; else 0. Call before the fit (fit_vision).
+size_t vision_gpu_reserve(const std::string & mmproj);
+
 class Vision {
 public:
     // n_threads: encoder CPU threads (0: all cores)

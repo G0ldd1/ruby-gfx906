@@ -62,6 +62,18 @@ struct TsComm {
     void p2p_init();
     void p2p_free();
     int * fl(int r, int q, int slot) const { return dfl[r][q] + (size_t) slot * TS_NB * TS_FS; }
+    // G9_FN_RSX (fn_rsx.inc): small exchanges as (sequence number, word) pairs, the data its own flag. Per rank 2 slots of
+    // LL_INTS pairs; rank B's in A's VRAM when G9_RS_P2P placed B's buffers there. Null until ll_init (Flash-Next only)
+    static constexpr size_t LL_INTS = (size_t) 1 << 15;
+    unsigned long long * llh[2] = {}, * ll[2][2] = {};   // host buffers [rank]; device pointers [card of rank r][buffer of rank q]
+    void * ll_mem = nullptr;
+    void ll_init();
+    void ll_free();
+    bool ll_fits(int w, int n) const { return ll[0][0] && n > 0 && w > 0 && (size_t) n * w <= LL_INTS; }
+    uint32_t ll_seq(int r) { return ++seq[r]; }   // an exchange sent by a kernel of its own (k_swiglu_q8_post) into ll_mine
+    unsigned long long * ll_mine(int r, uint32_t q) const { return ll[r][r] + (size_t) (q & 1) * LL_INTS; }
+    void ll_wait(int r, uint32_t q, const void * src, int64_t ss, void * dst, int64_t ds, int w, int n, hipStream_t s);
+    void ll_join(int r, const void * src, int64_t ss, void * dst, int64_t ds, int w, int n, hipStream_t s);
 
     TsComm(int a, int b) {
         dev[0] = a; dev[1] = b;
@@ -97,6 +109,7 @@ struct TsComm {
         G9_CK(hipSetDevice(dev[0]));
     }
     ~TsComm() {
+        ll_free();
         p2p_free();
         for (int r = 0; r < 2; ++r) if (buf[r]) (void) hipHostFree(buf[r]);
         for (int r = 0; r < 2; ++r) { if (rbuf[r]) (void) hipHostFree(rbuf[r]); if (rflg[r]) (void) hipHostFree(rflg[r]); }
@@ -128,7 +141,7 @@ struct TsComm {
 #include "rs_p2p.inc"   // G9_RS_P2P
 
 // rank 1's host thread: one job at a time
-// bal (G9_RS_BAL, row split, default on): the two host threads wait for each other spinning on the CPU's pause instruction
+// bal (G9_RS_BAL, row split, default off: flat untraced, b1eb4b9): the two host threads wait for each other spinning on the CPU's pause instruction
 // instead of yielding. Traces of the row split's decode (kmap rounds 2c, 15-16 Dec) show both cards' kernels equally long
 // (within 0.2 %): the card whose host thread is late (most often card 2, the worker's) waits less at the exchanges and the
 // other waits for it. A yield on a loaded box can hand the core away, and the posted job starts late. =0: yield as before.
@@ -232,6 +245,7 @@ private:
 
 // the row split's cut (G9_RSPLIT): the heads' input rows, the trunk's routed experts' and the lm head's output rows
 static bool rs_mtp_cut(const QwenConfig & c, const TensorInfo & t);   // rs_mtp.inc
+static bool rs_q4_shape(const QwenConfig & c);                         // qwen4_rsplit.inc: Qwen4's experts (k_ffn's shape)
 static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     TensorSlice s;
     auto has = [&](const char * n) { return t.name.find(n) != std::string::npos; };
@@ -244,7 +258,14 @@ static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     else if (has(".ffn_gate_exps.weight") || has(".ffn_up_exps.weight") || has(".ffn_down_exps.weight")) s = {1, t.ne[1]};
     else if (has(".attn_") || has(".ssm_")) s = ts_slice(c, t);
     s.same = true;
-    s.full = !c.moe;
+    // full: the whole matrix's layout (pick_layout goes by the row count: a half can flip ROW / v4 and so its sums' order).
+    // An MoE model's cut dense matrices (one matrix: attention / GDN inputs, the head) take it too when the model is not
+    // Qwen4-shaped (Flash-Next: 17 matrices of the IQ3_XXS file flip). G9_RS_FULL: unset that default, 1 on every MoE
+    // model (Qwen4 too: its UD-IQ2_M / UD-IQ4_XS files have 30 attn_qkv_gate that flip, UD-Q4_K_XL none), 0 never (the
+    // half's own layout, as before). Experts (n_mat > 1) are v4 at any N.
+    static const int full_env = getenv("G9_RS_FULL") && *getenv("G9_RS_FULL") ? atoi(getenv("G9_RS_FULL")) : -1;
+    const bool full1 = full_env < 0 ? !rs_q4_shape(c) : full_env != 0;
+    s.full = !c.moe || (full1 && t.ne[2] * t.ne[3] == 1);
     return s;
 }
 
@@ -259,3 +280,7 @@ struct TsGroup {
 };
 
 // ts_config, ts_slice: tsplit_cut.h (the fit check uses them too)
+// fit.h: what the row split cuts (rs_slice's dim, -1 mirrored; c the whole model's config) and a rank's config
+// (rs_config), so fit_qwen_ctx counts what each card of G9_RSPLIT loads and allocates
+int rs_cut_dim(const QwenConfig & c, const TensorInfo & t) { return rs_slice(c, t).dim; }
+QwenConfig rs_rank_config(const QwenConfig & c) { return rs_config(c); }

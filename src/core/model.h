@@ -34,9 +34,27 @@ public:
     const float * find_vec(const std::string & name) const;
     size_t bytes() const { return arena_.n; }
     void share(const Weights & o) { mats_ = o.mats_; vecs_ = o.vecs_; }   // o's tensors, no copy: o must outlive this
+    size_t host_bytes() const { return harena_.n; }
+    // the host address of device pointer d into the host arena (H2D copies from the pinned pages), or null
+    const uint8_t * host_src(const uint8_t * d) const {
+        return harena_.n && d >= harena_.d && d < harena_.d + harena_.n ? (const uint8_t *) harena_.p + (d - harena_.d) : nullptr;
+    }
+
+    // matrices load() puts in pinned, mapped host RAM instead of VRAM (the kernels read them over PCIe through the
+    // mapped pointer): the expert tier of a model bigger than the cards (fit: exp_host)
+    std::function<bool(const TensorInfo &)> host;
 
 private:
+    struct HostArena {
+        void * p = nullptr; uint8_t * d = nullptr; size_t n = 0;
+        HostArena() = default;
+        HostArena(const HostArena &) = delete;
+        HostArena & operator=(const HostArena &) = delete;
+        HostArena(HostArena && o) noexcept : p(o.p), d(o.d), n(o.n) { o.p = nullptr; o.d = nullptr; o.n = 0; }
+        ~HostArena() { if (p) (void) hipHostFree(p); }
+    };
     DevBuf arena_;
+    HostArena harena_;
     std::unordered_map<std::string, DevMat> mats_;
     std::unordered_map<std::string, const float *> vecs_;
 };
