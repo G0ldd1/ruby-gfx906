@@ -1216,8 +1216,15 @@ private:
 
     bool start_batch() {
         if (batch) return true;
-        const int bs = pick_batch_size(device_free_bytes());
-        if (bs <= 0) return false;
+        const size_t free_bytes = device_free_bytes();
+        const int bs = pick_batch_size(free_bytes);
+        if (bs <= 0) {
+            static std::once_flag warned;
+            std::call_once(warned, [free_bytes] {
+                fprintf(stderr, "g9-server: NemoChonk: chunked prefill unavailable (free_vram=%zu bytes < min_chunk+reserve); falling back to single-token step()\n", free_bytes);
+            });
+            return false;
+        }
         batch_size = bs;
         const size_t n = cfg.scratch_width(), e = cfg.width, top = cfg.active_experts;
         const size_t max_rows = size_t(batch_size) * top + size_t(cfg.experts) * 7;
@@ -1615,6 +1622,15 @@ FitPlan NemoChonk::fit(const GGUFFile & file, const NemoChonkConfig & cfg, const
         // the head's buffers and the pair pass (prepare_pair); its reserve is the one above
         p.fixed += head.state + head.scratch + trunk.state + 2 * sizeof(float) * (10*n + cfg.streams*cfg.width + cfg.vocab +
                    top*(cfg.max_ff() + cfg.latent + 2)) + 2*top*q8_bytes((n+31)/32*32);
+        // MTP attach() also copies quantized trunk/head embedding tables onto the GPU (Q8_0 / Q4_K).
+        if (file.contains("token_embd.weight")) {
+            const auto & emb = file.at("token_embd.weight");
+            if (emb.type == GGML_TYPE_Q8_0 || emb.type == GGML_TYPE_Q4_K) p.fixed += emb.nbytes;
+        }
+        if (side.contains("token_embd.weight")) {
+            const auto & emb = side.at("token_embd.weight");
+            if (emb.type == GGML_TYPE_Q8_0 || emb.type == GGML_TYPE_Q4_K) p.fixed += emb.nbytes;
+        }
     }
     if (card) { p.free = device_free_bytes(); p.total = device_total_bytes(); }
     return p;
