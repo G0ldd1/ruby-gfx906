@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <unordered_map>
@@ -1623,13 +1624,11 @@ FitPlan NemoChonk::fit(const GGUFFile & file, const NemoChonkConfig & cfg, const
         p.fixed += head.state + head.scratch + trunk.state + 2 * sizeof(float) * (10*n + cfg.streams*cfg.width + cfg.vocab +
                    top*(cfg.max_ff() + cfg.latent + 2)) + 2*top*q8_bytes((n+31)/32*32);
         // MTP attach() also copies quantized trunk/head embedding tables onto the GPU (Q8_0 / Q4_K).
-        if (file.contains("token_embd.weight")) {
-            const auto & emb = file.at("token_embd.weight");
-            if (emb.type == GGML_TYPE_Q8_0 || emb.type == GGML_TYPE_Q4_K) p.fixed += emb.nbytes;
+        if (const auto * emb = file.find("token_embd.weight")) {
+            if (emb->type == GGML_TYPE_Q8_0 || emb->type == GGML_TYPE_Q4_K) p.fixed += emb->nbytes;
         }
-        if (side.contains("token_embd.weight")) {
-            const auto & emb = side.at("token_embd.weight");
-            if (emb.type == GGML_TYPE_Q8_0 || emb.type == GGML_TYPE_Q4_K) p.fixed += emb.nbytes;
+        if (const auto * emb = side.find("token_embd.weight")) {
+            if (emb->type == GGML_TYPE_Q8_0 || emb->type == GGML_TYPE_Q4_K) p.fixed += emb->nbytes;
         }
     }
     if (card) { p.free = device_free_bytes(); p.total = device_total_bytes(); }
