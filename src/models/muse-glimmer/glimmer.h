@@ -340,6 +340,9 @@ private:
     DevBuf lmq8_, lmf32_, lmraw_;             // lm_head_raw: q8_1 / f32 input rows and rank 1 output staging
     int lmq8_rows_ = 0;
     hipEvent_t lm_ev_ = nullptr;              // lm_head_raw cross-card handoff (created on this rank's card)
+    int lm_hop_ = -1;                         // its copies between the cards go through host memory: -1 not decided yet
+    void * lmh_in_ = nullptr, * lmh_out_ = nullptr;   // pinned: the input rows, rank 1's output
+    size_t lmh_in_n_ = 0, lmh_out_n_ = 0;
     DevBuf w4y_, lmw4y_;                      // k_gl_w4 activations: the passes', lm_head_raw's (its own stream)
     int w4min_ = 1, vgemm_ = 0;               // G9_GL_W4, G9_GL_VERIFY_GEMM
     DevBuf amax_, amax_val_, tkv_, tki_;      // argmax / top-k scratch

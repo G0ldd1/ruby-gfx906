@@ -396,6 +396,7 @@ private:
     DevBuf logits_, cand_, cval_, cand_peer_, cval_peer_, lat_;   // head
     DevBuf gate_;
     hipEvent_t ev_r1_ = nullptr;
+    int32_t * peer_h_ = nullptr;   // pinned, the first card's: the second's candidates on their way, ids then values
     float * erow_h_ = nullptr;               // pinned: the anchor's embedding row
     dfl2::LatticeRow * lat_h_ = nullptr;     // pinned: the lattice of the last draft
     int last_anchor_ = -1, pending_ = 0, last_nr_ = dfl2::P;

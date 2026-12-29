@@ -853,7 +853,10 @@ void DFlash2Drafter::init_rank(const GGUFFile & f, const DFlash2Host & h) {
     cand_.alloc((size_t) P * NSEG * TOP * 4 * 2); cval_.alloc((size_t) P * NSEG * TOP * 4 * 2);
     if (rank_ == 0) {
         lat_.alloc((size_t) P * sizeof(LatticeRow)); gate_.alloc((size_t) T * RK * 4);
-        if (ts_) { cand_peer_.alloc((size_t) P * TOP * 4); cval_peer_.alloc((size_t) P * TOP * 4); }
+        if (ts_) {
+            cand_peer_.alloc((size_t) P * TOP * 4); cval_peer_.alloc((size_t) P * TOP * 4);
+            G9_CK(hipHostMalloc((void **) &peer_h_, (size_t) 2 * P * TOP * 4, hipHostMallocPortable));
+        }
     } else {
         G9_CK(hipEventCreateWithFlags(&ev_r1_, hipEventDisableTiming));
     }
@@ -952,6 +955,7 @@ DFlash2Drafter::~DFlash2Drafter() {
     if (ev_r1_) { (void) hipSetDevice(dev_); (void) hipEventDestroy(ev_r1_); }
     if (erow_h_) (void) hipHostFree(erow_h_);
     if (lat_h_) (void) hipHostFree(lat_h_);
+    if (peer_h_) (void) hipHostFree(peer_h_);
 }
 
 size_t DFlash2Drafter::weight_bytes() const { return w_->bytes() + q4_.n + sm_arena_.n + sel_.n + cbase_.n; }
@@ -1189,9 +1193,11 @@ void DFlash2Drafter::ingest(DFlash2Ctx & c, const float * taps, int n, int pos0)
         taps1 = tgt_.peer.tap_buffer_rank(1) + at / 4;
     } else {
         const size_t bytes = (size_t) n * TW * 4;
+        std::vector<uint8_t> hop(bytes);   // through host memory, as the candidates in draft_queue
+        G9_CK(hipMemcpyWithStream(hop.data(), taps, bytes, hipMemcpyDeviceToHost, st_));
         G9_CK(hipSetDevice(peer_->dev_));
         if (peer_->tap_copy_.n < bytes) peer_->tap_copy_.alloc(bytes);
-        G9_CK(hipMemcpyAsync(peer_->tap_copy_.p, taps, bytes, hipMemcpyDefault, peer_->st_));
+        G9_CK(hipMemcpyWithStream(peer_->tap_copy_.p, hop.data(), bytes, hipMemcpyHostToDevice, peer_->st_));
         taps1 = peer_->tap_copy_.as<float>();
         G9_CK(hipSetDevice(dev_));
     }
@@ -1297,8 +1303,9 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
         k_topk1<<<dim3(NSEG, nr), 256, 0, dr.st_>>>(dr.logits_.as<float>(), nv, (int) nv, (int) dr.v_off_, dr.lscale_, dr.cap_pre_, pv, pid);
         k_topk2<<<nr, NSEG * TOP, 0, dr.st_>>>(pv, pid, dr.cand_.as<int>(), dr.cval_.as<float>());
         if (dr.rank_ == 1) {
-            G9_CK(hipMemcpyAsync(cand_peer_.p, dr.cand_.p, (size_t) nr * TOP * 4, hipMemcpyDefault, dr.st_));
-            G9_CK(hipMemcpyAsync(cval_peer_.p, dr.cval_.p, (size_t) nr * TOP * 4, hipMemcpyDefault, dr.st_));
+            // through host memory: a copy between the cards faults when only one of them reaches the other's (a 16 GB BAR)
+            G9_CK(hipMemcpyAsync(peer_h_, dr.cand_.p, (size_t) nr * TOP * 4, hipMemcpyDeviceToHost, dr.st_));
+            G9_CK(hipMemcpyAsync(peer_h_ + P * TOP, dr.cval_.p, (size_t) nr * TOP * 4, hipMemcpyDeviceToHost, dr.st_));
             G9_CK(hipEventRecord(dr.ev_r1_, dr.st_));
         }
         dr.pmark(Prof::TOPK);
@@ -1308,6 +1315,8 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n
         tgt_.peer.ts_exec([&] { run_body(*this, c.ring); }, [&] { run_body(*peer_, c.ring1); });
         G9_CK(hipSetDevice(dev_));
         G9_CK(hipStreamWaitEvent(st_, peer_->ev_r1_, 0));
+        G9_CK(hipMemcpyAsync(cand_peer_.p, peer_h_, (size_t) nr * TOP * 4, hipMemcpyHostToDevice, st_));
+        G9_CK(hipMemcpyAsync(cval_peer_.p, peer_h_ + P * TOP, (size_t) nr * TOP * 4, hipMemcpyHostToDevice, st_));
         k_topk_merge<<<nr, 2 * TOP, 0, st_>>>(cand_.as<int>(), cval_.as<float>(), cand_peer_.as<int>(), cval_peer_.as<float>());
     } else {
         run_body(*this, c.ring);

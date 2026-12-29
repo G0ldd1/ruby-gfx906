@@ -1259,6 +1259,8 @@ Glimmer::~Glimmer() {
     if (tkv_h_) (void) hipHostFree(tkv_h_);
     if (tki_h_) (void) hipHostFree(tki_h_);
     if (lm_ev_) (void) hipEventDestroy(lm_ev_);
+    if (lmh_in_) (void) hipHostFree(lmh_in_);
+    if (lmh_out_) (void) hipHostFree(lmh_out_);
     if (pin_ev_) (void) hipEventDestroy(pin_ev_);
     if (st_ && own_st_) (void) hipStreamDestroy(st_);
 }
@@ -2225,6 +2227,28 @@ void Glimmer::lm_head_local(const float * d_h, const void * hq8, int n, float * 
     mv_q8(*lm_, 0, hq8, E / QK8, d_out, ld, n, st);
 }
 
+// Each card reaches the other's memory. If not, or with G9_RS_P2P=0 (as the text engine's exchanges): host memory, and no peer copy
+// at all, as those fault on a machine where only one card has a large BAR
+static bool cards_reach(int a, int b) {
+    if (env_int("G9_RS_P2P", 2) <= 0) return false;
+    const int dev[2] = {a, b};
+    for (int r = 0; r < 2; ++r) {
+        int can = 0;
+        if (hipDeviceCanAccessPeer(&can, dev[r], dev[r ^ 1]) != hipSuccess || !can) { (void) hipGetLastError(); return false; }
+    }
+    int cur = 0;
+    G9_CK(hipGetDevice(&cur));
+    bool ok = true;
+    for (int r = 0; r < 2 && ok; ++r) {
+        G9_CK(hipSetDevice(dev[r]));
+        const hipError_t e = hipDeviceEnablePeerAccess(dev[r ^ 1], 0);
+        (void) hipGetLastError();
+        ok = e == hipSuccess || e == hipErrorPeerAccessAlreadyEnabled;
+    }
+    G9_CK(hipSetDevice(cur));
+    return ok;
+}
+
 void Glimmer::lm_head_raw(const float * d_h, const void * hq8, int n, float * d_out, int64_t ld, hipStream_t st) {
     if (rank_ != 0 || !lm_) throw std::runtime_error("glimmer: lm_head_raw on a rank without the lm head");
     if (n < 1) return;
@@ -2236,7 +2260,8 @@ void Glimmer::lm_head_raw(const float * d_h, const void * hq8, int n, float * d_
         return;
     }
     // output.weight is split across both cards, while the caller (e.g. single-card DFlash-2) expects full [n][V] on card 0:
-    // run both halves in parallel and copy rank 1's columns into d_out + v_off_.
+    // run both halves in parallel and copy rank 1's columns into d_out + v_off_. lm_hop_: the cards do not both reach each
+    // other's memory, so the input rows and rank 1's columns go through pinned host memory (lmh_: input, then output).
     G9_CK(hipSetDevice(dev_));
     const bool quant = lm_->quant();
     if (quant && !hq8) {
@@ -2244,29 +2269,38 @@ void Glimmer::lm_head_raw(const float * d_h, const void * hq8, int n, float * d_
         quantize_q8_1(d_h, lmq8_.p, E, n, st);
         hq8 = lmq8_.p;
     }
-    const size_t in_bytes = quant ? (size_t) n * q8_bytes(E) : (size_t) n * E * 4;
+    const size_t in_bytes = quant ? (size_t) n * q8_bytes(E) : (size_t) n * E * 4, out_bytes = (size_t) n * ts_->peer->v_loc_ * 4;
+    const void * in = quant ? hq8 : (const void *) d_h;
+    if (lm_hop_ < 0) lm_hop_ = ts_->peer->dev_ != dev_ && !cards_reach(dev_, ts_->peer->dev_);
+    if (lm_hop_) {
+        if (lmh_in_n_ < in_bytes || lmh_out_n_ < out_bytes) {
+            G9_CK(hipStreamSynchronize(st));   // the last call's copies out of the old buffers
+            for (void * p : {lmh_in_, lmh_out_}) if (p) (void) hipHostFree(p);
+            lmh_in_ = lmh_out_ = nullptr;
+            G9_CK(hipHostMalloc(&lmh_in_, in_bytes, hipHostMallocPortable));
+            G9_CK(hipHostMalloc(&lmh_out_, out_bytes, hipHostMallocPortable));
+            lmh_in_n_ = in_bytes; lmh_out_n_ = out_bytes;
+        }
+        G9_CK(hipMemcpyAsync(lmh_in_, in, in_bytes, hipMemcpyDeviceToHost, st));
+    }
     G9_CK(hipEventRecord(lm_ev_, st));
     ts_run([&](Glimmer & p) {
         if (p.rank_ == 0) { lm_head_local(d_h, hq8, n, d_out, ld, st); return; }
         G9_CK(hipStreamWaitEvent(p.st_, lm_ev_, 0));
-        const size_t need = (size_t) n * p.v_loc_ * 4;
-        if (p.lmraw_.n < need) p.lmraw_.alloc(need);
-        if (quant) {
-            if (n > p.lmq8_rows_) { p.lmq8_.alloc(in_bytes); p.lmq8_rows_ = n; }
-            if (p.dev_ == dev_) G9_CK(hipMemcpyAsync(p.lmq8_.p, hq8, in_bytes, hipMemcpyDeviceToDevice, p.st_));
-            else                G9_CK(hipMemcpyPeerAsync(p.lmq8_.p, p.dev_, hq8, dev_, in_bytes, p.st_));
-            p.lm_head_local(nullptr, p.lmq8_.p, n, p.lmraw_.as<float>(), p.v_loc_, p.st_);
-        } else {
-            if (p.lmf32_.n < in_bytes) p.lmf32_.alloc(in_bytes);
-            if (p.dev_ == dev_) G9_CK(hipMemcpyAsync(p.lmf32_.p, d_h, in_bytes, hipMemcpyDeviceToDevice, p.st_));
-            else                G9_CK(hipMemcpyPeerAsync(p.lmf32_.p, p.dev_, d_h, dev_, in_bytes, p.st_));
-            p.lm_head_local(p.lmf32_.as<float>(), nullptr, n, p.lmraw_.as<float>(), p.v_loc_, p.st_);
-        }
+        if (p.lmraw_.n < out_bytes) p.lmraw_.alloc(out_bytes);
+        DevBuf & to = quant ? p.lmq8_ : p.lmf32_;
+        if (to.n < in_bytes) { to.alloc(in_bytes); if (quant) p.lmq8_rows_ = n; }
+        if (lm_hop_)                G9_CK(hipMemcpyAsync(to.p, lmh_in_, in_bytes, hipMemcpyHostToDevice, p.st_));
+        else if (p.dev_ == dev_)    G9_CK(hipMemcpyAsync(to.p, in, in_bytes, hipMemcpyDeviceToDevice, p.st_));
+        else                        G9_CK(hipMemcpyPeerAsync(to.p, p.dev_, in, dev_, in_bytes, p.st_));
+        p.lm_head_local(quant ? nullptr : to.as<float>(), quant ? to.p : nullptr, n, p.lmraw_.as<float>(), p.v_loc_, p.st_);
+        if (lm_hop_) G9_CK(hipMemcpyAsync(lmh_out_, p.lmraw_.p, out_bytes, hipMemcpyDeviceToHost, p.st_));
         G9_CK(hipEventRecord(p.lm_ev_, p.st_));
     }, 0);
     const Glimmer & p = *ts_->peer;
     G9_CK(hipStreamWaitEvent(st, p.lm_ev_, 0));
-    G9_CK(hipMemcpy2DAsync(d_out + p.v_off_, (size_t) ld * 4, p.lmraw_.p, (size_t) p.v_loc_ * 4, (size_t) p.v_loc_ * 4, n, hipMemcpyDefault, st));
+    G9_CK(hipMemcpy2DAsync(d_out + p.v_off_, (size_t) ld * 4, lm_hop_ ? lmh_out_ : p.lmraw_.p, (size_t) p.v_loc_ * 4, (size_t) p.v_loc_ * 4, n,
+                           lm_hop_ ? hipMemcpyHostToDevice : hipMemcpyDefault, st));
 }
 
 #include "glimmer_vision_gpu.inc"   // the vision tower on a card (G9_VISION_GPU)
