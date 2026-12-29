@@ -28,6 +28,11 @@ By iskyun ([#125](https://github.com/G0ldd1/ruby-gfx906/pull/125)). The settings
 - Two chats at once take turns, on by default. The second used to wait for the first.
 - Experimental, for layer splits: `G9_PF_PIPE` and `G9_SPLIT_P2P`. Neither was faster when measured.
 
+### Your own engine, for every chat model
+
+- The [engine plug-in point](docs/engine-slot.md) takes every chat model Ruby runs. It was Qwen and Flint only. Now also Muse Glimmer, NemoChonk, Nemotron Cascade-3 and Inkling, with their own thinking, tool calls and message ends.
+- Tested on a card with Qwen4, and on the CPU with a made-up engine for the others.
+
 ### Several models
 
 - `RUBY_BACKEND_KEY=1` makes the prompt cache by session, stored Responses and compaction work behind `ruby serve`. By iskyun ([#125](https://github.com/G0ldd1/ruby-gfx906/pull/125)). [Router](docs/router.md)

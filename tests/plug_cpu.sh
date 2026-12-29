@@ -23,4 +23,16 @@ done
 timeout 900 python3 -B "$T/testbed/plug.py" --model "$M" > "$OUT/EP-plug.txt" 2>&1; rc=$?
 sed -nE 's/^(PASS|FAIL)  ([a-z0-9-]+) \(([0-9.]+ s)\).*/\1 EP.\2 \3 (EP-plug.txt)/p' "$OUT/EP-plug.txt"
 n=$(grep -cE '^(PASS|FAIL)  ' "$OUT/EP-plug.txt"); want=$(grep -c '^@check$' "$T/testbed/plug.py")
+# the other model families, each with its own way to write a reply: the whole suite again (PLUG_FAMILIES: NAME=FILE ...; no file: a SKIP line)
+S=/mnt/models/nemotron
+F=${PLUG_FAMILIES:-glimmer=/mnt/models/glimmer/Muse-Glimmer-1.5-30B-Q4_K_M.gguf nemochonk=$S/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf cascade3=$S/Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL.gguf
+   inkling=$HOME/LLMs/inkling/models/Inkling-2-Mini-UD-Q4_K_XL.gguf flint=/mnt/models/flint/models/flint-UD-Q4_K_XL.gguf}
+family() {
+  local f=${1%%=*} m=${1#*=} rc
+  if [ ! -f "$m" ]; then echo "SKIP EP.plug-$f no file $m"; return; fi
+  timeout 900 python3 -B "$T/testbed/plug.py" --model "$m" > "$OUT/EP-plug-$f.txt" 2>&1; rc=$?
+  if [ $rc = 0 ] && grep -q '^OK: 2[0-9] passed' "$OUT/EP-plug-$f.txt"; then echo "PASS EP.plug-$f $(tail -1 "$OUT/EP-plug-$f.txt")"
+  else echo "FAIL EP.plug-$f exit $rc, $(grep -m1 ^FAIL "$OUT/EP-plug-$f.txt" | cut -c1-120) (EP-plug-$f.txt)"; fi
+}
+k=0; for x in $F; do family "$x" & k=$((k + 1)); [ $((k % 3)) != 0 ] || wait; done; wait   # three at a time
 if [ "$n" = "$want" ] && [ $rc -le 1 ]; then echo "PASS EP.complete $n of $want checks ran"; else echo "FAIL EP.complete $n of $want checks ran, exit $rc (EP-plug.txt)"; fi

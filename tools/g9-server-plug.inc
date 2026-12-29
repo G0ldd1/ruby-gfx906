@@ -13,11 +13,19 @@ static const std::string engine_env_mode = getenv("G9_ENGINE") && *getenv("G9_EN
 static bool engine_check = false;
 static bool no_hip = false;   // the plugged-in engine talks to the card itself: no HIP call from the server
 
+// How a model's replies are written: what ends one, which control tokens stay in its text, how its thinking is closed. The same
+// rules as the engine Ruby has for that family.
+enum class PlugFamily { QWEN, FLINT, SOLO, INKLING, GLIMMER };   // SOLO: NemoChonk, Cascade-3
+static PlugFamily plug_family(Arch a, bool cascade) {
+    return cascade || a == Arch::NEMOCHONK ? PlugFamily::SOLO : a == Arch::FLINT ? PlugFamily::FLINT : a == Arch::INKLING ? PlugFamily::INKLING :
+           a == Arch::GLIMMER ? PlugFamily::GLIMMER : PlugFamily::QWEN;
+}
+
 class PlugEngine : public GenEngine {
 public:
-    PlugEngine(const std::string & path, std::unique_ptr<g9plug::Engine> e, std::string name, std::string close,
+    PlugEngine(const std::string & path, std::unique_ptr<g9plug::Engine> e, std::string name, PlugFamily family,
                bool native, int drafts)
-        : e_(std::move(e)), i_(e_->info()), name_(std::move(name)), close_(std::move(close)),
+        : e_(std::move(e)), i_(e_->info()), name_(std::move(name)), fam_(family),
           native_(native ? dynamic_cast<g9plug::NativeLoop *>(e_.get()) : nullptr), drafts_(drafts) {
         tx = std::make_unique<Text>(path);
         if (native && !native_) fprintf(stderr, "g9-server: engine %s has no generation loop of its own; G9_ENGINE_LOOP=1 changes nothing\n", name_.c_str());
@@ -131,6 +139,8 @@ private:
         bool ready = false, first = true;    // read: writing; first: T is the prompt itself
         int32_t y = -1;                      // the last token written, not in the state yet
         std::unique_ptr<Sampler> smp;
+        std::unique_ptr<GlReply<Text, Sampler>> gl;   // Muse Glimmer: its grammar, thinking budget and end; uses smp, so it goes first
+        bool gl_budget = false, thought = false;      // thought: Inkling has written a thinking block
         TokLogprob lp;                       // y's
         std::vector<int32_t> d;              // this step's drafts
         int max_new = 0;
@@ -239,14 +249,23 @@ private:
         }
         S.ck->drop_after(L);   // the rows from L on are written again
         S.T = j.T;
+        S.gl.reset(); S.gl_budget = S.thought = false;
         S.smp = std::make_unique<Sampler>(j.r.sp, i_.n_vocab);
-        if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
         S.max_new = std::min(j.r.max_tokens, room_left(i_.n_ctx, N));
+        if (fam_ == PlugFamily::GLIMMER) {
+            S.gl = std::make_unique<GlReply<Text, Sampler>>(*tx, *S.smp, j.r.logprobs >= 0);
+            if (j.r.grammar) S.gl->grammar(*j.r.grammar);
+            if (j.r.think_room) {
+                S.gl->budget(S.max_new, j.r.think_max, j.r.gl_recipient, j.r.gl_wrap);
+                S.gl_budget = j.r.logprobs < 0 && !j.r.gl_wrap.empty() && g9::glimmer::think_budget(S.max_new, j.r.think_max) > 0;
+            }
+            S.gl->extra_stop([fim = j.r.fim](int32_t t) { return fim.stops(t); });
+        } else if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
         S.maxstop = 0;
         for (auto & x : j.r.stop) S.maxstop = std::max(S.maxstop, x.size());
         // G9_THINK_ROOM, as Engine: the thinking closes at three quarters of max_tokens or at the client's budget
         j.think_budget = j.n_think = 0; j.in_think = j.wrap = false;
-        if (j.r.think_room && j.r.think_end >= 0 && j.r.logprobs < 0) {
+        if (fam_ != PlugFamily::GLIMMER && fam_ != PlugFamily::INKLING && j.r.think_room && j.r.think_end >= 0 && j.r.logprobs < 0) {
             j.think_budget = S.max_new >= 1024 ? S.max_new - std::min(std::max(512, S.max_new / 4), S.max_new / 2) : 0;
             if (j.r.think_max > 0) j.think_budget = j.think_budget ? std::min(j.think_budget, j.r.think_max) : j.r.think_max;
             j.in_think = j.r.think_open;
@@ -297,6 +316,7 @@ private:
                 error = "native generation returned a token outside the vocabulary";
                 return false;
             }
+            if (slot.gl) slot.gl->note(token);   // the engine drew it, not GlReply
             // Remember a failed callback even if the engine catches the exception from emit().
             error = "native generation token emission failed";
             stopped = !owner.emit(slot, token);
@@ -318,7 +338,7 @@ private:
         const auto & fim = r.fim;
         if (!native_ || r.sp.temp != 0.0f || r.sp.penalties() || r.logprobs >= 0 || r.grammar ||
             fim.prefix >= 0 || fim.suffix >= 0 || fim.middle >= 0 || fim.pad >= 0 ||
-            r.think_max > 0 || S.job->think_budget > 0) return false;
+            r.think_max > 0 || S.job->think_budget > 0 || S.gl_budget || r.ink_call >= 0) return false;
 
         LoopSink sink(*this, S);
         const g9plug::NativeRequest req{S.id, S.max_new, drafts_};
@@ -358,12 +378,15 @@ private:
     // the sampler's token for a row of the last pass, the tool grammar's among the allowed ones when it refuses that
     int32_t pick(Slot & S, int row) {
         const GenReq & r = S.job->r;
+        if (S.gl) return pick_glimmer(S, row);
         const int K = S.smp->topk_needed();
         const bool whole = r.logprobs >= 0 || K <= 0 || K > i_.top;
         int32_t t;
         if (whole) { lg_.resize(i_.n_vocab); e_->logits(row, lg_.data()); t = S.smp->sample(lg_.data()); }
         else { ki_.resize(K); kv_.resize(K); e_->top(row, K, ki_.data(), kv_.data()); t = S.smp->sample_topk(ki_.data(), kv_.data(), K); }
-        if (!S.smp->allowed(t) && !S.smp->release_if_cut(t)) {
+        if (r.ink_call >= 0 && (t == r.ink_text || (t == r.ink_think && S.thought))) t = r.ink_call;   // Inkling: a tool call was asked for
+        if (fam_ == PlugFamily::INKLING && t == r.ink_think) S.thought = true;
+        if (!S.smp->allowed(t) && (fam_ == PlugFamily::INKLING || !S.smp->release_if_cut(t))) {
             if (!whole) { lg_.resize(i_.n_vocab); e_->logits(row, lg_.data()); }
             t = S.smp->sample_allowed(lg_.data(), t);
         }
@@ -371,19 +394,49 @@ private:
         return t;
     }
 
+    // Muse Glimmer: GlReply draws, and has noted the token when it comes back
+    int32_t pick_glimmer(Slot & S, int row) {
+        const int K = S.gl->topk();
+        const auto full = [&](int) { lg_.resize(i_.n_vocab); e_->logits(row, lg_.data()); return (const float *) lg_.data(); };
+        if (K > 0) {
+            ki_.resize(K); kv_.resize(K);
+            if (K <= i_.top) e_->top(row, K, ki_.data(), kv_.data());
+            else {   // the engine has no top(), or a shorter one
+                const float * l = full(0);
+                std::vector<int32_t> o(i_.n_vocab);
+                for (int t = 0; t < i_.n_vocab; ++t) o[t] = t;
+                std::partial_sort(o.begin(), o.begin() + K, o.end(), [&](int32_t a, int32_t b) { return l[a] != l[b] ? l[a] > l[b] : a < b; });
+                for (int k = 0; k < K; ++k) { ki_[k] = o[k]; kv_[k] = l[o[k]]; }
+            }
+        }
+        const GlRows rows{ki_.data(), ki_.data(), kv_.data(), full};
+        return S.gl->draw(rows, 0, [&](const float * l, int32_t t) { if (S.job->r.logprobs >= 0) S.lp = token_logprob(l, i_.n_vocab, t, S.job->r.logprobs); });
+    }
+    // the largest logits a row of S will be asked for (0: all of them)
+    int topk(const Slot & S) const { return S.gl ? S.gl->topk() : S.smp->topk_needed(); }
+
     // token t joins the reply; false: the reply ends here
     bool emit(Slot & S, int32_t t) {
         Job & j = *S.job;
         GenOut & o = j.out;
         if (j.cancel || j.gone()) { o.finish = "cancelled"; return false; }
-        S.smp->accept(t);
-        if (tx->is_eog(t) || j.r.fim.stops(t)) { o.finish = "stop"; return false; }
+        if (!S.gl) S.smp->accept(t);
+        // Muse Glimmer: the end of one of its messages is in the vocabulary's list of ends too, but the reply goes on behind it
+        if (S.gl ? S.gl->ends(t) : tx->is_eog(t) || j.r.fim.stops(t)) { o.finish = "stop"; return false; }
         if (j.r.logprobs >= 0) o.lps.push_back(S.lp);
         const size_t before = o.text.size();
-        o.text += tx->piece(t, std::binary_search(j.r.keep.begin(), j.r.keep.end(), t));
+        // Inkling's and Glimmer's blocks are control tokens, which their parsers read; the others print only what their template keeps
+        const bool blocks = fam_ == PlugFamily::INKLING || fam_ == PlugFamily::GLIMMER;
+        o.text += tx->piece(t, blocks ? !j.r.plain_completion : std::binary_search(j.r.keep.begin(), j.r.keep.end(), t));
         ++o.n_gen;
         live_[S.id].n_decoded.store(o.n_gen, std::memory_order_relaxed);
-        if (trim_new_stop(o.text, before, j.r.stop, o.stop_word)) { o.finish = "stop"; return false; }
+        size_t from = 0;
+        if (fam_ == PlugFamily::INKLING && !j.r.plain_completion) {   // a stop string counts in a text block only, not in thinking or a call
+            static const std::string TXB = "<|content_text|>";
+            const size_t b = o.text.rfind("<|content_");
+            from = b != std::string::npos && o.text.compare(b, TXB.size(), TXB) == 0 ? b + TXB.size() : std::string::npos;
+        }
+        if (trim_new_stop(o.text, before, j.r.stop, o.stop_word, from)) { o.finish = "stop"; return false; }
         if (o.n_gen >= S.max_new) { o.finish = "length"; return false; }
         if (j.think_budget > 0) {
             if (t == j.r.think_end) j.in_think = false;
@@ -398,6 +451,7 @@ private:
     void next(Slot & S, int32_t t) {
         S.y = t;
         if (!emit(S, t)) end(S);
+        else if (S.gl && S.gl->due()) close_glimmer(S);
         else if (S.job->wrap) close_think(S);
     }
     // the thinking reached its budget: S.y, the closing sentence and </think> are read as a prompt is, and the answer follows.
@@ -406,7 +460,8 @@ private:
         Job & j = *S.job;
         j.wrap = false; j.think_budget = 0;
         std::vector<int32_t> w = tx->tokenize("\n\n" + j.r.think_msg + "\n", false, false);
-        for (int32_t t : tx->tokenize(close_, false, true)) w.push_back(t);
+        if (fam_ == PlugFamily::SOLO) w.push_back(j.r.think_end);
+        else for (int32_t t : tx->tokenize(fam_ == PlugFamily::FLINT ? "</think>" : "</think>\n\n", false, true)) w.push_back(t);
         const int k = (int) w.size();
         if (S.max_new - j.out.n_gen - k < 1) return;
         fprintf(stderr, "g9-server: slot %d: thinking closed at %d tokens, %d left for the answer\n", S.id, j.n_think, S.max_new - j.out.n_gen - k);
@@ -419,6 +474,19 @@ private:
             S.T.push_back(t);
         }
         j.out.n_gen += k;
+        S.first = S.ready = false;
+    }
+
+    // Muse Glimmer: the closing sentence and the next message's header. S.y has been written and is read with them
+    void close_glimmer(Slot & S) {
+        Job & j = *S.job;
+        const std::vector<int32_t> v = S.gl->close(S.y, S.max_new - j.out.n_gen);
+        if (v.empty()) return;
+        fprintf(stderr, "g9-server: slot %d: thinking closed at %d tokens, %d left for the answer\n", S.id, S.gl->think_tokens(), S.max_new - j.out.n_gen - (int) v.size() + 1);
+        S.T = S.cur;
+        S.T.insert(S.T.end(), v.begin(), v.end());
+        for (size_t k = 1; k < v.size(); ++k) S.gl->note(v[k]);
+        for (size_t k = 1; k < v.size(); ++k) if (!emit(S, v[k])) { end(S); return; }
         S.first = S.ready = false;
     }
 
@@ -453,7 +521,7 @@ private:
                 S.d.resize(1 + n);
                 left -= n;
             }
-            const int K = S.smp->topk_needed();
+            const int K = topk(S);
             if (j.r.logprobs >= 0 || K <= 0 || K > i_.top) whole = true; else top = std::max(top, K);
             runs.push_back({S.id, S.d.data(), (int) S.d.size()});
         }
@@ -470,7 +538,8 @@ private:
             int k = 0;
             for (;;) {   // a draft is taken while it is the sampler's own token there
                 const int32_t u = pick(S, row + k);
-                if (k == nd || u != S.d[1 + k]) { t.y = u; break; }
+                // Glimmer: the end and the token that fills the thinking budget are never kept drafts, as in its own engine
+                if (k == nd || u != S.d[1 + k] || (S.gl && (S.gl->ends(u) || S.gl->due()))) { t.y = u; break; }
                 ++k;
                 t.more = emit(S, u);
                 if (!t.more || j.wrap) break;
@@ -510,14 +579,15 @@ private:
         l.n_prompt_cache = S.scope ? 0 : (int) S.cur.size();
         l.processing.store(false, std::memory_order_release);
         const std::shared_ptr<Job> p = std::move(S.job);
-        S.job.reset(); S.smp.reset();
+        S.job.reset(); S.gl.reset(); S.smp.reset();
         S.used = ++tick_;
         publish(*p, "", true);
     }
 
     std::unique_ptr<g9plug::Engine> e_;
     const g9plug::Info i_;
-    const std::string name_, close_;
+    const std::string name_;
+    const PlugFamily fam_;
     g9plug::NativeLoop * const native_;
     const int drafts_;
     std::vector<Slot> S_;
@@ -535,7 +605,7 @@ private:
 
 // The plugged-in engine for this file, card and start options, loaded, or null: Ruby's own engine runs then. not_for: a start
 // option the plug-in point has no part for, or empty.
-static std::unique_ptr<GenEngine> plug_engine(g9plug::Want w, Arch arch, int card, const std::string & not_for, int & n_ctx, int & drafts) {
+static std::unique_ptr<GenEngine> plug_engine(g9plug::Want w, PlugFamily family, int card, const std::string & not_for, int & n_ctx, int & drafts) {
     const std::string & mode = engine_mode ? *engine_mode : engine_env_mode;
     const std::vector<g9plug::Entry> v = g9plug::to_try(mode);
     const bool named = mode != "auto" && mode != "off";
@@ -554,7 +624,6 @@ static std::unique_ptr<GenEngine> plug_engine(g9plug::Want w, Arch arch, int car
     };
     if (v.empty()) return named ? no("--engine " + mode + ": this build has no engine of that name") : nullptr;
     const std::string who = named ? "engine " + mode : "plugged-in engines";
-    if (arch != Arch::QWEN35 && arch != Arch::FLINT) return no(who + ": not for this model family yet");
     if (!not_for.empty()) return no(who + ": not with " + not_for);
 #ifdef G9_TEST_ENGINE
     const std::vector<g9plug::Card> cards = g9plug::list_cards(getenv("G9_TOY_SYS") ? getenv("G9_TOY_SYS") : "/sys");
@@ -578,7 +647,7 @@ static std::unique_ptr<GenEngine> plug_engine(g9plug::Want w, Arch arch, int car
             if (i.slots != w.slots || i.n_ctx != o.n_ctx) throw std::runtime_error("it loaded with other sizes than it offered");
             const int offered_drafts = w.drafts >= 0 ? std::min(w.drafts, i.drafts) : i.drafts;   // --mtp N holds, whatever the engine offers
             if (engine_check) exit(g9plug::Check(*m).run(native, offered_drafts) ? 1 : 0);
-            auto g = std::make_unique<PlugEngine>(w.path, std::move(m), e.name, arch == Arch::FLINT ? "</think>" : "</think>\n\n", native, offered_drafts);
+            auto g = std::make_unique<PlugEngine>(w.path, std::move(m), e.name, family, native, offered_drafts);
             no_hip = i.own_gpu;
             n_ctx = o.n_ctx; drafts = offered_drafts;
             fprintf(stderr, "g9-server: engine %s on card %d (%s, %s), file layout %s, loaded in %.1f s: %d x %d tokens, up to %d drafts a step (--engine off: Ruby's own)\n",

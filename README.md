@@ -27,6 +27,8 @@
 **Ruby** is an inference engine for the AMD Instinct MI50 and MI60, Radeon VII and Radeon Pro VII (gfx906). It runs Qwen, Muse Glimmer, NemoChonk,
 Nemotron Cascade and Inkling GGUF files with its own GPU kernels, and ships as a Docker image that speaks the OpenAI, Ollama, Anthropic and Gemini APIs.
 
+It's more than an inference engine. You can [plug in your own](#bring-your-own-engine): Ruby gives it the APIs, tool calls, streaming and apps, and the engine stays yours.
+
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="assets/look/hero-narrow.svg">
@@ -231,6 +233,20 @@ Ruby 2.2.2 and upstream llama.cpp on the same MI50 32 GB and the same files, at 
 - **Help with setup:** [`ruby`](docs/utilities.md) shows what fits your cards, sets up your coding agent and finds problems
 - **LoRA adapters:** [add one](docs/adapters.md) to a Qwen model while it loads
 - **A terminal chat:** [Ruby-Harness](harness/README.md) works with files, pictures and commands, and asks before it changes anything
+
+## Bring your own engine
+
+Written a faster engine for a model? Put it in front of Ruby's. You write the part that runs the model, and Ruby does the rest:
+
+- **Every chat model Ruby runs:** Qwen, Muse Glimmer, NemoChonk, Nemotron Cascade-3, Inkling and Flint
+- **Everything around it:** the four APIs, chat templates, tool calls, streaming, stop strings, the queue and every app that connects to Ruby
+- **Your engine stays yours:** it lives in its own folder with its own code and licence, and you decide where and whether to publish it
+- **You stay in control:** you choose which files and cards it takes, and it can keep its own generation loop
+- **A safety net:** if it doesn't take a file or fails to load, Ruby's own engine runs instead
+
+This is new. It runs on one card, without images or LoRA adapters. I've tested it on a card with Qwen4, and on the CPU with the other models and with an engine's own generation loop.
+
+[How to plug one in](docs/engine-slot.md)
 
 ## Two GPUs
 

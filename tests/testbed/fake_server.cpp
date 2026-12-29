@@ -25,9 +25,13 @@ V4Layout pick_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) { return 
 bool flint_is_mat(const TensorInfo & t) { return t.name.find("exps.weight") != std::string::npos || t.name.find("output.weight") != std::string::npos; }
 size_t device_free_bytes() { size_t f, t; hipMemGetInfo(&f, &t); return f; }
 size_t device_total_bytes() { size_t f, t; hipMemGetInfo(&f, &t); return t; }
+static FitPlan some_plan() { FitPlan p{}; p.weights = p.fixed = (size_t) 1 << 30; p.per_token = 1024; hipMemGetInfo(&p.free, &p.total); return p; }
 GlimmerKvMode parse_glimmer_kv(const std::string &) { return GlimmerKvMode::F16; }   // glimmer.hip's names, for a Glimmer file's start
-GlimmerKvMode glimmer_kv_of(int) { return GlimmerKvMode::F16; }
-GlimmerKvMode glimmer_kv_env(int) { return GlimmerKvMode::F16; }
+GlimmerKvMode glimmer_kv_of(int t) { if (t == 2) throw std::runtime_error("Muse Glimmer has no tq4 cache"); return t == 1 ? GlimmerKvMode::Q8_0 : t == 3 ? GlimmerKvMode::F16_Q8 : GlimmerKvMode::F16; }
+GlimmerKvMode glimmer_kv_env(int t) { return glimmer_kv_of(t); }
+FitPlan Cascade::fit(const GGUFFile &, const ModelConfig &, bool) { return some_plan(); }   // the one-chat models' estimates
+FitPlan NemoChonk::fit(const GGUFFile &, const NemoChonkConfig &, const std::string &, bool) { return some_plan(); }
+std::string NemoChonk::find_draft(const std::string &, const NemoChonkConfig &, const std::string &) { return ""; }
 const char * glimmer_kv_name(GlimmerKvMode) { return "f16"; }
 bool kernels_match_device(int, std::string &) { return true; }   // fit.cpp asks before it plans: the stand-in card is one the build fits
 }

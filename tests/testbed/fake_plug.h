@@ -13,8 +13,11 @@
 //     more-drafts: info() offers 6 drafts whatever --mtp says;  no-loop: the engine without a generation loop of its own
 //     native-slow: pace native pushes so a client can disconnect mid-generation
 //     break=native-state: return the right tokens but corrupt the committed state
+//   G9_TOY_SAY=TEXT|||TEXT..   it writes these instead, control tokens and all, one after each prompt it reads (a closed thinking
+//                is one too), then a token that ends the reply. One draft in five is wrong here as well
 #pragma once
 #include <chrono>
+#include <set>
 #include <sstream>
 
 namespace toy {
@@ -48,6 +51,15 @@ public:
         for (int t = 0; t < V && eog_ < 0; ++t) if (tx_.is_eog(t)) eog_ = t;
         const auto th = tx_.tokenize("</think>", false, true);
         close_ = th.size() == 1 ? th[0] : -1;
+        const auto tb = tx_.tokenize("<|content_text|>", false, true);   // Inkling: a reply opens a text block first
+        block_ = tb.size() == 1 ? tb[0] : -1;
+        if (const char * say = getenv("G9_TOY_SAY"))
+            for (std::string all = say; ; ) {
+                const size_t p = all.find("|||");
+                script_.push_back(tx_.tokenize(all.substr(0, p), false, true));
+                if (p == std::string::npos) break;
+                all = all.substr(p + 3);
+            }
         noise_.resize(V);
         for (int t = 0; t < V; ++t) noise_[t] = -12.f - (float) (mix(7, t, 0) % 4096) / 1024.f;
         fprintf(stderr, "toy: %d slots of %d tokens, %d drafts\n", i_.slots, i_.n_ctx, i_.drafts);
@@ -62,13 +74,16 @@ public:
         const uint64_t p0 = S.h.size();
         for (int k = 0; k < n; ++k) { S.h.push_back(mix(S.at(), token(t[k]), p0 + 1)); S.end.push_back(k == n - 1); }
         rows_.assign(1, last ? S.at() : 0);
+        if (last && block_ >= 0) opens_.insert(S.at());
+        if (last && !script_.empty()) { S.part = S.reads++ % script_.size(); S.base = S.h.size(); }
+        said_.assign(1, last ? line(S, 0) : -1);
         for (Slot & x : S_) x.run = 0;
     }
     void step(const g9plug::Run * r, int n, int) override {
         here();
         if (word("break=throw") && ++steps_ == 40) throw std::runtime_error("toy: the card fell over");
         if (word("break=dead") && ++steps_ >= 40) throw std::runtime_error("toy: the card is gone");
-        rows_.clear();
+        rows_.clear(); said_.clear();
         if (n < 1 || n > i_.batch) throw std::runtime_error("toy: runs");
         for (Slot & x : S_) x.run = 0;
         for (int a = 0; a < n; ++a) {
@@ -77,7 +92,7 @@ public:
             S.run = r[a].n; S.tail.clear();
             uint64_t h = S.at();
             if (word("break=slot") && S_.size() > 1) h ^= S_[(r[a].slot + 1) % S_.size()].at() & 1;
-            for (int k = 0; k < r[a].n; ++k) { h = mix(h, token(r[a].tok[k]), word("break=draft") && k > 1); S.tail.push_back(h); rows_.push_back(h); }
+            for (int k = 0; k < r[a].n; ++k) { h = mix(h, token(r[a].tok[k]), word("break=draft") && k > 1); S.tail.push_back(h); rows_.push_back(h); said_.push_back(line(S, S.h.size() + k + 1 - S.base)); }
         }
         if ((int) rows_.size() > i_.rows) throw std::runtime_error("toy: rows");
     }
@@ -89,11 +104,11 @@ public:
         for (int k = 0; k < n; ++k) { S.h.push_back(S.tail[k]); S.end.push_back(1); }
         S.run = 0;
     }
-    void logits(int row, float * out) override { here(); fill(rows_.at(row), out); }
+    void logits(int row, float * out) override { here(); fill(rows_.at(row), out, said_.at(row)); }
     void top(int row, int k, int32_t * id, float * v) override {
         here();
         std::vector<float> l(i_.n_vocab);
-        fill(rows_.at(row), l.data());
+        fill(rows_.at(row), l.data(), said_.at(row));
         std::vector<int32_t> o(l.size());
         for (size_t i = 0; i < o.size(); ++i) o[i] = (int32_t) i;
         std::partial_sort(o.begin(), o.begin() + k, o.end(), [&](int32_t a, int32_t b) { return l[a] != l[b] ? l[a] > l[b] : a < b; });
@@ -103,6 +118,10 @@ public:
     int draft(int s, int32_t y, int32_t * out, int max) override {   // its own greedy reply, one in five wrong
         here();
         uint64_t h = S_.at(s).at();
+        if (!script_.empty()) {
+            for (int k = 0; k < max; ++k) out[k] = (S_.at(s).h.size() + k) % 5 == 0 ? say_[k] : line(S_.at(s), S_.at(s).h.size() - S_.at(s).base + 1 + k);
+            return max;
+        }
         std::vector<float> l(i_.n_vocab);
         for (int k = 0; k < max; ++k) {
             h = mix(h, token(y), 0);
@@ -222,14 +241,18 @@ private:
         std::vector<uint64_t> h, tail;   // after each token; the last step's rows
         std::vector<uint8_t> end;        // a pass ended there
         int run = 0;
+        size_t part = 0, reads = 0, base = 0;   // G9_TOY_SAY: which text, and the state's length where it starts
         uint64_t at() const { return h.empty() ? 99 : h.back(); }
     };
     static void cut(Slot & S, int n) { S.h.resize(n); S.end.resize(n); S.run = 0; }
     uint64_t token(int32_t t) const { if (t < 0 || t >= tx_.n_vocab()) throw std::runtime_error("toy: token " + std::to_string(t)); return (uint64_t) t + 1; }
     void here() const { if (th_ != std::this_thread::get_id()) throw std::runtime_error("toy: called from another thread"); }
-    void fill(uint64_t h, float * out) const {
+    int32_t line(const Slot & S, size_t k) const { return script_.empty() ? -1 : k < script_[S.part].size() ? script_[S.part][k] : eog_; }
+    void fill(uint64_t h, float * out, int32_t said = -1) const {
         std::copy(noise_.begin(), noise_.begin() + i_.n_vocab, out);
         for (int k = 0; k < 40; ++k) { const uint64_t x = mix(h, k, 3); out[say_[x % say_.size()]] = 4.f - k * 0.125f + (float) (x >> 50) / 131072.f; }
+        if (said >= 0) { out[said] = 20.f; return; }
+        if (opens_.count(h)) out[block_] = 10.f;
         if (eog_ >= 0 && h % 211 == 0) out[eog_] = 9.f;
         if (close_ >= 0 && h % 97 == 1) out[close_] = 8.f;
     }
@@ -239,7 +262,10 @@ private:
     std::vector<uint64_t> rows_;
     std::vector<int32_t> say_;
     std::vector<float> noise_;
-    int32_t eog_ = -1, close_ = -1;
+    int32_t eog_ = -1, close_ = -1, block_ = -1;
+    std::vector<std::vector<int32_t>> script_;
+    std::vector<int32_t> said_;   // the scripted token of each row, or -1
+    std::set<uint64_t> opens_;    // the rows behind a prompt, where Inkling opens its text block
     long steps_ = 0;
     bool native_fault_used_ = false;
     std::thread::id th_;

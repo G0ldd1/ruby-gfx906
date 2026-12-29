@@ -3732,11 +3732,6 @@ static int run(int argc, char ** argv) {
                 if (const char * x = getenv(v); x && *x && strcmp(x, "0")) throw std::runtime_error(std::string(nm) + " runs on one card with its cache on the card: not with " + v);
             if (!mmproj.empty()) throw std::runtime_error(std::string(nm) + " takes text only: not with --mmproj");
             if (!dflash_path.empty()) throw std::runtime_error(std::string(nm) + " has no DFlash drafter: not with --dflash");
-            ink_dev = ink_card(cards_arg);
-            if (n_slots > 1) fprintf(stderr, "g9-server: %s: one slot\n", nm);
-            n_slots = 1;
-            if (kv_type) fprintf(stderr, "g9-server: %s: f16 KV cache only (--kv ignored)\n", nm);
-            kv_type = 0;
             if (chat_resume_mb > 0) { fprintf(stderr, "g9-server: %s: --chat-resume is not used\n", nm); chat_resume_mb = 0; }
         }
         if (arch == Arch::QWEN35) kv_type = qwen_kv_type(kv_type);
@@ -3769,12 +3764,14 @@ static int run(int argc, char ** argv) {
             for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_KV_HOST"}) if (const char * e = getenv(v); not_for.empty() && e && *e && strcmp(e, "0")) not_for = v;
             // The plug-in sees the unmodified GGUF. Only the native engine applies the stack.
             if (not_for.empty() && !adapter_specs.empty()) not_for = "--lora";
+            const GlimmerKvMode gl_kv = arch == Arch::GLIMMER ? glimmer_kv_env(kv_type) : GlimmerKvMode::F16;   // --kv or G9_KV
+            if (not_for.empty() && gl_kv != GlimmerKvMode::F16 && gl_kv != GlimmerKvMode::Q8_0) not_for = "--kv f16-q8_0";
             // The plug-in ABI can only request f16 or q8_0.
             if (not_for.empty() && kv_type == 2) not_for = "--kv tq4";
             g9plug::Want w;
             w.path = argv[1]; w.file = &ff; w.n_ctx = n_ctx; w.ctx_given = ctx_given; w.slots = n_slots; w.drafts = mtp_d < 0 ? -1 : mtp_d;
-            w.mtp_file = mtp_file; w.kv_q8 = (kv_type == 1); w.hip_in_use = rag.any();
-            engp = plug_engine(w, arch, many || cards_arg.empty() ? 0 : std::stoi(cards_arg), not_for, n_ctx, mtp_d);
+            w.mtp_file = mtp_file; w.kv_q8 = kv_type == 1 || gl_kv == GlimmerKvMode::Q8_0; w.hip_in_use = rag.any();
+            engp = plug_engine(w, plug_family(arch, cascade), many || cards_arg.empty() ? 0 : std::stoi(cards_arg), not_for, n_ctx, mtp_d);
             if (engine_check && !engp) { fprintf(stderr, "g9-server: --engine-check: no plugged-in engine to check\n"); return 2; }
         }
         if (!engp) {   // the context Ruby's own engine has room for, and its drafter
@@ -3802,6 +3799,12 @@ static int run(int argc, char ** argv) {
             mtp_d = dflash_path.empty() ? 0 : dfl_n_max;   // the log line's "mtp": DFlash-2 drafts a cycle
         }
         if (solo) {
+            const char * nm = cascade ? "Cascade-3" : "NemoChonk";
+            if (n_slots > 1) fprintf(stderr, "g9-server: %s: one slot\n", nm);
+            n_slots = 1;
+            if (kv_type) fprintf(stderr, "g9-server: %s: f16 KV cache only (--kv ignored)\n", nm);
+            kv_type = 0;
+            ink_dev = ink_card(cards_arg);   // a HIP call: not before a plugged-in engine was asked
             if (ink_dev) G9_CK(hipSetDevice(ink_dev));   // the fit reads this card's free VRAM
             if (cascade) {
                 if (mtp_d > 0 || (!mtp_file.empty() && mtp_file != "none")) fprintf(stderr, "g9-server: Cascade-3: no MTP head: --mtp off\n");
