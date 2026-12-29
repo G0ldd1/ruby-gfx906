@@ -104,7 +104,7 @@ __global__ void gdp(float * state, const float * mixed, const float * alpha, con
     __shared__ float scratch[d];
     const int head = blockIdx.x, col = blockIdx.y, i = threadIdx.x;
     float * cell = state + (head * v + col) * d + i;
-    float value = *cell;
+    float value = __builtin_nontemporal_load(cell);
     for (int t = 0; t < rows; ++t) {
         const float q = mixed[head * d + i];
         const float * keys = mixed + heads * d;
@@ -125,14 +125,28 @@ __global__ void gdp(float * state, const float * mixed, const float * alpha, con
         const float qscale = rsqrtf(sum_block<d>(q * q, scratch) + 1e-6f) * rsqrtf(float(d));
         const float result = sum_block<d>(value * q * qscale, scratch);
         if (i == 0) out[head * v + col] = result * silu(gate[head * v + col]);
-        if (checkpoint && t == 0) checkpoint[cell - state] = value;
+        if (checkpoint && t == 0) __builtin_nontemporal_store(value, checkpoint + (cell - state));
         mixed += heads * ((1 + steps) * d + steps * v);
         alpha += heads;
         beta += steps * heads;
         gate += heads * v;
         out += heads * v;
     }
-    *cell = value;
+    __builtin_nontemporal_store(value, cell);
+}
+
+__global__ void gdp_norm_scale(float * __restrict__ x, const float * __restrict__ weight,
+                               float eps, int heads) {
+    constexpr int v = NemoChonkConfig::value_width;
+    static_assert(v == 64, "gdp_norm_scale assumes wave64 == value_width");
+    const int head = blockIdx.x, t = blockIdx.y, lane = threadIdx.x;
+    const int off = head * v + lane;
+    float * row = x + size_t(t) * heads * v + off;
+    const float val = *row;
+    float sq = val * val;
+#pragma unroll
+    for (int o = 32; o; o >>= 1) sq += __shfl_xor(sq, o, 64);
+    *row = val * rsqrtf(sq / float(v) + eps) * weight[off];
 }
 
 __global__ void put_half(const float * x, __half * dst, int n, const int * position = nullptr) {
@@ -496,13 +510,13 @@ __global__ void __launch_bounds__(1024) moe_group_mmq(const int * __restrict__ i
     }
 }
 
-__global__ void gather_rows_dev(const float * __restrict__ x, const int * __restrict__ row_src,
-                                float * __restrict__ grouped, int width, const int * __restrict__ total_rows) {
+__global__ void gather_q8_dev(const int * __restrict__ x, const int * __restrict__ row_src,
+                              int * __restrict__ out, int ints_per_row, const int * __restrict__ total_rows) {
     const int row = blockIdx.x;
     if (row >= *total_rows) return;
     const int tok = row_src[row];
-    for (int i = threadIdx.x; i < width; i += blockDim.x)
-        grouped[size_t(row) * width + i] = x[size_t(tok) * width + i];
+    for (int i = threadIdx.x; i < ints_per_row; i += blockDim.x)
+        out[size_t(row) * ints_per_row + i] = x[size_t(tok) * ints_per_row + i];
 }
 
 __global__ void count_experts_zero(int * counts, int * used_counts, int experts) {
@@ -1108,8 +1122,7 @@ private:
             packed, w.ssm_conv1d, cache.history, mixed, cfg.conv_channels());
         gdp<<<dim3(h, v), d, 0, s()>>>(cache.state, mixed, work[4], work[5], w.ssm_a,
             w.ssm_dt_bias, cfg.decay_min, work[6], work[7], h);
-        norm<<<h, block, 0, s()>>>(work[7], nullptr, nullptr, cfg.rms_eps, v);
-        combine<true><<<grid(h * v), block, 0, s()>>>(work[7], w.ssm_norm, h * v);
+        gdp_norm_scale<<<dim3(h, 1), v, 0, s()>>>(work[7], w.ssm_norm, cfg.rms_eps, h);
         mv(w.attn_output, work[7], x);
     }
 
@@ -1274,8 +1287,7 @@ private:
             cache.history, nt);
         gdp<<<dim3(h, v), d, 0, s()>>>(cache.state, b.work[8], b.work[5], b.work[6], w.ssm_a,
                                       w.ssm_dt_bias, cfg.decay_min, b.work[7], b.work[9], h, nt);
-        norm<<<h*nt, block, 0, s()>>>(b.work[9], nullptr, nullptr, cfg.rms_eps, v);
-        combine<true><<<dim3(grid(h*v), nt), block, 0, s()>>>(b.work[9], w.ssm_norm, h*v);
+        gdp_norm_scale<<<dim3(h, nt), v, 0, s()>>>(b.work[9], w.ssm_norm, cfg.rms_eps, h);
         batch_mv(w.attn_output, b.work[9], x, nt);
     }
 
@@ -1345,9 +1357,10 @@ private:
             int * total_rows = b.sizes.as<int>();
             moe_group_mmq<<<1, 1024, 0, s()>>>(b.ids, items, top, cfg.experts, up_mmq, down_mmq, up_max, dn_max,
                 b.inverse, b.row_src, b.up_tiles, b.down_tiles, total_rows);
-            gather_rows_dev<<<max_padded, block, 0, s()>>>(latent, b.row_src, b.grouped, l, total_rows);
-            pack_q8_1_dev<false><<<grid(size_t(max_padded) * l), block, 0, s()>>>(
-                b.grouped, static_cast<NemoQ8Block *>(b.quant), l, total_rows);
+            quantize_q8_1(latent, b.grouped, l, nt, s());
+            gather_q8_dev<<<max_padded, block, 0, s()>>>(
+                reinterpret_cast<const int *>(b.grouped), b.row_src, reinterpret_cast<int *>(b.quant),
+                (l / 32) * int(sizeof(NemoQ8Block) / sizeof(int)), total_rows);
             if (!mv_mmq_items(*w.ffn_up_exps, reinterpret_cast<const int *>(b.up_tiles), up_max,
                               b.quant, l / 32, b.up, h, s()))
                 throw std::runtime_error("NemoChonk MMQ expert up refused");

@@ -364,7 +364,7 @@ __global__ void scan(float *out, float *st, const float *z, const float *x, cons
     int i = blockIdx.x, h = i / 64, g = h / 8;
     int k0 = 128 * i + threadIdx.x, k1 = k0 + 64;
     int p0 = 4096 + 128 * g + threadIdx.x, p1 = p0 + 64;
-    float v0 = st[k0], v1 = st[k1];
+    float v0 = __builtin_nontemporal_load(st + k0), v1 = __builtin_nontemporal_load(st + k1);
     float ah = A[h], dh = D[h], bh = bias[h];
     for (int row = 0; row < batch; row++, z += 10304, x += 6144, out += 4096) {
         float dt = z[10240 + h] + bh;
@@ -378,8 +378,8 @@ __global__ void scan(float *out, float *st, const float *z, const float *x, cons
         if (!threadIdx.x)
             out[i] = (s + xi * dh) * (z[i] / (1 + expf(-z[i])));
     }
-    st[k0] = v0;
-    st[k1] = v1;
+    __builtin_nontemporal_store(v0, st + k0);
+    __builtin_nontemporal_store(v1, st + k1);
 }
 // Online softmax, no positional rotation in Nemotron-H.
 // Eight independent segments per query. Each wave carries an unnormalised
