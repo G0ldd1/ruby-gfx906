@@ -114,6 +114,12 @@ public:
     bool tsplit() const { return comm_ != nullptr; }
     bool lm_split() const { return lm_split_; }
     int home_device() const { return dev_; }          // rank 0's card: the logits, taps and lm head live here
+    int peer_device() const;                          // rank 1's card (-1 when not tensor-split)
+    int64_t v_loc_rank(int rank) const;               // lm_head rows on rank (0 or 1)
+    int64_t v_off_rank(int rank) const;               // vocab offset of rank's lm_head slice
+    void ts_sum_ext(int rank, float * x, size_t n, hipStream_t st);   // external all-reduce over GlTsComm (e.g. tensor-split DFlash-2)
+    void ts_exec(const std::function<void()> & f0, const std::function<void()> & f1);
+    void lm_head_local_rank(int rank, const float * d_h, const void * hq8, int n, float * d_out, int64_t ld, hipStream_t st);
     GlimmerKvMode kv_mode() const { return kv_; }
     Gemm * gemm_ptr() { return gemm_.get(); }         // rank 0's prefill GEMM (on stream()); a drafter on this card may share it
 
@@ -202,8 +208,12 @@ public:
     // ---- DFlash2 feature taps (phase 2)
     void set_tap_layers(std::vector<int> layers);           // <= MAX_TAPS layer indices (input of each), in drafter order
     void set_tap_enabled(bool on) { tap_on_ = on; }         // false: skip tap copies & on_tap (e.g. prefill chunks past drafter window)
+    void set_tap_both(bool on);                             // tensor split: capture taps on rank 1 as well (for tensor-split DFlash-2)
+    void set_on_tap_rank(std::function<void(int rank, const float * rows, int n, int pos0)> fn);
     const std::vector<int> & tap_layers() const { return taps_; }
     const float * tap_buffer() const;                       // home card, [tap_rows()][n_taps * n_embd] of the last pass
+    const float * tap_buffer_rank(int rank) const;          // rank 0 or 1's tap buffer
+    int tap_max_rows() const { return T_; }
     int tap_rows() const { return tap_n_; }
     int tap_pos0() const { return tap_p0_; }                // position of tap row 0
     // after each pass is queued on stream(): (device rows, rows, first position). Stream-ordered: read them on stream().
@@ -343,7 +353,8 @@ private:
     std::vector<int> tap_of_;                 // layer -> tap index (-1)
     DevBuf tapb_;
     int tap_n_ = 0, tap_p0_ = 0;
-    bool tap_on_ = true;
+    bool tap_on_ = true, tap_both_ = false;
+    std::function<void(int rank, const float * rows, int n, int pos0)> on_tap_rank_;
 };
 
 } // namespace g9

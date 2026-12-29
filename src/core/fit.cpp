@@ -1,5 +1,6 @@
 #include "fit.h"
 #include "flint.h"
+#include "../models/muse-glimmer/dflash2.h"
 #include "glimmer.h"
 #include "glimmer_ts.h"
 #include "tsplit_cut.h"
@@ -366,6 +367,14 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
     return p;
 }
 
+// DFlash-2 beside a tensor-split target: split across both cards when G9_DFL_TS=1 and G9_GL_TS_LM=1, else whole on card 0.
+static bool glimmer_drafter_split(int n_taps, bool lm_split, int64_t n_vocab, DFlash2Drafter::Split & s) {
+    if (!lm_split || n_taps < 1 || !DFlash2Drafter::split_on()) return false;
+    s = DFlash2Drafter::split_bytes(n_vocab, true);
+    if (fit_extra < s.whole) s = DFlash2Drafter::split_bytes(n_vocab, false);
+    return fit_extra >= s.whole;
+}
+
 FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank, int kv_mode) {
     if (const char * e = getenv("G9_KV"); kv_mode == 0 && e && *e) kv_mode = (int) parse_glimmer_kv(e);
     const GlimmerConfig c = rank >= 0 ? glimmer_ts_config(c0) : c0;
@@ -403,6 +412,11 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     p.fixed = T * (4 * E * 4 + q8 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + lg_bytes +
               T * (size_t) n_taps * E * 4 + (size_t) 1024 * 16 * 130 * 4 + ((size_t) 256 << 20) + 2 * (big * 3 / 2) + SPARE + MISC;
     if (rank != 1) p.weights += fit_extra;   // beside it on the home card: g9-server's DFlash2 drafter (weights, ring, scratch)
+    if (DFlash2Drafter::Split s; rank >= 0 && glimmer_drafter_split(n_taps, lm_split, c.n_vocab, s)) {
+        const size_t ring = DFlash2Ctx::bytes() / 2;
+        if (rank == 0) { p.weights -= std::min(fit_extra, s.off0); p.per_slot -= std::min(p.per_slot, ring); }
+        else           { p.weights += s.card1; p.per_slot += ring; }
+    }
     return p;
 }
 

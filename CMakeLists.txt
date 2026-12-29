@@ -325,6 +325,11 @@ if (G9_GLIMMER_TESTS)
     target_include_directories(test_glimmer_ts_lm PRIVATE src/models/muse-glimmer src/models/nemochonk src/models/nemotron-cascade3 src/core src/kernels ${LCPP}/ggml/include)
     target_link_libraries(test_glimmer_ts_lm PRIVATE hip::host)
     set_target_properties(test_glimmer_ts_lm PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    # CPU only, no model: two-card DFlash-2 tensor split (G9_DFL_TS) switch, dual-rank bounds and top-K merge
+    add_executable(test_dflash2_ts tests/test_dflash2_ts.cpp)
+    target_include_directories(test_dflash2_ts PRIVATE src/models/muse-glimmer src/models/nemochonk src/models/nemotron-cascade3 src/core src/kernels ${LCPP}/ggml/include)
+    target_link_libraries(test_dflash2_ts PRIVATE hip::host)
+    set_target_properties(test_dflash2_ts PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
 # CPU only, no model: greedy acceptance, the image cache and size check, the two-card wait message
 if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)

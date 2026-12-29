@@ -90,12 +90,28 @@ int main(int argc, char ** argv) {
         DFlash2Target tg;
         tg.embed = DFlash2Target::embed_from(f, f.at("token_embd.weight"));
         tg.lm_head = [&m](const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { m.lm_head_raw(h, hq8, rows, lg, ld, st); };
+        if (m.tsplit() && m.lm_split()) {
+            tg.peer.dev0 = m.home_device(); tg.peer.dev1 = m.peer_device(); tg.peer.st1 = m.peer_stream();
+            tg.peer.lm_split = true;
+            tg.peer.v_loc0 = m.v_loc_rank(0); tg.peer.v_loc1 = m.v_loc_rank(1); tg.peer.v_off1 = m.v_off_rank(1);
+            tg.peer.tap_max_rows = m.tap_max_rows();
+            tg.peer.ts_sum = [&m](int r, float * x, size_t n, hipStream_t s) { m.ts_sum_ext(r, x, n, s); };
+            tg.peer.ts_exec = [&m](const std::function<void()> & f0, const std::function<void()> & f1) { m.ts_exec(f0, f1); };
+            tg.peer.lm_head_local = [&m](int r, const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t s) {
+                m.lm_head_local_rank(r, h, hq8, rows, lg, ld, s);
+            };
+            tg.peer.tap_buffer_rank = [&m](int r) { return m.tap_buffer_rank(r); };
+        }
         dft = std::make_unique<DFlash2Drafter>(dfl, V, tg, m.stream());
         dft->set_gemm(m.gemm_ptr());
-        dc.ring.alloc(DFlash2Ctx::bytes());
+        dft->alloc_ctx(dc);
         dc.reset();
+        if (dft->tsplit()) m.set_tap_both(true);
         m.set_tap_layers(std::vector<int>(dft->taps(), dft->taps() + dfl2::NTAP));
-        m.on_tap = [&](const float * rows, int n, int p) { dft->ingest(dc, rows, n, p); };
+        if (dft->tsplit())
+            m.set_on_tap_rank([&](int rank, const float * rows, int n, int p) { dft->ingest_rank(rank, dc, rows, n, p); });
+        else
+            m.on_tap = [&](const float * rows, int n, int p) { dft->ingest(dc, rows, n, p); };
     }
     printf("%s, %s: window ring of %d rows, %d tokens\n", argv[1], m.tsplit() ? "tensor split" : "one card", W, LEN);
 
@@ -182,6 +198,7 @@ int main(int argc, char ** argv) {
         if (dft) regs.push_back({dc.ring.p, dc.ring.n});
         const size_t n0 = regs.size();
         for (auto & x : m.state_regions(1)) regs.push_back(x);
+        if (dft && dft->tsplit()) regs.push_back({dc.ring1.p, dc.ring1.n});
         CheckpointStore ck(regs, 0, (size_t) 4 << 30);
         printf("  a checkpoint: %.0f MB\n", ck.bytes_per_checkpoint() / 1048576.0);
         const auto ident = [](const std::vector<int32_t> &, const std::string &) { return true; };
