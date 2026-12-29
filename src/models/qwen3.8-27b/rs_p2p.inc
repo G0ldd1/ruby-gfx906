@@ -31,7 +31,7 @@ inline void TsComm::p2p_init() {
     if (pe != hipSuccess && pe != hipErrorPeerAccessAlreadyEnabled) { (void) hipGetLastError(); return host("peer access refused"); }
     (void) hipGetLastError();
     G9_CK(hipSetDevice(dev[a]));
-    const size_t nb = 2 * TS_FLOATS * 4, nf = (size_t) 2 * TS_NB * TS_FS * 4, nr = RS_INTS * 4, nrf = RS_FLAGS * 4;
+    const size_t nb = 2 * slot_floats() * 4, nf = (size_t) 2 * TS_NB * TS_FS * 4, nr = RS_INTS * 4, nrf = RS_FLAGS * 4;
     void * p = nullptr;
     const char * kind = "uncached";
 #ifdef hipDeviceMallocUncached

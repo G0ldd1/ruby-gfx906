@@ -78,6 +78,7 @@ template <bool BF> struct TsEx {
         if (!BF) { const __half h = __float2half(v); const __half_raw r = h; return r.x; }
         uint32_t x;
         __builtin_memcpy(&x, &v, 4);
+        if ((x & 0x7fffffffu) > 0x7f800000u) return 0x7fc0;   // a NaN with a full mantissa would round over to 0
         x += 0x7fff + ((x >> 16) & 1);   // round to nearest even, then keep the top half
         return (uint16_t) (x >> 16);
     }
@@ -218,6 +219,9 @@ __global__ void __launch_bounds__(256) k_ts_sum_q(float * __restrict__ x, int8_t
 // the pinned buffers of the all-reduce: per rank 2 slots (a rank is at most one sum ahead of its peer) and their flags
 struct TsComm {
     int dev[2] = {0, 1};
+    size_t piece = TS_FLOATS; // floats a launch of sum(): G9_TS_KB. A row split's joins share the slots at TS_FLOATS, so it keeps that
+    int ex = 0;               // G9_TS_EXCH, tensor split only
+    size_t slot_floats() const { return std::max(piece, TS_FLOATS); }   // what every exchange buffer holds a slot (rs_p2p.inc too)
     int roww = 0;             // the exchange's row width (a token's n_embd; i8 quantizes groups of 32 of it)
     float * buf[2] = {};      // host pointers: 2 slots of ts_piece floats a rank (G9_TS_EXCH keeps its halves in the same bytes,
                               // i8 its values + an fp32 scale a 32-group a fixed ts_piece bytes into each slot)
@@ -240,11 +244,11 @@ struct TsComm {
     void p2p_free();
     int * fl(int r, int q, int slot) const { return dfl[r][q] + (size_t) slot * TS_NB * TS_FS; }
 
-    TsComm(int a, int b, int roww_ = 0) : roww(roww_) {
+    TsComm(int a, int b, int roww_, bool rows) : piece(rows ? TS_FLOATS : ts_piece()), ex(rows ? 0 : ts_exch()), roww(roww_) {
         dev[0] = a; dev[1] = b;
-        if (ts_exch()) fprintf(stderr, "g9: tensor split: %s all-reduce exchange (G9_TS_EXCH)\n",
-                               ts_exch() == 1 ? "f16" : ts_exch() == 2 ? "bf16" : "i8 (per-32 scale)");
-        if (ts_exch() == 3) {
+        if (ex) fprintf(stderr, "g9: tensor split: %s all-reduce exchange (G9_TS_EXCH)\n",
+                               ex == 1 ? "f16" : ex == 2 ? "bf16" : "i8 (per-32 scale)");
+        if (ex == 3) {
             if (roww % 32) throw std::runtime_error("G9_TS_EXCH=i8 needs n_embd a multiple of 32");   // every sum is whole rows
         }
         const unsigned fl = hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped;
@@ -254,7 +258,7 @@ struct TsComm {
             memset(rflg[r], 0, RS_FLAGS * 4);
             memset(rbuf[r], 0, RS_INTS * 4);   // k_ffn2's flags live in it
         }
-        for (int r = 0; r < 2; ++r) G9_CK(hipHostMalloc((void **) &buf[r], 2 * ts_piece() * 4, fl));
+        for (int r = 0; r < 2; ++r) G9_CK(hipHostMalloc((void **) &buf[r], 2 * slot_floats() * 4, fl));
         G9_CK(hipHostMalloc((void **) &flags, FLAG_INTS * 4, fl));
         G9_CK(hipHostMalloc((void **) &err, 2 * TS_ERR * 4, fl));
         memset(flags, 0, FLAG_INTS * 4);
@@ -288,8 +292,6 @@ struct TsComm {
     }
     // rank r's half of x[0, n) plus the other's, in place, on stream s of rank r's card
     void sum(int r, float * x, size_t n, hipStream_t s) {
-        const int ex = ts_exch();
-        const size_t piece = ts_piece();
         for (size_t o = 0; o < n; o += piece) {
             const int m = (int) std::min(piece, n - o);
             const uint32_t q = ++seq[r];
@@ -453,7 +455,7 @@ struct TsGroup {
     std::unique_ptr<TsWorker> worker;
     bool inside = false;   // a fanned-out call is running: its inner calls (prefill -> forward_n -> ..) stay local
     uint64_t job = 0;      // its ticket (TsWorker::post)
-    TsGroup(int a, int b, int roww) : comm(a, b, roww) {}
+    TsGroup(int a, int b, int roww, bool rows) : comm(a, b, roww, rows) {}
 };
 
 // ts_config, ts_slice: tsplit_cut.h (the fit check uses them too)

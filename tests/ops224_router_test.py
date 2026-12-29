@@ -580,5 +580,32 @@ class RouterOps(unittest.TestCase):
         self.assertEqual(len(self.incoming), count)
 
 
+class BackendKey(unittest.TestCase):
+    def test_key_file_is_private_and_reaches_only_the_key_file(self):
+        """An old key file others may read is replaced, and the key is in no argument or variable of the model server."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, ".backend-key")
+            Path(path).write_text("old")
+            os.chmod(path, 0o644)
+            before = os.stat(path).st_ino
+            keep = open(path)                        # holds the old inode, so the new file cannot reuse its number
+            self.addCleanup(keep.close)
+            entry = {"file": "m.gguf", "ctx": 1024, "vram": {"weights_gb": 1, "buffers_gb": 0, "kv_kib": 0}}
+            cards = [{"index": 0, "label": "fixture", "vram": 16 * ruby.GB}]
+            with patch.dict(os.environ, {"RUBY_BACKEND_KEY": "1", "RUBY_BACKEND_API_KEY": "planted-key"}):
+                router = Router({"models": {"m": entry}}, directory, cards, "fixture", directory)
+                self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+                self.assertNotEqual(os.stat(path).st_ino, before)
+                self.assertEqual(Path(path).read_text(), "planted-key")
+                b = router.backends["m"]
+                b.cards = [0]
+                with patch("ruby_router.subprocess.Popen") as popen:
+                    router._spawn(b)
+            argv, env = popen.call_args.args[0], popen.call_args.kwargs["env"]
+            self.assertIn(path, argv)
+            self.assertNotIn("planted-key", " ".join(argv))
+            self.assertNotIn("planted-key", env.values())
+
+
 if __name__ == "__main__":
     unittest.main()

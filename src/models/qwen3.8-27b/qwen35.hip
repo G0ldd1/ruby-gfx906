@@ -3260,7 +3260,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                         // slot it is slower than one card. Fix planned for 2.0.1 (plans/tsplit-2.0.1.md).
             throw std::runtime_error("tensor split (G9_TSPLIT) is not supported on Qwen4 in this version; for two cards, "
                                      "including two 16 GB cards, use the layer split: G9_SPLIT=1,0 (docs/multi-gpu.md)");
-        ts_ = std::make_unique<TsGroup>(a, b, c0.n_embd);
+        ts_ = std::make_unique<TsGroup>(a, b, c0.n_embd, rs_);
         comm_ = &ts_->comm; ts_rank_ = 0; ts_dev_ = a;
         if (rs_) fprintf(stderr, "g9: row split: half of the heads and of every %s rows on card %d, half on card %d, the rest on both\n", c0.moe ? "expert's" : "feed-forward matrix's", a, b);
         else fprintf(stderr, "g9: tensor split: half of every layer on card %d and half on card %d\n", a, b);
@@ -4362,8 +4362,8 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     static const bool apf_old = getenv("G9_ATTN_PF_OLD") != nullptr;
     // G9_ATTN_PF_MAX (default 4096, apf_pos_max): cap on pbase + nt for the q8_0 / tq4 unpack-to-f16 path. The 4096 is where the first
     // quality check of the path stopped (commit 81d6ce3, 4K tokens; its note lives in env.md), not a memory bound: the
-    // score buffers below already follow G9_ATTN_PF_MB and only the two unpack buffers grow with the context (512 bytes
-    // a key row). The later check ran 12K tokens and stayed inside the limits (commit 6dba39e, KLD 0.0180 vs 0.0183).
+    // score buffers below already follow G9_ATTN_PF_MB and only the two unpack buffers grow with the context (every KV
+    // head at once: 4 KiB a token on the 27B, half of it a card on a tensor split). The later check ran 12K tokens and stayed inside the limits (commit 6dba39e, KLD 0.0180 vs 0.0183).
     // 0: no cap. tq4 stayed over the limits even at 4K (0.0280), so raising the cap is a q8_0 recommendation only.
     if (nt > NMAX && gemm_ && apf_runs(kv_type_, pbase, nt) && !attn_old_ && !apf_old) {   // prefill chunk: attention as GEMMs
         gemm_->attn(q_.as<float>(), kv_k_[il].p, kv_v_[il].p, kv_type_ == KV_TQ4 ? nullptr : gate_.as<float>(), ao_.as<float>(), nt, pbase, c.n_head, c.n_head_kv, hd,

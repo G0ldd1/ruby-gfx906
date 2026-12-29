@@ -158,9 +158,12 @@ class Router:
         if os.environ.get("RUBY_BACKEND_KEY") == "1":
             self.backend_key = os.environ.get("RUBY_BACKEND_API_KEY") or secrets.token_hex(32)
             self.backend_key_file = os.path.join(log_dir, ".backend-key")
-            with open(self.backend_key_file, "w") as kf:
+            try:
+                os.unlink(self.backend_key_file)     # an old file may be readable by others
+            except FileNotFoundError:
+                pass
+            with os.fdopen(os.open(self.backend_key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as kf:
                 kf.write(self.backend_key)
-            os.chmod(self.backend_key_file, 0o600)
 
     @staticmethod
     def _free_port(p):
@@ -469,6 +472,7 @@ class Router:
         env.pop("API_KEY", None)
         env.update(env_extra)
         env.pop("RUBY_MODEL_ADMIN_KEY", None)
+        env.pop("RUBY_BACKEND_API_KEY", None)
         # The key is checked here, not in the model servers, and a server refuses to start with these and no key.
         # With a backend key the server has one, so keep the HTTP ones; WebSocket needs an Upgrade tunnel the router
         # does not provide.

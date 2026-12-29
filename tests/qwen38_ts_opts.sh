@@ -9,6 +9,8 @@
 #
 # Checks, all with G9_TSPLIT=0,1 G9_ATTN_PF_Q8=1 G9_TS_KB=4096:
 #   text: G9_ATTN_PF_MAX=0, G9_DRAFT_SHORTLIST=1, G9_ATTNQ_Q8=1 must leave greedy text unchanged (g9-gen stdout, md5)
+#   size: a prompt of about 2,500 tokens gives the same text at G9_TS_KB=1024, 4096 and 65536 (cards that reach each
+#         other's memory keep one exchange buffer in VRAM: it has to grow with G9_TS_KB too)
 #   KLD : G9_TS_EXCH=f16, bf16, i8 each must pass the gate (mean <= 0.01, same top >= 95 %, g9-kld's own verdict)
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -47,6 +49,16 @@ else
     fi
   done
 fi
+echo "== a longer prompt at every exchange size"
+head -c 9000 "$ROOT/docs/api.md" > "$TMP/long.in"
+long(){ timeout 300 "${BASE[@]}" "$@" "$GEN" "$MODEL" -f "$TMP/long.in" --temp 0 -n 32 --mtp 0 --ctx 8192 2> "$TMP/long.err" | md5sum | cut -d' ' -f1; return "${PIPESTATUS[0]}"; }
+want=$(long G9_TS_KB=1024); rc=$?
+if [ $rc -ne 0 ]; then echo "FAIL size[1024] exit=$rc"; tail -4 "$TMP/long.err" | sed 's/^/    /'; fail=1; fi
+for kb in 4096 65536; do
+  got=$(long G9_TS_KB=$kb); rc=$?
+  if [ $rc -eq 0 ] && [ "$got" = "$want" ]; then echo "PASS size[$kb] == 1024"
+  else echo "FAIL size[$kb] exit=$rc, text $([ "$got" = "$want" ] && echo same || echo differs)"; tail -4 "$TMP/long.err" | sed 's/^/    /'; fail=1; fi
+done
 echo "== Qwen3.8 TS KLD gate (g9-kld; base ${KLD_BASE:-unset})"
 if [ -z "$KLD_BASE" ] || [ ! -f "$KLD_BASE" ]; then
   echo "SKIP kld: base file ${KLD_BASE:-unset} not found (set TS_KLD_BASE)"
