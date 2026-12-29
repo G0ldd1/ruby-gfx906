@@ -561,12 +561,29 @@ __global__ void select_keys(const float * scores, int * positions, const int * p
         else rank -= n;
         mask |= bit;
     }
-    if (threadIdx.x == 0) {
-        int n = 0;
-        for (int i = 0; i < count; ++i) {
-            const uint32_t key = score_key(scores[i]);
-            if (key > prefix || (key == prefix && rank-- > 0)) positions[n++] = i;
-        }
+    // the kept positions in rising order, a block of rows at a time: a lane counts the kept ones before it
+    __shared__ int wave_eq[4], wave_keep[4];
+    const int lane = threadIdx.x, w = lane >> 6, l = lane & 63;
+    int written = 0;
+    for (int first = 0; first < count; first += block) {
+        const int i = first + lane;
+        const bool valid = i < count;
+        const uint32_t key = valid ? score_key(scores[i]) : 0u;
+        const bool is_eq = valid && key == prefix;
+        int eq_before = __popcll(__ballot(is_eq) & ((1ULL << l) - 1));
+        if (l == 63) wave_eq[w] = eq_before + int(is_eq);
+        __syncthreads();
+        for (int k = 0; k < w; ++k) eq_before += wave_eq[k];
+        const int equal = wave_eq[0] + wave_eq[1] + wave_eq[2] + wave_eq[3];
+        const bool keep = valid && (key > prefix || (is_eq && eq_before < rank));
+        int keep_before = __popcll(__ballot(keep) & ((1ULL << l) - 1));
+        if (l == 63) wave_keep[w] = keep_before + int(keep);
+        __syncthreads();
+        for (int k = 0; k < w; ++k) keep_before += wave_keep[k];
+        if (keep) positions[written + keep_before] = i;
+        written += wave_keep[0] + wave_keep[1] + wave_keep[2] + wave_keep[3];
+        rank = max(0, rank - equal);
+        __syncthreads();
     }
 }
 
