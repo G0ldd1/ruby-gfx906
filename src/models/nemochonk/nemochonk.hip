@@ -1257,7 +1257,10 @@ private:
             for (int row = dense; row < nt; row += sparse_rows) {
                 const int sparse = std::min(sparse_rows, nt - row), base = pos + row, count = base + sparse;
                 const float * iq = b.work[8] + row*index*cfg.index_heads, * iw = b.work[7] + row*cfg.index_heads;
-                if (index == 128)
+                static const bool by_gemm = !getenv("G9_NEMO_SCORES") || atoi(getenv("G9_NEMO_SCORES")) != 0;
+                if (by_gemm && batch_size > small_chunk)   // one matrix product; the queries are rounded to fp16
+                    b.gemm.index_scores(iq, iw, cache.idx, b.scores, sparse, count, base, cfg.index_heads, index);
+                else if (index == 128)
                     index_scores_wave<2><<<dim3(count, sparse), 64, 0, s()>>>(iq, iw, cache.idx, b.scores, cfg.index_heads, base, count);
                 else if (index == 256)
                     index_scores_wave<4><<<dim3(count, sparse), 64, 0, s()>>>(iq, iw, cache.idx, b.scores, cfg.index_heads, base, count);

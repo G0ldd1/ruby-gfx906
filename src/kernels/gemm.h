@@ -81,6 +81,10 @@ public:
     // grow what attn() will ask for over a prompt of nt_max-token chunks reaching nk_max keys, once, up front
     // (G9_PF_PIPE: a grow mid-prompt syncs the stream, and that stream's tail is the hop of the chunk before)
     void attn_reserve(int nt_max, int nk_max, int n_head, int n_head_kv, int hd, int kv_type);
+    // Lightning indexer scores: scores[nt][count] = rsqrt(dim * heads) * sum_h weights[t][h] * max(0, q[t][h] . keys[pos])
+    // q: [nt][heads][dim] fp32; weights: [nt][heads] fp32; keys: [count][dim] fp16; positions > base + t left untouched.
+    void index_scores(const float * q, const float * weights, const void * keys, float * scores,
+                      int nt, int count, int base, int heads, int dim);
     double dq_ms = 0, mm_ms = 0;   // G9_GEMM_PROF=1: per-phase times (synchronising; turns the overlap off)
 private:
     struct Grp {
