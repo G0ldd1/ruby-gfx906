@@ -76,7 +76,7 @@ public:
     // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over a KV cache (kv_type: 0 f16, 1 q8_0):
     // ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
     void attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
-              int n_head, int n_head_kv, int hd, float scale, int kv_type = 0);
+              int n_head, int n_head_kv, int hd, float scale, int kv_type = 0, int kv_stride = 0);
     double dq_ms = 0, mm_ms = 0;   // G9_GEMM_PROF=1: per-phase times (synchronising; turns the overlap off)
 private:
     struct Grp {

@@ -393,7 +393,7 @@ def _cascade_plan(m, c):
     p = Plan()
     p.weights = sum(_pad(t.nbytes) if gguf.TYPES[t.type][0] == "F32" or t.name == "token_embd.weight" else mat_bytes(t) for t in m.tensors)
     p.per_token, p.per_slot = 6 * 512 * 2, 23 * (4096 * 128 + 6144 * 3) * 4
-    p.fixed = 56 * MB + SPARE
+    p.fixed = 240 * MB + 2 * SPARE
     return p
 
 
@@ -430,7 +430,7 @@ def _chonk_plan(m, c, head):
     p.per_token = cache + B * 4
     rows, d = B * top, head is not None
     floats = ((B + 1) * c.E if d else 0) + B * (10 * n + 3 * c.E + top + c.H * ((c.IT + 31) // 32) * (c.D + 2)) + rows * (2 * c.latent + c.ff)
-    ints = 3 * rows + 3 * c.n_expert + 1 + 4 * rows + B * c.IT
+    ints = 3 * rows + 4 * c.n_expert + 1 + 4 * rows + B * c.IT
     p.fixed = scratch + (floats + ints) * 4 + rows * q8((max(c.latent, c.ff) + 31) // 32 * 32) + 2 * SPARE
     if d:
         hw, hs, hx, hc = _chonk_part(head, config(head))

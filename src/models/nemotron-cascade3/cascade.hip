@@ -250,35 +250,43 @@ __global__ void gather(const int *src, const int *x, int *out) {
         out[t * 756 + i] = x[src[t] * 756 + i];
 }
 __global__ void conv(float *out, float *past, const float *in, const float *w, const float *b, int batch) {
-    // Serialize time within each channel; the projection batch is parallel.
+    // Serialize time within each channel; keep the 3-tap history in registers across the batch.
+    int i = blockIdx.x * 64 + threadIdx.x;
+    float p0 = past[3 * i + 0], p1 = past[3 * i + 1], p2 = past[3 * i + 2];
+    float w0 = w[4 * i + 0], w1 = w[4 * i + 1], w2 = w[4 * i + 2], w3 = w[4 * i + 3], bi = b[i];
     for (int row = 0; row < batch; row++, in += 10304, out += 6144) {
-        int i = blockIdx.x * 64 + threadIdx.x;
-        float v = b[i] + in[i] * w[4 * i + 3];
-        for (int j = 0; j < 3; j++) {
-            v += past[3 * i + j] * w[4 * i + j];
-            past[3 * i + j] = j == 2 ? in[i] : past[3 * i + j + 1];
-        }
+        float x = in[i];
+        float v = bi + x * w3 + p0 * w0 + p1 * w1 + p2 * w2;
+        p0 = p1;
+        p1 = p2;
+        p2 = x;
         out[i] = v / (1 + expf(-v));
     }
+    past[3 * i + 0] = p0;
+    past[3 * i + 1] = p1;
+    past[3 * i + 2] = p2;
 }
 __global__ void scan(float *out, float *st, const float *z, const float *x, const float *A, const float *D,
                      const float *bias, int batch) {
+    int i = blockIdx.x, h = i / 64, g = h / 8;
+    int k0 = 128 * i + threadIdx.x, k1 = k0 + 64;
+    int p0 = 4096 + 128 * g + threadIdx.x, p1 = p0 + 64;
+    float v0 = st[k0], v1 = st[k1];
+    float ah = A[h], dh = D[h], bh = bias[h];
     for (int row = 0; row < batch; row++, z += 10304, x += 6144, out += 4096) {
-        int i = blockIdx.x, h = i / 64, g = h / 8;
-        float dt = z[10240 + h] + bias[h];
+        float dt = z[10240 + h] + bh;
         if (dt < 20)
             dt = log1pf(expf(dt));
-        float decay = expf(dt * A[h]), s = 0;
-        for (int j = threadIdx.x; j < 128; j += 64) {
-            int k = 128 * i + j, p = 4096 + 128 * g + j;
-            float v = st[k] * decay + x[i] * dt * x[p];
-            st[k] = v;
-            s += v * x[p + 1024];
-        }
-        s = sum64(s);
+        float decay = expf(dt * ah);
+        float xi = x[i], xdt = xi * dt;
+        v0 = v0 * decay + xdt * x[p0];
+        v1 = v1 * decay + xdt * x[p1];
+        float s = sum64(v0 * x[p0 + 1024] + v1 * x[p1 + 1024]);
         if (!threadIdx.x)
-            out[i] = (s + x[i] * D[h]) * (z[i] / (1 + expf(-z[i])));
+            out[i] = (s + xi * dh) * (z[i] / (1 + expf(-z[i])));
     }
+    st[k0] = v0;
+    st[k1] = v1;
 }
 // Online softmax, no positional rotation in Nemotron-H.
 // Eight independent segments per query. Each wave carries an unnormalised
@@ -495,9 +503,9 @@ struct Cascade::Engine {
         step.alloc();
         input.alloc(chunk * 4);
         G9_CK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
-        // Wide GEMM is opt-in: its activation arithmetic differs from the
-        // decode kernels. Default packed batches preserve byte-exact replay.
-        wide = getenv("G9_CASCADE_GEMM") && atoi(getenv("G9_CASCADE_GEMM"));
+        // Wide GEMM is on by default for fast prompt reading; G9_CASCADE_GEMM=0
+        // restores the packed matvec path for byte-exact replay against decode().
+        wide = !getenv("G9_CASCADE_GEMM") || atoi(getenv("G9_CASCADE_GEMM")) != 0;
         if (wide) {
             try {
                 gemm = std::make_unique<Gemm>(stream);
@@ -522,7 +530,9 @@ Cascade::Cascade(const GGUFFile &f, int ctx) : capacity(ctx) {
         throw std::invalid_argument("invalid Cascade context");
     size_t free, total;
     G9_CK(hipMemGetInfo(&free, &total));
-    auto plan = plan_memory(mc, bytes, free, ctx, 1, KvType::F16, 0);
+    const bool wide = !getenv("G9_CASCADE_GEMM") || atoi(getenv("G9_CASCADE_GEMM")) != 0;
+    const size_t reserve = wide ? (size_t(1024) << 20) : (size_t(512) << 20);
+    auto plan = plan_memory(mc, bytes, free, ctx, 1, KvType::F16, 0, reserve);
     fprintf(stderr, "%s\n", plan.summary().c_str());
     work.alloc(plan.scratch);
     state.alloc(plan.state_per_slot);
@@ -546,7 +556,8 @@ FitPlan Cascade::fit(const GGUFFile &f, const ModelConfig &mc, bool card) {
     const auto plan = plan_memory(mc, p.weights, ~size_t(0) / 4, 1024, 1, KvType::F16, 0);
     p.per_token = plan.kv_per_token;
     p.per_slot = plan.state_per_slot;
-    p.fixed = plan.scratch + (size_t(512) << 20);   // the planner's reserve
+    const bool wide = !getenv("G9_CASCADE_GEMM") || atoi(getenv("G9_CASCADE_GEMM")) != 0;
+    p.fixed = plan.scratch + (wide ? (size_t(1024) << 20) : (size_t(512) << 20));   // GEMM workspace + planner reserve
     if (card) {
         p.free = device_free_bytes();
         p.total = device_total_bytes();
@@ -684,7 +695,10 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                     }
                 }
                 save<<<dim3(8, batch), 64, 0, stream>>>(cache, b, batch, base);
-                attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, cache, base);
+                if (batch >= 16 && e.wide)
+                    e.gemm->attn(a, cache, cache + 256, nullptr, c, batch, pos, 32, 2, 128, 0.08838834765f, 0, 512);
+                else
+                    attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, cache, base);
                 dense(l.out, z, c, batch);
                 cache += capacity * 512;
             } else {

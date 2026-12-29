@@ -141,7 +141,7 @@ int main(int argc, char ** argv) {
         if (lead) {
             std::vector<int32_t> in(tk, tk + first);
             if (add_bos) in[0] = bos;
-            const int step = nm ? NemoChonk::chunk : Cascade::chunk;
+            const int step = nm ? nm->chunk() : Cascade::chunk;
             for (; j0 < first; j0 += std::min(step, first - j0)) {
                 if (nm) nm->read(&in[j0], std::min(step, first - j0), false);
                 else cm->read(&in[j0], std::min(step, first - j0), false);
