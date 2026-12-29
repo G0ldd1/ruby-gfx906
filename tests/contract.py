@@ -194,7 +194,8 @@ try:
 except Exception as e:
     say(False, "timings-draft", str(e))
 
-# A later user turn removes the empty thinking block from the previous tool turn.
+# A later user turn removes the empty thinking block from the previous tool turn. The chat is kept up to the last cut of the
+# prompt (every 1,024 tokens, G9_TOOL_CHECKPOINT=2); up to 2.2.4 nothing of it was.
 if name in ("qwen35-4b", "qwen35-9b"):
     try:
         history = [{"role": "system", "content": "tool replay\n" + "Keep answers short.\n" * 220},
@@ -217,6 +218,6 @@ if name in ("qwen35-4b", "qwen35-9b"):
             {"role": "user", "content": "What did the command print?"}])
         total = first["prompt_n"] + first["cache_n"]
         reused = prefix_timings()["cache_n"]
-        say(total >= 256 and .95 * total <= reused <= total, "tool-prefix", f"{reused}/{total} tokens reused")
+        say(1024 <= total // 1024 * 1024 <= reused <= total, "tool-prefix", f"{reused}/{total} tokens reused")
     except Exception as e:
         say(False, "tool-prefix", str(e))
