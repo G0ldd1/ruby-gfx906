@@ -125,7 +125,7 @@ def entry(R, rb, mdir, cards, name, e):
         R.add(who, "ok", "%s model %s" % (e["type"], e["file"]))
         return
     try:
-        L = planner.Loaded(p)
+        L = planner.Loaded(p, lookup=(e.get("env") or {}).get("G9_PLE"))
         L.need_chat()
     except KitError as x:
         R.add(who, "FAIL", str(x))

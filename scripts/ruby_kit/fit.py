@@ -219,7 +219,7 @@ def _glimmer(m, c):
     else:
         c.swa = [i % 4 < 3 for i in range(c.n_layer)]
     c.n_vocab = m.tensor("token_embd.weight").ne[1]
-    c.has_mtp, c.slots_max, c.kv_q8, c.can_split = False, 1, False, False
+    c.has_mtp, c.slots_max, c.kv_q8, c.can_split = False, 8, True, False
 
 
 def _cascade(m, c):
@@ -274,16 +274,19 @@ class Plan:
         return (self.per_token_all + slots * self.per_token) / 1024
 
 
-def plan(m, c, kv="f16", slots=1, mtp=True, head=None, kv_host=False):
-    """one card's plan, as g9-server makes it. mtp: the head is loaded (built in, or head: a separate MTP GGUF's Model)."""
+def plan(m, c, kv="f16", slots=1, mtp=True, head=None, kv_host=False, ckpt=None):
+    """one card's plan, as g9-server makes it. mtp: the head is loaded (built in, or head: a separate MTP GGUF's Model).
+    ckpt: checkpoints a slot on the card (None: the server's number for one card; a split keeps them in system memory, 0)."""
     q8 = kv == "q8_0" and c.kv_q8
     if c.family == "qwen":
-        return qwen_part(m, c, kv, max(1, 4 // slots), mtp and (c.has_mtp or head is not None), head, 0, c.n_layer, True, slots, kv_host)
+        return qwen_part(m, c, kv, max(1, 4 // slots) if ckpt is None else ckpt, mtp and (c.has_mtp or head is not None), head, 0, c.n_layer, True, slots, kv_host)
     if c.family == "inkling":
         return _ink_plan(m, c, q8, max(1, 4 // slots) if slots > 1 else 4)
     if c.family == "chonk":
         return _chonk_plan(m, c, head if mtp else None)
-    return {"flint": _flint_plan, "glimmer": _glimmer_plan, "cascade": _cascade_plan}[c.family](m, c)
+    if c.family == "glimmer":
+        return _glimmer_plan(m, c, q8, slots)
+    return {"flint": _flint_plan, "cascade": _cascade_plan}[c.family](m, c)
 
 
 def qwen_part(m, c, q8, ckpt, mtp, head, lo, hi, home, slots=1, kv_host=False):
@@ -444,17 +447,41 @@ def _chonk_plan(m, c, head):
     return p
 
 
-def _glimmer_plan(m, c):
+def glimmer_lm_split(m, c):
+    """glimmer_ts_lm_on: G9_GL_TS_LM=1 cuts output.weight over both cards of the tensor split."""
+    return os.environ.get("G9_GL_TS_LM", "0") not in ("", "0") and "output.weight" in m.by_name and c.n_vocab % 2 == 0
+
+
+GLIMMER_CUT = {"attn_q.weight": 1, "attn_gate.weight": 1, "attn_k.weight": 1, "attn_v.weight": 1, "attn_output.weight": 0,
+               "ffn_gate.weight": 1, "ffn_up.weight": 1, "ffn_down.weight": 0}    # glimmer_ts_slice: the dimension halved
+
+
+def _glimmer_plan(m, c, q8=False, slots=1, rank=-1, lm_split=False):
+    """fit_glimmer_est, and fit_glimmer_ctx's wide pass for several slots. rank: a card of the tensor split, -1 one card."""
     p = Plan()
-    tied = "output.weight" not in m.by_name
-    p.weights = sum(mat_bytes(t) for t in m.tensors if t.name != "token_embd.weight" or tied)
-    E, F, HQ, HK, T, row = c.E, c.F, c.H * c.D, c.HK * c.D, 512, c.HK * c.D * 4
+    tied, two = "output.weight" not in m.by_name, rank >= 0
+    for t in m.tensors:
+        if t.name == "token_embd.weight" and (not tied or rank == 1) or t.name == "output.weight" and rank == 1 and not lm_split:
+            continue
+        side = None
+        if two:
+            side = GLIMMER_CUT.get(t.name.split(".", 2)[2]) if block(t.name) >= 0 else 1 if t.name == "output.weight" and lm_split else None
+        if side is not None:
+            t = copy(t)
+            t.ne = [n // 2 if i == side else n for i, n in enumerate(t.ne)]
+        p.weights += mat_bytes(t)
+    H, HKN, F = (x // 2 if two else x for x in (c.H, c.HK, c.F))
+    E, HQ, HK, T = c.E, H * c.D, HKN * c.D, 512
+    row = 2 * HKN * 136 if q8 else HK * 4
+    vocab = c.n_vocab // 2 if lm_split and two else 0 if rank == 1 else c.n_vocab
     ns = sum(c.swa)
     p.per_token = (c.n_layer - ns) * row
     p.per_slot = ns * (c.n_swa + T) * row + c.n_swa * row
     big = max(2 * F * E, (2 * HQ + 2 * HK) * E)
-    p.fixed = (T * (4 * E * 4 + max(E, F) // 32 * 36 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + 24 * c.n_vocab * 4 +
+    p.fixed = (T * (4 * E * 4 + max(E, F) // 32 * 36 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + 24 * vocab * 4 +
                1024 * 16 * 130 * 4 + 256 * MB + 2 * (big * 3 // 2) + SPARE + MISC)
+    if slots > 1:    # up to 64 columns a pass: 40 more rows of logits and attention partials
+        p.fixed += 40 * (vocab * 4 + H * (256 if two else 128) * (c.D + 2) * 4)
     return p
 
 
@@ -476,7 +503,9 @@ def _ts_cut(c, t):
 
 
 def tensor_plans(m, c, kv="f16", slots=1, mtp=True, head=None):
-    """both cards of G9_TSPLIT on the dense Qwen model (fit_qwen_est's ts_rank): half of what is cut, the head on the first."""
+    """both cards of G9_TSPLIT, the dense Qwen model (fit_qwen_est's ts_rank) or Glimmer: half of what is cut, the head on the first."""
+    if c.family == "glimmer":
+        return [_glimmer_plan(m, c, kv == "q8_0", slots, r, glimmer_lm_split(m, c)) for r in (0, 1)]
     if c.family != "qwen" or c.moe:
         raise Unsupported("the tensor split plan covers the dense Qwen model")
     rank = copy(c)
@@ -496,7 +525,7 @@ def tensor_plans(m, c, kv="f16", slots=1, mtp=True, head=None):
                 t = copy(t)
                 t.ne = [n // 2 if i == side else n for i, n in enumerate(t.ne)]
             half._mat.append((t.name, block(t.name), mat_bytes(t)))
-        out.append(plan(half, rank, kv, slots, mtp, head))
+        out.append(plan(half, rank, kv, slots, mtp, head, ckpt=0))
     return out
 
 
@@ -525,12 +554,31 @@ def row_plan(m, c, kv, slots, mtp, head):
         if count % 2:
             raise Unsupported("row split needs even attention and recurrent head counts")
         setattr(rank, key, count // 2)
-    p = plan(m, rank, kv, slots, mtp, head)
+    p = plan(m, rank, kv, slots, mtp, head, ckpt=0)
     for t in m.tensors:
-        il = block(t.name)
-        if t.name == "output.weight" or 0 <= il < c.n_layer and "_exps.weight" in t.name:
-            p.weights -= mat_bytes(t) // 2
+        if block(t.name) >= c.n_layer and (not mtp or head is not None):
+            continue
+        side = _rs_cut(c, t)
+        if side is not None:
+            half = copy(t)
+            half.ne = [n // 2 if i == side else n for i, n in enumerate(t.ne)]
+            p.weights -= mat_bytes(t) - mat_bytes(half)
     return p
+
+
+def _rs_cut(c, t):
+    """tsplit_cut.h's rs_cut: which side of a Qwen4 tensor the row split halves, as _ts_cut. The MTP block keeps whole experts."""
+    if t.name == "output.weight":
+        return 1
+    il = block(t.name)
+    if il < 0:
+        return None
+    n = t.name.split(".", 2)[2]
+    if n in ("attn_q.weight", "attn_k.weight", "attn_v.weight"):
+        return 1
+    if il >= c.n_layer or n in ("attn_output.weight", "ssm_out.weight"):
+        return None
+    return 1 if n in ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight") else _ts_cut(c, t) if n.startswith(("attn_", "ssm_")) else None
 
 
 # ----------------------------------------------------------------------------------------- heads, kernels, what a file is

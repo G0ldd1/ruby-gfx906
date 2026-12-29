@@ -179,15 +179,19 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv
 
         // Both ranks hold every slot. Use the loader's head counts for KV, GDN and scratch.
         // The QSA indexer keys and scores depend on idx_dim/pool, not the KV head count.
-        auto p = fit_qwen_est(f, rs_config(c), load_mtp, kv_type, ckpt_per_slot, mtp_path, 0, c.n_layer, true, nullptr, ctx_given ? n_ctx : 0);
+        // A split context's checkpoints are in system memory (CheckpointStore keeps none on a card when a region is the other's).
+        auto p = fit_qwen_est(f, rs_config(c), load_mtp, kv_type, 0, mtp_path, 0, c.n_layer, true, nullptr, ctx_given ? n_ctx : 0);
         p.weights += fit_extra;
-        // Retain conservative whole weights except for known cuts. Never deduct an unloaded head.
+        // Whole weights less the loader's cuts (rs_cut). Never deduct an unloaded head; a separate MTP file counts whole.
         for (const auto & t : f.tensors()) {
             const int il = t.name.rfind("blk.", 0) == 0 ? std::stoi(t.name.substr(4)) : -1;
             if (il >= c.n_layer && (!load_mtp || !mtp_path.empty())) continue;
-            if (t.name == "output.weight" || (!c.moe && il >= 0 && t.n_dims == 2 && t.name.find(".ffn_") != std::string::npos) ||
-                (il >= 0 && il < c.n_layer && t.name.find("_exps.weight") != std::string::npos))
-                p.weights -= mat_bytes(t) / 2;
+            if (t.name == "token_embd.weight") continue;   // counted whole when it is the lm head too
+            if (const TensorSlice s = rs_cut(c, t); s.dim >= 0) {
+                TensorInfo half = t;
+                half.ne[s.dim] /= 2;
+                p.weights -= mat_bytes(t) - mat_bytes(half);
+            }
         }
         int prev = -1;
         G9_CK(hipGetDevice(&prev));
@@ -215,7 +219,7 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv
             FitPlan r[2];
             G9_CK(hipGetDevice(&prev));
             for (int k = 0; k < 2; ++k) {
-                r[k] = fit_qwen_est(f, c, load_mtp, kv_type, ckpt_per_slot, mtp_path, 0, c.n_layer, true, nullptr, n_ctx, k);
+                r[k] = fit_qwen_est(f, c, load_mtp, kv_type, 0, mtp_path, 0, c.n_layer, true, nullptr, n_ctx, k);   // checkpoints: system memory
                 r[k].weights += fit_extra;
                 G9_CK(hipSetDevice(k ? b : a));
                 r[k].free = device_free_bytes(); r[k].total = device_total_bytes();

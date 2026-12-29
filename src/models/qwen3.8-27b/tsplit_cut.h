@@ -58,4 +58,18 @@ inline TensorSlice ts_slice(const QwenConfig & c, const TensorInfo & t) {
     return {};
 }
 
+// the row split's cut (G9_RSPLIT) of tensor t: the heads' input rows, the trunk's routed experts' and the lm head's output rows.
+// The loader (rs_slice, tsplit.inc) adds only the runs of the lm head and the MTP block's experts (G9_RS_MTP_MOE)
+inline TensorSlice rs_cut(const QwenConfig & c, const TensorInfo & t) {
+    auto has = [&](const char * n) { return t.name.find(n) != std::string::npos; };
+    if (t.name == "output.weight" || t.name == "token_embd.weight") return {1, t.ne[1]};
+    if (t.name.rfind("blk.", 0) != 0) return {};
+    if (has(".attn_q.weight") || has(".attn_k.weight") || has(".attn_v.weight")) return ts_slice(c, t);   // the MTP block's too
+    if (!c.moe && (has(".ffn_gate.weight") || has(".ffn_up.weight") || has(".ffn_down.weight"))) return {1, t.ne[1]};   // Qwen3.8-27B, its MTP block's too
+    if (std::stoi(t.name.substr(4)) >= c.n_layer || has(".attn_output.weight") || has(".ssm_out.weight")) return {};   // these two read whole rows of heads
+    if (has(".ffn_gate_exps.weight") || has(".ffn_up_exps.weight") || has(".ffn_down_exps.weight")) return {1, t.ne[1]};
+    if (has(".attn_") || has(".ssm_")) return ts_slice(c, t);
+    return {};
+}
+
 } // namespace g9

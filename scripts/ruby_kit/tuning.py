@@ -150,7 +150,7 @@ def run(a, rb):
         e = rb.load_registry(rpath)["models"].get(a.what)
         if not e or e.get("type", "chat") != "chat":
             raise KitError("no recorded chat model %r in %s" % (a.what, rpath))
-        L = planner.Loaded(rb.model_path(mdir, e["file"])).need_chat()
+        L = planner.Loaded(rb.model_path(mdir, e["file"]), lookup=(e.get("env") or {}).get("G9_PLE")).need_chat()
         saved_env = e.get("env") or {}
         if e.get("kv") == "tq4":
             validate_tq4(L)

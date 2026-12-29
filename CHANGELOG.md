@@ -40,6 +40,22 @@ Both by urani-dev, for Qwen4. The replies stay the same.
 - `G9_RS_FFN6=1`: a row split's expert kernel that needs fewer registers ([#122](https://github.com/G0ldd1/ruby-gfx906/pull/122)).
 - `G9_WARM=10000`, or `2500` without MTP: a layer split keeps both cards' memory busy while they wait. It adds power and heat ([#123](https://github.com/G0ldd1/ruby-gfx906/pull/123)).
 
+### Muse Glimmer on two cards, off by default
+
+Both by brabsmit, for `G9_TSPLIT`. The replies stay the same. [Settings](docs/muse-glimmer.md)
+
+- `G9_GL_TS_LM=1` splits the output head over both cards, for less memory on the first and faster replies ([#128](https://github.com/G0ldd1/ruby-gfx906/pull/128)).
+- `G9_DFL_TS=1` with it splits the DFlash-2 drafter too ([#129](https://github.com/G0ldd1/ruby-gfx906/pull/129)).
+
+### Memory planner
+
+Found by brabsmit on 16 GB cards.
+
+- `ruby configure --layout row` and `--layout tensor`, and the server's own check, counted chat checkpoints on the cards. On a split they are in system memory.
+- A row split's estimate counts every matrix that is halved. It was up to about 1 GiB too high a card.
+- `ruby configure` plans Muse Glimmer with a q8_0 cache, several chats, images and a tensor split.
+- A Qwen4 n-gram table kept in another folder (`G9_PLE`) no longer makes the planner refuse the model.
+
 ### Building
 
 - A repeated `docker build` reuses compiled code through ccache. By akashskypatel ([#127](https://github.com/G0ldd1/ruby-gfx906/pull/127)).

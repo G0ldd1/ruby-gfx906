@@ -433,16 +433,10 @@ private:
 // the row split's cut (G9_RSPLIT): the heads' input rows, the trunk's routed experts' and the lm head's output rows
 static bool rs_mtp_cut(const QwenConfig & c, const TensorInfo & t);   // rs_mtp.inc
 static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
-    TensorSlice s;
-    auto has = [&](const char * n) { return t.name.find(n) != std::string::npos; };
+    TensorSlice s = rs_cut(c, t);   // tsplit_cut.h (the fit check uses it too)
     if (t.name == "output.weight" || t.name == "token_embd.weight") s = {1, 2 * Qwen35::RS_RUN};
-    else if (t.name.rfind("blk.", 0) != 0) return {};
-    else if (has(".attn_q.weight") || has(".attn_k.weight") || has(".attn_v.weight")) s = ts_slice(c, t);   // the MTP block's too
-    else if (!c.moe && (has(".ffn_gate.weight") || has(".ffn_up.weight") || has(".ffn_down.weight"))) s = {1, t.ne[1]};   // Qwen3.8-27B, its MTP block's too
-    else if (rs_mtp_cut(c, t)) s = {1, t.ne[1]};   // rs_mtp.inc (G9_RS_MTP): the MTP block's routed experts, cut as the trunk's
-    else if (std::stoi(t.name.substr(4)) >= c.n_layer || has(".attn_output.weight") || has(".ssm_out.weight")) return {};   // these two read whole rows of heads
-    else if (has(".ffn_gate_exps.weight") || has(".ffn_up_exps.weight") || has(".ffn_down_exps.weight")) s = {1, t.ne[1]};
-    else if (has(".attn_") || has(".ssm_")) s = ts_slice(c, t);
+    else if (s.dim < 0 && rs_mtp_cut(c, t)) s = {1, t.ne[1]};   // rs_mtp.inc (G9_RS_MTP): the MTP block's routed experts, cut as the trunk's
+    if (s.dim < 0) return {};
     s.same = true;
     s.full = !c.moe;
     return s;
