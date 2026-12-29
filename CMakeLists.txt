@@ -102,7 +102,7 @@ set_source_files_properties(src/kernels/mv_r22.hip PROPERTIES COMPILE_OPTIONS -f
 set_source_files_properties(src/kernels/mv_qgrid.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 set_source_files_properties(src/kernels/mv_tail4.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 set_source_files_properties(src/kernels/mv_kq.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
-set_source_files_properties(src/kernels/mv_share.hip PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-Wno-c++20-extensions")\r
+set_source_files_properties(src/kernels/mv_share.hip PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-Wno-c++20-extensions")
 set_source_files_properties(src/kernels/fold_kv.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 find_package(hip REQUIRED)
 find_package(rocblas REQUIRED)   # prefill GEMM (gemm.hip)
