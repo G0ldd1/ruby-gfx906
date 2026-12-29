@@ -181,8 +181,26 @@ k_gl_w4(GlW4A A, const uint32_t * __restrict__ ylg) {
     if (wv < nsb) {
         constexpr int64_t SBR = 8 * NT * Sub::REC;   // dwords of a superblock's records
         const GL_CAS uint32_t * q = (const GL_CAS uint32_t *) ylg + (int64_t) wv * SBR;
-        YV n = *(const GL_CAS YV *) q;
-        gl_u32x2 nd = *(const GL_CAS gl_u32x2 *) (q + Sub::YW);
+        // GR records a load and a wait: a scalar load waited for is a wait for all of them, so one record at a time leaves only
+        // that record's 12 instructions to hide the round trip to L2 (the records do not fit the scalar cache)
+        constexpr int GR = !D4 || NT < 4 ? 1 : 2;
+        static_assert(NT % GR == 0, "k_gl_w4: records a load must divide the columns");
+        YV n[GR];
+        gl_u32x2 nd[GR];
+        const auto load = [&](const GL_CAS uint32_t * at) {
+            if constexpr (GR == 2 && D4) {   // two records are 20 dwords in a row: two loads instead of four
+                const gl_u32x16 v = *(const GL_CAS gl_u32x16 *) at;
+                const gl_u32x4 z = *(const GL_CAS gl_u32x4 *) (at + 16);
+                const gl_u32x16 zz = __builtin_shufflevector(z, z, 0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+                n[0] = __builtin_shufflevector(v, v, 0, 1, 2, 3, 4, 5, 6, 7);
+                nd[0] = __builtin_shufflevector(v, v, 8, 9);
+                n[1] = __builtin_shufflevector(v, zz, 10, 11, 12, 13, 14, 15, 16, 17);
+                nd[1] = __builtin_shufflevector(z, z, 2, 3);
+            } else
+#pragma unroll
+            for (int g = 0; g < GR; ++g) { n[g] = *(const GL_CAS YV *) (at + g * Sub::REC); nd[g] = *(const GL_CAS gl_u32x2 *) (at + g * Sub::REC + Sub::YW); }
+        };
+        load(q);
         gl_u32x4 wn[9];
         gl_w4_load(wn, lp + wv * sbs, qst);
 #pragma clang loop unroll(disable)
@@ -220,18 +238,21 @@ k_gl_w4(GlW4A A, const uint32_t * __restrict__ ylg) {
                         }
                     }
 #pragma unroll
-                    for (int t = 0; t < NT; ++t) {
-                        gl_sync_s(q, n[Sub::YW - 1]); gl_sync_s(q, nd[1]);
-                        const YV y = n;
-                        const gl_u32x2 yd = nd;
-                        // the next record: this superblock's next, or (after the last) the next superblock of this wave's
+                    for (int t = 0; t < NT; t += GR) {
+                        YV y[GR];
+                        gl_u32x2 yd[GR];
+#pragma unroll
+                        for (int g = 0; g < GR; ++g) { gl_sync_s(q, n[g][Sub::YW - 1]); gl_sync_s(q, nd[g][1]); y[g] = n[g]; yd[g] = nd[g]; }
+                        // the next records: this superblock's next, or (after the last) the next superblock of this wave's
                         // (past the end: the scratch has GW_SMAX superblocks of room)
-                        const int64_t nx = sb == 7 && t == NT - 1 ? S * SBR : (int64_t) (sb * NT + t + 1) * Sub::REC;
-                        n = *(const GL_CAS YV *) (q + nx);
-                        nd = *(const GL_CAS gl_u32x2 *) (q + nx + Sub::YW);
-                        const float f = wq.dot(y);
-                        acc[t] = fmaf(__uint_as_float(yd[0]) * dsc, f, acc[t]);
-                        acc[t] = fmaf(__uint_as_float(yd[1]), dm, acc[t]);
+                        const int64_t nx = sb == 7 && t + GR == NT ? S * SBR : (int64_t) (sb * NT + t + GR) * Sub::REC;
+                        load(q + nx);
+#pragma unroll
+                        for (int g = 0; g < GR; ++g) {
+                            const float f = wq.dot(y[g]);
+                            acc[t + g] = fmaf(__uint_as_float(yd[g][0]) * dsc, f, acc[t + g]);
+                            acc[t + g] = fmaf(__uint_as_float(yd[g][1]), dm, acc[t + g]);
+                        }
                     }
                     if constexpr (!TOP_PREF) __builtin_amdgcn_sched_barrier(0);
                 }
