@@ -42,7 +42,7 @@ Both by urani-dev, for Qwen4. The replies stay the same.
 
 ### Building
 
-- A repeated `docker build` reuses compiled C and C++ code through ccache. By akashskypatel ([#127](https://github.com/G0ldd1/ruby-gfx906/pull/127)).
+- A repeated `docker build` reuses compiled code through ccache. By akashskypatel ([#127](https://github.com/G0ldd1/ruby-gfx906/pull/127)).
 
 ### Release checks
 
