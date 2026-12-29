@@ -51,8 +51,8 @@ one-token decode, 0 of 2,113 columns differ. Log: [kld-mi50.txt](kld-mi50.txt).
 
 ## Two MI50 cards (Q8_0, Q4_K_M, Q4_K_XL)
 
-Measured in one session on two MI50 32 GB cards (ROCm 7.11), 2026-12-29, stock Ruby 2.2.4 (`26383db`) against this
-branch (same source as the branch's PR build). Fixed 4007-token prompt (4033 tokens), temperature 1.0, `max_tokens 128`,
+Measured by [@iskyun](https://github.com/iskyun) in one session on two MI50 32 GB cards (ROCm 7.11), 2026-12-29: stock Ruby 2.2.4 (`26383db`)
+against the changes of [#125](https://github.com/G0ldd1/ruby-gfx906/pull/125) ("this branch" below). Fixed 4007-token prompt (4033 tokens), temperature 1.0, `max_tokens 128`,
 1 warm-up + 3 runs; prefill / decode in tok/s from the same runs. Log: [dual-mi50.txt](dual-mi50.txt).
 
 Files: `Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf` (Q8_0), `Huihui-Qwen3.8-27B-abliterated-UD-DW-Q4_K_M.gguf` (Q4_K_M),

@@ -17,6 +17,21 @@ Not released yet.
 - A JSON schema that can't be enforced is no longer dropped in silence. The reply says so in the `X-Ruby-Warning` header, and chat completions list it in `warnings`. [API](docs/api.md#structured-output)
 - Qwen4 says at the start when there is too little free RAM for its n-gram table, and names the setting that helps.
 
+### Qwen3.8 27B on a tensor split
+
+By iskyun ([#125](https://github.com/G0ldd1/ruby-gfx906/pull/125)). The settings are off by default. [Settings and speeds](models/qwen3.8-27b/README.md#two-mi50-cards-q8_0-q4_k_m-q4_k_xl)
+
+- `G9_DRAFT_SHORTLIST=1` works on a tensor split, for faster replies with MTP.
+- `G9_TS_EXCH=bf16` moves less data between the cards, for faster prompts. It can change the wording of a reply. `G9_TS_KB` sets how much is moved at a time.
+- `G9_ATTN_PF_MAX=0` reads prompts over 4,096 tokens with the faster attention of `G9_ATTN_PF_Q8`. It needs about 4 KiB of memory a token.
+- Two chats at once take turns, on by default. The second used to wait for the first.
+- Experimental, for layer splits: `G9_PF_PIPE` and `G9_SPLIT_P2P`. Neither was faster when measured.
+
+### Several models
+
+- `RUBY_BACKEND_KEY=1` makes the prompt cache by session, stored Responses and compaction work behind `ruby serve`. By iskyun ([#125](https://github.com/G0ldd1/ruby-gfx906/pull/125)). [Router](docs/router.md)
+- `ruby add --args` records extra `g9-server` arguments for a model.
+
 ### Two cards, off by default
 
 Both by urani-dev, for Qwen4. The replies stay the same.
