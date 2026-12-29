@@ -162,6 +162,9 @@ public:
     bool init(int n_head, int n_head_kv, int head_dim, int max_ctx);
     void reset();
 
+    // Pack and merge any newly aged-out cold chunks (called incrementally during prefill and before decode).
+    void ingest(const __half * d_K, const __half * d_V, int n_kv, hipStream_t stream);
+
     // Run Fold-KV decode for a single token (n_kv keys in K/V). Returns false if n_kv is still within
     // the hot-window threshold (caller falls back to dense FP16 FlashDecode); returns true when handled.
     bool decode_attn(

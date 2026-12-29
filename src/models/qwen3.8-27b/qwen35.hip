@@ -4182,6 +4182,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
             c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kv_type_, img_pos_);
     }
     if (mtp_fill_) return;
+    if (kv_fold_ && nt > 1 && !gpos_dev_ && il < (int) fold_kv_.size() && fold_kv_[il]) fold_kv_[il]->ingest(kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), pbase + nt, st_);
     auto chf = [](int n) { return 32 * (((n + 31) / 32 + attn_nch() - 1) / attn_nch()); };   // decode()'s chunk size for n keys
     const bool a2 = attn2_on() && c.n_head / c.n_head_kv == 6;   // k_attn_split2 (decode, multi-query, prefill groups)
     const uint8_t * Kp = (const uint8_t *) kv_k_[il].p, * Vp = (const uint8_t *) kv_v_[il].p;

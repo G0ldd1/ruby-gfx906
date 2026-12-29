@@ -1614,16 +1614,19 @@ __global__ void __launch_bounds__(64) k_fold_pack_batch(
     }
 }
 
-__global__ void __launch_bounds__(64) k_fold_merge_tree_batch(
+__global__ void __launch_bounds__(64) k_fold_merge_tree_level_batch(
     FoldTreeDeviceView tree,
     FoldHeadStrides    hs,
     int d,
-    int l_nid,
-    int r_nid,
-    int dst_nid
+    const int3 * __restrict__ jobs,
+    int n_jobs
 ) {
+    const int job_idx = blockIdx.x;
+    if (job_idx >= n_jobs) return;
     const int kvh  = blockIdx.y;
     const int lane = threadIdx.x;
+    const int3 job = jobs[job_idx];
+    const int l_nid = job.x, r_nid = job.y, dst_nid = job.z;
     if (kvh > 0) {
         tree.k_min       += (size_t) kvh * hs.tree_vec;
         tree.k_max       += (size_t) kvh * hs.tree_vec;
@@ -1649,6 +1652,72 @@ __global__ void __launch_bounds__(64) k_fold_merge_tree_batch(
         tree.chunk_start[dst_nid] = tree.chunk_start[l_nid];
         tree.left[dst_nid]        = l_nid;
         tree.right[dst_nid]       = r_nid;
+    }
+}
+
+struct FoldSpineIds {
+    int ids[24];
+    int count;
+};
+
+__global__ void __launch_bounds__(64) k_fold_build_spine_batch(
+    FoldTreeDeviceView tree,
+    FoldHeadStrides    hs,
+    int d,
+    FoldSpineIds       sp,
+    int spine_base
+) {
+    if (sp.count <= 1) return;
+    const int kvh  = blockIdx.y;
+    const int lane = threadIdx.x;
+    if (kvh > 0) {
+        tree.k_min       += (size_t) kvh * hs.tree_vec;
+        tree.k_max       += (size_t) kvh * hs.tree_vec;
+        tree.sum_k       += (size_t) kvh * hs.tree_vec;
+        tree.sum_v       += (size_t) kvh * hs.tree_vec;
+        tree.count       += (size_t) kvh * hs.tree_i32;
+        tree.tok_start   += (size_t) kvh * hs.tree_i32;
+        tree.chunk_start += (size_t) kvh * hs.tree_i32;
+        tree.left        += (size_t) kvh * hs.tree_i32;
+        tree.right       += (size_t) kvh * hs.tree_i32;
+    }
+    for (int c = lane; c < d; c += 64) {
+        const int r0 = sp.ids[sp.count - 1];
+        __half cur_min = tree.k_min[(size_t) r0 * d + c];
+        __half cur_max = tree.k_max[(size_t) r0 * d + c];
+        double cur_sk  = tree.sum_k[(size_t) r0 * d + c];
+        double cur_sv  = tree.sum_v[(size_t) r0 * d + c];
+        int sp_nid = spine_base;
+        for (int fi = sp.count - 2; fi >= 0; --fi) {
+            const int l_id = sp.ids[fi];
+            const __half lmin = tree.k_min[(size_t) l_id * d + c];
+            const __half lmax = tree.k_max[(size_t) l_id * d + c];
+            cur_min = (__half2float(lmin) < __half2float(cur_min)) ? lmin : cur_min;
+            cur_max = (__half2float(lmax) > __half2float(cur_max)) ? lmax : cur_max;
+            cur_sk += tree.sum_k[(size_t) l_id * d + c];
+            cur_sv += tree.sum_v[(size_t) l_id * d + c];
+            const int dst_nid = sp_nid++;
+            tree.k_min[(size_t) dst_nid * d + c] = cur_min;
+            tree.k_max[(size_t) dst_nid * d + c] = cur_max;
+            tree.sum_k[(size_t) dst_nid * d + c] = cur_sk;
+            tree.sum_v[(size_t) dst_nid * d + c] = cur_sv;
+        }
+    }
+    if (lane == 0) {
+        int r_id = sp.ids[sp.count - 1];
+        int cur_cnt = tree.count[r_id];
+        int sp_nid = spine_base;
+        for (int fi = sp.count - 2; fi >= 0; --fi) {
+            const int l_id = sp.ids[fi];
+            const int dst_nid = sp_nid++;
+            cur_cnt += tree.count[l_id];
+            tree.count[dst_nid]       = cur_cnt;
+            tree.tok_start[dst_nid]   = tree.tok_start[l_id];
+            tree.chunk_start[dst_nid] = tree.chunk_start[l_id];
+            tree.left[dst_nid]        = l_id;
+            tree.right[dst_nid]       = r_id;
+            r_id = dst_nid;
+        }
     }
 }
 
@@ -1729,8 +1798,12 @@ struct FoldKvCache::Impl {
     int spine_base = 0;
     int packed_chunks = 0;
     int next_internal_nid = 0;
+    int merge_cursor = 0;
     int root_id   = -1;
+    bool spine_dirty = false;
     std::vector<std::pair<int, int>> forest;
+    std::vector<int3> h_merge_jobs;
+    int3 * d_merge_jobs = nullptr;
     bool ready    = false;
 
     // Contiguous [n_head_kv, ...] slabs for single-launch batched execution
@@ -1757,7 +1830,9 @@ struct FoldKvCache::Impl {
         ff(d_x_g); ff(d_zscale); ff(d_zf32); ff(d_mut); ff(d_wo); ff(d_zi8);
         ff(route.selected_chunks); ff(route.bin_node_ids); ff(route.counts);
         ff(cert.log_z_hat); ff(cert.log_z_plus); ff(cert.kl_upper_L); ff(cert.fp_l2_bound);
-        packed_chunks = 0; next_internal_nid = 0; root_id = -1; forest.clear();
+        ff(d_merge_jobs);
+        h_merge_jobs.clear();
+        packed_chunks = 0; next_internal_nid = 0; merge_cursor = 0; root_id = -1; spine_dirty = false; forest.clear();
         ready = false;
     }
 
@@ -1790,7 +1865,8 @@ bool FoldKvCache::init(int n_head, int n_head_kv, int head_dim, int max_ctx) {
     cfg.k_g             = 2;
     cfg.sketch_rank     = std::max(4, std::min(FOLD_MAX_SKETCH_R, (head_dim / 8) & ~3));
     cfg.eta             = 1;
-    cfg.radar_mode      = FOLD_RADAR_INT8_SKETCH;
+    cfg.radar_mode      = FOLD_RADAR_HYBRID;
+    cfg.hybrid_sketch_w = 0.5f;
     cfg.max_chunks      = std::max(16, (max_ctx + FOLD_CHUNK_SIZE - 1) / FOLD_CHUNK_SIZE + 2);
     cfg.post_rope_keys  = true;
 
@@ -1858,10 +1934,12 @@ bool FoldKvCache::init(int n_head, int n_head_kv, int head_dim, int max_ctx) {
         !ok(hipMalloc(&impl_->cert.log_z_hat,        Hkv * hs.cert_g     * sizeof(double))) ||
         !ok(hipMalloc(&impl_->cert.log_z_plus,       Hkv * hs.cert_g     * sizeof(double))) ||
         !ok(hipMalloc(&impl_->cert.kl_upper_L,       Hkv * hs.cert_g     * sizeof(double))) ||
-        !ok(hipMalloc(&impl_->cert.fp_l2_bound,      Hkv * hs.cert_g     * sizeof(double)))) {
+        !ok(hipMalloc(&impl_->cert.fp_l2_bound,      Hkv * hs.cert_g     * sizeof(double))) ||
+        !ok(hipMalloc(&impl_->d_merge_jobs,          (size_t) cfg.max_chunks * sizeof(int3)))) {
         impl_->free_all();
         return false;
     }
+    impl_->h_merge_jobs.resize((size_t) cfg.max_chunks);
 
     std::vector<float> h_zeros(G, 0.0f), h_ones(G, 1.0f);
     if (!ok(hipMemcpy(impl_->d_mut, h_zeros.data(), (size_t) G * sizeof(float), hipMemcpyHostToDevice)) ||
@@ -1878,8 +1956,75 @@ void FoldKvCache::reset() {
     if (!impl_->ready) return;
     impl_->packed_chunks = 0;
     impl_->next_internal_nid = impl_->cfg.max_chunks;
+    impl_->merge_cursor = 0;
     impl_->root_id = -1;
+    impl_->spine_dirty = false;
     impl_->forest.clear();
+}
+
+void FoldKvCache::ingest(const __half * d_K, const __half * d_V, int n_kv, hipStream_t stream) {
+    if (!impl_->ready) return;
+    const FoldKvConfig & cfg = impl_->cfg;
+    const int d   = impl_->head_dim;
+    const int Hkv = impl_->n_head_kv;
+    const int s   = std::min(cfg.S, n_kv);
+    const int M   = std::max(0, ((n_kv - s + cfg.C - 1) / cfg.C) - cfg.W);
+    const int target_chunks = std::min(M, cfg.max_chunks);
+    if (target_chunks < impl_->packed_chunks) {
+        reset();
+    }
+    if (impl_->packed_chunks >= target_chunks) return;
+
+    const int start_ci = impl_->packed_chunks;
+    const int num_new  = target_chunks - start_ci;
+    hipLaunchKernelGGL(
+        k_fold_pack_batch, dim3(num_new, Hkv), dim3(64), 0, stream,
+        d_K, d_V, Hkv, d, cfg.sketch_rank, s, start_ci,
+        impl_->cold, impl_->tree, impl_->radar, impl_->hs
+    );
+
+    // Group all dyadic tree merges by level so every merge at level L executes in 1 launch (O(log M) total).
+    std::vector<std::vector<int3>> merges_by_lvl;
+    int total_merges = 0;
+    for (int ci = start_ci; ci < target_chunks; ++ci) {
+        int lvl = 0, cur = ci;
+        while (!impl_->forest.empty() && impl_->forest.back().first == lvl) {
+            const int l_nid = impl_->forest.back().second;
+            impl_->forest.pop_back();
+            const int dst_nid = impl_->next_internal_nid++;
+            if (lvl >= (int) merges_by_lvl.size()) merges_by_lvl.resize(lvl + 1);
+            merges_by_lvl[lvl].push_back(make_int3(l_nid, cur, dst_nid));
+            ++total_merges;
+            cur = dst_nid;
+            ++lvl;
+        }
+        impl_->forest.push_back({lvl, cur});
+    }
+    if (total_merges > 0) {
+        const int base_off = impl_->merge_cursor;
+        int cur_off = base_off;
+        std::vector<std::pair<int, int>> lvl_slices;
+        lvl_slices.reserve(merges_by_lvl.size());
+        for (const auto & v : merges_by_lvl) {
+            if (v.empty()) continue;
+            lvl_slices.push_back({cur_off, (int) v.size()});
+            for (const int3 & job : v) impl_->h_merge_jobs[cur_off++] = job;
+        }
+        impl_->merge_cursor = cur_off;
+        (void) hipMemcpyAsync(
+            impl_->d_merge_jobs + base_off, impl_->h_merge_jobs.data() + base_off,
+            (size_t) total_merges * sizeof(int3),
+            hipMemcpyHostToDevice, stream
+        );
+        for (const auto & sl : lvl_slices) {
+            hipLaunchKernelGGL(
+                k_fold_merge_tree_level_batch, dim3(sl.second, Hkv), dim3(64), 0, stream,
+                impl_->tree, impl_->hs, d, impl_->d_merge_jobs + sl.first, sl.second
+            );
+        }
+    }
+    impl_->packed_chunks = target_chunks;
+    impl_->spine_dirty   = true;
 }
 
 bool FoldKvCache::decode_attn(
@@ -1908,48 +2053,26 @@ bool FoldKvCache::decode_attn(
     static bool s_logged_active = false;
     if (!s_logged_active) {
         s_logged_active = true;
-        fprintf(stderr, "fold_kv: active decode (n_kv=%d, cold_chunks=%d, n_hot=%d, d=%d, G=%d, n_kv_heads=%d, J=%d, P=%d)\n",
-                n_kv, M, n_hot, d, G, Hkv, cfg.J, cfg.P);
+        fprintf(stderr, "fold_kv: active decode (n_kv=%d, cold_chunks=%d, n_hot=%d, d=%d, G=%d, n_kv_heads=%d, J=%d, P=%d, radar=%d)\n",
+                n_kv, M, n_hot, d, G, Hkv, cfg.J, cfg.P, cfg.radar_mode);
     }
 
-    // 1. Batched pack of all newly aged-out chunks across all n_head_kv heads in 1 launch
-    const int target_chunks = std::min(M, cfg.max_chunks);
-    if (impl_->packed_chunks < target_chunks) {
-        const int start_ci = impl_->packed_chunks;
-        const int num_new  = target_chunks - start_ci;
-        hipLaunchKernelGGL(
-            k_fold_pack_batch, dim3(num_new, Hkv), dim3(64), 0, stream,
-            d_K, d_V, Hkv, d, cfg.sketch_rank, s, start_ci,
-            impl_->cold, impl_->tree, impl_->radar, impl_->hs
-        );
-        for (int ci = start_ci; ci < target_chunks; ++ci) {
-            int lvl = 0, cur = ci;
-            while (!impl_->forest.empty() && impl_->forest.back().first == lvl) {
-                const int l_nid = impl_->forest.back().second;
-                impl_->forest.pop_back();
-                const int dst_nid = impl_->next_internal_nid++;
-                hipLaunchKernelGGL(
-                    k_fold_merge_tree_batch, dim3(1, Hkv), dim3(64), 0, stream,
-                    impl_->tree, impl_->hs, d, l_nid, cur, dst_nid
-                );
-                cur = dst_nid;
-                ++lvl;
-            }
-            impl_->forest.push_back({lvl, cur});
-        }
-        // Rebuild ephemeral spine once for the entire batch (<= 16 nodes, all heads in parallel)
-        int r_id = impl_->forest.back().second;
-        int sp_nid = impl_->spine_base;
-        for (int fi = (int) impl_->forest.size() - 2; fi >= 0; --fi) {
-            const int dst_nid = sp_nid++;
+    // 1. Pack & level-batch merge any newly aged-out chunks (already done during prefill for prompt tokens)
+    ingest(d_K, d_V, n_kv, stream);
+    if (impl_->spine_dirty) {
+        if (impl_->forest.size() == 1) {
+            impl_->root_id = impl_->forest[0].second;
+        } else {
+            FoldSpineIds sp{};
+            sp.count = std::min((int) impl_->forest.size(), 24);
+            for (int fi = 0; fi < sp.count; ++fi) sp.ids[fi] = impl_->forest[fi].second;
             hipLaunchKernelGGL(
-                k_fold_merge_tree_batch, dim3(1, Hkv), dim3(64), 0, stream,
-                impl_->tree, impl_->hs, d, impl_->forest[fi].second, r_id, dst_nid
+                k_fold_build_spine_batch, dim3(1, Hkv), dim3(64), 0, stream,
+                impl_->tree, impl_->hs, d, sp, impl_->spine_base
             );
-            r_id = dst_nid;
+            impl_->root_id = impl_->spine_base + sp.count - 2;
         }
-        impl_->root_id = r_id;
-        impl_->packed_chunks = target_chunks;
+        impl_->spine_dirty = false;
     }
 
     // 2. Gather hot sinks + tail for all n_head_kv heads in 1 launch
