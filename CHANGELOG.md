@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased (`fix/nemo-prompt-read-speed`)
+
+### Cascade-3 & NemoChonk Prefill and Decode Optimizations
+
+- **Chunked prefill (1024 tokens):** Increased chunked prompt prefill size to 1024 tokens for both Cascade-3 and NemoChonk (`91f0742`).
+- **MMQ expert matmul & small-batch gating:** Enabled `IQ4_NL` and `IQ2_XXS` expert paths in `mv_mmq_items` (`5c9c2ad`), resolved a shared-memory write race in `group_mmq` (`64feb0a`), and gated `group_mmq` on `batch >= 16` to preserve exact KLD parity (`1b94490`).
+- **Device-side MoE grouping & zero-sync launches:** Removed per-layer host readbacks and `hipStreamSynchronize` barriers in MoE grouping, adopting wave-scan prefix-sum item construction patterned after `qwen35.hip`'s `k_moe_group_s7` (`5c9c2ad`).
+- **Parallel causal conv1d:** Parallelized 4-tap causal conv1d over tokens in Cascade-3 and NemoChonk (`5c9c2ad`).
+- **Hardware queue overlap:** Enabled `Gemm(stream, /*own_queue=*/true)` overlap (`5c9c2ad`).
+- **NemoChonk long-context sparse attention:** Replaced per-key `index_scores` launches with `Gemm::index_scores` (rocBLAS FP16 GEMM + reduction), added wave-64 parallel `select_keys` compaction, and added 4-head MQA LDS-shared `attention_tiles_mqa<4>` (`1b94490`).
+- **Non-temporal state I/O & fusions:** Added `__builtin_nontemporal_load` / `__builtin_nontemporal_store` on SSM/GDP state, fused wave-64 `gdp_norm_scale`, and quantized once per MoE gather (`ba094fa`).
+
+### References & Attribution
+
+- External optimization notes and backlog references (`reference-materials/index.html`, `docs/GFX906.md`, `lxe` GDN/projection notes, ROCm queue/memory notes) were used as technical references only; no external source code was copied verbatim.
+- Internal `ruby-gfx906` reference: `src/models/qwen3.8-27b/qwen35.hip` (`k_moe_group_s7`).
+- Repository license: MIT License (`LICENSE`, Copyright (c) 2026 G0ldd1). No third-party license conflicts were introduced.
+
 ## 2.2.4
 
 [Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.4) · [All the docs](docs/README.md)
