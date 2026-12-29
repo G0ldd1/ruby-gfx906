@@ -207,7 +207,7 @@ public:
 
     // ---- DFlash2 feature taps (phase 2)
     void set_tap_layers(std::vector<int> layers);           // <= MAX_TAPS layer indices (input of each), in drafter order
-    void set_tap_enabled(bool on) { tap_on_ = on; }         // false: skip tap copies & on_tap (e.g. prefill chunks past drafter window)
+    void set_tap_enabled(bool on);                          // false: skip tap copies & on_tap (e.g. prefill chunks past drafter window)
     void set_tap_both(bool on);                             // tensor split: capture taps on rank 1 as well (for tensor-split DFlash-2)
     void set_on_tap_rank(std::function<void(int rank, const float * rows, int n, int pos0)> fn);
     const std::vector<int> & tap_layers() const { return taps_; }

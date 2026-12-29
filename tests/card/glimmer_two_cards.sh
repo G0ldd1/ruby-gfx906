@@ -3,6 +3,7 @@
 # of the plain tensor split, byte for byte.
 #   tests/card/glimmer_two_cards.sh OUT [MODEL DRAFTER]     3 min: replies    WHAT=state: saved and restored chats too, 20 min more
 # "lm draft" is the regression of a crash: the split head, the drafter on one card, on a pair where one card has a 16 GB BAR.
+# "both long" is the regression of a hang: the split drafter and a prompt of more than 2,048 tokens.
 set -u
 cd "$(dirname "$0")/../.."
 O=$1; mkdir -p "$O"
@@ -18,7 +19,7 @@ envs() {
 say() { echo "$*"; [ "${1:-}" != FAIL ] || bad=1; }
 run() {   # LABEL ARGS...
     local l=$1; shift
-    bash scripts/run.sh "$@" > "$O/$l.out" 2> "$O/$l.log" || say FAIL "$l: exit $?: $(tail -2 "$O/$l.log" | cut -c1-300)"
+    bash scripts/run.sh timeout -k 10 "${LIMIT:-600}" "$@" > "$O/$l.out" 2> "$O/$l.log" || say FAIL "$l: exit $?: $(tail -2 "$O/$l.log" | cut -c1-300)"
 }
 same() { if [ -s "$O/$1.out" ] && cmp -s "$O/base-plain.out" "$O/$1.out"; then say PASS "$1 = plain"; else say FAIL "$1 differs from plain"; fi; }
 for m in base lm both; do
@@ -27,6 +28,14 @@ for m in base lm both; do
     run $m-draft build/bin/g9-gen "$G" --ctx 8192 --temp 0 -n 200 -p "$P" --dflash-file "$D"
 done
 for l in base-draft lm-plain lm-draft both-draft; do same $l; done
+# a prompt longer than the drafter's window: the second card used to wait for ever for a part the first one skipped
+for m in base lm both; do
+    envs $m
+    LIMIT=180 run $m-long build/bin/g9-gen "$G" --ctx 8192 --temp 0 -n 60 -f tests/longprompt.txt $([ $m = base ] || echo --dflash-file "$D")
+done
+for m in lm both; do
+    if [ -s "$O/$m-long.out" ] && cmp -s "$O/base-long.out" "$O/$m-long.out"; then say PASS "$m long prompt = plain"; else say FAIL "$m long prompt differs from plain"; fi
+done
 grep -q "G9_GL_TS_LM=1 (split" "$O/lm-plain.log" || say FAIL "the head was not split"
 grep -q "tensor-split" "$O/both-draft.log" || say FAIL "the drafter was not split"
 if [ "${WHAT:-}" = state ]; then

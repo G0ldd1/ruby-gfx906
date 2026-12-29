@@ -1456,6 +1456,13 @@ void Glimmer::set_tap_both(bool on) {
         tapb_.alloc((size_t) T_ * taps_.size() * c_.n_embd * 4);
 }
 
+// Both ranks when both feed a split drafter: its ingest is an exchange, and a rank that skips it leaves the other waiting
+void Glimmer::set_tap_enabled(bool on) {
+    if (on == tap_on_) return;
+    if (ts_fan() && tap_both_) { ts_run([=](Glimmer & r) { r.tap_on_ = on; }, 0); return; }
+    tap_on_ = on;
+}
+
 void Glimmer::set_on_tap_rank(std::function<void(int rank, const float * rows, int n, int pos0)> fn) {
     if (ts_fan()) { ts_run([fn](Glimmer & r) { r.set_on_tap_rank(fn); }, 0); return; }
     on_tap_rank_ = std::move(fn);
