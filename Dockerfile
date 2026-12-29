@@ -42,7 +42,7 @@ RUN --mount=type=cache,target=/root/.cache/ccache \
     CCACHE_DIR=/root/.cache/ccache \
     cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
-      -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+      -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_HIP_COMPILER_LAUNCHER=ccache \
       -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm -DRUBY_PORTABLE=${RUBY_PORTABLE} -DG9_GLIMMER_TESTS=OFF \
       -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx906 -DGPU_TARGETS=gfx906 \
     && ninja -C build ${BUILD_JOBS:+-j$BUILD_JOBS} g9-server g9-gen g9-info \
