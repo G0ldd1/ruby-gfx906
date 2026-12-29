@@ -25,7 +25,8 @@ sed -nE 's/^(PASS|FAIL)  ([a-z0-9-]+) \(([0-9.]+ s)\).*/\1 EP.\2 \3 (EP-plug.txt
 n=$(grep -cE '^(PASS|FAIL)  ' "$OUT/EP-plug.txt"); want=$(grep -c '^@check$' "$T/testbed/plug.py")
 # the other model families, each with its own way to write a reply: the whole suite again (PLUG_FAMILIES: NAME=FILE ...; no file: a SKIP line)
 S=/mnt/models/nemotron
-F=${PLUG_FAMILIES:-glimmer=/mnt/models/glimmer/Muse-Glimmer-1.5-30B-Q4_K_M.gguf nemochonk=$S/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf cascade3=$S/Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL.gguf
+F=${PLUG_FAMILIES:-qwen35-4b=/mnt/models/dust9b/qwen35-4b/Qwen3.5-4B-IQ4_XS.gguf qwen38=$HOME/LLMs/qwen27b/models/ud/Qwen3.8-27B-UD-IQ3_XXS.gguf
+   glimmer=/mnt/models/glimmer/Muse-Glimmer-1.5-30B-Q4_K_M.gguf nemochonk=$S/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf cascade3=$S/Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL.gguf
    inkling=$HOME/LLMs/inkling/models/Inkling-2-Mini-UD-Q4_K_XL.gguf flint=/mnt/models/flint/models/flint-UD-Q4_K_XL.gguf}
 family() {
   local f=${1%%=*} m=${1#*=} rc

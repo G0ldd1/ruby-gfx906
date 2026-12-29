@@ -431,7 +431,7 @@ def thinking_closes_in_time():
     kw = {"chat_template_kwargs": {"enable_thinking": True}}
     with serve("saves", "--mtp", "auto", env={"G9_THINK_ROOM": "1"}) as s, serve("saves", "--mtp", "0", env={"G9_THINK_ROOM": "1"}) as p:
         closed = 0
-        for k in range(6):
+        for k in range(12):   # some end their thinking by themselves first
             a, b = (said(ask(x, words(60, k), 400, reasoning_budget_tokens=25 + k, reasoning_budget_message="Enough of that.", **kw)) for x in (s, p))
             eq(a, b, f"budget {25 + k}")
             closed += "Enough of that." in a[1]

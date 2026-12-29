@@ -278,17 +278,19 @@ private:
     }
 
     // one chunk of S.T. A prompt whose end is saved is read to its last token, saved, then the last token: always, so that a
-    // restored reply and a fresh one are read in the same passes
+    // restored reply and a fresh one are read in the same passes. Where the template drops the prompt's own end from the next turn
+    // (Qwen3.5 with thinking off: tool_prefix), the part that stays is saved as well
     void read(Slot & S) {
         Job & j = *S.job;
         if (j.cancel || j.gone()) { j.out.finish = "cancelled"; end(S); return; }   // what was read is kept
         const int N = (int) S.T.size(), a = (int) S.cur.size();
         const bool cut = S.first && i_.saves && N > SAVE_MIN;
-        const int e = cut && a < N - 1 ? N - 1 : N, n = std::min(i_.chunk, e - a);
+        const int keep = cut && j.r.tool_prefix > SAVE_MIN && j.r.tool_prefix < N - 1 ? j.r.tool_prefix : 0;
+        const int e = a < keep ? keep : cut && a < N - 1 ? N - 1 : N, n = std::min(i_.chunk, e - a);
         e_->read(S.id, &S.T[a], n, a + n == N);
         S.cur.insert(S.cur.end(), S.T.begin() + a, S.T.begin() + a + n);
         if (S.first) { live_[S.id].n_prompt_processed = a + n - j.out.n_reused; g_pf.mark(S.id, a + n); }
-        if (cut && a + n == N - 1) S.ck->save(S.cur);
+        if (cut && (a + n == N - 1 || a + n == keep)) S.ck->save(S.cur);
         if (a + n < N) return;
         S.ready = true;
         if (S.first) {
