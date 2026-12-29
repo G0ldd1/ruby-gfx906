@@ -197,6 +197,61 @@ __global__ void attention_tiles(const float * q, const __half * k, const __half 
     }
 }
 
+template <int HPB>
+__global__ void attention_tiles_mqa(const float * __restrict__ q, const __half * __restrict__ k,
+                                    const __half * __restrict__ v, const int * __restrict__ positions,
+                                    float * __restrict__ partials, int dim, int top, int heads, int base) {
+    __shared__ float wave[HPB][4];
+    const int h0 = blockIdx.x * HPB, tile = blockIdx.y, lane = threadIdx.x;
+    const int query_row = blockIdx.z;
+    const int pos = base + query_row;
+    const int lo = tile * attention_tile, hi = min(lo + attention_tile, min(top, pos + 1));
+    if (lo >= hi) return;
+    q += size_t(query_row) * heads * dim;
+    if (positions) positions += size_t(query_row) * top;
+    float qr[HPB], maximum[HPB], total[HPB], result[HPB];
+#pragma unroll
+    for (int u = 0; u < HPB; ++u) {
+        qr[u] = lane < dim ? q[(h0 + u) * dim + lane] : 0.0f;
+        maximum[u] = -INFINITY;
+        total[u] = 0.0f;
+        result[u] = 0.0f;
+    }
+    const float scale = rsqrtf(float(dim));
+    const int w = lane >> 6, l = lane & 63;
+    for (int i = lo; i < hi; ++i) {
+        const size_t row = size_t(positions ? positions[i] : i) * dim;
+        const float kv_k = lane < dim ? __half2float(k[row + lane]) : 0.0f;
+        const float kv_v = lane < dim ? __half2float(v[row + lane]) : 0.0f;
+#pragma unroll
+        for (int u = 0; u < HPB; ++u) {
+            float dot = qr[u] * kv_k;
+            for (int offset = 32; offset; offset /= 2) dot += __shfl_xor(dot, offset, 64);
+            if (l == 0) wave[u][w] = dot;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < HPB; ++u) {
+            const float score = ((wave[u][0] + wave[u][1]) + (wave[u][2] + wave[u][3])) * scale;
+            const float next = fmaxf(maximum[u], score);
+            const float carry = expf(maximum[u] - next), add = expf(score - next);
+            total[u] = total[u] * carry + add;
+            if (lane < dim) result[u] = result[u] * carry + add * kv_v;
+            maximum[u] = next;
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int u = 0; u < HPB; ++u) {
+        float * out = partials + ((size_t(query_row) * heads + (h0 + u)) * gridDim.y + tile) * (dim + 2);
+        if (lane < dim) out[lane] = result[u];
+        if (lane == 0) {
+            out[dim] = maximum[u];
+            out[dim + 1] = total[u];
+        }
+    }
+}
+
 __global__ void merge_attention(const float * partials, float * out, int dim, int top, int stride,
                                 const int * position, int base = 0) {
     const int head = blockIdx.x, lane = threadIdx.x, query = blockIdx.y;
@@ -548,12 +603,33 @@ __global__ void select_keys(const float * scores, int * positions, const int * p
         else rank -= n;
         mask |= bit;
     }
-    if (threadIdx.x == 0) {
-        int n = 0;
-        for (int i = 0; i < count; ++i) {
-            const uint32_t key = score_key(scores[i]);
-            if (key > prefix || (key == prefix && rank-- > 0)) positions[n++] = i;
-        }
+    __shared__ int wave_eq[4], wave_keep[4];
+    const int lane = threadIdx.x, w = lane >> 6, l = lane & 63;
+    int written = 0, rem_rank = rank;
+    for (int base_i = 0; base_i < count; base_i += block) {
+        const int i = base_i + lane;
+        const bool valid = i < count;
+        const uint32_t key = valid ? score_key(scores[i]) : 0u;
+        const bool is_gt = valid && key > prefix;
+        const bool is_eq = valid && key == prefix;
+        const uint64_t eq_mask = __ballot(is_eq);
+        const int eq_in_wave = __popcll(eq_mask & ((1ULL << l) - 1));
+        if (l == 63) wave_eq[w] = eq_in_wave + int(is_eq);
+        __syncthreads();
+        int eq_before = eq_in_wave;
+        for (int k = 0; k < w; ++k) eq_before += wave_eq[k];
+        const int chunk_eq = wave_eq[0] + wave_eq[1] + wave_eq[2] + wave_eq[3];
+        const bool keep = is_gt || (is_eq && eq_before < rem_rank);
+        const uint64_t keep_mask = __ballot(keep);
+        const int keep_in_wave = __popcll(keep_mask & ((1ULL << l) - 1));
+        if (l == 63) wave_keep[w] = keep_in_wave + int(keep);
+        __syncthreads();
+        int keep_before = keep_in_wave;
+        for (int k = 0; k < w; ++k) keep_before += wave_keep[k];
+        if (keep) positions[written + keep_before] = i;
+        written += wave_keep[0] + wave_keep[1] + wave_keep[2] + wave_keep[3];
+        rem_rank = max(0, rem_rank - chunk_eq);
+        __syncthreads();
     }
 }
 
@@ -1224,15 +1300,21 @@ private:
             for (int off = dense; off < nt; off += sparse_tile) {
                 const int sub = std::min(sparse_tile, nt - off);
                 const int base = pos + off, count = base + sub;
-                index_scores<<<dim3(count, sub), block, 0, s()>>>(
+                b.gemm.index_scores(
                     b.work[8] + size_t(off) * index * cfg.index_heads,
                     b.work[7] + size_t(off) * cfg.index_heads,
-                    cache.idx, b.scores, index, cfg.index_heads, nullptr, base, count);
+                    cache.idx, b.scores, sub, count, base, cfg.index_heads, index);
                 select_keys<<<sub, block, 0, s()>>>(
                     b.scores, b.positions, nullptr, cfg.index_top, base, count, index_nonfinite_dev.as<int>());
-                attention_tiles<<<dim3(cfg.heads, tiles, sub), block, 0, s()>>>(
-                    b.work[2] + size_t(off) * d * cfg.heads,
-                    cache.k, cache.v, b.positions, b.partials, d, cfg.index_top, nullptr, base);
+                if (cfg.heads % 4 == 0) {
+                    attention_tiles_mqa<4><<<dim3(cfg.heads / 4, tiles, sub), block, 0, s()>>>(
+                        b.work[2] + size_t(off) * d * cfg.heads,
+                        cache.k, cache.v, b.positions, b.partials, d, cfg.index_top, cfg.heads, base);
+                } else {
+                    attention_tiles<<<dim3(cfg.heads, tiles, sub), block, 0, s()>>>(
+                        b.work[2] + size_t(off) * d * cfg.heads,
+                        cache.k, cache.v, b.positions, b.partials, d, cfg.index_top, nullptr, base);
+                }
                 merge_attention<<<dim3(cfg.heads, sub), block, 0, s()>>>(
                     b.partials, b.work[6] + size_t(off) * d * cfg.heads,
                     d, cfg.index_top, tiles, nullptr, base);

@@ -68,11 +68,14 @@ static bool compare(Cascade &m, const std::vector<int32_t> &seed) {
         const float *b = reinterpret_cast<const float *>(actual.data() + actual.size() - 4 * n);
         int top_a = std::max_element(a, a + n) - a, top_b = std::max_element(b, b + n) - b;
         bool finite = true;
-        for (size_t j = 0; j < n; j++)
+        float max_diff = 0.0f;
+        for (size_t j = 0; j < n; j++) {
             if (!std::isfinite(a[j]) || !std::isfinite(b[j]))
                 finite = false;
+            max_diff = std::max(max_diff, std::fabs(a[j] - b[j]));
+        }
         ok = finite && top_a == top_b;
-        printf("wide_top1=%d (%d vs %d) ", ok, top_a, top_b);
+        printf("wide_top1=%d (%d vs %d max_diff=%.4g) ", ok, top_a, top_b, max_diff);
     }
     printf("state_equal=%d rows=%zu batched=%.3f sequential=%.3f tok/s speedup=%.3fx\n", exact, input.size(),
            input.size() / bat, input.size() / serial, serial / bat);

@@ -824,7 +824,7 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                     mv_q8_ids(*l.up, ids, 6, qbuf, 0, b, 1856, stream);
                     quant(b, tmp, 1856, 6, true);
                     mv_q8_ids(*l.down, ids, 6, tmp, 1856 / 32, c, 2688, stream);
-                } else if (e.wide && l.upMmq && l.downMmq) {
+                } else if (batch >= 16 && e.wide && l.upMmq && l.downMmq) {
                     const int upMax = 6 * batch / l.upMmq + 128;
                     const int dnMax = 6 * batch / l.downMmq + 128;
                     const int maxRows = 6 * batch + 128 * 7;
