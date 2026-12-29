@@ -595,10 +595,11 @@ static int run(int argc, char ** argv) {
     if ((mc.arch == Arch::NEMOCHONK || Cascade::matches(mc)) && !adapter_specs.empty()) { fprintf(stderr, "g9-gen: --lora: Qwen models only\n"); return 1; }
     if (Cascade::matches(mc)) {
         try {
-            if (mtp_d > 0 || check_n || check_pf_ || batch || depth || pp || !image.empty() || kv_type || kv_host ||
+            const bool use_fold = fold_kv_enabled(kv_type);
+            if (mtp_d > 0 || check_n || check_pf_ || batch || depth || pp || !image.empty() || (kv_type && kv_type != 4) || kv_host ||
                 n_gen < 1 || n_ctx <= 0 || toks.size() + n_gen > size_t(n_ctx))
-                throw std::runtime_error("Cascade needs one text sequence within context, F16 KV, no speculation");
-            Cascade m(f, n_ctx);
+                throw std::runtime_error("Cascade needs one text sequence within context, f16 or fold KV, no speculation");
+            Cascade m(f, n_ctx, use_fold);
             print_vram_use("g9-gen");
             Sampler smp(sp, m.n_vocab());
             std::vector<float> lg(m.n_vocab());
@@ -627,16 +628,17 @@ static int run(int argc, char ** argv) {
         } catch (const std::exception &e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     }
     if (mc.arch == Arch::NEMOCHONK) {
+        const bool use_fold = fold_kv_enabled(kv_type);
         if ((mtp_d != -1 && mtp_d != int(!mtp_file.empty())) || mtp_gap != -1 || draft_vocab != -1 || !dflash.empty() ||
-            check_n || check_pf_ || batch || pipe || depth || pp || kv_type || kv_host || !image.empty() || !mmproj.empty()) {
-            fprintf(stderr, "g9-gen: NemoChonk supports one text sequence with f16 KV and optional --mtp-file PATH (depth 1)\n");
+            check_n || check_pf_ || batch || pipe || depth || pp || (kv_type && kv_type != 4) || kv_host || !image.empty() || !mmproj.empty()) {
+            fprintf(stderr, "g9-gen: NemoChonk supports one text sequence with f16 or fold KV and optional --mtp-file PATH (depth 1)\n");
             return 1;
         }
         if (n_ctx < 1 || n_gen < 0 || toks.empty() || toks.size() + size_t(n_gen) > size_t(n_ctx)) {
             fprintf(stderr, "g9-gen: NemoChonk needs a nonempty prompt and prompt + generation within context\n");
             return 1;
         }
-        NemoChonk model(f, n_ctx, mtp_file);
+        NemoChonk model(f, n_ctx, use_fold ? std::string() : mtp_file, use_fold);
         Sampler sampler(sp, tx.n_vocab());
         for (int32_t t : toks) sampler.accept(t);
         sampler.begin_reply();
@@ -678,9 +680,9 @@ static int run(int argc, char ** argv) {
         // In --pp mode the file contains multiple distinct prompt windows.
         const int64_t needed = pp > 0 && !check_pf_ ? (int64_t) pp : (int64_t) toks.size() + n_gen;
         if (depth < 0 || (int64_t) depth + needed > n_ctx) { fprintf(stderr, "depth + prompt + n exceeds ctx %d\n", n_ctx); return 1; }
-        FlintOptions fo; fo.n_ctx = n_ctx;
+        FlintOptions fo; fo.n_ctx = n_ctx; fo.kv_fold = fold_kv_enabled(kv_type);
         if (getenv("G9_FLINT_UB")) fo.n_ubatch = atoi(getenv("G9_FLINT_UB"));
-        FlintSpec fs; fs.init(0);   // G9_FLINT_SPEC=k: drafts copied from the context, k a cycle at most (flint_spec.h)
+        FlintSpec fs; if (!fo.kv_fold) fs.init(0);   // G9_FLINT_SPEC=k: drafts copied from the context, k a cycle at most (flint_spec.h)
         fs.dmax = std::max(0, std::min(fs.dmax, fo.n_ubatch - 1));
         if (fs.dmax > 0) fo.spec_rows = fs.dmax + 1;
         if (check_pf_) fo.all_logits = true;

@@ -76,7 +76,7 @@ int main(int argc, char ** argv) {
     std::unique_ptr<Cascade> cm;
     std::unique_ptr<NemoChonk> nm;
     if (mc.arch == Arch::FLINT) {
-        FlintOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true;   // --prefill: chunks of G9_FLINT_UB (1024) tokens through Flint::forward
+        FlintOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true; o.kv_fold = fold_kv_enabled(kv_type);   // --prefill: chunks of G9_FLINT_UB (1024) tokens through Flint::forward
         if (getenv("G9_FLINT_UB")) o.n_ubatch = atoi(getenv("G9_FLINT_UB"));
         fm.reset(new Flint(f, mc.flint, o));
     } else if (mc.arch == Arch::GLIMMER) {
@@ -87,10 +87,10 @@ int main(int argc, char ** argv) {
         qm.reset(new Qwen35(f, mc.qwen, o));
     } else if (Cascade::matches(mc)) {
         if (pf) { lead = true; pf = false; }
-        cm = std::make_unique<Cascade>(f, (int) n_ctx);
+        cm = std::make_unique<Cascade>(f, (int) n_ctx, fold_kv_enabled(kv_type));
     } else if (mc.arch == Arch::NEMOCHONK) {
         if (pf) { lead = true; pf = false; }
-        try { nm = std::make_unique<NemoChonk>(f, n_ctx); }
+        try { nm = std::make_unique<NemoChonk>(f, n_ctx, {}, fold_kv_enabled(kv_type)); }
         catch (const std::exception & e) { fprintf(stderr, "g9-kld: %s\n", e.what()); return 1; }
     } else {
         InkOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true;   // --prefill: chunks of G9_INK_UB (1024) tokens through Inkling::forward

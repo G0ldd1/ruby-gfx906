@@ -305,7 +305,7 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv
     return ctx;
 }
 
-FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int ckpt, int swa_keep) {
+FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int ckpt, int swa_keep, bool kv_fold) {
     setenv("G9_LAYOUT", "v4", 0);   // before the first pick_layout (it reads G9_LAYOUT once)
     FitPlan p;
     for (auto & t : f.tensors()) {
@@ -315,13 +315,19 @@ FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int c
         p.weights += ((n * 4 + 255) & ~(size_t) 255) + 256;
         if (t.name.find("ffn_gate_inp") != std::string::npos) p.weights += ((n * 2 + 255) & ~(size_t) 255) + 256;   // the BF16 decode router
     }
-    // full-attention layers keep n_ctx rows, the sliding-window ones a ring of n_swa + n_ubatch rows (f16 K and V)
+    // full-attention layers keep n_ctx rows (or Fold-KV archive + ring-hot when kv_fold), SWA layers keep n_swa + n_ubatch rows
     const int T = std::max(1, n_ubatch), HK = c.n_head_kv, D = c.head_dim, E = c.n_embd, H = c.n_head;
     const int nf = c.n_full(), ns = c.n_layer - nf;
     const size_t row = (size_t) 2 * HK * D * 2;
-    p.per_token = (size_t) nf * row;
+    const bool use_fold = (kv_fold || fold_kv_enabled(0)) && D == 128;
+    if (use_fold) {
+        // Fold-KV v4.1: ~112 B/tok/head archive per full layer + 1 shared FP16 prefill scratch layer; 1536-row ring-hot per full layer
+        p.per_token = (size_t) nf * (size_t) HK * 112 + row;
+    } else {
+        p.per_token = (size_t) nf * row;
+    }
     const size_t ring = (size_t) ns * (c.n_swa + T + std::max(0, swa_keep)) * row;
-    p.per_slot = ring + (size_t) std::max(0, ckpt) * ring;
+    p.per_slot = ring + (size_t) std::max(0, ckpt) * ring + (use_fold ? (size_t) nf * 1536 * row : 0);
     // chunk buffers as the constructor sizes them (the largest), then the engine spare
     const size_t F = c.expert_ff, KU = c.n_expert_used, rows = (size_t) T * KU + 7 * c.n_expert, FF = std::max(c.n_ff, c.shexp_ff);
     p.fixed = (size_t) c.n_vocab * 4 + rows * (2 * F + E) * 4 * 2 + (size_t) T * H * D * 4 * 3 + (size_t) T * E * 4 * 12 +
@@ -376,7 +382,8 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
 }
 
 FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank, int kv_mode) {
-    if (const char * e = getenv("G9_KV"); kv_mode == 0 && e && *e) kv_mode = (int) parse_glimmer_kv(e);
+    if (kv_mode == 0 && fold_kv_enabled(0)) kv_mode = (int) GlimmerKvMode::FOLD;
+    else if (const char * e = getenv("G9_KV"); kv_mode == 0 && e && *e) kv_mode = (int) parse_glimmer_kv(e);
     const GlimmerConfig c = rank >= 0 ? glimmer_ts_config(c0) : c0;
     const bool tied = f.find("output.weight") == nullptr;
     FitPlan p;
@@ -398,10 +405,17 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     (void) lm;
     const size_t T = (size_t) std::max(chunk, 24), NMAX = 24;
     const size_t q8r = (size_t) c.n_head_kv * 136;   // a q8_0 row: 128 bytes and 4 scales a head (glimmer.hip GlKvQ8Head)
-    const size_t row = (kv_mode == 2 ? q8r : HK * 2) + (kv_mode ? q8r : HK * 2);   // K + V of a position: f16, f16-q8_0, q8_0
-    p.per_token = (size_t) c.n_global() * row;
+    const bool use_fold = kv_mode == (int) GlimmerKvMode::FOLD;
+    const size_t row = use_fold ? (HK * 4)
+                     : ((kv_mode == 2 ? q8r : HK * 2) + (kv_mode ? q8r : HK * 2));   // K + V of a position: f16, f16-q8_0, q8_0, or fold
+    if (use_fold) {
+        p.per_token = (size_t) c.n_global() * (size_t) c.n_head_kv * 112 + row;
+    } else {
+        p.per_token = (size_t) c.n_global() * row;
+    }
     // SWA layers: a window of n_swa - 1 rows plus a pass (chunk) and the shift scratch (glimmer.hip swa_slide)
-    p.per_slot = (size_t) c.n_swa_layers() * (c.n_swa + T) * row + (size_t) c.n_swa * row;
+    p.per_slot = (size_t) c.n_swa_layers() * (c.n_swa + T) * row + (size_t) c.n_swa * row
+               + (use_fold ? (size_t) c.n_global() * 1536 * row : 0);
     // G9_GL_CKPT_VRAM=n (one card): n checkpoints a slot of that window stay on the card
     if (const char * e = getenv("G9_GL_CKPT_VRAM"); e && rank < 0) p.per_slot += (size_t) std::max(0, atoi(e)) * c.n_swa_layers() * (c.n_swa + T) * row;
     // pass buffers (T rows): residual x2, xn, t, q8, q / gate / ao, k / v, ffn gate / up; logits (NMAX rows, rank 0); taps;

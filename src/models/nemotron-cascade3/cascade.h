@@ -3,15 +3,20 @@
 #include "device.h"
 #include "ckpt.h"
 #include "fit.h"
+#include "fold_kv.h"
 #include <functional>
 #include <memory>
+#include <vector>
 namespace g9 {
 class Cascade {
     struct Engine;
     std::unique_ptr<Engine> engine;
-    DevBuf state, kv, work;
+    DevBuf state, kv, work, fold_pf;
+    std::vector<std::unique_ptr<FoldKvCache>> fold_kv;
     std::vector<int32_t> history;
     int capacity;
+    int kv_rows_per_layer = 0;
+    bool kv_fold_ = false;
     void forward(const int32_t *, int, bool);
     friend struct CascadeFixture;
 
@@ -23,7 +28,7 @@ class Cascade {
         return m.arch == Arch::NEMOTRON && m.qwen.n_layer == 52 && m.qwen.n_embd == 2688 && m.qwen.n_expert == 128;
     }
     static size_t validate(const GGUFFile &, const ModelConfig &, std::vector<const TensorInfo *> &);
-    Cascade(const GGUFFile &, int ctx);
+    Cascade(const GGUFFile &, int ctx, bool kv_fold = false);
     ~Cascade();
     void reset();
     void rewind(size_t pos);
@@ -37,7 +42,7 @@ class Cascade {
     int n_past() const { return (int)history.size(); }
     std::vector<StateRegion> state_regions() const { return {{state.p, state.n}}; }
     hipStream_t stream() const;
-    static FitPlan fit(const GGUFFile &, const ModelConfig &, bool card = true);   // what the constructor allocates, and the card's free memory
+    static FitPlan fit(const GGUFFile &, const ModelConfig &, bool card = true, bool kv_fold = false);   // what the constructor allocates, and the card's free memory
     int n_vocab() const { return 131072; }
 };
 } // namespace g9

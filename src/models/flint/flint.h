@@ -10,6 +10,7 @@
 #include "ckpt.h"
 #include "config.h"
 #include "dgraph.h"
+#include "fold_kv.h"
 #include "gguf_file.h"
 #include "model.h"
 
@@ -23,6 +24,7 @@ struct FlintOptions {
     bool all_logits = false;   // forward(all) of more than one token (g9-kld): a logits row a chunk token
     int spec_rows = 0;         // forward(all) of up to spec_rows (<= 8) tokens without all_logits: a speculative verify
     int swa_keep = 0;          // extra sliding-window ring rows: set_n_past back by up to n_ubatch + swa_keep tokens needs no checkpoint
+    bool kv_fold = false;      // Fold-KV v4.1 on full-attention NoPE layers (--kv fold / G9_FOLD_KV=1)
 };
 
 class Flint {
@@ -37,7 +39,7 @@ public:
     int n_past() const { return n_past_; }
     // the smallest position set_n_past can go back to without a restore: the rings still hold the window before it
     int rewind_min() const;
-    void reset() { n_past_ = 0; hw_ = 0; }                 // empty sequence (the caches are overwritten as it grows)
+    void reset();                                          // empty sequence (the caches are overwritten as it grows)
     void set_n_past(int n) { n_past_ = n; }                // back within the rings (rewind_min), or after a verify
     void set_restored(int n) { n_past_ = n; hw_ = n; }     // after a restore of state_regions() taken at n
     // the most rows (<= want) a speculative verify at n_past() can take with the decode's kernel for each (it must not
@@ -82,6 +84,9 @@ private:
     int hw_ = 0;                 // the furthest position written to the rings (+1): rejected drafts go past n_past_
     bool all_ = false;
     std::vector<Layer> L_;
+    bool kv_fold_ = false;
+    std::vector<std::unique_ptr<FoldKvCache>> fold_kv_;
+    DevBuf fold_pf_k_, fold_pf_v_;   // shared 1-layer head-major [HK][n_ctx][D] fp16 prefill scratch for --kv fold
     // scratch (device), sized for T_ tokens
     DevBuf h_, h2_, xn_, xq_, q_, k_, v_, at_, oq_, ao_, fg_, fq_, sh_, route_, sel_, gu_, rsc_, hq_, dn_, yg_, rows_, logit_;
     DevBuf apart_, acnt_, tkv_, tki_, dit_;

@@ -259,13 +259,22 @@ int NemoChonkFit::max_ctx(size_t free, int trained_ctx) const {
     return cache_per_token ? int(std::min(size_t(trained_ctx), (free - fixed) / cache_per_token)) : trained_ctx;
 }
 
-NemoChonkFit fit_nemochonk(const GGUFFile & f, const NemoChonkConfig & c) {
+NemoChonkFit fit_nemochonk(const GGUFFile & f, const NemoChonkConfig & c, bool kv_fold) {
     NemoChonkFit fit;
     const auto weights = plan_nemochonk_weights(f, c);
     fit.weights = weights.back().offset + align_weight(weights.back().bytes);
     const int attention = c.n_attention() + (!c.draft_only ? c.nextn : 0);
     const int gdp = c.draft_only ? 0 : c.layers - c.n_attention();
-    fit.cache_per_token = size_t(attention) * (2 * c.head_dim + c.index_dim) * sizeof(uint16_t);
+    const bool use_fold = kv_fold && !c.draft_only && (c.head_dim % 128 == 0);
+    if (use_fold) {
+        const size_t hkv_fold = size_t(c.head_dim / 128);
+        // Per attention layer: KIVI-3 cold archive (~112 B/tok per 128-dim slice, skip_radar=true) + FP16 indexer K.
+        // Plus 1 shared linear FP16 scratch layer (2 * head_dim * 2 B/tok) for prefill/gather.
+        fit.cache_per_token = size_t(attention) * (hkv_fold * 112 + size_t(c.index_dim) * sizeof(uint16_t))
+                            + 2 * size_t(c.head_dim) * sizeof(uint16_t);
+    } else {
+        fit.cache_per_token = size_t(attention) * (2 * c.head_dim + c.index_dim) * sizeof(uint16_t);
+    }
     fit.state = size_t(gdp) * (c.gdp_heads * c.state_width * c.value_width +
                               (c.conv_width - 1) * c.conv_channels()) * sizeof(float);
     const size_t n = c.scratch_width(), active = c.active_experts;
@@ -273,6 +282,10 @@ NemoChonkFit fit_nemochonk(const GGUFFile & f, const NemoChonkConfig & c) {
     fit.scratch = sizeof(float) * (8 * n + c.streams * c.width + c.vocab +
                     active * (c.max_ff() + c.latent + 2) + c.index_top)
                 + active * 36 * ((n + 31) / 32);
+    if (use_fold) {
+        // Fixed per-layer ring-hot FP16 buffer (FOLD_HOT_RING_CAP = 1536 rows).
+        fit.scratch += size_t(attention) * size_t(1536) * 2 * size_t(c.head_dim) * sizeof(uint16_t);
+    }
     // One FP32 score per cache position, shared between indexer and MQA.
     fit.cache_per_token += sizeof(float);
     // Decode attention partitions up to the indexed window into 32-key tiles.

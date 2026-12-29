@@ -2747,14 +2747,14 @@ private:
 // control tokens printed into the reply).
 class FlintEngine : public GenEngine {
 public:
-    FlintEngine(const std::string & path, int n_ctx, int dev = 0) : n_ctx_(n_ctx), dev_(dev) {
+    FlintEngine(const std::string & path, int n_ctx, int dev = 0, bool kv_fold = false) : n_ctx_(n_ctx), dev_(dev) {
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev));
         f_.open(path);
         mc_ = load_config(f_);
-        FlintOptions o; o.n_ctx = n_ctx; o.swa_keep = flint_swa_keep();
+        FlintOptions o; o.n_ctx = n_ctx; o.swa_keep = flint_swa_keep(); o.kv_fold = kv_fold;
         if (getenv("G9_FLINT_UB")) o.n_ubatch = atoi(getenv("G9_FLINT_UB"));
-        fs_.init(FLINT_SPEC_DEFAULT);   // G9_FLINT_SPEC: drafts copied from the context a cycle at most (0: off), flint_spec.h
+        if (!o.kv_fold) fs_.init(FLINT_SPEC_DEFAULT);   // G9_FLINT_SPEC: drafts copied from the context a cycle at most (0: off), flint_spec.h
         fs_.dmax = std::max(0, std::min(fs_.dmax, o.n_ubatch - 1));
         if (fs_.dmax > 0) o.spec_rows = fs_.dmax + 1;
         m_ = std::make_unique<Flint>(f_, mc_.flint, o);
@@ -3773,14 +3773,14 @@ static int run(int argc, char ** argv) {
             if (cascade) {
                 if (mtp_d > 0 || (!mtp_file.empty() && mtp_file != "none")) fprintf(stderr, "g9-server: Cascade-3: no MTP head: --mtp off\n");
                 mtp_d = 0; mtp_file.clear();
-                n_ctx = fit_ctx(Cascade::fit(ff, mc), std::min(n_ctx, mc.qwen.n_ctx_train), ctx_given, 1, argv[1]);
+                n_ctx = fit_ctx(Cascade::fit(ff, mc, true, fold_kv_enabled(kv_type)), std::min(n_ctx, mc.qwen.n_ctx_train), ctx_given, 1, argv[1]);
             } else {
-                mtp_file = mtp_d == 0 ? "" : NemoChonk::find_draft(argv[1], mc.nemo, mtp_file);
+                mtp_file = (mtp_d == 0 || fold_kv_enabled(kv_type)) ? "" : NemoChonk::find_draft(argv[1], mc.nemo, mtp_file);
                 if (mtp_d > 1 && !mtp_file.empty()) fprintf(stderr, "g9-server: NemoChonk: its MTP head drafts one token a cycle (--mtp %d -> 1)\n", mtp_d);
                 if (mtp_d > 0 && mtp_file.empty()) fprintf(stderr, "g9-server: NemoChonk: no MTP head beside the model (--mtp-file PATH): --mtp off\n");
                 mtp_d = mtp_file.empty() ? 0 : 1;
                 if (mtp_d) fprintf(stderr, "g9-server: MTP head %s\n", mtp_file.c_str());
-                n_ctx = fit_ctx(NemoChonk::fit(ff, mc.nemo, mtp_file), std::min(n_ctx, mc.nemo.max_ctx), ctx_given, 1, argv[1]);
+                n_ctx = fit_ctx(NemoChonk::fit(ff, mc.nemo, mtp_file, true, fold_kv_enabled(kv_type)), std::min(n_ctx, mc.nemo.max_ctx), ctx_given, 1, argv[1]);
             }
         }
         if (arch == Arch::FLINT) {
@@ -3790,10 +3790,9 @@ static int run(int argc, char ** argv) {
             n_slots = 1;
             if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
             mtp_d = 0;
-            if (kv_type) fprintf(stderr, "g9-server: Flint: f16 KV cache only (--kv ignored)\n");
-            kv_type = 0;
+            if (kv_type && !fold_kv_enabled(kv_type)) { fprintf(stderr, "g9-server: Flint: f16 or fold KV cache only (--kv ignored)\n"); kv_type = 0; }
             n_ctx = fit_ctx(fit_flint(ff, mc.flint, getenv("G9_FLINT_UB") ? atoi(getenv("G9_FLINT_UB")) : FlintOptions().n_ubatch,
-                                      FlintEngine::flint_ckpt_vram(), FlintEngine::flint_swa_keep()), n_ctx, ctx_given, 1, argv[1]);
+                                      FlintEngine::flint_ckpt_vram(), FlintEngine::flint_swa_keep(), fold_kv_enabled(kv_type)), n_ctx, ctx_given, 1, argv[1]);
         }
         if (arch == Arch::INKLING) {
             ink_dev = ink_card(cards_arg);
@@ -3867,8 +3866,8 @@ static int run(int argc, char ** argv) {
         if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max, n_slots, glimmer_kv_of(kv_type));
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_type != 0, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_type != 0, ink_dev);
-        else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
-        else if (cascade || arch == Arch::NEMOCHONK) engp = std::make_unique<SoloEngine>(argv[1], n_ctx, ink_dev, mtp_file);
+        else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev, fold_kv_enabled(kv_type));
+        else if (cascade || arch == Arch::NEMOCHONK) engp = std::make_unique<SoloEngine>(argv[1], n_ctx, ink_dev, mtp_file, fold_kv_enabled(kv_type));
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_type, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;

@@ -22,7 +22,7 @@ struct SoloModel {
 
 struct SoloCascade final : SoloModel {
     Cascade m;
-    SoloCascade(const GGUFFile & f, int n_ctx) : m(f, n_ctx) {}
+    SoloCascade(const GGUFFile & f, int n_ctx, bool kv_fold = false) : m(f, n_ctx, kv_fold) {}
     const char * name() const override { return "Cascade-3"; }
     int n_vocab() const override { return m.n_vocab(); }
     int n_embd() const override { return 2688; }
@@ -39,7 +39,7 @@ struct SoloNemoChonk final : SoloModel {
     NemoChonk m;
     int vocab, width;
     NemoMtpStats stats;
-    SoloNemoChonk(const GGUFFile & f, const NemoChonkConfig & c, int n_ctx, const std::string & draft) : m(f, n_ctx, draft), vocab(c.vocab), width(c.width) {}
+    SoloNemoChonk(const GGUFFile & f, const NemoChonkConfig & c, int n_ctx, const std::string & draft, bool kv_fold = false) : m(f, n_ctx, draft, kv_fold), vocab(c.vocab), width(c.width) {}
     ~SoloNemoChonk() override { stats.report(); }
     const char * name() const override { return "NemoChonk"; }
     int n_vocab() const override { return vocab; }
@@ -64,13 +64,13 @@ struct SoloNemoChonk final : SoloModel {
 
 class SoloEngine final : public GenEngine {
 public:
-    SoloEngine(const std::string & path, int n_ctx, int dev, const std::string & draft) : n_ctx_(n_ctx), dev_(dev) {
+    SoloEngine(const std::string & path, int n_ctx, int dev, const std::string & draft, bool kv_fold = false) : n_ctx_(n_ctx), dev_(dev) {
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev));
         f_.open(path);
         const ModelConfig mc = load_config(f_);
-        if (Cascade::matches(mc)) m_ = std::make_unique<SoloCascade>(f_, n_ctx);
-        else m_ = std::make_unique<SoloNemoChonk>(f_, mc.nemo, n_ctx, draft);
+        if (Cascade::matches(mc)) m_ = std::make_unique<SoloCascade>(f_, n_ctx, kv_fold);
+        else m_ = std::make_unique<SoloNemoChonk>(f_, mc.nemo, n_ctx, kv_fold ? std::string() : draft, kv_fold);
         ck_ = std::make_unique<CheckpointStore>(m_->regions(), 0, ckpt_host_bytes());
         warmup();
     }

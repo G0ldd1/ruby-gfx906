@@ -27,10 +27,15 @@ struct FoldKvConfig {
     int   max_chunks    = 1024;
 };
 
+struct FoldKvLayout {
+    size_t row_stride  = 0; // __half elements between token slot t and t+1 (0 => Hkv * d)
+    size_t head_stride = 0; // __half elements between KV head h and h+1  (0 => d)
+};
+
 // Stateful per-attention-layer Fold-KV v4 runtime for g9core integration (--kv fold / G9_FOLD_KV=1).
-// Operates on post-RoPE FP16 KV slabs [n_kv, n_head_kv, head_dim] produced by g9core's k_attn_prep,
-// or on a compact FP16 hot ring buffer [FOLD_HOT_RING_CAP, n_head_kv, head_dim] paired with a
-// single shared 1-layer FP16 prefill scratch buffer (eliminating per-layer FP16 cold storage).
+// Operates on post-RoPE FP16 KV slabs (token-major, head-major, or interleaved via FoldKvLayout),
+// or on a compact FP16 hot ring buffer [FOLD_HOT_RING_CAP] paired with a single shared 1-layer
+// FP16 prefill scratch buffer (eliminating per-layer FP16 cold storage).
 class FoldKvCache {
 public:
     FoldKvCache();
@@ -39,30 +44,46 @@ public:
     FoldKvCache & operator=(const FoldKvCache &) = delete;
 
     // Initialize device slabs for one attention layer.
+    // When skip_radar=true (e.g. models with their own sparse indexer), allocates only KIVI-3
+    // cold storage and skips INT8 radar + split-K decode scratch.
     bool init(int n_head, int n_head_kv, int head_dim, int max_ctx,
-              int rope_dims = 0, float rope_base = 10000.0f);
+              int rope_dims = 0, float rope_base = 10000.0f, bool skip_radar = false);
     void reset();
+
+    size_t bytes() const;
+    int    packed_chunks() const;
 
     // Pack newly aged-out cold pages into pre-RoPE KIVI-3 + 16-token M_IR centered INT8 radar.
     // When is_ring=true, d_K/d_V are indexed via fold_hot_slot(pos, S).
     void ingest(const __half * d_K, const __half * d_V, int n_kv, hipStream_t stream,
-                bool is_ring = false);
+                bool is_ring = false, FoldKvLayout layout = {});
 
     // Prefill helper (ring mode): reconstruct d_K_lin[0..pbase-1] / d_V_lin[0..pbase-1] from
-    // KIVI-3 cold archive + FP16 hot ring buffer so gemm_->attn runs at full FP16 GEMM speed.
+    // KIVI-3 cold archive + FP16 hot ring buffer so prefill attention runs at full FP16 speed.
     void materialize_prefill(__half * d_K_lin, __half * d_V_lin,
                              const __half * d_K_hot, const __half * d_V_hot,
-                             int pbase, hipStream_t stream);
+                             int pbase, hipStream_t stream,
+                             FoldKvLayout lin_layout = {}, FoldKvLayout hot_layout = {});
 
     // Prefill helper (ring mode): pack newly aged-out cold pages from linear d_K_lin/d_V_lin
     // into KIVI-3 and update the compact FP16 hot ring buffer d_K_hot/d_V_hot.
     void ingest_prefill(const __half * d_K_lin, const __half * d_V_lin,
                         __half * d_K_hot, __half * d_V_hot,
-                        int pbase, int nt, hipStream_t stream);
+                        int pbase, int nt, hipStream_t stream,
+                        FoldKvLayout lin_layout = {}, FoldKvLayout hot_layout = {});
+
+    // Gather n_pos arbitrary token positions (from d_positions, or 0..n_pos-1 if null) into
+    // contiguous token-major FP16 buffers d_K_out/d_V_out [n_pos, Hkv, d] from KIVI-3 + hot ring.
+    void gather_kv(const int32_t * d_positions, int n_pos,
+                   const __half * d_K_hot, const __half * d_V_hot,
+                   __half * d_K_out, __half * d_V_out,
+                   int n_kv, hipStream_t stream,
+                   bool is_ring = true, FoldKvLayout hot_layout = {});
 
     // Run Fold-KV v4 decode for a single token (n_kv keys in K/V). Returns false when n_kv is still
     // within the hot-window / short-context threshold (caller falls back to dense FP16 FlashDecode).
     // When is_ring=true, d_K/d_V are indexed via fold_hot_slot(pos, S).
+    // Optional d_sink ([n_head]) adds a learned per-head attention sink logit (value 0).
     bool decode_attn(
         const float  * d_q,        // [n_head, head_dim] post-RoPE FP32 query
         const __half * d_K,        // post-RoPE FP16 keys (linear or ring)
@@ -72,7 +93,9 @@ public:
         int            n_kv,
         float          attn_scale,
         hipStream_t    stream,
-        bool           is_ring = false
+        bool           is_ring = false,
+        FoldKvLayout   layout  = {},
+        const float  * d_sink  = nullptr
     );
 
 private:

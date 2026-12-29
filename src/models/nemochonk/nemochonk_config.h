@@ -35,6 +35,6 @@ struct NemoChonkFit {
 
 NemoChonkConfig load_nemochonk_config(const GGUFFile & file);
 std::vector<NemoChonkWeight> plan_nemochonk_weights(const GGUFFile & file, const NemoChonkConfig & cfg);
-NemoChonkFit fit_nemochonk(const GGUFFile & file, const NemoChonkConfig & cfg);
+NemoChonkFit fit_nemochonk(const GGUFFile & file, const NemoChonkConfig & cfg, bool kv_fold = false);
 
 } // namespace g9

@@ -336,6 +336,11 @@ __global__ void save(__half *dst, const float *src, int batch, const int *pos) {
     int i = blockIdx.x * 64 + threadIdx.x;
     dst[blockIdx.y * 512 + i] = __half(src[(i / 256 * batch + blockIdx.y) * 256 + i % 256]);
 }
+__global__ void save_slot(__half *dst, const float *src, int slot) {
+    dst += size_t(slot) * 512;
+    int i = blockIdx.x * 64 + threadIdx.x;
+    dst[i] = __half(src[i]);
+}
 constexpr int recurrent = 4096 * 128 + 6144 * 3;
 } // namespace
 static constexpr char pattern[] = "SESESAESESESAESESESAESESESAESESESAESESESESAESESESESE";
@@ -514,7 +519,7 @@ struct Cascade::Engine {
             (void)hipStreamDestroy(stream);
     }
 };
-Cascade::Cascade(const GGUFFile &f, int ctx) : capacity(ctx) {
+Cascade::Cascade(const GGUFFile &f, int ctx, bool kv_fold) : capacity(ctx), kv_fold_(kv_fold || fold_kv_enabled(0)) {
     auto mc = load_config(f);
     std::vector<const TensorInfo *> tensors;
     size_t bytes = validate(f, mc, tensors);
@@ -522,11 +527,28 @@ Cascade::Cascade(const GGUFFile &f, int ctx) : capacity(ctx) {
         throw std::invalid_argument("invalid Cascade context");
     size_t free, total;
     G9_CK(hipMemGetInfo(&free, &total));
-    auto plan = plan_memory(mc, bytes, free, ctx, 1, KvType::F16, 0);
-    fprintf(stderr, "%s\n", plan.summary().c_str());
+    auto plan = plan_memory(mc, bytes, kv_fold_ ? (~size_t(0) / 4) : free, ctx, 1, KvType::F16, 0);
+    if (!kv_fold_)
+        fprintf(stderr, "%s\n", plan.summary().c_str());
     work.alloc(plan.scratch);
     state.alloc(plan.state_per_slot);
-    kv.alloc(ctx * plan.kv_per_token);
+    if (kv_fold_) {
+        kv_rows_per_layer = std::min(ctx, FOLD_HOT_RING_CAP);
+        kv.alloc(size_t(6) * size_t(kv_rows_per_layer) * 512 * 2);
+        fold_pf.alloc(size_t(ctx) * 512 * 2);
+        fold_kv.resize(6);
+        size_t fold_bytes = 0;
+        for (int ai = 0; ai < 6; ++ai) {
+            fold_kv[ai] = std::make_unique<FoldKvCache>();
+            fold_kv[ai]->init(2, ctx);
+            fold_bytes += fold_kv[ai]->bytes();
+        }
+        fprintf(stderr, "cascade: Fold-KV v4.1 active on 6 NoPE attention layers (Hkv=2, G=16, ctx=%d, ring_hot=%d, archive=%.1f MB + pf_scratch=%.1f MB)\n",
+                ctx, kv_rows_per_layer, fold_bytes / 1048576.0, fold_pf.n / 1048576.0);
+    } else {
+        kv_rows_per_layer = ctx;
+        kv.alloc(ctx * plan.kv_per_token);
+    }
     engine = std::make_unique<Engine>(f);
     reset();
 }
@@ -537,15 +559,26 @@ Cascade::~Cascade() {
 void Cascade::reset() {
     history.clear();
     G9_CK(hipMemsetAsync(state.p, 0, state.n, engine->stream));
+    if (kv_fold_) {
+        for (auto &fk : fold_kv)
+            if (fk) fk->reset(engine->stream);
+    }
 }
 hipStream_t Cascade::stream() const { return engine->stream; }
-FitPlan Cascade::fit(const GGUFFile &f, const ModelConfig &mc, bool card) {
+FitPlan Cascade::fit(const GGUFFile &f, const ModelConfig &mc, bool card, bool kv_fold) {
     std::vector<const TensorInfo *> tensors;
     FitPlan p;
     p.weights = validate(f, mc, tensors);
     const auto plan = plan_memory(mc, p.weights, ~size_t(0) / 4, 1024, 1, KvType::F16, 0);
-    p.per_token = plan.kv_per_token;
-    p.per_slot = plan.state_per_slot;
+    const bool use_fold = kv_fold || fold_kv_enabled(0);
+    if (use_fold) {
+        // 6 layers * ~215 B/tok Fold-KV archive + 1-layer shared 1024 B/tok FP16 prefill scratch
+        p.per_token = 6 * 224 + 1024;
+        p.per_slot = plan.state_per_slot + size_t(6) * FOLD_HOT_RING_CAP * 1024;
+    } else {
+        p.per_token = plan.kv_per_token;
+        p.per_slot = plan.state_per_slot;
+    }
     p.fixed = plan.scratch + (size_t(512) << 20);   // the planner's reserve
     if (card) {
         p.free = device_free_bytes();
@@ -660,6 +693,8 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                                                   batch == 1 ? e.step.tok() : e.input.as<int>());
         auto st = state.as<float>();
         auto cache = kv.as<__half>();
+        int ai = 0;
+        const FoldKvLayout cascade_lay{512, 128};
         for (auto &l : e.layers) {
             norm<<<batch, 64, 0, stream>>>(y, x, l.norm, 2688);
             if (l.in) {
@@ -683,10 +718,30 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                         dense(l.v, b + 256 * batch, y, batch, true);
                     }
                 }
-                save<<<dim3(8, batch), 64, 0, stream>>>(cache, b, batch, base);
-                attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, cache, base);
-                dense(l.out, z, c, batch);
-                cache += capacity * 512;
+                if (kv_fold_) {
+                    if (batch == 1) {
+                        int slot = fold_hot_slot(pos, FOLD_HOT_SINK_CAP);
+                        save_slot<<<8, 64, 0, stream>>>(cache, b, slot);
+                        fold_kv[ai]->ingest(cache, cache + 256, pos, stream, true, cascade_lay);
+                        fold_kv[ai]->decode_attn(a, cache, cache + 256, c, 32, pos + 1, 0.08838834765f, stream, true, cascade_lay);
+                    } else {
+                        __half *pf = fold_pf.as<__half>();
+                        if (pos > 0)
+                            fold_kv[ai]->materialize_prefill(cache, cache + 256, pf, pf + 256, pos, stream, true, cascade_lay, cascade_lay);
+                        save<<<dim3(8, batch), 64, 0, stream>>>(pf, b, batch, base);
+                        attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, pf, base);
+                        fold_kv[ai]->ingest_prefill(pf, pf + 256, cache, cache + 256, pos, batch, stream, true, cascade_lay, cascade_lay);
+                    }
+                    dense(l.out, z, c, batch);
+                    cache += size_t(kv_rows_per_layer) * 512;
+                    ++ai;
+                } else {
+                    save<<<dim3(8, batch), 64, 0, stream>>>(cache, b, batch, base);
+                    attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, cache, base);
+                    dense(l.out, z, c, batch);
+                    cache += size_t(capacity) * 512;
+                    ++ai;
+                }
             } else {
                 router<<<dim3(128, batch), 64, 0, stream>>>(a, y, l.router);
                 route<<<batch, 64, 0, stream>>>(a, l.correction, ids, scores);
@@ -738,7 +793,7 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
             dense(e.head, logits, y, 1);
         }
     };
-    if (batch == 1 && DGraphs::enabled())
+    if (batch == 1 && !kv_fold_ && DGraphs::enabled())
         e.graph.launch(DGraphs::key(1, output ? 1 : 0), stream, run);
     else
         run();

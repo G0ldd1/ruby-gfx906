@@ -3,6 +3,7 @@
 // selected experts in grouped launches (ids on the device, no host sync); prefill reads the ids back once a layer,
 // groups the (token, expert) pairs by expert and runs each expert's matrices once for all its rows (Inkling's scheme).
 #include "flint.h"
+#include "fit.h"
 #include "device.h"
 #include "upload.h"
 #include "mv.h"
@@ -610,21 +611,39 @@ Flint::Flint(const GGUFFile & f, const FlintConfig & c, const FlintOptions & o) 
     w_.load(f, flint_is_mat, [&](const TensorInfo & t) { return t.name == "token_embd.weight"; });
     emb_ = &f.at("token_embd.weight");
     const int E = c.n_embd, H = c.n_head, HK = c.n_head_kv, D = c.head_dim, KU = c.n_expert_used, F = c.expert_ff, T = T_;
+    kv_fold_ = (o.kv_fold || fold_kv_enabled(0)) && D == FOLD_D;
     L_.resize(c.n_layer);
-    size_t kvb = 0;
+    if (kv_fold_) fold_kv_.resize(c.n_layer);
+    size_t kvb = 0, fold_bytes = 0;
+    int n_folded = 0;
     for (int i = 0; i < c.n_layer; ++i) {
         Layer & l = L_[i];
         l.swa = c.is_swa[i]; l.rope = c.has_rope[i]; l.moe = i >= c.n_dense_lead;
-        l.rows = l.swa ? std::min(o.n_ctx, c.n_swa + T + std::max(0, o.swa_keep)) : o.n_ctx;   // a chunk's keys must not overwrite ones it reads
+        const bool fold_ly = kv_fold_ && !l.swa && !l.rope;
+        l.rows = l.swa ? std::min(o.n_ctx, c.n_swa + T + std::max(0, o.swa_keep))
+               : fold_ly ? std::min(o.n_ctx, FOLD_HOT_RING_CAP)
+               : o.n_ctx;   // a chunk's keys must not overwrite ones it reads
         l.ring = l.swa ? l.rows : 0;
         const size_t b = (size_t) l.rows * HK * D * 2;
         l.k.alloc(b); l.v.alloc(b);
         kvb += 2 * b;
+        if (fold_ly) {
+            fold_kv_[i] = std::make_unique<FoldKvCache>();
+            fold_kv_[i]->init(HK, o.n_ctx);
+            fold_bytes += fold_kv_[i]->bytes();
+            ++n_folded;
+        }
         if (l.moe && E % 512 == 0) {   // the decode router in BF16 (k_mv_bf16)
             const int64_t n = (int64_t) E * c.n_expert;
             l.rb.alloc((size_t) n * 2);
             k_f32_to_bf16<<<(unsigned) ((n + 255) / 256), 256, 0, st_>>>(V("blk." + std::to_string(i) + ".ffn_gate_inp.weight"), (uint16_t *) l.rb.p, n);
         }
+    }
+    if (kv_fold_ && n_folded > 0) {
+        const size_t pfb = (size_t) o.n_ctx * HK * D * 2;
+        fold_pf_k_.alloc(pfb);
+        fold_pf_v_.alloc(pfb);
+        kvb += fold_bytes + 2 * pfb;
     }
     G9_CK(hipStreamSynchronize(st_));
     // rows padded to 8: the prefill MMQ writes rows nt .. up to the next multiple of 8 as scratch
@@ -654,8 +673,16 @@ Flint::Flint(const GGUFFile & f, const FlintConfig & c, const FlintOptions & o) 
     G9_CK(hipHostMalloc((void **) &pin_, (size_t) (E + 16) * 4, hipHostMallocMapped | hipHostMallocCoherent));
     G9_CK(hipHostGetDevicePointer((void **) &pind_, pin_, 0));
     stg_.alloc((size_t) (E + 16) * 4);
-    fprintf(stderr, "flint: weights %.2f GB, KV cache %.2f GB (f16, %d tokens, %d full + %d window layers)\n", w_.bytes() / 1e9, kvb / 1e9,
-            o.n_ctx, c.n_full(), c.n_layer - c.n_full());
+    fprintf(stderr, "flint: weights %.2f GB, KV cache %.2f GB (%s, %d tokens, %d full + %d window layers)\n", w_.bytes() / 1e9, kvb / 1e9,
+            kv_fold_ ? "fold-kv v4.1" : "f16", o.n_ctx, c.n_full(), c.n_layer - c.n_full());
+}
+
+void Flint::reset() {
+    n_past_ = 0; hw_ = 0;
+    if (kv_fold_) {
+        for (auto & fk : fold_kv_) if (fk) fk->reset(st_);
+        G9_CK(hipStreamSynchronize(st_));
+    }
 }
 
 Flint::~Flint() {
@@ -872,47 +899,72 @@ void Flint::layer(int il) {
         mvq(M(p + "attn_v.weight"), xq_.p, v_.as<float>(), HK * D);
     }
     const float ts = powf(c.rope_base, -2.0f / D);
-    k_qkv<<<dim3(H + 2 * HK, T), 128, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(p + "attn_q_norm.weight"), V(p + "attn_k_norm.weight"),
-                                                H, HK, c.eps, ly.rope ? 1 : 0, ts, (__half *) ly.k.p, (__half *) ly.v.p, n_past_, ly.ring, ly.rows, dpos_);
+    const bool use_fold = kv_fold_ && !ly.swa && !ly.rope && il < (int) fold_kv_.size() && fold_kv_[il];
+    const FoldKvLayout hot_lay{(size_t) D, (size_t) ly.rows * (size_t) D};
+    const FoldKvLayout pf_lay{(size_t) D, (size_t) o_.n_ctx * (size_t) D};
     const float scale = 1.0f / sqrtf((float) D);
     const float * sink = V(p + "attn_sinks.weight");
-    const int nswa = ly.swa ? c.n_swa : 0;
-    static const int pf_attn = getenv("G9_FLINT_PFA") ? atoi(getenv("G9_FLINT_PFA")) : 1;
-    // decode past G9_FLINT_DA_MIN keys (default 3000; MI50 UD-Q4 tg at depth 2048 / 8192: off 115.6 / 103.8, 3000 115.5 / 107.7 tok/s; depth 32768: 70.5 -> 91.5): k_attn_gq (each K / V row read once for the 8 q heads of its kv
-    // head); its grid has the most splits the layer can use (the blocks past the position's split count return)
-    const int da_min = flint_da_min();
-    const int nk_now = ly.swa ? std::min(n_past_ + 1, c.n_swa) : n_past_ + 1;
-    // a verify batch (2 .. 8 tokens). G9_FLINT_VBGQ: 2 (default) the decode's kernel for each layer (k_attn below
-    // G9_FLINT_DA_MIN keys, k_attn_gq a token a grid z above: the same arithmetic as one token a step), 1 k_attn_gq for every
-    // layer, 0 k_attn. G9_FLINT_VT: 2 k_attn_vt where the decode would take k_attn_gq, 1 for every layer, 0 off
-    static const int vbgq = getenv("G9_FLINT_VBGQ") ? atoi(getenv("G9_FLINT_VBGQ")) : 2;
-    static const int vbvt = getenv("G9_FLINT_VT") ? atoi(getenv("G9_FLINT_VT")) : 0;
-    if (vb_ && vpb_.p && H == 32 && HK == 4 && D == 128 && (vbvt == 1 || (vbvt == 2 && nk_now > da_min))) {
-        const int nkv = nswa && n_past_ >= nswa - T ? nswa : n_past_ + T;
-        k_attn_vt<<<dim3(HK, vt_ns(nkv)), 256, 0, st_>>>(q_.as<float>(), (const __half *) ly.k.p, (const __half *) ly.v.p, T, n_past_, nswa, ly.ring, ly.rows,
-                                                         scale, sink, at_.as<float>(), (Q8B *) oq_.p, vpb_.as<float>(), vcnt_.as<unsigned>());
-    } else if (H == 8 * HK && (vb_ ? vbgq == 1 || (vbgq == 2 && nk_now > da_min) : T == 1 && nk_now > da_min)) {
-        k_attn_gq<8><<<dim3(HK, gq_ns(ly.swa ? c.n_swa : o_.n_ctx), T), 256, 0, st_>>>(q_.as<float>(), (const __half *) ly.k.p, (const __half *) ly.v.p,
-            n_past_, nswa, ly.ring, ly.rows, scale, sink, at_.as<float>(), (Q8B *) oq_.p, gpb_.as<float>(), gcnt_.as<unsigned>(), dpos_);
-    } else if (T == 1 || vb_ || !pf_attn) {
-        const bool sp = (T == 1 || vb_) && !ly.swa && att_sp_ > 1 && n_past_ + T > att_smin_;   // the kernel splits a token past att_smin_ keys
-        if (sp)
-            k_attn<true><<<dim3(H, T, att_sp_), 256, 0, st_>>>(q_.as<float>(), (const __half *) ly.k.p, (const __half *) ly.v.p, H / HK, n_past_, nswa,
-                ly.ring, ly.rows, sink, scale, at_.as<float>(), (Q8B *) oq_.p, dpos_, att_smin_, apart_.as<float>(), acnt_.as<unsigned>());
-        else
-            k_attn<false><<<dim3(H, T, 1), 256, 0, st_>>>(q_.as<float>(), (const __half *) ly.k.p, (const __half *) ly.v.p, H / HK, n_past_, nswa,
-                ly.ring, ly.rows, sink, scale, at_.as<float>(), (Q8B *) oq_.p, dpos_, att_smin_, nullptr, nullptr);
+
+    if (use_fold && T == 1 && !dpos_) {
+        const int slot = fold_hot_slot(n_past_, FOLD_HOT_SINK_CAP);
+        k_qkv<<<dim3(H + 2 * HK, 1), 128, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(p + "attn_q_norm.weight"), V(p + "attn_k_norm.weight"),
+                                                    H, HK, c.eps, 0, ts, (__half *) ly.k.p, (__half *) ly.v.p, slot, 0, ly.rows, nullptr);
+        fold_kv_[il]->ingest((const __half *) ly.k.p, (const __half *) ly.v.p, n_past_, st_, true, hot_lay);
+        fold_kv_[il]->decode_attn(q_.as<float>(), (const __half *) ly.k.p, (const __half *) ly.v.p,
+                                  at_.as<float>(), H, n_past_ + 1, scale, st_, true, hot_lay, sink);
+        quantize_q8_1(at_.as<float>(), oq_.p, (int64_t) H * D, 1, st_);
     } else {
-        static const bool pf2 = !getenv("G9_FLINT_PF2") || atoi(getenv("G9_FLINT_PF2")) != 0;
-        if (pf2) {
-            k_attn_pf2<<<dim3(HK, (T + PF2_TQ - 1) / PF2_TQ), PF2_THREADS, 0, st_>>>(q_.as<float>(), (const __half *) ly.k.p, (const __half *) ly.v.p, H, T,
-                n_past_, nswa, ly.ring, ly.rows, sink, scale, at_.as<float>());
-        } else {
-            constexpr int TQ = 8, KT = 32;
-            k_attn_pf<TQ, KT, 8><<<dim3(HK, (T + TQ - 1) / TQ), 256, 0, st_>>>(q_.as<float>(), (const __half *) ly.k.p, (const __half *) ly.v.p, H, T,
-                n_past_, nswa, ly.ring, ly.rows, sink, scale, at_.as<float>());
+        __half * k_dst = use_fold ? (__half *) fold_pf_k_.p : (__half *) ly.k.p;
+        __half * v_dst = use_fold ? (__half *) fold_pf_v_.p : (__half *) ly.v.p;
+        const int kv_rows = use_fold ? o_.n_ctx : ly.rows;
+        if (use_fold && n_past_ > 0) {
+            fold_kv_[il]->materialize_prefill((const __half *) ly.k.p, (const __half *) ly.v.p,
+                                              k_dst, v_dst, n_past_, st_, true, hot_lay, pf_lay);
         }
-        quantize_q8_1(at_.as<float>(), oq_.p, (int64_t) H * D, T, st_);
+        k_qkv<<<dim3(H + 2 * HK, T), 128, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(p + "attn_q_norm.weight"), V(p + "attn_k_norm.weight"),
+                                                    H, HK, c.eps, ly.rope ? 1 : 0, ts, k_dst, v_dst, n_past_, ly.ring, kv_rows, dpos_);
+        const int nswa = ly.swa ? c.n_swa : 0;
+        static const int pf_attn = getenv("G9_FLINT_PFA") ? atoi(getenv("G9_FLINT_PFA")) : 1;
+        // decode past G9_FLINT_DA_MIN keys (default 3000; MI50 UD-Q4 tg at depth 2048 / 8192: off 115.6 / 103.8, 3000 115.5 / 107.7 tok/s; depth 32768: 70.5 -> 91.5): k_attn_gq (each K / V row read once for the 8 q heads of its kv
+        // head); its grid has the most splits the layer can use (the blocks past the position's split count return)
+        const int da_min = flint_da_min();
+        const int nk_now = ly.swa ? std::min(n_past_ + 1, c.n_swa) : n_past_ + 1;
+        // a verify batch (2 .. 8 tokens). G9_FLINT_VBGQ: 2 (default) the decode's kernel for each layer (k_attn below
+        // G9_FLINT_DA_MIN keys, k_attn_gq a token a grid z above: the same arithmetic as one token a step), 1 k_attn_gq for every
+        // layer, 0 k_attn. G9_FLINT_VT: 2 k_attn_vt where the decode would take k_attn_gq, 1 for every layer, 0 off
+        static const int vbgq = getenv("G9_FLINT_VBGQ") ? atoi(getenv("G9_FLINT_VBGQ")) : 2;
+        static const int vbvt = getenv("G9_FLINT_VT") ? atoi(getenv("G9_FLINT_VT")) : 0;
+        if (vb_ && vpb_.p && H == 32 && HK == 4 && D == 128 && (vbvt == 1 || (vbvt == 2 && nk_now > da_min))) {
+            const int nkv = nswa && n_past_ >= nswa - T ? nswa : n_past_ + T;
+            k_attn_vt<<<dim3(HK, vt_ns(nkv)), 256, 0, st_>>>(q_.as<float>(), k_dst, v_dst, T, n_past_, nswa, ly.ring, kv_rows,
+                                                             scale, sink, at_.as<float>(), (Q8B *) oq_.p, vpb_.as<float>(), vcnt_.as<unsigned>());
+        } else if (H == 8 * HK && (vb_ ? vbgq == 1 || (vbgq == 2 && nk_now > da_min) : T == 1 && nk_now > da_min)) {
+            k_attn_gq<8><<<dim3(HK, gq_ns(ly.swa ? c.n_swa : o_.n_ctx), T), 256, 0, st_>>>(q_.as<float>(), k_dst, v_dst,
+                n_past_, nswa, ly.ring, kv_rows, scale, sink, at_.as<float>(), (Q8B *) oq_.p, gpb_.as<float>(), gcnt_.as<unsigned>(), dpos_);
+        } else if (T == 1 || vb_ || !pf_attn) {
+            const bool sp = (T == 1 || vb_) && !ly.swa && att_sp_ > 1 && n_past_ + T > att_smin_;   // the kernel splits a token past att_smin_ keys
+            if (sp)
+                k_attn<true><<<dim3(H, T, att_sp_), 256, 0, st_>>>(q_.as<float>(), k_dst, v_dst, H / HK, n_past_, nswa,
+                    ly.ring, kv_rows, sink, scale, at_.as<float>(), (Q8B *) oq_.p, dpos_, att_smin_, apart_.as<float>(), acnt_.as<unsigned>());
+            else
+                k_attn<false><<<dim3(H, T, 1), 256, 0, st_>>>(q_.as<float>(), k_dst, v_dst, H / HK, n_past_, nswa,
+                    ly.ring, kv_rows, sink, scale, at_.as<float>(), (Q8B *) oq_.p, dpos_, att_smin_, nullptr, nullptr);
+        } else {
+            static const bool pf2 = !getenv("G9_FLINT_PF2") || atoi(getenv("G9_FLINT_PF2")) != 0;
+            if (pf2) {
+                k_attn_pf2<<<dim3(HK, (T + PF2_TQ - 1) / PF2_TQ), PF2_THREADS, 0, st_>>>(q_.as<float>(), k_dst, v_dst, H, T,
+                    n_past_, nswa, ly.ring, kv_rows, sink, scale, at_.as<float>());
+            } else {
+                constexpr int TQ = 8, KT = 32;
+                k_attn_pf<TQ, KT, 8><<<dim3(HK, (T + TQ - 1) / TQ), 256, 0, st_>>>(q_.as<float>(), k_dst, v_dst, H, T,
+                    n_past_, nswa, ly.ring, kv_rows, sink, scale, at_.as<float>());
+            }
+            quantize_q8_1(at_.as<float>(), oq_.p, (int64_t) H * D, T, st_);
+        }
+        if (use_fold) {
+            fold_kv_[il]->ingest_prefill(k_dst, v_dst, (__half *) ly.k.p, (__half *) ly.v.p,
+                                         n_past_, T, st_, true, pf_lay, hot_lay);
+        }
     }
     static const bool nanchk = getenv("G9_FLINT_NAN") != nullptr;   // debug: the first non-finite value, by stage
     auto chk = [&](const char * what, const float * x, size_t n) {
@@ -976,7 +1028,7 @@ void Flint::run(int nt, bool all) {
     const FlintConfig & c = c_;
     const int E = c.n_embd;
     nt_ = nt; all_ = all;
-    vb_ = nt > 1 && nt <= FLINT_VB && flint_vb();
+    vb_ = !kv_fold_ && nt > 1 && nt <= FLINT_VB && flint_vb();
     norm_ready_ = shexp_done_ = false;
     for (int il = 0; il < c.n_layer; ++il) layer(il);
     const float * x = all ? h_.as<float>() : h_.as<float>() + (size_t) (nt - 1) * E;
@@ -999,7 +1051,7 @@ const float * Flint::forward(const int * toks, int nt, bool all) {
     // G9_FLINT_GWARM (default 1): the first decode of a variant runs without the graph, the capture comes on the next
     static const bool gwarm = !getenv("G9_FLINT_GWARM") || atoi(getenv("G9_FLINT_GWARM")) != 0;
     const int gv = att_sp_ > 1 && n_past_ + 1 > att_smin_ ? 1 : 0;
-    bool graph_ok = nt == 1 && !all && use_graph;
+    bool graph_ok = nt == 1 && !all && use_graph && !kv_fold_;
     if (graph_ok && gwarm && !dg_.has(DGraphs::key(1, gv)) && !(warmed_ & (1u << gv))) { warmed_ |= 1u << gv; graph_ok = false; }
     if (graph_ok) {
         embed_row(f_, *emb_, toks[0], pin_);
