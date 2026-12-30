@@ -21,6 +21,7 @@ static constexpr int FOLD_V_GROUP_SIZE = 32;   // KIVI per-token V quantization 
 static constexpr int FOLD_MAX_D        = 256;  // max supported head_dim
 static constexpr int FOLD_MAX_G        = 16;   // max GQA query heads per KV head in split-K decode
 static constexpr int FOLD_MAX_K        = 32;   // max adaptive unfolded cold pages per KV head
+static constexpr int FOLD_RES_SPLITS   = 4;    // parallel zero-drop residual splits per KV head
 static constexpr int FOLD_HOT_SINK_CAP = 4;    // sink tokens [0..S-1]
 static constexpr int FOLD_HOT_RING_LEN = 1024; // power-of-2 hot ring length (>> W*64 + 64)
 static constexpr int FOLD_HOT_RING_CAP = FOLD_HOT_SINK_CAP + FOLD_HOT_RING_LEN; // 1028 rows
@@ -32,6 +33,11 @@ static __host__ __device__ __forceinline__ int fold_hot_slot(int pos, int S) {
 // 10 x 3-bit codes per uint32_t word (bits [3*k .. 3*k+2], k=0..9).
 static __host__ __device__ __forceinline__ int fold_kivi3_words(int d) {
     return (d + 9) / 10;
+}
+
+// 16 x 2-bit codes per uint32_t word (bits [2*k .. 2*k+1], k=0..15) for asymmetric K3/V2 mode.
+static __host__ __device__ __forceinline__ int fold_v2_words(int d) {
+    return (d + 15) >> 4;
 }
 
 // Optimal 8-level (3-bit) Gaussian Lloyd-Max centroids for N(0, 1) (Max 1960 / PhaseAttn phase_q3).
@@ -59,12 +65,36 @@ static __device__ __forceinline__ float fold_lm3_dequant(uint32_t c) {
     }
 }
 
-// GFX906 single-cycle 3-bit unsigned bitfield extract (v_bfe_u32).
+// Optimal 4-level (2-bit) Gaussian Lloyd-Max centroids for N(0, 1) (Max 1960 / PhaseAttn phase_q2).
+// Symmetric midpoints: +/-0.9815988, 0.0.
+static __device__ __forceinline__ uint32_t fold_lm2_quant(float z) {
+    if (z >= 0.0f) return (z >= 0.9815988f) ? 3u : 2u;
+    return (z < -0.9815988f) ? 0u : 1u;
+}
+
+static __device__ __forceinline__ float fold_lm2_dequant(uint32_t c) {
+    switch (c & 3u) {
+        case 0u: return -1.5104176f;
+        case 1u: return -0.4527800f;
+        case 2u: return  0.4527800f;
+        default: return  1.5104176f;
+    }
+}
+
+// GFX906 single-cycle 3-bit / 2-bit unsigned bitfield extract (v_bfe_u32).
 static __device__ __forceinline__ uint32_t fold_ubfe3(uint32_t word, uint32_t bit_offset) {
 #if defined(__gfx906__) && defined(__HIP_DEVICE_COMPILE__)
     return __builtin_amdgcn_ubfe(word, bit_offset, 3u);
 #else
     return (word >> bit_offset) & 7u;
+#endif
+}
+
+static __device__ __forceinline__ uint32_t fold_ubfe2(uint32_t word, uint32_t bit_offset) {
+#if defined(__gfx906__) && defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_ubfe(word, bit_offset, 2u);
+#else
+    return (word >> bit_offset) & 3u;
 #endif
 }
 

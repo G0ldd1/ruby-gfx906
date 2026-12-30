@@ -96,13 +96,16 @@ inline size_t fold_kv_estimate_bytes(int n_folded, int n_head, int n_head_kv, in
     const size_t pf_bytes   = ctx * row_f16;
 
     const size_t max_chunks = (size_t) std::max(16, (max_ctx + FOLD_CHUNK_SIZE - 1) / FOLD_CHUNK_SIZE + 2);
-    const size_t words      = (size_t) fold_kivi3_words(head_dim);
+    const size_t k_words    = (size_t) fold_kivi3_words(head_dim);
+    const bool   v2bit      = (std::getenv("G9_FOLD_V2") && std::atoi(std::getenv("G9_FOLD_V2")) != 0);
+    const size_t v_words    = v2bit ? (size_t) fold_v2_words(head_dim) : k_words;
     const size_t n_vg       = D / FOLD_V_GROUP_SIZE;
 
-    const size_t k_codes = max_chunks * FOLD_CHUNK_SIZE * words * sizeof(uint32_t);
+    const size_t k_codes = max_chunks * FOLD_CHUNK_SIZE * k_words * sizeof(uint32_t);
+    const size_t v_codes = max_chunks * FOLD_CHUNK_SIZE * v_words * sizeof(uint32_t);
     const size_t k_meta  = max_chunks * D * 2;                        // __half
     const size_t v_meta  = max_chunks * FOLD_CHUNK_SIZE * n_vg * 2;   // __half
-    size_t per_layer = Hkv * (2 * k_codes + 2 * k_meta + 2 * v_meta);
+    size_t per_layer = Hkv * (k_codes + v_codes + 2 * k_meta + 2 * v_meta);
 
     if (!skip_radar) {
         const size_t G = (size_t) std::max(1, n_head / n_head_kv);
@@ -111,14 +114,15 @@ inline size_t fold_kv_estimate_bytes(int n_folded, int n_head, int n_head_kv, in
             k_max = std::max(1, std::min(FOLD_MAX_K, std::atoi(e)));
         }
         const size_t max_hot_s  = (FOLD_HOT_SINK_CAP + 6 * FOLD_CHUNK_SIZE + FOLD_CHUNK_SIZE - 1) / FOLD_CHUNK_SIZE;
-        const size_t max_splits = max_hot_s + (size_t) k_max;
+        const size_t max_splits = max_hot_s + (size_t) k_max + (size_t) FOLD_RES_SPLITS;
         const size_t radar =
             D * sizeof(float) +
             Hkv * (
                 D * sizeof(float) +
+                k_meta +                                              // d_v_page_mean (__half)
                 max_chunks * FOLD_SUBBLOCKS * D * sizeof(int8_t) +
                 max_chunks * FOLD_SUBBLOCKS * sizeof(float) +
-                G * D * (sizeof(float) + sizeof(int8_t)) +
+                G * D * (2 * sizeof(float) + sizeof(int8_t)) +        // d_q_scaled + d_q_pre_ir + d_q_ir_i8
                 G * sizeof(float) +
                 max_chunks * sizeof(float) +
                 FOLD_MAX_K * sizeof(int32_t) +

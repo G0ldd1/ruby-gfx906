@@ -47,8 +47,14 @@ From the temperature-scaled softmax distribution over the top-$K$ z-scores ($\ta
 $$p_r = \frac{\exp((z_r - z_0)/\tau)}{\sum_{j=0}^{K-1} \exp((z_j - z_0)/\tau)}, \qquad \text{PR} = \frac{1}{\sum_{r=0}^{K-1} p_r^2}, \qquad k_{\text{eff}} = \text{clamp}\!\left(\lceil \gamma \cdot \text{PR} \rceil,\; \min(k_{\min}, K),\; K\right)$$
 Sharp, needle-like retrieval produces low $\text{PR}$ (selecting closer to $k_{\min}$ pages); diffuse multi-fact attention produces higher $\text{PR}$ (expanding up to $k_{\max}$ pages). The selected $k_{\text{eff}}$ page indices are sorted ascending for L2 cache locality.
 
-### 1.5 GQA-Shared Split-K Wave64 FlashDecode
-`k_fold_v4_decode_split` processes all hot splits (sinks + hot tail, reading directly from FP16 ring buffers) and all $k_{\text{eff}}$ selected cold pages (dequantizing KIVI-3 + forward-RoPE in registers) in parallel across splits, sharing KV loads across all $G$ query heads in the GQA group. `k_fold_v4_combine` merges per-split `(m, l, o)` accumulators via online log-sum-exp, optionally adding learned per-head attention sink logits (`d_sink`, used by Flint) and applying the post-attention sigmoid gate (`d_gate`, used by Qwen3.5).
+### 1.5 GQA-Shared Split-K Wave64 FlashDecode & Zero-Drop Value Moment Residual
+`k_fold_v4_decode_split` processes all hot splits (sinks + hot tail, reading directly from FP16 ring buffers) and all $k_{\text{eff}}$ selected cold pages (dequantizing Lloyd-Max K/V + forward-RoPE in registers) in parallel across splits, sharing KV loads across all $G$ query heads in the GQA group.
+
+To avoid dropping the $M - k_{\text{eff}}$ unretrieved cold pages to zero on diffuse/dense contexts, `k_fold_v4_residual_split` (4 parallel splits per KV head, enabled by default via `G9_FOLD_RESIDUAL=1`) collapses all pruned pages $c \notin \text{Top-}k_{\text{eff}}$ into online log-sum-exp residual splits using each page's stored pre-RoPE key mean $\mu_c$, diagonal key std $\sigma_c$, and FP16 page value mean $\bar{v}_c$ over the RoPE-invariant subspace $M_{\text{IR}}$:
+$$\ell_{g, c} = \log(64) + (q^{\text{pre,scaled}}_{g, \text{IR}})^\top \mu_c + \min\!\left(\frac{\lambda_{\text{var}}}{2} \sum_{j \in M_{\text{IR}}} \left(q^{\text{pre,scaled}}_{g, j} \, \sigma_{c, j}\right)^2,\; 2.0\right)$$
+where $\lambda_{\text{var}} = 0.5$ by default (`G9_FOLD_RES_VAR`, set `0` for pure first-order Jensen lower bound). `k_fold_v4_combine` merges hot splits, selected cold splits, and residual splits via online log-sum-exp, optionally adding learned per-head attention sink logits (`d_sink`, used by Flint) and applying the post-attention sigmoid gate (`d_gate`, used by Qwen3.5).
+
+Optional asymmetric `K3 / V2` compression (`G9_FOLD_V2=1`) keeps keys at 8-level Lloyd-Max 3-bit while packing values onto 4-level optimal Gaussian Lloyd-Max 2-bit ($\{\pm 0.4528, \pm 1.5104\}$, 16 codes per `uint32_t`, with 1-step LSQ scale), reducing cold value code memory and HBM traffic by `38.5%`.
 
 ### 1.6 Memory Footprint & Exact Crossover Formula
 Per 128-dim KV head slice (`words = ceil(128/10) = 13` `uint32_t` words per token for K and V):
@@ -120,6 +126,9 @@ Passing `--kv fold` (or `--fold-kv` / `G9_KV=fold` / `G9_FOLD_KV=1`) always rout
 | `G9_FOLD_FORCE=1` | `0` (`1` in `g9-kld`) | Force Fold-KV even below the VRAM crossover point. |
 | `G9_FOLD_KMIN` / `G9_FOLD_KMAX` | `8` / `16` | Adaptive unfolded cold-page bounds per KV head (max `32`). |
 | `G9_FOLD_PR_TAU` | `0.7` | Softmax temperature on top-$K$ z-scores for Participation Ratio. |
+| `G9_FOLD_RESIDUAL` | `1` | Enable zero-drop value moment residual over pruned cold pages (`0` to disable). |
+| `G9_FOLD_RES_VAR` | `0.5` | Second-order diagonal key variance weight $\lambda_{\text{var}} \in [0, 1]$ in residual logits (`0` for first-order Jensen lower bound). |
+| `G9_FOLD_V2` | `0` | Asymmetric `K3 / V2` mode: 4-level Gaussian Lloyd-Max 2-bit values (`16` codes/`uint32_t`). |
 
 ---
 
@@ -184,8 +193,12 @@ Only mathematical formulations and architectural concepts actually used in this 
   - Reversible hot/cold virtual-memory KV cache split (flat on-accelerator FP16 hot window paired with a 3-bit KIVI cold archive that unfolds top-$k$ pages on demand).
   - Pre-RoPE RoPE-invariant subspace ($M_{\text{IR}}$) frequency cutoff ($\theta_i (B - 1) < \pi/2$) and centered pre-RoPE $M_{\text{IR}}$ centroid radar for cold-page retrieval.
   - Participation Ratio ($\text{PR} = 1 / \sum_r p_r^2$) applied to top-$K$ page scores to determine the adaptive unfolded page budget $k_{\text{eff}}$.
+- **HorizonKV** — A. Hart, *"HorizonKV Technical Report"* ([github.com/ashhart/HKV](https://github.com/ashhart/HKV)):
+  - Zero-Drop Value Moment Residual collapsing pruned cold blocks into virtual log-sum-exp residual splits merged in Split-K combine, anchored on the RoPE-invariant content subspace.
+- **RetrievalAttention / RetroInferV2** — Microsoft Research ([github.com/microsoft/RetrievalAttention](https://github.com/microsoft/RetrievalAttention)):
+  - Second-order diagonal key variance correction ($\frac{1}{2} q^\top \operatorname{diag}(\sigma_c^2) q$) for pruned cluster/page attention estimation.
 - **PhaseAttn v3.0** — J. Jackson, *"PhaseAttn: Co-Rotating Pre-RoPE Gauge Framing & Spherical Lattice KV Compression for Native 1M-Context LLMs"* ([github.com/jacksonjp0311-gif/phase-attn](https://github.com/jacksonjp0311-gif/phase-attn)):
-  - Pre-RoPE carrier mean subtraction prior to quantization and zero-shared-memory 8-level optimal Gaussian Lloyd-Max 3-bit quantization with LSQ scale refinement (`phase_q3`).
+  - Pre-RoPE carrier mean subtraction prior to quantization, zero-shared-memory 8-level (`phase_q3`) / 4-level (`phase_q2`) optimal Gaussian Lloyd-Max quantization with LSQ scale refinement, and asymmetric key-dominant rate allocation ($R_K > R_V$).
 - **Lloyd-Max Scalar Quantization** — J. Max, *"Quantizing for Minimum Distortion"* (IRE Trans. Inf. Theory, 1960); S. Lloyd (1982):
   - Optimal 8-level $\mathcal{N}(0, 1)$ scalar quantizer centroids and decision thresholds.
 - **KIVI** — Z. Liu et al., *"KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache"* (ICML 2024):
