@@ -4,6 +4,11 @@
 # Huihui abliterated Q8_0            29.0 GB   24.1     39.4 (84.3 %)       512.1          0.000456 (99.3 %)
 # Huihui abliterated UD-DW-Q4_K_M    16.6 GB   37.9     53.6 (80.3 %)       322.7          0.00045 (99.2 %)
 # unsloth UD-Q4_K_XL                 17.6 GB   35.8     52.7 (82.9 %)       314.4          -
+# two MI50 cards, g9-gen, tensor split bf16 (G9_TS_KB=4096 DRAFT_SHORTLIST ATTNQ_Q8 PF_MAX=0 TS_EXCH=bf16, --ctx 4096 --kv q8_0; pp512 --ctx 1400)
+# Quant                              Size      Decode   MTP1 (accepted)      Prefill(512)   KLD
+# Q8_0                               29.0 GB   42.2     70.1 (87.0 %)       730.0          0.000415 (99.1 % bf16)
+# Q4_K_M                             16.6 GB   58.0     80.5 (80.3 %)       512.1          0.00045 (99.2 %)
+# Q4_K_XL                            17.6 GB   54.2     77.0 (80.3 %)       508.2          -
 # two MI50 cards, tensor split bf16 (branch), 4007-token prompt:
 # Quant                              Size      Decode(MTP4)  Prefill(4007)  KLD
 # Q8_0                               29.0 GB   90.2          619.9          0.000415 (99.1 % bf16)

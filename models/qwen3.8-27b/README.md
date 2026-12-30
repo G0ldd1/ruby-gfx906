@@ -65,7 +65,20 @@ one-token decode, 0 of 2,113 columns differ. Log: [kld-mi50.txt](kld-mi50.txt).
 tok/s; MTP accepted 1.84 / 1.80 / 1.83 drafts a cycle. Q8_0 KLD is the `g9-kld` gate result; Q4_K_M is the
 previously recorded gate result; Q4_K_XL was not run through KLD here.
 
-### Two MI50 cards, tensor split bf16
+### Two MI50 cards, g9-gen (tensor split bf16)
+
+The same `g9-gen` commands as the one-MI50 table, with `G9_TSPLIT=0,1 G9_ATTN_PF_Q8=1 G9_ATTN_PF_MAX=0
+G9_TS_KB=4096 G9_DRAFT_SHORTLIST=1 G9_ATTNQ_Q8=1 G9_TS_EXCH=bf16`, `--ctx 4096 --kv q8_0` (`--ctx 1400` for pp512):
+
+| Quant | Size | Decode | Decode with MTP | Prefill (512) | Quality (KLD) |
+|---|---:|---:|---:|---:|---:|
+| Huihui abliterated Q8_0 | 29.0 GB | 42.2 | 70.1 (87.0 % accepted) | 730.0 | 0.000415 (99.1 % bf16) |
+| Huihui abliterated UD-DW-Q4_K_M | 16.6 GB | 58.0 | 80.5 (80.3 % accepted) | 512.1 | 0.00045 (99.2 %) |
+| unsloth UD-Q4_K_XL | 17.6 GB | 54.2 | 77.0 (80.3 % accepted) | 508.2 | — |
+
+tok/s; MTP accepted 1.87 / 1.80 / 1.80 drafts a cycle.
+
+### Two MI50 cards, server benchmark (4007-token prompt)
 
 Branch config (`G9_TSPLIT=0,1 G9_ATTN_PF_Q8=1 G9_TS_KB=4096 G9_DRAFT_SHORTLIST=1 G9_ATTNQ_Q8=1 G9_ATTN_PF_MAX=0
 G9_TS_EXCH=bf16`, `--ctx 262144 --kv q8_0 --mtp 4 --mtp-gap 2 --mtp-file none`), 4007-token prompt:
