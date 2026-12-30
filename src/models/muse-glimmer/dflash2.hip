@@ -917,9 +917,9 @@ DFlash2Drafter::DFlash2Drafter(const std::string & path, int64_t n_vocab, DFlash
 
     const bool want_ts = split_on();
     ts_ = want_ts && tgt_.peer.dev1 >= 0 && tgt_.peer.lm_split && tgt_.peer.ts_sum && tgt_.peer.ts_exec && tgt_.peer.lm_head_local;
-    if (want_ts && !ts_ && tgt_.peer.dev1 >= 0 && !tgt_.peer.lm_split)
-        fprintf(stderr, "dflash2: G9_DFL_TS=1 needs G9_GL_TS_LM=1 on G9_TSPLIT; keeping drafter on card %d\n", tgt_.peer.dev0);
     G9_CK(hipGetDevice(&dev_));
+    if (want_ts && !ts_)   // g9-gen and g9-server only fill in the peer when the head is split
+        fprintf(stderr, "dflash2: G9_DFL_TS=1 needs G9_TSPLIT and G9_GL_TS_LM=1: the drafter stays on card %d\n", dev_);
     if (ts_) {
         dev_ = tgt_.peer.dev0;
         nh_ = NH / 2; nkv_ = NKV / 2; f_ = F / 2;
