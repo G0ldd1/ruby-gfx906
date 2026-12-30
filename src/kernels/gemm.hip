@@ -1298,7 +1298,39 @@ static void grow(DevBuf & b, size_t bytes, hipStream_t s) {
     b.alloc(bytes);
 }
 
+// q4v: the group's int8 rows as one Q8_0 v4 matrix (64-row groups; a superblock is 2 x (fp16 scale, 32 int8), 17 words a lane).
+// Scales are stored times Q4V_S and the activations' scales divided by it, so small ones stay normal fp16 numbers.
+static constexpr float Q4V_S = 256.0f;
+__global__ void k_q4v_pack(const int8_t * __restrict__ wq, const float * __restrict__ ws, uint8_t * __restrict__ v4, int64_t N, int K) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;   // lane = row % 64: 64 rows of one superblock a wave
+    const int nsb = K / 64, lane = (int) (i % 64);
+    const int64_t g = i / 64 / nsb, n = g * 64 + lane;
+    const int sb = (int) (i / 64 % nsb);
+    if (n >= N) return;
+    const int4 * q = (const int4 *) (wq + n * K + sb * 64);
+    const int4 a = q[0], b = q[1], c = q[2], d = q[3];
+    const float * sc = ws + n * (K / 32) + 2 * sb;
+    const __half f0 = __float2half(sc[0] * Q4V_S), f1 = __float2half(sc[1] * Q4V_S);
+    const uint32_t h0 = *(const uint16_t *) &f0, h1 = *(const uint16_t *) &f1;
+    const uint32_t v[8] = {(uint32_t) a.x, (uint32_t) a.y, (uint32_t) a.z, (uint32_t) a.w, (uint32_t) b.x, (uint32_t) b.y, (uint32_t) b.z, (uint32_t) b.w};
+    uint8_t * o = v4 + ((size_t) g * nsb + sb) * 4352;
+    ((int4 *) o)[lane] = make_int4((int) (h0 | v[0] << 16), (int) (v[0] >> 16 | v[1] << 16), (int) (v[1] >> 16 | v[2] << 16), (int) (v[2] >> 16 | v[3] << 16));
+    ((int4 *) (o + 1024))[lane] = make_int4((int) (v[3] >> 16 | v[4] << 16), (int) (v[4] >> 16 | v[5] << 16), (int) (v[5] >> 16 | v[6] << 16), (int) (v[6] >> 16 | v[7] << 16));
+    ((int4 *) (o + 2048))[lane] = make_int4((int) (v[7] >> 16 | h1 << 16), c.x, c.y, c.z);
+    ((int4 *) (o + 3072))[lane] = make_int4(c.w, d.x, d.y, d.z);
+    ((uint32_t *) (o + 4096))[lane] = (uint32_t) d.w;
+}
+__global__ void k_q4v_xd(float * __restrict__ xd, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i < n) xd[i] *= 1.0f / Q4V_S;
+}
+
+size_t Gemm::Grp::v4_off() const {
+    const int64_t Nt = N(), K = w[0]->L.K;
+    return ((size_t) Nt * K + (size_t) Nt * (K / 32) * sp * 4 + (mn ? (size_t) Nt * (K / 16) * 4 : 0) + 255) & ~(size_t) 255;
+}
 size_t Gemm::Grp::bytes() const {
+    if (q4v) return v4_off() + (size_t) ((N() + 63) / 64) * (size_t) (w[0]->L.K / 64) * 4352;
     const int64_t Nt = N(), K = w[0]->L.K;
     if (!i8) return (size_t) Nt * K * 2;
     if (v3) return (size_t) Nt * K + (mn ? (size_t) Nt * (K / 16) * 4 : 0) + (size_t) Nt * (K / 16) + (size_t) Nt * (K / 256) * 4 +
@@ -1329,6 +1361,10 @@ void Gemm::dq_group(const Grp & g, void * dst, bool trans, hipStream_t s) {
         for (int j = 0; j < g.n; ++j) {
             dq8(*g.w[j], wq + (size_t) c * K, ws + (size_t) c * (K / 32) * g.sp, wm ? wm + (size_t) c * (K / 16) : nullptr, g.sp, s);
             c += g.w[j]->L.N;
+        }
+        if (g.q4v) {
+            const int64_t n = (Nt + 63) / 64 * 64 * (K / 64);
+            k_q4v_pack<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(wq, ws, (uint8_t *) dst + g.v4_off(), Nt, (int) K);
         }
         return;
     }
@@ -1419,6 +1455,8 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
             g.q8v = g.q8v && L.type == GGML_TYPE_Q8_0 && !L.row && L.g == 2 && L.W == 17 && L.rem == 0 && L.K % 128 == 0;
         }
     }
+    static const bool q4von = !(getenv("G9_MMQ_Q4V") && !strcmp(getenv("G9_MMQ_Q4V"), "0"));   // repack for the Q8_0 v4 kernels
+    g.q4v = g.i8 && !g.v3 && !g.q8v && g.sp == 1 && q4von && W[0]->L.K % 128 == 0;
     const int64_t N = g.N(), K = W[0]->L.K;
     static const bool f32out = getenv("G9_GEMM_OUT") && !strcmp(getenv("G9_GEMM_OUT"), "f32");
     static const bool notrans = getenv("G9_GEMM_NT") != nullptr;   // weights [N][K] (T, N GEMM) instead of [K][N] (N, N)
@@ -1702,6 +1740,10 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         q8.n = g.n; q8.c0[0] = 0;
         for (int j = 0; j < g.n; ++j) { q8.base[j] = g.w[j]->mat(0); q8.rg_bytes[j] = g.w[j]->L.rg_bytes; q8.c0[j + 1] = q8.c0[j] + g.w[j]->L.N; }
     }
+    if (g.q4v) {   // the whole group is one matrix
+        q8.n = 1; q8.c0[0] = 0; q8.c0[1] = N; q8.base[0] = (const uint8_t *) wp + g.v4_off(); q8.rg_bytes[0] = (size_t) (K / 64) * 4352;
+        k_q4v_xd<<<(unsigned) ((nb + 255) / 256), 256, 0, st_>>>(xd, nb);
+    }
     SplitOut so{};
     so.n = g.n; so.c0[0] = 0;
     for (int j = 0; j < g.n; ++j) { so.y[j] = out[j]; so.c0[j + 1] = so.c0[j] + g.w[j]->L.N; }
@@ -1734,10 +1776,11 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         const float * wr = (const float *) (wsi + (size_t) N * (K / 16)) + (size_t) N * (K / 256);
         if (ld) k_mmq3<true><<<gr, 256, 0, st_>>>(wq, wsi, wr, xq, xd, so, (int) N, (int) K, nt, swz);
         else k_mmq3<false><<<gr, 256, 0, st_>>>(wq, wsi, wr, xq, xd, so, (int) N, (int) K, nt, swz);
-    } else if (g.q8v) {
+    } else if (g.q8v || g.q4v) {
         static const bool pfon = !(getenv("G9_PF_MMQ") && !strcmp(getenv("G9_PF_MMQ"), "0"));   // next k-slice in flight
         bool pf = pfon && (int64_t) nt * K < ((int64_t) 1 << 31);   // k_mmq_pf: 32-bit offsets, one matrix a 128-row tile
-        for (int j = 0; j < g.n && pf; ++j)
+        if (g.q4v) pf = pf && q8.rg_bytes[0] * (size_t) ((N + 63) / 64) < ((size_t) 1 << 32);
+        for (int j = 0; j < g.n && pf && g.q8v; ++j)
             pf = q8.c0[j] % 128 == 0 && (uint64_t) q8.rg_bytes[j] * (uint64_t) ((g.w[j]->L.N + 63) / 64) < ((uint64_t) 1 << 32);
         static const bool pfasm = !(getenv("G9_PF_ASM") && !strcmp(getenv("G9_PF_ASM"), "0"));   // k_mmq_pf's hand-scheduled loop
         // k_mmq_sg: same bits as k_mmq_pf, less energy per output (faster at the power cap); N >= 2048 and no split-K, where

@@ -86,9 +86,11 @@ private:
         bool v3 = false;               // int8 per-16 group on k_mmq3 (G9_GEMM_V3=0: off)
         int sp = 1;                    // int8: scales a 32-block
         bool q8v = false;              // int8: Q8_0 v4 weights read by k_mmq itself (no dequant, no slot)
+        bool q4v = false;              // int8: weights repacked in the slot to the Q8_0 v4 layout, for k_mmq_sg / k_mmq_pf
         size_t bytes() const;          // slot bytes
+        size_t v4_off() const;         // q4v: offset of the repacked weights in the slot
         int64_t N() const { int64_t s = 0; for (int j = 0; j < n; ++j) s += w[j]->L.N; return s; }
-        bool operator==(const Grp & o) const { if (n != o.n || i8 != o.i8 || mn != o.mn || v3 != o.v3 || sp != o.sp || q8v != o.q8v) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
+        bool operator==(const Grp & o) const { if (n != o.n || i8 != o.i8 || mn != o.mn || v3 != o.v3 || sp != o.sp || q8v != o.q8v || q4v != o.q4v) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
     };
     void prefetch(int i);
     void run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt);
