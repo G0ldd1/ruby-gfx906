@@ -1792,6 +1792,8 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
         cur_ ^= 1;
         return;
     }
+    // G9_GL_PF_TS16: a prefill chunk's two sums cross as fp16 (tsplit.inc); never a pipeline stage's, decode's or verify's
+    const bool ts16 = comm_ && comm_->pf16 && !psum_ && gemm && nt > NMAX && E % 8 == 0;
 
     // ---- attention on xn_ (= rms(x) * attn_norm, q8_ its q8_1)
     if (gemm) {
@@ -1828,7 +1830,8 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
     else attn_dec(il, nt, p0);   // also the q8_1 of ao_ into q8_
     if (gemm) gemm_->run(Wo, ao_.as<float>(), (int64_t) Hq * HD, t_.as<float>(), E, nt);
     else mv(Wo, ao_.as<float>(), Wo.quant() ? q8_.p : nullptr, t_.as<float>(), nt);
-    ts_sum(t_.as<float>(), (size_t) nt * E);
+    if (ts16) comm_->sum_f16x(rank_, t_.as<float>(), (size_t) nt * E, st_);
+    else ts_sum(t_.as<float>(), (size_t) nt * E);
     if (gemm)
         launch_mix<1, false, false, false>(nt, E, xres_[cur_].as<float>(), t_.p, V(il, "post_attention_norm.weight"), c.post_eps,
             xres_[cur_ ^ 1].as<float>(), V(il, "ffn_norm.weight"), c.eps, xn_.p, nullptr, st_);
@@ -1871,7 +1874,8 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
             }
         }
     }
-    ts_sum(t_.as<float>(), (size_t) nt * E);
+    if (ts16) comm_->sum_f16x(rank_, t_.as<float>(), (size_t) nt * E, st_);
+    else ts_sum(t_.as<float>(), (size_t) nt * E);
     if (gemm && !last)
         launch_mix<1, false, false, false>(nt, E, xres_[cur_].as<float>(), t_.p, V(il, "post_ffw_norm.weight"), c.post_eps,
             xres_[cur_ ^ 1].as<float>(), V(il + 1, "attn_norm.weight"), c.eps, xn_.p, nullptr, st_);
