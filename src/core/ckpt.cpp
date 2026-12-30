@@ -16,7 +16,11 @@ CheckpointStore::CheckpointStore(std::vector<StateRegion> regions, int n_vram, s
 }
 
 CheckpointStore::~CheckpointStore() {
+    if (moving_) (void) hipStreamSynchronize(bg_);
+    moving_ = false;
     clear();
+    if (bg_) (void) hipStreamDestroy(bg_);
+    if (aside_) (void) hipFree(aside_);
     for (void * p : free_vram_) (void) hipFree(p);
     for (void * p : free_host_) { (void) hipHostFree(p); host_used_ -= per_; }
 }
@@ -51,7 +55,24 @@ void CheckpointStore::say(int what, const char * text) {
             per_ / 1048576.0, host_used_ / 1048576.0, host_budget_ / 1048576.0);
 }
 
+bool CheckpointStore::background(size_t keep_free) {
+    if (aside_) return true;
+    for (auto & r : regions_) if (r.s) return false;
+    size_t avail = 0, total = 0;
+    if (hipMemGetInfo(&avail, &total) != hipSuccess || avail < per_ + keep_free) return false;
+    if (hipMalloc(&aside_, per_) != hipSuccess) { (void) hipGetLastError(); aside_ = nullptr; return false; }
+    G9_CK(hipStreamCreate(&bg_));
+    return true;
+}
+
+void CheckpointStore::settle() const {
+    if (!moving_) return;
+    G9_CK(hipStreamSynchronize(bg_));
+    moving_ = false;
+}
+
 void CheckpointStore::discard_from(size_t first_length) {
+    if (!ckpt_keep_pinned()) settle();   // else its buffer is only written again by a save, which waits
     items_.remove_if([&](const Item & it) {
         if (it.prefix.size() < first_length) return false;
         if (it.vram) free_vram_.push_back(it.vram);
@@ -116,6 +137,7 @@ void * CheckpointStore::take_host(const Item * older_than) {
 }
 
 void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, const std::string & ident, bool before_tail) {
+    settle();
     // Refresh only if the state belongs to the same tokens and image spans.
     for (auto it = items_.begin(); it != items_.end(); ++it)
         if (it->prefix == prefix && it->ident == ident) {
@@ -156,8 +178,15 @@ void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, c
     if (item.vram) {
         copy_out(item.vram, hipMemcpyDeviceToDevice, s);
     } else if (item.host) {
-        copy_out(item.host, hipMemcpyDeviceToHost, s);
-        sync_all(s);
+        if (aside_ && !hold_) {
+            copy_out(aside_, hipMemcpyDeviceToDevice, s);
+            sync_all(s);   // as before: the state is taken when save() returns, whatever other streams write next
+            G9_CK(hipMemcpyAsync(item.host, aside_, per_, hipMemcpyDeviceToHost, bg_));
+            moving_ = true;
+        } else {
+            copy_out(item.host, hipMemcpyDeviceToHost, s);
+            sync_all(s);
+        }
     } else {
         say(3, "no room for a checkpoint anywhere: it is not kept, so this prefix will be read again");
         return;   // no room anywhere
@@ -180,6 +209,7 @@ size_t CheckpointStore::restore_longest(const std::vector<int32_t> & tokens, hip
 
 size_t CheckpointStore::restore_longest(const std::vector<int32_t> & tokens, hipStream_t s,
                                         const std::function<bool(const std::vector<int32_t> &, const std::string &)> & accept) {
+    settle();
     auto best = items_.end();
     for (auto it = items_.begin(); it != items_.end(); ++it) {
         const auto & p = it->prefix;
@@ -210,6 +240,7 @@ size_t CheckpointStore::longest(const std::vector<int32_t> & tokens) const {
 
 void CheckpointStore::each_prefix_of(const std::vector<int32_t> & tokens, size_t min_len, size_t max_len,
                                      const std::function<void(size_t, const void *, bool)> & f) const {
+    settle();
     for (const auto & it : items_) {
         const auto & p = it.prefix;
         if (!it.ident.empty() || p.size() <= min_len || p.size() > max_len || p.size() > tokens.size()) continue;

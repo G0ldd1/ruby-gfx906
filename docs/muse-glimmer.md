@@ -86,6 +86,7 @@ Pass these with `-e` in Docker.
 | `G9_GL_DRAFT_ADAPT` | 1 | With a DFlash-2 drafter: check only the drafts that are expected to pay for their time, and decode plainly for a few passes when drafting doesn't pay. Replies are the same. `0` checks every draft |
 | `G9_GL_BATCH` | 1 with `--slots` above 1 | Chats that write at the same time share each decode pass. `0` gives each chat a pass in turn |
 | `G9_DECODE_SHARE` | 0.35 | With several slots: the share of GPU time, 0 to 0.95, that writing chats keep while another chat's prompt is read |
+| `G9_GL_CKPT_BG` | 1 | With one slot on one card: a chat's checkpoint goes to system RAM in the background, over a copy on the card as large as one checkpoint (the log names its size). Replies are the same. `0`: each request waits for the copy |
 | `G9_GL_SLOT_KEEP` | 50 | A new request takes over a slot's chat when it keeps at least this percentage of that slot's tokens. `0` always takes the slot with the longest shared start |
 | `G9_GL_PREFIX_SHARE` | off | With several slots: copy a prompt prefix from another slot's cache instead of reading it again. `session`: only between requests of one [`X-Ruby-Session`](prompt-cache.md); a request without one shares with nobody. `all`: also between all requests without a session, for a server whose clients may see each other's prompts. Any other value is off |
 | `G9_GL_PREFIX_SHARE_MIN` | 512 | The fewest tokens a copy must save. Below that the tokens are read |

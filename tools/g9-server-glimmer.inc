@@ -1232,6 +1232,8 @@ private:
             b[0] = b[1] = 0;
             for (int k = 0; k < 2; ++k) for (auto & x : S.part[k]) b[k] += x.bytes;
             S.ck = std::make_unique<CheckpointStore>(all, getenv("G9_GL_CKPT_VRAM") ? std::max(0, atoi(getenv("G9_GL_CKPT_VRAM"))) : 0, ckpt_host_bytes() / S_.size());
+            // G9_GL_CKPT_BG (default 1): with one slot, a checkpoint's way to the host does not hold up its request
+            if (S_.size() == 1 && (!getenv("G9_GL_CKPT_BG") || atoi(getenv("G9_GL_CKPT_BG")) != 0)) (void) S.ck->background((size_t) 1 << 30);
         }
         m_->select(0);
         fprintf(stderr, "g9-server: Muse Glimmer: %.0f MB a checkpoint%s%s\n", (b[0] + b[1]) / 1048576.0,

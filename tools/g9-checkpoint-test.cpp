@@ -16,11 +16,15 @@ static void check(bool ok, const char * what) {
     if (!ok) throw std::runtime_error(what);
 }
 
+static bool g_background = false;   // every session's store copies to the host in the background
+
 struct Session {
     uint32_t * device = nullptr;
     std::vector<int32_t> current;
     CheckpointStore store;
-    Session(int slots, size_t host_budget) : store({{allocate(), sizeof(uint32_t)}}, slots, host_budget) {}
+    Session(int slots, size_t host_budget) : store({{allocate(), sizeof(uint32_t)}}, slots, host_budget) {
+        if (g_background) check(store.background(0), "no background copy");
+    }
     ~Session() { G9_CK(hipFree(device)); }
 
     uint32_t * allocate() {
@@ -226,6 +230,42 @@ static void test_server_path(bool drop, int device_slots, size_t host_budget) {
     }
 }
 
+// The background copy with a state large enough to be on its way for some ms: the caller writes the next state right behind a save,
+// saves again, restores, drops and frees while a copy runs. Every restore must give the state of its own save.
+static void test_background_copy() {
+#ifdef G9_SHIM_COUNTS
+    const size_t n = (size_t) 1 << 16;    // the shim's streams copy as late as they can
+#else
+    const size_t n = (size_t) 32 << 20;   // words: 128 MB
+#endif
+    uint32_t * d = nullptr;
+    G9_CK(hipMalloc((void **) &d, n * 4));
+    std::vector<uint32_t> out(n);
+    auto put = [&](uint32_t v) { G9_CK(hipMemsetD32((hipDeviceptr_t) d, (int) v, n)); };
+    auto holds = [&](uint32_t v) {
+        G9_CK(hipMemcpy(out.data(), d, n * 4, hipMemcpyDeviceToHost));
+        return std::all_of(out.begin(), out.end(), [&](uint32_t x) { return x == v; });
+    };
+    auto chat = [](int c) { return std::vector<int32_t>(300, 100 + c); };
+    for (int slots : {0, 1}) {
+        CheckpointStore store({{d, n * 4}}, slots, 3 * n * 4);
+        check(store.background(0), "background: no room for the copy on the card");
+        for (int c = 0; c < 6; ++c) { put(1000 + c); store.save(chat(c), nullptr); }   // back to back, buffers are taken over
+        put(1);
+        for (int c = 5; c >= 3 - slots; --c) {
+            check(store.restore_longest(chat(c), nullptr) == 300 && holds(1000 + c), "background: another state came back");
+            put(2);
+        }
+        put(7); store.save(chat(7), nullptr); put(8);
+        check(store.restore_longest(chat(7), nullptr) == 300 && holds(7), "background: restored before the copy was done");
+        put(9); store.save(chat(9), nullptr);
+        store.drop_after(0);   // while the copy runs
+        check(store.count() == 0, "background: a dropped checkpoint is still there");
+        put(10); store.save(chat(10), nullptr);   // and the store goes with a copy on its way
+    }
+    G9_CK(hipFree(d));
+}
+
 #ifdef G9_SHIM_COUNTS   // the CPU shim (tests/ckpt-image/hip_shim) counts pins: audit 12-16 cases
 // G9_CKPT_POOL: with the pool of pinned memory nearly full the store pins nothing more and evicts its oldest host checkpoint;
 // the newest is always kept
@@ -280,11 +320,7 @@ static void test_keep_pinned() {
 }
 #endif
 
-int main() {
-#ifdef G9_SHIM_COUNTS
-    test_pool();
-    test_keep_pinned();
-#endif
+static void test_all() {
     // the drop alone is enough; without it the repeated save must copy (G9_CKPT_REFRESH=0 fails the second pair)
     test_server_path(true, 2, 64);
     test_server_path(true, 0, 64);
@@ -337,6 +373,17 @@ int main() {
         s.prompt(tokens);
         check(s.store.count() == 1 && s.prompt(tokens) == 599, "one-buffer cache lost prompt end");
     }
-    std::puts("PASS checkpoint restore and cold-state parity, sys checkpoint, chat resume archive");
+}
+
+int main() {
+#ifdef G9_SHIM_COUNTS
+    test_pool();
+    test_keep_pinned();
+#endif
+    test_all();
+    g_background = true;
+    test_all();
+    test_background_copy();
+    std::puts("PASS checkpoint restore and cold-state parity, sys checkpoint, chat resume archive, background copy");
     return 0;
 }
