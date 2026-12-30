@@ -38,6 +38,18 @@ for m in lm both; do
 done
 grep -q "G9_GL_TS_LM=1 (split" "$O/lm-plain.log" || say FAIL "the head was not split"
 grep -q "tensor-split" "$O/both-draft.log" || say FAIL "the drafter was not split"
+# G9_GL_PF_TS16 rounds the sums a prompt exchanges, so its reply is compared with its own: cut in pieces, with the split head and
+# drafter, and with a drafter (which shares the exchange) it must stay the same.
+for m in ts16 ovl4 ovl13 all; do
+    x="-e G9_GL_PF_TS16=1"
+    case $m in ovl4) x="$x -e G9_GL_TS_OVERLAP=4" ;; ovl13) x="$x -e G9_GL_TS_OVERLAP=13" ;; all) x="$x -e G9_GL_TS_OVERLAP=13 -e G9_GL_TS_LM=1 -e G9_DFL_TS=1" ;; esac
+    envs base; G9_ENV="$G9_ENV $x"
+    LIMIT=180 run $m-long build/bin/g9-gen "$G" --ctx 8192 --temp 0 -n 60 -f tests/longprompt.txt $([ $m != all ] || echo --dflash-file "$D")
+    grep -q "G9_GL_PF_TS16: prefill sums cross as fp16" "$O/$m-long.log" || say FAIL "$m: the fp16 exchange was not on"
+    [ $m = ts16 ] || grep -q "G9_GL_TS_OVERLAP=.*overlap both directions" "$O/$m-long.log" || echo "NOTE $m: no overlap on this pair (P2P): the same path as ts16"
+    [ $m = ts16 ] && continue
+    if [ -s "$O/$m-long.out" ] && cmp -s "$O/ts16-long.out" "$O/$m-long.out"; then say PASS "$m = ts16"; else say FAIL "$m differs from ts16"; fi
+done
 if [ "${WHAT:-}" = state ]; then
     for m in base lm both; do
         envs $m
