@@ -970,12 +970,18 @@ private:
         }
         const int tiles = (limit + attention_tile - 1) / attention_tile;
         if (use_fold) {
-            const int n_gather = std::min(limit, pos + 1);
-            fold_kv[layer_idx]->gather_kv(sparse ? device_positions : nullptr, n_gather,
-                                          cache.k, cache.v, fold_k_buf.as<__half>(), fold_v_buf.as<__half>(),
-                                          pos + 1, s(), true, fold_lay);
-            attention_tiles<<<dim3(cfg.heads, tiles), block, 0, s()>>>(q, fold_k_buf.as<__half>(), fold_v_buf.as<__half>(),
-                nullptr, attention_partials, d, limit, position);
+            const bool fused = fold_kv[layer_idx]->indexed_mqa_decode(
+                q, sparse ? device_positions : nullptr,
+                cache.k, cache.v, attention_partials,
+                cfg.heads, d, limit, pos + 1, s(), true, fold_lay);
+            if (!fused) {
+                const int n_gather = std::min(limit, pos + 1);
+                fold_kv[layer_idx]->gather_kv(sparse ? device_positions : nullptr, n_gather,
+                                              cache.k, cache.v, fold_k_buf.as<__half>(), fold_v_buf.as<__half>(),
+                                              pos + 1, s(), true, fold_lay);
+                attention_tiles<<<dim3(cfg.heads, tiles), block, 0, s()>>>(q, fold_k_buf.as<__half>(), fold_v_buf.as<__half>(),
+                    nullptr, attention_partials, d, limit, position);
+            }
         } else {
             attention_tiles<<<dim3(cfg.heads, tiles), block, 0, s()>>>(q, cache.k, cache.v,
                 sparse ? device_positions : nullptr, attention_partials, d, limit, position);

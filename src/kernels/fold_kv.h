@@ -224,6 +224,15 @@ public:
                    int n_kv, hipStream_t stream,
                    bool is_ring = true, FoldKvLayout hot_layout = {});
 
+    // Fused indexed MQA tile attention directly over FP16 hot ring + Lloyd-Max cold archive.
+    // Writes partials in [n_heads, tiles, full_dim + 2] layout (unnormalized weighted V, max, sum)
+    // with tile size 32, eliminating the gather_kv -> FP16 scratch round-trip on NoPE indexed MQA.
+    bool indexed_mqa_decode(const float * d_q, const int32_t * d_positions,
+                            const __half * d_K_hot, const __half * d_V_hot,
+                            float * d_partials, int n_heads, int full_dim,
+                            int limit, int n_kv, hipStream_t stream,
+                            bool is_ring = true, FoldKvLayout hot_layout = {});
+
     // Run Fold-KV v4 decode for a single token (n_kv keys in K/V). Returns false when n_kv is still
     // within the hot-window / short-context threshold (caller falls back to dense FP16 FlashDecode).
     // When is_ring=true, d_K/d_V are indexed via fold_hot_slot(pos, S).

@@ -76,8 +76,8 @@ For `f16` fallback ($f=1.0$), $C^*$ is roughly **1,800 tokens** on Qwen3.8-27B (
 | File | Responsibility |
 | :--- | :--- |
 | `src/kernels/fold_kv.cuh` | Constants (`FOLD_CHUNK_SIZE=64`, `FOLD_HOT_RING_CAP=1028`, `FOLD_MAX_D=256`, `FOLD_MAX_G=16`, `FOLD_MAX_K=32`), `fold_hot_slot`, `fold_kivi3_words`, `gfx906` intrinsics (`v_bfe_u32`, `v_dot4_i32_i8`, Wave64 DPP/swizzle reductions). |
-| `src/kernels/fold_kv.h` | `FoldKvCache` host class (`init`, `reset`, `ingest`, `materialize_prefill`, `ingest_prefill`, `gather_kv`, `decode_attn`), `FoldKvLayout` strided layout descriptor, and pure-host auto-routing estimators (`fold_kv_estimate_bytes`, `fold_kv_should_enable`, `fold_kv_resolve_fallback`). |
-| `src/kernels/fold_kv.hip` | All 11 HIP kernels (`k_fold_v4_init_mu`, `k_fold_v4_pack_batch`, `k_fold_v4_unpack_cold`, `k_fold_v4_copy_hot_to_lin`, `k_fold_v4_copy_lin_to_hot`, `k_fold_v4_gather_kv`, `k_fold_v4_prep_q`, `k_fold_v4_score_pages`, `k_fold_v4_select_pages`, `k_fold_v4_decode_split`, `k_fold_v4_combine`). |
+| `src/kernels/fold_kv.h` | `FoldKvCache` host class (`init`, `reset`, `ingest`, `materialize_prefill`, `ingest_prefill`, `gather_kv`, `indexed_mqa_decode`, `decode_attn`), `FoldKvLayout` strided layout descriptor, and pure-host auto-routing estimators (`fold_kv_estimate_bytes`, `fold_kv_should_enable`, `fold_kv_resolve_fallback`). |
+| `src/kernels/fold_kv.hip` | All 13 HIP kernels (`k_fold_v4_init_mu`, `k_fold_v4_pack_batch`, `k_fold_v4_unpack_cold`, `k_fold_v4_copy_hot_to_lin`, `k_fold_v4_copy_lin_to_hot`, `k_fold_v4_gather_kv`, `k_fold_v4_indexed_mqa_tiles`, `k_fold_v4_prep_q`, `k_fold_v4_score_pages`, `k_fold_v4_select_pages`, `k_fold_v4_decode_split`, `k_fold_v4_residual_split`, `k_fold_v4_combine`). |
 | `src/core/fit.h`, `src/core/fit.cpp` | `fold_kv_enabled(kv_type)` flag detection and Fold-KV-aware VRAM fit plans (`fit_qwen_est`, `fit_flint`, `fit_glimmer_est`). |
 | `tools/g9-gen.cpp`, `tools/g9-kld.cpp`, `tools/g9-server.cpp` | `--kv fold`, `--fold-kv`, and `--fallback-kv <mode>` CLI parsing. |
 
@@ -90,8 +90,8 @@ Backends store KV caches in different memory layouts (token-major `[T, Hkv, d]`,
 2. **Decode (`nt == 1`)**:
    - Backend writes the new token directly to `slot = fold_hot_slot(n_past, FOLD_HOT_SINK_CAP)` in its per-layer FP16 hot ring.
    - `ingest` packs any page that just crossed the hot window boundary.
-   - **Radar path** (Qwen3.5, Glimmer, Flint, Cascade-3): `decode_attn` runs `prep_q -> score_pages -> select_pages -> decode_split -> combine`. When `M == 0` or `M <= k_min` (short context where all history still fits inside the 1,028-row hot ring), `decode_attn` returns `false` and the backend runs its native dense FP16 FlashDecode directly on the hot ring.
-   - **Native-indexer path** (NemoChonk, `skip_radar = true`): NemoChonk's own sparse indexer selects top-$k$ token positions, and `gather_kv` materializes only those positions from KIVI-3 + hot ring into a contiguous FP16 buffer for NemoChonk's native indexed MQA kernel.
+   - **Radar path** (Qwen3.5, Glimmer, Flint, Cascade-3): `decode_attn` runs `prep_q -> score_pages -> select_pages -> decode_split (+ residual_split) -> combine` (with optional `G9_FOLD_STRIDE > 1` periodic page-selection reuse when `M` is unchanged). When `M == 0` or `M <= k_min` (short context where all history still fits inside the 1,028-row hot ring), `decode_attn` returns `false` and the backend runs its native dense FP16 FlashDecode directly on the hot ring.
+   - **Native-indexer path** (NemoChonk, `skip_radar = true`): NemoChonk's own sparse indexer selects top-$k$ token positions, and `indexed_mqa_decode` (`k_fold_v4_indexed_mqa_tiles`) fuses hot-ring FP16 reads and cold-archive Lloyd-Max K/V dequantization directly into NemoChonk's `attention_partials` tiles (`[heads, tiles, d+2]`) consumed by `merge_attention`, eliminating the per-layer `gather_kv -> FP16 scratch` round-trip during decode.
 
 ### 2.3 Backend Integration Matrix
 | Backend | Source Files | Folded Layers | Layout (`row_stride`, `head_stride`) | Radar | Native Fallback Modes |
@@ -100,7 +100,7 @@ Backends store KV caches in different memory layouts (token-major `[T, Hkv, d]`,
 | **Muse Glimmer 1.5** | `src/models/muse-glimmer/glimmer.hip` | Global NoPE layers (`!is_swa`) | Token-major `(Hkv*d, d)` | Enabled (`d=128`, NoPE `rope_dims=0`) | `f16`, `q8_0`, `f16-q8_0` |
 | **Flint** | `src/models/flint/flint.hip` | Full NoPE layers (`!swa && !rope`) | Head-major `(d, rows*d)` | Enabled (`d=128/256`, NoPE, learned `d_sink`) | `f16` |
 | **Nemotron-Cascade-3** | `src/models/nemotron-cascade3/cascade.hip` | 6 NoPE attention layers (`Hkv=2, G=16`) | Interleaved `(512, 128)` | Enabled (`d=128`, NoPE) | `f16` |
-| **NemoChonk** | `src/models/nemochonk/nemochonk.hip` | 8 indexed MQA layers (`d=256` split as `2 x 128`) | Token-major `(d, 128)` | Disabled (`skip_radar=true`, uses `gather_kv`) | `f16` |
+| **NemoChonk** | `src/models/nemochonk/nemochonk.hip` | 8 indexed MQA layers (`d=256` split as `2 x 128`) | Token-major `(d, 128)` | Disabled (`skip_radar=true`, fused `indexed_mqa_decode`) | `f16` |
 
 ---
 
@@ -129,6 +129,7 @@ Passing `--kv fold` (or `--fold-kv` / `G9_KV=fold` / `G9_FOLD_KV=1`) always rout
 | `G9_FOLD_RESIDUAL` | `1` | Enable zero-drop value moment residual over pruned cold pages (`0` to disable). |
 | `G9_FOLD_RES_VAR` | `0.5` | Second-order diagonal key variance weight $\lambda_{\text{var}} \in [0, 1]$ in residual logits (`0` for first-order Jensen lower bound). |
 | `G9_FOLD_V2` | `0` | Asymmetric `K3 / V2` mode: 4-level Gaussian Lloyd-Max 2-bit values (`16` codes/`uint32_t`). |
+| `G9_FOLD_STRIDE` | `1` | Periodic cold-page radar stride (`1..16`); when `> 1` and `M` is unchanged, reuses `d_sel_pages` across steps to amortize scoring/selection. |
 
 ---
 
@@ -142,17 +143,21 @@ Passing `--kv fold` (or `--fold-kv` / `G9_KV=fold` / `G9_FOLD_KV=1`) always rout
 | **128K** (`123,200` prompt tok) | `--kv f16` | `21.3 GB` | `120.9` | `26.5` | `2/2` (`1857, 7128`) |
 | **128K** (`123,200` prompt tok) | `--kv fold` | **`15.9 GB` (`-5.4 GB`)** | `117.3` | **`32.2` (`+21.5%`)** | `1/2` (`1850` vs `1857`, `7128` exact) |
 
-### 4.2 NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS (`2b385e0` / `0e89ea9`, CI Runs `52642397672` & `52648506751`)
+### 4.2 NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS (`2b385e0` / `0e89ea9` / `22b7193`, CI Runs `52642397672`, `52648506751` & `52649671641`)
 8 folded indexed MQA layers (`d=256` packed as `2 x 128`, `skip_radar=true`, `cache_per_token`: `10,244 B/tok` $\to$ `4,868 B/tok`, `2.10x` reduction including the uncompressed FP16 indexer keys):
 
-| Context | Mode | Free VRAM After Load | Prefill (tok/s) | Decode (tok/s) | Needle Recall |
+| Context | Mode | Free VRAM After Load | Prefill (tok/s) | Decode (tok/s) | Needle / Output Parity |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **2.5K** | `--kv f16` | — | `286.1` | `67.1` | — |
-| **2.5K** | `--kv fold` (forced) | — | `289.6` | `66.1` (`98.5%`) | — |
+| **2.5K** | `--kv f16` | `7.15 GiB` | `288.4` | `67.5` | baseline |
+| **2.5K** | `--kv fold` (forced) | `7.15 GiB` | `287.4` | `66.4` (`98.4%`) | exact match |
 | **16K** | `--kv f16` | `7.54 GB` | `215.6` | `21.1` | — |
 | **16K** | `--kv fold` | **`7.60 GB`** | `217.5` | **`24.4` (`+15.6%`)** | — |
 | **32K** | `--kv f16` | `7.37 GB` | `186.1` | `14.0` | `2/2` (`534, 1850`) |
 | **32K** | `--kv fold` | **`7.51 GB`** | `188.7` | **`15.2` (`+8.6%`)** | `2/2` (`534, 1850`) |
+| **64K** (`55,706` prompt tok) | `--kv f16` | `6.55 GiB` | `147.8` | `8.36` | baseline |
+| **64K** (`55,706` prompt tok) | `--kv fold` | **`6.82 GiB` (`+285.2 MB`)** | **`150.1` (`+1.6%`)** | **`8.91` (`+6.6%`)** | exact match (`ID-0125`) |
+| **128K** (`112,112` prompt tok) | `--kv f16` | `5.93 GiB` | `105.4` | `4.56` | baseline |
+| **128K** (`112,112` prompt tok) | `--kv fold` | **`6.47 GiB` (`+589.3 MB`)** | **`107.1` (`+1.6%`)** | **`4.82` (`+5.6%`)** | exact match (`ID-0251`) |
 
 **`g9-kld` quality gate (`c=512`, 2 chunks, 510 scored positions, `cold_pages=1` at `n_kv=262`)**:
 
@@ -196,7 +201,9 @@ Only mathematical formulations and architectural concepts actually used in this 
 - **HorizonKV** — A. Hart, *"HorizonKV Technical Report"* ([github.com/ashhart/HKV](https://github.com/ashhart/HKV)):
   - Zero-Drop Value Moment Residual collapsing pruned cold blocks into virtual log-sum-exp residual splits merged in Split-K combine, anchored on the RoPE-invariant content subspace.
 - **RetrievalAttention / RetroInferV2** — Microsoft Research ([github.com/microsoft/RetrievalAttention](https://github.com/microsoft/RetrievalAttention)):
-  - Second-order diagonal key variance correction ($\frac{1}{2} q^\top \operatorname{diag}(\sigma_c^2) q$) for pruned cluster/page attention estimation.
+  - Second-order diagonal key variance correction ($\frac{1}{2} q^\top \operatorname{diag}(\sigma_c^2) q$) for pruned cluster/page attention estimation, and fused sparse-attention dequantization without intermediate KV gather buffers.
+- **StrideKV** — iPPLab ([github.com/iPPLab/StrideKV](https://github.com/iPPLab/StrideKV)):
+  - Periodic retrieval-stride reuse (`G9_FOLD_STRIDE`), amortizing cold-page scoring and selection across consecutive decode steps while the cold page count $M$ is unchanged.
 - **PhaseAttn v3.0** — J. Jackson, *"PhaseAttn: Co-Rotating Pre-RoPE Gauge Framing & Spherical Lattice KV Compression for Native 1M-Context LLMs"* ([github.com/jacksonjp0311-gif/phase-attn](https://github.com/jacksonjp0311-gif/phase-attn)):
   - Pre-RoPE carrier mean subtraction prior to quantization, zero-shared-memory 8-level (`phase_q3`) / 4-level (`phase_q2`) optimal Gaussian Lloyd-Max quantization with LSQ scale refinement, and asymmetric key-dominant rate allocation ($R_K > R_V$).
 - **Lloyd-Max Scalar Quantization** — J. Max, *"Quantizing for Minimum Distortion"* (IRE Trans. Inf. Theory, 1960); S. Lloyd (1982):
