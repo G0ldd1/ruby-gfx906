@@ -60,7 +60,7 @@ Across $L$ folded attention layers at context length $C$, Fold-KV allocates:
 $$\text{VRAM}_{\text{fold}}(C) \approx L \cdot \min(C, 1028) \cdot b_{\text{f16}} + C \cdot b_{\text{f16}} + L \cdot C \cdot r \cdot b_{\text{f16}} + \text{fixed\_scratch}$$
 where the first term is the per-layer FP16 hot ring (`1028` rows), the second term is the single shared linear FP16 prefill/gather scratch layer, and the third term is the compressed archive. Compared against a fallback format costing $b_{\text{fb}} = f \cdot b_{\text{f16}}$ per token per layer ($f=1.0$ for `f16`, $f \approx 0.53$ for `q8_0`, $f \approx 0.27$ for `tq4`), Fold-KV uses less VRAM once:
 $$C > C^* \approx \frac{1028\, L}{L(f - r) - 1}$$
-For `f16` fallback ($f=1.0$), $C^*$ is roughly **1,800 tokens** on Qwen3.8-27B ($L=16$), **2,100 tokens** on Glimmer/Flint, **2,200 tokens** on Cascade-3 ($L=6$), and **2,600 tokens** on NemoChonk ($L=8$, `skip_radar=true`). Against `q8_0` fallback ($f \approx 0.53$), $C^*$ rises to ~5,000–6,000 tokens.
+For `f16` fallback ($f=1.0$), $C^*$ is roughly **1,800 tokens** on Qwen3.8-27B ($L=16$), **1,850 tokens** on NemoChonk ($L=8$, `skip_radar=true`), **2,100 tokens** on Glimmer/Flint, and **2,200 tokens** on Cascade-3 ($L=6$). Against `q8_0` fallback ($f \approx 0.53$), $C^*$ rises to ~5,000–6,000 tokens.
 
 ---
 
@@ -94,7 +94,7 @@ Backends store KV caches in different memory layouts (token-major `[T, Hkv, d]`,
 | **Muse Glimmer 1.5** | `src/models/muse-glimmer/glimmer.hip` | Global NoPE layers (`!is_swa`) | Token-major `(Hkv*d, d)` | Enabled (`d=128`, NoPE `rope_dims=0`) | `f16`, `q8_0`, `f16-q8_0` |
 | **Flint** | `src/models/flint/flint.hip` | Full NoPE layers (`!swa && !rope`) | Head-major `(d, rows*d)` | Enabled (`d=128/256`, NoPE, learned `d_sink`) | `f16` |
 | **Nemotron-Cascade-3** | `src/models/nemotron-cascade3/cascade.hip` | 6 NoPE attention layers (`Hkv=2, G=16`) | Interleaved `(512, 128)` | Enabled (`d=128`, NoPE) | `f16` |
-| **NemoChonk** | `src/models/nemochonk/nemochonk.hip` | 8 indexed MQA layers (`d=512` split as `4 x 128`) | Token-major `(d, 128)` | Disabled (`skip_radar=true`, uses `gather_kv`) | `f16` |
+| **NemoChonk** | `src/models/nemochonk/nemochonk.hip` | 8 indexed MQA layers (`d=256` split as `2 x 128`) | Token-major `(d, 128)` | Disabled (`skip_radar=true`, uses `gather_kv`) | `f16` |
 
 ---
 
@@ -133,8 +133,8 @@ Passing `--kv fold` (or `--fold-kv` / `G9_KV=fold` / `G9_FOLD_KV=1`) always rout
 | **128K** (`123,200` prompt tok) | `--kv f16` | `21.3 GB` | `120.9` | `26.5` | `2/2` (`1857, 7128`) |
 | **128K** (`123,200` prompt tok) | `--kv fold` | **`15.9 GB` (`-5.4 GB`)** | `117.3` | **`32.2` (`+21.5%`)** | `1/2` (`1850` vs `1857`, `7128` exact) |
 
-### 4.2 NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS (`2b385e0`, CI Run `52642397672`)
-8 folded indexed MQA layers (`d=512` packed as `4 x 128`, `skip_radar=true`, `cache_per_token`: `10,244 B/tok` $\to$ `4,868 B/tok`, `2.10x` reduction including the uncompressed FP16 indexer keys):
+### 4.2 NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS (`2b385e0` / `0e89ea9`, CI Runs `52642397672` & `52648506751`)
+8 folded indexed MQA layers (`d=256` packed as `2 x 128`, `skip_radar=true`, `cache_per_token`: `10,244 B/tok` $\to$ `4,868 B/tok`, `2.10x` reduction including the uncompressed FP16 indexer keys):
 
 | Context | Mode | Free VRAM After Load | Prefill (tok/s) | Decode (tok/s) | Needle Recall |
 | :--- | :--- | :---: | :---: | :---: | :---: |
