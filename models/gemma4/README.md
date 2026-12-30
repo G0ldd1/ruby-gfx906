@@ -31,10 +31,21 @@ build/bin/g9-server ./gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf --host 127.0.0.1 --port
 
 The head beside the model is found by itself: up to 5 drafts a cycle, and a chain stops at a draft that leads the second choice by less than
 2. Where the reply repeats an earlier stretch of the chat (a file being edited, a tool result), the next 7 tokens are drafted from there
-instead, at no cost. `--mtp N` (1 to 7) and `--mtp-gap X` change the head's part, `--mtp 0` turns all drafts off. The model's authors suggest `temperature` 1.0, `top_k` 64 and `top_p` 0.95.
+instead, at no cost. How far the head goes is learnt as the reply is written: one or two drafts in prose, all of them in
+code. `--mtp N` (1 to 7) is the most it may draft, `--mtp-gap X` the lead a draft needs, `--mtp 0` turns all drafts off. The model's authors suggest `temperature` 1.0, `top_k` 64 and `top_p` 0.95.
 
 [`ruby plan`](../../docs/planning.md) and `g9-info MODEL.gguf --fit` show the context that fits before you load it. The whole 262,144 tokens take
 about 25 GB with the head.
+
+## Files tried
+
+| File | Size | Context that fits | VRAM at 262,144 tokens | Writing without the head | Prose and code with it |
+|---|---|---|---|---|---|
+| UD-Q4_K_XL | 17.0 GB | 262,144 | 22.9 GiB | 125 tok/s | 144 and 231 |
+| UD-Q6_K_XL | 23.3 GB | 262,144 | 28.8 GiB | 92 tok/s | 105 and 148 |
+
+`g9-gen`, 300 tokens, greedy, one MI50 at 150 W. The 6-bit file reads 40 % more bytes a token and writes 26 to 36 % slower, so the 4-bit one
+is the one measured everywhere else on this page. Q8_0 (26.9 GB) was not tried: it leaves no room for the whole context.
 
 ## What works
 

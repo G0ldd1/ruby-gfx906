@@ -2,6 +2,7 @@
 #include "ckpt.h"
 #include "device.h"
 #include "fit.h"
+#include <cstdlib>
 #include "gemma4_config.h"
 #include "suffix_ctl.h"
 #include <memory>
@@ -69,9 +70,25 @@ public:
 
 // Where a cycle's drafts come from: the text so far when its end repeats an earlier stretch (a file being edited, a tool result quoted),
 // which costs nothing, else the drafter. A lookup needs a longer match after its drafts were turned down, a shorter one after they held.
+//
+// How far the drafter goes is learnt as the reply is written. A column more in the check costs about a quarter of a decode step, and it
+// pays only when every draft before it holds too. held[k]: how often draft k held when the ones before it did (a running mean). The
+// chain goes on while the chance that it holds that far is above `worth`; every 12th cycle tries one more, so the means stay alive.
+// Prose keeps one or two drafts, code all of them. The reply is the same at any depth.
 class Gemma4Drafts {
     SuffixIndex ix;
     int need = 10;
+    float held[Gemma4::few] = {0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f};
+    long cycles = 0;
+    const float worth = getenv("G9_GEMMA_DRAFT_WORTH") ? (float) atof(getenv("G9_GEMMA_DRAFT_WORTH")) : 0.6f;   // 0: always the whole depth
+    int far(int depth) {
+        if (worth <= 0) return depth;
+        float p = 1;
+        int d = 0;
+        while (d < depth && (p *= held[d]) >= worth) ++d;
+        if (++cycles % 12 == 0) ++d;
+        return std::min(d, depth);
+    }
 public:
     bool from_text = false;   // the last propose()
     int propose(Gemma4 & m, const std::vector<int32_t> & seen, int32_t next, int most, int depth, float gap, int32_t * out) {
@@ -82,10 +99,16 @@ public:
         auto at = [&](int i) { return i + 1 < n ? seen[i] : next; };
         const auto hit = ix.find(seen.data(), seen.size(), at, n, out, std::min(most, Gemma4::few - 1), need, true, true);
         if (hit.c > 0) { from_text = true; return hit.c; }
-        return m.has_draft() ? m.draft(next, std::min(most, depth), gap, out) : 0;
+        if (!m.has_draft()) return 0;
+        const int d = std::min(most, far(depth));
+        return d > 0 ? m.draft(next, d, gap, out) : 0;
     }
     void result(int drafted, int kept) {
-        if (!from_text || !drafted) return;
+        if (!from_text) {   // drafts 0 .. kept - 1 held, draft `kept` (if there was one) did not; nothing is known of the ones after it
+            for (int k = 0; k < drafted && k <= kept && k < Gemma4::few; ++k) held[k] += ((k < kept ? 1.0f : 0.0f) - held[k]) / 16;
+            return;
+        }
+        if (!drafted) return;
         need = kept == drafted ? std::max(6, need - 1) : kept * 2 < drafted ? std::min(32, need + 4) : need;
     }
 };
