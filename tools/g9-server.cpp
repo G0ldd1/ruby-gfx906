@@ -2114,8 +2114,8 @@ private:
         Qwen35 & m = *m_;
         const int s = m.slot();
         // tensor split: share the chunk gaps with the other chats' decode only; waiting prompts are admitted (and read)
-        // after this read ends, not nested inside it
-        if (!in_chunk && m.tsplit()) { pay(); m.use_slot(s); return; }
+        // after this read ends, not nested inside it (row split keeps its old reading order)
+        if (!in_chunk && m.tsplit() && !m.rsplit()) { pay(); m.use_slot(s); return; }
         if (in_chunk) { in_chunk_ = true; pay(); in_chunk_ = false; }
         else {
             if (!split_hop_) pay();
@@ -2285,10 +2285,12 @@ private:
                 const int p = next_prompt(SIZE_MAX);
                 if (p >= 0) {
                     mark_ = clk::now(); read_prompt(p);
-                    admit();   // requests that arrived during the read take a free slot
-                    // another prompt waits for its read: keep the decode debt and read it before paying it out, so a short
-                    // read's debt cannot finish the other slot's whole reply with the waiting chat still untouched
-                    if (next_prompt(SIZE_MAX) >= 0) {
+                    // tensor split only: admit requests that arrived during the read, and if another prompt waits for its
+                    // read keep the decode debt and read it before paying it out (a short read's debt could otherwise
+                    // finish the other slot's whole reply with the waiting chat still untouched)
+                    const bool ts_only = m_->tsplit() && !m_->rsplit();
+                    if (ts_only) admit();
+                    if (ts_only && next_prompt(SIZE_MAX) >= 0) {
                         const double d = std::chrono::duration<double, std::milli>(clk::now() - mark_).count();
                         owed_ += d * share_ / (1 - share_);
                         continue;

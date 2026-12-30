@@ -78,6 +78,7 @@ template <bool BF> struct TsEx {
         if (!BF) { const __half h = __float2half(v); const __half_raw r = h; return r.x; }
         uint32_t x;
         __builtin_memcpy(&x, &v, 4);
+        if ((x & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((x >> 16) | 0x0040u);   // NaN stays NaN (no rounding overflow)
         x += 0x7fff + ((x >> 16) & 1);   // round to nearest even, then keep the top half
         return (uint16_t) (x >> 16);
     }
@@ -239,12 +240,17 @@ struct TsComm {
     void p2p_init();
     void p2p_free();
     int * fl(int r, int q, int slot) const { return dfl[r][q] + (size_t) slot * TS_NB * TS_FS; }
+    // Row split shares these buffers and TsComm::join's fixed TS_FLOATS slots: it keeps that piece size and the fp32
+    // exchange (G9_TS_KB / G9_TS_EXCH are tensor-split options). Tensor split uses the configured piece and exchange.
+    bool row_split = false;
+    size_t xpiece() const { return row_split ? TS_FLOATS : ts_piece(); }
+    int xexch() const { return row_split ? 0 : ts_exch(); }
 
-    TsComm(int a, int b, int roww_ = 0) : roww(roww_) {
+    TsComm(int a, int b, int roww_ = 0, bool rs = false) : roww(roww_), row_split(rs) {
         dev[0] = a; dev[1] = b;
-        if (ts_exch()) fprintf(stderr, "g9: tensor split: %s all-reduce exchange (G9_TS_EXCH)\n",
+        if (!row_split && ts_exch()) fprintf(stderr, "g9: tensor split: %s all-reduce exchange (G9_TS_EXCH)\n",
                                ts_exch() == 1 ? "f16" : ts_exch() == 2 ? "bf16" : "i8 (per-32 scale)");
-        if (ts_exch() == 3) {
+        if (!row_split && ts_exch() == 3) {
             if (roww % 32) throw std::runtime_error("G9_TS_EXCH=i8 needs n_embd a multiple of 32");   // every sum is whole rows
         }
         const unsigned fl = hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped;
@@ -254,7 +260,7 @@ struct TsComm {
             memset(rflg[r], 0, RS_FLAGS * 4);
             memset(rbuf[r], 0, RS_INTS * 4);   // k_ffn2's flags live in it
         }
-        for (int r = 0; r < 2; ++r) G9_CK(hipHostMalloc((void **) &buf[r], 2 * ts_piece() * 4, fl));
+        for (int r = 0; r < 2; ++r) G9_CK(hipHostMalloc((void **) &buf[r], 2 * xpiece() * 4, fl));
         G9_CK(hipHostMalloc((void **) &flags, FLAG_INTS * 4, fl));
         G9_CK(hipHostMalloc((void **) &err, 2 * TS_ERR * 4, fl));
         memset(flags, 0, FLAG_INTS * 4);
@@ -288,8 +294,8 @@ struct TsComm {
     }
     // rank r's half of x[0, n) plus the other's, in place, on stream s of rank r's card
     void sum(int r, float * x, size_t n, hipStream_t s) {
-        const int ex = ts_exch();
-        const size_t piece = ts_piece();
+        const int ex = xexch();
+        const size_t piece = xpiece();
         for (size_t o = 0; o < n; o += piece) {
             const int m = (int) std::min(piece, n - o);
             const uint32_t q = ++seq[r];
@@ -453,7 +459,7 @@ struct TsGroup {
     std::unique_ptr<TsWorker> worker;
     bool inside = false;   // a fanned-out call is running: its inner calls (prefill -> forward_n -> ..) stay local
     uint64_t job = 0;      // its ticket (TsWorker::post)
-    TsGroup(int a, int b, int roww) : comm(a, b, roww) {}
+    TsGroup(int a, int b, int roww, bool row_split = false) : comm(a, b, roww, row_split) {}
 };
 
 // ts_config, ts_slice: tsplit_cut.h (the fit check uses them too)

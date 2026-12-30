@@ -158,9 +158,15 @@ class Router:
         if os.environ.get("RUBY_BACKEND_KEY") == "1":
             self.backend_key = os.environ.get("RUBY_BACKEND_API_KEY") or secrets.token_hex(32)
             self.backend_key_file = os.path.join(log_dir, ".backend-key")
-            with open(self.backend_key_file, "w") as kf:
-                kf.write(self.backend_key)
-            os.chmod(self.backend_key_file, 0o600)
+            fd = os.open(self.backend_key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)   # private from the start, even if an older file existed
+                with os.fdopen(fd, "w") as kf:
+                    fd = None
+                    kf.write(self.backend_key)
+            finally:
+                if fd is not None:
+                    os.close(fd)
 
     @staticmethod
     def _free_port(p):
@@ -467,6 +473,8 @@ class Router:
         env = dict(os.environ)
         env.pop("G9_VRAM_LIMIT_GB", None)            # the router plans the cards; a ballast per process would stack
         env.pop("API_KEY", None)
+        env.pop("RUBY_BACKEND_API_KEY", None)        # the backend key travels only in its 0600 file
+        env.pop("RUBY_BACKEND_KEY", None)
         env.update(env_extra)
         env.pop("RUBY_MODEL_ADMIN_KEY", None)
         # The key is checked here, not in the model servers, and a server refuses to start with these and no key.
