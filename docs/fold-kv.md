@@ -76,17 +76,17 @@ For `f16` fallback ($f=1.0$), $C^*$ is roughly **1,800 tokens** on Qwen3.8-27B (
 | File | Responsibility |
 | :--- | :--- |
 | `src/kernels/fold_kv.cuh` | Constants (`FOLD_CHUNK_SIZE=64`, `FOLD_HOT_RING_CAP=1028`, `FOLD_MAX_D=256`, `FOLD_MAX_G=16`, `FOLD_MAX_K=32`), `fold_hot_slot`, `fold_kivi3_words`, `gfx906` intrinsics (`v_bfe_u32`, `v_dot4_i32_i8`, Wave64 DPP/swizzle reductions). |
-| `src/kernels/fold_kv.h` | `FoldKvCache` host class (`init`, `reset`, `ingest`, `materialize_prefill`, `ingest_prefill`, `gather_kv`, `indexed_mqa_decode`, `decode_attn`), `FoldKvLayout` strided layout descriptor, and pure-host auto-routing estimators (`fold_kv_estimate_bytes`, `fold_kv_should_enable`, `fold_kv_resolve_fallback`). |
-| `src/kernels/fold_kv.hip` | All 13 HIP kernels (`k_fold_v4_init_mu`, `k_fold_v4_pack_batch`, `k_fold_v4_unpack_cold`, `k_fold_v4_copy_hot_to_lin`, `k_fold_v4_copy_lin_to_hot`, `k_fold_v4_gather_kv`, `k_fold_v4_indexed_mqa_tiles`, `k_fold_v4_prep_q`, `k_fold_v4_score_pages`, `k_fold_v4_select_pages`, `k_fold_v4_decode_split`, `k_fold_v4_residual_split`, `k_fold_v4_combine`). |
+| `src/kernels/fold_kv.h` | `FoldKvCache` host class (`init`, `reset`, `ingest`, `materialize_prefill`, `materialize_sparse_prefill`, `ingest_prefill`, `wait_prefill_ingest`, `gather_kv`, `indexed_mqa_decode`, `decode_attn`), `FoldKvLayout` strided layout descriptor, and pure-host auto-routing estimators (`fold_kv_estimate_bytes`, `fold_kv_should_enable`, `fold_kv_resolve_fallback`). |
+| `src/kernels/fold_kv.hip` | All HIP kernels (`k_fold_v4_init_mu`, `k_fold_v4_pack_batch`, `k_fold_v4_unpack_cold`, `k_fold_v4_copy_hot_to_lin`, `k_fold_v4_copy_lin_to_lin`, `k_fold_v4_copy_lin_to_hot`, `k_fold_v4_gather_kv`, `k_fold_v4_indexed_mqa_tiles`, `k_fold_v4_prep_q`, `k_fold_v4_score_pages`, `k_fold_v4_select_pages`, `k_fold_v4_prep_q_prefill`, `k_fold_v4_score_pages_prefill`, `k_fold_v4_select_pages_prefill`, `k_fold_v4_decode_split`, `k_fold_v4_residual_split`, `k_fold_v4_combine`). |
 | `src/core/fit.h`, `src/core/fit.cpp` | `fold_kv_enabled(kv_type)` flag detection and Fold-KV-aware VRAM fit plans (`fit_qwen_est`, `fit_flint`, `fit_glimmer_est`). |
 | `tools/g9-gen.cpp`, `tools/g9-kld.cpp`, `tools/g9-server.cpp` | `--kv fold`, `--fold-kv`, and `--fallback-kv <mode>` CLI parsing. |
 
 ### 2.2 Strided Layout & Prefill / Decode Lifecycle
 Backends store KV caches in different memory layouts (token-major `[T, Hkv, d]`, head-major `[Hkv, T, d]`, or interleaved `[T, 2, Hkv, d]`). `FoldKvLayout{row_stride, head_stride}` decouples all kernels from backend buffer layout without extra transposes:
 1. **Prefill (`nt > 1`)**:
-   - If `pbase > 0`, `materialize_prefill` reconstructs `[0 .. pbase-1]` from KIVI-3 + hot ring into the single shared 1-layer FP16 scratch buffer (`fold_pf_k_`, `fold_pf_v_`).
-   - The backend's native FP16 prefill attention kernel runs at full speed on the linear scratch buffer.
-   - `ingest_prefill` packs any newly aged-out 64-token pages into KIVI-3 (+ radar) and updates the compact FP16 hot ring.
+   - `wait_prefill_ingest` synchronizes the compute stream against any in-flight side-stream packing from the previous layer before writing the new chunk to the shared 1-layer FP16 scratch buffer (`fold_pf_k_`, `fold_pf_v_`).
+   - If `pbase > 0`, `materialize_prefill` reconstructs `[0 .. pbase-1]` from KIVI-3 + hot ring into the linear scratch buffer (or, when opt-in `G9_FOLD_PF_SPARSE=1` is set, `materialize_sparse_prefill` compacts only the top-`G9_FOLD_PF_K` radar-selected cold pages + hot tail + new chunk).
+   - `ingest_prefill` dispatches KIVI-3/H32 packing + radar indexing + hot-ring updates asynchronously on a refcounted per-device non-blocking side HIP stream (`G9_FOLD_ASYNC_INGEST=1`, default on), overlapping KV archival with the backend's native FP16 prefill attention kernel (`attention_pf2` tiled FlashPrefill on Cascade-3).
 2. **Decode (`nt == 1`)**:
    - Backend writes the new token directly to `slot = fold_hot_slot(n_past, FOLD_HOT_SINK_CAP)` in its per-layer FP16 hot ring.
    - `ingest` packs any page that just crossed the hot window boundary.
@@ -133,6 +133,10 @@ Passing `--kv fold` (or `--fold-kv` / `G9_KV=fold` / `G9_FOLD_KV=1`) always rout
 | `G9_FOLD_SPREAD` | `1` | Log-normal within-sub-block variance spread bonus ($+\sigma_{hj}^2/2$, capped at `4.0` logits) in `score_pages` to surface diluted needle sub-blocks. |
 | `G9_FOLD_HT_TAIL` | `0` | Opt-in exact systematic PPS Horvitz–Thompson tail survey (`0..8` extra cold pages per step with logit shift $\delta_j = -\log \pi_j$, Philox4x32-10). |
 | `G9_FOLD_STRIDE` | `1` | Periodic cold-page radar stride (`1..16`); when `> 1` and `M` is unchanged, reuses `d_sel_pages` across steps to amortize scoring/selection. |
+| `G9_FOLD_ASYNC_INGEST` | `1` | Overlap `ingest_prefill` (KIVI-3/H32 packing + hot-ring copy) on a per-device non-blocking side HIP stream concurrent with prefill attention. |
+| `G9_FOLD_PF_SPARSE` | `0` | Opt-in block-sparse prefill compaction (`materialize_sparse_prefill`, `1` to enable). |
+| `G9_FOLD_PF_K` | `48` | Top-$k$ cold pages materialized per KV head when `G9_FOLD_PF_SPARSE=1` (range `8..128`). |
+| `G9_CASCADE_PF2` | `1` | Tiled GQA-shared FP16 FlashPrefill (`attention_pf2`) on Cascade-3 (`0` to fall back to the 1-query/block kernel). |
 
 ---
 
@@ -146,9 +150,9 @@ All 5 supported backends were benchmarked across a unified stepped context sweep
 | Context | Mode | Peak VRAM | Prefill (tok/s) | Decode (tok/s) | Needle Recall |
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | **16K** (`14,982` prompt tok) | `--kv f16` | `13.8 GB` | `311.9` | `36.4` | `2/2` |
-| **16K** (`14,982` prompt tok) | `--kv fold` | **`13.3 GB` (`-0.5 GB`)** | `297.2` (`-4.7%`) | `35.5` (`-2.5%`) | **`2/2`** |
+| **16K** (`14,982` prompt tok) | `--kv fold` | **`13.3 GB` (`-0.5 GB`)** | `310.6` (`-0.4%`) | `35.6` (`-2.2%`) | **`2/2`** |
 | **32K** (`30,368` prompt tok) | `--kv f16` | `14.9 GB` | `260.6` | `34.7` | `1/2`* |
-| **32K** (`30,368` prompt tok) | `--kv fold` | **`13.7 GB` (`-1.2 GB`)** | `248.8` (`-4.5%`) | **`35.1` (`+1.2%`)** | **`2/2`** |
+| **32K** (`30,368` prompt tok) | `--kv fold` | **`13.7 GB` (`-1.2 GB`)** | `259.1` (`-0.6%`) | **`35.3` (`+1.7%`)** | **`2/2`** |
 | **64K** (`61,142` prompt tok) | `--kv f16` | `17.0 GB` | `176.7` | `31.7` | `1/2`* |
 | **64K** (`61,142` prompt tok) | `--kv fold` | **`14.5 GB` (`-2.5 GB`)** | `171.5` (`-2.9%`) | **`33.8` (`+6.6%`)** | **`2/2`** |
 | **128K** (`123,200` prompt tok) | `--kv f16` | `21.3 GB` | `120.2` | `26.4` | `1/2`* |
@@ -204,9 +208,9 @@ All 5 supported backends were benchmarked across a unified stepped context sweep
 | Context | Mode | VRAM In Use | Prefill (tok/s) | Decode (tok/s) | Needle Recall |
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | **16K** (`12,695` prompt tok) | `--kv f16` | `12.2 GB` | `304.6` | `33.6` | `2/2` |
-| **16K** (`12,695` prompt tok) | `--kv fold` | **`12.1 GB` (`-0.1 GB`)** | `292.7` (`-3.9%`) | `33.5` (`-0.3%`) | **`2/2`** |
+| **16K** (`12,695` prompt tok) | `--kv fold` | **`12.1 GB` (`-0.1 GB`)** | `304.0` (`-0.2%`) | `33.1` (`-1.5%`) | **`2/2`** |
 | **32K** (`25,569` prompt tok) | `--kv f16` | `12.4 GB` | `287.1` | `32.6` | `2/2` |
-| **32K** (`25,569` prompt tok) | `--kv fold` | **`12.2 GB` (`-0.2 GB`)** | `275.8` (`-3.9%`) | **`33.4` (`+2.5%`)** | **`2/2`** |
+| **32K** (`25,569` prompt tok) | `--kv fold` | **`12.2 GB` (`-0.2 GB`)** | **`287.3` (`+0.1%`)** | **`33.0` (`+1.2%`)** | **`2/2`** |
 | **64K** (`51,317` prompt tok) | `--kv f16` | `12.9 GB` | `254.8` | `29.9` | `2/2` |
 | **64K** (`51,317` prompt tok) | `--kv fold` | **`12.4 GB` (`-0.5 GB`)** | `246.9` (`-3.1%`) | **`33.2` (`+11.0%`)** | **`2/2`** |
 | **128K** (`103,327` prompt tok) | `--kv f16` | `13.7 GB` | `210.0` | `26.5` | `2/2` |
@@ -232,9 +236,9 @@ All 5 supported backends were benchmarked across a unified stepped context sweep
 | Context | Mode | KV Cache (Total VRAM) | Prefill (tok/s) | Decode (tok/s) | Needle Recall |
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | **16K** (`12,850` prompt tok) | `--kv f16` | `0.58 GB` (`25.9 GB`) | `1880.5` | `100.0` | `2/2` |
-| **16K** (`12,850` prompt tok) | `--kv fold` | **`0.31 GB` (`25.7 GB`, `-0.2 GB`)** | `1773.8` (`-5.7%`) | `70.6` (`-29.4%`) | `0/2` |
+| **16K** (`12,850` prompt tok) | `--kv fold` | **`0.31 GB` (`25.7 GB`, `-0.2 GB`)** | `1857.5` (`-1.2%`) | `96.8` (`-3.2%`) | `0/2` |
 | **32K** (`25,881` prompt tok) | `--kv f16` | `1.05 GB` (`26.4 GB`) | `1555.6` | `89.7` | `2/2` |
-| **32K** (`25,881` prompt tok) | `--kv fold` | **`0.46 GB` (`25.9 GB`, `-0.5 GB`)** | `1482.5` (`-4.7%`) | **`106.9` (`+19.2%`)** | `1/2` |
+| **32K** (`25,881` prompt tok) | `--kv fold` | **`0.46 GB` (`25.9 GB`, `-0.5 GB`)** | `1534.9` (`-1.3%`) | **`96.1` (`+7.1%`)** | `1/2` |
 | **64K** (`51,943` prompt tok) | `--kv f16` | `1.99 GB` (`27.3 GB`) | `1133.2` | `74.0` | `1/2` |
 | **64K** (`51,943` prompt tok) | `--kv fold` | **`0.78 GB` (`26.3 GB`, `-1.0 GB`)** | `1078.3` (`-4.8%`) | **`104.0` (`+40.5%`)** | `0/2` |
 | **128K** (`104,581` prompt tok) | `--kv f16` | `3.87 GB` (`29.2 GB`) | `709.8` | `55.3` | `2/2` |
@@ -256,9 +260,9 @@ All 5 supported backends were benchmarked across a unified stepped context sweep
 | Context | Mode | VRAM In Use (KV / Archive) | Prefill (tok/s, TTFT) | Decode (tok/s) | Needle Recall |
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | **16K** (`14,980` prompt tok) | `--kv f16` | `18.5 GB` (`101 MB` KV) | `479.8` (`31.22s`) | `67.97` | `0/2` |
-| **16K** (`14,980` prompt tok) | `--kv fold` | **`18.4 GB`** (`28.2 + 16.0 MB`) | `453.1` (`33.06s`, `-5.6%`) | **`122.05` (`+79.6%` / `1.80×`)** | `0/2` (matched `f16`) |
+| **16K** (`14,980` prompt tok) | `--kv fold` | **`18.4 GB`** (`28.4 + 16.0 MB`) | **`804.0` (`18.63s`, `+67.6%` / `1.68×`)** | **`120.26` (`+76.9%` / `1.77×`)** | **`1/2`** |
 | **32K** (`30,366` prompt tok) | `--kv f16` | `18.6 GB` (`201 MB` KV) | `322.2` (`94.25s`) | `43.03` | `1/2` |
-| **32K** (`30,366` prompt tok) | `--kv fold` | **`18.5 GB`** (`53.8 + 32.0 MB`) | `305.6` (`99.35s`, `-5.2%`) | **`132.08` (`+207.0%` / `3.07×`)** | `1/2` (matched `f16`) |
+| **32K** (`30,366` prompt tok) | `--kv fold` | **`18.5 GB`** (`54.0 + 32.0 MB`) | **`740.0` (`41.04s`, `+129.7%` / `2.30×`)** | **`119.38` (`+177.4%` / `2.77×`)** | **`2/2` exact** |
 | **64K** (`61,140` prompt tok) | `--kv f16` | `18.8 GB` (`403 MB` KV) | `191.6` (`319.13s`) | `24.26` | `2/2` |
 | **64K** (`61,140` prompt tok) | `--kv fold` | **`18.6 GB`** (`105.0 + 64.0 MB`) | `184.5` (`331.39s`, `-3.7%`) | **`130.52` (`+438.0%` / `5.38×`)** | **`2/2` exact** |
 | **128K** (`123,198` prompt tok) | `--kv f16` | `19.2 GB` (`805 MB` KV) | `104.5` (`1178.89s`) | `13.02` | `0/2` |
@@ -296,7 +300,7 @@ All 5 supported backends were benchmarked across a unified stepped context sweep
 ### 5.3 Performance & Memory Bottlenecks
 - **Shared 1-layer FP16 prefill scratch**: Multi-token prefill materializes the full `[0..pbase-1]` history into one linear FP16 scratch buffer (`fold_pf_k_`, `fold_pf_v_`) per layer pass. This keeps prefill attention at full FP16 speed, but:
   1. Adds $1 \times C \cdot b_{\text{f16}}$ VRAM overhead (creating the short-context crossover $C^*$, which auto-routing mitigates).
-  2. Adds an unpack + re-pack pass during multi-chunk prefill, causing a minor `~2–3%` prefill throughput drop at 128K on Qwen3.8-27B (`120.9 -> 117.3 tok/s`).
+  2. Adds an unpack + re-pack pass during multi-chunk prefill; with async side-stream `ingest_prefill` overlap enabled by default (`G9_FOLD_ASYNC_INGEST=1`), prefill throughput stays within `0.1%–1.3%` of `--kv f16` at 16K–32K on Qwen3.8-27B, Muse-Glimmer, and Flint, and reaches `1.68×–2.30×` faster than `--kv f16` on Cascade-3 via tiled `attention_pf2` + MoE host-sync removal.
 - **Linear $O(M)$ radar scan on decode**: `k_fold_v4_score_pages` scans all $4M$ `int8` sub-block centroids per decode step. With `v_dot4_i32_i8` this is negligible through 128K (`M = 2048` pages), where reduced HBM KV bandwidth yields `+15%` to `+22%` faster decode than FP16, but at extreme contexts ($\ge 512\text{K}$) a hierarchical or IVF index would be needed to keep scoring sub-linear.
 - **Per-head `d <= 256` kernel limit**: `FOLD_MAX_D = 256` is fixed by shared-memory staging (`s_row`, `s_q3`). Models with wider heads (like NemoChonk's `d = 512`) work around this by slicing each head into `d / 128` virtual 128-dim heads with `skip_radar = true`.
 
