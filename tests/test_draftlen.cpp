@@ -56,16 +56,29 @@ int main() {
         check(r.lambda(0.04) == 0.04, "never below plain decoding's");
         Worth w;
         check(w.draft(), "drafting starts on");
-        for (int i = 0; i < 3; ++i) w.seen(0.1, 0.5);
-        int off = 0;
-        while (!w.draft()) ++off;
-        check(off == 2, "three drafts that gave less than they cost: two plain passes");
+        for (int i = 0; i < 7; ++i) w.seen(0.1, 0.5);
+        check(w.draft(), "seven bad drafts are too few to tell");
         w.seen(0.1, 0.5);
-        off = 0;
-        while (!w.draft()) ++off;
-        check(off == 4, "then four");
+        const auto rest = [&] { int off = 0; while (!w.draft()) ++off; return off; };
+        check(rest() == 2, "eight that gave far less than they cost: two plain passes");
+        w.seen(0.1, 0.5);
+        check(rest() == 4, "then four");
+        w.seen(0.1, 0.5);
+        check(rest() == 4, "never more");
         for (int i = 0; i < 8; ++i) w.seen(3.0, 0.5);
-        check(w.draft() && w.draft(), "drafts that pay: on again");
+        check(rest() == 0 && rest() == 0, "drafts that pay: on again");
+        w.reset();
+        int rests = 0;
+        for (int i = 0; i < 200; ++i) { w.seen(i % 4 == 3 ? 2.0 : -0.1, 0.4); rests += rest(); }
+        check(rests == 0, "prose: three drafts of four keep nothing, the fourth pays for them: never rests");
+        w.reset();
+        for (int i = 0; i < 200; ++i) w.seen(0.35, 0.4);
+        check(rest() == 0, "a little below its cost: goes on");
+        w.reset();
+        for (int i = 0; i < 3; ++i) w.seen(0.35, 0.4, false);
+        check(rest() == 2, "several chats, three drafts a little below their cost: rests");
+        for (int i = 0; i < 6; ++i) { w.seen(0.35, 0.4, false); rests = rest(); }
+        check(rests == 16, "several chats: up to 16 passes");
     }
     {   // pass cost by context: k is learned from passes at different contexts, the table stays the empty-context pass
         g9draft::PassCost c(20.0, 3.0, 16);
