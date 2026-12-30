@@ -3,6 +3,7 @@
 #include "text.h"
 #include "chat.h"
 #include "json-schema-to-grammar.h"
+#include "chat-peg-parser.h"
 #include "g9-api.h"
 #include <cstdio>
 #include <algorithm>
@@ -362,6 +363,23 @@ int main(int argc, char ** argv) {
             for (int32_t k : ids("{\"n\":" + c.value + "}")) { if (!q.allowed(k)) { ok = false; break; } q.accept(k); }
             CHECK(ok == c.ok, c.what);
         }
+    }
+    {   // the number rule of the chat parsers, which formats without a JSON schema grammar use (Gemma 4's tool calls)
+        const auto parser = build_chat_peg_parser([](common_chat_peg_builder & p) { return p.literal("<") + p.json_number() + p.literal(">"); });
+        const std::string d20(20, '9');
+        const std::pair<std::string, bool> cases[] = {{"0", true}, {"-42", true}, {"01", false}, {d20, true}, {d20 + "9", false}, {"3." + std::string(32, '1'), true},
+                                                      {"3." + std::string(33, '1'), false}, {"1.7976931348623157e+308", true}, {"1e1000", false}};
+        for (const auto & [v, want] : cases) {
+            common_chat_params jp;
+            jp.grammar = build_grammar([&](const common_grammar_builder & b) { parser.build_grammar(b, false); });
+            Sampler q(sp, tx.n_vocab());
+            bool ok = q.set_tool_grammar(tx, jp);
+            CHECK(ok, "parser number: the grammar compiles");
+            for (int32_t k : ids("<" + v + ">")) { if (!q.allowed(k)) { ok = false; break; } q.accept(k); }
+            CHECK(ok == want, ("parser number " + v + (want ? " is taken" : " is refused")).c_str());
+        }
+        common_peg_parse_context any("<" + std::string(40, '9') + ">");
+        CHECK(parser.parse(any).success(), "the parser itself takes a longer number");
     }
     {   // Reject over-budget schema patterns at conversion, before the sampler sees them.
         const auto string_pattern = [](const char * pattern) {
