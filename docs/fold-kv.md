@@ -126,7 +126,7 @@ Passing `--kv fold` (or `--fold-kv` / `G9_KV=fold` / `G9_FOLD_KV=1`) always rout
 | `G9_FOLD_FORCE=1` | `0` (`1` in `g9-kld`) | Force Fold-KV even below the VRAM crossover point. |
 | `G9_FOLD_KMIN` / `G9_FOLD_KMAX` | `8` / `16` | Adaptive unfolded cold-page bounds per KV head (max `32`). |
 | `G9_FOLD_PR_TAU` | `0.7` | Softmax temperature on top-$K$ z-scores for Participation Ratio. |
-| `G9_FOLD_RESIDUAL` | `1` | Enable zero-drop value moment residual over pruned cold pages (`0` to disable). |
+| `G9_FOLD_RESIDUAL` | `0` | Opt-in zero-drop value moment residual over pruned cold pages (`1` to enable for diffuse/summarization workloads). |
 | `G9_FOLD_RES_VAR` | `0.0` | Optional second-order diagonal key variance weight $\lambda_{\text{var}} \in [0, 1]$ in residual logits (`0.0` default = first-order Jensen lower bound). |
 | `G9_FOLD_V2` | `0` | Asymmetric `K3 / V2` mode: 4-level Gaussian Lloyd-Max 2-bit values (`16` codes/`uint32_t`). |
 | `G9_FOLD_STRIDE` | `1` | Periodic cold-page radar stride (`1..16`); when `> 1` and `M` is unchanged, reuses `d_sel_pages` across steps to amortize scoring/selection. |

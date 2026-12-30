@@ -1468,7 +1468,7 @@ struct FoldKvCache::Impl {
     size_t alloc_bytes     = 0;
     bool   skip_radar      = false;
     bool   v2bit           = false;
-    bool   use_residual    = true;
+    bool   use_residual    = false;
     float  res_var_scale   = 0.0f;
     bool   mu_ready        = false;
     bool   ready           = false;
@@ -1518,7 +1518,7 @@ struct FoldKvCache::Impl {
         alloc_bytes = 0;
         skip_radar = false;
         v2bit = false;
-        use_residual = true;
+        use_residual = false;
         res_var_scale = 0.0f;
         mu_ready = false;
         ready = false;
@@ -1572,7 +1572,7 @@ bool FoldKvCache::init(int n_head, int n_head_kv, int head_dim, int max_ctx,
         if (v > 0.01f) cfg.pr_tau = v;
     }
     impl_->v2bit = (std::getenv("G9_FOLD_V2") && std::atoi(std::getenv("G9_FOLD_V2")) != 0);
-    impl_->use_residual = true;
+    impl_->use_residual = false;
     if (const char * e = std::getenv("G9_FOLD_RESIDUAL")) {
         impl_->use_residual = (std::atoi(e) != 0);
     }
@@ -1594,7 +1594,7 @@ bool FoldKvCache::init(int n_head, int n_head_kv, int head_dim, int max_ctx,
     const int v_words   = impl_->v2bit ? fold_v2_words(head_dim) : words;
     const int n_vg      = head_dim / FOLD_V_GROUP_SIZE;
     const int max_hot_s = (cfg.S + (cfg.W + 2) * cfg.C + FOLD_CHUNK_SIZE - 1) / FOLD_CHUNK_SIZE;
-    impl_->max_splits   = max_hot_s + cfg.k_max + FOLD_RES_SPLITS;
+    impl_->max_splits   = max_hot_s + cfg.k_max + (impl_->use_residual ? FOLD_RES_SPLITS : 0);
 
     FoldV4Strides & st = impl_->st;
     st.k_codes   = (size_t) cfg.max_chunks * FOLD_CHUNK_SIZE * words;
@@ -1629,7 +1629,7 @@ bool FoldKvCache::init(int n_head, int n_head_kv, int head_dim, int max_ctx,
     if (!skip_radar) {
         if (!alloc(impl_->d_ir_mask,     (size_t) head_dim * sizeof(float)) ||
             !alloc(impl_->d_mu,          Hkv * head_dim * sizeof(float)) ||
-            !alloc(impl_->d_v_page_mean, Hkv * st.k_meta * sizeof(__half)) ||
+            (impl_->use_residual && !alloc(impl_->d_v_page_mean, Hkv * st.k_meta * sizeof(__half))) ||
             !alloc(impl_->d_c_cent_i8,   Hkv * st.c_cent_i8 * sizeof(int8_t)) ||
             !alloc(impl_->d_c_scale,     Hkv * st.c_scale   * sizeof(float)) ||
             !alloc(impl_->d_q_scaled,    Hkv * G * head_dim * sizeof(float)) ||
