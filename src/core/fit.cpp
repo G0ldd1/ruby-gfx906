@@ -132,15 +132,30 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, i
     int n_trunk = 0;
     for (int il = lo; il < hi; ++il) n_trunk += c.is_attn(il);
     const int kvh = c.kv_heads_total(lo, hi) + (n_attn - n_trunk) * c.n_head_kv;
-    const bool fold_req = fold_kv_enabled(kv_type) && !c.qwen4 && n_trunk > 0;
+    const bool fold_req = fold_kv_enabled(kv_type) && n_trunk > 0 && (!c.qwen4 || qsa_active(c, n_ctx > 0 ? n_ctx : 1 << 30));
     bool use_fold = false;
     if (fold_req) {
         int sup = (1 << FOLD_FALLBACK_F16);
         if (c.head_dim == 256 && c.n_head / c.n_head_kv <= 8)
             sup |= (1 << FOLD_FALLBACK_Q8_0) | (1 << FOLD_FALLBACK_TQ4);
-        const int fb = fold_kv_resolve_fallback("qwen35", fold_kv_fallback_type(), sup, false);
-        use_fold = (n_ctx <= 0) ? true
-                 : fold_kv_should_enable("qwen35", n_trunk, c.n_head, c.n_head_kv, c.head_dim, n_ctx, false, fb, false);
+        const int fb = fold_kv_resolve_fallback(c.qwen4 ? "qwen4" : "qwen35", fold_kv_fallback_type(), sup, false);
+        if (c.qwen4) {
+            if (n_ctx <= 0 || fold_kv_force_enabled()) {
+                use_fold = true;
+            } else {
+                const size_t H = 2048, P = c.idx_pool;
+                const size_t S = getenv("G9_KV_SLOTS") ? std::max(4096, atoi(getenv("G9_KV_SLOTS"))) : 8192;
+                const size_t fold_qsa_bytes = (size_t) n_trunk * (
+                    (2 * H + P * S) * c.n_head_kv * 2 * (size_t) (2 * c.head_dim) +
+                    (size_t) n_ctx * c.n_head_kv * (size_t) (c.head_dim + 16));
+                const size_t fb_rb = fb == 2 ? (size_t) (8 + c.head_dim / 2) : (fb == 1 ? (size_t) (16 + c.head_dim) : (size_t) (2 * c.head_dim));
+                const size_t fb_bytes = (size_t) n_trunk * (size_t) n_ctx * c.n_head_kv * 2 * fb_rb;
+                use_fold = fold_qsa_bytes < fb_bytes;
+            }
+        } else {
+            use_fold = (n_ctx <= 0) ? true
+                     : fold_kv_should_enable("qwen35", n_trunk, c.n_head, c.n_head_kv, c.head_dim, n_ctx, false, fb, false);
+        }
         kv_type = use_fold ? 0 : fb;
     } else {
         kv_type = qwen_kv_type(kv_type);
@@ -148,8 +163,8 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, i
     const bool kv_quant = kv_type != 0;
     const size_t rb = kv_type == 2 ? (size_t) (8 + c.head_dim / 2) : (kv_type == 1 ? (size_t) (16 + c.head_dim) : (size_t) (2 * c.head_dim));
     size_t fold_hot_slot = 0;
-    if (use_fold) {
-        // Fold-KV v4.1: ~128 B/tok per 128-dim KV slice (= head_dim B/tok per KV head) + 1 shared FP16 prefill scratch layer
+    if (use_fold && !c.qwen4) {
+        // Fold-KV v4.4: ~128 B/tok per 128-dim KV slice (= head_dim B/tok per KV head) + 1 shared FP16 prefill scratch layer
         const size_t fold_per_head = (size_t) c.head_dim + 16;
         p.per_token = (size_t) c.kv_heads_total(lo, hi) * fold_per_head
                     + (size_t) (n_attn - n_trunk) * c.n_head_kv * 2 * rb
@@ -160,11 +175,11 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, i
     }
     p.per_token_all = (size_t) c.n_head * 4;
     size_t host_slot = 0;
-    if (c.qwen4 && c.idx_pool > 0) {   // QSA (qwen4_qsa.inc): pooled indexer keys, scores; raw keys (n_ctx rows, host KV: a ring)
+    if (c.qwen4 && c.idx_pool > 0) {   // QSA (qwen4_qsa.inc): pooled indexer keys, scores; raw keys (n_ctx rows, host/fold KV: a ring)
         if (!c.kv_heads_uniform(lo, hi))
             throw std::runtime_error("fit: QSA pools one index per attention layer; the slice mixes kv head counts, which this path cannot charge");
         const char * kh = getenv("G9_KV_HOST");
-        const bool host = kh && atoi(kh) != 0 && qsa_active(c, n_ctx > 0 ? n_ctx : 1 << 30);
+        const bool host = ((kh && atoi(kh) != 0) || use_fold) && qsa_active(c, n_ctx > 0 ? n_ctx : 1 << 30);
         const size_t DI = c.idx_dim, P = c.idx_pool, H = 2048;
         const size_t QG = getenv("G9_QSA_QG") ? std::max(5, atoi(getenv("G9_QSA_QG"))) : 64;
         const size_t S = getenv("G9_KV_SLOTS") ? std::max(4096, atoi(getenv("G9_KV_SLOTS"))) : 8192;
@@ -174,7 +189,8 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, i
         p.fixed += std::max((size_t) 65 * QG * c.n_head * (c.head_dim + 2) * 4, AG * c.n_head * 2310 * 4);   // attention partials / the prompt kernels (qwen4_qsread.inc)
         if (kv_quant && AG > 0) p.fixed += AG * c.n_head * 288;   // qq8_ scratch for k_qs_e2_{q8,tq4} (sdot4)
         if (host) {
-            p.per_token -= (size_t) kvh * 2 * rb;   // K / V rows in host RAM: the same sum the charge used
+            p.per_token -= (size_t) kvh * 2 * rb;   // K / V rows offloaded to host RAM or in-VRAM Fold-KV archive
+            if (use_fold) p.per_token += (size_t) c.kv_heads_total(lo, hi) * (size_t) (c.head_dim + 16);
             host_slot = (size_t) kvh * (2 * H + P * S) * 2 * rb + (size_t) n_attn * 2 * H * DI * 2;   // ring + cache, raw-key ring (a slot)
         }
     }

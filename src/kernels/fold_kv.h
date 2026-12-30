@@ -247,6 +247,26 @@ public:
                    int n_kv, hipStream_t stream,
                    bool is_ring = true, FoldKvLayout hot_layout = {});
 
+    // QSA in-VRAM archive helpers (S = 0, skip_radar = true):
+    // 1. Pack n_rows (multiple of 64) from contiguous ring rows [ring_offset .. ring_offset + n_rows)
+    //    covering absolute positions [start_pos .. start_pos + n_rows) into KIVI-3 pages [start_pos/64 ..).
+    void pack_pages_range(const __half * d_K_ring, const __half * d_V_ring,
+                          int start_pos, int n_rows, int ring_offset, hipStream_t stream,
+                          FoldKvLayout layout = {});
+
+    // 2. Unpack n_rows (multiple of 64) covering absolute positions [start_pos .. start_pos + n_rows)
+    //    into contiguous d_K_dst/d_V_dst [0 .. n_rows) with forward RoPE (for rewind).
+    void unpack_pages_range(__half * d_K_dst, __half * d_V_dst,
+                            int start_pos, int n_rows, hipStream_t stream,
+                            FoldKvLayout layout = {});
+
+    // 3. Unpack d_st[1] missed P-token QSA blocks (d_miss[0..n-1] block IDs -> d_miss[MM..MM+n-1]
+    //    cache slots at (Wb + slot) * P) directly into d_K_cache/d_V_cache in VRAM with forward RoPE.
+    void unpack_qsa_blocks(__half * d_K_cache, __half * d_V_cache,
+                           const int32_t * d_st, const int32_t * d_miss,
+                           int MM, int Wb, int P, int max_blocks, hipStream_t stream,
+                           FoldKvLayout layout = {});
+
     // Fused indexed MQA tile attention directly over FP16 hot ring + Lloyd-Max cold archive.
     // Writes partials in [n_heads, tiles, full_dim + 2] layout (unnormalized weighted V, max, sum)
     // with tile size 32, eliminating the gather_kv -> FP16 scratch round-trip on NoPE indexed MQA.

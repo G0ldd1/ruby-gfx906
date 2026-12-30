@@ -429,6 +429,7 @@ private:
         // qwen4 host KV: the pinned host rows and their device views, the VRAM block cache tables, rows already on the host
         std::vector<uint8_t *> hk, hv, hik, hkd, hvd;
         std::vector<DevBuf> kmap, krev, kstamp;
+        std::vector<std::unique_ptr<FoldKvCache>> fold_kv;
         int hc = 0;
         std::unique_ptr<DflState> dst;
         SlotState(); SlotState(SlotState &&) noexcept; ~SlotState();   // DflState is complete in qwen35.hip only
@@ -624,11 +625,12 @@ private:
     static int qsa_group();
     int qsa_read_group() const;
 public:
-    static size_t qsa_kv_rows(const QwenConfig & c, const QwenOptions & o);   // rows of an attention layer's K / V buffers
+    static size_t qsa_kv_rows(const QwenConfig & c, const QwenOptions & o, bool kv_fold = false);   // rows of an attention layer's K / V buffers
     bool kv_host() const { return kvh_; }
 private:
     bool qsa_on_ = false;                                        // selection past the dense-exact range (n_ctx > top_k + P - 1; G9_QSA=0: off)
-    bool kvh_ = false;                                           // host KV (G9_KV_HOST=1, QwenOptions::kv_host)
+    bool kvh_ = false;                                           // host KV (G9_KV_HOST=1, QwenOptions::kv_host) or in-VRAM Fold-KV QSA
+    bool kvh_fold_ = false;                                      // in-VRAM Fold-KV QSA backing (replaces host RAM when --kv fold on Qwen4)
     int qsa_kb_ = 0, qsa_H_ = 0, qsa_W_ = 0, qsa_S_ = 0;         // blocks picked; host KV ring half / ring rows (n_ctx without host KV) / cache slots
     int64_t qsa_ldsc_ = 0;
     int qsa_ldsel_ = 0;

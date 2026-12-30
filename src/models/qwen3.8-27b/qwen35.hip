@@ -3439,15 +3439,29 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         }
     }
     const int hd = c.head_dim;
-    const bool fold_req = (o.kv_fold || fold_kv_enabled(o.kv_type)) && !o.reader && !c.qwen4;
+    const bool fold_req = (o.kv_fold || fold_kv_enabled(o.kv_type)) && !o.reader && (!c.qwen4 || qsa_active(c, o.n_ctx));
     if (fold_req) {
         int n_folded = 0;
         for (int il = 0; il < c.n_layer; ++il) if (!c.is_recr(il)) ++n_folded;
         int sup = (1 << FOLD_FALLBACK_F16);
         if (c.head_dim == 256 && c.n_head / c.n_head_kv <= 8)
             sup |= (1 << FOLD_FALLBACK_Q8_0) | (1 << FOLD_FALLBACK_TQ4);
-        const int fb = fold_kv_resolve_fallback("qwen35", fold_kv_fallback_type(), sup, true);
-        if (fold_kv_should_enable("qwen35", n_folded, c.n_head, c.n_head_kv, hd, o.n_ctx, false, fb, true)) {
+        const int fb = fold_kv_resolve_fallback(c.qwen4 ? "qwen4" : "qwen35", fold_kv_fallback_type(), sup, true);
+        bool enable = false;
+        if (c.qwen4) {
+            const size_t ring_slots = (size_t) 2 * qsa_half(o) + (size_t) c.idx_pool * qsa_slots();
+            const size_t fold_qsa_bytes = (size_t) n_folded * (
+                ring_slots * c.n_head_kv * 2 * (size_t) (2 * hd) +
+                (size_t) o.n_ctx * c.n_head_kv * (size_t) (hd + 16));
+            const size_t fb_bytes = (size_t) n_folded * (size_t) o.n_ctx * c.n_head_kv * 2 * kv_row_bytes(fb, hd);
+            enable = fold_kv_force_enabled() || (fold_qsa_bytes < fb_bytes);
+            fprintf(stderr, "fold-kv: qwen4 at ctx=%d: in-VRAM QSA Fold-KV=%.1f MB vs %s=%.1f MB -> %s\n",
+                    o.n_ctx, fold_qsa_bytes / 1048576.0, fold_kv_fallback_name(fb), fb_bytes / 1048576.0,
+                    enable ? "Fold-KV QSA (in-VRAM)" : fold_kv_fallback_name(fb));
+        } else {
+            enable = fold_kv_should_enable("qwen35", n_folded, c.n_head, c.n_head_kv, hd, o.n_ctx, false, fb, true);
+        }
+        if (enable) {
             kv_fold_ = true;
             kv_type_ = KV_F16;
         } else {
@@ -3464,11 +3478,11 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     kv_rb_ = kv_row_bytes(kv_type_, c.head_dim);
     const int nl = std::max(c.n_layer_all, c.n_layer + (drafter ? 1 : 0));
     if (o.reader && (!o.share || split_ || comm_)) throw std::runtime_error("qwen35: a reader shares another instance's weights on one card");
-    const size_t kvr = o.reader ? 1 : qsa_kv_rows(c, o);   // a reader works on lent slots
+    const size_t kvr = o.reader ? 1 : qsa_kv_rows(c, o, kv_fold_);   // a reader works on lent slots
     kv_k_.resize(nl); kv_v_.resize(nl); ssm_.resize(nl); conv_.resize(nl);
-    if (kv_fold_) {
+    if (kv_fold_ && !c.qwen4) {
         fold_kv_.resize(nl);
-        fprintf(stderr, "qwen35: Fold-KV v4.1 ring-hot enabled (opt-in, max_ctx=%d, hot_ring=%d, hd=%d, gqa=%d, rope_dims=%d)\n",
+        fprintf(stderr, "qwen35: Fold-KV v4.4 ring-hot enabled (opt-in, max_ctx=%d, hot_ring=%d, hd=%d, gqa=%d, rope_dims=%d)\n",
                 o.n_ctx, FOLD_HOT_RING_CAP, hd, c.n_head / c.n_head_kv, c.rope_dims);
     }
     if (drafter) {   // only blk.<n_layer> (the nextn block); embedding and LM head come from the trunk
@@ -3492,7 +3506,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             if (il >= c.n_layer && (!o.load_mtp || drafter)) continue;   // drafter: its KV is allocated with mw_
             // Fold-KV allocates compact hot ring + shared prefill scratch; dense allocates full kvr
             // (see branch below)
-            if (kv_fold_ && il < c.n_layer) {
+            if (kv_fold_ && !c.qwen4 && il < c.n_layer) {
                 const int fdev = split_ ? owner(il) : 0;
                 if (!fold_pf_k_[fdev].p) {
                     fold_pf_k_[fdev].alloc(kvr * c.n_head_kv * kv_rb_);
@@ -3535,7 +3549,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         // fit.cpp allows 512 MiB spare + 384 MiB miscellaneous. After the sole
         // slot's KV allocation keep 1 GiB beyond estimated prefill buffers.
         const char * fit_chunk = getenv("G9_Q4_FIT_CHUNK");
-        const bool single = c.qwen4 && !split_ && !comm_ && !rs_ && !qsa_host(c, o) &&
+        const bool single = c.qwen4 && !split_ && !comm_ && !rs_ && !qsa_host(c, o) && !kv_fold_ &&
                             o.n_slots == 1 && o.dflash_path.empty() && !o.load_mtp;
         const size_t reserve_mb = single && (!fit_chunk || atoi(fit_chunk)) ? 1024 : 1536;
         while (pm_ > 2 * (int) NMAX && (size_t) pm_ * (row + mrow) + fixed + (reserve_mb << 20) > fr) pm_ /= 2;
@@ -3663,7 +3677,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             go_far(); build_commit_table(S.ssm, S.conv, S.alt_cl, 0, split_); go_home();
         } else build_commit_table(S.ssm, S.conv, S.cl);
     }
-    if (kvh_ && !o.reader) kvh_report();
+    if (kvh_ && !kvh_fold_ && !o.reader) kvh_report();
     if (!o.dflash_path.empty()) dfl_init(o.share ? o.share->dfl_.get() : nullptr);
     if (comm_) ts_hin_.alloc((size_t) std::max<int>(NMAX, pm_) * h_width() * 4);
     if (ts_) {
@@ -4192,7 +4206,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     }
     if (pbase + nt > o_.n_ctx) throw std::runtime_error("qwen35: context full");
     if (c.qwen4 && !r8 && q4_attn(il, pos4, nt, pbase, false)) return;   // QSA past the dense-exact range (qwen4_qsa.inc)
-    const bool use_fold = kv_fold_ && !gpos_dev_ && il < (int) fold_kv_.size() && fold_kv_[il];
+    const bool use_fold = kv_fold_ && !c.qwen4 && !gpos_dev_ && il < (int) fold_kv_.size() && fold_kv_[il];
     const int fold_dev = split_ ? owner(il) : 0;
     const bool fold_prefill = use_fold && nt > 1;
     if (use_fold) FoldKvCache::wait_prefill_ingest(st_);
