@@ -44,6 +44,7 @@ about 25 GB with the head.
 - Pictures, with `--mmproj` and the model's `mmproj-F16.gguf` (1.2 GB): several in a message, and a chat about them goes on without reading
   them again. The encoder runs on the card when there is room (0.2 to 0.35 s a picture; about a minute on the CPU), `G9_VISION_GPU=0` puts
   it on the CPU.
+- The model's whole context, 262,144 tokens, on one 32 GB card: 24.6 GB with the MTP head, 25.9 GB with the vision encoder on the card too.
 - The next turn of a chat reads the last reply and the new message, no more: the server keeps a checkpoint where the reply starts. Ten short
   messages after a text of 3,300 tokens waited 1.5 s in all, against 2.3 s with the checkpoints the other one-chat engines use.
 - Replies are the same with and without the MTP head at temperature 0, and for the same seed.
