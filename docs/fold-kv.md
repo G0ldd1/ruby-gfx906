@@ -335,5 +335,15 @@ Only mathematical formulations and architectural concepts actually used in this 
   - Per-channel key quantization across tokens and per-token value quantization across dimension groups, adapted here to 3-bit (`10 x 3-bit` codes per `uint32_t`).
 - **StreamingLLM / Attention Sinks** — G. Xiao et al., *"Efficient Streaming Language Models with Attention Sinks"* (ICLR 2024):
   - Permanently retaining the initial $S = 4$ sink tokens in the FP16 hot ring buffer.
+- **FlashPrefill V2** ([arXiv:2608.19758](https://arxiv.org/abs/2608.19758), Aug 2026):
+  - $O(M)$ dynamic threshold/64-bin histogram block selection with edge pinning (`k_fold_v4_select_pages_prefill`) and zero-order mean-correction summary page over pruned cold blocks (`k_fold_v4_pack_pf_mean_summary`).
+- **XAttention** — R. Xu et al., *"XAttention: Block Sparse Attention with Antidiagonal Scoring"* (ICML 2025, [arXiv:2503.16428](https://arxiv.org/abs/2503.16428)):
+  - Exact unaveraged strided query probing across prefill chunks (`k_fold_v4_prep_q_prefill`, `FOLD_PF_QGROUPS = 16`), eliminating query-averaging dilution.
+- **Prism** (ICML 2026, [arXiv:2602.08426](https://arxiv.org/abs/2602.08426)):
+  - Spectral RMS energy calibration ($\alpha_{\text{prism}} = \operatorname{clamp}(\sqrt{\|q\|^2 / \|q_{\text{IR}}\|^2}, 1.0, 2.5)$) compensating for high-frequency RoPE dimensions masked out by $M_{\text{IR}}$.
+- **SpargeAttn** — J. Zhang et al., *"SpargeAttn: Accurate Sparse Attention Accelerating Any Model Inference"* (ICML 2025, [arXiv:2502.18137](https://arxiv.org/abs/2502.18137)):
+  - Stage-1 intra-block variance protection in sparse prefill radar scoring and Stage-2 wave-uniform online softmax $PV$ tile skip ($e^{-11}$ cutoff in Flint `k_attn_pf2` and Cascade-3 `attention_pf2`).
+- **SageAttention / SageAttention2** — J. Zhang et al. (ICLR/ICML 2025, [arXiv:2410.02367](https://arxiv.org/abs/2410.02367), [arXiv:2411.10958](https://arxiv.org/abs/2411.10958)):
+  - Channel-wise key smoothing (mean-centered INT8 key centroids) enabling accurate `v_dot4_i32_i8` dot-product scoring.
 - **FlashDecoding** — T. Dao et al., *"Flash-Decoding for Long-Context Inference"* (2023):
   - Split-K parallel attention over KV blocks with online softmax (`m, l, o`) and final log-sum-exp combine reduction.

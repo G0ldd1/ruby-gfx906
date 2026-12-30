@@ -1784,11 +1784,20 @@ __global__ void k_attn_q2h(const float * __restrict__ q, __half * __restrict__ q
     const int r = (int) (i / hd), d = (int) (i % hd), tk = t0 + r / G, j = r % G;
     qh[i] = __float2half(q[((int64_t) tk * n_head + g * G + j) * hd + d]);
 }
-// row r: keys 0 .. pbase + tk; p = exp(s - max) / sum (fp16), 0 past the causal edge (up to nk)
-__global__ void __launch_bounds__(256) k_attn_softmax(const float * __restrict__ S, __half * __restrict__ P, int nk, int pbase, int t0, int G) {
+__global__ void k_attn_ml_init(float2 * __restrict__ ml, int rows) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < rows) ml[i] = make_float2(-1.0e30f, 0.0f);
+}
+// K-tiled online softmax: row r (global row gr = r_lo + r) attends to keys [k0, k0 + nk) clipped at pbase + gr / G.
+// Normalizes tile probabilities P in [0, 1] for full FP16 precision and emits convex merge weights tw[r] = (w_old, w_new).
+template <bool Single>
+__global__ void __launch_bounds__(256) k_attn_softmax_tile(const float * __restrict__ S, __half * __restrict__ P,
+                                                           float2 * __restrict__ ml, float2 * __restrict__ tw,
+                                                           int nk, int k0, int pbase, int r_lo, int G) {
     __shared__ float red[4];
     const int r = blockIdx.x, t = threadIdx.x;
-    const int nv = pbase + t0 + r / G + 1;
+    const int gr = r_lo + r;
+    const int nv = min(nk, pbase + gr / G + 1 - k0);
     const float * s = S + (int64_t) r * nk;
     __half * p = P + (int64_t) r * nk;
     float m = -INFINITY;
@@ -1805,8 +1814,35 @@ __global__ void __launch_bounds__(256) k_attn_softmax(const float * __restrict__
     for (int o = 32; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
     if ((t & 63) == 0) red[t / 64] = sum;
     __syncthreads();
-    const float inv = 1.0f / (red[0] + red[1] + red[2] + red[3]);
+    const float sum_tile = red[0] + red[1] + red[2] + red[3];
+    const float inv = 1.0f / sum_tile;
     for (int k = t; k < nk; k += 256) p[k] = __float2half(k < nv ? expf(s[k] - m) * inv : 0.0f);
+    if constexpr (!Single) {
+        if (t == 0) {
+            const float2 prev = ml[gr];
+            const float m_old = prev.x, l_old = prev.y;
+            if (l_old == 0.0f) {
+                ml[gr] = make_float2(m, sum_tile);
+                tw[r] = make_float2(0.0f, 1.0f);
+            } else {
+                const float m_new = fmaxf(m_old, m);
+                const float l_old_s = l_old * expf(m_old - m_new);
+                const float l_tile_s = sum_tile * expf(m - m_new);
+                const float l_new = l_old_s + l_tile_s;
+                ml[gr] = make_float2(m_new, l_new);
+                tw[r] = make_float2(l_old_s / l_new, l_tile_s / l_new);
+            }
+        }
+    }
+}
+__global__ void k_attn_acc_tile(const float * __restrict__ O_tile, const float2 * __restrict__ tw,
+                                float * __restrict__ acc, int r_lo, int hd) {
+    const int r = blockIdx.x;
+    const float2 w = tw[r];
+    const float * src = O_tile + (int64_t) r * hd;
+    float * dst = acc + (int64_t) (r_lo + r) * hd;
+    for (int d = threadIdx.x; d < hd; d += blockDim.x)
+        dst[d] = (w.x == 0.0f) ? (src[d] * w.y) : fmaf(dst[d], w.x, src[d] * w.y);
 }
 __global__ void k_attn_gate(const float * __restrict__ O, const float * __restrict__ gate, float * __restrict__ ao, int t0, int rows,
                             int G, int g, int n_head, int hd) {
@@ -1838,57 +1874,88 @@ __global__ void __launch_bounds__(256) k_attn_tq4_to_f16(const uint8_t * __restr
     dst[row_idx * hd + t] = __float2half((float) q * d);
 }
 
+// K-tiled online-softmax prefill attention: reads each K/V row ONCE across all nt query tokens regardless of context
+// length, skips masked causal tiles, and transposes P into dead S buffer (as_) for PV NT (~15 TF vs 3.1 TF NN on gfx906).
 void Gemm::attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
                 int n_head, int n_head_kv, int hd, float scale, int kv_type) {
     const int G = n_head / n_head_kv;
-    const int64_t L = (int64_t) n_head_kv * hd, nkmax = pbase + nt;
-    static const size_t budget = (getenv("G9_ATTN_PF_MB") ? atoll(getenv("G9_ATTN_PF_MB")) : 512) << 20;   // S + P bytes
-    int tb = (int) std::min<int64_t>(nt, std::max<int64_t>(1, (int64_t) (budget / ((size_t) G * nkmax * 6))));
-    grow(aq_, (size_t) G * tb * hd * 2, st_);
-    grow(as_, (size_t) G * tb * nkmax * 4, st_);
-    grow(ap_, (size_t) G * tb * nkmax * 2, st_);
-    grow(ao_, (size_t) G * tb * hd * 4, st_);
+    const int64_t L = (int64_t) n_head_kv * hd;
+    const int nkmax = pbase + nt;
+    const int rows = G * nt;
+    static const int BK = std::max(256, std::min(2048, ((getenv("G9_ATTN_PF_BK") ? atoi(getenv("G9_ATTN_PF_BK")) : 1024) + 255) & ~255));
+    static const bool pv_nt_on = !getenv("G9_GEMM_BTRANS") || atoi(getenv("G9_GEMM_BTRANS")) != 0;
+    const int nk_cap = std::min(BK, nkmax);
+    const bool single = nkmax <= BK;
+    grow(aq_, (size_t) rows * hd * 2, st_);
+    grow(as_, (size_t) rows * nk_cap * 4, st_);
+    grow(ap_, (size_t) rows * nk_cap * 2, st_);
+    grow(ao_, (size_t) rows * hd * 4, st_);
+    if (!single) {
+        grow(aml_, (size_t) rows * sizeof(float2), st_);
+        grow(atw_, (size_t) rows * sizeof(float2), st_);
+        grow(aacc_, (size_t) rows * hd * 4, st_);
+    }
     if (kv_type != 0) {
-        grow(ak_, (size_t) nkmax * hd * 2, st_);
-        grow(av_, (size_t) nkmax * hd * 2, st_);
+        grow(ak_, (size_t) nk_cap * hd * 2, st_);
+        grow(av_, (size_t) nk_cap * hd * 2, st_);
     }
     rocblas_handle h = (rocblas_handle) h_;
     const float one = 1.0f, zero = 0.0f;
+    const int64_t nq = (int64_t) rows * hd;
     for (int g = 0; g < n_head_kv; ++g) {
-        const __half * kh = (const __half *) kc + (int64_t) g * hd;
-        const __half * vh = (const __half *) vc + (int64_t) g * hd;
-        rocblas_int ldkv = (rocblas_int) L;
-        if (kv_type == 1) {
-            k_attn_q8_to_f16<<<(unsigned) nkmax, (unsigned) hd, 0, st_>>>((const uint8_t *) kc, ak_.as<__half>(), g, n_head_kv, hd);
-            k_attn_q8_to_f16<<<(unsigned) nkmax, (unsigned) hd, 0, st_>>>((const uint8_t *) vc, av_.as<__half>(), g, n_head_kv, hd);
-            kh = ak_.as<__half>();
-            vh = av_.as<__half>();
-            ldkv = (rocblas_int) hd;
-        } else if (kv_type == 2) {
-            k_attn_tq4_to_f16<<<(unsigned) nkmax, (unsigned) hd, 0, st_>>>((const uint8_t *) kc, ak_.as<__half>(), g, n_head_kv, hd);
-            k_attn_tq4_to_f16<<<(unsigned) nkmax, (unsigned) hd, 0, st_>>>((const uint8_t *) vc, av_.as<__half>(), g, n_head_kv, hd);
-            kh = ak_.as<__half>();
-            vh = av_.as<__half>();
-            ldkv = (rocblas_int) hd;
-        }
-        for (int t0 = 0; t0 < nt; t0 += tb) {
-            const int t1 = std::min(nt, t0 + tb), rows = G * (t1 - t0);
-            const int nk = pbase + t1;
-            const int64_t nq = (int64_t) rows * hd;
-            k_attn_q2h<<<(unsigned) ((nq + 255) / 256), 256, 0, st_>>>(q, aq_.as<__half>(), t0, rows, G, g, n_head, hd);
+        k_attn_q2h<<<(unsigned) ((nq + 255) / 256), 256, 0, st_>>>(q, aq_.as<__half>(), 0, rows, G, g, n_head, hd);
+        if (!single) k_attn_ml_init<<<(unsigned) ((rows + 255) / 256), 256, 0, st_>>>(aml_.as<float2>(), rows);
+        const __half * kh_base = (const __half *) kc + (int64_t) g * hd;
+        const __half * vh_base = (const __half *) vc + (int64_t) g * hd;
+        for (int k0 = 0; k0 < nkmax; k0 += BK) {
+            const int k1 = std::min(nkmax, k0 + BK), nk = k1 - k0;
+            const int tk_lo = std::max(0, k0 - pbase);
+            if (tk_lo >= nt) continue;
+            const int r_lo = G * tk_lo, nrows = G * (nt - tk_lo);
+            const __half * kh = kh_base + (int64_t) k0 * L;
+            const __half * vh = vh_base + (int64_t) k0 * L;
+            rocblas_int ldkv = (rocblas_int) L;
+            if (kv_type == 1) {
+                const int64_t off = (int64_t) k0 * n_head_kv * (16 + hd);
+                k_attn_q8_to_f16<<<(unsigned) nk, (unsigned) hd, 0, st_>>>((const uint8_t *) kc + off, ak_.as<__half>(), g, n_head_kv, hd);
+                k_attn_q8_to_f16<<<(unsigned) nk, (unsigned) hd, 0, st_>>>((const uint8_t *) vc + off, av_.as<__half>(), g, n_head_kv, hd);
+                kh = ak_.as<__half>();
+                vh = av_.as<__half>();
+                ldkv = (rocblas_int) hd;
+            } else if (kv_type == 2) {
+                const int64_t off = (int64_t) k0 * n_head_kv * TQ4_RB;
+                k_attn_tq4_to_f16<<<(unsigned) nk, (unsigned) hd, 0, st_>>>((const uint8_t *) kc + off, ak_.as<__half>(), g, n_head_kv, hd);
+                k_attn_tq4_to_f16<<<(unsigned) nk, (unsigned) hd, 0, st_>>>((const uint8_t *) vc + off, av_.as<__half>(), g, n_head_kv, hd);
+                kh = ak_.as<__half>();
+                vh = av_.as<__half>();
+                ldkv = (rocblas_int) hd;
+            }
             // S[r][key] (column-major C(key, r)) = K(key, :) . Q(r, :)
-            G9_RB(rocblas_gemm_ex(h, rocblas_operation_transpose, rocblas_operation_none, nk, rows, hd, &scale,
-                kh, rocblas_datatype_f16_r, ldkv, aq_.p, rocblas_datatype_f16_r, hd,
+            G9_RB(rocblas_gemm_ex(h, rocblas_operation_transpose, rocblas_operation_none, nk, nrows, hd, &scale,
+                kh, rocblas_datatype_f16_r, ldkv, aq_.as<__half>() + (int64_t) r_lo * hd, rocblas_datatype_f16_r, hd,
                 &zero, as_.p, rocblas_datatype_f32_r, nk, as_.p, rocblas_datatype_f32_r, nk, rocblas_datatype_f32_r,
                 rocblas_gemm_algo_standard, 0, 0));
-            k_attn_softmax<<<rows, 256, 0, st_>>>(as_.as<float>(), ap_.as<__half>(), nk, pbase, t0, G);
-            // O[r][d] (column-major C(d, r)) = sum_key V(key, d) P(r, key)
-            G9_RB(rocblas_gemm_ex(h, rocblas_operation_none, rocblas_operation_none, hd, rows, nk, &one,
-                vh, rocblas_datatype_f16_r, ldkv, ap_.p, rocblas_datatype_f16_r, nk,
-                &zero, ao_.p, rocblas_datatype_f32_r, hd, ao_.p, rocblas_datatype_f32_r, hd, rocblas_datatype_f32_r,
-                rocblas_gemm_algo_standard, 0, 0));
-            k_attn_gate<<<(unsigned) ((nq + 255) / 256), 256, 0, st_>>>(ao_.as<float>(), gate, ao, t0, rows, G, g, n_head, hd);
+            if (single)
+                k_attn_softmax_tile<true><<<nrows, 256, 0, st_>>>(as_.as<float>(), ap_.as<__half>(), nullptr, nullptr, nk, k0, pbase, r_lo, G);
+            else
+                k_attn_softmax_tile<false><<<nrows, 256, 0, st_>>>(as_.as<float>(), ap_.as<__half>(), aml_.as<float2>(), atw_.as<float2>(), nk, k0, pbase, r_lo, G);
+            // O_tile[r][d] (column-major C(d, r)) = sum_key V(key, d) P(r, key)
+            if (pv_nt_on && nrows >= 256 && nk >= 512) {
+                h_trans(ap_.p, as_.p, nrows, nk, st_);
+                G9_RB(rocblas_gemm_ex(h, rocblas_operation_none, rocblas_operation_transpose, hd, nrows, nk, &one,
+                    vh, rocblas_datatype_f16_r, ldkv, as_.p, rocblas_datatype_f16_r, nrows,
+                    &zero, ao_.p, rocblas_datatype_f32_r, hd, ao_.p, rocblas_datatype_f32_r, hd, rocblas_datatype_f32_r,
+                    rocblas_gemm_algo_standard, 0, 0));
+            } else {
+                G9_RB(rocblas_gemm_ex(h, rocblas_operation_none, rocblas_operation_none, hd, nrows, nk, &one,
+                    vh, rocblas_datatype_f16_r, ldkv, ap_.p, rocblas_datatype_f16_r, nk,
+                    &zero, ao_.p, rocblas_datatype_f32_r, hd, ao_.p, rocblas_datatype_f32_r, hd, rocblas_datatype_f32_r,
+                    rocblas_gemm_algo_standard, 0, 0));
+            }
+            if (!single)
+                k_attn_acc_tile<<<nrows, std::min(hd, 256), 0, st_>>>(ao_.as<float>(), atw_.as<float2>(), aacc_.as<float>(), r_lo, hd);
         }
+        k_attn_gate<<<(unsigned) ((nq + 255) / 256), 256, 0, st_>>>(single ? ao_.as<float>() : aacc_.as<float>(), gate, ao, 0, rows, G, g, n_head, hd);
     }
 }
 

@@ -96,7 +96,7 @@ private:
     hipStream_t st_, sdq_ = nullptr;
     void * h_ = nullptr;           // rocblas_handle
     DevBuf xh_, oh_;               // fp16 activation / output scratch
-    DevBuf aq_, as_, ap_, ao_, ak_, av_;
+    DevBuf aq_, as_, ap_, ao_, ak_, av_, aml_, atw_, aacc_;
     DevBuf part_;                  // int8 path: split-K partials [ks][T][N] (k_mmq)
     DevBuf qx_;                    // int8 path: activations (int8, scales, 16-sums)     // attention: q fp16, scores fp32, probabilities fp16, output fp32
     DevBuf lra_, lrb_, lry_;       // low_rank: A and B in fp32, A x
