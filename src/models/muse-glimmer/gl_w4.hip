@@ -152,9 +152,14 @@ static __device__ __forceinline__ void gl_w4_load(gl_u32x4 (&w)[9], const uint8_
 }
 
 // S waves a block. NT <= 4: top-of-loop 9-quad prefetch hides full HBM2 latency (~380-417 GB/s on nt=1).
-// NT >= 6: staggered in-place prefetching avoids double-buffering 36 VGPRs, 2-col LDS reduction keeps LDS at 2-4 KiB.
+// NT >= 6: staggered in-place prefetching avoids double-buffering 36 VGPRs. The sums meet in LDS: S = 8 two columns at a time
+// (4 KiB), S = 4 all columns at once (up to 16 KiB).
 // D4: v_dot4_i32_i8 on the 10-dword records (GlW4Sub): the same integer sums, the same float steps in the same order.
-template <int NT, int S, bool D4>
+// C: the sums a row's superblocks go into (superblock j into sum j % C), added in order at the end: this, not S, decides the bits.
+// S 4, C 8: a wave works out sum wv, then sum wv + 4. The layer matrices have 26 superblocks a row: 4 rounds of 8 waves (3.25
+// needed) or 7 of 4 (6.5 needed). Wide passes are bound by the arithmetic and win (gate + up, 16 columns: 425 -> 351 us); one
+// column is bound by the memory and does not.
+template <int NT, int S, bool D4, int C>
 __global__ void __launch_bounds__(S * 64)
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu(S == 4 && NT >= 6 && NT <= 12 ? 3 : 2)))
@@ -163,7 +168,9 @@ k_gl_w4(GlW4A A, const uint32_t * __restrict__ ylg) {
     typedef GlW4Sub<D4> Sub;
     typedef typename Sub::Y YV;
     constexpr bool TOP_PREF = (NT <= 4);
-    __shared__ float red[NT == 1 ? 1 : 2][S * 64];
+    constexpr bool WSUM = S == 4 && NT >= 6;   // every wave adds up its share of the columns at the end, instead of wave 0 all of them
+    static_assert(C == S || (C == 2 * S && WSUM), "k_gl_w4 sums");
+    __shared__ float red[NT == 1 ? 1 : WSUM ? NT : 2][S * 64];   // two blocks a compute unit must fit into its 64 KB
     const int lane = threadIdx.x % 64, wv = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
     int i = 0;
 #pragma unroll
@@ -203,14 +210,18 @@ k_gl_w4(GlW4A A, const uint32_t * __restrict__ ylg) {
         load(q);
         gl_u32x4 wn[9];
         gl_w4_load(wn, lp + wv * sbs, qst);
+        int half = 0;   // C == 2 S: 0 while in sum wv, 1 in sum wv + S
 #pragma clang loop unroll(disable)
-        for (int j = wv; j < nsb; j += S) {
-            const uint8_t * lp_next = j + S < nsb ? lp + (j + S) * sbs : lp;   // branchless: single basic block
+        for (int j = wv; j < nsb;) {
+            int jn = j + C;
+            const bool turn = C != S && half == 0 && jn >= nsb;
+            if (turn) jn = wv + S;
+            const uint8_t * lp_next = jn < nsb ? lp + jn * sbs : lp;   // branchless: single basic block
             gl_u32x4 cur[TOP_PREF ? 9 : 1];
             if constexpr (TOP_PREF) {
 #pragma unroll
                 for (int qq = 0; qq < 9; ++qq) cur[qq] = wn[qq];
-                if (j + S < nsb) gl_w4_load(wn, lp_next, qst);
+                if (jn < nsb) gl_w4_load(wn, lp_next, qst);
             }
             const gl_u32x4 * wp = TOP_PREF ? cur : wn;
             const float dx = __half2float(__ushort_as_half((unsigned short) (wp[0].x & 0xFFFFu)));
@@ -245,7 +256,7 @@ k_gl_w4(GlW4A A, const uint32_t * __restrict__ ylg) {
                         for (int g = 0; g < GR; ++g) { gl_sync_s(q, n[g][Sub::YW - 1]); gl_sync_s(q, nd[g][1]); y[g] = n[g]; yd[g] = nd[g]; }
                         // the next records: this superblock's next, or (after the last) the next superblock of this wave's
                         // (past the end: the scratch has GW_SMAX superblocks of room)
-                        const int64_t nx = sb == 7 && t + GR == NT ? S * SBR : (int64_t) (sb * NT + t + GR) * Sub::REC;
+                        const int64_t nx = sb == 7 && t + GR == NT ? (jn - j) * SBR : (int64_t) (sb * NT + t + GR) * Sub::REC;
                         load(q + nx);
 #pragma unroll
                         for (int g = 0; g < GR; ++g) {
@@ -257,7 +268,13 @@ k_gl_w4(GlW4A A, const uint32_t * __restrict__ ylg) {
                     if constexpr (!TOP_PREF) __builtin_amdgcn_sched_barrier(0);
                 }
             }
-            q += S * SBR;
+            q += (jn - j) * SBR;
+            if (turn) {
+#pragma unroll
+                for (int t = 0; t < NT; ++t) { red[t][wv * 64 + lane] = acc[t]; acc[t] = 0.0f; }
+                half = 1;
+            }
+            j = jn;
         }
     }
     float * const out = A.j[i].out;
@@ -271,6 +288,25 @@ k_gl_w4(GlW4A A, const uint32_t * __restrict__ ylg) {
             for (int v = 0; v < S; ++v) s0 += red[0][v * 64 + lane];
             out[row] = s0;
         }
+    } else if constexpr (WSUM) {
+        // columns wv, wv + S, .. are this wave's to add up. C == 2 S: red has sums 0 .. S - 1 already; add them, then the others
+        float s0[(NT + S - 1) / S];
+#pragma unroll
+        for (int k = 0; k < (NT + S - 1) / S; ++k) s0[k] = 0.0f;
+        const auto add = [&] {
+            __syncthreads();
+#pragma unroll
+            for (int t = 0; t < NT; ++t) if (t % S == wv)
+#pragma unroll
+                for (int v = 0; v < S; ++v) s0[t / S] += red[t][v * 64 + lane];
+        };
+        if constexpr (C != S) { add(); __syncthreads(); }
+#pragma unroll
+        for (int t = 0; t < NT; ++t) red[t][wv * 64 + lane] = acc[t];
+        add();
+        if (row < N)
+#pragma unroll
+            for (int t = 0; t < NT; ++t) if (t % S == wv && t < A.nt) out[t * os + row] = s0[t / S];
     } else {
         static_assert(NT % 2 == 0, "NT even");
 #pragma unroll
@@ -297,18 +333,25 @@ k_gl_w4(GlW4A A, const uint32_t * __restrict__ ylg) {
     }
 }
 
-template <int S, bool D4>
-static void launch_w4(int ntl, dim3 g, const GlW4A & a, const uint32_t * y, hipStream_t st) {
+template <int NT, int C, bool D4>
+static void launch_w4_nt(dim3 g, const GlW4A & a, const uint32_t * y, hipStream_t st, int waves) {
+    if constexpr (C == 8 && NT >= 6) {
+        if (waves != 8) { k_gl_w4<NT, 4, D4, C><<<g, 4 * 64, 0, st>>>(a, y); return; }
+    }
+    k_gl_w4<NT, C, D4, C><<<g, C * 64, 0, st>>>(a, y);
+}
+template <int C, bool D4>
+static void launch_w4(int ntl, dim3 g, const GlW4A & a, const uint32_t * y, hipStream_t st, int waves) {
     switch (ntl) {
-        case 1:  k_gl_w4<1,  S, D4><<<g, S * 64, 0, st>>>(a, y); break;
-        case 2:  k_gl_w4<2,  S, D4><<<g, S * 64, 0, st>>>(a, y); break;
-        case 4:  k_gl_w4<4,  S, D4><<<g, S * 64, 0, st>>>(a, y); break;
-        case 6:  k_gl_w4<6,  S, D4><<<g, S * 64, 0, st>>>(a, y); break;
-        case 8:  k_gl_w4<8,  S, D4><<<g, S * 64, 0, st>>>(a, y); break;
-        case 10: k_gl_w4<10, S, D4><<<g, S * 64, 0, st>>>(a, y); break;
-        case 12: k_gl_w4<12, S, D4><<<g, S * 64, 0, st>>>(a, y); break;
-        case 14: k_gl_w4<14, S, D4><<<g, S * 64, 0, st>>>(a, y); break;
-        default: k_gl_w4<16, S, D4><<<g, S * 64, 0, st>>>(a, y); break;
+        case 1:  launch_w4_nt<1,  C, D4>(g, a, y, st, waves); break;
+        case 2:  launch_w4_nt<2,  C, D4>(g, a, y, st, waves); break;
+        case 4:  launch_w4_nt<4,  C, D4>(g, a, y, st, waves); break;
+        case 6:  launch_w4_nt<6,  C, D4>(g, a, y, st, waves); break;
+        case 8:  launch_w4_nt<8,  C, D4>(g, a, y, st, waves); break;
+        case 10: launch_w4_nt<10, C, D4>(g, a, y, st, waves); break;
+        case 12: launch_w4_nt<12, C, D4>(g, a, y, st, waves); break;
+        case 14: launch_w4_nt<14, C, D4>(g, a, y, st, waves); break;
+        default: launch_w4_nt<16, C, D4>(g, a, y, st, waves); break;
     }
 }
 
@@ -347,10 +390,12 @@ void gl_w4_mv(const DevMat * const * W, int nw, const void * xq, float * const *
         A.rg0[j + 1] = A.rg0[j] + (int) ((L.N + 63) / 64);
     }
     for (int j = nw; j < GW_JOBS; ++j) A.rg0[j + 1] = A.rg0[nw];
-    // S depends only on the matrices' total row groups (never on nt), so decode (G9_GL_W4=1) and forward_n match bit for bit.
-    // Very wide matrices (lm_head: 3157 rg) win with S=4 (4.9 ms vs 5.5 ms); layer matrices (<= 624 rg) win with S=8 (12.6 ms vs 14.6 ms).
+    // C depends only on the matrices' total row groups (never on nt), so decode (G9_GL_W4=1) and forward_n match bit for bit.
+    // Very wide matrices (lm_head: 3157 rg) take 4 sums, layer matrices (<= 624 rg) 8. G9_GL_W4_S=4 / 8: that many for all.
+    // G9_GL_W4_WAVES=8: wide passes on 8 waves too (the same bits)
     static const int s_env = getenv("G9_GL_W4_S") ? atoi(getenv("G9_GL_W4_S")) : 0;
-    const int S = s_env == 4 ? 4 : s_env == 8 ? 8 : (A.rg0[GW_JOBS] >= 1024 ? 4 : 8);
+    static const int waves = getenv("G9_GL_W4_WAVES") ? atoi(getenv("G9_GL_W4_WAVES")) : 4;
+    const int C = s_env == 4 ? 4 : s_env == 8 ? 8 : (A.rg0[GW_JOBS] >= 1024 ? 4 : 8);
     const bool d4 = gl_w4_use_dot4();
     const int nl = (nt + GW_NT - 1) / GW_NT;
     for (int l = 0, c0 = 0; l < nl; ++l) {
@@ -366,12 +411,13 @@ void gl_w4_mv(const DevMat * const * W, int nw, const void * xq, float * const *
         for (int j = 0; j < nw; ++j) a.j[j].out = out[j] + (size_t) c0 * os[j];
         const dim3 g((unsigned) A.rg0[GW_JOBS]);
         const uint32_t * y = yl.as<uint32_t>();
+        const int wv = d4 && nsb >= 8 ? waves : 8;   // the int16 records have not been measured on 4
         if (d4) {
-            if (S == 4) launch_w4<4, true>(ntl, g, a, y, st);
-            else        launch_w4<8, true>(ntl, g, a, y, st);
+            if (C == 4) launch_w4<4, true>(ntl, g, a, y, st, wv);
+            else        launch_w4<8, true>(ntl, g, a, y, st, wv);
         } else {
-            if (S == 4) launch_w4<4, false>(ntl, g, a, y, st);
-            else        launch_w4<8, false>(ntl, g, a, y, st);
+            if (C == 4) launch_w4<4, false>(ntl, g, a, y, st, wv);
+            else        launch_w4<8, false>(ntl, g, a, y, st, wv);
         }
         c0 += cw;
     }

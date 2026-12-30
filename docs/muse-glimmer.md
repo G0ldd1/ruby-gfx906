@@ -82,6 +82,7 @@ Pass these with `-e` in Docker.
 | `G9_GL_DATE` | Today | The date in the system prompt, fixed when the server starts. Empty leaves it out |
 | `G9_GL_SPEC` | 2 | Drafting: `0` none, `1` prompt lookup only, `2` lookup and DFlash-2 |
 | `G9_GL_W4_DOT4` | 1 | The faster decode kernel. Same replies. `0` is the one from 2.2.2 |
+| `G9_GL_W4_WAVES` | 4 | Waves a block of that kernel in passes of 6 to 16 columns. `8` is slower and gives the same bits |
 | `G9_GL_GRAPH` | 0 | Decode and draft checks as captured HIP graphs, on one card. Same replies. Off until its speed is measured |
 | `G9_GL_DRAFT_ADAPT` | 1 | With a DFlash-2 drafter: check only the drafts that are expected to pay for their time, and decode plainly for a few passes when drafting doesn't pay. Replies are the same. `0` checks every draft |
 | `G9_GL_BATCH` | 1 with `--slots` above 1 | Chats that write at the same time share each decode pass. `0` gives each chat a pass in turn |
