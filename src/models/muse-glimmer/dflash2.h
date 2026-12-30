@@ -391,7 +391,7 @@ private:
     std::map<std::string, SmallDev> sm_;
     bool sel_tq1_ = false;
     DevBuf sm_arena_, sel_, cbase_;
-    DevBuf x_, xn_, qa_, qb_, dyn_, q_, k_, v_, part_, g_, u_, mrow_;
+    DevBuf x_, x2_, xn_, qa_, qb_, dyn_, q_, k_, v_, part_, g_, u_, mrow_;
     DevBuf fq_, fo_, fx_, fk_, fv_, tap_copy_;   // ingest
     DevBuf logits_, cand_, cval_, cand_peer_, cval_peer_, lat_;   // head
     DevBuf gate_;
