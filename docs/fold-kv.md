@@ -166,6 +166,18 @@ Passing `--kv fold` (or `--fold-kv` / `G9_KV=fold` / `G9_FOLD_KV=1`) always rout
 | `--kv f16` | `0.003828` | `97.451%` | `3.8118` | PASS |
 | `--kv fold` | `0.004666` | `97.255%` | `3.8210` | **PASS** (`+0.000838` KLD, `+0.0092` PPL) |
 
+### 4.3 Muse-Glimmer-1.5-30B-UD-IQ2_XXS (`22b7193`, CI Run `52656780923`)
+13 folded global NoPE layers (`H=32, Hkv=2, G=16, d=128`, `rope_dims=0`; `13 KiB/tok` $\to$ `5 KiB/tok`, expanding max fitted context from `1.5M` to `4.0M`):
+
+| Context | Mode | VRAM In Use | Prefill (tok/s) | Decode (tok/s) | Needle Recall |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **2.5K** (`1,645` prompt tok) | `--kv f16` | `12.0 GB` | `311.1` | `35.0` | `2/2` (`121, 219`) |
+| **2.5K** (`1,645` prompt tok) | `--kv fold` (forced) | `12.0 GB` (`14.1 MB` archive + `2.5 MB` scratch) | `303.8` | `34.0` (`97.1%`) | `1/2` (`121`, missed `219`) |
+| **64K** (`51,317` prompt tok) | `--kv f16` | `12.9 GB` | `258.1` | `29.7` | `2/2` (`975, 3607`) |
+| **64K** (`51,317` prompt tok) | `--kv fold` | **`12.4 GB` (`-0.5 GB`)** | `248.3` (`-3.8%`) | **`32.3` (`+8.8%`)** | **`2/2` (`975, 3607`)** |
+| **128K** (`103,327` prompt tok) | `--kv f16` | `13.7 GB` | `211.6` | `26.5` | `2/2` (`1857, 7128`) |
+| **128K** (`103,327` prompt tok) | `--kv fold` | **`12.7 GB` (`-1.0 GB`)** | `206.0` (`-2.6%`) | **`31.0` (`+17.0%`)** | **`2/2` (`1857, 7128`)** |
+
 ---
 
 ## 5. Caveats, Drawbacks, and Bottlenecks
