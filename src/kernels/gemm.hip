@@ -1301,7 +1301,8 @@ static void grow(DevBuf & b, size_t bytes, hipStream_t s) {
 // q4v: the group's int8 rows as one Q8_0 v4 matrix (64-row groups; a superblock is 2 x (fp16 scale, 32 int8), 17 words a lane).
 // Scales are stored times Q4V_S and the activations' scales divided by it, so small ones stay normal fp16 numbers.
 static constexpr float Q4V_S = 256.0f;
-__global__ void k_q4v_pack(const int8_t * __restrict__ wq, const float * __restrict__ ws, uint8_t * __restrict__ v4, int64_t N, int K) {
+__global__ void k_q4v_pack(const int8_t * __restrict__ wq, const float * __restrict__ ws, const float * __restrict__ wm, float * __restrict__ wm32,
+           uint8_t * __restrict__ v4, int64_t N, int K) {
     const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;   // lane = row % 64: 64 rows of one superblock a wave
     const int nsb = K / 64, lane = (int) (i % 64);
     const int64_t g = i / 64 / nsb, n = g * 64 + lane;
@@ -1310,6 +1311,12 @@ __global__ void k_q4v_pack(const int8_t * __restrict__ wq, const float * __restr
     const int4 * q = (const int4 *) (wq + n * K + sb * 64);
     const int4 a = q[0], b = q[1], c = q[2], d = q[3];
     const float * sc = ws + n * (K / 32) + 2 * sb;
+    if (wm) {   // the two 16-halves of a 32-block share one min
+        const float * m = wm + n * (K / 16) + 4 * sb;
+        const float m0 = m[0], m1 = m[2];
+        float * o32 = wm32 + n * (K / 32) + 2 * sb;
+        o32[0] = m0; o32[1] = m1;
+    }
     const __half f0 = __float2half(sc[0] * Q4V_S), f1 = __float2half(sc[1] * Q4V_S);
     const uint32_t h0 = *(const uint16_t *) &f0, h1 = *(const uint16_t *) &f1;
     const uint32_t v[8] = {(uint32_t) a.x, (uint32_t) a.y, (uint32_t) a.z, (uint32_t) a.w, (uint32_t) b.x, (uint32_t) b.y, (uint32_t) b.z, (uint32_t) b.w};
@@ -1320,17 +1327,20 @@ __global__ void k_q4v_pack(const int8_t * __restrict__ wq, const float * __restr
     ((int4 *) (o + 3072))[lane] = make_int4(c.w, d.x, d.y, d.z);
     ((uint32_t *) (o + 4096))[lane] = (uint32_t) d.w;
 }
-__global__ void k_q4v_xd(float * __restrict__ xd, int64_t n) {
+__global__ void k_q4v_xd(float * __restrict__ xd, const float * __restrict__ xs, float * __restrict__ xs32, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
-    if (i < n) xd[i] *= 1.0f / Q4V_S;
+    if (i >= n) return;
+    xd[i] *= 1.0f / Q4V_S;
+    if (xs) xs32[i] = xs[2 * i] + xs[2 * i + 1];
 }
 
 size_t Gemm::Grp::v4_off() const {
     const int64_t Nt = N(), K = w[0]->L.K;
     return ((size_t) Nt * K + (size_t) Nt * (K / 32) * sp * 4 + (mn ? (size_t) Nt * (K / 16) * 4 : 0) + 255) & ~(size_t) 255;
 }
+size_t Gemm::Grp::m32_off() const { return v4_off() + (size_t) ((N() + 63) / 64) * (size_t) (w[0]->L.K / 64) * 4352; }
 size_t Gemm::Grp::bytes() const {
-    if (q4v) return v4_off() + (size_t) ((N() + 63) / 64) * (size_t) (w[0]->L.K / 64) * 4352;
+    if (q4v) return m32_off() + (mn ? (size_t) N() * (w[0]->L.K / 32) * 4 : 0);
     const int64_t Nt = N(), K = w[0]->L.K;
     if (!i8) return (size_t) Nt * K * 2;
     if (v3) return (size_t) Nt * K + (mn ? (size_t) Nt * (K / 16) * 4 : 0) + (size_t) Nt * (K / 16) + (size_t) Nt * (K / 256) * 4 +
@@ -1364,7 +1374,7 @@ void Gemm::dq_group(const Grp & g, void * dst, bool trans, hipStream_t s) {
         }
         if (g.q4v) {
             const int64_t n = (Nt + 63) / 64 * 64 * (K / 64);
-            k_q4v_pack<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(wq, ws, (uint8_t *) dst + g.v4_off(), Nt, (int) K);
+            k_q4v_pack<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(wq, ws, wm, (float *) ((uint8_t *) dst + g.m32_off()), (uint8_t *) dst + g.v4_off(), Nt, (int) K);
         }
         return;
     }
@@ -1742,7 +1752,8 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
     }
     if (g.q4v) {   // the whole group is one matrix
         q8.n = 1; q8.c0[0] = 0; q8.c0[1] = N; q8.base[0] = (const uint8_t *) wp + g.v4_off(); q8.rg_bytes[0] = (size_t) (K / 64) * 4352;
-        k_q4v_xd<<<(unsigned) ((nb + 255) / 256), 256, 0, st_>>>(xd, nb);
+        if (g.mn) grow(xs32_, (size_t) nb * 4, st_);
+        k_q4v_xd<<<(unsigned) ((nb + 255) / 256), 256, 0, st_>>>(xd, g.mn ? xs : nullptr, xs32_.as<float>(), nb);
     }
     SplitOut so{};
     so.n = g.n; so.c0[0] = 0;
@@ -1804,9 +1815,10 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         const float one = 1.0f;
         for (int j = 0; j < g.n; ++j) {
             if (!dq8_min(g.w[j]->L)) continue;
-            const int Nj = (int) g.w[j]->L.N, K16 = (int) (K / 16);
-            G9_RB(rocblas_sgemm(h, rocblas_operation_transpose, rocblas_operation_none, Nj, nt, K16, &one, wm + (size_t) so.c0[j] * K16, K16,
-                                xs, K16, &one, out[j], Nj));
+            const int Nj = (int) g.w[j]->L.N, K16 = (int) (K / (g.q4v ? 32 : 16));
+            const float * wmj = g.q4v ? (const float *) ((const uint8_t *) wp + g.m32_off()) : wm, * xsj = g.q4v ? xs32_.as<float>() : xs;
+            G9_RB(rocblas_sgemm(h, rocblas_operation_transpose, rocblas_operation_none, Nj, nt, K16, &one, wmj + (size_t) so.c0[j] * K16, K16,
+                                xsj, K16, &one, out[j], Nj));
         }
     }
     // slot 0 on the off path too: a later prefetch into it (the next chunk's begin) must wait for this read
