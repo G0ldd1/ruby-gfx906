@@ -138,85 +138,99 @@ Passing `--kv fold` (or `--fold-kv` / `G9_KV=fold` / `G9_FOLD_KV=1`) always rout
 
 ## 4. Observed Measurements (AMD Instinct MI50 32 GB, `gfx906`)
 
-### 4.1 Qwen3.8-27B-UD-IQ3_XXS (`eaa0128`, CI Run `52669019115`; 128K from `5ed011f`, `52635172806`)
-16 folded full-attention layers (`H=24, Hkv=4, d=256, rope_dims=64`):
+All 5 backends below include **Fold-KV v4.4** (`9ea009d`, `h32=1, spread=1, ht=0, res=0`) 32K-capped validation runs alongside the **v4.3** (`eaa0128` / `6c9d9e0`) 64K/128K baselines.
+
+### 4.1 Qwen3.8-27B-UD-IQ3_XXS (`9ea009d` CI `52678698954`; `v4.3` `52669019115`; 128K `52635172806`)
+16 folded full-attention layers (`H=24, Hkv=4, d=256, rope_dims=64`, `h32_k_start=64`):
 
 | Context | Mode | Peak VRAM | Prefill (tok/s) | Decode (tok/s) | Needle Recall |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **32K** | `--kv f16` | baseline | — | `34.6` | exact (`534`) |
-| **32K** | `--kv fold` (`v4.3, res=0`) | **`-1.2 GB`** | — | **`35.2` (`+1.7%`)** | exact (`534`) |
+| **2.5K** (`1,891` prompt tok) | `--kv f16` | `12.9 GB` | `329.8` | `38.6` | `2/2` (`121, 219`) |
+| **2.5K** (`1,891` prompt tok) | `--kv fold` (`v4.4`) | `12.9 GB` | `315.2` | `36.0` (`-6.7%`) | **`2/2` exact** (`121, 219`) |
+| **16K** (`14,982` prompt tok) | `--kv f16` | `13.8 GB` | `311.9` | `36.3` | `2/2` (`317, 96...`) |
+| **16K** (`14,982` prompt tok) | `--kv fold` (`v4.4`) | **`13.3 GB` (`-0.5 GB`)** | `296.8` | `35.4` (`-2.5%`) | **`2/2` verbatim** (`317, 96...`) |
+| **32K** (`30,368` prompt tok) | `--kv f16` | `14.9 GB` | `260.2` | `34.8` | `1/2` (64-tok cap) |
+| **32K** (`30,368` prompt tok) | `--kv fold` (`v4.4`) | **`13.7 GB` (`-1.2 GB`)** | `248.6` | **`35.0` (`+0.6%`)** | **`2/2` exact** (`534, 1850`) |
 | **64K** | `--kv f16` | baseline | — | `31.6` | exact (`975`) |
-| **64K** | `--kv fold` (`v4.3, res=0`) | **`-2.5 GB`** | — | **`34.2` (`+8.2%`)** | exact (`975`) |
+| **64K** | `--kv fold` (`v4.3`) | **`-2.5 GB`** | — | **`34.2` (`+8.2%`)** | exact (`975`) |
 | **128K** (`123,200` prompt tok) | `--kv f16` | `21.3 GB` | `120.9` | `26.5` | `2/2` (`1857, 7128`) |
 | **128K** (`123,200` prompt tok) | `--kv fold` (`5ed011f`) | **`15.9 GB` (`-5.4 GB`)** | `117.3` | **`32.2` (`+21.5%`)** | `1/2` (`1850` vs `1857`, `7128` exact) |
 
-**`g9-kld` quality gate (`eaa0128`, `c=1024`, 2 chunks, `cold_pages=9` active)**:
-`--kv fold` passed with **Mean KLD `0.003309`**, Max KLD `0.1402`, Same Top-p **`98.630%`**, PPL **`5.4521`**.
+**`g9-kld` quality gate (`9ea009d`, `c=1024`, 2 chunks, `cold_pages=9` active)**:
+`--kv f16`: Mean KLD `0.000320`, Same Top-p `99.217%`, PPL `5.4274` (base `5.4238`).
+`--kv fold` (`v4.4`): **PASS** — Mean KLD **`0.001693`** (`-48.8%` vs `v4.3` `0.003309`), Median `0.000305`, Same Top-p **`98.826%`**, PPL **`5.4383`**.
 
-### 4.2 NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS (`6c9d9e0`, CI Run `52666129926`; 64K/128K from `22b7193`, `52649671641`)
-8 folded indexed MQA layers (`d=256` packed as `2 x 128`, `skip_radar=true`, fused `indexed_mqa_decode`, `cache_per_token`: `10,244 B/tok` $\to$ `4,868 B/tok`, `2.10x` reduction including the uncompressed FP16 indexer keys):
+### 4.2 NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS (`9ea009d` CI `52678699792`; `v4.3` `52666129926`; 64K/128K `52649671641`)
+8 folded indexed MQA layers (`d=256` packed as `2 x 128`, `skip_radar=true`, fused `indexed_mqa_decode`, `h32=1`, `cache_per_token`: `10,244 B/tok` $\to$ `4,868 B/tok`, `2.10x` reduction including uncompressed FP16 indexer keys):
 
 | Context | Mode | Free VRAM After Load | Prefill (tok/s) | Decode (tok/s) | Needle / Output Parity |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **16K** | `--kv f16` | baseline | — | `21.16` | `2/2` (`317, 968`) |
-| **16K** | `--kv fold` (`v4.3` fused) | — | — | **`23.77` (`+12.3%`)** | **`2/2` exact** (`317, 968`) |
-| **32K** | `--kv f16` | baseline | — | `14.08` | `2/2` (`534, 1850`) |
-| **32K** | `--kv fold` (`v4.3` fused) | **`+138.4 MB`** | — | **`14.97` (`+6.3%`)** | **`2/2` exact** (`534, 1850`) |
+| **2.5K** (`1,785` prompt tok) | `--kv f16` | `7.15 GiB` | `288.6` | `67.80` | baseline |
+| **2.5K** (`1,785` prompt tok) | `--kv fold` (`v4.4` fused) | `7.15 GiB` | `283.7` | `62.62` (`-7.6%`) | verbatim match |
+| **16K** (`13,787` prompt tok) | `--kv f16` | `7.02 GiB` | `215.7` | `21.72` | `0/2` |
+| **16K** (`13,787` prompt tok) | `--kv fold` (`v4.4` fused) | **`7.08 GiB` (`+65.0 MB`)** | **`217.4`** | **`23.55` (`+8.4%`)** | **`2/2` exact** (`317, 968`) |
+| **32K** (`27,760` prompt tok) | `--kv f16` | `6.86 GiB` | `185.8` | `14.28` | `0/2` |
+| **32K** (`27,760` prompt tok) | `--kv fold` (`v4.4` fused) | **`6.99 GiB` (`+138.4 MB`)** | **`187.8`** | **`14.87` (`+4.1%`)** | **`2/2` exact** (`534, 1850`) |
 | **64K** (`55,706` prompt tok) | `--kv f16` | `6.55 GiB` | `147.8` | `8.36` | baseline |
 | **64K** (`55,706` prompt tok) | `--kv fold` (`22b7193`) | **`6.82 GiB` (`+285.2 MB`)** | **`150.1` (`+1.6%`)** | **`8.91` (`+6.6%`)** | exact match (`ID-0125`) |
 | **128K** (`112,112` prompt tok) | `--kv f16` | `5.93 GiB` | `105.4` | `4.56` | baseline |
 | **128K** (`112,112` prompt tok) | `--kv fold` (`22b7193`) | **`6.47 GiB` (`+589.3 MB`)** | **`107.1` (`+1.6%`)** | **`4.82` (`+5.6%`)** | exact match (`ID-0251`) |
 
-**`g9-kld` quality gate (`6c9d9e0`, `c=512`, 2 chunks, `cold_pages=1` active)**:
-`--kv fold` passed with **Mean KLD `0.005956`**, Same Top-p **`97.451%`**, PPL **`3.8319`**.
+**`g9-kld` quality gate (`9ea009d`, `c=1024`, 2 chunks, `cold_pages=1` active)**:
+`--kv f16`: Mean KLD `0.001424`, Same Top-p `97.358%`, PPL `6.0163` (base `6.0131`).
+`--kv fold` (`v4.4`): **PASS** — Mean KLD **`0.003477`** (vs `0.005956` at `c=512` on `v4.3`), Median `0.001583`, Same Top-p **`96.869%`**, PPL **`6.0197`**.
 
-### 4.3 Muse-Glimmer-1.5-30B-UD-IQ2_XXS (`eaa0128`, CI Run `52669027388`; 128K from `22b7193`, `52656780923`)
+### 4.3 Muse-Glimmer-1.5-30B-UD-IQ2_XXS (`9ea009d` CI `52681483938`; `v4.3` `52669027388`; 128K `52656780923`)
 13 folded global NoPE layers (`H=32, Hkv=2, G=16, d=128`, `rope_dims=0`; `13 KiB/tok` $\to$ `5 KiB/tok`, expanding max fitted context from `1.5M` to `4.0M`):
 
 | Context | Mode | VRAM In Use | Prefill (tok/s) | Decode (tok/s) | Needle Recall |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **2.5K** (`1,645` prompt tok) | `--kv f16` | `12.0 GB` | `313.3` | `35.2` | `2/2` (`121, 219`) |
-| **2.5K** (`1,645` prompt tok) | `--kv fold` (`v4.3, res=0`) | `12.0 GB` (`14.3 + 2.5 MB`) | `300.3` | `34.4` (`-2.3%`) | **`2/2` exact** (`121, 219`) |
-| **16K** (`12,695` prompt tok) | `--kv f16` | `12.2 GB` | `304.7` | `33.6` | `2/2` (`317, 968`) |
-| **16K** (`12,695` prompt tok) | `--kv fold` (`v4.3, res=0`) | **`12.1 GB` (`-0.1 GB`)** | `293.3` | **`33.9` (`+0.9%`)** | `1/2` (`317`, `996` vs `968`) |
-| **32K** (`25,569` prompt tok) | `--kv f16` | `12.4 GB` | `287.7` | `32.6` | `2/2` (`534, 1850`) |
-| **32K** (`25,569` prompt tok) | `--kv fold` (`v4.3, res=0`) | **`12.2 GB` (`-0.2 GB`)** | `276.2` | **`33.7` (`+3.4%`)** | **`2/2` exact** (`534, 1850`) |
+| **2.5K** (`1,645` prompt tok) | `--kv f16` | `12.0 GB` | `313.4` | `35.1` | `2/2` (`121, 219`) |
+| **2.5K** (`1,645` prompt tok) | `--kv fold` (`v4.4`) | `12.0 GB` (`14.3 + 2.5 MB`) | `303.3` | `34.1` (`-2.8%`) | **`2/2` exact** (`121, 219`) |
+| **16K** (`12,695` prompt tok) | `--kv f16` | `12.2 GB` | `304.8` | `33.6` | `2/2` (`317, 968`) |
+| **16K** (`12,695` prompt tok) | `--kv fold` (`v4.4`) | **`12.1 GB` (`-0.1 GB`)** | `294.1` | **`33.7` (`+0.3%`)** | **`2/2` verbatim** (`317, 968`, up from `1/2` in `v4.3`) |
+| **32K** (`25,569` prompt tok) | `--kv f16` | `12.4 GB` | `288.1` | `32.6` | `2/2` (`534, 1850`) |
+| **32K** (`25,569` prompt tok) | `--kv fold` (`v4.4`) | **`12.2 GB` (`-0.2 GB`)** | `277.2` | **`33.5` (`+2.8%`)** | **`2/2` verbatim** (`534, 1850`) |
 | **64K** (`51,317` prompt tok) | `--kv f16` | `12.9 GB` | `255.0` | `29.9` | `2/2` (`975, 3607`) |
-| **64K** (`51,317` prompt tok) | `--kv fold` (`v4.3, res=0`) | **`12.4 GB` (`-0.5 GB`)** | `247.4` | **`33.5` (`+12.0%`)** | **`2/2` exact** (`975, 3607`) |
+| **64K** (`51,317` prompt tok) | `--kv fold` (`v4.3`) | **`12.4 GB` (`-0.5 GB`)** | `247.4` | **`33.5` (`+12.0%`)** | **`2/2` exact** (`975, 3607`) |
 | **128K** (`103,327` prompt tok) | `--kv f16` | `13.7 GB` | `211.6` | `26.5` | `2/2` (`1857, 7128`) |
 | **128K** (`103,327` prompt tok) | `--kv fold` (`22b7193`) | **`12.7 GB` (`-1.0 GB`)** | `206.0` | **`31.0` (`+17.0%`)** | **`2/2` exact** (`1857, 7128`) |
 
-### 4.4 Flint v1.1 (`flint-v1.1-UD-Q4_K_XL`, `eaa0128`, CI Run `52672356465`)
+**`g9-kld` quality gate (`9ea009d`, `c=1024`, 2 chunks, `cold_pages=9` active)**:
+`--kv f16`: Mean KLD `0.000479`, Same Top-p `99.315%`, PPL `5.8412` (base `5.8380`).
+`--kv fold` (`v4.4`): **PASS** — Mean KLD **`0.002070`**, Median `0.000363`, Same Top-p **`98.532%`**, PPL **`5.8277`** (`34.7 tok/s` vs `34.5 tok/s` `f16`).
+
+### 4.4 Flint v1.1 (`flint-v1.1-UD-Q4_K_XL`, `9ea009d` CI `52676479370`; `v4.3` 64K `52672356465`)
 14 folded full NoPE layers + 35 window layers (`H=32, Hkv=4, G=8, d=128`, `rope_dims=0`, learned `d_sink`):
 
 | Context | Mode | KV Cache (Total VRAM) | Prefill (tok/s) | Decode (tok/s) | Needle Recall |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **2.5K** (`1,664` prompt tok) | `--kv f16` | `0.18 GB` (`25.6 GB`) | `1541.7` | `109.6` | `2/2` (`121, 219`) |
-| **2.5K** (`1,664` prompt tok) | `--kv fold` (`v4.3, res=0`) | `0.17 GB` (`25.5 GB`) | `1309.0` | `108.3` (`-1.2%`) | `0/2` (`107, 226`) |
-| **16K** (`12,850` prompt tok) | `--kv f16` | `0.58 GB` (`25.9 GB`) | `1879.9` | `100.6` | `2/2` (`317, 968`) |
-| **16K** (`12,850` prompt tok) | `--kv fold` (`v4.3, res=0`) | **`0.31 GB`** (`25.7 GB`) | `1788.1` | **`109.7` (`+9.0%`)** | `0/2` |
-| **32K** (`25,881` prompt tok) | `--kv f16` | `1.05 GB` (`26.4 GB`) | `1554.8` | `89.5` | `2/2` (`534, 1850`) |
-| **32K** (`25,881` prompt tok) | `--kv fold` (`v4.3, res=0`) | **`0.46 GB`** (`25.9 GB`) | `1494.5` | **`108.7` (`+21.5%`)** | `1/2` (`1850`, `189` vs `534`) |
+| **2.5K** (`1,664` prompt tok) | `--kv f16` | `0.18 GB` (`25.6 GB`) | `1536.0` | `110.1` | `2/2` (`121, 219`) |
+| **2.5K** (`1,664` prompt tok) | `--kv fold` (`v4.4`) | `0.17 GB` (`25.5 GB`) | `1267.8` | `106.4` (`-3.4%`) | **`2/2` exact** (`121, 219`, up from `0/2` in `v4.3`) |
+| **16K** (`12,850` prompt tok) | `--kv f16` | `0.58 GB` (`25.9 GB`) | `1878.4` | `100.4` | `2/2` (`317, 968`) |
+| **16K** (`12,850` prompt tok) | `--kv fold` (`v4.4`) | **`0.31 GB`** (`25.7 GB`) | `1784.4` | **`107.8` (`+7.4%`)** | `0/2` |
+| **32K** (`25,881` prompt tok) | `--kv f16` | `1.05 GB` (`26.4 GB`) | `1555.0` | `89.7` | `2/2` (`534, 1850`) |
+| **32K** (`25,881` prompt tok) | `--kv fold` (`v4.4`) | **`0.46 GB`** (`25.9 GB`) | `1493.6` | **`106.4` (`+18.6%`)** | `1/2` (`1850`, `499` vs `534`) |
 | **64K** (`51,943` prompt tok) | `--kv f16` | `1.99 GB` (`27.3 GB`) | `1134.3` | `74.0` | `1/2` (`975`, `3635` vs `3607`) |
-| **64K** (`51,943` prompt tok) | `--kv fold` (`v4.3, res=0`) | **`0.78 GB`** (`26.3 GB`, `-1.0 GB`) | `1086.3` | **`102.7` (`+38.8%`)** | **`2/2` exact** (`975, 3607`) |
+| **64K** (`51,943` prompt tok) | `--kv fold` (`v4.3`) | **`0.78 GB`** (`26.3 GB`, `-1.0 GB`) | `1086.3` | **`102.7` (`+38.8%`)** | **`2/2` exact** (`975, 3607`) |
 
-### 4.5 Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL (`eaa0128`, CI Run `52673207467`)
+### 4.5 Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL (`9ea009d` CI `52676469700`; `v4.3` 64K `52673207467`)
 6 folded NoPE attention layers (`H=32, Hkv=2, G=16, d=128`, `rope_dims=0`; `f16 KV 6 KiB/tok`):
 
 | Context | Mode | VRAM In Use (KV / Archive) | TTFT (s) | Decode (tok/s) | Needle Recall |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **4K** (`1,889` prompt tok) | `--kv f16` | `18.4 GB` (`25.2 MB`) | `2.36` | `134.2` | `2/2` (`121, 219`) |
-| **4K** (`1,889` prompt tok) | `--kv fold` (`v4.3, res=0`) | `18.4 GB` (`9.0 + 4.0 MB`) | `2.47` | **`135.5` (`+1.0%`)** | **`2/2` exact** (`121, 219`) |
-| **16K** (`14,980` prompt tok) | `--kv f16` | `18.5 GB` (`101 MB`) | `31.16` | `68.0` | `0/2` |
-| **16K** (`14,980` prompt tok) | `--kv fold` (`v4.3, res=0`) | **`18.4 GB`** (`28.2 + 16.0 MB`) | `32.71` | **`135.2` (`+98.9%` / `1.99x`)** | `0/2` |
-| **32K** (`30,366` prompt tok) | `--kv f16` | `18.6 GB` (`201 MB`) | `94.78` | `43.0` | `1/2` (`534`, `1500` vs `1850`) |
-| **32K** (`30,366` prompt tok) | `--kv fold` (`v4.3, res=0`) | **`18.5 GB`** (`53.7 + 32.0 MB`) | `99.27` | **`133.7` (`+210.8%` / `3.11x`)** | `1/2` (`534`, `1500` vs `1850`) |
+| **4K** (`1,889` prompt tok) | `--kv f16` | `18.4 GB` (`25.2 MB`) | `2.36` | `133.6` | `2/2` (`121, 219`) |
+| **4K** (`1,889` prompt tok) | `--kv fold` (`v4.4`) | `18.4 GB` (`9.0 + 4.0 MB`) | `2.44` | `132.2` (`-1.0%`) | **`2/2` exact** (`121, 219`) |
+| **16K** (`14,980` prompt tok) | `--kv f16` | `18.5 GB` (`101 MB`) | `31.14` | `67.9` | `0/2` (`191, 408`) |
+| **16K** (`14,980` prompt tok) | `--kv fold` (`v4.4`) | **`18.4 GB`** (`28.2 + 16.0 MB`) | `32.79` | **`132.4` (`+95.0%` / `1.95x`)** | `0/2` (verbatim `f16`) |
+| **32K** (`30,366` prompt tok) | `--kv f16` | `18.6 GB` (`201 MB`) | `94.29` | `42.9` | `1/2` (`534, 1500`) |
+| **32K** (`30,366` prompt tok) | `--kv fold` (`v4.4`) | **`18.5 GB`** (`53.8 + 32.0 MB`) | `99.36` | **`132.2` (`+208.2%` / `3.08x`)** | `1/2` (verbatim `f16`) |
 | **64K** (`61,140` prompt tok) | `--kv f16` | `18.8 GB` (`403 MB`) | `327.35` | `24.4` | `2/2` (`975, 3607`) |
-| **64K** (`61,140` prompt tok) | `--kv fold` (`v4.3, res=0`) | **`18.6 GB`** (`104.8 + 64.0 MB`) | `332.51` | **`132.6` (`+444.0%` / `5.44x`)** | `1/2` (`975`, `982` vs `3607`) |
+| **64K** (`61,140` prompt tok) | `--kv fold` (`v4.3`) | **`18.6 GB`** (`104.8 + 64.0 MB`) | `332.51` | **`132.6` (`+444.0%` / `5.44x`)** | `1/2` (`975`, `982` vs `3607`) |
 
-**`g9-kld` quality check (`eaa0128`, `c=1024`, 2 chunks, `cold_pages=9` active)**:
+**`g9-kld` quality check (`9ea009d`, `c=1024`, 2 chunks, `cold_pages=9` active)**:
 `--kv f16`: Mean KLD `0.009916`, Same Top-p `96.184%`, PPL `7.6891` (vs base `7.7497`).
-`--kv fold`: Mean KLD `0.031274` (Median `0.008450`), Same Top-p `93.933%`, PPL **`7.6836`** (matches `f16` PPL within `-0.0055`).
+`--kv fold` (`v4.4`): Mean KLD **`0.022800`** (`-27.1%` vs `v4.3` `0.031274`), Median `0.007352`, Same Top-p **`95.303%`** (`+1.37 pp`), PPL **`7.6093`**.
 
 ---
 
