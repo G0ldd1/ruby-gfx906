@@ -12,10 +12,23 @@ MODELS = [os.environ.get("TESTBED_MODEL", ""),   # only the header is read: voca
 SWITCHES = {"G9_RESPONSES_STATE": "1", "G9_RESPONSES_COMPACT": "1", "G9_RESPONSES_WS": "1", "G9_STRICT_TOOLS": "1", "G9_TOOL_BATCH": "1"}
 
 
+PORTS = []   # held until this process ends
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """a port no other test takes: a server can share a port that is in use, so a test could talk to another test's server"""
+    while True:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        hold = socket.socket(socket.AF_UNIX)
+        try:
+            hold.bind(f"\0ruby-testbed-port-{port}")
+        except OSError:
+            hold.close()
+            continue
+        PORTS.append(hold)
+        return port
 
 
 class Server:

@@ -109,6 +109,17 @@ def check_prefix(s, reply, committed):
 
 
 @check
+def tests_do_not_share_a_port():
+    """eight tests at once, 300 ports each: every port is one test's"""
+    code = "import sys; from harness import free_port; print(*[free_port() for _ in range(300)], flush=True); sys.stdin.read()"
+    ps = [subprocess.Popen([sys.executable, "-B", "-c", code], cwd=Path(__file__).resolve().parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for _ in range(8)]
+    ports = [x for p in ps for x in p.stdout.readline().split()]
+    for p in ps: p.communicate()
+    eq(len(ports), 2400)
+    eq(len(set(ports)), 2400)
+
+
+@check
 def native_loop_exact_mtp_and_stops():
     with native_server(0, enabled=False) as plain, native_server(0) as zero, native_server() as four:
         q, stop = long_reply_prompt(plain, 40)
