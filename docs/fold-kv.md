@@ -129,6 +129,9 @@ Passing `--kv fold` (or `--fold-kv` / `G9_KV=fold` / `G9_FOLD_KV=1`) always rout
 | `G9_FOLD_RESIDUAL` | `0` | Opt-in zero-drop value moment residual over pruned cold pages (`1` to enable for diffuse/summarization workloads). |
 | `G9_FOLD_RES_VAR` | `0.0` | Optional second-order diagonal key variance weight $\lambda_{\text{var}} \in [0, 1]$ in residual logits (`0.0` default = first-order Jensen lower bound). |
 | `G9_FOLD_V2` | `0` | Asymmetric `K3 / V2` mode: 4-level Gaussian Lloyd-Max 2-bit values (`16` codes/`uint32_t`). |
+| `G9_FOLD_H32` | `1` | Normalized order-32 Sylvester–Hadamard (`H32`) block rotation before 3-bit Lloyd-Max quantization on all `V` dims and NoPE `K` dims (`[align32(rope_dims), d)`). |
+| `G9_FOLD_SPREAD` | `1` | Log-normal within-sub-block variance spread bonus ($+\sigma_{hj}^2/2$, capped at `4.0` logits) in `score_pages` to surface diluted needle sub-blocks. |
+| `G9_FOLD_HT_TAIL` | `0` | Opt-in exact systematic PPS Horvitz–Thompson tail survey (`0..8` extra cold pages per step with logit shift $\delta_j = -\log \pi_j$, Philox4x32-10). |
 | `G9_FOLD_STRIDE` | `1` | Periodic cold-page radar stride (`1..16`); when `> 1` and `M` is unchanged, reuses `d_sel_pages` across steps to amortize scoring/selection. |
 
 ---
@@ -247,6 +250,8 @@ Only mathematical formulations and architectural concepts actually used in this 
   - Reversible hot/cold virtual-memory KV cache split (flat on-accelerator FP16 hot window paired with a 3-bit KIVI cold archive that unfolds top-$k$ pages on demand).
   - Pre-RoPE RoPE-invariant subspace ($M_{\text{IR}}$) frequency cutoff ($\theta_i (B - 1) < \pi/2$) and centered pre-RoPE $M_{\text{IR}}$ centroid radar for cold-page retrieval.
   - Participation Ratio ($\text{PR} = 1 / \sum_r p_r^2$) applied to top-$K$ page scores to determine the adaptive unfolded page budget $k_{\text{eff}}$.
+- **Flat Inference v7.1** — S. Fourdrinier, *"Flat Inference: Breaking Out of the Box"* ([github.com/sfourdrinier/flat-inference](https://github.com/sfourdrinier/flat-inference), Dec 2026):
+  - Order-32 normalized Sylvester–Hadamard (`H32`) block rotation prior to low-bit KV quantization (rotating `q` once per head and inverse-rotating the accumulated value output once), log-normal within-page spread bonus ($m_{hj} + \sigma_{hj}^2 / 2$) in radar page scoring, and systematic PPS Horvitz–Thompson tail sampling with logit shift $\delta_j = -\log \pi_j$ via Philox4x32-10.
 - **HorizonKV** — A. Hart, *"HorizonKV Technical Report"* ([github.com/ashhart/HKV](https://github.com/ashhart/HKV)):
   - Zero-Drop Value Moment Residual collapsing pruned cold blocks into virtual log-sum-exp residual splits merged in Split-K combine, anchored on the RoPE-invariant content subspace.
 - **RetrievalAttention / RetroInferV2** — Microsoft Research ([github.com/microsoft/RetrievalAttention](https://github.com/microsoft/RetrievalAttention)):

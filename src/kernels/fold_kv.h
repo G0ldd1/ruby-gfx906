@@ -121,11 +121,11 @@ inline size_t fold_kv_estimate_bytes(int n_folded, int n_head, int n_head_kv, in
                 D * sizeof(float) +
                 k_meta +                                              // d_v_page_mean (__half)
                 max_chunks * FOLD_SUBBLOCKS * D * sizeof(int8_t) +
-                max_chunks * FOLD_SUBBLOCKS * sizeof(float) +
+                max_chunks * FOLD_SUBBLOCKS * 2 * sizeof(float) +     // d_c_scale + d_c_spread
                 G * D * (2 * sizeof(float) + sizeof(int8_t)) +        // d_q_scaled + d_q_pre_ir + d_q_ir_i8
-                G * sizeof(float) +
+                G * 2 * sizeof(float) +                               // d_q_ir_scale + d_q_ir_nrm2
                 max_chunks * sizeof(float) +
-                FOLD_MAX_K * sizeof(int32_t) +
+                FOLD_MAX_K * (sizeof(int32_t) + sizeof(float)) +      // d_sel_pages + d_sel_delta
                 sizeof(int32_t) +
                 max_splits * G * (D + 2) * sizeof(float)
             );

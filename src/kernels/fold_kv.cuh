@@ -223,6 +223,39 @@ static __device__ __forceinline__ float fold_max32(float v) {
     return v;
 }
 
+// Normalized order-32 Sylvester-Hadamard transform (H32 = 2^(-5/2) H_2^{\otimes 5}).
+// Symmetric and involutory (H^T = H, H^2 = I_32); operates independently on each 32-lane sub-warp.
+static __device__ __forceinline__ float fold_h32(float v, int lane32) {
+#pragma unroll
+    for (int step = 1; step < 32; step <<= 1) {
+        const float o = __shfl_xor(v, step, 32);
+        v = ((lane32 & step) == 0) ? (v + o) : (o - v);
+    }
+    return v * 0.17677669529663688f; // 1 / sqrt(32)
+}
+
+// Deterministic Philox4x32-10 single-word uniform float in [0, 1) for systematic PPS tail sampling.
+static __device__ __forceinline__ float fold_philox_u01(uint32_t c0, uint32_t c1, uint32_t k0, uint32_t k1) {
+    uint32_t x0 = c0, x1 = c1, x2 = 0u, x3 = 0u;
+    uint32_t rk0 = k0, rk1 = k1;
+#pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        const uint64_t p0 = (uint64_t) 0xD2511F53u * (uint64_t) x0;
+        const uint64_t p1 = (uint64_t) 0xCD9E8D57u * (uint64_t) x2;
+        const uint32_t hi0 = (uint32_t) (p0 >> 32);
+        const uint32_t lo0 = (uint32_t) p0;
+        const uint32_t hi1 = (uint32_t) (p1 >> 32);
+        const uint32_t lo1 = (uint32_t) p1;
+        x0 = hi1 ^ x1 ^ rk0;
+        x1 = lo1;
+        x2 = hi0 ^ x3 ^ rk1;
+        x3 = lo0;
+        rk0 += 0x9E3779B9u;
+        rk1 += 0xBB67AE85u;
+    }
+    return (float) (x0 >> 8) * (1.0f / 16777216.0f);
+}
+
 #endif // defined(__HIPCC__)
 
 } // namespace g9
