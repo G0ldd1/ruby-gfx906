@@ -1,5 +1,5 @@
 // Included by g9-server.cpp after FlintEngine. One engine for the models that run a single sequence with recurrent state and
-// append-only KV rows: Nemotron-Labs-Cascade-3 and NemoChonk. It keeps a chat between requests as FlintEngine does: the prefix
+// append-only KV rows: Nemotron-Labs-Cascade-3, NemoChonk and Gemma 4. It keeps a chat between requests as FlintEngine does: the prefix
 // the request shares with the state, else the longest checkpoint inside it.
 struct SoloModel {
     virtual ~SoloModel() = default;
@@ -18,6 +18,16 @@ struct SoloModel {
     virtual int32_t verify(int32_t, int32_t *) { return -1; }
     virtual void settle(bool) {}
     virtual void pair_logits(int, float *) {}
+    // several drafts a cycle: check reads y, the token after `seen`, and the drafts after it (col[0] = y) in one pass and returns the columns,
+    // 0: not this model; topk gives the K largest logits of each, keep the columns that stay read. drafter: whose drafts they were (GenOut::by)
+    static constexpr int max_columns = 8;
+    virtual int check(const std::vector<int32_t> &, int32_t, int, int32_t *) { return 0; }
+    virtual int drafter() const { return 0; }
+    // the token a turn starts with, or null. The last one of a prompt opens the reply: up to there the next turn's prompt is the same, whatever
+    // the template then makes of the reply, so that is where the checkpoint goes (SoloEngine::prefill_turn)
+    virtual const char * turn_start() const { return nullptr; }
+    virtual void topk(int, int, int32_t *, float *) {}
+    virtual void keep(int) {}
 };
 
 struct SoloCascade final : SoloModel {
@@ -31,6 +41,44 @@ struct SoloCascade final : SoloModel {
     void reset() override { m.reset(); }
     void read(const int32_t * ids, int n, float * lg) override { m.read(ids, n, lg != nullptr); if (lg) m.logits_to_host(lg); }
     void resume(const int32_t * seq, int n) override { m.resume(seq, (size_t) n); }
+    std::vector<StateRegion> regions() const override { return m.state_regions(); }
+    hipStream_t stream() const override { return m.stream(); }
+};
+
+struct SoloGemma4 final : SoloModel {
+    GGUFFile head;
+    std::unique_ptr<Gemma4> p;
+    Gemma4 & m;
+    int depth;
+    float gap;
+    static std::unique_ptr<Gemma4> load(const GGUFFile & f, const Gemma4Config & c, int n_ctx, const std::string & draft, GGUFFile & head) {
+        if (!draft.empty()) head.open(draft);
+        return std::make_unique<Gemma4>(f, c, n_ctx, draft.empty() ? nullptr : &head);
+    }
+    SoloGemma4(const GGUFFile & f, const Gemma4Config & c, int n_ctx, const std::string & draft, int depth, float gap)
+        : p(load(f, c, n_ctx, draft, head)), m(*p), depth(draft.empty() ? 0 : depth), gap(gap) {}
+    Gemma4Drafts drafts;
+    int columns = 0;
+    int check(const std::vector<int32_t> & seen, int32_t y, int room, int32_t * col) override {
+        static_assert(max_columns >= Gemma4::few);
+        col[0] = y;
+        columns = 1 + drafts.propose(m, seen, y, room - 1, depth, gap, col + 1);
+        m.check(col, columns);
+        return columns;
+    }
+    void topk(int rows, int K, int32_t * ids, float * vals) override { m.topk(rows, K, ids, vals); }
+    void pair_logits(int row, float * lg) override { m.logits_to_host(lg, row); }
+    int drafter() const override { return drafts.from_text ? 1 : 0; }
+    const char * turn_start() const override { return "<|turn>"; }
+    void keep(int n) override { m.keep(n); drafts.result(columns - 1, n - 1); }
+    const char * name() const override { return "Gemma 4"; }
+    int n_vocab() const override { return m.n_vocab(); }
+    int n_embd() const override { return m.n_embd(); }
+    int chunk() const override { return Gemma4::chunk; }
+    int n_past() const override { return m.n_past(); }
+    void reset() override { m.reset(); }
+    void read(const int32_t * ids, int n, float * lg) override { m.read(ids, n, lg != nullptr); if (lg) m.logits_to_host(lg); }
+    void resume(const int32_t *, int n) override { m.resume(n); }
     std::vector<StateRegion> regions() const override { return m.state_regions(); }
     hipStream_t stream() const override { return m.stream(); }
 };
@@ -64,14 +112,16 @@ struct SoloNemoChonk final : SoloModel {
 
 class SoloEngine final : public GenEngine {
 public:
-    SoloEngine(const std::string & path, int n_ctx, int dev, const std::string & draft) : n_ctx_(n_ctx), dev_(dev) {
+    SoloEngine(const std::string & path, int n_ctx, int dev, const std::string & draft, int depth = 0, float gap = 0) : n_ctx_(n_ctx), dev_(dev) {
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev));
         f_.open(path);
         const ModelConfig mc = load_config(f_);
         if (Cascade::matches(mc)) m_ = std::make_unique<SoloCascade>(f_, n_ctx);
+        else if (mc.arch == Arch::GEMMA4) m_ = std::make_unique<SoloGemma4>(f_, mc.gemma, n_ctx, draft, depth, gap);
         else m_ = std::make_unique<SoloNemoChonk>(f_, mc.nemo, n_ctx, draft);
         ck_ = std::make_unique<CheckpointStore>(m_->regions(), 0, ckpt_host_bytes());
+        if (const char * t = m_->turn_start()) if (const auto id = tx->tokenize(t, false, true); id.size() == 1) turn_ = id[0];
         warmup();
     }
     int n_slots() const override { return 1; }
@@ -90,6 +140,7 @@ public:
         for (int a = 0; a < n;) { const int k = std::min(m.chunk(), n - a); m.read(&w[a], k, a + k == n ? lg.data() : nullptr); a += k; }
         m.read(&w[0], 1, lg.data());
         if (m.drafts()) { int32_t top[2]; m.verify(w[1], top); m.settle(false); }
+        for (int32_t col[SoloModel::max_columns], n = 0; n < 2 && m.check(w, w[1], SoloModel::max_columns, col); ++n) m.keep(1);
         G9_CK(hipStreamSynchronize(m.stream()));
         m.reset();
         fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
@@ -133,7 +184,8 @@ public:
             };
             // a checkpoint before the prompt's changing end too: a chat template writes the last turn differently once the
             // conversation goes on (the thinking left out), and this state cannot be cut back to where the two part
-            ck_->prefill(T, (int) L, m.stream(), feed, [] {}, [](size_t) { return std::string(); }, r.sys_end, true);
+            if (!prefill_turn(T, (int) L, feed, r.sys_end))
+                ck_->prefill(T, (int) L, m.stream(), feed, [] {}, [](size_t) { return std::string(); }, r.sys_end, true);
             feed(std::max((int) cur_.size(), N - 1), N);
             Sampler smp(r.sp, m.n_vocab());
             if (r.grammar) smp.set_tool_grammar(*tx, *r.grammar);
@@ -210,6 +262,33 @@ public:
             for (bool more = max_new > 0; more;) {
                 if (!emit(y)) break;
                 if (wrap_now && close_think(false)) continue;
+                int32_t col[SoloModel::max_columns];
+                if (const int n = m.check(cur_, y, std::min(max_new - out.n_gen, room_left(n_ctx_, cur_.size())), col)) {
+                    // the sampler's picks on the card's K largest logits; a grammar and log-probabilities need the whole rows
+                    const int K = r.grammar || r.logprobs >= 0 ? 0 : smp.topk_needed();
+                    int32_t ids[SoloModel::max_columns * 64];
+                    float vals[SoloModel::max_columns * 64];
+                    if (K) m.topk(n, K, ids, vals);
+                    auto pick_at = [&](int row) {
+                        if (K) return smp.sample_topk(ids + row * K, vals + row * K, K);
+                        m.pair_logits(row, lg.data());
+                        return pick();
+                    };
+                    int i = 0;   // columns 0 .. i are right
+                    bool closed = false;
+                    for (y = pick_at(0); i + 1 < n && y == col[i + 1]; y = pick_at(i)) {
+                        ++i;
+                        if (!(more = emit(y)) || (closed = wrap_now)) break;
+                    }
+                    m.keep(i + 1);
+                    cur_.insert(cur_.end(), col, col + i + 1);
+                    ++out.cycles;
+                    out.accepted += i;
+                    auto & by = out.by[m.drafter()];
+                    ++by.cycles; by.tokens += n - 1; by.kept += i;
+                    if (more && closed && !close_think(true)) y = pick_at(i);
+                    continue;
+                }
                 if (!m.drafts() || m.n_past() < 1 || max_new - out.n_gen < 2) {
                     m.read(&y, 1, lg.data());
                     cur_.push_back(y);
@@ -248,13 +327,32 @@ public:
             m.reset(); cur_.clear(); ck_->clear();
             throw;
         }
-        if (out.cycles) fprintf(stderr, "g9-server: %s drafts %d, kept %d (%.0f %%)\n", m.name(), out.cycles, out.accepted, 100.0 * out.accepted / out.cycles);
+        if (const int d = out.by[0].tokens + out.by[1].tokens; d) fprintf(stderr, "g9-server: %s drafts %d, kept %d (%.0f %%)\n", m.name(), d, out.accepted, 100.0 * out.accepted / d);
         fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, %d generated (%s), %.1f tok/s\n", out.n_prompt, out.n_reused, out.t_prompt,
                 out.n_gen, out.finish.c_str(), out.t_gen > 0 ? out.n_gen / out.t_gen : 0.0);
         on_text(out.text, true);
         return out;
     }
 private:
+    // Tokens [from, size - 1) with a checkpoint where the reply's turn starts: a next turn reads that reply and its own message, no more.
+    // 256 new tokens or more get one 128 to 255 before their end as well (as CheckpointStore::prefill), for a client that edits the last
+    // message. None at the end: it would be a few tokens after the first. false: no turn start among the last 64, nothing done
+    template <class Feed> bool prefill_turn(const std::vector<int32_t> & T, int from, Feed feed, int sys_cut) {
+        const int end = (int) T.size() - 1;
+        int turn = end;
+        while (turn > from && turn > end - 64 && T[turn] != turn_) --turn;
+        if (turn_ < 0 || turn <= from || T[turn] != turn_) return false;
+        ck_->drop_after(from);
+        for (int cut : {sys_cut, end - from < 256 ? 0 : (end / 128 - 1) * 128, turn}) {
+            if (cut <= from || cut > turn) continue;
+            feed(from, cut);
+            ck_->save({T.begin(), T.begin() + cut}, m_->stream(), "", cut != sys_cut && cut != turn);
+            from = cut;
+        }
+        feed(from, end);
+        return true;
+    }
+    int32_t turn_ = -1;
     GGUFFile f_;
     std::unique_ptr<SoloModel> m_;
     std::unique_ptr<CheckpointStore> ck_;
