@@ -456,12 +456,14 @@ __global__ void __launch_bounds__(PF2_THREADS, 2) attention_pf2(
         }
 
         pf2_h8 p0 = {}, p1 = {};
+        bool group_active = false;
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
             float mx = fmaxf(fmaxf(s[g][0], s[g][1]), fmaxf(s[g][2], s[g][3]));
 #pragma unroll
             for (int x = 1; x < 16; x <<= 1) mx = fmaxf(mx, __shfl_xor(mx, x, 64));
             const float mn = fmaxf(m[g], mx), cf = expf(m[g] - mn);
+            if (mx > initial * 0.5f && (mx - mn) > -11.0f) group_active = true;
             m[g] = mn;
 #pragma unroll
             for (int d = 0; d < 8; ++d) acc[g][d] *= cf;
@@ -483,20 +485,23 @@ __global__ void __launch_bounds__(PF2_THREADS, 2) attention_pf2(
             k0 = keys[(int64_t) rows.x * 64 + lane];
             k1 = keys[(int64_t) rows.y * 64 + lane];
         }
+        // SpargeAttn Stage-2 wave-uniform online softmax PV tile skip (e^-11 ~= 1.67e-5).
+        if (__any(group_active)) {
 #pragma unroll 1
-        for (int i = 0; i < 16; ++i) {
+            for (int i = 0; i < 16; ++i) {
 #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const int pair = 2 * i + j;
-                const pf2_h8 p = kp[group * 32 + (i ^ pwxor) + j * 16];
-                const pf2_h8 a = vs[pair * 32 + lane], b = vs[pair * 32 + lane + 16];
+                for (int j = 0; j < 2; ++j) {
+                    const int pair = 2 * i + j;
+                    const pf2_h8 p = kp[group * 32 + (i ^ pwxor) + j * 16];
+                    const pf2_h8 a = vs[pair * 32 + lane], b = vs[pair * 32 + lane + 16];
 #pragma unroll
-                for (int g = 0; g < 4; ++g) {
-                    const pf2_h2 w = pf2_pair(p, g);
+                    for (int g = 0; g < 4; ++g) {
+                        const pf2_h2 w = pf2_pair(p, g);
 #pragma unroll
-                    for (int d = 0; d < 4; ++d) {
-                        acc[g][d] = __builtin_amdgcn_fdot2(w, pf2_pair(a, d), acc[g][d], false);
-                        acc[g][d + 4] = __builtin_amdgcn_fdot2(w, pf2_pair(b, d), acc[g][d + 4], false);
+                        for (int d = 0; d < 4; ++d) {
+                            acc[g][d] = __builtin_amdgcn_fdot2(w, pf2_pair(a, d), acc[g][d], false);
+                            acc[g][d + 4] = __builtin_amdgcn_fdot2(w, pf2_pair(b, d), acc[g][d + 4], false);
+                        }
                     }
                 }
             }

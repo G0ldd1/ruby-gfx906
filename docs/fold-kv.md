@@ -87,8 +87,8 @@ For `f16` fallback ($f=1.0$), $C^*$ is roughly **1,800 tokens** on Qwen3.8-27B (
 Backends store KV caches in different memory layouts (token-major `[T, Hkv, d]`, head-major `[Hkv, T, d]`, or interleaved `[T, 2, Hkv, d]`). `FoldKvLayout{row_stride, head_stride}` decouples all kernels from backend buffer layout without extra transposes:
 1. **Prefill (`nt > 1`)**:
    - `wait_prefill_ingest` synchronizes the compute stream against any in-flight side-stream packing from the previous layer before writing the new chunk to the shared 1-layer FP16 scratch buffer (`fold_pf_k_`, `fold_pf_v_`).
-   - If `pbase > 0`, `materialize_prefill` reconstructs `[0 .. pbase-1]` from KIVI-3 + hot ring into the linear scratch buffer (or, when opt-in `G9_FOLD_PF_SPARSE=1` is set, `materialize_sparse_prefill` compacts only the top-`G9_FOLD_PF_K` radar-selected cold pages + hot tail + new chunk).
-   - `ingest_prefill` dispatches KIVI-3/H32 packing + radar indexing + hot-ring updates asynchronously on a refcounted per-device non-blocking side HIP stream (`G9_FOLD_ASYNC_INGEST=1`, default on), overlapping KV archival with the backend's native FP16 prefill attention kernel (`attention_pf2` tiled FlashPrefill on Cascade-3).
+   - If `pbase > 0`, `materialize_sparse_prefill` (enabled by default; set `G9_FOLD_PF_SPARSE=0` for dense `materialize_prefill`) extracts up to 16 XAttention unaveraged strided query probes with Prism spectral RMS energy calibration, scores all cold pages via bath-centered `sdot4` + variance protection, selects the top-`G9_FOLD_PF_K` pages in $O(M)$ via a 64-bin histogram with edge pinning, unpacks those exact pages, and appends a FlashPrefill V2 zero-order mean-correction summary page (up to 64 temporal-bucket mean K/V tokens) covering all unselected cold pages before the hot tail and new chunk.
+   - `ingest_prefill` dispatches KIVI-3/H32 packing + radar indexing + hot-ring updates asynchronously on a refcounted per-device non-blocking side HIP stream (`G9_FOLD_ASYNC_INGEST=1`, default on), overlapping KV archival with the backend's native FP16 prefill attention kernel (`attention_pf2` / `k_attn_pf2`, with SpargeAttn Stage-2 wave-uniform online softmax $PV$ tile skip).
 2. **Decode (`nt == 1`)**:
    - Backend writes the new token directly to `slot = fold_hot_slot(n_past, FOLD_HOT_SINK_CAP)` in its per-layer FP16 hot ring.
    - `ingest` packs any page that just crossed the hot window boundary.
@@ -139,7 +139,7 @@ Passing `--kv fold` (or `--fold-kv` / `G9_KV=fold` / `G9_FOLD_KV=1`) always rout
 | `G9_FOLD_HT_TAIL` | `0` | Opt-in exact systematic PPS Horvitz–Thompson tail survey (`0..8` extra cold pages per step with logit shift $\delta_j = -\log \pi_j$, Philox4x32-10). |
 | `G9_FOLD_STRIDE` | `1` | Periodic cold-page radar stride (`1..16`); when `> 1` and `M` is unchanged, reuses `d_sel_pages` across steps to amortize scoring/selection. |
 | `G9_FOLD_ASYNC_INGEST` | `1` | Overlap `ingest_prefill` (KIVI-3/H32 packing + hot-ring copy) on a per-device non-blocking side HIP stream concurrent with prefill attention. |
-| `G9_FOLD_PF_SPARSE` | `0` | Opt-in block-sparse prefill compaction (`materialize_sparse_prefill`, `1` to enable). |
+| `G9_FOLD_PF_SPARSE` | `1` | Default-on block-sparse prefill compaction (`materialize_sparse_prefill`: XAttention strided probes + Prism RMS calibration + FlashPrefill V2 histogram top-$k$ & zero-order mean summary page; set `0` for dense). |
 | `G9_FOLD_PF_K` | `48` | Top-$k$ cold pages materialized per KV head when `G9_FOLD_PF_SPARSE=1` (range `8..128`). |
 | `G9_CASCADE_PF2` | `1` | Tiled GQA-shared FP16 FlashPrefill (`attention_pf2`) on Cascade-3 (`0` to fall back to the 1-query/block kernel). |
 

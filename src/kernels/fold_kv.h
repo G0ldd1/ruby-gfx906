@@ -209,12 +209,14 @@ public:
                              int pbase, hipStream_t stream,
                              FoldKvLayout lin_layout = {}, FoldKvLayout hot_layout = {});
 
-    // Block-sparse prefill helper (ring mode): given post-RoPE query d_q [nt, n_head, d] and
-    // newly written K/V at d_K_lin[pbase..pbase+nt-1], scores all cold pages via the M_IR INT8
-    // radar, unpacks only the top-k_pf cold pages + hot sinks/tail + new chunk into
-    // d_K_lin[0..n_sparse+nt-1], and returns n_sparse (effective prefix length for attention).
-    // Falls back to dense materialize_prefill() and returns pbase unless G9_FOLD_PF_SPARSE=1
-    // (opt-in; default off) or when cold pages are too few for disjoint compaction.
+    // Block-sparse prefill helper (ring mode, enabled by default; set G9_FOLD_PF_SPARSE=0 for dense):
+    // given post-RoPE query d_q [nt, n_head, d] and newly written K/V at d_K_lin[pbase..pbase+nt-1],
+    // extracts XAttention unaveraged strided probes with Prism spectral RMS energy calibration,
+    // scores all cold pages via the M_IR INT8 radar + variance protection, unpacks the top-k_pf
+    // cold pages + 1 FlashPrefill V2 zero-order mean-correction summary page covering unselected
+    // cold pages + hot sinks/tail + new chunk into d_K_lin[0..n_sparse+nt-1], and returns n_sparse.
+    // Falls back to dense materialize_prefill() and returns pbase when G9_FOLD_PF_SPARSE=0 or when
+    // cold pages are too few for disjoint compaction.
     int materialize_sparse_prefill(const void * d_q, bool q_is_f16,
                                    __half * d_K_lin, __half * d_V_lin,
                                    const __half * d_K_hot, const __half * d_V_hot,
