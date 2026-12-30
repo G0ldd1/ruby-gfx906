@@ -1151,7 +1151,7 @@ private:
                 g9draft::Calib & cal = cal_[2 * p.kind + (D.greedy ? 0 : 1)];
                 for (int k = 0; k < a; ++k) cal.seen(p.conf[k], true);
                 if (a < p.nd) cal.seen(p.conf[a], false);
-                if (p.src == 2) S.worth.seen(a - lam * (cost_.ms(C) - cost_.ms(C - p.nd) + cost_.ctx_ms(p.nd * p.np * 1e-3)), lam * draft_ms_);
+                if (p.src == 2) S.worth.seen(a - lam * (cost_.ms(C) - cost_.ms(C - p.nd) + cost_.ctx_ms(p.nd * p.np * 1e-3)), lam * draft_ms_, n == 1);
             }
         }
         if (adapt_) {

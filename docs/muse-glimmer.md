@@ -87,7 +87,7 @@ Pass these with `-e` in Docker.
 | `G9_GL_PF_SMT` | 1 | Prompt attention: the softmax works in place on scores laid out as the second GEMM reads them. `0`: the transpose, as before |
 | `G9_GL_TRPAD` | 1 | Prompt attention: pads the scores and probabilities so that a column is not on one memory channel. Same bits. `0`: no padding |
 | `G9_GL_GRAPH` | 0 | Decode and draft checks as captured HIP graphs, on one card. Same replies. Off until its speed is measured |
-| `G9_GL_DRAFT_ADAPT` | 1 | With a DFlash-2 drafter: check only the drafts that are expected to pay for their time, and decode plainly for a few passes when drafting doesn't pay. Replies are the same. `0` checks every draft |
+| `G9_GL_DRAFT_ADAPT` | 1 | With a DFlash-2 drafter: check only the drafts that are expected to pay for their time, and decode plainly for up to 4 passes, or 16 when several chats share the pass, when drafting clearly doesn't pay. Replies are the same. `0` checks every draft |
 | `G9_GL_BATCH` | 1 with `--slots` above 1 | Chats that write at the same time share each decode pass. `0` gives each chat a pass in turn |
 | `G9_DECODE_SHARE` | 0.35 | With several slots: the share of GPU time, 0 to 0.95, that writing chats keep while another chat's prompt is read |
 | `G9_GL_SLOT_KEEP` | 50 | A new request takes over a slot's chat when it keeps at least this percentage of that slot's tokens. `0` always takes the slot with the longest shared start |
