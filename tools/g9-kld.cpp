@@ -26,7 +26,7 @@
 using namespace g9;
 
 int main(int argc, char ** argv) {
-    if (argc < 3) { fprintf(stderr, "usage: g9-kld MODEL.gguf BASE.kldbase [--chunks N] [--prefill] [--kv f16|q8_0|tq4]\n"); return 1; }
+    if (argc < 3) { fprintf(stderr, "usage: g9-kld MODEL.gguf BASE.kldbase [--chunks N] [--prefill] [--kv f16|q8_0|tq4|f16-q8_0|fold] [--fallback-kv f16|q8_0|tq4|f16-q8_0]\n"); return 1; }
     int max_chunks = 1 << 30, kv_type = 0;
     bool lead = false;   // --prefill on Cascade-3 / NemoChonk: the tokens before the first scored one in batches, as a server reads a prompt
     bool pf = false;   // --prefill: every chunk through Qwen35::prefill (GEMM), all logits from it
@@ -41,8 +41,16 @@ int main(int argc, char ** argv) {
             else if (!strcmp(v, "fold")) kv_type = 4;
             else if (!strcmp(v, "f16")) kv_type = 0;
             else { fprintf(stderr, "g9-kld: unknown --kv %s\n", v); return 1; }
+        } else if (!strcmp(argv[i], "--fallback-kv") && i + 1 < argc) {
+            const char * v = argv[++i];
+            if (fold_kv_parse_fallback(v) < 0) {
+                fprintf(stderr, "g9-kld: unknown --fallback-kv %s (expected f16, q8_0, tq4, or f16-q8_0)\n", v);
+                return 1;
+            }
+            setenv("G9_FOLD_FALLBACK_KV", v, 1);
         }
     }
+    if (fold_kv_enabled(kv_type)) setenv("G9_FOLD_FORCE", "1", 0);   // exercise Fold-KV even on short c=512 KLD chunks unless user set G9_FOLD_FORCE=0
     std::ifstream in(argv[2], std::ios::binary);
     char magic[9] = {0};
     in.read(magic, 8);

@@ -3439,8 +3439,25 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         }
     }
     const int hd = c.head_dim;
-    kv_type_ = qwen_kv_type(o.kv_type ? o.kv_type : (int) o.kv_q8);
-    kv_fold_ = (o.kv_fold || fold_kv_enabled(o.kv_type)) && kv_type_ == KV_F16 && !o.reader && !c.qwen4;
+    const bool fold_req = (o.kv_fold || fold_kv_enabled(o.kv_type)) && !o.reader && !c.qwen4;
+    if (fold_req) {
+        int n_folded = 0;
+        for (int il = 0; il < c.n_layer; ++il) if (!c.is_recr(il)) ++n_folded;
+        int sup = (1 << FOLD_FALLBACK_F16);
+        if (c.head_dim == 256 && c.n_head / c.n_head_kv <= 8)
+            sup |= (1 << FOLD_FALLBACK_Q8_0) | (1 << FOLD_FALLBACK_TQ4);
+        const int fb = fold_kv_resolve_fallback("qwen35", fold_kv_fallback_type(), sup, true);
+        if (fold_kv_should_enable("qwen35", n_folded, c.n_head, c.n_head_kv, hd, o.n_ctx, false, fb, true)) {
+            kv_fold_ = true;
+            kv_type_ = KV_F16;
+        } else {
+            kv_fold_ = false;
+            kv_type_ = fb;
+        }
+    } else {
+        kv_fold_ = false;
+        kv_type_ = qwen_kv_type(o.kv_type ? o.kv_type : (int) o.kv_q8);
+    }
     kvq8_ = kv_type_ == KV_Q8;
     if (kv_type_ != KV_F16 && (c.head_dim != 256 || c.n_head / c.n_head_kv > 8))
         throw std::runtime_error("qwen35: q8_0/tq4 KV needs head_dim 256, gqa <= 8");

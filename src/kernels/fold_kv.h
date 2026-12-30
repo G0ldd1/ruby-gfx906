@@ -7,10 +7,150 @@
 //   3. Z-scored Participation-Ratio adaptive page budget k_eff in [k_min, k_max].
 //   4. GQA-shared Split-K Wave64 FlashDecode reading hot sinks/tail directly from d_K/d_V.
 #include "fold_kv.cuh"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace g9 {
+
+enum FoldFallbackKv : int {
+    FOLD_FALLBACK_F16      = 0,
+    FOLD_FALLBACK_Q8_0     = 1,
+    FOLD_FALLBACK_TQ4      = 2,
+    FOLD_FALLBACK_F16_Q8_0 = 3,
+};
+
+inline bool fold_kv_force() {
+    const char * e = std::getenv("G9_FOLD_FORCE");
+    return e && *e && std::atoi(e) != 0;
+}
+
+inline int fold_kv_parse_fallback(const char * s) {
+    if (!s || !*s || !std::strcmp(s, "f16") || !std::strcmp(s, "fp16")) return FOLD_FALLBACK_F16;
+    if (!std::strcmp(s, "q8_0") || !std::strcmp(s, "q8")) return FOLD_FALLBACK_Q8_0;
+    if (!std::strcmp(s, "tq4")) return FOLD_FALLBACK_TQ4;
+    if (!std::strcmp(s, "f16-q8_0") || !std::strcmp(s, "f16:q8_0") ||
+        !std::strcmp(s, "f16+q8_0") || !std::strcmp(s, "f16_q8_0")) return FOLD_FALLBACK_F16_Q8_0;
+    return -1;
+}
+
+inline const char * fold_kv_fallback_name(int fb) {
+    switch (fb) {
+        case FOLD_FALLBACK_Q8_0:     return "q8_0";
+        case FOLD_FALLBACK_TQ4:      return "tq4";
+        case FOLD_FALLBACK_F16_Q8_0: return "f16-q8_0";
+        default:                     return "f16";
+    }
+}
+
+inline int fold_kv_fallback_type() {
+    const char * e = std::getenv("G9_FOLD_FALLBACK_KV");
+    if (!e || !*e) return FOLD_FALLBACK_F16;
+    const int fb = fold_kv_parse_fallback(e);
+    if (fb < 0) {
+        std::fprintf(stderr, "fold-kv: unknown G9_FOLD_FALLBACK_KV='%s'; defaulting to f16\n", e);
+        return FOLD_FALLBACK_F16;
+    }
+    return fb;
+}
+
+inline int fold_kv_resolve_fallback(const char * tag, int requested_fb, int supported_mask, bool log = true) {
+    if (requested_fb >= 0 && requested_fb < 8 && (supported_mask & (1 << requested_fb))) {
+        return requested_fb;
+    }
+    if (log && requested_fb != FOLD_FALLBACK_F16) {
+        std::fprintf(stderr, "%s: --fallback-kv %s is not supported by this model; using f16\n",
+                     tag, fold_kv_fallback_name(requested_fb));
+    }
+    return FOLD_FALLBACK_F16;
+}
+
+inline size_t fold_kv_fallback_bytes_per_tok(int n_head_kv, int head_dim, int fb) {
+    const size_t hkv = (size_t) std::max(1, n_head_kv);
+    const size_t hd  = (size_t) std::max(1, head_dim);
+    const size_t q8r = hd + (hd / 32) * 2;
+    switch (fb) {
+        case FOLD_FALLBACK_Q8_0:     return hkv * 2 * q8r;
+        case FOLD_FALLBACK_TQ4:      return hkv * 2 * (8 + hd / 2);
+        case FOLD_FALLBACK_F16_Q8_0: return hkv * (hd * 2 + q8r);
+        default:                     return hkv * 2 * hd * 2;
+    }
+}
+
+// Exact VRAM estimate for Fold-KV v4.1 across n_folded attention layers at max_ctx:
+// per-layer FP16 hot ring + 1 shared linear FP16 prefill scratch + per-layer KIVI-3 archive (+ radar).
+inline size_t fold_kv_estimate_bytes(int n_folded, int n_head, int n_head_kv, int head_dim,
+                                     int max_ctx, bool skip_radar = false) {
+    if (n_folded <= 0 || n_head_kv <= 0 || head_dim <= 0 || max_ctx <= 0) return 0;
+    const size_t L   = (size_t) n_folded;
+    const size_t Hkv = (size_t) n_head_kv;
+    const size_t D   = (size_t) head_dim;
+    const size_t ctx = (size_t) max_ctx;
+
+    const size_t hot_rows   = std::min<size_t>(ctx, (size_t) FOLD_HOT_RING_CAP);
+    const size_t row_f16    = Hkv * 2 * D * 2;
+    const size_t hot_bytes  = L * hot_rows * row_f16;
+    const size_t pf_bytes   = ctx * row_f16;
+
+    const size_t max_chunks = (size_t) std::max(16, (max_ctx + FOLD_CHUNK_SIZE - 1) / FOLD_CHUNK_SIZE + 2);
+    const size_t words      = (size_t) fold_kivi3_words(head_dim);
+    const size_t n_vg       = D / FOLD_V_GROUP_SIZE;
+
+    const size_t k_codes = max_chunks * FOLD_CHUNK_SIZE * words * sizeof(uint32_t);
+    const size_t k_meta  = max_chunks * D * 2;                        // __half
+    const size_t v_meta  = max_chunks * FOLD_CHUNK_SIZE * n_vg * 2;   // __half
+    size_t per_layer = Hkv * (2 * k_codes + 2 * k_meta + 2 * v_meta);
+
+    if (!skip_radar) {
+        const size_t G = (size_t) std::max(1, n_head / n_head_kv);
+        int k_max = 16;
+        if (const char * e = std::getenv("G9_FOLD_KMAX")) {
+            k_max = std::max(1, std::min(FOLD_MAX_K, std::atoi(e)));
+        }
+        const size_t max_hot_s  = (FOLD_HOT_SINK_CAP + 6 * FOLD_CHUNK_SIZE + FOLD_CHUNK_SIZE - 1) / FOLD_CHUNK_SIZE;
+        const size_t max_splits = max_hot_s + (size_t) k_max;
+        const size_t radar =
+            D * sizeof(float) +
+            Hkv * (
+                D * sizeof(float) +
+                max_chunks * FOLD_SUBBLOCKS * D * sizeof(int8_t) +
+                max_chunks * FOLD_SUBBLOCKS * sizeof(float) +
+                G * D * (sizeof(float) + sizeof(int8_t)) +
+                G * sizeof(float) +
+                max_chunks * sizeof(float) +
+                FOLD_MAX_K * sizeof(int32_t) +
+                sizeof(int32_t) +
+                max_splits * G * (D + 2) * sizeof(float)
+            );
+        per_layer += radar;
+    }
+
+    return hot_bytes + pf_bytes + L * per_layer;
+}
+
+// Memory-conservative routing gate for --kv fold:
+// Returns true iff Fold-KV uses strictly less VRAM than fallback_kv at max_ctx (and max_ctx > FOLD_HOT_RING_CAP),
+// or if G9_FOLD_FORCE=1 is set.
+inline bool fold_kv_should_enable(const char * tag, int n_folded, int n_head, int n_head_kv, int head_dim,
+                                  int max_ctx, bool skip_radar, int fallback_kv, bool log = true) {
+    if (fold_kv_force()) return true;
+    const size_t fold_b = fold_kv_estimate_bytes(n_folded, n_head, n_head_kv, head_dim, max_ctx, skip_radar);
+    const size_t fb_b   = (size_t) std::max(0, n_folded) * (size_t) std::max(0, max_ctx) *
+                          fold_kv_fallback_bytes_per_tok(n_head_kv, head_dim, fallback_kv);
+    if (n_folded > 1 && max_ctx > FOLD_HOT_RING_CAP && fold_b < fb_b) {
+        return true;
+    }
+    if (log) {
+        std::fprintf(stderr,
+                     "%s: --kv fold auto-routed to %s at ctx=%d (fold %.1f MB >= %s %.1f MB; set G9_FOLD_FORCE=1 to force)\n",
+                     tag, fold_kv_fallback_name(fallback_kv), max_ctx,
+                     fold_b / 1048576.0, fold_kv_fallback_name(fallback_kv), fb_b / 1048576.0);
+    }
+    return false;
+}
 
 struct FoldKvConfig {
     int   d             = 256;

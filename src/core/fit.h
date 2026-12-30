@@ -63,12 +63,12 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
 
 // Flint: n_ubatch the prefill chunk, swa_keep the extra ring rows (FlintOptions), ckpt the checkpoints kept in VRAM (g9-server). Sets G9_LAYOUT=v4
 // (unless set) as Flint's constructor does, so the sizes are the ones it loads.
-FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int ckpt, int swa_keep, bool kv_fold = false);
+FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int ckpt, int swa_keep, bool kv_fold = false, int n_ctx = 0);
 
 // Muse Glimmer (glimmer.hip). chunk: the prefill chunk (GlimmerOptions::prefill_chunk), n_taps: DFlash2 feature taps (0: none).
 // rank -1: one card; 0 / 1: that rank of the tensor split G9_TSPLIT=a,b (half of each tensor glimmer_ts_slice cuts, rank 1
 // without the lm head). No card needed (free / total 0).
-FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int rank, int kv_mode = 0);   // kv_mode: GlimmerKvMode
+FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int rank, int kv_mode = 0, int n_ctx = 0);   // kv_mode: GlimmerKvMode
 // fit_ctx over one card, or with G9_TSPLIT=a,b over both ranks (the card with the least room decides). n_slots (g9-server
 // --slots): sequences, each its own KV cache (FitPlan::per_token a context token of the global layers, per_slot the
 // sliding-window rings); the caller counts the drafter's context of each in fit_extra

@@ -523,10 +523,18 @@ static int run(int argc, char ** argv) {
             else if (v == "q8_0") kv_type = 1;
             else if (v == "tq4") kv_type = 2;
             else if (v == "f16-q8_0") kv_type = 3;   // Muse Glimmer: only V in q8_0
-            else if (v == "fold") kv_type = 4;       // Qwen: optional Fold-KV v3.1 decode path
+            else if (v == "fold") kv_type = 4;       // Fold-KV v4.1 (auto-routes to --fallback-kv when more conservative)
             else { fprintf(stderr, "g9-gen: unknown --kv %s (expected f16, q8_0, tq4, fold, or f16-q8_0 for Muse Glimmer)\n", v.c_str()); return 1; }
         }
         else if (a == "--fold-kv") kv_type = 4;
+        else if (a == "--fallback-kv") {
+            const std::string v = next();
+            if (fold_kv_parse_fallback(v.c_str()) < 0) {
+                fprintf(stderr, "g9-gen: unknown --fallback-kv %s (expected f16, q8_0, tq4, or f16-q8_0)\n", v.c_str());
+                return 1;
+            }
+            setenv("G9_FOLD_FALLBACK_KV", v.c_str(), 1);
+        }
         else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF; "none": no auto-pickup (mtp_head.h)            // forward_n / commit vs decode(), logits bit for bit
         else if (a == "--dflash") dflash = next();   // Qwen4, greedy: drafts from a DFlash2 GGUF (Muse Glimmer: as --dflash-file)
         else if (a == "--dflash-file") dflash = next();   // Muse Glimmer, greedy: DFlash-2 drafts (dflash-Muse-Glimmer-1.5-*.gguf)

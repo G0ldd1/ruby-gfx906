@@ -1082,6 +1082,13 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     kv_ = o_.kv;   // the pipeline's halves and rank 1 get the same options
     if (kv_ == GlimmerKvMode::F16 && fold_kv_enabled(0)) kv_ = GlimmerKvMode::FOLD;
     else if (const char * e = getenv("G9_KV"); kv_ == GlimmerKvMode::F16 && e && *e) kv_ = parse_glimmer_kv(e);
+    if (kv_ == GlimmerKvMode::FOLD) {
+        const int sup = (1 << FOLD_FALLBACK_F16) | (1 << FOLD_FALLBACK_Q8_0) | (1 << FOLD_FALLBACK_F16_Q8_0);
+        const int fb = fold_kv_resolve_fallback("glimmer", fold_kv_fallback_type(), sup, !peer_of);
+        if (!fold_kv_should_enable("glimmer", c0.n_global(), c0.n_head, c0.n_head_kv, c0.head_dim, o_.n_ctx, false, fb, !peer_of)) {
+            kv_ = glimmer_kv_of(fb);
+        }
+    }
     kv_fold_ = kv_ == GlimmerKvMode::FOLD;
     k_q8_ = kv_ == GlimmerKvMode::Q8_0;
     v_q8_ = kv_ == GlimmerKvMode::Q8_0 || kv_ == GlimmerKvMode::F16_Q8;

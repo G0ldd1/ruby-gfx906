@@ -3640,6 +3640,14 @@ static int run(int argc, char ** argv) {
             else { fprintf(stderr, "g9-server: unknown --kv %s (expected f16, q8_0, tq4, or f16-q8_0 for Muse Glimmer)\n", v.c_str()); return 1; }
         }
         else if (a == "--fold-kv") kv_type = 4;
+        else if (a == "--fallback-kv") {
+            const std::string v = next();
+            if (fold_kv_parse_fallback(v.c_str()) < 0) {
+                fprintf(stderr, "g9-server: unknown --fallback-kv %s (expected f16, q8_0, tq4, or f16-q8_0)\n", v.c_str());
+                return 1;
+            }
+            setenv("G9_FOLD_FALLBACK_KV", v.c_str(), 1);
+        }
         else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
         else if (a == "--batch-max") { bmax = std::max(1, std::stoi(next())); bmax_given = true; }
         else if (a == "--mmproj") {
@@ -3708,8 +3716,7 @@ static int run(int argc, char ** argv) {
             ink_dev = ink_card(cards_arg);
             if (n_slots > 1) fprintf(stderr, "g9-server: %s: one slot\n", nm);
             n_slots = 1;
-            if (kv_type) fprintf(stderr, "g9-server: %s: f16 KV cache only (--kv ignored)\n", nm);
-            kv_type = 0;
+            if (kv_type && kv_type != 4) { fprintf(stderr, "g9-server: %s: f16 or fold KV cache only (--kv ignored)\n", nm); kv_type = 0; }
             if (chat_resume_mb > 0) { fprintf(stderr, "g9-server: %s: --chat-resume is not used\n", nm); chat_resume_mb = 0; }
         }
         if (arch == Arch::QWEN35 && kv_type != 4) kv_type = qwen_kv_type(kv_type);

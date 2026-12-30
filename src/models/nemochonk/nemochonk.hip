@@ -428,11 +428,19 @@ __global__ void select_keys(const float * scores, int * positions, const int * p
 
 } // namespace
 
+static bool nemochonk_should_fold(const NemoChonkConfig & cfg, int ctx, bool side, bool kv_fold) {
+    if (!((kv_fold || fold_kv_enabled(0)) && !side && (cfg.head_dim % 128 == 0))) return false;
+    fold_kv_resolve_fallback("NemoChonk", fold_kv_fallback_type(), 1 << FOLD_FALLBACK_F16, true);
+    const int n_folded = cfg.n_attention() + (!cfg.draft_only ? cfg.nextn : 0);
+    const int hkv_fold = cfg.head_dim / 128;
+    return fold_kv_should_enable("NemoChonk", n_folded, hkv_fold, hkv_fold, 128, ctx, /*skip_radar=*/true, FOLD_FALLBACK_F16, true);
+}
+
 class NemoChonk::Impl {
 public:
     Impl(const GGUFFile & f, int ctx, bool side = false, bool kv_fold = false)
         : file(f), cfg(load_nemochonk_config(f)), context(ctx),
-          kv_fold_((kv_fold || fold_kv_enabled(0)) && !side && (cfg.head_dim % 128 == 0)),
+          kv_fold_(nemochonk_should_fold(cfg, ctx, side, kv_fold)),
           kv_hot_rows(kv_fold_ ? std::min(ctx, FOLD_HOT_RING_CAP) : ctx) {
         if (cfg.draft_only != side || cfg.nextn != int(side))
             throw std::runtime_error("NemoChonk expected separate trunk and single-block draft GGUFs");

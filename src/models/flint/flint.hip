@@ -611,7 +611,13 @@ Flint::Flint(const GGUFFile & f, const FlintConfig & c, const FlintOptions & o) 
     w_.load(f, flint_is_mat, [&](const TensorInfo & t) { return t.name == "token_embd.weight"; });
     emb_ = &f.at("token_embd.weight");
     const int E = c.n_embd, H = c.n_head, HK = c.n_head_kv, D = c.head_dim, KU = c.n_expert_used, F = c.expert_ff, T = T_;
-    kv_fold_ = (o.kv_fold || fold_kv_enabled(0)) && (D == 128 || D == 256);
+    kv_fold_ = false;
+    if ((o.kv_fold || fold_kv_enabled(0)) && (D == 128 || D == 256)) {
+        int n_fold_cand = 0;
+        for (int i = 0; i < c.n_layer; ++i) if (!c.is_swa[i] && !c.has_rope[i]) ++n_fold_cand;
+        fold_kv_resolve_fallback("flint", fold_kv_fallback_type(), 1 << FOLD_FALLBACK_F16, true);
+        kv_fold_ = fold_kv_should_enable("flint", n_fold_cand, H, HK, D, o.n_ctx, false, FOLD_FALLBACK_F16, true);
+    }
     L_.resize(c.n_layer);
     if (kv_fold_) fold_kv_.resize(c.n_layer);
     size_t kvb = 0, fold_bytes = 0;

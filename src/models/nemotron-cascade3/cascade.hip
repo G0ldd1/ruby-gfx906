@@ -519,12 +519,16 @@ struct Cascade::Engine {
             (void)hipStreamDestroy(stream);
     }
 };
-Cascade::Cascade(const GGUFFile &f, int ctx, bool kv_fold) : capacity(ctx), kv_fold_(kv_fold || fold_kv_enabled(0)) {
+Cascade::Cascade(const GGUFFile &f, int ctx, bool kv_fold) : capacity(ctx), kv_fold_(false) {
     auto mc = load_config(f);
     std::vector<const TensorInfo *> tensors;
     size_t bytes = validate(f, mc, tensors);
     if (ctx <= 0)
         throw std::invalid_argument("invalid Cascade context");
+    if (kv_fold || fold_kv_enabled(0)) {
+        fold_kv_resolve_fallback("cascade", fold_kv_fallback_type(), 1 << FOLD_FALLBACK_F16, true);
+        kv_fold_ = fold_kv_should_enable("cascade", 6, 32, 2, 128, ctx, false, FOLD_FALLBACK_F16, true);
+    }
     size_t free, total;
     G9_CK(hipMemGetInfo(&free, &total));
     auto plan = plan_memory(mc, bytes, kv_fold_ ? (~size_t(0) / 4) : free, ctx, 1, KvType::F16, 0);

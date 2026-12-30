@@ -128,14 +128,36 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, i
         for (auto & t : m.tensors()) if (t.name.rfind(pre, 0) == 0) p.weights += mat_bytes(t);
         n_attn += 1;
     }
-    kv_type = qwen_kv_type(kv_type);
-    const bool kv_quant = kv_type != 0;
-    const size_t rb = kv_type == 2 ? (size_t) (8 + c.head_dim / 2) : (kv_type == 1 ? (size_t) (16 + c.head_dim) : (size_t) (2 * c.head_dim));
     // only attention blocks keep KV; a draft head's block has the widest count (every Qwen file has one count)
     int n_trunk = 0;
     for (int il = lo; il < hi; ++il) n_trunk += c.is_attn(il);
     const int kvh = c.kv_heads_total(lo, hi) + (n_attn - n_trunk) * c.n_head_kv;
-    p.per_token = (size_t) kvh * 2 * rb;
+    const bool fold_req = fold_kv_enabled(kv_type) && !c.qwen4 && n_trunk > 0;
+    bool use_fold = false;
+    if (fold_req) {
+        int sup = (1 << FOLD_FALLBACK_F16);
+        if (c.head_dim == 256 && c.n_head / c.n_head_kv <= 8)
+            sup |= (1 << FOLD_FALLBACK_Q8_0) | (1 << FOLD_FALLBACK_TQ4);
+        const int fb = fold_kv_resolve_fallback("qwen35", fold_kv_fallback_type(), sup, false);
+        use_fold = (n_ctx <= 0) ? true
+                 : fold_kv_should_enable("qwen35", n_trunk, c.n_head, c.n_head_kv, c.head_dim, n_ctx, false, fb, false);
+        kv_type = use_fold ? 0 : fb;
+    } else {
+        kv_type = qwen_kv_type(kv_type);
+    }
+    const bool kv_quant = kv_type != 0;
+    const size_t rb = kv_type == 2 ? (size_t) (8 + c.head_dim / 2) : (kv_type == 1 ? (size_t) (16 + c.head_dim) : (size_t) (2 * c.head_dim));
+    size_t fold_hot_slot = 0;
+    if (use_fold) {
+        // Fold-KV v4.1: ~128 B/tok per 128-dim KV slice (= head_dim B/tok per KV head) + 1 shared FP16 prefill scratch layer
+        const size_t fold_per_head = (size_t) c.head_dim + 16;
+        p.per_token = (size_t) c.kv_heads_total(lo, hi) * fold_per_head
+                    + (size_t) (n_attn - n_trunk) * c.n_head_kv * 2 * rb
+                    + (size_t) c.n_head_kv * 2 * rb;
+        fold_hot_slot = (size_t) c.kv_heads_total(lo, hi) * (size_t) FOLD_HOT_RING_CAP * 2 * rb;
+    } else {
+        p.per_token = (size_t) kvh * 2 * rb;
+    }
     p.per_token_all = (size_t) c.n_head * 4;
     size_t host_slot = 0;
     if (c.qwen4 && c.idx_pool > 0) {   // QSA (qwen4_qsa.inc): pooled indexer keys, scores; raw keys (n_ctx rows, host KV: a ring)
@@ -157,7 +179,7 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, i
         }
     }
     const size_t state = (size_t) n_recr * (c.recr_state_one() + 2 * c.conv_state_one());  // the conv window is kept twice (ping-pong)
-    p.per_slot = state * (1 + std::max(0, ckpt_per_slot)) + host_slot;
+    p.per_slot = state * (1 + std::max(0, ckpt_per_slot)) + host_slot + fold_hot_slot;
     // prefill chunk buffers, as sized in the Qwen35 constructor
     const size_t E = c.n_embd, F = c.n_ff, hd = c.head_dim;
     const size_t row = 4 * (6 * E + c.conv_dim() + 2 * c.ssm_inner + 5 * c.n_head * hd + 2 * c.n_head_kv * hd + 3 * F +
@@ -305,7 +327,7 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv
     return ctx;
 }
 
-FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int ckpt, int swa_keep, bool kv_fold) {
+FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int ckpt, int swa_keep, bool kv_fold, int n_ctx) {
     setenv("G9_LAYOUT", "v4", 0);   // before the first pick_layout (it reads G9_LAYOUT once)
     FitPlan p;
     for (auto & t : f.tensors()) {
@@ -319,15 +341,20 @@ FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int c
     const int T = std::max(1, n_ubatch), HK = c.n_head_kv, D = c.head_dim, E = c.n_embd, H = c.n_head;
     const int nf = c.n_full(), ns = c.n_layer - nf;
     const size_t row = (size_t) 2 * HK * D * 2;
-    const bool use_fold = (kv_fold || fold_kv_enabled(0)) && D == 128;
+    bool use_fold = (kv_fold || fold_kv_enabled(0)) && (D == 128 || D == 256);
+    if (use_fold && n_ctx > 0) {
+        int n_fold_cand = 0;
+        for (int i = 0; i < c.n_layer; ++i) if (!c.is_swa[i] && !c.has_rope[i]) ++n_fold_cand;
+        use_fold = fold_kv_should_enable("flint", n_fold_cand, H, HK, D, n_ctx, false, FOLD_FALLBACK_F16, false);
+    }
     if (use_fold) {
-        // Fold-KV v4.1: ~112 B/tok/head archive per full layer + 1 shared FP16 prefill scratch layer; 1536-row ring-hot per full layer
-        p.per_token = (size_t) nf * (size_t) HK * 112 + row;
+        // Fold-KV v4.1: ~128 B/tok per 128-dim KV slice + 1 shared FP16 prefill scratch layer; ring-hot per full layer
+        p.per_token = (size_t) nf * (size_t) HK * (size_t) (D + 16) + row;
     } else {
         p.per_token = (size_t) nf * row;
     }
     const size_t ring = (size_t) ns * (c.n_swa + T + std::max(0, swa_keep)) * row;
-    p.per_slot = ring + (size_t) std::max(0, ckpt) * ring + (use_fold ? (size_t) nf * 1536 * row : 0);
+    p.per_slot = ring + (size_t) std::max(0, ckpt) * ring + (use_fold ? (size_t) nf * FOLD_HOT_RING_CAP * row : 0);
     // chunk buffers as the constructor sizes them (the largest), then the engine spare
     const size_t F = c.expert_ff, KU = c.n_expert_used, rows = (size_t) T * KU + 7 * c.n_expert, FF = std::max(c.n_ff, c.shexp_ff);
     p.fixed = (size_t) c.n_vocab * 4 + rows * (2 * F + E) * 4 * 2 + (size_t) T * H * D * 4 * 3 + (size_t) T * E * 4 * 12 +
@@ -381,9 +408,16 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
     return p;
 }
 
-FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank, int kv_mode) {
+FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank, int kv_mode, int n_ctx) {
     if (kv_mode == 0 && fold_kv_enabled(0)) kv_mode = (int) GlimmerKvMode::FOLD;
     else if (const char * e = getenv("G9_KV"); kv_mode == 0 && e && *e) kv_mode = (int) parse_glimmer_kv(e);
+    if (kv_mode == (int) GlimmerKvMode::FOLD && n_ctx > 0) {
+        const int sup = (1 << FOLD_FALLBACK_F16) | (1 << FOLD_FALLBACK_Q8_0) | (1 << FOLD_FALLBACK_F16_Q8_0);
+        const int fb = fold_kv_resolve_fallback("glimmer", fold_kv_fallback_type(), sup, false);
+        if (!fold_kv_should_enable("glimmer", c0.n_global(), c0.n_head, c0.n_head_kv, c0.head_dim, n_ctx, false, fb, false)) {
+            kv_mode = (int) glimmer_kv_of(fb);
+        }
+    }
     const GlimmerConfig c = rank >= 0 ? glimmer_ts_config(c0) : c0;
     const bool tied = f.find("output.weight") == nullptr;
     FitPlan p;
@@ -409,13 +443,13 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     const size_t row = use_fold ? (HK * 4)
                      : ((kv_mode == 2 ? q8r : HK * 2) + (kv_mode ? q8r : HK * 2));   // K + V of a position: f16, f16-q8_0, q8_0, or fold
     if (use_fold) {
-        p.per_token = (size_t) c.n_global() * (size_t) c.n_head_kv * 112 + row;
+        p.per_token = (size_t) c.n_global() * (size_t) c.n_head_kv * (size_t) (c.head_dim + 16) + row;
     } else {
         p.per_token = (size_t) c.n_global() * row;
     }
     // SWA layers: a window of n_swa - 1 rows plus a pass (chunk) and the shift scratch (glimmer.hip swa_slide)
     p.per_slot = (size_t) c.n_swa_layers() * (c.n_swa + T) * row + (size_t) c.n_swa * row
-               + (use_fold ? (size_t) c.n_global() * 1536 * row : 0);
+               + (use_fold ? (size_t) c.n_global() * FOLD_HOT_RING_CAP * row : 0);
     // G9_GL_CKPT_VRAM=n (one card): n checkpoints a slot of that window stay on the card
     if (const char * e = getenv("G9_GL_CKPT_VRAM"); e && rank < 0) p.per_slot += (size_t) std::max(0, atoi(e)) * c.n_swa_layers() * (c.n_swa + T) * row;
     // pass buffers (T rows): residual x2, xn, t, q8, q / gate / ao, k / v, ffn gate / up; logits (NMAX rows, rank 0); taps;
@@ -436,7 +470,7 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
     };
     const char * tse = getenv("G9_TSPLIT");
     if (!(tse && *tse)) {
-        FitPlan p = fit_glimmer_est(f, c, chunk, n_taps, -1, kv_mode);
+        FitPlan p = fit_glimmer_est(f, c, chunk, n_taps, -1, kv_mode, ctx_given ? n_ctx : 0);
         wide(p, c, true, 128);
         p.free = device_free_bytes();
         p.total = device_total_bytes();
@@ -448,7 +482,7 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
     int prev = 0;
     G9_CK(hipGetDevice(&prev));
     for (int r = 0; r < 2; ++r) {
-        pr[r] = fit_glimmer_est(f, c, chunk, n_taps, r, kv_mode);
+        pr[r] = fit_glimmer_est(f, c, chunk, n_taps, r, kv_mode, ctx_given ? n_ctx : 0);
         wide(pr[r], glimmer_ts_config(c), r == 0, 256);
         G9_CK(hipSetDevice(r ? b : a));
         pr[r].free = device_free_bytes();

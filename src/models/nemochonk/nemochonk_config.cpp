@@ -283,8 +283,8 @@ NemoChonkFit fit_nemochonk(const GGUFFile & f, const NemoChonkConfig & c, bool k
                     active * (c.max_ff() + c.latent + 2) + c.index_top)
                 + active * 36 * ((n + 31) / 32);
     if (use_fold) {
-        // Fixed per-layer ring-hot FP16 buffer (FOLD_HOT_RING_CAP = 1536 rows).
-        fit.scratch += size_t(attention) * size_t(1536) * 2 * size_t(c.head_dim) * sizeof(uint16_t);
+        // Fixed per-layer ring-hot FP16 buffer (FOLD_HOT_RING_CAP = 1028 rows).
+        fit.scratch += size_t(attention) * size_t(1028) * 2 * size_t(c.head_dim) * sizeof(uint16_t);
     }
     // One FP32 score per cache position, shared between indexer and MQA.
     fit.cache_per_token += sizeof(float);
