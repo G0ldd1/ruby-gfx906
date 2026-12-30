@@ -4,6 +4,7 @@
 // grouped launches (ids on the device, no host sync); prefill reads the ids back once a layer, groups the tokens by
 // expert and runs each expert's matrices once for all its tokens. The stream and block states are pool rows.
 #include "inkling.h"
+#include "fit.h"
 #include "device.h"
 #include "upload.h"
 #include "mv.h"

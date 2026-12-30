@@ -3454,7 +3454,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                 ring_slots * c.n_head_kv * 2 * (size_t) (2 * hd) +
                 (size_t) o.n_ctx * c.n_head_kv * (size_t) (hd + 16));
             const size_t fb_bytes = (size_t) n_folded * (size_t) o.n_ctx * c.n_head_kv * 2 * kv_row_bytes(fb, hd);
-            enable = fold_kv_force_enabled() || (fold_qsa_bytes < fb_bytes);
+            enable = fold_kv_force() || (fold_qsa_bytes < fb_bytes);
             fprintf(stderr, "fold-kv: qwen4 at ctx=%d: in-VRAM QSA Fold-KV=%.1f MB vs %s=%.1f MB -> %s\n",
                     o.n_ctx, fold_qsa_bytes / 1048576.0, fold_kv_fallback_name(fb), fb_bytes / 1048576.0,
                     enable ? "Fold-KV QSA (in-VRAM)" : fold_kv_fallback_name(fb));

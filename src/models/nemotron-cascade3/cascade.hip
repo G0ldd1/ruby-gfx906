@@ -890,11 +890,12 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
         auto cache = kv.as<__half>();
         int ai = 0;
         const FoldKvLayout cascade_lay{512, 128};
-        if (slim_past.size() != e.layers.size()) slim_past.assign(e.layers.size(), pos);
+        constexpr int n_layers = (int) (sizeof(e.layers) / sizeof(e.layers[0]));
+        if ((int) slim_past.size() != n_layers) slim_past.assign(n_layers, pos);
         const bool do_slim = kv_fold_ && fold_kv_slim_enabled() && batch >= 256;
-        const int slim_start = fold_kv_slim_start_layer((int) e.layers.size());
+        const int slim_start = fold_kv_slim_start_layer(n_layers);
         int nt_cur = batch;
-        for (int li = 0; li < (int) e.layers.size(); ++li) {
+        for (int li = 0; li < n_layers; ++li) {
             auto &l = e.layers[li];
             if (do_slim && li == slim_start) {
                 nt_cur = fold_kv_slim_compact(x, x, nt_cur, 2688, pos, fold_kv_slim_keep_ratio(), stream);

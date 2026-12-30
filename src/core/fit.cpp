@@ -140,7 +140,7 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, i
             sup |= (1 << FOLD_FALLBACK_Q8_0) | (1 << FOLD_FALLBACK_TQ4);
         const int fb = fold_kv_resolve_fallback(c.qwen4 ? "qwen4" : "qwen35", fold_kv_fallback_type(), sup, false);
         if (c.qwen4) {
-            if (n_ctx <= 0 || fold_kv_force_enabled()) {
+            if (n_ctx <= 0 || fold_kv_force()) {
                 use_fold = true;
             } else {
                 const size_t H = 2048, P = c.idx_pool;
