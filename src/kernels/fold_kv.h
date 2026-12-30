@@ -289,14 +289,29 @@ public:
         int            n_kv,
         float          attn_scale,
         hipStream_t    stream,
-        bool           is_ring = false,
-        FoldKvLayout   layout  = {},
-        const float  * d_sink  = nullptr
+        bool           is_ring   = false,
+        FoldKvLayout   layout    = {},
+        const float  * d_sink    = nullptr,
+        const float  * d_rel_tbl = nullptr, // [n_head, rel_ext] optional relative-position bias table
+        int            rel_ext   = 0
     );
 
 private:
     struct Impl;
     Impl * impl_ = nullptr;
 };
+
+// Tier 3 (Opt-In): SlimInfer B=64 Dynamic Block Pruning (arXiv:2508.06447) for single-turn / RAG prefill.
+// Enabled via G9_FOLD_PF_SLIM=1. Optional overrides: G9_FOLD_PF_SLIM_KEEP (default 0.50),
+// G9_FOLD_PF_SLIM_LAYER (default max(1, n_layers / 4)).
+bool  fold_kv_slim_enabled();
+float fold_kv_slim_keep_ratio();
+int   fold_kv_slim_start_layer(int n_layers);
+
+// Scores B=64 token blocks of d_x_in (+ optional d_pend) by L2 activation energy, preserves block 0
+// (when pbase == 0) and the final block (containing nt - 1) plus top-scoring blocks up to keep_ratio,
+// compacts them chronologically into d_x_out (in-place safe when d_x_in == d_x_out), and returns nt_slim.
+int fold_kv_slim_compact(const float * d_x_in, float * d_x_out, int nt, int E, int pbase,
+                         float keep_ratio, hipStream_t stream, const float * d_pend = nullptr);
 
 } // namespace g9

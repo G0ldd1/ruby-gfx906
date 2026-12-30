@@ -2514,12 +2514,12 @@ private:
 
 class InkEngine : public GenEngine {
 public:
-    InkEngine(const std::string & path, int n_ctx, bool kv_q8, int dev = 0) : n_ctx_(n_ctx), dev_(dev) {
+    InkEngine(const std::string & path, int n_ctx, bool kv_q8, int dev = 0, bool kv_fold = false) : n_ctx_(n_ctx), dev_(dev) {
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev));   // the llama backend init leaves another card current; requests run on HTTP threads (card 0 unless set)
         f_.open(path);
         mc_ = load_config(f_);
-        InkOptions o; o.n_ctx = n_ctx; o.kv_q8 = kv_q8;
+        InkOptions o; o.n_ctx = n_ctx; o.kv_fold = kv_fold; o.kv_q8 = !kv_fold && kv_q8;
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
         ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), 4, ckpt_host_bytes());
@@ -3809,7 +3809,7 @@ static int run(int argc, char ** argv) {
             mtp_d = 0;
             if (kv_type == 2) { fprintf(stderr, "g9-server: Inkling: f16 or q8_0 KV only (--kv tq4 -> q8_0)\n"); kv_type = 1; }
             n_ctx = fit_ctx(fit_ink(ff, mc.ink, getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch,
-                                    n_slots > 1 ? std::max(1, 4 / n_slots) : 4, kv_type != 0),
+                                    n_slots > 1 ? std::max(1, 4 / n_slots) : 4, !fold_kv_enabled(kv_type) && kv_type != 0, n_slots == 1 && fold_kv_enabled(kv_type), n_ctx),
                             n_ctx, ctx_given, n_slots, argv[1]);
         }
         if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && !bmax_given) bmax = n_slots;   // Qwen4 batches all its slots (up to 8)
@@ -3872,7 +3872,7 @@ static int run(int argc, char ** argv) {
         else
         if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max, n_slots, glimmer_kv_of(kv_type));
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_type != 0, n_slots, ink_dev);
-        else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_type != 0, ink_dev);
+        else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, !fold_kv_enabled(kv_type) && kv_type != 0, ink_dev, fold_kv_enabled(kv_type));
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev, fold_kv_enabled(kv_type));
         else if (cascade || arch == Arch::NEMOCHONK) engp = std::make_unique<SoloEngine>(argv[1], n_ctx, ink_dev, mtp_file, fold_kv_enabled(kv_type));
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_type, n_slots, bmax, cards.empty() ? 0 : cards[0]);

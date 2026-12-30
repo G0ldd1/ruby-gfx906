@@ -1365,6 +1365,7 @@ void Glimmer::select(int slot) {
 void Glimmer::reset() {
     if (ts_fan()) { ts_run([](Glimmer & r) { r.reset(); }); return; }
     n_past_ = 0; last_n_ = 0; sbase_ = 0; ring_ = 0; tap_n_ = 0;
+    slim_past_.clear();
     if (kv_fold_) {
         for (auto & fk : fold_kv_) if (fk) fk->reset();
     }
@@ -1381,6 +1382,7 @@ void Glimmer::set_n_past(int n) {
                                  std::to_string(sbase_) + " only (rewind to >= " + std::to_string(min_rewind()) + ", or reset and read again)");
     if (n == 0) {
         sbase_ = 0; ring_ = 0;
+        slim_past_.clear();
         if (kv_fold_) for (auto & fk : fold_kv_) if (fk) fk->reset();
     }
     n_past_ = n; last_n_ = 0;
@@ -1975,12 +1977,44 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host, bo
     else
         launch_mix<0, false, false, true>(nt, c.n_embd, t_.as<float>(), nullptr, nullptr, c.eps, xres_[cur_].as<float>(),
             V(0, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_);
-    for (int il = 0; il < c.n_layer; ++il) layer(il, nt, p0, gemm, pf_f16);
-    if (tap_on_ && !taps_.empty() && rank_ == 0) {
-        tap_n_ = nt; tap_p0_ = p0;
-        if (on_tap) on_tap(tapb_.as<float>(), nt, p0);
+    if ((int) slim_past_.size() != c.n_layer) slim_past_.assign(c.n_layer, p0);
+    const bool do_slim = kv_fold_ && !ts_ && !multi_ && lm == 1 && !tap_on_ && fold_kv_slim_enabled() && nt >= 256;
+    const int slim_start = fold_kv_slim_start_layer(c.n_layer);
+    int nt_cur = nt;
+    for (int il = 0; il < c.n_layer; ++il) {
+        if (do_slim && il == slim_start) {
+            nt_cur = fold_kv_slim_compact(xres_[cur_].as<float>(), xres_[cur_].as<float>(), nt_cur, c.n_embd, p0,
+                                          fold_kv_slim_keep_ratio(), st_);
+            G9_CK(hipMemsetAsync(t_.p, 0, (size_t) nt_cur * c.n_embd * 4, st_));
+            if (pf_f16)
+                launch_mix<1, false, true, false>(nt_cur, c.n_embd, xres_[cur_].as<float>(), t_.p,
+                    V(il - 1, "post_ffw_norm.weight"), c.post_eps, xres_[cur_ ^ 1].as<float>(),
+                    V(il, "attn_norm.weight"), c.eps, xn_.p, nullptr, st_);
+            else if (gemm)
+                launch_mix<1, false, false, false>(nt_cur, c.n_embd, xres_[cur_].as<float>(), t_.p,
+                    V(il - 1, "post_ffw_norm.weight"), c.post_eps, xres_[cur_ ^ 1].as<float>(),
+                    V(il, "attn_norm.weight"), c.eps, xn_.p, nullptr, st_);
+            else
+                launch_mix<1, false, false, true>(nt_cur, c.n_embd, xres_[cur_].as<float>(), t_.p,
+                    V(il - 1, "post_ffw_norm.weight"), c.post_eps, xres_[cur_ ^ 1].as<float>(),
+                    V(il, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_);
+            cur_ ^= 1;
+        }
+        const int p0_il = slim_past_[il];
+        const int saved_ring = ring_;
+        if (c.is_swa[il] && p0_il != p0) {
+            int dummy_sb = sbase_;
+            ring_ = swa_ring_of(p0_il, nt_cur, dummy_sb);
+        }
+        layer(il, nt_cur, p0_il, gemm, pf_f16);
+        ring_ = saved_ring;
+        slim_past_[il] += nt_cur;
     }
-    return pass_head(nt, lm, host);
+    if (tap_on_ && !taps_.empty() && rank_ == 0) {
+        tap_n_ = nt_cur; tap_p0_ = p0;
+        if (on_tap) on_tap(tapb_.as<float>(), nt_cur, p0);
+    }
+    return pass_head(nt_cur, lm, host);
 }
 
 // ------------------------------------------------------------------ public passes

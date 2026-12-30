@@ -86,6 +86,7 @@ private:
     std::vector<Layer> L_;
     bool kv_fold_ = false;
     std::vector<std::unique_ptr<FoldKvCache>> fold_kv_;
+    std::vector<int> slim_past_;
     DevBuf fold_pf_k_, fold_pf_v_;   // shared 1-layer head-major [HK][n_ctx][D] fp16 prefill scratch for --kv fold
     // scratch (device), sized for T_ tokens
     DevBuf h_, h2_, xn_, xq_, q_, k_, v_, at_, oq_, ao_, fg_, fq_, sh_, route_, sel_, gu_, rsc_, hq_, dn_, yg_, rows_, logit_;

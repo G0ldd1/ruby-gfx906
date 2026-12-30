@@ -1679,7 +1679,24 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     for (int b = 0; b < c.n_block; ++b)
         if (c.n_head_kv[b] != HK || c.n_head[b] != c.n_head[0]) throw std::runtime_error("inkling: per-block head counts differ");
     const int CK = HK * D, E = c.n_embd;
-    if (o.kv_q8 || ink_kv_q8_env()) {
+    S_ = std::max(1, std::min(8, o.n_slots));
+    int n_full = 0;
+    for (int b : order) if (!c.is_swa[b]) ++n_full;
+    const bool want_fold = (o.kv_fold || fold_kv_enabled(0)) && S_ == 1 && n_full > 1;
+    if (want_fold) {
+        const int sup = (1 << FOLD_FALLBACK_F16) | (1 << FOLD_FALLBACK_Q8_0);
+        const int fb  = fold_kv_resolve_fallback("inkling", fold_kv_fallback_type(), sup, true);
+        if (fold_kv_should_enable("inkling", n_full, c.n_head[0], HK, D, o.n_ctx, false, fb, true)) {
+            kv_fold_ = true;
+            kvq_ = 0;
+            fprintf(stderr, "inkling: KV cache fold (Fold-KV v4, %d full visits, hot_ring=%d, ctx=%d)\n",
+                    n_full, FOLD_HOT_RING_CAP, o.n_ctx);
+        } else if (fb == FOLD_FALLBACK_Q8_0) {
+            const char * kd = getenv("G9_INK_KV_DOT");
+            kvq_ = kd && !strcmp(kd, "int8") ? 2 : 1;
+        }
+    }
+    if (!kv_fold_ && (o.kv_q8 || ink_kv_q8_env())) {
         if (D != 128) throw std::runtime_error("inkling: q8_0 KV needs head_dim 128");
         const char * kd = getenv("G9_INK_KV_DOT");
         // measured (UD, same session 3 rounds): f32 q.k short 83.3 83.9 / 12K 69.4 70.0 69.2, sdot4 81.8 81.7 / 68.9 68.6 68.3
@@ -1687,22 +1704,33 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
         kvq_ = kd && !strcmp(kd, "int8") ? 2 : 1;
         fprintf(stderr, "inkling: KV cache q8_0 (q.k %s)\n", kvq_ == 2 ? "int8 sdot4, q quantized" : "f32");
     }
-    S_ = std::max(1, std::min(8, o.n_slots));
     npast_.assign(S_, 0);
     vis_.resize(order.size());
     for (size_t i = 0; i < order.size(); ++i) {
         Visit & v = vis_[i];
         v.block = order[i]; v.swa = c.is_swa[v.block];
-        v.kv_rows = v.swa ? std::min(o.n_ctx, c.n_swa + T_) : o.n_ctx;   // a chunk's keys must not overwrite ones it reads
-        // head-major [n_head_kv][kv_rows][head_dim]: a head's keys contiguous (decode attention streams them)
-        if (kvq_) {   // q8_0: the int8 rows, then a f16 scale a 32 values (136 bytes a head's row, f16 256)
-            v.kvb = (size_t) v.kv_rows * CK + (size_t) v.kv_rows * HK * (D / 32) * 2;
-        } else v.kvb = (size_t) v.kv_rows * CK * 2;
+        if (kv_fold_ && !v.swa) {
+            v.kv_rows = FOLD_HOT_RING_CAP;
+            v.kvb = (size_t) v.kv_rows * CK * 2;
+            v.fold_kv = std::make_unique<FoldKvCache>();
+            if (!v.fold_kv->init(c.n_head[0], HK, D, o.n_ctx, 0, 10000.0f, false))
+                throw std::runtime_error("inkling: fold_kv init failed");
+        } else {
+            v.kv_rows = v.swa ? std::min(o.n_ctx, c.n_swa + T_) : o.n_ctx;   // a chunk's keys must not overwrite ones it reads
+            // head-major [n_head_kv][kv_rows][head_dim]: a head's keys contiguous (decode attention streams them)
+            if (kvq_) {   // q8_0: the int8 rows, then a f16 scale a 32 values (136 bytes a head's row, f16 256)
+                v.kvb = (size_t) v.kv_rows * CK + (size_t) v.kv_rows * HK * (D / 32) * 2;
+            } else v.kvb = (size_t) v.kv_rows * CK * 2;
+        }
         v.kvb = (v.kvb + 255) & ~(size_t) 255;   // each slot's cache 256-byte aligned
         v.k.alloc(v.kvb * S_); v.v.alloc(v.kvb * S_);
         convn_ = (size_t) 3 * (2 * CK + 2 * E);
         v.conv.alloc(convn_ * 4 * S_);
         G9_CK(hipMemset(v.conv.p, 0, v.conv.n));
+    }
+    if (kv_fold_) {
+        pf_k_.alloc((size_t) o.n_ctx * CK * 2);
+        pf_v_.alloc((size_t) o.n_ctx * CK * 2);
     }
     const int H = c.n_head[0], CQ = H * D, F = c.expert_ff, KU = c.n_expert_used, T = T_;
     const size_t mx = (size_t) std::max({CQ, 2 * E, 2 * F, E});
@@ -1765,7 +1793,10 @@ Inkling::~Inkling() {
 }
 
 void Inkling::reset() {
-    for (Visit & v : vis_) G9_CK(hipMemsetAsync(v.conv.as<float>() + (size_t) slot_ * convn_, 0, convn_ * 4, st_));
+    for (Visit & v : vis_) {
+        G9_CK(hipMemsetAsync(v.conv.as<float>() + (size_t) slot_ * convn_, 0, convn_ * 4, st_));
+        if (v.fold_kv) v.fold_kv->reset();
+    }
     pend_ = PendConv{};   // a deferred post conv / expert sum of the old sequence must not run in the new one
     pmoe_ = PendMoe{};
     n_past_ = 0;
@@ -2263,10 +2294,14 @@ void Inkling::layer(int vi, const float * const * msgs) {
     float * sk = cs, * sv = cs + 3 * CK, * sa = cs + 6 * CK, * sf = cs + 6 * CK + 3 * E;
     const int pos0 = n_past_;
     const int ext = vs.swa ? c.n_swa : c.rel_extent;
-    if (!bat_ && !vs.swa && pos0 + T > vs.kv_rows) throw std::runtime_error("inkling: context full");
+    const bool use_fold = kv_fold_ && !vs.swa && !bat_ && vs.fold_kv;
+    const FoldKvLayout hot_lay{(size_t) D, (size_t) vs.kv_rows * (size_t) D};
+    const FoldKvLayout lin_lay{(size_t) D, (size_t) o_.n_ctx * (size_t) D};
+    if (!bat_ && !vs.swa && pos0 + T > (use_fold ? o_.n_ctx : vs.kv_rows)) throw std::runtime_error("inkling: context full");
     // K / V: conv (+ dynamic taps), K clip / V rms norm, into the f16 (or q8_0) cache; q clip (x tau); r clip (x tau) + the table
     const float cscale = 1.0f / sqrtf((dk ? 2.0f : 1.0f) * c.l_cache + 1.0f);
     const int ring = vs.swa ? vs.kv_rows : 0;
+    const bool fz_kv = fz && !use_fold;
     if (bat_ && bquad) {   // decode_batch: k_kvqr over the columns (k_kv's and k_qr's bodies, a column each)
         auto * kkv = kvq_ ? k_kvqr<true> : k_kvqr<false>;
         kkv<<<dim3(2 * HK + 2 * H, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
@@ -2279,48 +2314,78 @@ void Inkling::layer(int vi, const float * const * msgs) {
                                               dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, nullptr, bs,
                                               (int64_t) convn_, kvs);
     } else if (T > 1) {   // prefill: the tokens in parallel, then the state shifts
+        if (use_fold) FoldKvCache::wait_prefill_ingest(st_);
+        __half * kdst = use_fold ? pf_k_.as<__half>() : kcache;
+        __half * vdst = use_fold ? pf_v_.as<__half>() : vcache;
+        const int dst_rows = use_fold ? o_.n_ctx : vs.kv_rows;
         auto * kkv = kvq_ ? k_kv_n<true> : k_kv_n<false>;
         kkv<<<dim3(2 * HK, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
-                                              dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows);
+                                              dk, dv, cscale, c.qk_clip, c.eps, kdst, vdst, pos0, ring, dst_rows);
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(kc_.as<float>(), T, sk, CK);
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(vc_.as<float>(), T, sv, CK);
-    } else if (fz) {
+    } else if (fz_kv) {
         auto * kkv = kvq_ ? k_kvqr<true> : k_kvqr<false>;
         kkv<<<2 * HK + 2 * H, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
             dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, dpos_, q, V(p + "attn_q_clip.weight"), rr,
             V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext,
             tbl_.as<float>(), H, nullptr, 0, 0);
     } else {
+        if (use_fold) vs.fold_kv->ingest(kcache, vcache, pos0, st_, true, hot_lay);
+        const int kv_pos = use_fold ? fold_hot_slot(pos0, FOLD_HOT_SINK_CAP) : pos0;
         auto * kkv = kvq_ ? k_kv<true> : k_kv<false>;
         kkv<<<2 * HK, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK, dk, dv,
-                                     cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, dpos_, nullptr, 0, 0);
+                                     cscale, c.qk_clip, c.eps, kcache, vcache, kv_pos, ring, vs.kv_rows, T, use_fold ? nullptr : dpos_, nullptr, 0, 0);
     }
     // G9_INK_RTBL (default 1): prefill, the table by k_rtbl (k_qr's sums, 8 tokens a block); 0: k_qr's table
     static const bool rtb = !getenv("G9_INK_RTBL") || atoi(getenv("G9_INK_RTBL")) != 0;
-    const bool rt = T > 1 && !bat_ && !fz && rtb && c.rel_length % 4 == 0 && c.rel_length <= 64 && (uintptr_t) V(p + "attn_rel_bias.weight") % 16 == 0;
-    if (!fz && !(bat_ && bquad)) k_qr<<<dim3(2 * H, T), 128, 0, st_>>>(q, V(p + "attn_q_clip.weight"), c.qk_clip, rr, V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip,
-                                          vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext, pos0, tbl_.as<float>(), H, dpos_,
+    const bool rt = T > 1 && !bat_ && !fz_kv && rtb && c.rel_length % 4 == 0 && c.rel_length <= 64 && (uintptr_t) V(p + "attn_rel_bias.weight") % 16 == 0;
+    if (!fz_kv && !(bat_ && bquad)) k_qr<<<dim3(2 * H, T), 128, 0, st_>>>(q, V(p + "attn_q_clip.weight"), c.qk_clip, rr, V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip,
+                                          vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext, pos0, tbl_.as<float>(), H, use_fold ? nullptr : dpos_,
                                           rt ? rvb_.as<float>() : nullptr, bs);
     if (rt) k_rtbl<<<dim3(H, (T + 7) / 8), 256, 0, st_>>>(rvb_.as<float>(), V(p + "attn_rel_bias.weight"), c.rel_length, ext, pos0, T, H,
                                                      tbl_.as<float>());
     const DevMat & Wo = M(p + "attn_output.weight");
-    const bool aq = fz && Wo.quant();   // k_attn writes the q8_1 input of attn_output too
+    bool aq = fz && Wo.quant();   // k_attn writes the q8_1 input of attn_output too
     // SWA layers keep at most n_swa keys: split only when that is above the threshold
     const int nsp = T == 1 && asplit_ && (!vs.swa || c.n_swa > att_smin_) ? att_sp_ : 1;
     // prefill, f16 cache, 3 q heads a kv head: k_attn_pf (a block 8 tokens of a kv head, 32-key tiles through LDS; q.k in
     // f16 dot2). Measured (attnlab, 128 / 512 tokens): 2.3x / 3.5x the k_attn grid (H, T) on SWA layers, 2.4x / 3.9x on
     // full ones at 6K. Changes the sums (q rounded to f16): KLD-gated. G9_INK_PFA=0: k_attn.
     static const bool pfa = !getenv("G9_INK_PFA") || atoi(getenv("G9_INK_PFA")) != 0;
-    if (T > 1 && !bat_ && pfa && kvq_ == 0 && !aq && H == 3 * HK) {
-        k_attn_pf<8, 32><<<dim3(HK, (T + 7) / 8), 256, 0, st_>>>(q, kcache, vcache, H, T, pos0, vs.swa ? c.n_swa : 0, ring,
-                                                         vs.kv_rows, tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D),
+    bool fold_dec_done = false;
+    int pf_pos0 = pos0;
+    if (use_fold && T > 1 && pos0 > 0) {
+        if (c.rel_extent <= FOLD_CHUNK_SIZE * 4) {
+            pf_pos0 = vs.fold_kv->materialize_sparse_prefill(
+                q, false, pf_k_.as<__half>(), pf_v_.as<__half>(), kcache, vcache,
+                pos0, T, 1.0f / sqrtf((float) D), st_, lin_lay, hot_lay);
+        } else {
+            vs.fold_kv->materialize_prefill(
+                pf_k_.as<__half>(), pf_v_.as<__half>(), kcache, vcache,
+                pos0, st_, lin_lay, hot_lay);
+        }
+    } else if (use_fold && T == 1) {
+        fold_dec_done = vs.fold_kv->decode_attn(
+            q, kcache, vcache, gate_.as<float>(), att_.as<float>(), pos0 + 1,
+            1.0f / sqrtf((float) D), st_, true, hot_lay, sink_.as<float>(), tbl_.as<float>(), ext);
+        if (fold_dec_done) aq = false;
+    }
+    __half * akc = (use_fold && T > 1) ? pf_k_.as<__half>() : kcache;
+    __half * avc = (use_fold && T > 1) ? pf_v_.as<__half>() : vcache;
+    const int ak_rows = (use_fold && T > 1) ? o_.n_ctx : vs.kv_rows;
+    const int ak_pos0 = (use_fold && T > 1) ? pf_pos0 : pos0;
+    if (fold_dec_done) {
+        // Fold-KV v4 decode wrote att_ directly with gate, sink, and relative bias applied
+    } else if (T > 1 && !bat_ && pfa && kvq_ == 0 && !aq && H == 3 * HK) {
+        k_attn_pf<8, 32><<<dim3(HK, (T + 7) / 8), 256, 0, st_>>>(q, akc, avc, H, T, ak_pos0, vs.swa ? c.n_swa : 0, ring,
+                                                         ak_rows, tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D),
                                                          gate_.as<float>(), att_.as<float>());
     } else if (T == 1 && dsl_ && kvq_ == 0 && H == 3 * HK && D == 128) {
         // decode: k_attn_dec, a grid of the most splits the layer can use (the window layers keep at most n_swa keys)
         const int ns = dec_ns(vs.swa ? c.n_swa : 1 << 30);
-        k_attn_dec<64><<<dim3(HK, ns), 256, 0, st_>>>(q, kcache, vcache, pos0, vs.swa ? c.n_swa : 0, ring, vs.kv_rows,
+        k_attn_dec<64><<<dim3(HK, ns), 256, 0, st_>>>(q, akc, avc, ak_pos0, vs.swa ? c.n_swa : 0, ring, ak_rows,
                                                     tbl_.as<float>(), ext, 1.0f / sqrtf((float) D), sink_.as<float>(), gate_.as<float>(),
-                                                    att_.as<float>(), aq ? (Q8B *) q8_.p : nullptr, apart_.as<float>(), (unsigned *) acnt_.p, dpos_);
+                                                    att_.as<float>(), aq ? (Q8B *) q8_.p : nullptr, apart_.as<float>(), (unsigned *) acnt_.p, use_fold ? nullptr : dpos_);
     } else if (bat_) {
         // decode_batch: each column through the kernel decode would run at its position (forward / launch_decode):
         // past damin keys k_attn_dec (f16 cache, 3 q heads a kv head), else past smin the split k_attn, else k_attn
@@ -2344,9 +2409,13 @@ void Inkling::layer(int vi, const float * const * msgs) {
             apart_.as<float>(), (unsigned *) acnt_.p, bs, kvs, dlo, slo);
     } else {
     auto * katt = nsp > 1 ? attn_kernel<true>(kvq_, true) : attn_kernel<false>(kvq_, T == 1);
-    katt<<<dim3(H, T, nsp), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring, vs.kv_rows,
-                                        tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), gate_.as<float>(), att_.as<float>(), dpos_,
+    katt<<<dim3(H, T, nsp), 256, 0, st_>>>(q, akc, avc, HK, H / HK, ak_pos0, vs.swa ? c.n_swa : 0, ring, ak_rows,
+                                        tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), gate_.as<float>(), att_.as<float>(), use_fold ? nullptr : dpos_,
                                         aq ? (Q8B *) q8_.p : nullptr, att_smin_, apart_.as<float>(), (unsigned *) acnt_.p, nullptr, 0, 0, 0);
+    }
+    if (use_fold && T > 1) {
+        vs.fold_kv->ingest_prefill(pf_k_.as<__half>(), pf_v_.as<__half>(), kcache, vcache,
+                                   pos0, T, st_, lin_lay, hot_lay, pf_pos0);
     }
     if (aq) mv_q8(Wo, 0, q8_.p, Wo.L.K / QK8, ao_.as<float>(), Wo.L.N, 1, st_);
     else mvx(Wo, att_.as<float>(), ao_.as<float>());
@@ -2383,7 +2452,7 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
     if (n_past_ + nt > o_.n_ctx) throw std::runtime_error("inkling: context full");
     // decode: one graph launch (dgraph.h, captured on the first decode of each variant). G9_GRAPH=0 (all engines) or
     // G9_INK_GRAPH=0: the kernels one by one (A/B)
-    const bool use_graph = ink_graphs();
+    const bool use_graph = ink_graphs() && !kv_fold_;
     if (nt == 1 && !all && chain_ && !img_rows_) {   // the step embeds on the device: only {token, position} goes up (DStepBuf::set:
         // a kernel; an 8-byte host-to-device copy is not ordered before the replay's first kernel on ROCm)
         step_.set(st_, 0, toks[0], n_past_);
@@ -2441,8 +2510,8 @@ void Inkling::launch_decode() {
                                        step_.tok(), stg_.as<float>(), c.n_embd);
         run(stg_.as<float>(), 1, false);
     };
-    dpos_ = step_.pos();   // the position from the step struct
-    if (ink_graphs()) dg_.launch(DGraphs::key(1, 8 + gi + 16 * slot_), st_, step);
+    dpos_ = kv_fold_ ? nullptr : step_.pos();   // the position from the step struct
+    if (ink_graphs() && !kv_fold_) dg_.launch(DGraphs::key(1, 8 + gi + 16 * slot_), st_, step);
     else step();
     dpos_ = nullptr;
 }

@@ -11,6 +11,7 @@
 #include <vector>
 #include "config.h"
 #include "dgraph.h"
+#include "fold_kv.h"
 #include "gguf_file.h"
 #include "model.h"
 
@@ -23,6 +24,7 @@ struct InkOptions {
     int n_ubatch = 1024;   // the most tokens forward() takes at once (G9_INK_UB in the tools)
     bool all_logits = false;   // forward(all) of more than one token (g9-kld): a logits row a chunk token; otherwise one row
     bool kv_q8 = false;   // q8_0 KV cache (also G9_INK_KV=q8_0); default f16
+    bool kv_fold = false; // Fold-KV v4 (KIVI-3 + M_IR radar) for full-attention visits (single-slot)
     // independent sequences (1 .. 8), each with its own conv states and KV cache of n_ctx rows (use_slot); decode_batch
     // decodes up to 8 of them in one step
     int n_slots = 1;
@@ -92,6 +94,7 @@ private:
                               // scales [n_head_kv][kv_rows][head_dim / 32] (kv_put_q8 in inkling.hip)
         DevBuf conv;          // fp32 [3 taps][k | v | attn out | ffn out channels]
         size_t kvb = 0;       // bytes of one slot's K (or V); slot s at s kvb (conv: s convn_ floats)
+        std::unique_ptr<FoldKvCache> fold_kv; // Fold-KV v4 cold archive for !swa visits when kv_fold_ is active
     };
     int S_ = 1, slot_ = 0;     // slots, the current one
     std::vector<int> npast_;  // each slot's n_past (npast_[slot_] stale while slot_ is current: n_past_)
@@ -151,6 +154,8 @@ private:
     // KV cache: 0 f16; q8_0 (InkOptions::kv_q8 / G9_INK_KV=q8_0): 1 (q.k in f32 on the int8 K, the default), or 2 with
     // G9_INK_KV_DOT=int8 (q quantized too, sdot4). k_attn's KQ.
     int kvq_ = 0;
+    bool kv_fold_ = false;
+    DevBuf pf_k_, pf_v_;             // Fold-KV shared 1-layer head-major FP16 prefill scratch [HK][n_ctx][D]
     DevBuf yg_, rows_;               // prefill MoE: inputs gathered by expert; row -> token, row -> expert, slot -> row
     std::vector<int> hids_, hrow_tok_;
     int pool_n_ = 0, pool_rows_ = 0, rows_max_ = 0;

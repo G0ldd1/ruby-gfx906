@@ -3891,6 +3891,7 @@ void Qwen35::reset() {
     n_past_ = 0; pos_off_ = 0;
     if (dst_) dst_->clear();
     for (auto & fk : fold_kv_) if (fk) fk->reset();
+    slim_past_.clear();
     kvh_reset();
     G9_CK(hipStreamSynchronize(st_));
 }
@@ -4941,7 +4942,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
         return logits_.as<float>();
     }
     const std::string lm = tied ? "token_embd.weight" : "output.weight";
-    int P = 0;
+    int P = 0, P_last = 1;
     const auto tp0 = std::chrono::steady_clock::now();
     const int nch = (n + pm_ - 1) / pm_;   // equal chunks (each pays a dequant of every matrix)
     for (int s = 0, ci = 0; s < n; s += P, ++ci) {
@@ -4957,21 +4958,33 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
         for (int i = 0; i < P; ++i) embed_row(f_, *emb_, toks[s + i], hrow_.data() + (size_t) i * E);
         G9_CK(hipMemcpyAsync(xres_[cur_].p, hrow_.data(), (size_t) P * E * 4, hipMemcpyHostToDevice, st_));
         const int pp0 = n_past_ + pos_off_;
-        int pos4[4] = {pp0, pp0, pp0, pp0};
+        if ((int) slim_past_.size() != c.n_layer) slim_past_.assign(c.n_layer, n_past_);
+        const bool do_slim = kv_fold_ && !c.qwen4 && !split_ && !ts_ && !all_logits && !mtp_on_ && !cap_dst_ && fold_kv_slim_enabled() && P >= 256;
+        const int slim_start = fold_kv_slim_start_layer(c.n_layer);
+        int P_cur = P;
         const float * pend = nullptr;
         for (int il = 0; il < c.n_layer; ++il) {
             if (il) pf_yield(true);
-            if (split_ && il == split_) { hop_x(pend, P); pend = nullptr; gemm_->begin(); }
-            norm_q8(pend, Vv(L(il, "attn_norm.weight")), P);
-            if (c.is_recr(il)) layer_gdn_pf(il, P); else layer_attn(il, pos4, P, n_past_);
-            ts_sum(t_.as<float>(), (size_t) P * E);
-            norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), P);
-            layer_ffn(il, P);
-            ts_sum(t_.as<float>(), (size_t) P * E);
+            if (split_ && il == split_) { hop_x(pend, P_cur); pend = nullptr; gemm_->begin(); }
+            if (do_slim && il == slim_start) {
+                P_cur = fold_kv_slim_compact(xres_[cur_].as<float>(), xres_[cur_].as<float>(), P_cur, E, n_past_, fold_kv_slim_keep_ratio(), st_, pend);
+                pend = nullptr;
+            }
+            const int p_il = slim_past_[il];
+            int pos4[4] = {p_il + pos_off_, p_il + pos_off_, p_il + pos_off_, p_il + pos_off_};
+            norm_q8(pend, Vv(L(il, "attn_norm.weight")), P_cur);
+            if (c.is_recr(il)) layer_gdn_pf(il, P_cur); else layer_attn(il, pos4, P_cur, p_il);
+            ts_sum(t_.as<float>(), (size_t) P_cur * E);
+            norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), P_cur);
+            layer_ffn(il, P_cur);
+            ts_sum(t_.as<float>(), (size_t) P_cur * E);
             pend = t_.as<float>();
+            slim_past_[il] += P_cur;
         }
-        norm_q8(pend, Vv("output_norm.weight"), P);
-        G9_CK(hipMemcpyAsync(hbuf_.p, xn_.p, (size_t) P * E * 4, hipMemcpyDeviceToDevice, st_));
+        (void) pp0;
+        P_last = P_cur;
+        norm_q8(pend, Vv("output_norm.weight"), P_cur);
+        G9_CK(hipMemcpyAsync(hbuf_.p, xn_.p, (size_t) P_cur * E * 4, hipMemcpyDeviceToDevice, st_));
         if (all_logits)
             for (int r = 0; r < P; r += NMAX) {
                 const int k = std::min(NMAX, P - r);
@@ -4993,7 +5006,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
         n_past_ += P;
         if (chunk_done) chunk_done();
     }
-    mv(lm, hbuf_.as<float>() + (size_t) (P - 1) * E, E, logits_.as<float>(), 1);
+    mv(lm, hbuf_.as<float>() + (size_t) (P_last - 1) * E, E, logits_.as<float>(), 1);
     last_n_ = 0;
     if (getenv("G9_GEMM_PROF")) {
         G9_CK(hipStreamSynchronize(st_));
@@ -5104,15 +5117,20 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
     if (pos4in) for (int i = 0; i < 4; ++i) pos4[i] = pos4in[i];
     auto body = [&]() {
     const float * pend = nullptr;   // residual not yet added (the last FFN output): fused into the next norm
+    if ((int) slim_past_.size() != c.n_layer) slim_past_.assign(c.n_layer, n_past_);
     for (int il = 0; il < c.n_layer; ++il) {
         if (split_ && il == split_) { hop_x(pend, 1); pend = nullptr; }
         norm_q8(pend, Vv(L(il, "attn_norm.weight")));
-        if (c.is_recr(il)) layer_gdn(il); else layer_attn(il, pos4, 1, n_past_);
+        const int p_il = (kv_fold_ && !c.qwen4) ? slim_past_[il] : n_past_;
+        int pos4_il[4] = {p_il + pos_off_, p_il + pos_off_, p_il + pos_off_, p_il + pos_off_};
+        if (pos4in) for (int i = 0; i < 4; ++i) pos4_il[i] = pos4in[i];
+        if (c.is_recr(il)) layer_gdn(il); else layer_attn(il, pos4_il, 1, p_il);
         ts_sum(t_.as<float>(), E);
         norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")));
         layer_ffn(il);
         ts_sum(t_.as<float>(), E);
         pend = t_.as<float>();
+        slim_past_[il] += 1;
     }
     norm_q8(pend, Vv("output_norm.weight"));
     const bool tied = f_.find("output.weight") == nullptr;

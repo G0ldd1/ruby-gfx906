@@ -685,6 +685,7 @@ Flint::Flint(const GGUFFile & f, const FlintConfig & c, const FlintOptions & o) 
 
 void Flint::reset() {
     n_past_ = 0; hw_ = 0;
+    slim_past_.assign(c_.n_layer, 0);
     if (kv_fold_) {
         for (auto & fk : fold_kv_) if (fk) fk->reset();
         G9_CK(hipStreamSynchronize(st_));
@@ -1050,9 +1051,25 @@ void Flint::run(int nt, bool all) {
     nt_ = nt; all_ = all;
     vb_ = !kv_fold_ && nt > 1 && nt <= FLINT_VB && flint_vb();
     norm_ready_ = shexp_done_ = false;
-    for (int il = 0; il < c.n_layer; ++il) layer(il);
-    const float * x = all ? h_.as<float>() : h_.as<float>() + (size_t) (nt - 1) * E;
-    nt_ = all ? nt : 1;
+    if ((int) slim_past_.size() != c.n_layer) slim_past_.assign(c.n_layer, n_past_);
+    const bool do_slim = kv_fold_ && fold_kv_slim_enabled() && !all && !vb_ && nt >= 256;
+    const int slim_start = fold_kv_slim_start_layer(c.n_layer);
+    int nt_cur = nt;
+    const int saved_past = n_past_;
+    for (int il = 0; il < c.n_layer; ++il) {
+        if (do_slim && il == slim_start) {
+            nt_cur = fold_kv_slim_compact(h_.as<float>(), h_.as<float>(), nt_cur, E, saved_past,
+                                          fold_kv_slim_keep_ratio(), st_);
+            nt_ = nt_cur;
+            norm_ready_ = false;
+        }
+        n_past_ = slim_past_[il];
+        layer(il);
+        slim_past_[il] += nt_cur;
+    }
+    n_past_ = saved_past;
+    const float * x = all ? h_.as<float>() : h_.as<float>() + (size_t) (nt_cur - 1) * E;
+    nt_ = all ? nt_cur : 1;
     if (norm_ready_) { norm_ready_ = false; mvq(M("output.weight"), xq_.p, logit_.as<float>(), c.n_vocab); return; }
     k_add_rms_q8<<<dim3(nb(E), nt_), 256, 0, st_>>>(x, nullptr, nullptr, V("output_norm.weight"), xn_.as<float>(), (Q8B *) xq_.p, E, c.eps);
     mvq(M("output.weight"), xq_.p, logit_.as<float>(), c.n_vocab);

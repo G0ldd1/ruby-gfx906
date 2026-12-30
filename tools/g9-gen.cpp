@@ -835,8 +835,8 @@ static int run(int argc, char ** argv) {
             return 1;
         }
         if ((int) toks.size() + n_gen > n_ctx) { fprintf(stderr, "prompt + n exceeds ctx %d\n", n_ctx); return 1; }
-        if (kv_type == 2) { fprintf(stderr, "g9-gen: Inkling supports f16 or q8_0 KV only (--kv tq4 -> q8_0)\n"); }
-        InkOptions io; io.n_ctx = n_ctx; io.kv_q8 = kv_type != 0;   // the prompt in chunks of G9_INK_UB (1024) tokens; 1: token by token
+        if (kv_type == 2) { fprintf(stderr, "g9-gen: Inkling supports f16, q8_0, or fold KV only (--kv tq4 -> q8_0)\n"); }
+        InkOptions io; io.n_ctx = n_ctx; io.kv_fold = fold_kv_enabled(kv_type); io.kv_q8 = !io.kv_fold && kv_type != 0;   // the prompt in chunks of G9_INK_UB (1024) tokens; 1: token by token
         if (getenv("G9_INK_UB")) io.n_ubatch = atoi(getenv("G9_INK_UB"));
         if (check_pf_) io.all_logits = true;
         try {

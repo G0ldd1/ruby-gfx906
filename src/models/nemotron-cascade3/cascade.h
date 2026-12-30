@@ -44,5 +44,7 @@ class Cascade {
     hipStream_t stream() const;
     static FitPlan fit(const GGUFFile &, const ModelConfig &, bool card = true, bool kv_fold = false);   // what the constructor allocates, and the card's free memory
     int n_vocab() const { return 131072; }
+private:
+    std::vector<int> slim_past;
 };
 } // namespace g9

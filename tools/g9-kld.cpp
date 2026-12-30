@@ -101,7 +101,7 @@ int main(int argc, char ** argv) {
         try { nm = std::make_unique<NemoChonk>(f, n_ctx, std::string{}, fold_kv_enabled(kv_type)); }
         catch (const std::exception & e) { fprintf(stderr, "g9-kld: %s\n", e.what()); return 1; }
     } else {
-        InkOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true;   // --prefill: chunks of G9_INK_UB (1024) tokens through Inkling::forward
+        InkOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true; o.kv_fold = fold_kv_enabled(kv_type); o.kv_q8 = !o.kv_fold && kv_type == 1;   // --prefill: chunks of G9_INK_UB (1024) tokens through Inkling::forward
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         im.reset(new Inkling(f, mc.ink, o));
     }

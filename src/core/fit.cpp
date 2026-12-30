@@ -381,7 +381,7 @@ FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int c
     return p;
 }
 
-FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int ckpt, bool kv_q8) {
+FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int ckpt, bool kv_q8, bool kv_fold, int n_ctx) {
     FitPlan p;
     // weights as Inkling's constructor loads them: the dense attention / expert matrices and output repacked, the
     // rest fp32 arrays, the embedding on the host
@@ -408,9 +408,25 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
     }
     const char * ke = getenv("G9_INK_KV");
     kv_q8 = kv_q8 || (ke && !strcmp(ke, "q8_0"));   // as Inkling's constructor (ink_kv_q8_env)
+    kv_fold = kv_fold || fold_kv_enabled(0);
+    if (kv_fold && n_ctx > 0) {
+        const int sup = (1 << FOLD_FALLBACK_F16) | (1 << FOLD_FALLBACK_Q8_0);
+        const int fb  = fold_kv_resolve_fallback("inkling", fold_kv_fallback_type(), sup, false);
+        if (!fold_kv_should_enable("inkling", n_full, c.n_head[0], HK, D, n_ctx, false, fb, false)) {
+            kv_fold = false;
+            kv_q8 = (fb == FOLD_FALLBACK_Q8_0);
+        }
+    }
     const size_t row = kv_q8 ? (size_t) 2 * HK * (D + D / 32 * 2) : (size_t) 2 * HK * D * 2;   // K and V: f16, or q8_0 (int8 + f16 scale a 32)
-    p.per_token = (size_t) n_full * row;
-    const size_t ring = (size_t) n_swa * (c.n_swa + T) * row, conv = (size_t) (n_full + n_swa) * 3 * (2 * HK * D + 2 * E) * 4;
+    if (kv_fold && n_full > 1) {
+        // Fold-KV v4: KIVI-3 + M_IR radar (~head_dim + 16 B/tok/head) + 1 shared prefill scratch + per-layer hot ring
+        p.per_token = (size_t) n_full * (size_t) HK * (size_t) (D + 16) + (size_t) 2 * HK * D * 2;
+    } else {
+        p.per_token = (size_t) n_full * row;
+    }
+    const size_t ring = (size_t) n_swa * (c.n_swa + T) * row +
+                        (kv_fold && n_full > 1 ? (size_t) n_full * FOLD_HOT_RING_CAP * (size_t) 2 * HK * D * 2 : 0);
+    const size_t conv = (size_t) (n_full + n_swa) * 3 * (2 * HK * D + 2 * E) * 4;
     p.per_slot = ring + conv + (size_t) std::max(0, ckpt) * (ring + conv);
     // chunk buffers, as sized in the constructor (the largest ones; the rest is in MISC)
     const size_t F = c.expert_ff, KU = c.n_expert_used, rows = (size_t) T * KU + 7 * c.n_expert;

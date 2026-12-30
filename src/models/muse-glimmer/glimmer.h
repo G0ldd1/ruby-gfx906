@@ -289,6 +289,7 @@ private:
     GlimmerKvMode kv_ = GlimmerKvMode::F16;
     bool k_q8_ = false, v_q8_ = false, kv_fold_ = false;
     std::vector<std::unique_ptr<FoldKvCache>> fold_kv_;
+    std::vector<int> slim_past_;
     DevBuf fold_pf_k_, fold_pf_v_;            // shared 1-layer linear fp16 prefill scratch for --kv fold global layers
     DevBuf kv_deq_k_, kv_deq_v_;              // a prefill tile of a q8_0 cache as fp16 [BK][HD]
     // forward_multi: a column's position / ring wrap / sequence (cols_, written by each pass) and every sequence's K and V

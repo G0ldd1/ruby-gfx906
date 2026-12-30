@@ -752,6 +752,7 @@ Cascade::~Cascade() {
 }
 void Cascade::reset() {
     history.clear();
+    slim_past.clear();
     G9_CK(hipMemsetAsync(state.p, 0, state.n, engine->stream));
     if (kv_fold_) {
         for (auto &fk : fold_kv)
@@ -889,97 +890,107 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
         auto cache = kv.as<__half>();
         int ai = 0;
         const FoldKvLayout cascade_lay{512, 128};
-        for (auto &l : e.layers) {
-            norm<<<batch, 64, 0, stream>>>(y, x, l.norm, 2688);
+        if (slim_past.size() != e.layers.size()) slim_past.assign(e.layers.size(), pos);
+        const bool do_slim = kv_fold_ && fold_kv_slim_enabled() && batch >= 256;
+        const int slim_start = fold_kv_slim_start_layer((int) e.layers.size());
+        int nt_cur = batch;
+        for (int li = 0; li < (int) e.layers.size(); ++li) {
+            auto &l = e.layers[li];
+            if (do_slim && li == slim_start) {
+                nt_cur = fold_kv_slim_compact(x, x, nt_cur, 2688, pos, fold_kv_slim_keep_ratio(), stream);
+            }
+            const int pos_l = slim_past[li];
+            norm<<<nt_cur, 64, 0, stream>>>(y, x, l.norm, 2688);
             if (l.in) {
-                dense(l.in, a, y, batch);
-                conv<<<96, 64, 0, stream>>>(b, st, a + 4096, l.conv, l.bias, batch);
-                scan<<<4096, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt, batch);
-                norm<<<8 * batch, 64, 0, stream>>>(b, c, l.groupNorm, 512, 8);
-                dense(l.out, z, b, batch);
+                dense(l.in, a, y, nt_cur);
+                conv<<<96, 64, 0, stream>>>(b, st, a + 4096, l.conv, l.bias, nt_cur);
+                scan<<<4096, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt, nt_cur);
+                norm<<<8 * nt_cur, 64, 0, stream>>>(b, c, l.groupNorm, 512, 8);
+                dense(l.out, z, b, nt_cur);
                 st += recurrent;
             } else if (l.q) {
-                if (batch >= 16 && e.wide) {
+                if (nt_cur >= 16 && e.wide) {
                     const DevMat *m[] = {l.q, l.k, l.v};
-                    float *o[] = {a, b, b + batch * 256};
-                    e.gemm->run_multi(m, 3, y, 2688, o, batch);
+                    float *o[] = {a, b, b + nt_cur * 256};
+                    e.gemm->run_multi(m, 3, y, 2688, o, nt_cur);
                 } else {
-                    dense(l.q, a, y, batch);
+                    dense(l.q, a, y, nt_cur);
                     if (!l.q->quant())
-                        quant(y, qbuf, 2688, batch);   // k and v read it
-                    if (batch != 1 || !l.k->quant() || !l.v->quant() || !mv_q8_pair(*l.k, qbuf, b, *l.v, qbuf, b + 256, stream)) {
-                        dense(l.k, b, y, batch, true);
-                        dense(l.v, b + 256 * batch, y, batch, true);
+                        quant(y, qbuf, 2688, nt_cur);   // k and v read it
+                    if (nt_cur != 1 || !l.k->quant() || !l.v->quant() || !mv_q8_pair(*l.k, qbuf, b, *l.v, qbuf, b + 256, stream)) {
+                        dense(l.k, b, y, nt_cur, true);
+                        dense(l.v, b + 256 * nt_cur, y, nt_cur, true);
                     }
                 }
                 static const bool use_pf2 = !getenv("G9_CASCADE_PF2") || atoi(getenv("G9_CASCADE_PF2")) != 0;
                 if (kv_fold_) {
                     FoldKvCache::wait_prefill_ingest(stream);
-                    if (batch == 1) {
-                        int slot = fold_hot_slot(pos, FOLD_HOT_SINK_CAP);
+                    if (pos_l != pos) e.step.set(stream, 0, tokens[0], pos_l);
+                    if (nt_cur == 1) {
+                        int slot = fold_hot_slot(pos_l, FOLD_HOT_SINK_CAP);
                         save_slot<<<8, 64, 0, stream>>>(cache, b, slot);
-                        fold_kv[ai]->ingest(cache, cache + 256, pos, stream, true, cascade_lay);
-                        if (!fold_kv[ai]->decode_attn(a, cache, cache + 256, nullptr, c, pos + 1, 0.08838834765f, stream, true, cascade_lay))
+                        fold_kv[ai]->ingest(cache, cache + 256, pos_l, stream, true, cascade_lay);
+                        if (!fold_kv[ai]->decode_attn(a, cache, cache + 256, nullptr, c, pos_l + 1, 0.08838834765f, stream, true, cascade_lay))
                             attention<<<dim3(32, 1), 512, 0, stream>>>(c, a, cache, base);
                     } else {
                         __half *pf = fold_pf.as<__half>();
-                        save<<<dim3(8, batch), 64, 0, stream>>>(pf, b, batch, base);
-                        int pf_pos = pos;
-                        if (pos > 0) {
+                        save<<<dim3(8, nt_cur), 64, 0, stream>>>(pf, b, nt_cur, base);
+                        int pf_pos = pos_l;
+                        if (pos_l > 0) {
                             if (use_pf2)
                                 pf_pos = fold_kv[ai]->materialize_sparse_prefill(
                                     a, false, pf, pf + 256, cache, cache + 256,
-                                    pos, batch, 0.08838834765f, stream, cascade_lay, cascade_lay);
+                                    pos_l, nt_cur, 0.08838834765f, stream, cascade_lay, cascade_lay);
                             else
-                                fold_kv[ai]->materialize_prefill(pf, pf + 256, cache, cache + 256, pos, stream, cascade_lay, cascade_lay);
+                                fold_kv[ai]->materialize_prefill(pf, pf + 256, cache, cache + 256, pos_l, stream, cascade_lay, cascade_lay);
                         }
-                        fold_kv[ai]->ingest_prefill(pf, pf + 256, cache, cache + 256, pos, batch, stream, cascade_lay, cascade_lay,
-                                                    (pf_pos < pos) ? pf_pos : -1);
+                        fold_kv[ai]->ingest_prefill(pf, pf + 256, cache, cache + 256, pos_l, nt_cur, stream, cascade_lay, cascade_lay,
+                                                    (pf_pos < pos_l) ? pf_pos : -1);
                         if (use_pf2)
-                            attention_pf2<<<dim3(2, (batch + PF2_TQ - 1) / PF2_TQ), PF2_THREADS, 0, stream>>>(c, a, pf, pf_pos, batch);
+                            attention_pf2<<<dim3(2, (nt_cur + PF2_TQ - 1) / PF2_TQ), PF2_THREADS, 0, stream>>>(c, a, pf, pf_pos, nt_cur);
                         else
-                            attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, pf, base);
+                            attention<<<dim3(32, nt_cur), 512, 0, stream>>>(c, a, pf, base);
                     }
-                    dense(l.out, z, c, batch);
+                    dense(l.out, z, c, nt_cur);
                     cache += size_t(kv_rows_per_layer) * 512;
                     ++ai;
                 } else {
-                    save<<<dim3(8, batch), 64, 0, stream>>>(cache, b, batch, base);
-                    if (batch > 1 && use_pf2)
-                        attention_pf2<<<dim3(2, (batch + PF2_TQ - 1) / PF2_TQ), PF2_THREADS, 0, stream>>>(c, a, cache, pos, batch);
+                    save<<<dim3(8, nt_cur), 64, 0, stream>>>(cache, b, nt_cur, base);
+                    if (nt_cur > 1 && use_pf2)
+                        attention_pf2<<<dim3(2, (nt_cur + PF2_TQ - 1) / PF2_TQ), PF2_THREADS, 0, stream>>>(c, a, cache, pos_l, nt_cur);
                     else
-                        attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, cache, base);
-                    dense(l.out, z, c, batch);
+                        attention<<<dim3(32, nt_cur), 512, 0, stream>>>(c, a, cache, base);
+                    dense(l.out, z, c, nt_cur);
                     cache += size_t(capacity) * 512;
                     ++ai;
                 }
             } else {
-                router<<<dim3(128, batch), 64, 0, stream>>>(a, y, l.router);
-                route<<<batch, 64, 0, stream>>>(a, l.correction, ids, scores);
-                quant(y, qbuf, 2688, batch);
+                router<<<dim3(128, nt_cur), 64, 0, stream>>>(a, y, l.router);
+                route<<<nt_cur, 64, 0, stream>>>(a, l.correction, ids, scores);
+                quant(y, qbuf, 2688, nt_cur);
                 if (l.affine) {
                     if (l.up->L.type == GGML_TYPE_Q5_1)
-                        affine_dot<<<dim3(1856 / 8, 6 * batch), 64, 0, stream>>>(l.up->d, (Activation *)qbuf, b,
+                        affine_dot<<<dim3(1856 / 8, 6 * nt_cur), 64, 0, stream>>>(l.up->d, (Activation *)qbuf, b,
                                                                                  2688, 1856, ids, true);
                     else {
-                        for (int j = 0; j < batch; j++)
+                        for (int j = 0; j < nt_cur; j++)
                             mv_q8_ids(*l.up, ids + 6 * j, 6, (Activation *)qbuf + 84 * j, 0, b + 6 * j * 1856,
                                       1856, stream);
                     }
-                    quant(b, tmp, 1856, batch * 6, true);
+                    quant(b, tmp, 1856, nt_cur * 6, true);
                     if (l.down->L.type == GGML_TYPE_Q5_1)
-                        affine_dot<<<dim3(2688 / 8, 6 * batch), 64, 0, stream>>>(l.down->d, (Activation *)tmp, c,
+                        affine_dot<<<dim3(2688 / 8, 6 * nt_cur), 64, 0, stream>>>(l.down->d, (Activation *)tmp, c,
                                                                                  1856, 2688, ids, false);
                     else
-                        mv_q8_ids(*l.down, ids, batch * 6, tmp, 58, c, 2688, stream);
-                } else if (batch == 1) {
+                        mv_q8_ids(*l.down, ids, nt_cur * 6, tmp, 58, c, 2688, stream);
+                } else if (nt_cur == 1) {
                     mv_q8_ids(*l.up, ids, 6, qbuf, 0, b, 1856, stream);
                     quant(b, tmp, 1856, 6, true);
                     mv_q8_ids(*l.down, ids, 6, tmp, 1856 / 32, c, 2688, stream);
                 } else {
                     const int width = std::max(l.upWidth, l.downWidth);
-                    const int max_n = std::min(padded, ((batch * 6 + std::min(128, batch * 6) * (width - 1)) / width) * width);
-                    group<<<1, 128, 0, stream>>>(ids, 6 * batch, width, l.upWidth, l.downWidth, max_n, perm, src, iu, idn,
+                    const int max_n = std::min(padded, ((nt_cur * 6 + std::min(128, nt_cur * 6) * (width - 1)) / width) * width);
+                    group<<<1, 128, 0, stream>>>(ids, 6 * nt_cur, width, l.upWidth, l.downWidth, max_n, perm, src, iu, idn,
                                                  used);
                     gather<<<max_n, 256, 0, stream>>>(src, (int *)qbuf, (int *)tmp, used);
                     mv_q8_items(*l.up, (int *)iu, max_n / l.upWidth, tmp, 2688 / 32, b, 1856, stream);
@@ -991,18 +1002,19 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                             b, reinterpret_cast<Activation *>(tmp), max_n * 1856, used, 1856);
                     mv_q8_items(*l.down, (int *)idn, max_n / l.downWidth, tmp, 1856 / 32, c, 2688, stream);
                 }
-                dense(l.sharedUp, a, y, batch, true);
-                if (batch >= 16 && e.wide)
-                    square<<<(batch * 3712 + 255) / 256, 256, 0, stream>>>(a, batch * 3712);
+                dense(l.sharedUp, a, y, nt_cur, true);
+                if (nt_cur >= 16 && e.wide)
+                    square<<<(nt_cur * 3712 + 255) / 256, 256, 0, stream>>>(a, nt_cur * 3712);
                 else
-                    quant(a, qbuf, 3712, batch, true);
-                dense(l.sharedDown, z, a, batch, true);
+                    quant(a, qbuf, 3712, nt_cur, true);
+                dense(l.sharedDown, z, a, nt_cur, true);
             }
-            residual<<<dim3(42, batch), 64, 0, stream>>>(x, z, l.up ? c : nullptr, scores,
-                                                         batch > 1 && !l.affine ? perm : nullptr);
+            residual<<<dim3(42, nt_cur), 64, 0, stream>>>(x, z, l.up ? c : nullptr, scores,
+                                                         nt_cur > 1 && !l.affine ? perm : nullptr);
+            slim_past[li] += nt_cur;
         }
         if (output) {
-            norm<<<1, 64, 0, stream>>>(y, x + (batch - 1) * 2688, e.finalNorm, 2688);
+            norm<<<1, 64, 0, stream>>>(y, x + (nt_cur - 1) * 2688, e.finalNorm, 2688);
             dense(e.head, logits, y, 1);
         }
     };
