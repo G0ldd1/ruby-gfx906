@@ -69,8 +69,9 @@ constexpr int NBS = 1024;      // fallback norm block size (E > 8192)
 constexpr int MBS = 512;       // single-block-per-row norm (up to E = 8192 in registers)
 constexpr int MMAXJ = 16;
 
-// q8_1 of v at element i of rows of q8 blocks (i % 32 == lane within 32 consecutive lanes): k_quantize_q8_1's math
-__device__ __forceinline__ void gl_q8_store(float v, int64_t i, gl_q8_1 * __restrict__ yq) {
+// q8_1 of v at element i of rows of q8 blocks (i % 32 == lane within 32 consecutive lanes): k_quantize_q8_1's math.
+// rec: also k_gl_w4's record r of the block (gl_w4.h)
+__device__ __forceinline__ void gl_q8_store(float v, int64_t i, gl_q8_1 * __restrict__ yq, GlRecOut rec = {}, int64_t r = 0) {
     float amax = fabsf(v);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
@@ -82,6 +83,15 @@ __device__ __forceinline__ void gl_q8_store(float v, int64_t i, gl_q8_1 * __rest
     gl_q8_1 * bq = yq + i / 32;
     bq->qs[i % 32] = q;
     if (i % 32 == 0) bq->ds = make_half2(d, d * sum);
+    if (rec.yl) {
+        const int l = (int) (i % 32);
+        uint32_t w = (uint32_t) (uint8_t) q << 8 * (l % 4);
+        w |= __shfl_xor(w, 1, 32); w |= __shfl_xor(w, 2, 32);
+        uint32_t * o = rec.yl + r * GLW4_REC;
+        if (l % 4 == 0) o[l / 4] = w;
+        const float dh = __half2float(__float2half(d));   // d as the q8_1 block holds it
+        if (l < 2) o[8 + l] = __float_as_uint(l ? -(dh * (float) sum) : dh);
+    }
 }
 
 // Per-head q8_0 KV entry: 4 sub-blocks of 32 int8s + 4 fp16 scales = 136 bytes (8-byte aligned; 47% smaller than 256B f16)
@@ -125,7 +135,7 @@ __device__ __forceinline__ float gl_block_sum(float v, float * sh) {
 template <int MODE, bool T_F16, bool Y_F16, bool WRITE_Q8>
 __global__ void __launch_bounds__(MBS) k_gl_mix_row(const float * __restrict__ xi, const void * __restrict__ tv,
         const float * __restrict__ wp, float eps1, float * __restrict__ xo, const float * __restrict__ wn, float eps2,
-        void * __restrict__ yv, gl_q8_1 * __restrict__ yq, int n) {
+        void * __restrict__ yv, gl_q8_1 * __restrict__ yq, int n, GlRecOut rec) {
     __shared__ float sh[MBS / 64];
     const int64_t ro = (int64_t) blockIdx.x * n;
     xi += ro; xo += ro;
@@ -160,7 +170,7 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row(const float * __restrict__ x
         const float yi = (buf[j] * r2) * wn[i];
         if constexpr (Y_F16) yh[i] = __float2half(yi);
         else yf[i] = yi;
-        if constexpr (WRITE_Q8) gl_q8_store(yi, (int64_t) i, yq);
+        if constexpr (WRITE_Q8) gl_q8_store(yi, (int64_t) i, yq, rec, (int64_t) (i / 32) * rec.ntl + blockIdx.x);
     }
 }
 
@@ -168,7 +178,7 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row(const float * __restrict__ x
 template <int MODE, bool T_F16, bool Y_F16, bool WRITE_Q8>
 __global__ void __launch_bounds__(NBS) k_gl_mix(const float * __restrict__ xi, const void * __restrict__ tv,
         const float * __restrict__ wp, float eps1, float * __restrict__ xo, const float * __restrict__ wn, float eps2,
-        void * __restrict__ yv, gl_q8_1 * __restrict__ yq, int n) {
+        void * __restrict__ yv, gl_q8_1 * __restrict__ yq, int n, GlRecOut rec) {
     __shared__ float sh[NBS / 64];
     const int64_t ro = (int64_t) blockIdx.y * n;
     xi += ro; xo += ro;
@@ -200,16 +210,16 @@ __global__ void __launch_bounds__(NBS) k_gl_mix(const float * __restrict__ xi, c
     const float yi = (v * r2) * wn[i];
     if constexpr (Y_F16) yh[i] = __float2half(yi);
     else yf[i] = yi;
-    if constexpr (WRITE_Q8) gl_q8_store(yi, (int64_t) i, yq);
+    if constexpr (WRITE_Q8) gl_q8_store(yi, (int64_t) i, yq, rec, (int64_t) (i / 32) * rec.ntl + blockIdx.y);
 }
 
 template <int MODE, bool T_F16, bool Y_F16, bool WRITE_Q8>
 static void launch_mix(int nt, int E, const float * xi, const void * tv, const float * wp, float eps1,
-                       float * xo, const float * wn, float eps2, void * yv, gl_q8_1 * yq, hipStream_t st) {
+                       float * xo, const float * wn, float eps2, void * yv, gl_q8_1 * yq, hipStream_t st, GlRecOut rec = {}) {
     if (E <= MBS * MMAXJ)
-        k_gl_mix_row<MODE, T_F16, Y_F16, WRITE_Q8><<<nt, MBS, 0, st>>>(xi, tv, wp, eps1, xo, wn, eps2, yv, yq, E);
+        k_gl_mix_row<MODE, T_F16, Y_F16, WRITE_Q8><<<nt, MBS, 0, st>>>(xi, tv, wp, eps1, xo, wn, eps2, yv, yq, E, rec);
     else
-        k_gl_mix<MODE, T_F16, Y_F16, WRITE_Q8><<<dim3((E + NBS - 1) / NBS, nt), NBS, 0, st>>>(xi, tv, wp, eps1, xo, wn, eps2, yv, yq, E);
+        k_gl_mix<MODE, T_F16, Y_F16, WRITE_Q8><<<dim3((E + NBS - 1) / NBS, nt), NBS, 0, st>>>(xi, tv, wp, eps1, xo, wn, eps2, yv, yq, E, rec);
 }
 
 // the sliding-window layers' KV is a ring of W rows: position k is in row k % W. A pass touches fewer than W consecutive
@@ -552,7 +562,7 @@ __global__ void __launch_bounds__(256) k_gl_attn(const float * __restrict__ q, c
 
 // merge the chunks of (q head, token) in chunk order, times sigmoid(gate): ao [token][head][d]; aq (optional): its q8_1
 __global__ void __launch_bounds__(HD) k_gl_comb(const float * __restrict__ part, const float * __restrict__ gate, float * __restrict__ ao,
-        int nch, int Hq, int nt, gl_q8_1 * __restrict__ aq) {
+        int nch, int Hq, int nt, gl_q8_1 * __restrict__ aq, GlRecOut rec) {
     const int h = blockIdx.x, tk = blockIdx.y, d = threadIdx.x;
     const int64_t row = (int64_t) tk * Hq + h;
     const float * pm = part + (int64_t) nt * Hq * nch * HD + row * nch * 2;
@@ -569,7 +579,7 @@ __global__ void __launch_bounds__(HD) k_gl_comb(const float * __restrict__ part,
     const float g = gate[row * HD + d];
     const float v = (o / L) * (1.0f / (1.0f + expf(-g)));
     ao[row * HD + d] = v;
-    if (aq) gl_q8_store(v, row * HD + d, aq);
+    if (aq) gl_q8_store(v, row * HD + d, aq, rec, (int64_t) (h * (HD / 32) + d / 32) * rec.ntl + tk);
 }
 
 // ---- split-K attention of decode / forward_n, v2 (G9_GL_ATTN_V2, G = 16 q heads a kv head) ----
@@ -957,13 +967,13 @@ __global__ void k_gl_silu_mul_glu(const float * __restrict__ g, const float * __
 
 // the two above with the q8_1 of the product as the output instead (n % 32 == 0; blocks of 256: whole 32-groups)
 template <bool GLU>
-__global__ void k_gl_silu_q8(const float * __restrict__ g, const float * __restrict__ u, gl_q8_1 * __restrict__ yq, int n) {
+__global__ void k_gl_silu_q8(const float * __restrict__ g, const float * __restrict__ u, gl_q8_1 * __restrict__ yq, int n, GlRecOut rec, int F) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float a;
     if (GLU) { a = u[i]; const float gg = g[i]; a *= gg / (1.0f + __expf(-gg)); }
     else a = (g[i] / (1.0f + expf(-g[i]))) * u[i];
-    gl_q8_store(a, i, yq);
+    gl_q8_store(a, i, yq, rec, (int64_t) (i % F / 32) * rec.ntl + i / F);
 }
 
 // logits * logit_scale, then cap * tanh(. / cap) (ggml_scale, ggml_scale, ggml_tanh, ggml_scale)
@@ -1455,7 +1465,7 @@ bool Glimmer::graph_step(const float * rows, int nt, int lm, const void * colv) 
     multi_ = graph_ = true;
     dg_.launch(key, st_, [&] {
         launch_mix<0, false, false, true>(nt, c_.n_embd, t_.as<float>(), nullptr, nullptr, c_.eps, xres_[cur_].as<float>(),
-            V(0, "attn_norm.weight"), c_.eps, xn_.p, (gl_q8_1 *) q8_.p, st_);
+            V(0, "attn_norm.weight"), c_.eps, xn_.p, (gl_q8_1 *) q8_.p, st_, recs(c_.n_embd, nt));
         for (int il = 0; il < c_.n_layer; ++il) layer(il, nt, 0, false, false);
         pass_head(nt, lm, nullptr);
     });
@@ -1471,14 +1481,29 @@ void Glimmer::upload_rows(const float * rows, int nt) {
     G9_CK(hipEventRecord(pin_ev_, st_));
 }
 
+// where a kernel that fills q8_ with nt columns of K values leaves k_gl_w4's records too (none: null)
+GlRecOut Glimmer::recs(int64_t K, int nt) {
+    static const bool on = env_int("G9_GL_REC", 1) != 0;
+    rec_K_ = 0;
+    if (!on || w4min_ < 1 || nt < w4min_ || nt > GLW4_NT || !gl_w4_use_dot4() || w4y_.n < gl_w4_rec_bytes(K, nt)) return {};
+    rec_K_ = K; rec_nt_ = nt;
+    return {w4y_.as<uint32_t>(), gl_w4_cols(nt)};
+}
+// whether w4y_ holds xq's records; if not, the product about to run packs its own there
+bool Glimmer::recs_of(const void * xq, int64_t K, int nt) {
+    const bool ok = xq == q8_.p && rec_K_ == K && rec_nt_ == nt;
+    if (!ok) rec_K_ = 0;
+    return ok;
+}
+
 void Glimmer::mv(const DevMat & W, const float * x, const void * xq, float * out, int nt) {
     const int64_t K = W.L.K;
     if (!W.quant()) { mv_f32(W, 0, x ? x : xn_.as<float>(), K, out, W.L.N, nt, st_); return; }
-    if (!xq) { quantize_q8_1(x, q8_.p, K, nt, st_); xq = q8_.p; }
+    if (!xq) { quantize_q8_1(x, q8_.p, K, nt, st_); xq = q8_.p; rec_K_ = 0; }
     if (use_w4(W, nt)) {
         const DevMat * w1 = &W;
         const int64_t os = W.L.N;
-        gl_w4_mv(&w1, 1, xq, &out, &os, nt, st_, w4y_);
+        gl_w4_mv(&w1, 1, xq, &out, &os, nt, st_, w4y_, recs_of(xq, K, nt));
         return;
     }
     const int64_t ys = K / QK8;
@@ -1553,7 +1578,7 @@ void Glimmer::attn_dec(int il, int nt, int p0) {
     else if (k_q8_) launch_dec(no, on, on);
     else if (v_q8_) { if (attn_dec_f16_) launch_dec(on, no, on); else launch_dec(no, no, on); }
     else            { if (attn_dec_f16_) launch_dec(on, no, no); else launch_dec(no, no, no); }
-    k_gl_comb<<<dim3(c.n_head, nt), HD, 0, st_>>>(part, g_.as<float>(), ao_.as<float>(), nch, c.n_head, nt, (gl_q8_1 *) q8_.p);
+    k_gl_comb<<<dim3(c.n_head, nt), HD, 0, st_>>>(part, g_.as<float>(), ao_.as<float>(), nch, c.n_head, nt, (gl_q8_1 *) q8_.p, recs((int64_t) c.n_head * HD, nt));
 }
 
 static void grow(DevBuf & b, size_t n) { if (b.n < n) b.alloc(n); }
@@ -1703,14 +1728,14 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
             ts_sum_h(fg_.p, t_.as<float>(), (size_t) nt * E);
             if (last)
                 launch_mix<1, false, false, true>(nt, E, xres_[cur_].as<float>(), t_.p, V(il, "post_ffw_norm.weight"), c.post_eps,
-                    xres_[cur_ ^ 1].as<float>(), wn_next, c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_);
+                    xres_[cur_ ^ 1].as<float>(), wn_next, c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_, recs(E, nt));
             else
                 launch_mix<1, false, true, false>(nt, E, xres_[cur_].as<float>(), t_.p, V(il, "post_ffw_norm.weight"), c.post_eps,
                     xres_[cur_ ^ 1].as<float>(), wn_next, c.eps, xn_.p, nullptr, st_);
         } else {
             if (last)
                 launch_mix<1, true, false, true>(nt, E, xres_[cur_].as<float>(), fg_.p, V(il, "post_ffw_norm.weight"), c.post_eps,
-                    xres_[cur_ ^ 1].as<float>(), wn_next, c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_);
+                    xres_[cur_ ^ 1].as<float>(), wn_next, c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_, recs(E, nt));
             else
                 launch_mix<1, true, true, false>(nt, E, xres_[cur_].as<float>(), fg_.p, V(il, "post_ffw_norm.weight"), c.post_eps,
                     xres_[cur_ ^ 1].as<float>(), wn_next, c.eps, xn_.p, nullptr, st_);
@@ -1728,7 +1753,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
         const DevMat * W[4] = {&Wq, &Wk, &Wv, &Wg};   // one launch: the four read the same activations
         float * out[4] = {q_.as<float>(), k_.as<float>(), v_.as<float>(), g_.as<float>()};
         const int64_t os[4] = {Wq.L.N, Wk.L.N, Wv.L.N, Wg.L.N};
-        gl_w4_mv(W, 4, q8_.p, out, os, nt, st_, w4y_);
+        gl_w4_mv(W, 4, q8_.p, out, os, nt, st_, w4y_, recs_of(q8_.p, Wq.L.K, nt));
     } else {
         // same numbers, one launch (or nothing run); not when mv() would take q / gate to k_gl_w4 (G9_GL_W4=1: decode = verify)
         if (!(nt == 1 && !use_w4(Wq, nt) && !use_w4(Wg, nt) && mv_q8_pair(Wq, q8_.p, q_.as<float>(), Wg, q8_.p, g_.as<float>(), st_))) {
@@ -1760,7 +1785,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
             xres_[cur_ ^ 1].as<float>(), V(il, "ffn_norm.weight"), c.eps, xn_.p, nullptr, st_);
     else
         launch_mix<1, false, false, true>(nt, E, xres_[cur_].as<float>(), t_.p, V(il, "post_attention_norm.weight"), c.post_eps,
-            xres_[cur_ ^ 1].as<float>(), V(il, "ffn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_);
+            xres_[cur_ ^ 1].as<float>(), V(il, "ffn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_, recs(E, nt));
     cur_ ^= 1;
     // ---- FFN: down(silu(gate . xn) * (up . xn))
     static const bool glu_on = env_int("G9_NO_GLU", 0) == 0;
@@ -1781,14 +1806,15 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
                 const DevMat * W[2] = {&Wfg, &Wfu};
                 float * out[2] = {fg_.as<float>(), fu_.as<float>()};
                 const int64_t os[2] = {Wfg.L.N, Wfu.L.N};
-                gl_w4_mv(W, 2, q8_.p, out, os, nt, st_, w4y_);
+                gl_w4_mv(W, 2, q8_.p, out, os, nt, st_, w4y_, recs_of(q8_.p, Wfg.L.K, nt));
             } else {
                 mv(Wfg, nullptr, q8_.p, fg_.as<float>(), nt);
                 mv(Wfu, nullptr, q8_.p, fu_.as<float>(), nt);
             }
             if (Wfd.quant() && n % 256 == 0) {   // the product straight to q8_1 (k_quantize_q8_1's numbers, one launch less)
-                if (glu) k_gl_silu_q8<true><<<n / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), (gl_q8_1 *) q8_.p, n);
-                else k_gl_silu_q8<false><<<n / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), (gl_q8_1 *) q8_.p, n);
+                const GlRecOut rec = recs(F, nt);
+                if (glu) k_gl_silu_q8<true><<<n / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), (gl_q8_1 *) q8_.p, n, rec, (int) F);
+                else k_gl_silu_q8<false><<<n / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), (gl_q8_1 *) q8_.p, n, rec, (int) F);
                 mv(Wfd, nullptr, q8_.p, t_.as<float>(), nt);
             } else {
                 if (glu) k_gl_silu_mul_glu<<<(n + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fg_.as<float>(), n);
@@ -1804,7 +1830,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
     else
         launch_mix<1, false, false, true>(nt, E, xres_[cur_].as<float>(), t_.p, V(il, "post_ffw_norm.weight"), c.post_eps,
             xres_[cur_ ^ 1].as<float>(), last ? w_.vec("output_norm.weight") : V(il + 1, "attn_norm.weight"), c.eps, xn_.p,
-            (gl_q8_1 *) q8_.p, st_);
+            (gl_q8_1 *) q8_.p, st_, recs(E, nt));
     cur_ ^= 1;
 }
 
@@ -1869,7 +1895,7 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host, bo
             V(0, "attn_norm.weight"), c.eps, xn_.p, nullptr, st_);
     else
         launch_mix<0, false, false, true>(nt, c.n_embd, t_.as<float>(), nullptr, nullptr, c.eps, xres_[cur_].as<float>(),
-            V(0, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_);
+            V(0, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_, recs(c.n_embd, nt));
     for (int il = 0; il < c.n_layer; ++il) layer(il, nt, p0, gemm, pf_f16);
     if (tap_on_ && !taps_.empty() && rank_ == 0) {
         tap_n_ = nt; tap_p0_ = p0;
@@ -1979,7 +2005,7 @@ void Glimmer::pass_multi(const MultiSeg * segs, int nseg, int nt) {
     for (int k = 0; k < nt; k += 16) k_gl_cols<<<1, 1, 0, st_>>>(cols_.as<GlCol>() + k, cv[k / 16], std::min(16, nt - k));
     upload_rows(pin_, nt);
     launch_mix<0, false, false, true>(nt, c.n_embd, t_.as<float>(), nullptr, nullptr, c.eps, xres_[cur_].as<float>(),
-        V(0, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_);
+        V(0, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_, recs(c.n_embd, nt));
     for (int il = 0; il < c.n_layer; ++il) layer(il, nt, 0, false, false);
     tap_n_ = (!tap_on_ || taps_.empty() || rank_ != 0) ? 0 : nt;
     tap_p0_ = -1;   // rows of several sequences: the caller knows which

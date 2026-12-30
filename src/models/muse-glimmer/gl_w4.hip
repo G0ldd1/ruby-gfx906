@@ -293,8 +293,11 @@ static void launch_w4(int ntl, dim3 g, const GlW4A & a, const uint32_t * y, hipS
 
 // columns a launch for cw real ones: 1, else even (the kernels instantiated)
 int ntl_of(int cw) { return cw == 1 ? 1 : (cw + 1) & ~1; }
+static_assert(GLW4_REC == GW_REC_D4, "the record in gl_w4.h");
 
 } // namespace
+
+int gl_w4_cols(int nt) { return ntl_of(nt); }
 
 bool gl_w4_use_dot4() {
     static const bool on = !getenv("G9_GL_W4_DOT4") || atoi(getenv("G9_GL_W4_DOT4")) != 0;
@@ -312,7 +315,7 @@ size_t gl_w4_rec_bytes(int64_t K, int nt) {
     return (size_t) (K / 256 + GW_SMAX) * 8 * ntl_of(nt < GW_NT ? nt : GW_NT) * GW_REC * 4;
 }
 
-void gl_w4_mv(const DevMat * const * W, int nw, const void * xq, float * const * out, const int64_t * os, int nt, hipStream_t st, DevBuf & yl) {
+void gl_w4_mv(const DevMat * const * W, int nw, const void * xq, float * const * out, const int64_t * os, int nt, hipStream_t st, DevBuf & yl, bool packed) {
     if (nw < 1 || nw > GW_JOBS) throw std::runtime_error("gl_w4_mv: 1 .. 4 matrices");
     if (nt < 1) return;
     const int64_t K = W[0]->L.K, nb = K / 32, nsb = K / 256;
@@ -332,14 +335,16 @@ void gl_w4_mv(const DevMat * const * W, int nw, const void * xq, float * const *
     const int S = s_env == 4 ? 4 : s_env == 8 ? 8 : (A.rg0[GW_JOBS] >= 1024 ? 4 : 8);
     const bool d4 = gl_w4_use_dot4();
     const int nl = (nt + GW_NT - 1) / GW_NT;
+    if (packed && (nl != 1 || !d4)) throw std::runtime_error("gl_w4_mv: packed records of another shape");
     for (int l = 0, c0 = 0; l < nl; ++l) {
         const int cw = (nt - c0) / (nl - l), ntl = ntl_of(cw);
         const size_t need = gl_w4_rec_bytes(K, cw);
         if (yl.n < need) yl.alloc(need);
         const int nrec = (int) (nb * ntl);
         const w4_q8_1 * yq = (const w4_q8_1 *) xq + (size_t) c0 * nb;
-        if (d4) k_gl_w4y<true><<<(nrec + 15) / 16, 256, 0, st>>>(yq, nb, yl.as<uint32_t>(), (int) nb, cw, ntl);
-        else    k_gl_w4y<false><<<(nrec + 15) / 16, 256, 0, st>>>(yq, nb, yl.as<uint32_t>(), (int) nb, cw, ntl);
+        if (packed) {}   // whoever made xq wrote them too
+        else if (d4) k_gl_w4y<true><<<(nrec + 15) / 16, 256, 0, st>>>(yq, nb, yl.as<uint32_t>(), (int) nb, cw, ntl);
+        else         k_gl_w4y<false><<<(nrec + 15) / 16, 256, 0, st>>>(yq, nb, yl.as<uint32_t>(), (int) nb, cw, ntl);
         GlW4A a = A;
         a.nt = cw;
         for (int j = 0; j < nw; ++j) a.j[j].out = out[j] + (size_t) c0 * os[j];
