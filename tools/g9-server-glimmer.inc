@@ -134,6 +134,7 @@ class GlimmerEngine : public GenEngine {
         GlLookGate gate;                // lookup vs DFlash-2
         g9draft::Rate rate;             // tokens a ms of its recent cycles (draft lengths)
         g9draft::Worth worth;           // whether DFlash-2's own pass pays
+        g9draft::Length len;            // and how many drafts it works out (G9_GL_DRAFT_LEN, default 1; 0: always all)
         // the chance that a lookup draft is kept given the ones before it (batched decode): kept drafts and first misses, fading
         double lk_kept = 19.0, lk_miss = 1.0;
         double lk_keep() const { return lk_kept / (lk_kept + lk_miss); }
@@ -557,6 +558,7 @@ public:
             std::vector<int> take;
             S.rate = g9draft::Rate();
             S.worth.reset();
+            S.len.reset();
             bool warned = false;
             GlLookGate & gate = S.gate;
             gate.begin();
@@ -675,7 +677,8 @@ public:
                     } else if (adapt && !S.worth.draft()) ++n_skip;
                     else {
                         const auto ta = clk::now();
-                        nd = std::min(room, dft_->draft(S.dctx, pend, m.n_past(), d, conf, room));
+                        const int ask = adapt && len_ ? std::min(room, S.len.next()) : room;
+                        nd = std::min(ask, dft_->draft(S.dctx, pend, m.n_past(), d, conf, ask));
                         draft_ms = std::chrono::duration<double, std::milli>(clk::now() - ta).count();
                         dfl_ms += draft_ms;
                         for (int k = 0; k < nd; ++k) if (d[k] < 0) { nd = k; break; }
@@ -688,6 +691,7 @@ public:
                             g9draft::pick({g9draft::Offer{Pk, nd, cost_.ctx_ms(m.n_past() * 1e-3)}}, 1, 1 + nd, cost_, lam, take);
                             if (take[0] < nd) ++n_cut;
                             nd = take[0];
+                            S.len.seen(nd_all, nd);
                             src = 2;   // DFlash-2's cycle, also when none of its drafts is worth a column
                         }
                     }
@@ -1444,6 +1448,7 @@ private:
     // draft lengths (g9-draftlen.h, G9_GL_DRAFT_ADAPT, default 1; 0: every draft the drafter gives is verified). The engine's:
     // written in turns
     bool adapt_ = !getenv("G9_GL_DRAFT_ADAPT") || atoi(getenv("G9_GL_DRAFT_ADAPT")) != 0;
+    bool len_ = !getenv("G9_GL_DRAFT_LEN") || atoi(getenv("G9_GL_DRAFT_LEN")) != 0;
     g9draft::PassCost cost_;             // ms of a verify pass by its columns and context
     // drafts kept by the drafter's confidence: [kind][greedy requests, sampled ones]; kind 0 a new draft, 1 its walk continued in a
     // later pass, 2 a walk from another token of its lattice (lat_walk)
