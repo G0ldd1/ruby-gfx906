@@ -380,7 +380,8 @@ __global__ void __launch_bounds__(256) k_fold_v4_unpack_cold(
     FoldV4Strides st,
     int Hkv, int d, int rope_dims, int S,
     size_t lin_rs, size_t lin_hs, int v2bit, int h32_k_start, int use_h32,
-    const int32_t * __restrict__ d_sel_pages = nullptr, int sel_stride = 0
+    const int32_t * __restrict__ d_sel_pages = nullptr, int sel_stride = 0,
+    float cold_k_gain = 1.0f
 ) {
     const int out_slot = blockIdx.x;
     const int h        = blockIdx.y;
@@ -454,7 +455,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_unpack_cold(
                 cs = ncs;
                 sn = nsn;
             }
-            d_K_lin[dst] = __float2half(y);
+            d_K_lin[dst] = __float2half(y * cold_k_gain);
         }
         __syncthreads();
 
@@ -555,7 +556,8 @@ __global__ void __launch_bounds__(256) k_fold_v4_gather_kv(
     __half         * __restrict__ d_V_out,
     FoldV4Strides st,
     int Hkv, int d, int rope_dims, int S, int cold_end, int n_pos,
-    int hot_ring_mask, size_t hot_rs, size_t hot_hs, int v2bit, int h32_k_start, int use_h32
+    int hot_ring_mask, size_t hot_rs, size_t hot_hs, int v2bit, int h32_k_start, int use_h32,
+    float cold_k_gain = 1.0f
 ) {
     const int out_idx = blockIdx.x;
     const int h       = blockIdx.y;
@@ -607,7 +609,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_gather_kv(
             kv = (t < half) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
         }
     }
-    d_K_out[dst] = __float2half(kv);
+    d_K_out[dst] = __float2half(kv * cold_k_gain);
 
     const uint32_t vword = d_v_codes[(size_t) h * st.v_codes + ((size_t) ci * FOLD_CHUNK_SIZE + tok) * v_words + w_vt];
     const float    vc_f  = v2bit ? fold_lm2_dequant(fold_ubfe2(vword, b_vt))
@@ -776,15 +778,19 @@ __global__ void __launch_bounds__(256) k_fold_v4_score_pages(
 // ============================================================================
 // 5. Z-scored Participation-Ratio adaptive page selection (k_eff in [k_min, k_max])
 //    + optional exact systematic PPS Horvitz-Thompson tail survey (ht_tail > 0).
+//    When d_cand_map != nullptr, scores[0..M-1] correspond to global page IDs
+//    d_cand_map[h * cand_stride + i] (already sorted ascending for L2 locality).
 // ============================================================================
 __global__ void __launch_bounds__(256) k_fold_v4_select_pages(
-    const float * __restrict__ d_page_scores, // [Hkv, max_chunks]
-    int32_t     * __restrict__ d_sel_pages,   // [Hkv, FOLD_MAX_K]
-    float       * __restrict__ d_sel_delta,   // [Hkv, FOLD_MAX_K] (0 for exact top-k, -log(pi) for HT tail)
-    int32_t     * __restrict__ d_k_eff,       // [Hkv]
+    const float   * __restrict__ d_page_scores, // [Hkv, page_sc_stride]
+    int32_t       * __restrict__ d_sel_pages,   // [Hkv, FOLD_MAX_K]
+    float         * __restrict__ d_sel_delta,   // [Hkv, FOLD_MAX_K] (0 for exact top-k, -log(pi) for HT tail)
+    int32_t       * __restrict__ d_k_eff,       // [Hkv]
     size_t page_sc_stride,
     int M, int k_min, int k_max, float pr_tau, float pr_gamma,
-    int ht_tail, uint32_t step_seed
+    int ht_tail, uint32_t step_seed,
+    const int32_t * __restrict__ d_cand_map = nullptr,
+    int cand_stride = 0
 ) {
     const int h    = blockIdx.x;
     const int tid  = threadIdx.x;
@@ -905,8 +911,9 @@ __global__ void __launch_bounds__(256) k_fold_v4_select_pages(
             }
             s_top_idx[j + 1] = key;
         }
+        const int32_t * cand_map = d_cand_map ? (d_cand_map + (size_t) h * cand_stride) : nullptr;
         for (int i = 0; i < k_eff; ++i) {
-            d_sel_pages[(size_t) h * FOLD_MAX_K + i] = s_top_idx[i];
+            d_sel_pages[(size_t) h * FOLD_MAX_K + i] = cand_map ? cand_map[s_top_idx[i]] : s_top_idx[i];
             d_sel_delta[(size_t) h * FOLD_MAX_K + i] = 0.0f;
         }
 
@@ -956,7 +963,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_select_pages(
                 cdf += wj;
                 if (cdf >= next_tau) {
                     const float pi_j = fminf(1.0f, fmaxf((float) r_tail * wj / fmaxf(sum_w_cap, 1e-12f), 1e-6f));
-                    d_sel_pages[(size_t) h * FOLD_MAX_K + total_sel] = ci;
+                    d_sel_pages[(size_t) h * FOLD_MAX_K + total_sel] = cand_map ? cand_map[ci] : ci;
                     d_sel_delta[(size_t) h * FOLD_MAX_K + total_sel] = -logf(pi_j);
                     ++total_sel;
                     ++drawn;
@@ -1217,6 +1224,107 @@ __global__ void __launch_bounds__(256) k_fold_v4_select_pages_prefill(
 }
 
 // ============================================================================
+// 5c. Stage-1.5 Exact Cold-Token + Coherent-Pair Pre-RoPE Refinement
+//     (coherence-llm v1.4): unpacks ONLY KIVI-3 K on the coarse candidate pool
+//     (zero RoPE sincosf, zero V unpack), bath-centers in FP32, and scores
+//     (1 - pair_blend) * max_t s_t + pair_blend * max_t 0.5*(s_t + s_{t+1}).
+// ============================================================================
+template <int G>
+__global__ void __launch_bounds__(256) k_fold_v4_refine_s15(
+    const float    * __restrict__ d_q_pre_ir,   // [Hkv, G, d] scaled pre-RoPE M_IR query
+    const float    * __restrict__ d_mu,         // [Hkv, d] pre-RoPE bath mean
+    const uint32_t * __restrict__ d_k_codes,
+    const __half   * __restrict__ d_k_low,
+    const __half   * __restrict__ d_k_alpha,
+    const int32_t  * __restrict__ d_cand_pages, // [Hkv, FOLD_MAX_PF_K]
+    float          * __restrict__ d_s15_scores, // [Hkv, FOLD_MAX_PF_K]
+    FoldV4Strides st,
+    int d, int h32_k_start, int use_h32, float inv_attn_scale, float pair_blend
+) {
+    const int cand_idx = blockIdx.x;
+    const int h        = blockIdx.y;
+    const int tid      = threadIdx.x;
+    const int key      = tid >> 3; // 0..31
+    const int p8       = tid & 7;  // 0..7
+    const int words    = fold_kivi3_words(d);
+    const int ci       = d_cand_pages[(size_t) h * FOLD_MAX_PF_K + cand_idx];
+
+    __shared__ float    s_q[G][FOLD_MAX_D];
+    __shared__ float    s_sc[G][FOLD_CHUNK_SIZE];
+    __shared__ float    s_k_low[FOLD_MAX_D];
+    __shared__ float    s_k_alpha[FOLD_MAX_D];
+    __shared__ uint32_t s_codes[32][FOLD_MAX_WORDS];
+
+    const float * q_base = d_q_pre_ir + (size_t) h * G * d;
+    for (int g = 0; g < G; ++g) {
+        if (tid < d) {
+            float qv = q_base[(size_t) g * d + tid];
+            if (use_h32 && tid >= h32_k_start) qv = fold_h32(qv, tid & 31);
+            s_q[g][tid] = qv;
+        }
+    }
+    if (tid < d) {
+        float mu = d_mu[(size_t) h * d + tid];
+        if (use_h32 && tid >= h32_k_start) mu = fold_h32(mu, tid & 31);
+        s_k_low[tid]   = __half2float(d_k_low  [(size_t) h * st.k_meta + (size_t) ci * d + tid]) - mu;
+        s_k_alpha[tid] = __half2float(d_k_alpha[(size_t) h * st.k_meta + (size_t) ci * d + tid]);
+    }
+    __syncthreads();
+
+    const uint32_t * k_page = d_k_codes + (size_t) h * st.k_codes + (size_t) ci * FOLD_CHUNK_SIZE * words;
+    const int total_w32 = 32 * words;
+
+    for (int step = 0; step < 2; ++step) {
+        const int tok0 = step * 32;
+        const uint32_t * k_src = k_page + (size_t) tok0 * words;
+        for (int idx = tid; idx < total_w32; idx += blockDim.x) {
+            const int r = idx / words;
+            const int w = idx - r * words;
+            s_codes[r][w] = k_src[idx];
+        }
+        __syncthreads();
+
+        float dot[G];
+#pragma unroll
+        for (int g = 0; g < G; ++g) dot[g] = 0.0f;
+
+        int wj = 0, bj = p8 * 3;
+        for (int j = p8; j < d; j += 8) {
+            const uint32_t c = fold_ubfe3(s_codes[key][wj], bj);
+            const float kv   = s_k_low[j] + fold_lm3_dequant(c) * s_k_alpha[j];
+#pragma unroll
+            for (int g = 0; g < G; ++g) dot[g] += s_q[g][j] * kv;
+            bj += 24;
+            if (bj >= 30) { bj -= 30; ++wj; }
+        }
+
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            dot[g] += __shfl_xor(dot[g], 1, 64);
+            dot[g] += __shfl_xor(dot[g], 2, 64);
+            dot[g] += __shfl_xor(dot[g], 4, 64);
+            if (p8 == 0) s_sc[g][tok0 + key] = dot[g];
+        }
+        __syncthreads();
+    }
+
+    if (tid < FOLD_CHUNK_SIZE) {
+        float best = -INFINITY;
+        const float w1 = 1.0f - pair_blend;
+        for (int g = 0; g < G; ++g) {
+            const float s0  = s_sc[g][tid];
+            const float sc1 = fold_max64(s0);
+            const float sp  = (tid < FOLD_CHUNK_SIZE - 1) ? (0.5f * (s0 + s_sc[g][tid + 1])) : -INFINITY;
+            const float sc2 = fold_max64(sp);
+            best = fmaxf(best, w1 * sc1 + pair_blend * sc2);
+        }
+        if (tid == 0) {
+            d_s15_scores[(size_t) h * FOLD_MAX_PF_K + cand_idx] = best * inv_attn_scale;
+        }
+    }
+}
+
+// ============================================================================
 // 6. GQA-shared Split-K Decode (in-place FP16 hot + on-the-fly RoPE KIVI-3 cold)
 // ============================================================================
 template <int G>
@@ -1239,7 +1347,8 @@ __global__ void __launch_bounds__(256) k_fold_v4_decode_split(
     FoldV4Strides st,
     int Hkv, int d, int rope_dims, int S, int cold_end, int n_hot,
     int n_hot_splits, int max_splits, int hot_ring_mask,
-    size_t kv_rs, size_t kv_hs, int v2bit, int h32_k_start, int use_h32
+    size_t kv_rs, size_t kv_hs, int v2bit, int h32_k_start, int use_h32,
+    float cold_k_gain = 1.0f
 ) {
     const int h   = blockIdx.x;
     const int sp  = blockIdx.y;
@@ -1274,11 +1383,12 @@ __global__ void __launch_bounds__(256) k_fold_v4_decode_split(
     __shared__ float    s_v_low[32][FOLD_MAX_VG];    // 1 KB
     __shared__ float    s_v_alpha[32][FOLD_MAX_VG];  // 1 KB
 
-    const bool is_cold = (sp >= n_hot_splits);
+    const bool  is_cold = (sp >= n_hot_splits);
+    const float q_gain  = is_cold ? cold_k_gain : 1.0f;
     const float * q_base = d_q_scaled + (size_t) h * G * d;
     for (int g = 0; g < G; ++g) {
         if (tid < d) {
-            float qv = q_base[(size_t) g * d + tid];
+            float qv = q_base[(size_t) g * d + tid] * q_gain;
             if (use_h32 && is_cold && tid >= h32_k_start) {
                 qv = fold_h32(qv, tid & 31);
             }
@@ -1759,7 +1869,8 @@ __global__ void __launch_bounds__(256) k_fold_v4_indexed_mqa_tiles(
     float          * __restrict__ d_partials,  // [n_heads, gridDim.y, full_dim + 2]
     FoldV4Strides st,
     int sub_d, int full_dim, int S, int cold_end, int limit, int n_kv,
-    int hot_ring_mask, size_t hot_rs, size_t hot_hs, int v2bit, int use_h32
+    int hot_ring_mask, size_t hot_rs, size_t hot_hs, int v2bit, int use_h32,
+    float cold_k_gain = 1.0f
 ) {
     __shared__ float s_red[4];
     const int h    = blockIdx.x;
@@ -1773,7 +1884,8 @@ __global__ void __launch_bounds__(256) k_fold_v4_indexed_mqa_tiles(
 
     const bool active    = lane < full_dim;
     const float query    = active ? d_q[(size_t) h * full_dim + lane] : 0.0f;
-    const float query_h  = (use_h32 && active) ? fold_h32(query, lane & 31) : query;
+    const float q_cold   = query * cold_k_gain;
+    const float query_h  = (use_h32 && active) ? fold_h32(q_cold, lane & 31) : q_cold;
     const float scale    = rsqrtf((float) full_dim);
 
     const int hf      = active ? (lane / sub_d) : 0;
@@ -1882,6 +1994,9 @@ struct FoldKvCache::Impl {
     bool   use_sparse_pf    = false;
     int    pf_k             = 48;
     bool   use_async_ingest = true;
+    float  cold_k_gain      = 1.0172f;
+    int    s15_k            = 48;
+    float  s15_pair_blend   = 0.5f;
     int    device_id        = 0;
     bool   pipe_retained    = false;
     float  res_var_scale    = 0.0f;
@@ -1920,11 +2035,12 @@ struct FoldKvCache::Impl {
     float   * d_part_acc    = nullptr; // [Hkv, max_splits, G, d]
     float   * d_part_ml     = nullptr; // [Hkv, max_splits, G, 2]
 
-    // Block-sparse prefill radar scratch
+    // Block-sparse prefill radar & Stage-1.5 candidate refinement scratch
     int8_t  * d_pf_q_ir_i8    = nullptr; // [Hkv, FOLD_PF_QGROUPS, G, d]
     float   * d_pf_q_ir_scale = nullptr; // [Hkv, FOLD_PF_QGROUPS, G]
     float   * d_pf_q_ir_nrm2  = nullptr; // [Hkv, FOLD_PF_QGROUPS, G]
     int32_t * d_pf_sel_pages  = nullptr; // [Hkv, FOLD_MAX_PF_K]
+    float   * d_s15_scores    = nullptr; // [Hkv, FOLD_MAX_PF_K]
 
     void free_all() {
         auto ff = [](auto *& p) { if (p) { (void) hipFree(p); p = nullptr; } };
@@ -1935,7 +2051,7 @@ struct FoldKvCache::Impl {
         ff(d_q_scaled); ff(d_q_pre_ir); ff(d_q_ir_i8); ff(d_q_ir_scale); ff(d_q_ir_nrm2);
         ff(d_page_scores); ff(d_sel_pages); ff(d_sel_delta); ff(d_k_eff);
         ff(d_part_acc); ff(d_part_ml);
-        ff(d_pf_q_ir_i8); ff(d_pf_q_ir_scale); ff(d_pf_q_ir_nrm2); ff(d_pf_sel_pages);
+        ff(d_pf_q_ir_i8); ff(d_pf_q_ir_scale); ff(d_pf_q_ir_nrm2); ff(d_pf_sel_pages); ff(d_s15_scores);
         packed_chunks = 0;
         sel_stride = 1;
         sel_stride_step = 0;
@@ -1952,6 +2068,9 @@ struct FoldKvCache::Impl {
         use_sparse_pf = false;
         pf_k = 48;
         use_async_ingest = true;
+        cold_k_gain = 1.0172f;
+        s15_k = 48;
+        s15_pair_blend = 0.5f;
         res_var_scale = 0.0f;
         mu_ready = false;
         ready = false;
@@ -2121,6 +2240,19 @@ bool FoldKvCache::init(int n_head, int n_head_kv, int head_dim, int max_ctx,
     if (const char * e = std::getenv("G9_FOLD_ASYNC_INGEST")) {
         impl_->use_async_ingest = (std::atoi(e) != 0);
     }
+    impl_->cold_k_gain = 1.0172f;
+    if (const char * e = std::getenv("G9_FOLD_COLD_K_GAIN")) {
+        const float v = std::strtof(e, nullptr);
+        if (v >= 0.5f && v <= 2.0f) impl_->cold_k_gain = v;
+    }
+    impl_->s15_k = 48;
+    if (const char * e = std::getenv("G9_FOLD_S15_K")) {
+        impl_->s15_k = std::max(0, std::min(FOLD_MAX_PF_K, std::atoi(e)));
+    }
+    impl_->s15_pair_blend = 0.5f;
+    if (const char * e = std::getenv("G9_FOLD_S15_PAIR")) {
+        impl_->s15_pair_blend = std::max(0.0f, std::min(1.0f, std::strtof(e, nullptr)));
+    }
     impl_->device_id = fold_current_dev();
     impl_->sel_stride_step = 0;
     impl_->sel_valid_M     = -1;
@@ -2187,7 +2319,8 @@ bool FoldKvCache::init(int n_head, int n_head_kv, int head_dim, int max_ctx,
             !alloc(impl_->d_pf_q_ir_i8,    Hkv * FOLD_PF_QGROUPS * G * head_dim * sizeof(int8_t)) ||
             !alloc(impl_->d_pf_q_ir_scale, Hkv * FOLD_PF_QGROUPS * G * sizeof(float)) ||
             !alloc(impl_->d_pf_q_ir_nrm2,  Hkv * FOLD_PF_QGROUPS * G * sizeof(float)) ||
-            !alloc(impl_->d_pf_sel_pages,  Hkv * FOLD_MAX_PF_K * sizeof(int32_t))) {
+            !alloc(impl_->d_pf_sel_pages,  Hkv * FOLD_MAX_PF_K * sizeof(int32_t)) ||
+            !alloc(impl_->d_s15_scores,    Hkv * FOLD_MAX_PF_K * sizeof(float))) {
             impl_->free_all();
             return false;
         }
@@ -2312,7 +2445,7 @@ void FoldKvCache::materialize_prefill(__half * d_K_lin, __half * d_V_lin,
             impl_->d_rope_freq, d_K_lin, d_V_lin, impl_->st,
             Hkv, d, cfg.rope_dims, s, lin_rs, lin_hs, impl_->v2bit ? 1 : 0,
             impl_->h32_k_start, impl_->use_h32 ? 1 : 0,
-            (const int32_t *) nullptr, 0
+            (const int32_t *) nullptr, 0, impl_->cold_k_gain
         );
     }
 
@@ -2397,7 +2530,7 @@ int FoldKvCache::materialize_sparse_prefill(const void * d_q, bool q_is_f16,
         impl_->d_rope_freq, d_K_lin, d_V_lin, impl_->st,
         Hkv, d, cfg.rope_dims, s, lin_rs, lin_hs, impl_->v2bit ? 1 : 0,
         impl_->h32_k_start, impl_->use_h32 ? 1 : 0,
-        impl_->d_pf_sel_pages, FOLD_MAX_PF_K
+        impl_->d_pf_sel_pages, FOLD_MAX_PF_K, impl_->cold_k_gain
     );
 
     // 5. Copy hot sinks [0..S-1] and hot tail [cold_end..pbase-1] -> [sparse_tail_base..n_sparse_prefix-1]
@@ -2553,7 +2686,7 @@ void FoldKvCache::gather_kv(const int32_t * d_positions, int n_pos,
         impl_->d_rope_freq, d_K_out, d_V_out, impl_->st,
         Hkv, d, cfg.rope_dims, s, cold_end, n_pos,
         ring_mask, hot_rs, hot_hs, impl_->v2bit ? 1 : 0,
-        impl_->h32_k_start, impl_->use_h32 ? 1 : 0
+        impl_->h32_k_start, impl_->use_h32 ? 1 : 0, impl_->cold_k_gain
     );
 }
 
@@ -2582,8 +2715,8 @@ bool FoldKvCache::indexed_mqa_decode(const float * d_q, const int32_t * d_positi
         static bool s_logged_mqa = false;
         if (!s_logged_mqa) {
             s_logged_mqa = true;
-            fprintf(stderr, "fold_kv: active decode (v4.4 fused indexed_mqa, n_kv=%d, cold_pages=%d, limit=%d, full_dim=%d, n_heads=%d, v=%db, h32=%d, ring=%d)\n",
-                    n_kv, impl_->packed_chunks, limit, full_dim, n_heads, impl_->v2bit ? 2 : 3, impl_->use_h32 ? 1 : 0, is_ring ? 1 : 0);
+            fprintf(stderr, "fold_kv: active decode (v4.4 fused indexed_mqa, n_kv=%d, cold_pages=%d, limit=%d, full_dim=%d, n_heads=%d, v=%db, h32=%d, k_gain=%.4f, ring=%d)\n",
+                    n_kv, impl_->packed_chunks, limit, full_dim, n_heads, impl_->v2bit ? 2 : 3, impl_->use_h32 ? 1 : 0, impl_->cold_k_gain, is_ring ? 1 : 0);
         }
     }
 
@@ -2594,7 +2727,7 @@ bool FoldKvCache::indexed_mqa_decode(const float * d_q, const int32_t * d_positi
         impl_->d_v_codes, impl_->d_v_low, impl_->d_v_alpha,
         d_partials, impl_->st,
         sub_d, full_dim, s, cold_end, limit, n_kv,
-        ring_mask, hot_rs, hot_hs, impl_->v2bit ? 1 : 0, impl_->use_h32 ? 1 : 0
+        ring_mask, hot_rs, hot_hs, impl_->v2bit ? 1 : 0, impl_->use_h32 ? 1 : 0, impl_->cold_k_gain
     );
     return true;
 }
@@ -2638,10 +2771,11 @@ bool FoldKvCache::decode_attn(
     static bool s_logged_active = false;
     if (!s_logged_active) {
         s_logged_active = true;
-        fprintf(stderr, "fold_kv: active decode (v4.4, n_kv=%d, cold_pages=%d, n_hot=%d, d=%d, G=%d, n_kv_heads=%d, rope_dims=%d, k_eff=[%d,%d], tau=%.2f, ring=%d, v=%db, h32=%d, spread=%d, ht=%d, res=%d, stride=%d)\n",
+        fprintf(stderr, "fold_kv: active decode (v4.4, n_kv=%d, cold_pages=%d, n_hot=%d, d=%d, G=%d, n_kv_heads=%d, rope_dims=%d, k_eff=[%d,%d], tau=%.2f, ring=%d, v=%db, h32=%d, spread=%d, ht=%d, res=%d, stride=%d, k_gain=%.4f, s15=%d/%.2f)\n",
                 n_kv, M, n_hot, d, G, Hkv, cfg.rope_dims, cfg.k_min, cfg.k_max, cfg.pr_tau,
                 is_ring ? 1 : 0, impl_->v2bit ? 2 : 3, impl_->use_h32 ? 1 : 0,
-                impl_->use_spread ? 1 : 0, impl_->ht_tail, res_splits > 0 ? 1 : 0, impl_->sel_stride);
+                impl_->use_spread ? 1 : 0, impl_->ht_tail, res_splits > 0 ? 1 : 0, impl_->sel_stride,
+                impl_->cold_k_gain, impl_->s15_k, impl_->s15_pair_blend);
     }
 
     // 1. Pack any newly aged-out cold pages (prompt pages already packed incrementally during prefill)
@@ -2655,7 +2789,10 @@ bool FoldKvCache::decode_attn(
         G, d, cfg.rope_dims, n_kv - 1, attn_scale
     );
 
-    // 3 & 4. Flat hardware sdot4 radar (+ log-normal spread bonus) + Z-scored PR top-k_eff (+ optional HT tail)
+    const int h32_flag = impl_->use_h32 ? 1 : 0;
+
+    // 3 & 4. Flat hardware sdot4 radar (+ log-normal spread bonus) + optional Stage-1.5 exact cold-K
+    //        + coherent-pair refinement + Z-scored PR top-k_eff (+ optional HT tail)
     //        (optionally amortized across G9_FOLD_STRIDE decode steps when M is unchanged)
     const bool reuse_sel = (impl_->sel_stride > 1) &&
                            (impl_->sel_valid_M == M) &&
@@ -2668,12 +2805,50 @@ bool FoldKvCache::decode_attn(
             impl_->st, G, d, M, attn_scale
         );
 
-        hipLaunchKernelGGL(
-            k_fold_v4_select_pages, dim3(Hkv), dim3(256), 0, stream,
-            impl_->d_page_scores, impl_->d_sel_pages, impl_->d_sel_delta, impl_->d_k_eff,
-            impl_->st.page_sc, M, cfg.k_min, cfg.k_max, cfg.pr_tau, cfg.pr_gamma,
-            impl_->ht_tail, (uint32_t) n_kv
-        );
+        const bool run_s15 = (impl_->s15_k > cfg.k_max) && (M > cfg.k_max);
+        if (run_s15) {
+            const int M_c = std::min(M, impl_->s15_k);
+            hipLaunchKernelGGL(
+                k_fold_v4_select_pages_prefill, dim3(Hkv), dim3(256), 0, stream,
+                impl_->d_page_scores, impl_->d_pf_sel_pages, impl_->st.page_sc, M, M_c
+            );
+            const float inv_attn = (attn_scale > 1e-7f) ? (1.0f / attn_scale) : 1.0f;
+            const dim3 gr_s15(M_c, Hkv);
+#define FOLD_V4_S15(GG)                                                                         \
+    hipLaunchKernelGGL(                                                                         \
+        k_fold_v4_refine_s15<GG>, gr_s15, dim3(256), 0, stream,                                 \
+        impl_->d_q_pre_ir, impl_->d_mu,                                                         \
+        impl_->d_k_codes, impl_->d_k_low, impl_->d_k_alpha,                                     \
+        impl_->d_pf_sel_pages, impl_->d_s15_scores,                                             \
+        impl_->st, d, impl_->h32_k_start, h32_flag, inv_attn, impl_->s15_pair_blend)
+            switch (G) {
+                case 1:  FOLD_V4_S15(1);  break;
+                case 2:  FOLD_V4_S15(2);  break;
+                case 3:  FOLD_V4_S15(3);  break;
+                case 4:  FOLD_V4_S15(4);  break;
+                case 5:  FOLD_V4_S15(5);  break;
+                case 6:  FOLD_V4_S15(6);  break;
+                case 7:  FOLD_V4_S15(7);  break;
+                case 8:  FOLD_V4_S15(8);  break;
+                case 12: FOLD_V4_S15(12); break;
+                case 16: FOLD_V4_S15(16); break;
+                default: return false;
+            }
+#undef FOLD_V4_S15
+            hipLaunchKernelGGL(
+                k_fold_v4_select_pages, dim3(Hkv), dim3(256), 0, stream,
+                impl_->d_s15_scores, impl_->d_sel_pages, impl_->d_sel_delta, impl_->d_k_eff,
+                (size_t) FOLD_MAX_PF_K, M_c, cfg.k_min, cfg.k_max, cfg.pr_tau, cfg.pr_gamma,
+                impl_->ht_tail, (uint32_t) n_kv, impl_->d_pf_sel_pages, FOLD_MAX_PF_K
+            );
+        } else {
+            hipLaunchKernelGGL(
+                k_fold_v4_select_pages, dim3(Hkv), dim3(256), 0, stream,
+                impl_->d_page_scores, impl_->d_sel_pages, impl_->d_sel_delta, impl_->d_k_eff,
+                impl_->st.page_sc, M, cfg.k_min, cfg.k_max, cfg.pr_tau, cfg.pr_gamma,
+                impl_->ht_tail, (uint32_t) n_kv, (const int32_t *) nullptr, 0
+            );
+        }
         impl_->sel_valid_M = M;
     }
     impl_->sel_stride_step++;
@@ -2682,8 +2857,7 @@ bool FoldKvCache::decode_attn(
     //    + 5b. Optional Zero-Drop Value Moment Residual over all M - k_eff pruned pages
     const dim3 gr(Hkv, max_dec_splits);
     const dim3 gr_res(Hkv, FOLD_RES_SPLITS);
-    const int  v2_flag  = impl_->v2bit ? 1 : 0;
-    const int  h32_flag = impl_->use_h32 ? 1 : 0;
+    const int  v2_flag = impl_->v2bit ? 1 : 0;
 #define FOLD_V4_DEC(GG) do {                                                                     \
     hipLaunchKernelGGL(                                                                          \
         k_fold_v4_decode_split<GG>, gr, dim3(256), 0, stream,                                    \
@@ -2692,7 +2866,7 @@ bool FoldKvCache::decode_attn(
         impl_->d_v_codes, impl_->d_v_low, impl_->d_v_alpha,                                      \
         impl_->d_sel_pages, impl_->d_sel_delta, impl_->d_k_eff, impl_->d_part_acc, impl_->d_part_ml, \
         impl_->st, Hkv, d, cfg.rope_dims, s, cold_end, n_hot, n_hot_splits, max_splits,          \
-        ring_mask, kv_rs, kv_hs, v2_flag, impl_->h32_k_start, h32_flag);                         \
+        ring_mask, kv_rs, kv_hs, v2_flag, impl_->h32_k_start, h32_flag, impl_->cold_k_gain);     \
     if (res_splits > 0) {                                                                        \
         hipLaunchKernelGGL(                                                                      \
             k_fold_v4_residual_split<GG>, gr_res, dim3(256), 0, stream,                          \
