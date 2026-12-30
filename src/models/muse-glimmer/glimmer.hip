@@ -909,6 +909,112 @@ __global__ void __launch_bounds__(256) k_gl_softmax_tile(const void * __restrict
     }
 }
 
+// k_gl_softmax_tile for scores with the rows side by side, S [key][row] (stride ld, even), in place: the PV GEMM's own
+// layout, so there is no transpose. A lane holds two rows (one token's: G is even), a wave 128 rows of a segment of the
+// keys, a block the 8 segments. Pass 1: maximum and sum of each segment, rescaled when the maximum grows; then the block's.
+// Pass 2: p = 2^(s log2 e + c), c = -(max log2 e + log2 sum), so the division is part of the exponent.
+static __device__ __forceinline__ float gl_exp2(float x) { return __builtin_amdgcn_exp2f(x); }   // v_exp_f32 alone; tiny results are 0
+template <bool SINGLE>
+__global__ void __launch_bounds__(512) k_gl_softmax_t(uint32_t * __restrict__ S, float2 * __restrict__ ml, float2 * __restrict__ tile_w,
+        int nk, int nrows, int ld, int k0, int p0, int r_lo, int G, int swa) {
+    constexpr int NW = 8, NB = 8;
+    constexpr float L2E = 1.44269504088896340736f;
+    __shared__ float2 red[NW][128];
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64;
+    const int rb = blockIdx.x * 128, r = min(rb + 2 * lane, nrows - 2);
+    const bool act = rb + 2 * lane < nrows;
+    const auto lo = [&](int row) { const int p = p0 + (r_lo + row) / G; return swa > 0 ? max(0, p - swa + 1 - k0) : 0; };
+    const auto hi = [&](int row) { return min(nk, p0 + (r_lo + row) / G - k0 + 1); };
+    const int a = lo(r), b = hi(r);                                        // this lane's keys
+    const int af = lo(min(rb + 127, nrows - 1)), bf = hi(rb);              // the keys every lane has (both grow with the row)
+    const int seg = (nk + NW * NB - 1) / (NW * NB) * NB, kb = wave * seg, ke = min(nk, kb + seg);
+    uint32_t * col = S + r / 2;
+    const int ldw = ld / 2;
+    const auto h2 = [](uint32_t v, float (&x)[2]) {
+        __half_raw u, w; u.x = (uint16_t) v; w.x = (uint16_t) (v >> 16);
+        x[0] = __half2float(__half(u)); x[1] = __half2float(__half(w));
+    };
+    float m[2] = {-INFINITY, -INFINITY}, sum[2] = {0.0f, 0.0f};
+    const auto pass1 = [&](int k, auto nb, bool all) {
+        constexpr int B = decltype(nb)::value;
+        uint32_t v[B];
+#pragma unroll
+        for (int j = 0; j < B; ++j) v[j] = col[(int64_t) (k + j) * ldw];
+        float x[B][2], mn[2] = {m[0], m[1]};
+#pragma unroll
+        for (int j = 0; j < B; ++j) {
+            h2(v[j], x[j]);
+            if (!all && !(k + j >= a && k + j < b)) x[j][0] = x[j][1] = -INFINITY;
+            mn[0] = fmaxf(mn[0], x[j][0]); mn[1] = fmaxf(mn[1], x[j][1]);
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const float mz = mn[h] == -INFINITY ? 0.0f : mn[h];   // no key yet: every term is 2^-inf = 0
+            float t = sum[h] * gl_exp2((m[h] - mz) * L2E);
+#pragma unroll
+            for (int j = 0; j < B; ++j) t += gl_exp2((x[j][h] - mz) * L2E);
+            sum[h] = t; m[h] = mn[h];
+        }
+    };
+    int k = kb;
+    for (; k + NB <= ke; k += NB) {
+        if (k >= af && k + NB <= bf) pass1(k, std::integral_constant<int, NB>(), true);
+        else pass1(k, std::integral_constant<int, NB>(), false);
+    }
+    for (; k < ke; ++k) pass1(k, std::integral_constant<int, 1>(), false);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) red[wave][2 * lane + h] = make_float2(m[h], sum[h]);
+    __syncthreads();
+    float c[2], st[2], mt[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        float2 e[NW];
+        float t = -INFINITY, u = 0.0f;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) { e[w] = red[w][2 * lane + h]; t = fmaxf(t, e[w].x); }
+        const float tz = t == -INFINITY ? 0.0f : t;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) u += e[w].y * gl_exp2((e[w].x - tz) * L2E);
+        mt[h] = t; st[h] = u;
+        c[h] = u > 0.0f ? -(tz * L2E + log2f(u)) : 0.0f;   // no key: the scores are -inf, so p = 0
+    }
+    if constexpr (!SINGLE) {
+        if (wave == 0 && act) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                if (st[h] <= 0.0f) { tile_w[r + h] = make_float2(1.0f, 0.0f); continue; }
+                const float2 prev = ml[r_lo + r + h];
+                const float mn = fmaxf(prev.x, mt[h]);
+                const float l_old = prev.x == -INFINITY ? 0.0f : prev.y * expf(prev.x - mn), l_tile = st[h] * expf(mt[h] - mn), l_new = l_old + l_tile;
+                ml[r_lo + r + h] = make_float2(mn, l_new);
+                tile_w[r + h] = make_float2(l_new > 0.0f ? l_old / l_new : 0.0f, l_new > 0.0f ? l_tile / l_new : 0.0f);
+            }
+        }
+    }
+    if (!act) return;
+    const auto pass2 = [&](int k, auto nb, bool all) {
+        constexpr int B = decltype(nb)::value;
+        uint32_t v[B];
+#pragma unroll
+        for (int j = 0; j < B; ++j) v[j] = col[(int64_t) (k + j) * ldw];
+#pragma unroll
+        for (int j = 0; j < B; ++j) {
+            float x[2];
+            h2(v[j], x);
+            const bool in = all || (k + j >= a && k + j < b);
+            const __half p0h = __float2half(in ? gl_exp2(x[0] * L2E + c[0]) : 0.0f), p1h = __float2half(in ? gl_exp2(x[1] * L2E + c[1]) : 0.0f);
+            v[j] = (uint32_t) *(const uint16_t *) &p0h | (uint32_t) *(const uint16_t *) &p1h << 16;
+        }
+#pragma unroll
+        for (int j = 0; j < B; ++j) col[(int64_t) (k + j) * ldw] = v[j];
+    };
+    for (k = kb; k + NB <= ke; k += NB) {
+        if (k >= af && k + NB <= bf) pass2(k, std::integral_constant<int, NB>(), true);
+        else pass2(k, std::integral_constant<int, NB>(), false);
+    }
+    for (; k < ke; ++k) pass2(k, std::integral_constant<int, 1>(), false);
+}
+
 template <bool F16O>
 __global__ void __launch_bounds__(HD) k_gl_acc_tile(const void * __restrict__ Ov, const float2 * __restrict__ tile_w,
         float * __restrict__ ao_acc, int r_lo) {
@@ -1720,6 +1826,23 @@ void Glimmer::attn_pf_h(int il, int nt, int p0, const void * q_scaled, const voi
             const rocblas_int ldk = k_q8_ ? HD : (rocblas_int) kvrow_, ldv = v_q8_ ? HD : (rocblas_int) kvrow_;
             if (k_q8_) k_gl_deq_kv<<<nk, HD, 0, st_>>>(kc_[il].as<uint8_t>(), k_rb_, g, kr, kv_deq_k_.as<__half>());
             if (v_q8_) k_gl_deq_kv<<<nk, HD, 0, st_>>>(vc_[il].as<uint8_t>(), v_rb_, g, kr, kv_deq_v_.as<__half>());
+            // a power-of-two stride puts a column on one memory channel: 7 x slower at 32768 rows
+            static const bool pad = env_int("G9_GL_TRPAD", 1) != 0;
+            const int ldp = !pad ? nrows : (nrows + 64) % 2048 ? nrows + 64 : nrows + 128;
+            static const bool pv_nt_on = env_int("G9_GEMM_BTRANS", 1) != 0;
+            static const int smt = env_int("G9_GL_PF_SMT", 1);   // 2: tiles of every size (for the accuracy test's 512-token chunks)
+            if (f16 && pv_nt_on && smt > 0 && (smt > 1 || (nrows >= 256 && nk >= 512)) && G % 2 == 0 && nrows % 2 == 0) {   // S[key][r] = Q_scaled(r, :) . K(key, :), turned into P in place
+                GL_RB(rocblas_gemm_ex(h, rocblas_operation_transpose, rocblas_operation_none, nrows, nk, HD, pa,
+                    qg + (int64_t) r_lo * HD, rocblas_datatype_f16_r, HD, kp, rocblas_datatype_f16_r, ldk,
+                    pb, as_.p, dt_o, ldp, as_.p, dt_o, ldp, dt_c, rocblas_gemm_algo_standard, 0, 0));
+                if (single) k_gl_softmax_t<true><<<(nrows + 127) / 128, 512, 0, st_>>>(as_.as<uint32_t>(), nullptr, nullptr, nk, nrows, ldp, k0, p0, r_lo, G, swa);
+                else k_gl_softmax_t<false><<<(nrows + 127) / 128, 512, 0, st_>>>(as_.as<uint32_t>(), ml_.as<float2>(), tile_w_.as<float2>(), nk, nrows, ldp, k0, p0, r_lo, G, swa);
+                GL_RB(rocblas_gemm_ex(h, rocblas_operation_none, rocblas_operation_transpose, HD, nrows, nk, pa,
+                    vp, rocblas_datatype_f16_r, ldv, as_.p, rocblas_datatype_f16_r, ldp,
+                    pb, ao2_.p, dt_o, HD, ao2_.p, dt_o, HD, dt_c, rocblas_gemm_algo_standard, 0, 0));
+                if (!single) k_gl_acc_tile<true><<<nrows, HD, 0, st_>>>(ao2_.p, tile_w_.as<float2>(), ao_acc_.as<float>(), r_lo);
+                continue;
+            }
             // S[r][key] = K(key, :) . Q_scaled(r, :)
             GL_RB(rocblas_gemm_ex(h, rocblas_operation_transpose, rocblas_operation_none, nk, nrows, HD, pa,
                 kp, rocblas_datatype_f16_r, ldk, qg + (int64_t) r_lo * HD, rocblas_datatype_f16_r, HD,
@@ -1733,11 +1856,7 @@ void Glimmer::attn_pf_h(int il, int nt, int p0, const void * q_scaled, const voi
             }
             // O_tile[r][d] = sum_key V(key, d) P(r, key). On gfx900, rocBLAS PV NN hits a 3.1 TF fallback at nk >= 512;
             // transposing P into dead S buffer (as_) and running PV NT hits ~15 TF (4.7x faster, zero extra VRAM).
-            static const bool pv_nt_on = env_int("G9_GEMM_BTRANS", 1) != 0;
             if (f16 && pv_nt_on && nrows >= 256 && nk >= 512) {
-                // a power-of-two stride puts a column on one memory channel: 7 x slower at 32768 rows
-                static const bool pad = env_int("G9_GL_TRPAD", 1) != 0;
-                const int ldp = !pad ? nrows : (nrows + 64) % 2048 ? nrows + 64 : nrows + 128;
                 h_trans(ap_.p, as_.p, nrows, nk, st_, ldp);
                 GL_RB(rocblas_gemm_ex(h, rocblas_operation_none, rocblas_operation_transpose, HD, nrows, nk, pa,
                     vp, rocblas_datatype_f16_r, ldv, as_.p, rocblas_datatype_f16_r, ldp,
