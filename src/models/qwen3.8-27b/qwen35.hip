@@ -4195,6 +4195,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     const bool use_fold = kv_fold_ && !gpos_dev_ && il < (int) fold_kv_.size() && fold_kv_[il];
     const int fold_dev = split_ ? owner(il) : 0;
     const bool fold_prefill = use_fold && nt > 1;
+    if (use_fold) FoldKvCache::wait_prefill_ingest(st_);
     uint8_t * kc = fold_prefill ? ((uint8_t *) fold_pf_k_[fold_dev].p + (size_t) pbase * c.n_head_kv * kv_rb_)
                  : use_fold     ? ((uint8_t *) kv_k_[il].p + (size_t) fold_hot_slot(pbase, FOLD_HOT_SINK_CAP) * c.n_head_kv * kv_rb_)
                                 : ((uint8_t *) kv_k_[il].p + (gpos_dev_ ? 0 : (size_t) pbase * c.n_head_kv * kv_rb_));

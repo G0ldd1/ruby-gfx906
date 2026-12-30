@@ -952,6 +952,7 @@ private:
             project(x, {{w.attn_q, q}, {w.attn_k, tmp}, {w.attn_v, tmp + d}, {w.indexer_attn_k, tmp + 2*d}});
         const FoldKvLayout fold_lay{size_t(d), size_t(128)};
         if (use_fold) {
+            FoldKvCache::wait_prefill_ingest(s());
             const int slot = fold_hot_slot(pos, FOLD_HOT_SINK_CAP);
             put_half<<<grid(d), block, 0, s()>>>(tmp, cache.k + size_t(slot) * d, d);
             put_half<<<grid(d), block, 0, s()>>>(tmp + d, cache.v + size_t(slot) * d, d);
@@ -1117,6 +1118,7 @@ private:
         const FoldKvLayout fold_lay{size_t(d), size_t(128)};
         __half * k_lin = use_fold ? fold_k_buf.as<__half>() : cache.k;
         __half * v_lin = use_fold ? fold_v_buf.as<__half>() : cache.v;
+        if (use_fold) FoldKvCache::wait_prefill_ingest(s());
         if (use_fold && pos > 0) {
             fold_kv[layer_idx]->materialize_prefill(k_lin, v_lin, cache.k, cache.v, pos, s(), fold_lay, fold_lay);
         }
@@ -1126,6 +1128,9 @@ private:
         put_half<<<grid(nt*d), block, 0, s()>>>(b.work[3], k_lin + size_t(pos)*d, nt*d);
         put_half<<<grid(nt*d), block, 0, s()>>>(b.work[4], v_lin + size_t(pos)*d, nt*d);
         put_half<<<grid(nt*index), block, 0, s()>>>(b.work[5], cache.idx + size_t(pos)*index, nt*index);
+        if (use_fold) {
+            fold_kv[layer_idx]->ingest_prefill(k_lin, v_lin, cache.k, cache.v, pos, nt, s(), fold_lay, fold_lay);
+        }
         const int dense = std::clamp(cfg.index_top - pos, 0, nt);
         if (dense) b.gemm.attn(b.work[2], k_lin, v_lin, nullptr, b.work[6], dense, pos,
                                cfg.heads, 1, d, 1.0f / std::sqrt(float(d)));
@@ -1142,9 +1147,6 @@ private:
                 k_lin, v_lin, b.positions, b.partials, d, cfg.index_top, nullptr, base);
             merge_attention<<<dim3(cfg.heads, sparse), block, 0, s()>>>(b.partials, b.work[6] + dense*d*cfg.heads,
                 d, cfg.index_top, tiles, nullptr, base);
-        }
-        if (use_fold) {
-            fold_kv[layer_idx]->ingest_prefill(k_lin, v_lin, cache.k, cache.v, pos, nt, s(), fold_lay, fold_lay);
         }
         batch_mv(w.attn_output, b.work[6], x, nt);
     }

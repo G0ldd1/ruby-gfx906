@@ -1881,6 +1881,8 @@ struct FoldKvCache::Impl {
     bool   use_residual    = false;
     bool   use_sparse_pf   = true;
     int    pf_k            = 48;
+    bool   use_async_ingest = true;
+    int    device_id       = 0;
     float  res_var_scale   = 0.0f;
     bool   mu_ready        = false;
     bool   ready           = false;
@@ -1948,6 +1950,7 @@ struct FoldKvCache::Impl {
         use_residual = false;
         use_sparse_pf = true;
         pf_k = 48;
+        use_async_ingest = true;
         res_var_scale = 0.0f;
         mu_ready = false;
         ready = false;
@@ -1956,13 +1959,69 @@ struct FoldKvCache::Impl {
     ~Impl() { free_all(); }
 };
 
+struct FoldKvIngestPipe {
+    hipStream_t stream   = nullptr;
+    hipEvent_t  ev_ready = nullptr;
+    hipEvent_t  ev_done  = nullptr;
+    bool        inited   = false;
+    bool        pending  = false;
+
+    bool ensure(int dev) {
+        if (inited) return stream != nullptr;
+        inited = true;
+        int prev_dev = -1;
+        (void) hipGetDevice(&prev_dev);
+        if (prev_dev != dev) (void) hipSetDevice(dev);
+        const hipError_t e1 = hipStreamCreateWithFlags(&stream, hipStreamNonBlocking);
+        const hipError_t e2 = hipEventCreateWithFlags(&ev_ready, hipEventDisableTiming);
+        const hipError_t e3 = hipEventCreateWithFlags(&ev_done,  hipEventDisableTiming);
+        if (e1 != hipSuccess || e2 != hipSuccess || e3 != hipSuccess) {
+            if (stream)   { (void) hipStreamDestroy(stream);  stream   = nullptr; }
+            if (ev_ready) { (void) hipEventDestroy(ev_ready); ev_ready = nullptr; }
+            if (ev_done)  { (void) hipEventDestroy(ev_done);  ev_done  = nullptr; }
+        }
+        if (prev_dev >= 0 && prev_dev != dev) (void) hipSetDevice(prev_dev);
+        return stream != nullptr;
+    }
+
+    void wait_on(hipStream_t caller_stream) {
+        if (!pending || !ev_done) return;
+        (void) hipStreamWaitEvent(caller_stream, ev_done, 0);
+        pending = false;
+    }
+
+    void sync_host() {
+        if (!pending || !stream) return;
+        (void) hipStreamSynchronize(stream);
+        pending = false;
+    }
+};
+
+static constexpr int FOLD_MAX_DEVS = 16;
+static FoldKvIngestPipe g_fold_ingest_pipes[FOLD_MAX_DEVS];
+
+static inline int fold_current_dev() {
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= FOLD_MAX_DEVS) return 0;
+    return dev;
+}
+
 static inline void resolve_layout(FoldKvLayout l, int Hkv, int d, size_t & rs, size_t & hs) {
     rs = l.row_stride  ? l.row_stride  : (size_t) Hkv * d;
     hs = l.head_stride ? l.head_stride : (size_t) d;
 }
 
 FoldKvCache::FoldKvCache() : impl_(new Impl()) {}
-FoldKvCache::~FoldKvCache() { delete impl_; }
+FoldKvCache::~FoldKvCache() {
+    if (impl_) {
+        g_fold_ingest_pipes[impl_->device_id].sync_host();
+        delete impl_;
+    }
+}
+
+void FoldKvCache::wait_prefill_ingest(hipStream_t stream) {
+    g_fold_ingest_pipes[fold_current_dev()].wait_on(stream);
+}
 
 size_t FoldKvCache::bytes() const { return impl_->alloc_bytes; }
 int    FoldKvCache::packed_chunks() const { return impl_->packed_chunks; }
@@ -2033,6 +2092,11 @@ bool FoldKvCache::init(int n_head, int n_head_kv, int head_dim, int max_ctx,
     if (const char * e = std::getenv("G9_FOLD_PF_K")) {
         impl_->pf_k = std::max(8, std::min(FOLD_MAX_PF_K, std::atoi(e)));
     }
+    impl_->use_async_ingest = true;
+    if (const char * e = std::getenv("G9_FOLD_ASYNC_INGEST")) {
+        impl_->use_async_ingest = (std::atoi(e) != 0);
+    }
+    impl_->device_id = fold_current_dev();
     impl_->sel_stride_step = 0;
     impl_->sel_valid_M     = -1;
     cfg.rope_dims     = std::max(0, std::min(head_dim, rope_dims & ~1));
@@ -2145,6 +2209,7 @@ bool FoldKvCache::init(int n_head, int n_head_kv, int head_dim, int max_ctx,
 
 void FoldKvCache::reset() {
     if (!impl_->ready) return;
+    g_fold_ingest_pipes[impl_->device_id].sync_host();
     impl_->packed_chunks   = 0;
     impl_->sel_stride_step = 0;
     impl_->sel_valid_M     = -1;
@@ -2154,6 +2219,7 @@ void FoldKvCache::reset() {
 void FoldKvCache::ingest(const __half * d_K, const __half * d_V, int n_kv, hipStream_t stream,
                          bool is_ring, FoldKvLayout layout) {
     if (!impl_->ready) return;
+    g_fold_ingest_pipes[impl_->device_id].wait_on(stream);
     const FoldKvConfig & cfg = impl_->cfg;
     const int d   = impl_->head_dim;
     const int Hkv = impl_->n_head_kv;
@@ -2201,6 +2267,7 @@ void FoldKvCache::materialize_prefill(__half * d_K_lin, __half * d_V_lin,
                                       int pbase, hipStream_t stream,
                                       FoldKvLayout lin_layout, FoldKvLayout hot_layout) {
     if (!impl_->ready || pbase <= 0) return;
+    g_fold_ingest_pipes[impl_->device_id].wait_on(stream);
     const FoldKvConfig & cfg = impl_->cfg;
     const int d   = impl_->head_dim;
     const int Hkv = impl_->n_head_kv;
@@ -2240,6 +2307,7 @@ int FoldKvCache::materialize_sparse_prefill(const void * d_q, bool q_is_f16,
                                             int pbase, int nt, float attn_scale, hipStream_t stream,
                                             FoldKvLayout lin_layout, FoldKvLayout hot_layout) {
     if (!impl_->ready || pbase <= 0) return pbase;
+    g_fold_ingest_pipes[impl_->device_id].wait_on(stream);
     const FoldKvConfig & cfg = impl_->cfg;
     const int d   = impl_->head_dim;
     const int G   = cfg.n_query_heads;
@@ -2338,38 +2406,61 @@ void FoldKvCache::ingest_prefill(const __half * d_K_lin, const __half * d_V_lin,
     resolve_layout(lin_layout, Hkv, d, lin_rs, lin_hs);
     resolve_layout(hot_layout, Hkv, d, hot_rs, hot_hs);
 
+    FoldKvIngestPipe & pipe = g_fold_ingest_pipes[impl_->device_id];
+    const bool do_async = impl_->use_async_ingest && pipe.ensure(impl_->device_id);
+    hipStream_t work_stream = stream;
+    if (do_async) {
+        (void) hipEventRecord(pipe.ev_ready, stream);
+        (void) hipStreamWaitEvent(pipe.stream, pipe.ev_ready, 0);
+        work_stream = pipe.stream;
+    }
+
     // 1. Pack any newly aged-out cold pages from linear prefill scratch into KIVI-3
-    if (sparse_prefix >= 0 && sparse_prefix < pbase) {
-        const int s             = std::min(cfg.S, n_kv);
-        const int M_new         = std::max(0, ((n_kv - s + cfg.C - 1) / cfg.C) - cfg.W);
-        const int target_chunks = std::min(M_new, cfg.max_chunks);
-        if (target_chunks > impl_->packed_chunks) {
-            const int start_ci         = impl_->packed_chunks;
-            const int num_new          = target_chunks - start_ci;
+    const int s             = std::min(cfg.S, n_kv);
+    const int M_new         = std::max(0, ((n_kv - s + cfg.C - 1) / cfg.C) - cfg.W);
+    const int target_chunks = std::min(M_new, cfg.max_chunks);
+    if (target_chunks < impl_->packed_chunks) {
+        impl_->packed_chunks   = 0;
+        impl_->sel_stride_step = 0;
+        impl_->sel_valid_M     = -1;
+        impl_->mu_ready        = false;
+    }
+    if (impl_->packed_chunks < target_chunks) {
+        const int start_ci = impl_->packed_chunks;
+        const int num_new  = target_chunks - start_ci;
+        int src_pos_bias   = 0;
+        if (sparse_prefix >= 0 && sparse_prefix < pbase) {
             const int cold_end_old     = s + start_ci * cfg.C;
             const int tail_n_old       = std::max(0, pbase - cold_end_old);
             const int sparse_tail_base = sparse_prefix - tail_n_old;
-            const int src_pos_bias     = sparse_tail_base - cold_end_old;
-            hipLaunchKernelGGL(
-                k_fold_v4_pack_batch, dim3(num_new, Hkv), dim3(256), 0, stream,
-                d_K_lin, d_V_lin, impl_->d_rope_freq, impl_->d_ir_mask, impl_->d_mu,
-                impl_->d_k_codes, impl_->d_k_low, impl_->d_k_alpha,
-                impl_->d_v_codes, impl_->d_v_low, impl_->d_v_alpha, impl_->d_v_page_mean,
-                impl_->d_c_cent_i8, impl_->d_c_scale, impl_->d_c_spread, impl_->st,
-                Hkv, d, cfg.rope_dims, s, start_ci, 0,
-                lin_rs, lin_hs, impl_->skip_radar ? 1 : 0, impl_->v2bit ? 1 : 0,
-                impl_->h32_k_start, impl_->use_h32 ? 1 : 0, impl_->inv_n_ir, src_pos_bias
-            );
-            impl_->packed_chunks = target_chunks;
+            src_pos_bias               = sparse_tail_base - cold_end_old;
         }
-    } else {
-        ingest(d_K_lin, d_V_lin, n_kv, stream, /*is_ring=*/false, lin_layout);
+        if (!impl_->skip_radar && !impl_->mu_ready) {
+            const int n_calib = std::min(target_chunks, 64);
+            hipLaunchKernelGGL(
+                k_fold_v4_init_mu, dim3(Hkv), dim3(256), 0, work_stream,
+                d_K_lin, impl_->d_rope_freq, impl_->d_ir_mask, impl_->d_mu,
+                Hkv, d, cfg.rope_dims, s, n_calib, 0, lin_rs, lin_hs
+            );
+            impl_->mu_ready = true;
+        }
+        hipLaunchKernelGGL(
+            k_fold_v4_pack_batch, dim3(num_new, Hkv), dim3(256), 0, work_stream,
+            d_K_lin, d_V_lin, impl_->d_rope_freq, impl_->d_ir_mask, impl_->d_mu,
+            impl_->d_k_codes, impl_->d_k_low, impl_->d_k_alpha,
+            impl_->d_v_codes, impl_->d_v_low, impl_->d_v_alpha, impl_->d_v_page_mean,
+            impl_->d_c_cent_i8, impl_->d_c_scale, impl_->d_c_spread, impl_->st,
+            Hkv, d, cfg.rope_dims, s, start_ci, 0,
+            lin_rs, lin_hs, impl_->skip_radar ? 1 : 0, impl_->v2bit ? 1 : 0,
+            impl_->h32_k_start, impl_->use_h32 ? 1 : 0, impl_->inv_n_ir, src_pos_bias
+        );
+        impl_->packed_chunks = target_chunks;
     }
 
     // 2. Copy newly written tokens into compact FP16 hot ring buffer
     if (n_kv <= FOLD_HOT_RING_CAP) {
         hipLaunchKernelGGL(
-            k_fold_v4_copy_lin_to_hot, dim3(nt, Hkv), dim3(256), 0, stream,
+            k_fold_v4_copy_lin_to_hot, dim3(nt, Hkv), dim3(256), 0, work_stream,
             d_K_lin, d_V_lin, d_K_hot, d_V_hot,
             Hkv, d, cfg.S, pbase, nt, lin_rs, lin_hs, hot_rs, hot_hs
         );
@@ -2378,7 +2469,7 @@ void FoldKvCache::ingest_prefill(const __half * d_K_lin, const __half * d_V_lin,
             const int n_sink = std::min(cfg.S, n_kv) - pbase;
             if (n_sink > 0) {
                 hipLaunchKernelGGL(
-                    k_fold_v4_copy_lin_to_hot, dim3(n_sink, Hkv), dim3(256), 0, stream,
+                    k_fold_v4_copy_lin_to_hot, dim3(n_sink, Hkv), dim3(256), 0, work_stream,
                     d_K_lin, d_V_lin, d_K_hot, d_V_hot,
                     Hkv, d, cfg.S, pbase, n_sink, lin_rs, lin_hs, hot_rs, hot_hs
                 );
@@ -2389,11 +2480,16 @@ void FoldKvCache::ingest_prefill(const __half * d_K_lin, const __half * d_V_lin,
         const int tail_cnt  = n_kv - tail_from;
         if (tail_cnt > 0) {
             hipLaunchKernelGGL(
-                k_fold_v4_copy_lin_to_hot, dim3(tail_cnt, Hkv), dim3(256), 0, stream,
+                k_fold_v4_copy_lin_to_hot, dim3(tail_cnt, Hkv), dim3(256), 0, work_stream,
                 d_K_lin, d_V_lin, d_K_hot, d_V_hot,
                 Hkv, d, cfg.S, tail_from, tail_cnt, lin_rs, lin_hs, hot_rs, hot_hs
             );
         }
+    }
+
+    if (do_async) {
+        (void) hipEventRecord(pipe.ev_done, pipe.stream);
+        pipe.pending = true;
     }
 }
 
@@ -2403,6 +2499,7 @@ void FoldKvCache::gather_kv(const int32_t * d_positions, int n_pos,
                             int n_kv, hipStream_t stream,
                             bool is_ring, FoldKvLayout hot_layout) {
     if (!impl_->ready || n_pos <= 0) return;
+    g_fold_ingest_pipes[impl_->device_id].wait_on(stream);
     const FoldKvConfig & cfg = impl_->cfg;
     const int d         = impl_->head_dim;
     const int Hkv       = impl_->n_head_kv;
@@ -2439,6 +2536,7 @@ bool FoldKvCache::indexed_mqa_decode(const float * d_q, const int32_t * d_positi
                                      int limit, int n_kv, hipStream_t stream,
                                      bool is_ring, FoldKvLayout hot_layout) {
     if (!impl_->ready || n_heads <= 0 || limit <= 0 || n_kv <= 0) return false;
+    g_fold_ingest_pipes[impl_->device_id].wait_on(stream);
     const FoldKvConfig & cfg = impl_->cfg;
     const int sub_d = impl_->head_dim;
     const int Hkv   = impl_->n_head_kv;
@@ -2488,6 +2586,7 @@ bool FoldKvCache::decode_attn(
     const float  * d_sink
 ) {
     if (!impl_->ready || impl_->skip_radar) return false;
+    g_fold_ingest_pipes[impl_->device_id].wait_on(stream);
     const FoldKvConfig & cfg = impl_->cfg;
     const int d   = impl_->head_dim;
     const int G   = cfg.n_query_heads;

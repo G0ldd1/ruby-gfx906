@@ -225,11 +225,17 @@ public:
     // into KIVI-3 and update the compact FP16 hot ring buffer d_K_hot/d_V_hot.
     // When sparse_prefix >= 0 and sparse_prefix < pbase (from materialize_sparse_prefill),
     // reads newly aged-out cold pages from the compacted tail slice in d_K_lin/d_V_lin.
+    // Runs asynchronously on a per-device side HIP stream when G9_FOLD_ASYNC_INGEST != 0;
+    // callers must invoke wait_prefill_ingest(stream) before overwriting shared prefill scratch.
     void ingest_prefill(const __half * d_K_lin, const __half * d_V_lin,
                         __half * d_K_hot, __half * d_V_hot,
                         int pbase, int nt, hipStream_t stream,
                         FoldKvLayout lin_layout = {}, FoldKvLayout hot_layout = {},
                         int sparse_prefix = -1);
+
+    // GPU-side stream wait ensuring any pending async ingest_prefill on the current device
+    // has finished reading shared prefill scratch and writing per-layer hot/cold KV buffers.
+    static void wait_prefill_ingest(hipStream_t stream);
 
     // Gather n_pos arbitrary token positions (from d_positions, or 0..n_pos-1 if null) into
     // contiguous token-major FP16 buffers d_K_out/d_V_out [n_pos, Hkv, d] from KIVI-3 + hot ring.
