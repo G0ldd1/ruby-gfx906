@@ -122,17 +122,20 @@ template <bool BF> __global__ void __launch_bounds__(256) k_ts_sum_h(float * __r
     __syncthreads();
     __threadfence_system();
     for (int i = gt; i < n8; i += gn) {
-        const uint4 um = ((const uint4 *) mine)[i], uo = ((const uint4 *) other)[i];
-        const uint16_t * hm = (const uint16_t *) &um, * ho = (const uint16_t *) &uo;
+        const float4 a = ((const float4 *) x)[2 * i], b = ((const float4 *) x)[2 * i + 1];
+        const uint4 uo = ((const uint4 *) other)[i];
+        const uint16_t * ho = (const uint16_t *) &uo;
         float4 o0, o1;
-        o0.x = E::unc(hm[0]) + E::unc(ho[0]); o0.y = E::unc(hm[1]) + E::unc(ho[1]);
-        o0.z = E::unc(hm[2]) + E::unc(ho[2]); o0.w = E::unc(hm[3]) + E::unc(ho[3]);
-        o1.x = E::unc(hm[4]) + E::unc(ho[4]); o1.y = E::unc(hm[5]) + E::unc(ho[5]);
-        o1.z = E::unc(hm[6]) + E::unc(ho[6]); o1.w = E::unc(hm[7]) + E::unc(ho[7]);
+        // own half re-rounded from local x (the same bytes written to mine): no read-back of mine, which is the peer's
+        // VRAM under G9_RS_P2P and whose read-back after a remote write is not guaranteed coherent there
+        o0.x = E::unc(E::cvt(a.x)) + E::unc(ho[0]); o0.y = E::unc(E::cvt(a.y)) + E::unc(ho[1]);
+        o0.z = E::unc(E::cvt(a.z)) + E::unc(ho[2]); o0.w = E::unc(E::cvt(a.w)) + E::unc(ho[3]);
+        o1.x = E::unc(E::cvt(b.x)) + E::unc(ho[4]); o1.y = E::unc(E::cvt(b.y)) + E::unc(ho[5]);
+        o1.z = E::unc(E::cvt(b.z)) + E::unc(ho[6]); o1.w = E::unc(E::cvt(b.w)) + E::unc(ho[7]);
         ((float4 *) x)[2 * i] = o0;
         ((float4 *) x)[2 * i + 1] = o1;
     }
-    if (gt < n - 8 * n8) x[8 * n8 + gt] = E::unc(mine[8 * n8 + gt]) + E::unc(other[8 * n8 + gt]);
+    if (gt < n - 8 * n8) x[8 * n8 + gt] = E::unc(E::cvt(x[8 * n8 + gt])) + E::unc(other[8 * n8 + gt]);
 }
 
 // the int8 exchange (G9_TS_EXCH=i8): what crosses the link is a byte a value plus an fp32 scale a group of 32 elements
