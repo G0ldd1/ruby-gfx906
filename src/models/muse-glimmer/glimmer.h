@@ -251,6 +251,8 @@ private:
     void mv(const DevMat & W, const float * x, const void * xq, float * out, int nt);   // xq: x's q8_1 (null: quantise x)
     // k_gl_w4 (gl_w4.h: gl_w4_mv, one launch for up to 4 Q4_K matrices on the same q8_1 rows) for this Q4_K product of nt columns
     bool use_w4(const DevMat & W, int nt) const { return w4min_ > 0 && nt >= w4min_ && gl_w4_ok(W); }
+    GlRecOut recs(int64_t K, int nt);
+    bool recs_of(const void * xq, int64_t K, int nt);
     void tap(int il, int nt);
     void swa_ring(int p0, int nt);            // before a pass: ring_ for its rows and sbase_ for what remains valid
     int swa_ring_of(int p0, int nt, int & sbase) const;   // the same for a sequence whose oldest held position is sbase: its wrap
@@ -343,6 +345,8 @@ private:
     int lm_hop_ = -1;                         // its copies between the cards go through host memory: -1 not decided yet
     void * lmh_in_ = nullptr, * lmh_out_ = nullptr;   // pinned: the input rows, rank 1's output
     size_t lmh_in_n_ = 0, lmh_out_n_ = 0;
+    int64_t rec_K_ = 0;                       // w4y_ holds the records of q8_ (rec_nt_ columns of rec_K_ values); 0: no
+    int rec_nt_ = 0;
     DevBuf w4y_, lmw4y_;                      // k_gl_w4 activations: the passes', lm_head_raw's (its own stream)
     int w4min_ = 1, vgemm_ = 0;               // G9_GL_W4, G9_GL_VERIFY_GEMM
     DevBuf amax_, amax_val_, tkv_, tki_;      // argmax / top-k scratch

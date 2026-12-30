@@ -44,9 +44,16 @@ bool gl_w4_ok(const DevMat & W);
 bool gl_w4_use_dot4();
 // scratch for the packed activations of nt columns at row length K (gl_w4_mv grows a smaller one, which syncs the device)
 size_t gl_w4_rec_bytes(int64_t K, int nt);
+// columns of the launch that takes nt (<= GLW4_NT) of them. Block b of column t is record b * gl_w4_cols(nt) + t of the scratch:
+// with dot4, GLW4_REC dwords: the 32 int8s, d as a float, -(d * sum q)
+int gl_w4_cols(int nt);
+constexpr int GLW4_REC = 10;
+// where a kernel that makes the q8_1 blocks leaves the records too (null: nowhere), and the columns of the launch
+struct GlRecOut { uint32_t * yl = nullptr; int ntl = 1; };
 // out[j][t * os[j] + row] = W[j] row . column t, for nw (1 .. GLW4_JOBS) matrices of one K on the same q8_1 columns xq
 // (K / 32 blocks a column, columns contiguous), nt >= 1 columns. yl: this stream's activation scratch.
-void gl_w4_mv(const DevMat * const * W, int nw, const void * xq, float * const * out, const int64_t * os, int nt, hipStream_t st, DevBuf & yl);
+void gl_w4_mv(const DevMat * const * W, int nw, const void * xq, float * const * out, const int64_t * os, int nt, hipStream_t st, DevBuf & yl,
+              bool packed = false);   // packed: yl holds xq's records already (nt <= GLW4_NT, dot4)
 
 namespace glw4 {
 
