@@ -48,7 +48,7 @@ def one(info, path):
         return [("SKIP" if r.returncode == 0 else "FAIL", name, "g9-info has no fit figures for %s: %s" % (m.arch, said))]
     for kv, mtp, *want in rows:
         p = fit.plan(m, c, kv.strip(), 1, mtp.strip() == "on", head)
-        got = ["%.2f" % (p.weights / 1e9), "%.2f" % (p.buffers() / 1e9), "%.1f" % p.kib(), str(min(p.max_ctx(int(FREE * 1e9)), c.n_ctx_train if c.family in ("glimmer", "cascade", "chonk") else 1 << 30))]
+        got = ["%.2f" % (p.weights / 1e9), "%.2f" % (p.buffers() / 1e9), "%.1f" % p.kib(), str(min(p.max_ctx(int(FREE * 1e9)), c.n_ctx_train if c.family in ("glimmer", "cascade", "chonk", "gemma4") else 1 << 30))]
         out.append(("PASS" if got == want else "FAIL", "%s %s mtp %s" % (name, kv.strip(), mtp.strip()), "ours %s, engine %s" % (got, want)))
     return out
 

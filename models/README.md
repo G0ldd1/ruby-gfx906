@@ -6,6 +6,7 @@
 
 - **[NemoChonk Nano 95B-A7B](nemochonk/README.md)** runs one chat on one 32 GB card, with its MTP head. Thanks to @akashskypatel for the engine in [#112](https://github.com/G0ldd1/ruby-gfx906/pull/112).
 - **[Nemotron-Labs-Cascade-3 30B-A3B](nemotron-cascade3/README.md)** runs one chat on one 32 GB card. Thanks to @akashskypatel for the engine in [#111](https://github.com/G0ldd1/ruby-gfx906/pull/111).
+- **[Gemma 4 26B-A4B](gemma4/README.md)** runs one text chat on one 32 GB card, with its MTP head.
 
 ## Experimental ports
 

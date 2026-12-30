@@ -1,7 +1,7 @@
 """The engine's VRAM fit check in Python, from a GGUF's header alone: no GPU, no engine binary, no estimate from file size.
 
 A line-by-line port of src/core/fit.cpp (fit_qwen_est, fit_ink, fit_flint, fit_glimmer_est, the layer split of fit_qwen_ctx),
-Cascade::fit and NemoChonk::fit (src/models),
+Cascade::fit, NemoChonk::fit and Gemma4::fit (src/models),
 with the layouts of src/core/repack.cpp and pick_layout (src/kernels/mv.hip), at the engine's default settings. When one of
 those changes, this must change with it: tests/kit_parity.py compares the two on real files.
 """
@@ -21,7 +21,7 @@ ROW = {"Q4_K", "Q5_K", "IQ4_XS", "Q6_K", "IQ4_NL", "Q3_K", "IQ3_S", "Q1_0", "Q2_
 PREFILL = {"F32", "F16", "BF16", "Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "IQ4_NL", "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K",
            "Q6_K", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M"}
 FAMILY = {"qwen35": "qwen", "qwen35moe": "qwen", "qwen4exp": "qwen", "inkling2": "inkling", "inkling2_loop": "inkling",
-          "flint": "flint", "muse-glimmer": "glimmer", "nemotron_h_moe": "cascade", "nemochonk": "chonk"}
+          "flint": "flint", "muse-glimmer": "glimmer", "nemotron_h_moe": "cascade", "nemochonk": "chonk", "gemma4": "gemma4"}
 PLE = "per_layer_token_embd.weight"
 
 
@@ -123,7 +123,7 @@ def config(m):
     c.family, c.n_ctx_train = fam, m.dim(".context_length")
     c.E = m.dim(".embedding_length")
     m.tensor("token_embd.weight")
-    {"qwen": _qwen, "inkling": _inkling, "flint": _flint, "glimmer": _glimmer, "cascade": _cascade, "chonk": _chonk}[fam](m, c)
+    {"qwen": _qwen, "inkling": _inkling, "flint": _flint, "glimmer": _glimmer, "cascade": _cascade, "chonk": _chonk, "gemma4": _gemma4}[fam](m, c)
     return c
 
 
@@ -249,6 +249,19 @@ def _chonk(m, c):
     c.has_mtp, c.slots_max, c.kv_q8, c.can_split = bool(c.nextn) and not c.draft_only, 1, False, False
 
 
+def _gemma4(m, c):
+    """load_gemma4_config: the model with experts only."""
+    if m.get(".embedding_length_per_layer_input", 0) or m.get(".attention.shared_kv_layers", 0) or not m.get(".expert_count", 0):
+        raise Unsupported("a Gemma 4 model other than 26B-A4B")
+    c.n_layer, c.n_vocab = m.dim(".block_count", most=256), m.tensor("token_embd.weight").ne[1]
+    c.H, c.D, c.DS = m.dim(".attention.head_count", most=64), m.dim(".attention.key_length", most=512), m.dim(".attention.key_length_swa", most=512)
+    c.n_swa, c.n_expert, c.n_expert_used = m.dim(".attention.sliding_window"), m.dim(".expert_count", most=1024), m.dim(".expert_used_count", most=32)
+    c.X, c.F = m.dim(".expert_feed_forward_length"), max(m.array(".feed_forward_length", c.n_layer))
+    c.swa = [bool(x) for x in m.array(".attention.sliding_window_pattern", c.n_layer)]
+    c.kv_heads = m.array(".attention.head_count_kv", c.n_layer)
+    c.has_mtp, c.slots_max, c.kv_q8, c.can_split = False, 1, False, False
+
+
 # -------------------------------------------------------------------------------------------------------------------- plans
 
 class Plan:
@@ -286,6 +299,8 @@ def plan(m, c, kv="f16", slots=1, mtp=True, head=None, kv_host=False, ckpt=None)
         return _chonk_plan(m, c, head if mtp else None)
     if c.family == "glimmer":
         return _glimmer_plan(m, c, q8, slots)
+    if c.family == "gemma4":
+        return _gemma4_plan(m, c, head if mtp else None)
     return {"flint": _flint_plan, "cascade": _cascade_plan}[c.family](m, c)
 
 
@@ -447,6 +462,30 @@ def _chonk_plan(m, c, head):
     return p
 
 
+def _gemma4_plan(m, c, head):
+    """Gemma4::fit: Scratch's and, with a drafter, Drafter::scratch's pieces, each rounded up to 256 bytes."""
+    C, FEW, NARROW, PAD, TOP, EXP = 1024, 8, 16, 8, c.n_expert_used, c.n_expert
+    q8 = lambda n: n // 32 * 36
+    size = lambda parts: sum((int(b) + 255) // 256 * 256 for b in parts)
+    router = lambda n: ".ffn_gate_inp." in n
+    weigh = lambda ts, skip: sum(mat_bytes(t) if t.n_dims >= 2 and not router(t.name) else _f32(t) for t in ts if t.name not in skip)
+    p, E, V, X, F = Plan(), c.E, c.n_vocab, c.X, c.F
+    kw = [h * (c.DS if s else c.D) for h, s in zip(c.kv_heads, c.swa)]
+    Q, K, P = c.H * max(c.D, c.DS), max(kw), C * TOP + EXP * (PAD - 1)
+    p.weights = weigh(m.tensors, ("rope_freqs.weight",) + (("token_embd.weight",) if "output.weight" in m.by_name else ()))
+    p.per_token = sum((w + 64) * 4 for w, s in zip(kw, c.swa) if not s)
+    p.per_slot = sum(w * 4 for w, s in zip(kw, c.swa) if s) * (c.n_swa + 64)
+    top = FEW * ((V + 4095) // 4096 + 2) * 64 * 4
+    p.fixed = size([FEW * V * 4, NARROW * E * 4, top, top] + [C * E * 4] * 5 + [C * q8(E)] * 2 + [C * Q * 4] * 3 + [C * K * 4] * 2 +
+                   [NARROW * c.H * max(16 * (256 + 64), 256 * (512 + 64)) * 4] + [C * F * 4] * 3 +
+                   [C * q8(max(E, Q, F)), P * 2 * X * 4, P * q8(X), P * E * 4, P * q8(E), C * EXP * 4] + [C * TOP * 4] * 3 + [P * 4, P * 8, P * 8, 12]) + 2 * SPARE
+    if head is not None:
+        e, ff = head.dim(".embedding_length"), head.dim(".feed_forward_length")
+        p.weights += weigh(head.tensors, ("rope_freqs.weight",))
+        p.fixed += size([2 * E * 4] + [e * 4] * 3 + [Q * 4] * 2 + [ff * 4] * 2 + [e * 4, V * 4, q8(2 * E), q8(e), q8(max(Q, ff))])
+    return p
+
+
 def glimmer_lm_split(m, c):
     """glimmer_ts_lm_on: G9_GL_TS_LM=1 cuts output.weight over both cards of the tensor split."""
     return os.environ.get("G9_GL_TS_LM", "0") not in ("", "0") and "output.weight" in m.by_name and c.n_vocab % 2 == 0
@@ -589,7 +628,7 @@ def _rs_cut(c, t):
 
 def find_head(m, c):
     """the separate MTP head g9-server would load from the model's folder: (Model or None, note)."""
-    if c.family not in ("qwen", "chonk"):
+    if c.family not in ("qwen", "chonk", "gemma4"):
         return None, ""
     d, ok, notes = os.path.dirname(os.path.abspath(m.path)), [], []
     try:
@@ -619,6 +658,9 @@ def find_head(m, c):
 def head_mismatch(h, m, c):
     if h.missing or h.short:
         return "its GGUF is incomplete"
+    if c.family == "gemma4":   # a model of its own (arch gemma4-assistant), not a block of the trunk
+        same = h.arch == "gemma4-assistant" and h.get(".embedding_length_out", -1) == c.E and h.tensor("token_embd.weight").ne[1] == c.n_vocab
+        return "" if same else "it is not a drafter for this model's shape"
     if h.arch != m.arch:
         return "it is for %s, the model is %s" % (h.arch or "?", m.arch)
     if h.get(".embedding_length", -1) != c.E:
@@ -697,6 +739,8 @@ def kind(m):
     if m.arch in ("qwen35", "qwen35moe", "qwen4exp", "nemochonk") and "blk.0.attn_norm.weight" not in m.by_name and \
             not any(t.name.startswith("blk.0.") for t in m.tensors) and any(".nextn." in t.name for t in m.tensors):
         return "mtp-head", "a separate MTP head: put it next to its model (g9-server loads mtp-*.gguf from there)"
+    if m.arch == "gemma4-assistant":
+        return "mtp-head", "a Gemma 4 drafter: put it next to its model (g9-server loads mtp-*.gguf from there)"
     if m.arch in FAMILY:
         return "chat", "a chat model of a kind Ruby runs"
     if m.arch == "clef2":

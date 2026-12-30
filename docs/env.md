@@ -227,6 +227,14 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_NEMO_UB` | 512 | NemoChonk: prompt tokens a pass, 64 to 1,024. Above 64 the faster prompt kernels run. A nearly full card uses smaller passes by itself. | 64: the prompt kernels up to 2.2.4, which use about 0.7 GB less. | default |
 | `G9_GEMM_SKINNY` | 0 | Any model: `1` reads a few prompt tokens at a time with fused kernels, from [#114](https://github.com/G0ldd1/ruby-gfx906/pull/114). | New, no gain measured yet. | optional |
 
+## Gemma 4
+
+| Variable | Default | What it does | When to use it | Status |
+|---|---|---|---|---|
+| `G9_GEMMA_GEMM` | 1 | Prompts of more than 16 tokens in batched matmuls. `0`: through the decode kernels, slower and with decode's bits. | Checks. | default |
+| `G9_GEMMA_BAND` | 256 | Tokens a step of a sliding layer's prompt attention. | A/B. | default |
+| `G9_GEMMA_PROF` | 0 | `1`: the time of each section of a pass, printed when the model unloads. Syncs after every section, so the whole is slower. | Profiling. | debug |
+
 ## Generation tools (g9-gen, g9-server)
 
 | Variable | Default | What it does | When to use it | Status |
