@@ -17,6 +17,7 @@ Not released yet.
 - NemoChonk with MTP read prompts a token at a time near its longest context. At `--ctx 335872`, 2,087 tokens now take 7.3 s instead of 30.2 s.
 - A JSON schema that can't be enforced is no longer dropped in silence. The reply says so in the `X-Ruby-Warning` header, and chat completions list it in `warnings`. [API](docs/api.md#structured-output)
 - Qwen4 says at the start when there is too little free RAM for its n-gram table, and names the setting that helps.
+- Numbers in JSON replies and tool calls have a digit limit again, so a model that keeps writing digits no longer runs to the token limit. Whole numbers can have 20 digits, enough for any 64-bit ID. Found by slvragon ([#124](https://github.com/G0ldd1/ruby-gfx906/issues/124)).
 
 ### Qwen3.8 27B on a tensor split
 

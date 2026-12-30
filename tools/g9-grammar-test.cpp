@@ -336,6 +336,33 @@ int main(int argc, char ** argv) {
             CHECK(roundtrip, ("tool preserves " + v).c_str());
         }
     }
+    {   // Digits are bounded: any 64-bit integer fits, and a run of digits ends (reported by slvragon in #124).
+        const std::string d20(20, '9'), d32(32, '3');
+        struct DigitCase { const char * schema; std::string value; bool ok; const char * what; };
+        const DigitCase cases[] = {
+            {R"({"type":"integer"})", "18446744073709551615", true, "integer: the largest unsigned 64-bit value"},
+            {R"({"type":"integer"})", "-9223372036854775808", true, "integer: the smallest signed 64-bit value"},
+            {R"({"type":"integer"})", d20 + "9", false, "integer: a 21st digit is refused"},
+            {R"({"type":"integer","minimum":0})", "18446744073709551615", true, "integer with a minimum: 20 digits"},
+            {R"({"type":"integer","minimum":0})", d20 + "9", false, "integer with a minimum: a 21st digit is refused"},
+            {R"({"type":"integer","minimum":0,"maximum":150})", "150", true, "integer in a range: its maximum"},
+            {R"({"type":"integer","minimum":0,"maximum":150})", "151", false, "integer in a range: past its maximum is refused"},
+            {R"({"type":"number"})", "0." + d32, true, "number: 32 decimals"},
+            {R"({"type":"number"})", "0." + d32 + "3", false, "number: a 33rd decimal is refused"},
+            {R"({"type":"number"})", "1.7976931348623157e+308", true, "number: the largest double"},
+            {R"({"type":"number"})", "1e1000", false, "number: a 4th exponent digit is refused"},
+        };
+        for (const auto & c : cases) {
+            common_chat_params jp;
+            jp.grammar = json_schema_to_grammar(common_json::parse(std::string(R"({"type":"object","properties":{"n":)") + c.schema + R"(},"required":["n"]})"));
+            jp.generation_prompt = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+            Sampler q(sp, tx.n_vocab());
+            bool ok = q.set_tool_grammar(tx, jp);
+            CHECK(ok, "digit case: the grammar compiles");
+            for (int32_t k : ids("{\"n\":" + c.value + "}")) { if (!q.allowed(k)) { ok = false; break; } q.accept(k); }
+            CHECK(ok == c.ok, c.what);
+        }
+    }
     {   // Reject over-budget schema patterns at conversion, before the sampler sees them.
         const auto string_pattern = [](const char * pattern) {
             return common_json{{"type", "string"}, {"pattern", pattern}};
