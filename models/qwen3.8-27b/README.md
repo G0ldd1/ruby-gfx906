@@ -49,6 +49,35 @@ At 128K context (UD-IQ3_XXS, one 131,072-token window scored at its end): decode
 MTP is lossless: `g9-gen --check-n --mtp 1` runs several tokens in one pass and checks every column against
 one-token decode, 0 of 2,113 columns differ. Log: [kld-mi50.txt](kld-mi50.txt).
 
+## Benchmark tables (Q8_0, Q4_K_M, Q4_K_XL)
+
+### One MI50, g9-gen
+
+`Decode`: `g9-gen MODEL -p "The history of the Roman Empire" --temp 0 -n 128`; `Decode with MTP`: the same with
+`--mtp 1`; `Prefill (512)`: `g9-gen MODEL --pp 512 --ctx 1400` (second run); one MI50 32 GB, no cool-down pause.
+
+| Quant | Size | Decode | Decode with MTP | Prefill (512) | Quality (KLD) |
+|---|---:|---:|---:|---:|---:|
+| Huihui abliterated Q8_0 | 29.0 GB | 24.1 | 39.4 (84.3 % accepted) | 512.1 | 0.000456 (99.3 %) |
+| Huihui abliterated UD-DW-Q4_K_M | 16.6 GB | 37.9 | 53.6 (80.3 % accepted) | 322.7 | 0.00045 (99.2 %) |
+| unsloth UD-Q4_K_XL | 17.6 GB | 35.8 | 52.7 (82.9 % accepted) | 314.4 | — |
+
+tok/s; MTP accepted 1.84 / 1.80 / 1.83 drafts a cycle. Q8_0 KLD is the `g9-kld` gate result; Q4_K_M is the
+previously recorded gate result; Q4_K_XL was not run through KLD here.
+
+### Two MI50 cards, tensor split bf16
+
+Branch config (`G9_TSPLIT=0,1 G9_ATTN_PF_Q8=1 G9_TS_KB=4096 G9_DRAFT_SHORTLIST=1 G9_ATTNQ_Q8=1 G9_ATTN_PF_MAX=0
+G9_TS_EXCH=bf16`, `--ctx 262144 --kv q8_0 --mtp 4 --mtp-gap 2 --mtp-file none`), 4007-token prompt:
+
+| Quant | Size | Decode (MTP4) | Prefill (4007) | Quality (KLD) |
+|---|---:|---:|---:|---:|
+| Huihui abliterated Q8_0 | 29.0 GB | 90.2 | 619.9 | 0.000415 (99.1 % bf16) |
+| Huihui abliterated UD-DW-Q4_K_M | 16.6 GB | 81.3 | 477.5 | 0.00045 (99.2 %) |
+| unsloth UD-Q4_K_XL | 17.6 GB | 77.8 | 474.5 | — |
+
+tok/s. The full stock-vs-branch and layer-split comparison is below.
+
 ## Two MI50 cards (Q8_0, Q4_K_M, Q4_K_XL)
 
 Measured in one session on two MI50 32 GB cards (ROCm 7.11), 2026-12-29, stock Ruby 2.2.4 (`26383db`) against this

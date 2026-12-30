@@ -1,3 +1,15 @@
+# single MI50 32 GB, g9-gen, fixed build (2026-12-30): Q8_0 / Q4_K_M / Q4_K_XL
+# Decode: -p "The history of the Roman Empire" --temp 0 -n 128; MTP: --mtp 1; Prefill: --pp 512 --ctx 1400 (run 2)
+# Quant                              Size      Decode   MTP1 (accepted)      Prefill(512)   KLD
+# Huihui abliterated Q8_0            29.0 GB   24.1     39.4 (84.3 %)       512.1          0.000456 (99.3 %)
+# Huihui abliterated UD-DW-Q4_K_M    16.6 GB   37.9     53.6 (80.3 %)       322.7          0.00045 (99.2 %)
+# unsloth UD-Q4_K_XL                 17.6 GB   35.8     52.7 (82.9 %)       314.4          -
+# two MI50 cards, tensor split bf16 (branch), 4007-token prompt:
+# Quant                              Size      Decode(MTP4)  Prefill(4007)  KLD
+# Q8_0                               29.0 GB   90.2          619.9          0.000415 (99.1 % bf16)
+# Q4_K_M                             16.6 GB   81.3          477.5          0.00045 (99.2 %)
+# Q4_K_XL                            17.6 GB   77.8          474.5          -
+
 # two MI50 32 GB, ROCm 7.11, 2026-12-29, Ruby 2.2.4 (26383db) stock vs this branch
 # files:
 #   Q8_0:   Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf
