@@ -3,6 +3,8 @@
 // differs from llama.cpp's MMQ only in activation precision (fp16 here, q8_1 there) and summation order.
 #pragma once
 #include <functional>
+#include <map>
+#include <memory>
 #include <hip/hip_runtime.h>
 #include "mv.h"
 #include "device.h"
@@ -85,8 +87,16 @@ public:
     // q: [nt][heads][dim] fp32; weights: [nt][heads] fp32; keys: [count][dim] fp16; positions > base + t left untouched.
     void index_scores(const float * q, const float * weights, const void * keys, float * scores,
                       int nt, int count, int base, int heads, int dim);
+    // Outlier columns. The int8 rows have one scale for 64 inputs, and in a model's hidden state a few fixed columns are far
+    // larger than their neighbours, which they coarsen. While calibrate(true) is on, each Q4_K / Q5_K group that run_multi
+    // sees for the first time gets the XC columns of its input whose removal lowers the scales most. From then on q4s reads leave
+    // them out of the int8 rows and add them in fp32, with the mins' GEMM. false: the schedule starts anew.
+    // A model that never calibrates does not read through q4s: without this its rows are too coarse.
+    void calibrate(bool on, int64_t max_k = 0);   // max_k: groups with at most that many inputs
+    static constexpr int XC = 16;
     double dq_ms = 0, mm_ms = 0;   // G9_GEMM_PROF=1: per-phase times (synchronising; turns the overlap off)
 private:
+    struct XCol { DevBuf w, idx, mask; };   // w [N][XC] fp32 weights, idx [XC], mask [K / 32]: bit j of word b is column 32 b + j
     struct Grp {
         const DevMat * w[4] = {};
         int n = 0;
@@ -95,13 +105,20 @@ private:
         int sp = 1;                    // int8: scales a 32-block
         bool q8v = false;              // int8: Q8_0 v4 weights read by k_mmq itself (no dequant, no slot)
         bool q4v = false;              // Q4_K / Q5_K: the slot holds the Q8_0 v4 layout and the mins, for k_mmq_sg / k_mmq_pf
+        bool q4s = false;              // int8: Q4_K / Q5_K weights repacked in the slot with their integer sub-scales, for k_mmq_sg<true>
+        const XCol * xc = nullptr;     // q4s: outlier columns, or none
+        int64_t mk() const { return w[0]->L.K / 32 + (xc ? XC : 0); }   // q4v / q4s: inner size of the mins' GEMM
         size_t bytes() const;          // slot bytes
         size_t raw_bytes() const;      // [int8 N x K][scales][mins a 16-block]: dequantised rows (q4v: in raw_, only until they are packed)
         size_t m32_off() const;        // q4v: offset of the mins in the slot, one a 32-block, behind the packed weights
         int64_t N() const { int64_t s = 0; for (int j = 0; j < n; ++j) s += w[j]->L.N; return s; }
-        bool operator==(const Grp & o) const { if (n != o.n || i8 != o.i8 || mn != o.mn || v3 != o.v3 || sp != o.sp || q8v != o.q8v || q4v != o.q4v) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
+        bool operator==(const Grp & o) const { if (n != o.n || i8 != o.i8 || mn != o.mn || v3 != o.v3 || sp != o.sp || q8v != o.q8v || q4v != o.q4v || q4s != o.q4s || xc != o.xc) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
     };
     void prefetch(int i);
+    void pick_columns(const Grp & g, const float * x, int64_t ldx, int nt);
+    std::map<const DevMat *, std::unique_ptr<XCol>> xcol_;   // by the group's first matrix
+    bool calib_ = false, calib_done_ = false;
+    int64_t calib_k_ = 0;
     void run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt);
     void dq_group(const Grp & g, void * dst, bool trans, hipStream_t s);
     hipStream_t st_, sdq_ = nullptr;

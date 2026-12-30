@@ -9,7 +9,10 @@
 // (+27 %) stay on k_mmq_pf (launch: N >= 2048, no split-K).
 // Block order: groups of 8 row blocks, the token tiles inside a group (a group's weights and the tiles' activations
 // stay in L2): -12 % kernel time against plain token-fastest order. Block order only: same bits.
+// SUB: weights with integer sub-scales (k_q4s) and an activation scale per 64 k: K % 256 == 0, no split-K.
 #include "mmq_sg_asm.inc"
+#include "mmq_sgs_asm.inc"
+template <bool SUB = false>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(3, 3), amdgpu_num_vgpr(84)))
 k_mmq_sg(const int8_t * __restrict__ xq, const float * __restrict__ xd, SplitOut so, int N, int K, int T, int kc,
          float * __restrict__ part, Q8Src q8) {
@@ -39,14 +42,15 @@ k_mmq_sg(const int8_t * __restrict__ xq, const float * __restrict__ xd, SplitOut
     const uint32_t swl = (uint32_t) (kb / 64 + ns - 1) * 4352u;
     // activations: the tile's first token; byte offsets of token t, k: t K + k (quants), t K / 8 + k / 8 (scales):
     // < 2^31, checked at launch
-    const uint64_t yq = (uint64_t) (uintptr_t) (xq + (size_t) t0 * K), yd = (uint64_t) (uintptr_t) (xd + (size_t) t0 * (K / 32));
-    const uint32_t kq = (uint32_t) K, kd = (uint32_t) K / 8;
-    uint32_t koq = (uint32_t) kb, kod = (uint32_t) kb / 8, oqm = (uint32_t) (nt - 1) * kq + koq, odm = (uint32_t) (nt - 1) * kd + kod;
+    const uint64_t yq = (uint64_t) (uintptr_t) (xq + (size_t) t0 * K), yd = (uint64_t) (uintptr_t) (xd + (size_t) t0 * (K / (SUB ? 64 : 32)));
+    const uint32_t kq = (uint32_t) K, kd = (uint32_t) K / (SUB ? 16 : 8);
+    uint32_t koq = (uint32_t) kb, kod = (uint32_t) kb / (SUB ? 16 : 8), oqm = (uint32_t) (nt - 1) * kq + koq, odm = (uint32_t) (nt - 1) * kd + kod;
     uint32_t oq, od;
     // the L2 prefetch's per-lane token offset (lane % 32: the tile's tokens, clamped) and its last k
     const uint32_t ptb = (uint32_t) min(lane % 32, nt - 1) * kq, ptm = ptb + (uint32_t) (ke - 64);
     float acc[TB] = {};
-    G9_MMQ_SG_ASM(acc);
+    if constexpr (SUB) G9_MMQ_SGS_ASM(acc);
+    else G9_MMQ_SG_ASM(acc);
     const int n = n0 + lane;
     if (n >= N) return;
     if (part) {
