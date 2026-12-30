@@ -6,6 +6,7 @@
 | [`models/qwen4-35b-a3b/`](models/qwen4-35b-a3b) | What Qwen4-35B-A3B adds to that pass: MoE, hyper-connections, sparse attention, row split, DFlash2 |
 | [`models/inkling-2-mini/`](models/inkling-2-mini) | Inkling 2 Mini forward pass: convs, depth attention, MoE |
 | [`models/flint/`](models/flint), [`models/clef/`](models/clef) | The experimental Flint 40B and Clef-2 |
+| [`models/gemma4/`](models/gemma4) | Gemma 4 26B-A4B forward pass: sliding and global attention, MoE beside a dense FFN, its MTP drafter |
 | [`models/qwen3-embed/`](models/qwen3-embed) | Qwen3 embedding and reranker models |
 | [`kernels/`](kernels) | Shared GPU kernels: decode matvecs for the GGUF quant types (`mv.hip` picks and launches them; `mv_row.inc`, `mv_fast.inc`, `mv_generic.cuh`, built by type in `mv/`), MoE expert kernels (`mv_mmq.inc`), int8 prefill GEMMs (`gemm.hip`) |
 | [`core/`](core) | GGUF reader, model config, lossless weight repacking, memory fit check and planner, state checkpoints, device helpers |
