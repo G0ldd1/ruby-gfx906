@@ -39,6 +39,7 @@
 #include "inkling.h"
 #include "../src/models/nemotron-cascade3/cascade.h"
 #include "nemochonk.h"
+#include "gemma4.h"
 #include "flint.h"
 #include "flint_spec.h"
 #include "text.h"
@@ -3031,7 +3032,7 @@ private:
     std::mutex mu_;
 };
 
-#include "g9-server-solo.inc"   // SoloEngine: Cascade-3, NemoChonk
+#include "g9-server-solo.inc"   // SoloEngine: Cascade-3, NemoChonk, Gemma 4
 
 // Inkling 2 Mini with --slots N > 1: Engine's scheduler for Inkling. One engine thread owns the GPU: a new request takes
 // the idle slot sharing the longest prefix with its prompt (else the least recently used), restores that slot's longest
@@ -3725,9 +3726,9 @@ static int run(int argc, char ** argv) {
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
         cascade = Cascade::matches(mc);
-        const bool solo = cascade || arch == Arch::NEMOCHONK;
+        const bool solo = cascade || arch == Arch::NEMOCHONK || arch == Arch::GEMMA4;
         if (solo) {   // one text sequence on one card (SoloEngine); what cannot run is said before anything loads
-            const char * nm = cascade ? "Cascade-3" : "NemoChonk";
+            const char * nm = cascade ? "Cascade-3" : arch == Arch::GEMMA4 ? "Gemma 4" : "NemoChonk";
             for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_KV_HOST"})
                 if (const char * x = getenv(v); x && *x && strcmp(x, "0")) throw std::runtime_error(std::string(nm) + " runs on one card with its cache on the card: not with " + v);
             if (!mmproj.empty()) throw std::runtime_error(std::string(nm) + " takes text only: not with --mmproj");
@@ -3753,7 +3754,7 @@ static int run(int argc, char ** argv) {
         vision_prefix = !mmproj.empty() && !sys_checkpoint && !getenv("G9_SYS_CHECKPOINT") && !edit_checkpoint &&
                         n_slots == 1 && dflash_path.empty() && arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                         mc.qwen.n_layer == 32 && (mc.qwen.n_embd == 2560 || mc.qwen.n_embd == 4096);
-        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::FLINT && arch != Arch::GLIMMER && arch != Arch::NEMOCHONK && !cascade) throw std::runtime_error("unsupported architecture");
+        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::FLINT && arch != Arch::GLIMMER && arch != Arch::NEMOCHONK && arch != Arch::GEMMA4 && !cascade) throw std::runtime_error("unsupported architecture");
         if (const char * ad = getenv("G9_ADAPTER"); ad && *ad && strcmp(ad, "off") && arch != Arch::QWEN35)
             throw std::runtime_error("--adapter: Qwen models only");
         {   // an engine written for this file and card goes first, before any HIP call; without one everything below is as ever
@@ -3810,6 +3811,14 @@ static int run(int argc, char ** argv) {
                 if (mtp_d > 0 || (!mtp_file.empty() && mtp_file != "none")) fprintf(stderr, "g9-server: Cascade-3: no MTP head: --mtp off\n");
                 mtp_d = 0; mtp_file.clear();
                 n_ctx = fit_ctx(Cascade::fit(ff, mc), std::min(n_ctx, mc.qwen.n_ctx_train), ctx_given, 1, argv[1]);
+            } else if (arch == Arch::GEMMA4) {
+                mtp_file = mtp_d == 0 ? "" : Gemma4::find_draft(argv[1], mc.gemma, mtp_file);
+                if (mtp_d > 0 && mtp_file.empty()) fprintf(stderr, "g9-server: Gemma 4: no MTP head beside the model (--mtp-file PATH): --mtp off\n");
+                mtp_d = mtp_file.empty() ? 0 : std::min(mtp_d > 0 ? mtp_d : Gemma4::draft_depth, Gemma4::few - 1);
+                mtp_gap = gap_arg >= 0 ? gap_arg : Gemma4::draft_gap;
+                GGUFFile head;
+                if (mtp_d) { head.open(mtp_file); fprintf(stderr, "g9-server: MTP head %s, up to %d drafts a cycle\n", mtp_file.c_str(), mtp_d); }
+                n_ctx = fit_ctx(Gemma4::fit(ff, mc.gemma, true, mtp_d ? &head : nullptr), std::min(n_ctx, mc.gemma.n_ctx_train), ctx_given, 1, argv[1]);
             } else {
                 mtp_file = mtp_d == 0 ? "" : NemoChonk::find_draft(argv[1], mc.nemo, mtp_file);
                 if (mtp_d > 1 && !mtp_file.empty()) fprintf(stderr, "g9-server: NemoChonk: its MTP head drafts one token a cycle (--mtp %d -> 1)\n", mtp_d);
@@ -3904,7 +3913,7 @@ static int run(int argc, char ** argv) {
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_type != 0, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_type != 0, ink_dev);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
-        else if (cascade || arch == Arch::NEMOCHONK) engp = std::make_unique<SoloEngine>(argv[1], n_ctx, ink_dev, mtp_file);
+        else if (cascade || arch == Arch::NEMOCHONK || arch == Arch::GEMMA4) engp = std::make_unique<SoloEngine>(argv[1], n_ctx, ink_dev, mtp_file, mtp_d, mtp_gap);
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_type, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
@@ -3934,7 +3943,7 @@ static int run(int argc, char ** argv) {
         strftime(b, sizeof b, "%Y-%m-%d", &lt);
         glim_date = getenv("G9_GL_DATE") ? getenv("G9_GL_DATE") : b;
     }
-    const std::string arch_label = cascade ? "nemotron_h_moe" : arch == Arch::NEMOCHONK ? "nemochonk" : arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35";
+    const std::string arch_label = cascade ? "nemotron_h_moe" : arch == Arch::NEMOCHONK ? "nemochonk" : arch == Arch::GEMMA4 ? "gemma4" : arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35";
     g9diag::Diag diag({argv[1], alias, arch_label, glim ? glimmer_kv_name(glimmer_kv_env(kv_type)) : kv_type == 2 ? "tq4" : kv_type == 1 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });
@@ -4663,6 +4672,7 @@ static int run(int argc, char ** argv) {
             budget_from(body, g);
             const char * t0 = "<think>", * t1 = "</think>";
             if (one(t1) < 0 && one("[/THINK]") >= 0) { t0 = "[THINK]"; t1 = "[/THINK]"; }   // NemoChonk's
+            if (one(t1) < 0 && one("<channel|>") >= 0) { t0 = "<|channel>"; t1 = "<channel|>"; }   // Gemma 4's
             g.think_start = one(t0); g.think_end = one(t1);
             const size_t a = cp.generation_prompt.rfind(t0), b = cp.generation_prompt.rfind(t1);
             g.think_open = a != std::string::npos && (b == std::string::npos || b < a);

@@ -15,6 +15,7 @@
 #include "gguf_file.h"
 #include "config.h"
 #include "../src/models/nemotron-cascade3/cascade.h"
+#include "gemma4.h"
 #include "planner.h"
 #include "repack.h"
 #include "model.h"
@@ -43,6 +44,7 @@ static bool engine_mat(const ModelConfig & mc, const TensorInfo & t) {
     if (mc.arch == Arch::QWEN35) return qwen35_is_mat(t, mc.qwen.qwen4);
     if (mc.arch == Arch::GLIMMER) return glimmer_is_mat(t);
     if (mc.arch == Arch::INKLING) return inkling_is_mat(t);
+    if (mc.arch == Arch::GEMMA4) return t.n_dims >= 2 && t.name.find(".ffn_gate_inp.") == std::string::npos;
     return false;
 }
 
@@ -161,6 +163,7 @@ int main(int argc, char ** argv) {
                 }
                 return 0;
             }
+            if (lm.arch == Arch::GEMMA4) { printf("gemma4: tensor layouts are not classified\n"); return 0; }
             layouts(f, lm); return 0;
         }
         printf("%s\n  arch %s, %zu tensors, %.2f GB\n", f.path().c_str(), f.arch().c_str(), f.tensors().size(), f.file_size() / 1e9);
@@ -199,6 +202,14 @@ int main(int argc, char ** argv) {
                 fit_line(Cascade::fit(f, mc, false), "off", mc.qwen.n_ctx_train, fit_gb);
             } else if (qwen || mc.arch == Arch::NEMOTRON) fit_report(argv[1], f, mc.qwen, fit_gb);
             else if (mc.arch == Arch::GLIMMER) fit_report_glimmer(f, mc.glim, fit_gb);
+        }
+        if (fit && mc.arch == Arch::GEMMA4) {
+            fit_line(Gemma4::fit(f, mc.gemma, false), "off", mc.gemma.n_ctx_train, fit_gb);
+            if (const std::string path = Gemma4::find_draft(argv[1], mc.gemma, ""); !path.empty()) {
+                GGUFFile head;
+                head.open(path);
+                fit_line(Gemma4::fit(f, mc.gemma, false, &head), "on ", mc.gemma.n_ctx_train, fit_gb);
+            }
         }
         if (fit && mc.arch == Arch::NEMOCHONK) {
             const std::string head = NemoChonk::find_draft(argv[1], mc.nemo, "");
