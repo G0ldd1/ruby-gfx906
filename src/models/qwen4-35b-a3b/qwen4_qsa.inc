@@ -898,14 +898,18 @@ struct QsaAudit {
         G9_CK(hipMalloc(&cnt, 64)); G9_CK(hipMemset(cnt, 0, 64));
         G9_CK(hipMalloc(&sc, (size_t) 64 * 70000 * 4)); G9_CK(hipMalloc(&sel, (size_t) 64 * 4096 * 4));
     }
-    void step(hipStream_t st) {
+    void step(hipStream_t st, int dev = 0) {
         if (++calls % 2000) return;
         unsigned long long h[2];
         G9_CK(hipMemcpyAsync(h, cnt, 16, hipMemcpyDeviceToHost, st)); G9_CK(hipStreamSynchronize(st));
-        fprintf(stderr, "qsa audit: %ld groups: %llu scores, %llu list entries differ\n", calls, h[0], h[1]);
+        fprintf(stderr, "qsa audit (gpu %d): %ld groups: %llu scores, %llu list entries differ\n", dev, calls, h[0], h[1]);
     }
 };
-static QsaAudit g_qsa_audit;
+// Per-device QsaAudit scratch: on multi-GPU splits (G9_RSPLIT / G9_SPLIT), each card allocates on its own device.
+static QsaAudit & qsa_audit_dev(int dev) {
+    static QsaAudit a[16];
+    return a[dev >= 0 && dev < 16 ? dev : 0];
+}
 
 // host KV: the selected blocks below hcb of nq queries (one block of 1024 threads). Each distinct block once (need[id]
 // = step marks it): a hit stamps its slot with step; a miss goes to the miss list. More distinct blocks than slots:
@@ -1426,13 +1430,14 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
         if (gpos_dev_) k_qsa_topk<<<ng, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, qsa_ldsel_, gpos_dev_);
         else qsa_topk_launch(st_, qsc_.as<float>(), qsa_ldsc_, t0, ng, P, qsa_kb_, qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, qsa_ldsel_);
         if (qsa_audit() && qsa_fast() && !gpos_dev_ && (int64_t) ng * qsa_ldsc_ <= (int64_t) 64 * 70000 && ng * qsa_ldsel_ <= 64 * 4096) {
-            QsaAudit & A = g_qsa_audit; A.init();
+            int dev = 0; G9_CK(hipGetDevice(&dev));
+            QsaAudit & A = qsa_audit_dev(dev); A.init();
             k_qsa_score<4><<<dim3((nbm + 255) / 256, (ng + QSA_QT - 1) / QSA_QT), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
                 ip_[il].as<__half>(), A.sc, qsa_ldsc_, ng, t0, P, scale);
             k_qsa_cmp_sc<<<ng, 256, 0, st_>>>(qsc_.as<float>(), A.sc, qsa_ldsc_, t0, P, A.cnt);
             k_qsa_topk<<<ng, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, A.sel, qsa_ldsel_);
             k_qsa_cmp_sel<<<ng, 256, 0, st_>>>(qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, A.sel, qsa_ldsel_, t0, P, qsa_kb_, A.cnt + 1);
-            A.step(st_);
+            A.step(st_, dev);
         }
     }
     qsa_attn_q(il, s0 + a0, 0, na, r8 && na == nt);
