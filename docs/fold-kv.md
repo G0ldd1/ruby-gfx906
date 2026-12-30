@@ -20,13 +20,13 @@ Standard post-RoPE keys rotate with position $t$, which inflates per-channel dyn
 $$\begin{pmatrix} k^{\text{pre}}_{t, i} \\ k^{\text{pre}}_{t, i + d_r/2} \end{pmatrix} = \begin{pmatrix} \cos(t\theta_i) & \sin(t\theta_i) \\ -\sin(t\theta_i) & \cos(t\theta_i) \end{pmatrix} \begin{pmatrix} k^{\text{post}}_{t, i} \\ k^{\text{post}}_{t, i + d_r/2} \end{pmatrix}, \qquad \theta_i = \text{base}^{-2i / d_r}$$
 Channels $j \ge d_r$ (including all channels on NoPE layers where $d_r = 0$) pass through unchanged.
 
-Asymmetric 3-bit quantization (levels $q \in \{0,\dots,7\}$, 10 codes packed per `uint32_t` for single-cycle `v_bfe_u32` extraction on `gfx906`):
-- **Keys (per-channel over the 64-token page)**: for each channel $j \in [0, d)$,
-  $$\ell_{c,j} = \min_{t \in \text{page } c} k^{\text{pre}}_{t,j}, \qquad \alpha_{c,j} = \frac{\max(\max_t k^{\text{pre}}_{t,j} - \ell_{c,j},\; 10^{-6})}{7}, \qquad q^{(K)}_{t,j} = \text{clamp}\!\left(\left\lfloor \frac{k^{\text{pre}}_{t,j} - \ell_{c,j}}{\alpha_{c,j}} \right\rceil, 0, 7\right)$$
-  Metadata $\ell_{c,j}, \alpha_{c,j}$ are stored in FP16 (`2 * d * 2` bytes per page per KV head). On decode or materialization, keys are dequantized and rotated forward by $+t\theta_i$ on the fly.
-- **Values (per-token over 32-element dimension groups)**: for each token $t$ and group $g \in [0, d/32)$,
-  $$\ell^{(V)}_{t,g} = \min_{j \in g} v_{t,j}, \qquad \alpha^{(V)}_{t,g} = \frac{\max(\max_{j \in g} v_{t,j} - \ell^{(V)}_{t,g},\; 10^{-6})}{7}, \qquad q^{(V)}_{t,j} = \text{clamp}\!\left(\left\lfloor \frac{v_{t,j} - \ell^{(V)}_{t,g}}{\alpha^{(V)}_{t,g}} \right\rceil, 0, 7\right)$$
-  Metadata $\ell^{(V)}_{t,g}, \alpha^{(V)}_{t,g}$ are stored in FP16 (`4` bytes per 32-element group per token).
+Mean-centered 8-level optimal Gaussian Lloyd-Max 3-bit quantization (levels $q \in \{0,\dots,7\}$ mapped to $\mathcal{N}(0, 1)$ centroids $c_q \in \{\pm 0.2451, \pm 0.7560, \pm 1.3439, \pm 2.1520\}$, 10 codes packed per `uint32_t` for single-cycle `v_bfe_u32` extraction on `gfx906`):
+- **Keys (per-channel over the 64-token page)**: for each channel $j \in [0, d)$, Welford's online pass computes the exact per-page pre-RoPE mean $\mu_{c,j}$ and standard deviation $\sigma_{c,j}$ (removing static pre-RoPE carrier DC bias without catastrophic cancellation):
+  $$q^{(K)}_{t,j} = \operatorname{LM3}\!\left(\frac{k^{\text{pre}}_{t,j} - \mu_{c,j}}{\sigma_{c,j}}\right), \qquad \hat{k}^{\text{pre}}_{t,j} = \mu_{c,j} + c_{q^{(K)}_{t,j}} \, \sigma_{c,j}$$
+  Metadata $\mu_{c,j}, \sigma_{c,j}$ are stored in FP16 (`2 * d * 2` bytes per page per KV head). On decode or materialization, keys are dequantized and rotated forward by $+t\theta_i$ on the fly.
+- **Values (per-token over 32-element dimension groups)**: for each token $t$ and group $g \in [0, d/32)$, each 32-channel group is mean-centered ($\mu^{(V)}_{t,g}, \sigma^{(V)}_{t,g}$), quantized onto $\operatorname{LM3}$, and given a 1-step closed-form LSQ optimal scale $\alpha^{(V)}_{t,g}$:
+  $$q^{(V)}_{t,j} = \operatorname{LM3}\!\left(\frac{v_{t,j} - \mu^{(V)}_{t,g}}{\sigma^{(V)}_{t,g}}\right), \qquad \alpha^{(V)}_{t,g} = \frac{\sum_{j \in g} (v_{t,j} - \mu^{(V)}_{t,g})\, c_{q^{(V)}_{t,j}}}{\sum_{j \in g} c_{q^{(V)}_{t,j}}^2}, \qquad \hat{v}_{t,j} = \mu^{(V)}_{t,g} + c_{q^{(V)}_{t,j}} \, \alpha^{(V)}_{t,g}$$
+  Metadata $\mu^{(V)}_{t,g}, \alpha^{(V)}_{t,g}$ are stored in FP16 (`4` bytes per 32-element group per token).
 
 ### 1.3 RoPE-Invariant Subspace ($M_{\text{IR}}$) Centered INT8 Radar
 For models without a native sparse indexer (`skip_radar = false`), each cold page is indexed by 4 sub-block centroids ($16$ tokens per sub-block) restricted to the **RoPE-invariant (low-frequency / infrared) subspace** $M_{\text{IR}}$:
@@ -184,8 +184,12 @@ Only mathematical formulations and architectural concepts actually used in this 
   - Reversible hot/cold virtual-memory KV cache split (flat on-accelerator FP16 hot window paired with a 3-bit KIVI cold archive that unfolds top-$k$ pages on demand).
   - Pre-RoPE RoPE-invariant subspace ($M_{\text{IR}}$) frequency cutoff ($\theta_i (B - 1) < \pi/2$) and centered pre-RoPE $M_{\text{IR}}$ centroid radar for cold-page retrieval.
   - Participation Ratio ($\text{PR} = 1 / \sum_r p_r^2$) applied to top-$K$ page scores to determine the adaptive unfolded page budget $k_{\text{eff}}$.
+- **PhaseAttn v3.0** — J. Jackson, *"PhaseAttn: Co-Rotating Pre-RoPE Gauge Framing & Spherical Lattice KV Compression for Native 1M-Context LLMs"* ([github.com/jacksonjp0311-gif/phase-attn](https://github.com/jacksonjp0311-gif/phase-attn)):
+  - Pre-RoPE carrier mean subtraction prior to quantization and zero-shared-memory 8-level optimal Gaussian Lloyd-Max 3-bit quantization with LSQ scale refinement (`phase_q3`).
+- **Lloyd-Max Scalar Quantization** — J. Max, *"Quantizing for Minimum Distortion"* (IRE Trans. Inf. Theory, 1960); S. Lloyd (1982):
+  - Optimal 8-level $\mathcal{N}(0, 1)$ scalar quantizer centroids and decision thresholds.
 - **KIVI** — Z. Liu et al., *"KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache"* (ICML 2024):
-  - Asymmetric per-channel key quantization across tokens and per-token value quantization across dimension groups, adapted here to 3-bit (`10 x 3-bit` codes per `uint32_t`).
+  - Per-channel key quantization across tokens and per-token value quantization across dimension groups, adapted here to 3-bit (`10 x 3-bit` codes per `uint32_t`).
 - **StreamingLLM / Attention Sinks** — G. Xiao et al., *"Efficient Streaming Language Models with Attention Sinks"* (ICLR 2024):
   - Permanently retaining the initial $S = 4$ sink tokens in the FP16 hot ring buffer.
 - **FlashDecoding** — T. Dao et al., *"Flash-Decoding for Long-Context Inference"* (2023):

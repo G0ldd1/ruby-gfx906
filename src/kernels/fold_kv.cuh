@@ -34,6 +34,31 @@ static __host__ __device__ __forceinline__ int fold_kivi3_words(int d) {
     return (d + 9) / 10;
 }
 
+// Optimal 8-level (3-bit) Gaussian Lloyd-Max centroids for N(0, 1) (Max 1960 / PhaseAttn phase_q3).
+// Symmetric midpoints: +/-0.5005497, +/-1.0499572, +/-1.7479510, 0.0.
+static __device__ __forceinline__ uint32_t fold_lm3_quant(float z) {
+    if (z >= 0.0f) {
+        if (z >= 1.0499572f) return (z >= 1.7479510f) ? 7u : 6u;
+        return (z >= 0.5005497f) ? 5u : 4u;
+    } else {
+        if (z < -1.0499572f) return (z < -1.7479510f) ? 0u : 1u;
+        return (z < -0.5005497f) ? 2u : 3u;
+    }
+}
+
+static __device__ __forceinline__ float fold_lm3_dequant(uint32_t c) {
+    switch (c & 7u) {
+        case 0u: return -2.1519927f;
+        case 1u: return -1.3439092f;
+        case 2u: return -0.7560052f;
+        case 3u: return -0.2450942f;
+        case 4u: return  0.2450942f;
+        case 5u: return  0.7560052f;
+        case 6u: return  1.3439092f;
+        default: return  2.1519927f;
+    }
+}
+
 // GFX906 single-cycle 3-bit unsigned bitfield extract (v_bfe_u32).
 static __device__ __forceinline__ uint32_t fold_ubfe3(uint32_t word, uint32_t bit_offset) {
 #if defined(__gfx906__) && defined(__HIP_DEVICE_COMPILE__)
@@ -129,6 +154,24 @@ static __device__ __forceinline__ int32_t fold_sum64_i32(int32_t v) {
     v += __shfl_xor(v, 2, 64);
     v += __shfl_xor(v, 1, 64);
     v += __shfl_xor(v, 32, 64);
+    return v;
+}
+
+static __device__ __forceinline__ float fold_sum32(float v) {
+    v += __shfl_xor(v, 16, 32);
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+    return v;
+}
+
+static __device__ __forceinline__ int32_t fold_sum32_i32(int32_t v) {
+    v += __shfl_xor(v, 16, 32);
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
     return v;
 }
 
