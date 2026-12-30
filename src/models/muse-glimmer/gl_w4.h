@@ -16,7 +16,7 @@
 //   for each superblock (d, dmin fp16) and sub-block sb (6-bit sc, m from get_scale_min_k4), q8_1 block (d8, q[32]):
 //     acc = fmaf(d8 * (d * sc), dot, acc);  acc = fmaf(-(d8 * sum q), dmin * m, acc)
 //   dot and sum q are exact integers (sum q from the int8s, not the fp16 ds.y); acc runs over the superblocks
-//   wv, wv + 8, .. of each of the 8 waves, then the 8 wave sums are added in wave order. That is ggml's expression
+//   c, c + C, .. of each of C sums (8, lm_head 4), then the C sums are added in order. That is ggml's expression
 //   d8 (d sc dot - dmin m sum) grouped differently: the result is the exact product to fp32 rounding (~1e-7 of the
 //   row's |terms|), not mv_q8's bits. A column's sum depends on nothing but that column: any launch width, any split of
 //   the columns into launches, gives the same bits (so decode and verify agree when both run here).
