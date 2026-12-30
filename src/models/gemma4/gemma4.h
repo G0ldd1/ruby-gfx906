@@ -21,10 +21,10 @@ class Gemma4 {
     DevBuf rings, kv, work;
     std::unique_ptr<Engine> engine;
     enum { NONE, LAST, ALL };   // logits of a pass
-    void forward(const int32_t * tokens, int n, int logits);
+    void forward(const int32_t * tokens, int n, int logits, const float * rows = nullptr);
     void draft_step(int32_t token, int from);
     void reserve_wide();
-    void attention_wide(const float * q, const void * k, const void * v, float * out, int nt, int hd, int kv_heads, int ldk, int first, int keys, int window);
+    void attention_wide(const float * q, const void * k, const void * v, float * out, int nt, int hd, int kv_heads, int ldk, int first, int keys, int window, bool whole = false);
     friend struct Gemma4Fixture;
 
 public:
@@ -40,6 +40,10 @@ public:
     void resume(int n) { past = n; }    // the state regions hold the state after n tokens
     void read(const int32_t * tokens, int n, bool logits);   // at most `chunk` tokens; the last one's logits when asked for
     void prefill(const std::vector<int32_t> & tokens);
+    // A picture: n rows of n_embd floats (the projector's, at most `chunk`), one position each, read in one pass. In the sliding layers
+    // every row sees the whole picture, in the global ones the rows before it, as llama.cpp reads the 26B's pictures
+    void read_rows(const float * rows, int n, bool logits);
+    bool takes_rows() const;
     void decode(int32_t token) { read(&token, 1, true); }
     void logits_to_host(float * out, int row = 0);
     // the K (1 .. 64) largest logits of rows [0, rows), sorted, ties to the lower id
