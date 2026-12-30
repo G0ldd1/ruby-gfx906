@@ -13,6 +13,7 @@
 //   Calib      the chance that a draft is kept given the ones before it were, by the drafter's own confidence: measured
 //   Rate       lambda: tokens and ms of the recent passes
 //   Worth      whether drafting pays its own time at all (the drafter's pass is not free), with a probe now and then
+//   Length     how many drafts the drafter works out: a shorter block costs less, prose rarely takes more than a few
 //   pick       the drafts of each chat for one pass
 #pragma once
 #include <algorithm>
@@ -165,6 +166,22 @@ public:
 private:
     double v_ = 0.0;
     int n_ = 0, wait_ = 0, back_ = 0;
+};
+
+// How many drafts to ask the drafter for: twice the running mean of what the passes took, and a few to spare. Starts short; a
+// block whose drafts all went in more than doubles the next one, so code is at the whole block after two passes. Odd counts:
+// with the anchor an even number of columns, which is what the kernels take.
+class Length {
+public:
+    static constexpr int LO = 3, HI = 15;
+    int next() const { return std::max(LO, std::min(HI, (int) std::lround(m_ * 2.0) + 3)) | 1; }
+    void seen(int offered, int taken) {
+        m_ += (taken - m_) * 0.25;
+        if (offered > 0 && taken >= offered) m_ = std::max(m_, (double) offered);
+    }
+    void reset() { m_ = 1.0; }
+private:
+    double m_ = 1.0;
 };
 
 // One chat's offer for a pass: nd drafts, P[k] the chance that drafts 0 .. k are all kept (not increasing in k)

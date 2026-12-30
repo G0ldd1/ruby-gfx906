@@ -102,6 +102,23 @@ int main() {
         check(take[0] > take[1], "of two equal offers the chat with the short context gets more columns");
         check(take[0] >= 1, "and it does get some");
     }
+    {
+        g9draft::Length l;
+        check(l.next() == 5, "a short block at the start");
+        for (int i = 0; i < 2; ++i) l.seen(l.next(), l.next());
+        check(l.next() == 15, "two blocks taken whole: the whole block");
+        for (int i = 0; i < 40; ++i) l.seen(l.next(), 1);
+        check(l.next() == 5, "short blocks while the passes take one draft");
+        for (int i = 0; i < 2; ++i) l.seen(l.next(), l.next());
+        check(l.next() == 15, "two short blocks taken whole: the whole block again");
+        for (int i = 0; i < 40; ++i) l.seen(l.next(), 3);
+        check(l.next() == 9, "in between, twice what they take and a few");
+        for (int i = 0; i < 40; ++i) l.seen(l.next(), 0);
+        check(l.next() == 3, "nothing taken at all: three");
+        for (int t = 0; t <= 15; ++t) { l.seen(15, t); check(l.next() % 2 == 1 && l.next() >= 3 && l.next() <= 15, "always odd, 3 to 15"); }
+        l.reset();
+        check(l.next() == 5, "a new reply starts over");
+    }
     printf(g_fail ? "FAILED: %d\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

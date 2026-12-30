@@ -84,6 +84,7 @@ Pass these with `-e` in Docker.
 | `G9_GL_W4_DOT4` | 1 | The faster decode kernel. Same replies. `0` is the one from 2.2.2 |
 | `G9_GL_GRAPH` | 0 | Decode and draft checks as captured HIP graphs, on one card. Same replies. Off until its speed is measured |
 | `G9_GL_DRAFT_ADAPT` | 1 | With a DFlash-2 drafter: check only the drafts that are expected to pay for their time, and decode plainly for up to 4 passes, or 16 when several chats share the pass, when drafting clearly doesn't pay. Replies are the same. `0` checks every draft |
+| `G9_GL_DRAFT_LEN` | 1 | With `G9_GL_DRAFT_ADAPT` and one chat in the pass: the drafter works out 3 to 15 drafts, by how many the last passes took. Replies are the same. `0` always works out all of them |
 | `G9_GL_BATCH` | 1 with `--slots` above 1 | Chats that write at the same time share each decode pass. `0` gives each chat a pass in turn |
 | `G9_DECODE_SHARE` | 0.35 | With several slots: the share of GPU time, 0 to 0.95, that writing chats keep while another chat's prompt is read |
 | `G9_GL_SLOT_KEEP` | 50 | A new request takes over a slot's chat when it keeps at least this percentage of that slot's tokens. `0` always takes the slot with the longest shared start |
