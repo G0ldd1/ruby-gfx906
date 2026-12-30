@@ -1153,7 +1153,10 @@ __global__ void __launch_bounds__(256) k_fold_v4_decode_split(
 }
 
 // ============================================================================
-// 6b. Zero-Drop Value Moment Residual (+ 2nd-order diagonal variance) for pruned pages
+// 6b. Zero-Drop Value Moment Residual (+ optional 2nd-order diagonal variance)
+//     Wave64 zero-barrier loop: each of the 4 waves processes independent
+//     pruned pages with fold_sum64 (zero __syncthreads() per page), then
+//     merges the 4 waves once at the end.
 // ============================================================================
 template <int G>
 __global__ void __launch_bounds__(256) k_fold_v4_residual_split(
@@ -1168,9 +1171,12 @@ __global__ void __launch_bounds__(256) k_fold_v4_residual_split(
     FoldV4Strides st,
     int d, int M, int n_hot_splits, int max_splits, float res_var_scale
 ) {
-    const int h   = blockIdx.x;
-    const int rp  = blockIdx.y; // 0 .. FOLD_RES_SPLITS - 1
-    const int tid = threadIdx.x;
+    const int h     = blockIdx.x;
+    const int rp    = blockIdx.y; // 0 .. FOLD_RES_SPLITS - 1
+    const int tid   = threadIdx.x;
+    const int wave  = tid >> 6;   // 0..3
+    const int wl    = tid & 63;   // 0..63
+    const int n_vec = d >> 6;     // 1..4 (d is multiple of 64, <= 256)
 
     const int k_eff = d_k_eff[h];
     const int sp    = n_hot_splits + k_eff + rp;
@@ -1178,8 +1184,10 @@ __global__ void __launch_bounds__(256) k_fold_v4_residual_split(
     const size_t acc_base = ((size_t) h * max_splits + sp) * G * d;
 
     __shared__ float   s_q[G][FOLD_MAX_D];
-    __shared__ float   s_red[4];
     __shared__ int32_t s_sel[FOLD_MAX_K];
+    __shared__ float   s_wm[4][G];
+    __shared__ float   s_wl[4][G];
+    __shared__ float   s_wacc[4][64];
 
     const float * q_base = d_q_pre_ir + (size_t) h * G * d;
     for (int g = 0; g < G; ++g) {
@@ -1192,63 +1200,102 @@ __global__ void __launch_bounds__(256) k_fold_v4_residual_split(
 
     float m[G];
     float l[G];
-    float acc[G];
+    float acc[G][4];
 #pragma unroll
     for (int g = 0; g < G; ++g) {
-        m[g]   = -INFINITY;
-        l[g]   = 0.0f;
-        acc[g] = 0.0f;
+        m[g] = -INFINITY;
+        l[g] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) acc[g][k] = 0.0f;
     }
 
     const __half * k_mu_h = d_k_low       + (size_t) h * st.k_meta;
     const __half * k_sd_h = d_k_alpha     + (size_t) h * st.k_meta;
     const __half * v_mn_h = d_v_page_mean + (size_t) h * st.k_meta;
+    const bool use_var    = (res_var_scale > 0.0f);
     constexpr float kLogPage = 4.1588831f; // logf(64.0f)
 
     int sel_ptr = 0;
-    for (int ci = rp; ci < M; ci += FOLD_RES_SPLITS) {
+    for (int ci = rp * 4 + wave; ci < M; ci += FOLD_RES_SPLITS * 4) {
         while (sel_ptr < k_eff && s_sel[sel_ptr] < ci) ++sel_ptr;
         if (sel_ptr < k_eff && s_sel[sel_ptr] == ci) {
             ++sel_ptr;
             continue;
         }
 
-        const size_t off = (size_t) ci * d + tid;
-        const float mu = (tid < d) ? __half2float(k_mu_h[off]) : 0.0f;
-        const float sd = (tid < d) ? __half2float(k_sd_h[off]) : 0.0f;
-        const float vb = (tid < d) ? __half2float(v_mn_h[off]) : 0.0f;
+        float mu[4], sd[4], vb[4];
+        const size_t row = (size_t) ci * d + wl;
+        for (int k = 0; k < n_vec; ++k) {
+            const size_t off = row + ((size_t) k << 6);
+            mu[k] = __half2float(k_mu_h[off]);
+            vb[k] = __half2float(v_mn_h[off]);
+            if (use_var) sd[k] = __half2float(k_sd_h[off]);
+        }
 
 #pragma unroll
         for (int g = 0; g < G; ++g) {
-            const float qv     = (tid < d) ? s_q[g][tid] : 0.0f;
-            const float dot_mu = block_sum256(qv * mu, s_red);
+            float dot_mu = 0.0f;
+            float dot_v2 = 0.0f;
+            for (int k = 0; k < n_vec; ++k) {
+                const float qv = s_q[g][wl + (k << 6)];
+                dot_mu += qv * mu[k];
+                if (use_var) {
+                    const float qs = qv * sd[k];
+                    dot_v2 += qs * qs;
+                }
+            }
+            dot_mu = fold_sum64(dot_mu);
             float var_term = 0.0f;
-            if (res_var_scale > 0.0f) {
-                const float qs     = qv * sd;
-                const float dot_v2 = block_sum256(qs * qs, s_red);
+            if (use_var) {
+                dot_v2 = fold_sum64(dot_v2);
                 var_term = fminf(res_var_scale * 0.5f * dot_v2, 2.0f);
             }
             const float logit = kLogPage + dot_mu + var_term;
             const float mn    = fmaxf(m[g], logit);
             const float rs    = (m[g] == -INFINITY) ? 0.0f : expf(m[g] - mn);
             const float w     = expf(logit - mn);
-            m[g]   = mn;
-            l[g]   = l[g] * rs + w;
-            acc[g] = acc[g] * rs + w * vb;
+            m[g] = mn;
+            l[g] = l[g] * rs + w;
+            for (int k = 0; k < n_vec; ++k) {
+                acc[g][k] = acc[g][k] * rs + w * vb[k];
+            }
         }
     }
 
-    if (tid < d) {
+    // Merge the 4 independent waves once after the page loop
+    if (wl == 0) {
 #pragma unroll
         for (int g = 0; g < G; ++g) {
-            d_part_acc[acc_base + (size_t) g * d + tid] = acc[g];
+            s_wm[wave][g] = m[g];
+            s_wl[wave][g] = l[g];
         }
     }
-    if (tid == 0) {
+    __syncthreads();
+
+    for (int g = 0; g < G; ++g) {
+        float m_tot = fmaxf(fmaxf(s_wm[0][g], s_wm[1][g]), fmaxf(s_wm[2][g], s_wm[3][g]));
+        const float w_self = (l[g] > 0.0f && m[g] > -INFINITY) ? expf(m[g] - m_tot) : 0.0f;
+
+        if (tid == 0) {
+            float l_tot = 0.0f;
 #pragma unroll
-        for (int g = 0; g < G; ++g) {
-            d_part_ml[ml_base + g * 2 + 0] = m[g];
-            d_part_ml[ml_base + g * 2 + 1] = l[g];
+            for (int wv = 0; wv < 4; ++wv) {
+                if (s_wl[wv][g] > 0.0f && s_wm[wv][g] > -INFINITY) {
+                    l_tot += s_wl[wv][g] * expf(s_wm[wv][g] - m_tot);
+                }
+            }
+            d_part_ml[ml_base + g * 2 + 0] = m_tot;
+            d_part_ml[ml_base + g * 2 + 1] = l_tot;
+        }
+
+        for (int k = 0; k < n_vec; ++k) {
+            s_wacc[wave][wl] = w_self * acc[g][k];
+            __syncthreads();
+            if (wave == 0) {
+                const float sum = s_wacc[0][wl] + s_wacc[1][wl] + s_wacc[2][wl] + s_wacc[3][wl];
+                d_part_acc[acc_base + (size_t) g * d + wl + (k << 6)] = sum;
+            }
+            __syncthreads();
         }
     }
 }
@@ -1422,7 +1469,7 @@ struct FoldKvCache::Impl {
     bool   skip_radar      = false;
     bool   v2bit           = false;
     bool   use_residual    = true;
-    float  res_var_scale   = 0.5f;
+    float  res_var_scale   = 0.0f;
     bool   mu_ready        = false;
     bool   ready           = false;
 
@@ -1472,7 +1519,7 @@ struct FoldKvCache::Impl {
         skip_radar = false;
         v2bit = false;
         use_residual = true;
-        res_var_scale = 0.5f;
+        res_var_scale = 0.0f;
         mu_ready = false;
         ready = false;
     }
@@ -1529,7 +1576,7 @@ bool FoldKvCache::init(int n_head, int n_head_kv, int head_dim, int max_ctx,
     if (const char * e = std::getenv("G9_FOLD_RESIDUAL")) {
         impl_->use_residual = (std::atoi(e) != 0);
     }
-    impl_->res_var_scale = 0.5f;
+    impl_->res_var_scale = 0.0f;
     if (const char * e = std::getenv("G9_FOLD_RES_VAR")) {
         impl_->res_var_scale = std::max(0.0f, std::min(1.0f, std::strtof(e, nullptr)));
     }
