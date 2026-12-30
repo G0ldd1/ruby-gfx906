@@ -88,6 +88,7 @@ template <ggml_type T, int NT>
 __global__ void __launch_bounds__(512) k_mv_q8_items(const uint8_t * __restrict__ W0, size_t mat_bytes, const int2 * __restrict__ items,
         const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
     const int2 it = items[blockIdx.z];
+    if (it.x < 0) return;
     mv_q8_body<T, NT>(W0 + (size_t) it.x * mat_bytes, y + (int64_t) it.y * ys, ys, out + (int64_t) it.y * os, os, N, nsb_full, rem, W_tail, rg_bytes, 0);
 }
 

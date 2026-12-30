@@ -1745,21 +1745,26 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
         // ---- fused fp16 prefill path: zero k_f2h4 / k_h2f4, zero wasted q8_, fp16 P2P all-reduce
         const DevMat * W4[4] = {&Wq, &Wk, &Wv, &Wg};
         gemm_->run_multi_h(W4, 4, xn_.p, fg_.p, nt);
-        if (use_fold && p0 > 0) {
-            fold_kv_[il]->materialize_prefill(fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
-                                              kc_[il].as<__half>(), vc_[il].as<__half>(), p0, st_);
-        }
         const int64_t nq = (int64_t) Hq * HD, nk = (int64_t) Hkv * HD, ntot = 2 * nq + 2 * nk;
+        if (use_fold) FoldKvCache::wait_prefill_ingest(st_);
         kv_tags([&](auto kq, auto vq) {
             k_gl_qk_h<decltype(kq)::value, decltype(vq)::value><<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(fg_.as<__half>(), ntot, V(il, "attn_q_norm.weight"),
                 V(il, "attn_k_norm.weight"), q_.as<__half>(), use_fold ? fold_pf_k_.p : kc_[il].p, use_fold ? fold_pf_v_.p : vc_[il].p,
                 nt, Hq, Hkv, c.eps, p0, swa ? ring_ : 0, W_, swa ? 1 : 0, ts, c.attn_scale, k_rb_, v_rb_);
         });
-        attn_pf_h(il, nt, p0, q_.p, fg_.p, ntot, nq + 2 * nk, ao_.p);
+        int pf_p0 = p0;
+        if (use_fold && p0 > 0) {
+            // q_ is already scaled by c.attn_scale in k_gl_qk_h, so pass attn_scale = 1.0f
+            pf_p0 = fold_kv_[il]->materialize_sparse_prefill(
+                q_.p, true, fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
+                kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, 1.0f, st_);
+        }
         if (use_fold) {
             fold_kv_[il]->ingest_prefill(fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
-                                         kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, st_);
+                                         kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, st_,
+                                         {}, {}, (pf_p0 < p0) ? pf_p0 : -1);
         }
+        attn_pf_h(il, nt, pf_p0, q_.p, fg_.p, ntot, nq + 2 * nk, ao_.p);
         gemm_->run_h(Wo, ao_.p, fg_.p, nt);
         if (comm_) {
             ts_sum_h(fg_.p, t_.as<float>(), (size_t) nt * E);
@@ -1815,10 +1820,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
         mv(Wk, nullptr, q8_.p, k_.as<float>(), nt);
         mv(Wv, nullptr, q8_.p, v_.as<float>(), nt);
     }
-    if (use_fold && nt > 1 && p0 > 0) {
-        fold_kv_[il]->materialize_prefill(fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
-                                          kc_[il].as<__half>(), vc_[il].as<__half>(), p0, st_);
-    }
+    if (use_fold) FoldKvCache::wait_prefill_ingest(st_);
     kv_tags([&](auto kq, auto vq) {
     constexpr bool KQ8 = decltype(kq)::value, VQ8 = decltype(vq)::value;
     if (multi_)
@@ -1838,12 +1840,23 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
         fold_kv_[il]->ingest(kc_[il].as<__half>(), vc_[il].as<__half>(), p0, st_, true);
     }
     const bool pf = gemm && nt > NMAX;
-    if (pf) attn_pf(il, nt, p0);
-    else attn_dec(il, nt, p0);   // also the q8_1 of ao_ into q8_
+    int pf_p0 = p0;
+    if (use_fold && nt > 1 && p0 > 0) {
+        if (pf)
+            pf_p0 = fold_kv_[il]->materialize_sparse_prefill(
+                q_.as<float>(), false, fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
+                kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, c.attn_scale, st_);
+        else
+            fold_kv_[il]->materialize_prefill(fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
+                                              kc_[il].as<__half>(), vc_[il].as<__half>(), p0, st_);
+    }
     if (use_fold && nt > 1) {
         fold_kv_[il]->ingest_prefill(fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
-                                     kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, st_);
+                                     kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, st_,
+                                     {}, {}, (pf_p0 < p0) ? pf_p0 : -1);
     }
+    if (pf) attn_pf(il, nt, pf_p0);
+    else attn_dec(il, nt, p0);   // also the q8_1 of ao_ into q8_
     if (gemm) gemm_->run(Wo, ao_.as<float>(), (int64_t) Hq * HD, t_.as<float>(), E, nt);
     else mv(Wo, ao_.as<float>(), Wo.quant() ? q8_.p : nullptr, t_.as<float>(), nt);
     ts_sum(t_.as<float>(), (size_t) nt * E);

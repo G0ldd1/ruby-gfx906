@@ -184,9 +184,11 @@ __global__ void affine_dot(const uint8_t *weights, const Activation *x, float *o
     if (!l)
         out[z * N + row] = sum + bias;
 }
-template <bool Relu, bool Even> __global__ void pack(const float *x, Activation *out, int n) {
+template <bool Relu, bool Even>
+__global__ void pack(const float *x, Activation *out, int n, const int *used_rows = nullptr, int cols = 0) {
+    int limit = used_rows ? (*used_rows * cols) : n;
     int i = blockIdx.x * 256 + threadIdx.x;
-    if (i >= n)
+    if (i >= limit)
         return;
     float v = x[i];
     if constexpr (Relu) {
@@ -214,9 +216,11 @@ __global__ void square(float *x, int n) {
 }
 // Scatter into contiguous, independently padded expert rows. The inverse
 // permutation lets the residual sum in the original selection order.
-__global__ void group(const int *ids, int count, int width, int up, int down, int *perm, int *src, int2 *iu,
+// Tail slots in [total, max_n) are marked with expert = -1 so downstream
+// kernels exit immediately without a host hipStreamSynchronize.
+__global__ void group(const int *ids, int count, int width, int up, int down, int max_n, int *perm, int *src, int2 *iu,
                       int2 *idn, int *total) {
-    __shared__ int counts[128], offset[128], begin[128];
+    __shared__ int counts[128], offset[128], begin[128], s_total;
     int e = threadIdx.x;
     counts[e] = 0;
     offset[e] = 0;
@@ -235,17 +239,25 @@ __global__ void group(const int *ids, int count, int width, int up, int down, in
         idn[i / down] = make_int2(e, i);
     for (int i = start + counts[e]; i < end; i++)
         src[i] = 0;
-    if (e == 127)
+    if (e == 127) {
         *total = end;
+        s_total = end;
+    }
     __syncthreads();
+    for (int k = s_total / up + e; k < max_n / up; k += 128)
+        iu[k] = make_int2(-1, 0);
+    for (int k = s_total / down + e; k < max_n / down; k += 128)
+        idn[k] = make_int2(-1, 0);
     for (int j = e; j < count; j += 128) {
         int h = ids[j], r = begin[h] + atomicAdd(offset + h, 1);
         perm[j] = r;
         src[r] = j / 6;
     }
 }
-__global__ void gather(const int *src, const int *x, int *out) {
+__global__ void gather(const int *src, const int *x, int *out, const int *used) {
     int t = blockIdx.x;
+    if (t >= *used)
+        return;
     for (int i = threadIdx.x; i < 756; i += 256)
         out[t * 756 + i] = x[src[t] * 756 + i];
 }
@@ -330,6 +342,179 @@ __global__ void attention(float *out, const float *q, const __half *cache, const
     }
     out[i] = a / d;
     out[i + 64] = b / d;
+}
+// Query-tiled, GQA-shared (G=16) FP16 FlashPrefill for Cascade-3 (NoPE, H=32, HK=2, D=128).
+// Each 512-thread block owns 1 KV head x 8 query tokens x 16 GQA heads = 128 query vectors,
+// sharing each 64-key KV tile across all 128 queries via GFX906 fdot2 (128x less KV HBM traffic).
+constexpr int PF2_TQ = 8;
+constexpr int PF2_THREADS = 512;
+typedef _Float16 pf2_h2 __attribute__((ext_vector_type(2)));
+typedef _Float16 pf2_h8 __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ pf2_h2 pf2_pair(pf2_h8 x, int i) {
+    return pf2_h2{x[2 * i], x[2 * i + 1]};
+}
+
+__global__ void __launch_bounds__(PF2_THREADS, 2) attention_pf2(
+        float * __restrict__ out, const float * __restrict__ q, const __half * __restrict__ cache,
+        int pos0, int T) {
+    constexpr int H = 32, G = 16, D = 128, KT = 64, N = PF2_THREADS / 16;
+    constexpr float scale = 0.08838834765f;
+    static_assert(N * 4 == PF2_TQ * G && N * 2 == KT && sizeof(pf2_h8) == 16, "Cascade PF2 tile");
+    __shared__ pf2_h8 qs[N * 4 * 16];   // 32 KiB: [group][head in group][8 dims]
+    __shared__ pf2_h8 kp[KT * 16];      // 16 KiB: K [key][8 dims] or P [group][key pair]
+    __shared__ pf2_h8 vs[N * 2 * 16];   // 16 KiB: [key pair][low/high four dims][lane]
+
+    const int tid = threadIdx.x, group = tid >> 4, lane = tid & 15;
+    const int hk = blockIdx.x, t0 = blockIdx.y * PF2_TQ;
+    const int t = t0 + (group >> 2), h0 = hk * G + (group & 3) * 4;
+    const int tq = min(t, T - 1);
+    const int pos = pos0 + tq, first = pos0 + t0, last = pos0 + (min(t0 + PF2_TQ, T) - 1);
+
+    const int qxor = group & 7, kxor = lane & 7;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const float4 * src = (const float4 *) (q + ((int64_t) tq * H + h0 + g) * D + lane * 8);
+        const float4 a = src[0], b = src[1];
+        qs[group * 64 + g * 16 + (lane ^ qxor)] =
+            pf2_h8{(_Float16) a.x, (_Float16) a.y, (_Float16) a.z, (_Float16) a.w,
+                   (_Float16) b.x, (_Float16) b.y, (_Float16) b.z, (_Float16) b.w};
+    }
+
+    constexpr float initial = -1.0e30f, masked = -2.0e30f;
+    float m[4], z[4], acc[4][8];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        m[g] = initial;
+        z[g] = 0.0f;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) acc[g][d] = 0.0f;
+    }
+
+    // Cascade KV cache layout: [pos, 512] halves = [pos, 64] pf2_h8 packets; K at +hk*16, V at +32+hk*16.
+    const pf2_h8 * keys = (const pf2_h8 *) (cache + hk * 128);
+    const pf2_h8 * vals = keys + 32;
+    const int kw = group * 32 + (lane ^ ((group >> 1) & 7));
+    const int pwxor = (group & 1) << 2;
+    const int pw = group * 32 + (lane ^ pwxor);
+
+    auto row_pair = [&](int kb) -> int2 {
+        const int kp_idx = kb + min(2 * group, last - kb);
+        return make_int2(kp_idx, kp_idx + (kp_idx < last));
+    };
+    int2 rows = row_pair(0);
+    pf2_h8 k0 = keys[(int64_t) rows.x * 64 + lane];
+    pf2_h8 k1 = keys[(int64_t) rows.y * 64 + lane];
+
+#pragma unroll 1
+    for (int kb = 0; ; kb += KT) {
+        const bool more = last - kb >= KT;
+        __syncthreads();
+        kp[kw] = k0;
+        kp[kw + 16] = k1;
+        __syncthreads();
+
+        const pf2_h8 v0 = vals[(int64_t) rows.x * 64 + lane];
+        const pf2_h8 v1 = vals[(int64_t) rows.y * 64 + lane];
+        float s[4][4] = {};
+#pragma unroll 1
+        for (int c = 0; c < 16; ++c) {
+            pf2_h8 qr[4], kr[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                qr[i] = qs[group * 64 + i * 16 + (c ^ qxor)];
+                kr[i] = kp[lane * 64 + i * 16 + (c ^ kxor)];
+            }
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const pf2_h2 a = pf2_pair(qr[g], e);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        s[g][j] = __builtin_amdgcn_fdot2(a, pf2_pair(kr[j], e), s[g][j], false);
+                }
+            }
+        }
+
+        vs[group * 32 + lane] = __builtin_shufflevector(v0, v1, 0, 8, 1, 9, 2, 10, 3, 11);
+        vs[group * 32 + lane + 16] = __builtin_shufflevector(v0, v1, 4, 12, 5, 13, 6, 14, 7, 15);
+        __syncthreads();
+
+#pragma unroll
+        for (int g = 0; g < 4; ++g)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) s[g][j] *= scale;
+
+        if (first - kb < KT - 1) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const bool valid = (lane * 4 + j) <= (pos - kb);
+#pragma unroll
+                for (int g = 0; g < 4; ++g) s[g][j] = valid ? s[g][j] : masked;
+            }
+        }
+
+        pf2_h8 p0 = {}, p1 = {};
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            float mx = fmaxf(fmaxf(s[g][0], s[g][1]), fmaxf(s[g][2], s[g][3]));
+#pragma unroll
+            for (int x = 1; x < 16; x <<= 1) mx = fmaxf(mx, __shfl_xor(mx, x, 64));
+            const float mn = fmaxf(m[g], mx), cf = expf(m[g] - mn);
+            m[g] = mn;
+#pragma unroll
+            for (int d = 0; d < 8; ++d) acc[g][d] *= cf;
+            float w[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) w[j] = expf(s[g][j] - mn);
+            z[g] = z[g] * cf + ((w[0] + w[1]) + (w[2] + w[3]));
+            p0[2 * g]     = (_Float16) (w[0] * 32768.0f);
+            p0[2 * g + 1] = (_Float16) (w[1] * 32768.0f);
+            p1[2 * g]     = (_Float16) (w[2] * 32768.0f);
+            p1[2 * g + 1] = (_Float16) (w[3] * 32768.0f);
+        }
+        kp[pw] = p0;
+        kp[pw + 16] = p1;
+        __syncthreads();
+
+        if (more) {
+            rows = row_pair(kb + KT);
+            k0 = keys[(int64_t) rows.x * 64 + lane];
+            k1 = keys[(int64_t) rows.y * 64 + lane];
+        }
+#pragma unroll 1
+        for (int i = 0; i < 16; ++i) {
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int pair = 2 * i + j;
+                const pf2_h8 p = kp[group * 32 + (i ^ pwxor) + j * 16];
+                const pf2_h8 a = vs[pair * 32 + lane], b = vs[pair * 32 + lane + 16];
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const pf2_h2 w = pf2_pair(p, g);
+#pragma unroll
+                    for (int d = 0; d < 4; ++d) {
+                        acc[g][d] = __builtin_amdgcn_fdot2(w, pf2_pair(a, d), acc[g][d], false);
+                        acc[g][d + 4] = __builtin_amdgcn_fdot2(w, pf2_pair(b, d), acc[g][d + 4], false);
+                    }
+                }
+            }
+        }
+        if (!more) break;
+    }
+
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+#pragma unroll
+        for (int x = 1; x < 16; x <<= 1) z[g] += __shfl_xor(z[g], x, 64);
+        const float norm = (1.0f / z[g]) * (1.0f / 32768.0f);
+        if (t < T) {
+            float4 * dst = (float4 *) (out + ((int64_t) t * H + h0 + g) * D + lane * 8);
+            dst[0] = make_float4(acc[g][0] * norm, acc[g][1] * norm, acc[g][2] * norm, acc[g][3] * norm);
+            dst[1] = make_float4(acc[g][4] * norm, acc[g][5] * norm, acc[g][6] * norm, acc[g][7] * norm);
+        }
+    }
 }
 __global__ void save(__half *dst, const float *src, int batch, const int *pos) {
     dst += 512 * (*pos);
@@ -722,7 +907,9 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                         dense(l.v, b + 256 * batch, y, batch, true);
                     }
                 }
+                static const bool use_pf2 = !getenv("G9_CASCADE_PF2") || atoi(getenv("G9_CASCADE_PF2")) != 0;
                 if (kv_fold_) {
+                    FoldKvCache::wait_prefill_ingest(stream);
                     if (batch == 1) {
                         int slot = fold_hot_slot(pos, FOLD_HOT_SINK_CAP);
                         save_slot<<<8, 64, 0, stream>>>(cache, b, slot);
@@ -731,18 +918,32 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                             attention<<<dim3(32, 1), 512, 0, stream>>>(c, a, cache, base);
                     } else {
                         __half *pf = fold_pf.as<__half>();
-                        if (pos > 0)
-                            fold_kv[ai]->materialize_prefill(pf, pf + 256, cache, cache + 256, pos, stream, cascade_lay, cascade_lay);
                         save<<<dim3(8, batch), 64, 0, stream>>>(pf, b, batch, base);
-                        attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, pf, base);
-                        fold_kv[ai]->ingest_prefill(pf, pf + 256, cache, cache + 256, pos, batch, stream, cascade_lay, cascade_lay);
+                        int pf_pos = pos;
+                        if (pos > 0) {
+                            if (use_pf2)
+                                pf_pos = fold_kv[ai]->materialize_sparse_prefill(
+                                    a, false, pf, pf + 256, cache, cache + 256,
+                                    pos, batch, 0.08838834765f, stream, cascade_lay, cascade_lay);
+                            else
+                                fold_kv[ai]->materialize_prefill(pf, pf + 256, cache, cache + 256, pos, stream, cascade_lay, cascade_lay);
+                        }
+                        fold_kv[ai]->ingest_prefill(pf, pf + 256, cache, cache + 256, pos, batch, stream, cascade_lay, cascade_lay,
+                                                    (pf_pos < pos) ? pf_pos : -1);
+                        if (use_pf2)
+                            attention_pf2<<<dim3(2, (batch + PF2_TQ - 1) / PF2_TQ), PF2_THREADS, 0, stream>>>(c, a, pf, pf_pos, batch);
+                        else
+                            attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, pf, base);
                     }
                     dense(l.out, z, c, batch);
                     cache += size_t(kv_rows_per_layer) * 512;
                     ++ai;
                 } else {
                     save<<<dim3(8, batch), 64, 0, stream>>>(cache, b, batch, base);
-                    attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, cache, base);
+                    if (batch > 1 && use_pf2)
+                        attention_pf2<<<dim3(2, (batch + PF2_TQ - 1) / PF2_TQ), PF2_THREADS, 0, stream>>>(c, a, cache, pos, batch);
+                    else
+                        attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, cache, base);
                     dense(l.out, z, c, batch);
                     cache += size_t(capacity) * 512;
                     ++ai;
@@ -771,17 +972,19 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                     quant(b, tmp, 1856, 6, true);
                     mv_q8_ids(*l.down, ids, 6, tmp, 1856 / 32, c, 2688, stream);
                 } else {
-                    int width = std::max(l.upWidth, l.downWidth), n = 0;
-                    group<<<1, 128, 0, stream>>>(ids, 6 * batch, width, l.upWidth, l.downWidth, perm, src, iu, idn,
+                    const int width = std::max(l.upWidth, l.downWidth);
+                    const int max_n = std::min(padded, ((batch * 6 + std::min(128, batch * 6) * (width - 1)) / width) * width);
+                    group<<<1, 128, 0, stream>>>(ids, 6 * batch, width, l.upWidth, l.downWidth, max_n, perm, src, iu, idn,
                                                  used);
-                    G9_CK(hipMemcpyAsync(&n, used, 4, hipMemcpyDeviceToHost, stream));
-                    G9_CK(hipStreamSynchronize(stream));
-                    if (n < batch * 6 || n > padded || n % width)
-                        throw std::runtime_error("Cascade invalid expert group size");
-                    gather<<<n, 256, 0, stream>>>(src, (int *)qbuf, (int *)tmp);
-                    mv_q8_items(*l.up, (int *)iu, n / l.upWidth, tmp, 2688 / 32, b, 1856, stream);
-                    quant(b, tmp, 1856, n, true);
-                    mv_q8_items(*l.down, (int *)idn, n / l.downWidth, tmp, 1856 / 32, c, 2688, stream);
+                    gather<<<max_n, 256, 0, stream>>>(src, (int *)qbuf, (int *)tmp, used);
+                    mv_q8_items(*l.up, (int *)iu, max_n / l.upWidth, tmp, 2688 / 32, b, 1856, stream);
+                    if (e.even)
+                        pack<true, true><<<(max_n * 1856 + 255) / 256, 256, 0, stream>>>(
+                            b, reinterpret_cast<Activation *>(tmp), max_n * 1856, used, 1856);
+                    else
+                        pack<true, false><<<(max_n * 1856 + 255) / 256, 256, 0, stream>>>(
+                            b, reinterpret_cast<Activation *>(tmp), max_n * 1856, used, 1856);
+                    mv_q8_items(*l.down, (int *)idn, max_n / l.downWidth, tmp, 1856 / 32, c, 2688, stream);
                 }
                 dense(l.sharedUp, a, y, batch, true);
                 if (batch >= 16 && e.wide)
