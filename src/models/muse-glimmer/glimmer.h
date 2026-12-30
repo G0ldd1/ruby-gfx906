@@ -179,7 +179,7 @@ public:
     // rings can still go back to (min_rewind_of). The rows are the same bytes as from's (g9-gen --check-copy).
     void copy_seq(int from, int n, bool rings = true);
 
-    // ---- prefill: n tokens at n_past .., committed, in chunks of pchunk() (fewer than G9_PF_MIN (25) tokens: forward_n's
+    // ---- prefill: n tokens at n_past .., committed, in chunks of pchunk() (fewer than G9_PF_MIN (pf_min()) tokens: forward_n's
     // matvecs). all_logits (host, n x n_vocab floats, optional): every token's logits. Returns the last token's device logits.
     const float * prefill(const int32_t * toks, int n, float * all_logits = nullptr);
     const float * prefill_embd(const float * rows, int n, float * all_logits = nullptr);   // host rows [n][n_embd]
@@ -248,6 +248,7 @@ private:
     void attn_dec(int il, int nt, int p0);    // nt <= nb_: split-K attention (decode / verify / a matvec pass)
     void attn_pf(int il, int nt, int p0);     // prefill chunk: K-tiled online-softmax rocBLAS
     void attn_pf_h(int il, int nt, int p0, const void * q_scaled, const void * fg_gate, int64_t fg_stride, int64_t gate_off, void * ao_h);
+    int pf_min() const;   // prefill() below this many tokens: passes of NMAX columns
     void mv(const DevMat & W, const float * x, const void * xq, float * out, int nt);   // xq: x's q8_1 (null: quantise x)
     // k_gl_w4 (gl_w4.h: gl_w4_mv, one launch for up to 4 Q4_K matrices on the same q8_1 rows) for this Q4_K product of nt columns
     bool use_w4(const DevMat & W, int nt) const { return w4min_ > 0 && nt >= w4min_ && gl_w4_ok(W); }
@@ -269,7 +270,7 @@ private:
     hipStream_t st_ = nullptr;
     std::unique_ptr<Gemm> gemm_;
     void * blas_ = nullptr;                   // rocblas_handle (prefill attention)
-    int n_past_ = 0, last_n_ = 0, pm_ = 512, pf_min_ = 25;
+    int n_past_ = 0, last_n_ = 0, pm_ = 512, pf_min_ = -1;
     int nb_ = NMAX;                           // rows a matvec pass at most (NMAX .. BMAX)
     bool batch_layout_ok_ = false;                     // eligible layer layout for multi-sequence decode
     // tensor split: rank 0 owns ts_ (the comm, rank 1's object, its worker); comm_ is set on both

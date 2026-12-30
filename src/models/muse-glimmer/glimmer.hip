@@ -1255,7 +1255,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
                 (long long) v_loc_, (long long) v_loc_, comm_->dev[0], comm_->dev[1]);
 
     pm_ = std::max(NMAX + 1, env_int("G9_PCHUNK", o.prefill_chunk));
-    pf_min_ = env_int("G9_PF_MIN", NMAX + 1);
+    pf_min_ = env_int("G9_PF_MIN", -1);
     nb_ = std::max(nb_, std::min(BMAX, o.n_batch));
     if (part_ly_) nb_ = NMAX;   // a pipeline stage's other half runs prefill chunks only
     T_ = std::max(pm_, nb_);
@@ -2236,11 +2236,19 @@ void Glimmer::pass_multi(const MultiSeg * segs, int nseg, int nt) {
 
 const float * Glimmer::logits_n(int i) const { return logits_.as<float>() + (size_t) i * v_loc_; }
 
+// Pieces of up to 64 tokens, a short follow-up of a chat, are read in passes of NMAX columns, as drafts are checked: the prompt GEMMs
+// have a floor of about 0.5 s. With k_gl_w4 the two meet at about 80 tokens with Q4_K_M and at 110 or more with UD-Q4_K_XL (MI50, 7k and
+// 29k tokens of context). G9_PF_MIN: another bound.
+int Glimmer::pf_min() const {
+    if (pf_min_ >= 0) return pf_min_;
+    return comm_ || part_ly_ || !use_w4(M(0, "ffn_up.weight"), NMAX) ? NMAX + 1 : 65;
+}
+
 // n rows (host): token ids (toks) or embedding rows (rows), in chunks; committed
 const float * Glimmer::prefill_any(const int32_t * toks, const float * rows, int n, float * all_logits) {
     if (n < 1) throw std::runtime_error("glimmer: empty prefill");
     const int E = c_.n_embd;
-    const int ch = n < pf_min_ ? NMAX : pm_;
+    const int ch = n < pf_min() ? NMAX : pm_;
     const float * lg = nullptr;
     std::vector<float> buf;
     for (int j0 = 0; j0 < n; j0 += ch) {
