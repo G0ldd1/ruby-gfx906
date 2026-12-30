@@ -611,7 +611,7 @@ Flint::Flint(const GGUFFile & f, const FlintConfig & c, const FlintOptions & o) 
     w_.load(f, flint_is_mat, [&](const TensorInfo & t) { return t.name == "token_embd.weight"; });
     emb_ = &f.at("token_embd.weight");
     const int E = c.n_embd, H = c.n_head, HK = c.n_head_kv, D = c.head_dim, KU = c.n_expert_used, F = c.expert_ff, T = T_;
-    kv_fold_ = (o.kv_fold || fold_kv_enabled(0)) && D == FOLD_D;
+    kv_fold_ = (o.kv_fold || fold_kv_enabled(0)) && (D == 128 || D == 256);
     L_.resize(c.n_layer);
     if (kv_fold_) fold_kv_.resize(c.n_layer);
     size_t kvb = 0, fold_bytes = 0;
@@ -629,7 +629,7 @@ Flint::Flint(const GGUFFile & f, const FlintConfig & c, const FlintOptions & o) 
         kvb += 2 * b;
         if (fold_ly) {
             fold_kv_[i] = std::make_unique<FoldKvCache>();
-            fold_kv_[i]->init(HK, o.n_ctx);
+            fold_kv_[i]->init(H, HK, D, o.n_ctx);
             fold_bytes += fold_kv_[i]->bytes();
             ++n_folded;
         }
@@ -680,7 +680,7 @@ Flint::Flint(const GGUFFile & f, const FlintConfig & c, const FlintOptions & o) 
 void Flint::reset() {
     n_past_ = 0; hw_ = 0;
     if (kv_fold_) {
-        for (auto & fk : fold_kv_) if (fk) fk->reset(st_);
+        for (auto & fk : fold_kv_) if (fk) fk->reset();
         G9_CK(hipStreamSynchronize(st_));
     }
 }
@@ -910,16 +910,20 @@ void Flint::layer(int il) {
         k_qkv<<<dim3(H + 2 * HK, 1), 128, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(p + "attn_q_norm.weight"), V(p + "attn_k_norm.weight"),
                                                     H, HK, c.eps, 0, ts, (__half *) ly.k.p, (__half *) ly.v.p, slot, 0, ly.rows, nullptr);
         fold_kv_[il]->ingest((const __half *) ly.k.p, (const __half *) ly.v.p, n_past_, st_, true, hot_lay);
-        fold_kv_[il]->decode_attn(q_.as<float>(), (const __half *) ly.k.p, (const __half *) ly.v.p,
-                                  at_.as<float>(), H, n_past_ + 1, scale, st_, true, hot_lay, sink);
-        quantize_q8_1(at_.as<float>(), oq_.p, (int64_t) H * D, 1, st_);
+        if (fold_kv_[il]->decode_attn(q_.as<float>(), (const __half *) ly.k.p, (const __half *) ly.v.p,
+                                      nullptr, at_.as<float>(), n_past_ + 1, scale, st_, true, hot_lay, sink)) {
+            quantize_q8_1(at_.as<float>(), oq_.p, (int64_t) H * D, 1, st_);
+        } else {
+            k_attn<false><<<dim3(H, 1, 1), 256, 0, st_>>>(q_.as<float>(), (const __half *) ly.k.p, (const __half *) ly.v.p, H / HK, n_past_, 0,
+                0, ly.rows, sink, scale, at_.as<float>(), (Q8B *) oq_.p, nullptr, att_smin_, nullptr, nullptr);
+        }
     } else {
         __half * k_dst = use_fold ? (__half *) fold_pf_k_.p : (__half *) ly.k.p;
         __half * v_dst = use_fold ? (__half *) fold_pf_v_.p : (__half *) ly.v.p;
         const int kv_rows = use_fold ? o_.n_ctx : ly.rows;
         if (use_fold && n_past_ > 0) {
-            fold_kv_[il]->materialize_prefill((const __half *) ly.k.p, (const __half *) ly.v.p,
-                                              k_dst, v_dst, n_past_, st_, true, hot_lay, pf_lay);
+            fold_kv_[il]->materialize_prefill(k_dst, v_dst, (const __half *) ly.k.p, (const __half *) ly.v.p,
+                                              n_past_, st_, pf_lay, hot_lay);
         }
         k_qkv<<<dim3(H + 2 * HK, T), 128, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(p + "attn_q_norm.weight"), V(p + "attn_k_norm.weight"),
                                                     H, HK, c.eps, ly.rope ? 1 : 0, ts, k_dst, v_dst, n_past_, ly.ring, kv_rows, dpos_);
@@ -963,7 +967,7 @@ void Flint::layer(int il) {
         }
         if (use_fold) {
             fold_kv_[il]->ingest_prefill(k_dst, v_dst, (__half *) ly.k.p, (__half *) ly.v.p,
-                                         n_past_, T, st_, true, pf_lay, hot_lay);
+                                         n_past_, T, st_, pf_lay, hot_lay);
         }
     }
     static const bool nanchk = getenv("G9_FLINT_NAN") != nullptr;   // debug: the first non-finite value, by stage

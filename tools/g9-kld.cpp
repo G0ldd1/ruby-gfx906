@@ -90,7 +90,7 @@ int main(int argc, char ** argv) {
         cm = std::make_unique<Cascade>(f, (int) n_ctx, fold_kv_enabled(kv_type));
     } else if (mc.arch == Arch::NEMOCHONK) {
         if (pf) { lead = true; pf = false; }
-        try { nm = std::make_unique<NemoChonk>(f, n_ctx, {}, fold_kv_enabled(kv_type)); }
+        try { nm = std::make_unique<NemoChonk>(f, n_ctx, std::string{}, fold_kv_enabled(kv_type)); }
         catch (const std::exception & e) { fprintf(stderr, "g9-kld: %s\n", e.what()); return 1; }
     } else {
         InkOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true;   // --prefill: chunks of G9_INK_UB (1024) tokens through Inkling::forward

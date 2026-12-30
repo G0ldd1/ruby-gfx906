@@ -540,7 +540,7 @@ Cascade::Cascade(const GGUFFile &f, int ctx, bool kv_fold) : capacity(ctx), kv_f
         size_t fold_bytes = 0;
         for (int ai = 0; ai < 6; ++ai) {
             fold_kv[ai] = std::make_unique<FoldKvCache>();
-            fold_kv[ai]->init(2, ctx);
+            fold_kv[ai]->init(32, 2, 128, ctx);
             fold_bytes += fold_kv[ai]->bytes();
         }
         fprintf(stderr, "cascade: Fold-KV v4.1 active on 6 NoPE attention layers (Hkv=2, G=16, ctx=%d, ring_hot=%d, archive=%.1f MB + pf_scratch=%.1f MB)\n",
@@ -561,7 +561,7 @@ void Cascade::reset() {
     G9_CK(hipMemsetAsync(state.p, 0, state.n, engine->stream));
     if (kv_fold_) {
         for (auto &fk : fold_kv)
-            if (fk) fk->reset(engine->stream);
+            if (fk) fk->reset();
     }
 }
 hipStream_t Cascade::stream() const { return engine->stream; }
@@ -723,14 +723,15 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                         int slot = fold_hot_slot(pos, FOLD_HOT_SINK_CAP);
                         save_slot<<<8, 64, 0, stream>>>(cache, b, slot);
                         fold_kv[ai]->ingest(cache, cache + 256, pos, stream, true, cascade_lay);
-                        fold_kv[ai]->decode_attn(a, cache, cache + 256, c, 32, pos + 1, 0.08838834765f, stream, true, cascade_lay);
+                        if (!fold_kv[ai]->decode_attn(a, cache, cache + 256, nullptr, c, pos + 1, 0.08838834765f, stream, true, cascade_lay))
+                            attention<<<dim3(32, 1), 512, 0, stream>>>(c, a, cache, base);
                     } else {
                         __half *pf = fold_pf.as<__half>();
                         if (pos > 0)
-                            fold_kv[ai]->materialize_prefill(cache, cache + 256, pf, pf + 256, pos, stream, true, cascade_lay, cascade_lay);
+                            fold_kv[ai]->materialize_prefill(pf, pf + 256, cache, cache + 256, pos, stream, cascade_lay, cascade_lay);
                         save<<<dim3(8, batch), 64, 0, stream>>>(pf, b, batch, base);
                         attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, pf, base);
-                        fold_kv[ai]->ingest_prefill(pf, pf + 256, cache, cache + 256, pos, batch, stream, true, cascade_lay, cascade_lay);
+                        fold_kv[ai]->ingest_prefill(pf, pf + 256, cache, cache + 256, pos, batch, stream, cascade_lay, cascade_lay);
                     }
                     dense(l.out, z, c, batch);
                     cache += size_t(kv_rows_per_layer) * 512;

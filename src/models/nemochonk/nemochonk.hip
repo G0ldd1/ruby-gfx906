@@ -432,7 +432,7 @@ class NemoChonk::Impl {
 public:
     Impl(const GGUFFile & f, int ctx, bool side = false, bool kv_fold = false)
         : file(f), cfg(load_nemochonk_config(f)), context(ctx),
-          kv_fold_((kv_fold || fold_kv_enabled(0)) && !side && (cfg.head_dim % FOLD_D == 0)),
+          kv_fold_((kv_fold || fold_kv_enabled(0)) && !side && (cfg.head_dim % 128 == 0)),
           kv_hot_rows(kv_fold_ ? std::min(ctx, FOLD_HOT_RING_CAP) : ctx) {
         if (cfg.draft_only != side || cfg.nextn != int(side))
             throw std::runtime_error("NemoChonk expected separate trunk and single-block draft GGUFs");
@@ -467,11 +467,11 @@ public:
             fold_kv.resize(layers.size());
             size_t fold_bytes = 0;
             int n_folded = 0;
-            const int hkv_fold = cfg.head_dim / FOLD_D;
+            const int hkv_fold = cfg.head_dim / 128;
             for (int i = cfg.draft_only ? cfg.layers : 0; i < int(layers.size()); ++i) {
                 if (!cfg.kv_heads[i]) continue;
                 fold_kv[i] = std::make_unique<FoldKvCache>();
-                fold_kv[i]->init(hkv_fold, ctx, /*skip_radar=*/true);
+                fold_kv[i]->init(hkv_fold, hkv_fold, 128, ctx, 0, 10000.0f, /*skip_radar=*/true);
                 fold_bytes += fold_kv[i]->bytes();
                 ++n_folded;
             }
@@ -569,7 +569,7 @@ public:
         if (draft) draft->reset();
         if (state_bytes) G9_CK(hipMemsetAsync(memory.p, 0, state_bytes, s()));
         if (kv_fold_) {
-            for (auto & fk : fold_kv) if (fk) fk->reset(s());
+            for (auto & fk : fold_kv) if (fk) fk->reset();
         }
         G9_CK(hipStreamSynchronize(s()));
         pos = 0;
@@ -942,7 +942,7 @@ private:
                         {w.indexer_proj, aw}});
         else
             project(x, {{w.attn_q, q}, {w.attn_k, tmp}, {w.attn_v, tmp + d}, {w.indexer_attn_k, tmp + 2*d}});
-        const FoldKvLayout fold_lay{size_t(d), size_t(FOLD_D)};
+        const FoldKvLayout fold_lay{size_t(d), size_t(128)};
         if (use_fold) {
             const int slot = fold_hot_slot(pos, FOLD_HOT_SINK_CAP);
             put_half<<<grid(d), block, 0, s()>>>(tmp, cache.k + size_t(slot) * d, d);
@@ -965,7 +965,7 @@ private:
             const int n_gather = std::min(limit, pos + 1);
             fold_kv[layer_idx]->gather_kv(sparse ? device_positions : nullptr, n_gather,
                                           cache.k, cache.v, fold_k_buf.as<__half>(), fold_v_buf.as<__half>(),
-                                          pos + 1, s(), true, fold_lay, fold_lay);
+                                          pos + 1, s(), true, fold_lay);
             attention_tiles<<<dim3(cfg.heads, tiles), block, 0, s()>>>(q, fold_k_buf.as<__half>(), fold_v_buf.as<__half>(),
                 nullptr, attention_partials, d, limit, position);
         } else {
@@ -1100,11 +1100,11 @@ private:
         const int d = cfg.head_dim, index = cfg.index_dim;
         auto * x = b.work[0];
         const bool use_fold = kv_fold_ && layer_idx >= 0 && layer_idx < int(fold_kv.size()) && fold_kv[layer_idx];
-        const FoldKvLayout fold_lay{size_t(d), size_t(FOLD_D)};
+        const FoldKvLayout fold_lay{size_t(d), size_t(128)};
         __half * k_lin = use_fold ? fold_k_buf.as<__half>() : cache.k;
         __half * v_lin = use_fold ? fold_v_buf.as<__half>() : cache.v;
         if (use_fold && pos > 0) {
-            fold_kv[layer_idx]->materialize_prefill(cache.k, cache.v, k_lin, v_lin, pos, s(), true, fold_lay, fold_lay);
+            fold_kv[layer_idx]->materialize_prefill(k_lin, v_lin, cache.k, cache.v, pos, s(), fold_lay, fold_lay);
         }
         batch_project(x, {{w.attn_q, b.work[2]}, {w.attn_k, b.work[3]}, {w.attn_v, b.work[4]},
                           {w.indexer_attn_k, b.work[5]}}, nt);
@@ -1130,7 +1130,7 @@ private:
                 d, cfg.index_top, tiles, nullptr, base);
         }
         if (use_fold) {
-            fold_kv[layer_idx]->ingest_prefill(k_lin, v_lin, cache.k, cache.v, pos, nt, s(), true, fold_lay, fold_lay);
+            fold_kv[layer_idx]->ingest_prefill(k_lin, v_lin, cache.k, cache.v, pos, nt, s(), fold_lay, fold_lay);
         }
         batch_mv(w.attn_output, b.work[6], x, nt);
     }

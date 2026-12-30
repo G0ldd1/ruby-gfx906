@@ -43,6 +43,8 @@ static __device__ __forceinline__ uint32_t fold_ubfe3(uint32_t word, uint32_t bi
 #endif
 }
 
+#if defined(__HIPCC__)
+
 // GFX906 4-way signed INT8 dot product accumulate (v_dot4_i32_i8).
 static __device__ __forceinline__ int32_t fold_sdot4(int32_t a4, int32_t b4, int32_t acc) {
 #if defined(__gfx906__) && defined(__HIP_DEVICE_COMPILE__)
@@ -147,5 +149,7 @@ static __device__ __forceinline__ float fold_max32(float v) {
     v = fmaxf(v, __shfl_xor(v, 1, 32));
     return v;
 }
+
+#endif // defined(__HIPCC__)
 
 } // namespace g9

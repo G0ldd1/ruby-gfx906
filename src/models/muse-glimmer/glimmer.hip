@@ -1173,7 +1173,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         for (int il = 0; il < c.n_layer; ++il) {
             if (!has_layer(il) || c.is_swa[il]) continue;
             fold_kv_[il] = std::make_unique<FoldKvCache>();
-            fold_kv_[il]->init(Hkv, o_.n_ctx);
+            fold_kv_[il]->init(Hq, Hkv, HD, o_.n_ctx);
             fold_bytes += fold_kv_[il]->bytes();
             ++n_folded;
         }
@@ -1359,7 +1359,7 @@ void Glimmer::reset() {
     if (ts_fan()) { ts_run([](Glimmer & r) { r.reset(); }); return; }
     n_past_ = 0; last_n_ = 0; sbase_ = 0; ring_ = 0; tap_n_ = 0;
     if (kv_fold_) {
-        for (auto & fk : fold_kv_) if (fk) fk->reset(st_);
+        for (auto & fk : fold_kv_) if (fk) fk->reset();
     }
     G9_CK(hipStreamSynchronize(st_));
 }
@@ -1374,7 +1374,7 @@ void Glimmer::set_n_past(int n) {
                                  std::to_string(sbase_) + " only (rewind to >= " + std::to_string(min_rewind()) + ", or reset and read again)");
     if (n == 0) {
         sbase_ = 0; ring_ = 0;
-        if (kv_fold_) for (auto & fk : fold_kv_) if (fk) fk->reset(st_);
+        if (kv_fold_) for (auto & fk : fold_kv_) if (fk) fk->reset();
     }
     n_past_ = n; last_n_ = 0;
 }
@@ -1559,18 +1559,19 @@ void Glimmer::attn_dec(int il, int nt, int p0) {
     const GlimmerConfig & c = c_;
     const bool use_fold = kv_fold_ && !c.is_swa[il] && !multi_ && il < (int) fold_kv_.size() && fold_kv_[il];
     if (use_fold && nt == 1) {
-        fold_kv_[il]->decode_attn(q_.as<float>(), kc_[il].as<__half>(), vc_[il].as<__half>(),
-                                  ao_.as<float>(), c.n_head, p0 + 1, c.attn_scale, st_, true);
-        k_gl_fold_gate_q8<<<c.n_head, HD, 0, st_>>>(ao_.as<float>(), g_.as<float>(), (gl_q8_1 *) q8_.p);
-        return;
+        if (fold_kv_[il]->decode_attn(q_.as<float>(), kc_[il].as<__half>(), vc_[il].as<__half>(),
+                                      nullptr, ao_.as<float>(), p0 + 1, c.attn_scale, st_, true)) {
+            k_gl_fold_gate_q8<<<c.n_head, HD, 0, st_>>>(ao_.as<float>(), g_.as<float>(), (gl_q8_1 *) q8_.p);
+            return;
+        }
     }
     const int swa = c.is_swa[il] ? c.n_swa : 0, base = swa ? ring_ : 0, G = c.n_head / c.n_head_kv;
     const int nch = multi_ ? mnch_[swa ? 1 : 0] : dec_nch(nt, p0, swa);
     const GlCol * cols = cols_.as<GlCol>();
     const GlKv * kvt = kvt_.as<GlKv>() + (size_t) il * seqs_.size();
     const dim3 grid(nt, nch, c.n_head_kv);
-    const void * K = use_fold ? fold_pf_k_.p : kc_[il].p;
-    const void * Vv = use_fold ? fold_pf_v_.p : vc_[il].p;
+    const void * K = (use_fold && nt > 1) ? fold_pf_k_.p : kc_[il].p;
+    const void * Vv = (use_fold && nt > 1) ? fold_pf_v_.p : vc_[il].p;
     float * part = part_.as<float>();
     auto launch_dec = [&](auto f16_tag, auto kq8_tag, auto vq8_tag) {
         constexpr bool F16 = decltype(f16_tag)::value, KQ8 = decltype(kq8_tag)::value, VQ8 = decltype(vq8_tag)::value;
@@ -1738,8 +1739,8 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
         const DevMat * W4[4] = {&Wq, &Wk, &Wv, &Wg};
         gemm_->run_multi_h(W4, 4, xn_.p, fg_.p, nt);
         if (use_fold && p0 > 0) {
-            fold_kv_[il]->materialize_prefill(kc_[il].as<__half>(), vc_[il].as<__half>(),
-                                              fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(), p0, st_, true);
+            fold_kv_[il]->materialize_prefill(fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
+                                              kc_[il].as<__half>(), vc_[il].as<__half>(), p0, st_);
         }
         const int64_t nq = (int64_t) Hq * HD, nk = (int64_t) Hkv * HD, ntot = 2 * nq + 2 * nk;
         kv_tags([&](auto kq, auto vq) {
@@ -1750,7 +1751,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
         attn_pf_h(il, nt, p0, q_.p, fg_.p, ntot, nq + 2 * nk, ao_.p);
         if (use_fold) {
             fold_kv_[il]->ingest_prefill(fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
-                                         kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, st_, true);
+                                         kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, st_);
         }
         gemm_->run_h(Wo, ao_.p, fg_.p, nt);
         if (comm_) {
@@ -1808,8 +1809,8 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
         mv(Wv, nullptr, q8_.p, v_.as<float>(), nt);
     }
     if (use_fold && nt > 1 && p0 > 0) {
-        fold_kv_[il]->materialize_prefill(kc_[il].as<__half>(), vc_[il].as<__half>(),
-                                          fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(), p0, st_, true);
+        fold_kv_[il]->materialize_prefill(fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
+                                          kc_[il].as<__half>(), vc_[il].as<__half>(), p0, st_);
     }
     kv_tags([&](auto kq, auto vq) {
     constexpr bool KQ8 = decltype(kq)::value, VQ8 = decltype(vq)::value;
@@ -1834,7 +1835,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
     else attn_dec(il, nt, p0);   // also the q8_1 of ao_ into q8_
     if (use_fold && nt > 1) {
         fold_kv_[il]->ingest_prefill(fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
-                                     kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, st_, true);
+                                     kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, st_);
     }
     if (gemm) gemm_->run(Wo, ao_.as<float>(), (int64_t) Hq * HD, t_.as<float>(), E, nt);
     else mv(Wo, ao_.as<float>(), Wo.quant() ? q8_.p : nullptr, t_.as<float>(), nt);
