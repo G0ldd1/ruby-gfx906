@@ -917,14 +917,22 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                             attention<<<dim3(32, 1), 512, 0, stream>>>(c, a, cache, base);
                     } else {
                         __half *pf = fold_pf.as<__half>();
-                        if (pos > 0)
-                            fold_kv[ai]->materialize_prefill(pf, pf + 256, cache, cache + 256, pos, stream, cascade_lay, cascade_lay);
                         save<<<dim3(8, batch), 64, 0, stream>>>(pf, b, batch, base);
+                        int pf_pos = pos;
+                        if (pos > 0) {
+                            if (use_pf2)
+                                pf_pos = fold_kv[ai]->materialize_sparse_prefill(
+                                    a, false, pf, pf + 256, cache, cache + 256,
+                                    pos, batch, 0.08838834765f, stream, cascade_lay, cascade_lay);
+                            else
+                                fold_kv[ai]->materialize_prefill(pf, pf + 256, cache, cache + 256, pos, stream, cascade_lay, cascade_lay);
+                        }
                         if (use_pf2)
-                            attention_pf2<<<dim3(2, (batch + PF2_TQ - 1) / PF2_TQ), PF2_THREADS, 0, stream>>>(c, a, pf, pos, batch);
+                            attention_pf2<<<dim3(2, (batch + PF2_TQ - 1) / PF2_TQ), PF2_THREADS, 0, stream>>>(c, a, pf, pf_pos, batch);
                         else
                             attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, pf, base);
-                        fold_kv[ai]->ingest_prefill(pf, pf + 256, cache, cache + 256, pos, batch, stream, cascade_lay, cascade_lay);
+                        fold_kv[ai]->ingest_prefill(pf, pf + 256, cache, cache + 256, pos, batch, stream, cascade_lay, cascade_lay,
+                                                    (pf_pos < pos) ? pf_pos : -1);
                     }
                     dense(l.out, z, c, batch);
                     cache += size_t(kv_rows_per_layer) * 512;

@@ -4223,11 +4223,22 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
             c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kv_type_, img_pos_);
     }
     if (mtp_fill_) return;
+    int pf_base = pbase;
+    static const bool apf_old_pf = getenv("G9_ATTN_PF_OLD") != nullptr;
     if (fold_prefill) {
         __half * pfk = fold_pf_k_[fold_dev].as<__half>();
         __half * pfv = fold_pf_v_[fold_dev].as<__half>();
-        if (pbase > 0) fold_kv_[il]->materialize_prefill(pfk, pfv, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), pbase, st_);
-        fold_kv_[il]->ingest_prefill(pfk, pfv, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), pbase, nt, st_);
+        const bool use_sparse_pf = (nt > NMAX && gemm_ && kv_type_ == KV_F16 && !attn_old_ && !apf_old_pf);
+        if (pbase > 0) {
+            if (use_sparse_pf)
+                pf_base = fold_kv_[il]->materialize_sparse_prefill(
+                    q_.as<float>(), false, pfk, pfv, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(),
+                    pbase, nt, c.attn_scale, st_);
+            else
+                fold_kv_[il]->materialize_prefill(pfk, pfv, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), pbase, st_);
+        }
+        fold_kv_[il]->ingest_prefill(pfk, pfv, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), pbase, nt, st_,
+                                     {}, {}, (pf_base < pbase) ? pf_base : -1);
     }
     auto chf = [](int n) { return 32 * (((n + 31) / 32 + attn_nch() - 1) / attn_nch()); };   // decode()'s chunk size for n keys
     const bool a2 = attn2_on() && c.n_head / c.n_head_kv == 6;   // k_attn_split2 (decode, multi-query, prefill groups)
@@ -4254,7 +4265,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     static const bool apf_old = getenv("G9_ATTN_PF_OLD") != nullptr;
     static const bool apf_q8 = getenv("G9_ATTN_PF_Q8") && !strcmp(getenv("G9_ATTN_PF_Q8"), "1");
     if (nt > NMAX && gemm_ && (kv_type_ == KV_F16 || (apf_q8 && pbase + nt <= 4096)) && !attn_old_ && !apf_old) {   // prefill chunk: attention as GEMMs
-        gemm_->attn(q_.as<float>(), Kp_raw, Vp_raw, kv_type_ == KV_TQ4 ? nullptr : gate_.as<float>(), ao_.as<float>(), nt, pbase, c.n_head, c.n_head_kv, hd,
+        gemm_->attn(q_.as<float>(), Kp_raw, Vp_raw, kv_type_ == KV_TQ4 ? nullptr : gate_.as<float>(), ao_.as<float>(), nt, pf_base, c.n_head, c.n_head_kv, hd,
                     c.attn_scale, kv_type_);
         if (kv_type_ == KV_TQ4) k_tq4_inv_gate<<<nt * c.n_head, 256, 0, st_>>>(ao_.as<float>(), gate_.as<float>(), nt * c.n_head);
         out_attn(il, nt);

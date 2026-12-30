@@ -927,14 +927,21 @@ void Flint::layer(int il) {
         __half * k_dst = use_fold ? (__half *) fold_pf_k_.p : (__half *) ly.k.p;
         __half * v_dst = use_fold ? (__half *) fold_pf_v_.p : (__half *) ly.v.p;
         const int kv_rows = use_fold ? o_.n_ctx : ly.rows;
-        if (use_fold && n_past_ > 0) {
-            fold_kv_[il]->materialize_prefill(k_dst, v_dst, (const __half *) ly.k.p, (const __half *) ly.v.p,
-                                              n_past_, st_, pf_lay, hot_lay);
-        }
         k_qkv<<<dim3(H + 2 * HK, T), 128, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(p + "attn_q_norm.weight"), V(p + "attn_k_norm.weight"),
                                                     H, HK, c.eps, ly.rope ? 1 : 0, ts, k_dst, v_dst, n_past_, ly.ring, kv_rows, dpos_);
         const int nswa = ly.swa ? c.n_swa : 0;
         static const int pf_attn = getenv("G9_FLINT_PFA") ? atoi(getenv("G9_FLINT_PFA")) : 1;
+        int pf_past = n_past_;
+        if (use_fold && n_past_ > 0) {
+            if (T > 1 && !vb_ && pf_attn) {
+                pf_past = fold_kv_[il]->materialize_sparse_prefill(
+                    q_.as<float>(), false, k_dst, v_dst, (const __half *) ly.k.p, (const __half *) ly.v.p,
+                    n_past_, T, scale, st_, pf_lay, hot_lay);
+            } else {
+                fold_kv_[il]->materialize_prefill(k_dst, v_dst, (const __half *) ly.k.p, (const __half *) ly.v.p,
+                                                  n_past_, st_, pf_lay, hot_lay);
+            }
+        }
         // decode past G9_FLINT_DA_MIN keys (default 3000; MI50 UD-Q4 tg at depth 2048 / 8192: off 115.6 / 103.8, 3000 115.5 / 107.7 tok/s; depth 32768: 70.5 -> 91.5): k_attn_gq (each K / V row read once for the 8 q heads of its kv
         // head); its grid has the most splits the layer can use (the blocks past the position's split count return)
         const int da_min = flint_da_min();
@@ -963,17 +970,18 @@ void Flint::layer(int il) {
             static const bool pf2 = !getenv("G9_FLINT_PF2") || atoi(getenv("G9_FLINT_PF2")) != 0;
             if (pf2) {
                 k_attn_pf2<<<dim3(HK, (T + PF2_TQ - 1) / PF2_TQ), PF2_THREADS, 0, st_>>>(q_.as<float>(), k_dst, v_dst, H, T,
-                    n_past_, nswa, ly.ring, kv_rows, sink, scale, at_.as<float>());
+                    pf_past, nswa, ly.ring, kv_rows, sink, scale, at_.as<float>());
             } else {
                 constexpr int TQ = 8, KT = 32;
                 k_attn_pf<TQ, KT, 8><<<dim3(HK, (T + TQ - 1) / TQ), 256, 0, st_>>>(q_.as<float>(), k_dst, v_dst, H, T,
-                    n_past_, nswa, ly.ring, kv_rows, sink, scale, at_.as<float>());
+                    pf_past, nswa, ly.ring, kv_rows, sink, scale, at_.as<float>());
             }
             quantize_q8_1(at_.as<float>(), oq_.p, (int64_t) H * D, T, st_);
         }
         if (use_fold) {
             fold_kv_[il]->ingest_prefill(k_dst, v_dst, (__half *) ly.k.p, (__half *) ly.v.p,
-                                         n_past_, T, st_, pf_lay, hot_lay);
+                                         n_past_, T, st_, pf_lay, hot_lay,
+                                         (pf_past < n_past_) ? pf_past : -1);
         }
     }
     static const bool nanchk = getenv("G9_FLINT_NAN") != nullptr;   // debug: the first non-finite value, by stage

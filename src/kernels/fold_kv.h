@@ -209,12 +209,27 @@ public:
                              int pbase, hipStream_t stream,
                              FoldKvLayout lin_layout = {}, FoldKvLayout hot_layout = {});
 
+    // Block-sparse prefill helper (ring mode): given post-RoPE query d_q [nt, n_head, d] and
+    // newly written K/V at d_K_lin[pbase..pbase+nt-1], scores all cold pages via the M_IR INT8
+    // radar, unpacks only the top-k_pf cold pages + hot sinks/tail + new chunk into
+    // d_K_lin[0..n_sparse+nt-1], and returns n_sparse (effective prefix length for attention).
+    // Falls back to dense materialize_prefill() and returns pbase when G9_FOLD_PF_SPARSE=0 or
+    // when cold pages are too few for disjoint compaction.
+    int materialize_sparse_prefill(const void * d_q, bool q_is_f16,
+                                   __half * d_K_lin, __half * d_V_lin,
+                                   const __half * d_K_hot, const __half * d_V_hot,
+                                   int pbase, int nt, float attn_scale, hipStream_t stream,
+                                   FoldKvLayout lin_layout = {}, FoldKvLayout hot_layout = {});
+
     // Prefill helper (ring mode): pack newly aged-out cold pages from linear d_K_lin/d_V_lin
     // into KIVI-3 and update the compact FP16 hot ring buffer d_K_hot/d_V_hot.
+    // When sparse_prefix >= 0 and sparse_prefix < pbase (from materialize_sparse_prefill),
+    // reads newly aged-out cold pages from the compacted tail slice in d_K_lin/d_V_lin.
     void ingest_prefill(const __half * d_K_lin, const __half * d_V_lin,
                         __half * d_K_hot, __half * d_V_hot,
                         int pbase, int nt, hipStream_t stream,
-                        FoldKvLayout lin_layout = {}, FoldKvLayout hot_layout = {});
+                        FoldKvLayout lin_layout = {}, FoldKvLayout hot_layout = {},
+                        int sparse_prefix = -1);
 
     // Gather n_pos arbitrary token positions (from d_positions, or 0..n_pos-1 if null) into
     // contiguous token-major FP16 buffers d_K_out/d_V_out [n_pos, Hkv, d] from KIVI-3 + hot ring.
