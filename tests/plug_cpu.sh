@@ -28,6 +28,8 @@ S=/mnt/models/nemotron
 F=${PLUG_FAMILIES:-qwen35-4b=/mnt/models/dust9b/qwen35-4b/Qwen3.5-4B-IQ4_XS.gguf qwen38=$HOME/LLMs/qwen27b/models/ud/Qwen3.8-27B-UD-IQ3_XXS.gguf
    glimmer=/mnt/models/glimmer/Muse-Glimmer-1.5-30B-Q4_K_M.gguf nemochonk=$S/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf cascade3=$S/Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL.gguf
    inkling=$HOME/LLMs/inkling/models/Inkling-2-Mini-UD-Q4_K_XL.gguf flint=/mnt/models/flint/models/flint-UD-Q4_K_XL.gguf}
+# Gemma 4: a made-up file with its sizes, control tokens and reply format
+python3 -B "$T/testbed/gemma4_file.py" "$OUT/EP-gemma4.gguf" && F="$F gemma4=$OUT/EP-gemma4.gguf" || echo "FAIL EP.plug-gemma4 no test file"
 family() {
   local f=${1%%=*} m=${1#*=} rc
   if [ ! -f "$m" ]; then echo "SKIP EP.plug-$f no file $m"; return; fi

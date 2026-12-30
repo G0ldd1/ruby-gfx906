@@ -515,7 +515,7 @@ def ruby_runs_when_no_engine_does():
         "older interface": ("saves", ("--engine", "toy-old"), {}, "version 2 of the plug-in point"), "chat resume": ("saves", ("--chat-resume", "100"), {}, "not with --chat-resume"),
         "KV in host memory": ("saves", (), {"G9_KV_HOST": "1"}, "not with G9_KV_HOST"), "another card": ("saves", (), cards, "needs a gfx906 card"),
         "only by name": ("saves,byname", (), {}, None)}
-    if family() in ("nemochonk", "cascade3"): del cases["chat resume"], cases["KV in host memory"]   # the server drops the first and refuses the second for these, whichever engine runs
+    if family() in ("nemochonk", "cascade3", "gemma4"): del cases["chat resume"], cases["KV in host memory"]   # the server drops the first and refuses the second for these, whichever engine runs
     def one(x):
         name, (toy, args, env, log) = x
         with serve(toy, *args, env=env) as s:
@@ -567,7 +567,7 @@ def family():
         sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
         from ruby_kit import gguf
         a = gguf.Model(A.model).arch
-        SEEN["family"] = next((f for k, f in (("glimmer", "glimmer"), ("inkling", "inkling"), ("nemotron", "cascade3"), ("flint", "flint"), ("chonk", "nemochonk"), ("mistral", "nemochonk")) if k in a), "qwen")
+        SEEN["family"] = next((f for k, f in (("glimmer", "glimmer"), ("inkling", "inkling"), ("nemotron", "cascade3"), ("flint", "flint"), ("chonk", "nemochonk"), ("mistral", "nemochonk"), ("gemma4", "gemma4")) if k in a), "qwen")
     return SEEN["family"]
 SEEN = {}
 XML = "<tool_call>\n<function=get_weather>\n<parameter=city>\nBergen\n</parameter>\n</function>\n</tool_call>"
@@ -575,6 +575,7 @@ FORMS = {   # think(text), answer(text), call
     "qwen": (lambda t: t + "\n</think>\n\n", lambda t: t, XML),
     "cascade3": (lambda t: t + "\n</think>\n", lambda t: t, XML),
     "nemochonk": (lambda t: "[THINK]" + t + "[/THINK]", lambda t: t, '[TOOL_CALLS]get_weather[ARGS]{"city": "Bergen"}'),
+    "gemma4": (lambda t: "<|channel>thought\n" + t + "\n<channel|>", lambda t: t, "<|tool_call>call:get_weather{city:<|\"|>Bergen<|\"|>}<tool_call|>"),
     "flint": (lambda t: "<think>" + t + "</think>", lambda t: t, "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Bergen</arg_value></tool_call>"),
     "inkling": (lambda t: "<|content_thinking|>" + t + "<|end_message|><|message_model|>", lambda t: "<|content_text|>" + t + "<|end_message|>",
                 'get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Bergen"}}<|end_message|>'),
@@ -633,7 +634,7 @@ def the_family_format_stop_string():
 def the_family_format_thinking_budget():
     if family() == "inkling": return   # Ruby gives Inkling an effort, no budget
     think, answer, _ = FORMS[family()]
-    long = think(words(300)).split("</think>")[0].split("[/THINK]")[0].split("<|eom|>")[0]
+    long = think(words(300)).split("</think>")[0].split("[/THINK]")[0].split("<channel|>")[0].split("<|eom|>")[0]
     r = writes(long + "|||The wheel turns." + ("<|eot|>" if family() == "glimmer" else ""), env={"G9_THINK_ROOM": "1"}, reasoning_budget_tokens=30, reasoning_budget_message="Enough of that.")
     assert r[0].startswith(words(300)[:20]) and r[0].endswith("Enough of that.") and len(r[0].split()) < 45, r
     eq(r[1:], ("The wheel turns.", [], "stop"))

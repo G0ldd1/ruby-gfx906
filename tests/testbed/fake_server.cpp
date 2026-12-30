@@ -32,6 +32,8 @@ GlimmerKvMode glimmer_kv_env(int t) { return glimmer_kv_of(t); }
 FitPlan Cascade::fit(const GGUFFile &, const ModelConfig &, bool) { return some_plan(); }   // the one-chat models' estimates
 FitPlan NemoChonk::fit(const GGUFFile &, const NemoChonkConfig &, const std::string &, bool) { return some_plan(); }
 std::string NemoChonk::find_draft(const std::string &, const NemoChonkConfig &, const std::string &) { return ""; }
+FitPlan Gemma4::fit(const GGUFFile &, const Gemma4Config &, bool, const GGUFFile *) { return some_plan(); }
+std::string Gemma4::find_draft(const std::string &, const Gemma4Config &, const std::string &) { return ""; }
 const char * glimmer_kv_name(GlimmerKvMode) { return "f16"; }
 bool kernels_match_device(int, std::string &) { return true; }   // fit.cpp asks before it plans: the stand-in card is one the build fits
 }

@@ -15,9 +15,9 @@ static bool no_hip = false;   // the plugged-in engine talks to the card itself:
 
 // How a model's replies are written: what ends one, which control tokens stay in its text, how its thinking is closed. The same
 // rules as the engine Ruby has for that family.
-enum class PlugFamily { QWEN, FLINT, SOLO, INKLING, GLIMMER };   // SOLO: NemoChonk, Cascade-3
+enum class PlugFamily { QWEN, FLINT, SOLO, INKLING, GLIMMER };   // SOLO: NemoChonk, Cascade-3, Gemma 4
 static PlugFamily plug_family(Arch a, bool cascade) {
-    return cascade || a == Arch::NEMOCHONK ? PlugFamily::SOLO : a == Arch::FLINT ? PlugFamily::FLINT : a == Arch::INKLING ? PlugFamily::INKLING :
+    return cascade || a == Arch::NEMOCHONK || a == Arch::GEMMA4 ? PlugFamily::SOLO : a == Arch::FLINT ? PlugFamily::FLINT : a == Arch::INKLING ? PlugFamily::INKLING :
            a == Arch::GLIMMER ? PlugFamily::GLIMMER : PlugFamily::QWEN;
 }
 

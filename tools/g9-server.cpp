@@ -3800,7 +3800,7 @@ static int run(int argc, char ** argv) {
             mtp_d = dflash_path.empty() ? 0 : dfl_n_max;   // the log line's "mtp": DFlash-2 drafts a cycle
         }
         if (solo) {
-            const char * nm = cascade ? "Cascade-3" : "NemoChonk";
+            const char * nm = cascade ? "Cascade-3" : arch == Arch::GEMMA4 ? "Gemma 4" : "NemoChonk";
             if (n_slots > 1) fprintf(stderr, "g9-server: %s: one slot\n", nm);
             n_slots = 1;
             if (kv_type) fprintf(stderr, "g9-server: %s: f16 KV cache only (--kv ignored)\n", nm);
@@ -4628,9 +4628,11 @@ static int run(int argc, char ** argv) {
                 if (cut > 0 && p.toks.size() - (size_t) cut <= 32) g.sys_end = cut;
             }
             // Dense Qwen templates omit the empty thinking block from older turns, with tools or without.
-            // Keep the usual end checkpoint too. Only cut on an exact token suffix.
-            if (tool_checkpoint && !g.sys_end && !think && p.toks.size() >= 256) {
-                const auto suffix = tx.tokenize("<think>\n\n</think>\n\n", false, true);
+            // Keep the usual end checkpoint too. Only cut on an exact token suffix. Gemma 4 leaves its empty thinking out as well: that
+            // is for a plugged-in engine, Ruby's own keeps the chat where the turn starts (SoloEngine::prefill_turn).
+            const bool gemma = arch == Arch::GEMMA4;
+            if ((tool_checkpoint || gemma) && !g.sys_end && !think && p.toks.size() >= 256) {
+                const auto suffix = tx.tokenize(gemma ? "<|channel>thought\n<channel|>" : "<think>\n\n</think>\n\n", false, true);
                 if (suffix.size() > 1 && suffix.size() < p.toks.size() &&
                     std::equal(suffix.rbegin(), suffix.rend(), p.toks.rbegin()))
                     g.tool_prefix = (int) (p.toks.size() - suffix.size()), g.tool_grid = tool_grid;
