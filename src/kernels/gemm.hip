@@ -1656,7 +1656,8 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
             g.q8v = g.q8v && L.type == GGML_TYPE_Q8_0 && !L.row && L.g == 2 && L.W == 17 && L.rem == 0 && L.K % 128 == 0;
         }
     }
-    static const bool q4von = !(getenv("G9_MMQ_Q4V") && !strcmp(getenv("G9_MMQ_Q4V"), "0"));   // repack for the Q8_0 v4 kernels
+    static const char * q4ve = getenv("G9_MMQ_Q4V");   // repack for the Q8_0 v4 kernels
+    const bool q4von = q4ve && *q4ve ? strcmp(q4ve, "0") != 0 : q4v_def_;
     g.q4v = g.i8 && !g.v3 && !g.q8v && g.sp == 1 && q4von;
     for (int j = 0; j < nw; ++j) g.q4v = g.q4v && (W[j]->L.type == GGML_TYPE_Q4_K || W[j]->L.type == GGML_TYPE_Q5_K);   // the others are not measured
     const int64_t N = g.N(), K = W[0]->L.K;

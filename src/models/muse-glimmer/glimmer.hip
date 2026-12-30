@@ -1326,6 +1326,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         if (has_lm) lmw4y_.alloc(gl_w4_rec_bytes(c0_.n_embd, GLW4_NT));
     }
     gemm_ = std::make_unique<Gemm>(st_, env_int("G9_GL_GEMM_OWNQ", 1) != 0);   // dequantise on a hardware queue of its own
+    gemm_->q4v_default(true);
     rocblas_handle h = nullptr;
     GL_RB(rocblas_create_handle(&h));
     GL_RB(rocblas_set_stream(h, st_));

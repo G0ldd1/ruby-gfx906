@@ -94,6 +94,8 @@ public:
     // A model that never calibrates does not read through q4s: without this its rows are too coarse.
     void calibrate(bool on, int64_t max_k = 0);   // max_k: groups with at most that many inputs
     static constexpr int XC = 16;
+    // q4v by default. Its replies differ from k_mmq's, so a model asks for it; G9_MMQ_Q4V=1 is every model, 0 none.
+    void q4v_default(bool on) { q4v_def_ = on; }
     double dq_ms = 0, mm_ms = 0;   // G9_GEMM_PROF=1: per-phase times (synchronising; turns the overlap off)
 private:
     struct XCol { DevBuf w, idx, mask; };   // w [N][XC] fp32 weights, idx [XC], mask [K / 32]: bit j of word b is column 32 b + j
@@ -117,7 +119,7 @@ private:
     void prefetch(int i);
     void pick_columns(const Grp & g, const float * x, int64_t ldx, int nt);
     std::map<const DevMat *, std::unique_ptr<XCol>> xcol_;   // by the group's first matrix
-    bool calib_ = false, calib_done_ = false;
+    bool calib_ = false, calib_done_ = false, q4v_def_ = false;
     int64_t calib_k_ = 0;
     void run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt);
     void dq_group(const Grp & g, void * dst, bool trans, hipStream_t s);
