@@ -135,18 +135,71 @@ __global__ void __launch_bounds__(256) k_gl_ts_sum_f16x(float * __restrict__ x, 
     }
 }
 
+// G9_GL_TS_OVERLAP=np: k_gl_ts_sum_f16x with a block's share cut into np pieces: piece p + 1 goes out while the peer's piece p comes
+// in, so the link carries both directions at once instead of all of one, then all of the other. Same rounding, same two numbers
+// added: the bits of k_gl_ts_sum_f16x. Its flags are its own (the other kernels' hold seq, these seq * 32 + pieces written).
+// 1 <= np <= 16, n % 8 == 0.
+__global__ void __launch_bounds__(256) k_gl_ts_sum_f16g(float * __restrict__ x, __half * mine, const __half * other,
+        int n, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit, int np) {
+    const int sl = seq & 1;
+    mine += sl * GTS_HALVES; other += sl * GTS_HALVES; f_mine += sl * (GTS_NB * GTS_FS); f_other += sl * (GTS_NB * GTS_FS);
+    const int n8 = n / 8, ch = (n8 + (int) gridDim.x - 1) / (int) gridDim.x;
+    const int lo = (int) blockIdx.x * ch, hi = min(n8, lo + ch), tid = threadIdx.x;
+    const int pc = ((ch + np - 1) / np + 255) & ~255;   // a piece: whole rows of 256 threads
+    const int fb = (int) ((uint32_t) seq * 32u);
+    for (int p = 0; p <= np; ++p) {
+        const int w0 = lo + p * pc, w1 = p < np ? min(hi, w0 + pc) : w0;   // written this round: piece p
+        const int r0 = w0 - pc, r1 = p > 0 ? min(hi, w0) : r0;             // added this round: piece p - 1
+        for (int k = tid; k < pc; k += 256) {
+            if (w0 + k < w1) {
+                const int i = w0 + k;
+                const float4 a = ((const float4 *) x)[2 * i], b = ((const float4 *) x)[2 * i + 1];
+                ((uint4 *) mine)[i] = make_uint4(__builtin_bit_cast(uint32_t, gl_ts_r16(a.x, a.y)), __builtin_bit_cast(uint32_t, gl_ts_r16(a.z, a.w)),
+                                                 __builtin_bit_cast(uint32_t, gl_ts_r16(b.x, b.y)), __builtin_bit_cast(uint32_t, gl_ts_r16(b.z, b.w)));
+            }
+            if (r0 + k < r1) {
+                const int i = r0 + k;
+                const uint4 o = ((const uint4 *) other)[i];
+                const float4 a = ((const float4 *) x)[2 * i], b = ((const float4 *) x)[2 * i + 1];
+                const float2 m0 = __half22float2(gl_ts_r16(a.x, a.y)), m1 = __half22float2(gl_ts_r16(a.z, a.w));
+                const float2 m2 = __half22float2(gl_ts_r16(b.x, b.y)), m3 = __half22float2(gl_ts_r16(b.z, b.w));
+                const float2 o0 = __half22float2(__builtin_bit_cast(__half2, o.x)), o1 = __half22float2(__builtin_bit_cast(__half2, o.y));
+                const float2 o2 = __half22float2(__builtin_bit_cast(__half2, o.z)), o3 = __half22float2(__builtin_bit_cast(__half2, o.w));
+                ((float4 *) x)[2 * i]     = make_float4(m0.x + o0.x, m0.y + o0.y, m1.x + o1.x, m1.y + o1.y);
+                ((float4 *) x)[2 * i + 1] = make_float4(m2.x + o2.x, m2.y + o2.y, m3.x + o3.x, m3.y + o3.y);
+            }
+        }
+        if (p == np) break;
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) {
+            *(volatile int *) (f_mine + blockIdx.x * GTS_FS) = fb + p + 1;
+            __threadfence_system();
+            const volatile int * fo = f_other + blockIdx.x * GTS_FS;
+            const unsigned long long t0 = wall_clock64();
+            while (gl_ts_behind(*fo, fb + p + 1)) {
+                __builtin_amdgcn_s_sleep(2);
+                if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }   // never hang the card
+            }
+        }
+        __syncthreads();
+        __threadfence_system();
+    }
+}
+
 // the pinned buffers: per rank 2 slots (a rank is at most one sum ahead of its peer: the next sum waits for the peer's
 // flags of this one) and their flags. Slot = seq & 1.
 struct GlTsComm {
     int dev[2] = {0, 1};
     float * buf[2] = {};      // host: 2 slots of GTS_FLOATS a rank
-    int * flags = nullptr;    // [rank][slot][GTS_NB] x GTS_FS
+    int * flags = nullptr;    // [rank][slot][GTS_NB] x GTS_FS, twice: the second set is k_gl_ts_sum_f16g's
     int * err = nullptr;
     float * dbuf[2][2] = {};  // device pointers: [card of rank r][buffer of rank q]
     int * dfl[2][2] = {};     // [card of rank r][flags of rank q]
     int * derr[2] = {};
     unsigned long long limit[2] = {};
     uint32_t seq[2] = {0, 0};
+    int ovl = 0;                // G9_GL_TS_OVERLAP: pieces a block of sum_f16x (0: k_gl_ts_sum_f16x, one piece)
     bool pf16 = false;          // G9_GL_PF_TS16: the int8 prefill path's sums cross as fp16 (sum_f16x)
     bool p2p[2] = {};           // rank q's slots and flags are in card q^1's VRAM (p2p_mem[q])
     void * p2p_mem[2] = {};
@@ -156,9 +209,9 @@ struct GlTsComm {
         dev[0] = a; dev[1] = b;
         const unsigned fl = hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped;
         for (int r = 0; r < 2; ++r) G9_CK(hipHostMalloc((void **) &buf[r], 2 * GTS_FLOATS * 4, fl));
-        G9_CK(hipHostMalloc((void **) &flags, FLAG_INTS * 4, fl));
+        G9_CK(hipHostMalloc((void **) &flags, 2 * FLAG_INTS * 4, fl));
         G9_CK(hipHostMalloc((void **) &err, 64, fl));
-        memset(flags, 0, FLAG_INTS * 4);
+        memset(flags, 0, 2 * FLAG_INTS * 4);
         *err = 0;
         int prev = 0;
         G9_CK(hipGetDevice(&prev));
@@ -177,6 +230,12 @@ struct GlTsComm {
         G9_CK(hipSetDevice(prev));
         pf16 = env_int("G9_GL_PF_TS16", 0) != 0;
         if (pf16) fprintf(stderr, "g9: glimmer G9_GL_PF_TS16: prefill sums cross as fp16\n");
+        ovl = std::max(0, std::min(16, env_int("G9_GL_TS_OVERLAP", 0)));
+        if (ovl && (!pf16 || p2p[0] || p2p[1])) {   // its flags are host memory only (not measured over P2P)
+            fprintf(stderr, "g9: glimmer G9_GL_TS_OVERLAP=%d: off (%s)\n", ovl, pf16 ? "the sums go over P2P" : "needs G9_GL_PF_TS16=1");
+            ovl = 0;
+        }
+        if (ovl) fprintf(stderr, "g9: glimmer G9_GL_TS_OVERLAP=%d: prefill sums overlap both directions\n", ovl);
     }
     void p2p_init() {
         const char * e = getenv("G9_RS_P2P");
@@ -265,8 +324,12 @@ struct GlTsComm {
             const int m = (int) std::min(GTS_HALVES, n - o);
             const uint32_t q = ++seq[r];
             const int nb = std::max(1, std::min(GTS_NB, (m + 2047) / 2048));
-            k_gl_ts_sum_f16x<<<nb, 256, 0, s>>>(x + o, (__half *) dbuf[r][r], (const __half *) dbuf[r][r ^ 1], m,
-                                                dfl[r][r], dfl[r][r ^ 1], (int) q, derr[r], limit[r]);
+            if (ovl && nb == GTS_NB)
+                k_gl_ts_sum_f16g<<<nb, 256, 0, s>>>(x + o, (__half *) dbuf[r][r], (const __half *) dbuf[r][r ^ 1], m,
+                                                    dfl[r][r] + FLAG_INTS, dfl[r][r ^ 1] + FLAG_INTS, (int) q, derr[r], limit[r], ovl);
+            else
+                k_gl_ts_sum_f16x<<<nb, 256, 0, s>>>(x + o, (__half *) dbuf[r][r], (const __half *) dbuf[r][r ^ 1], m,
+                                                    dfl[r][r], dfl[r][r ^ 1], (int) q, derr[r], limit[r]);
         }
     }
     void check() const {
