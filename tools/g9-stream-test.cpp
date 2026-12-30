@@ -179,6 +179,22 @@ int main() {
         printf("%s %s\n", ok ? "PASS" : "FAIL", "O6: skip duplicate partial parse and reuse cached partial on final");
         if (!ok) { ++fails; printf("  n_partial=%d n_final=%d calls=%zu\n", n_partial, n_final, g.prev.tool_calls.size()); }
     }
+    {   // a template without a parser: the short way gives what the parser gives, also for a cut and a broken character
+        bool ok = true;
+        for (const char * gen : {"", "<think>\n"}) {
+            common_chat_parser_params pp;
+            pp.generation_prompt = common_chat_input(std::string(gen));
+            for (const std::string t : {"", "Hi", " a\n\n", "caf\xc3\xa9 \xf0\x9f\x98\x80", "cut \xf0\x9f\x98", "bad \xff byte", "bad \xc3(", "\xe2\x82", "over \xc0\xaf"})
+                for (const bool partial : {true, false}) {
+                    std::string a, b;
+                    try { const auto m = common_chat_parse(common_chat_input(t), partial, pp); a = m.role + "|" + m.content; } catch (const std::exception &) { a = "throws"; }
+                    try { const auto m = content_only_parse(t, partial, pp); b = m.role + "|" + m.content; } catch (const std::exception &) { b = "throws"; }
+                    if (a != b) { ok = false; printf("  [%s] partial %d: parser [%s] short [%s]\n", t.c_str(), partial, a.c_str(), b.c_str()); }
+                }
+        }
+        printf("%s %s\n", ok ? "PASS" : "FAIL", "no parser: the same content as the parser's");
+        fails += !ok;
+    }
     printf(fails ? "FAILED: %d\n" : "all passed\n", fails);
     return fails ? 1 : 0;
 }

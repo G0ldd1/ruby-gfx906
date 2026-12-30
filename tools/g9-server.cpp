@@ -4674,12 +4674,7 @@ static int run(int argc, char ** argv) {
         const bool empty_parser = !ic && pp->parser.empty();
         p.parse = [pp, ic, empty_parser, ink_tools](const std::string & text, bool partial) {
             if (ic) return Text::inkling_parse(text, ink_tools, partial);
-            if (empty_parser) {
-                common_chat_msg m;
-                m.role = "assistant";
-                m.content = pp->generation_prompt.empty() ? text : pp->generation_prompt + text;
-                return drop_lone_think_tag(m);
-            }
+            if (empty_parser) return drop_lone_think_tag(content_only_parse(text, partial, *pp));
             return drop_lone_think_tag(common_chat_parse(common_chat_input(text), partial, *pp));
         };
         // Inkling: where its last consumed <|end_message|> ends, so the final step never re-sends the delimiter

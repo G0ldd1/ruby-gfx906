@@ -559,7 +559,7 @@ bool Sampler::allowed(int32_t tok) const {
 }
 
 llama_token_data * Sampler::cand_buf(size_t n) {
-    const size_t bytes = sizeof(llama_token_data) * n;
+    const size_t bytes = sizeof(llama_token_data) * std::max<size_t>(n, 1);
     if (cand_.size() < bytes) cand_.resize(bytes);
     return (llama_token_data *) cand_.data();
 }
