@@ -69,26 +69,36 @@ constexpr int NBS = 1024;      // fallback norm block size (E > 8192)
 constexpr int MBS = 512;       // single-block-per-row norm (up to E = 8192 in registers)
 constexpr int MMAXJ = 16;
 
+// reductions over 32 lanes: four steps inside a row of 16 without the LDS unit's latency (dpp), one exchange
+template <int C> __device__ __forceinline__ int gl_dpp(int x) { return __builtin_amdgcn_update_dpp(x, x, C, 0xf, 0xf, false); }
+constexpr int DPP_SWAP1 = 0xB1, DPP_SWAP2 = 0x4E, DPP_MIRROR8 = 0x141, DPP_MIRROR16 = 0x140;
+__device__ __forceinline__ float gl_max32(float a) {
+    a = fmaxf(a, __int_as_float(gl_dpp<DPP_SWAP1>(__float_as_int(a))));
+    a = fmaxf(a, __int_as_float(gl_dpp<DPP_SWAP2>(__float_as_int(a))));
+    a = fmaxf(a, __int_as_float(gl_dpp<DPP_MIRROR8>(__float_as_int(a))));
+    a = fmaxf(a, __int_as_float(gl_dpp<DPP_MIRROR16>(__float_as_int(a))));
+    return fmaxf(a, __shfl_xor(a, 16, 32));
+}
+__device__ __forceinline__ int gl_sum32(int q) {
+    q += gl_dpp<DPP_SWAP1>(q); q += gl_dpp<DPP_SWAP2>(q); q += gl_dpp<DPP_MIRROR8>(q); q += gl_dpp<DPP_MIRROR16>(q);
+    return q + __shfl_xor(q, 16, 32);
+}
+
 // q8_1 of v at element i of rows of q8 blocks (i % 32 == lane within 32 consecutive lanes): k_quantize_q8_1's math.
 // rec: also k_gl_w4's record r of the block (gl_w4.h)
 __device__ __forceinline__ void gl_q8_store(float v, int64_t i, gl_q8_1 * __restrict__ yq, GlRecOut rec = {}, int64_t r = 0) {
-    float amax = fabsf(v);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+    const float amax = gl_max32(fabsf(v));
     const float d = amax / 127.0f;
     const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(v / d);
-    int sum = q;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+    const int sum = gl_sum32(q), l = (int) (i % 32);
     gl_q8_1 * bq = yq + i / 32;
-    bq->qs[i % 32] = q;
-    if (i % 32 == 0) bq->ds = make_half2(d, d * sum);
+    bq->qs[l] = q;
+    if (l == 0) bq->ds = make_half2(d, d * sum);
     if (rec.yl) {
-        const int l = (int) (i % 32);
-        uint32_t w = (uint32_t) (uint8_t) q << 8 * (l % 4);
-        w |= __shfl_xor(w, 1, 32); w |= __shfl_xor(w, 2, 32);
+        int w = (int) ((uint32_t) (uint8_t) q << 8 * (l % 4));
+        w |= gl_dpp<DPP_SWAP1>(w); w |= gl_dpp<DPP_SWAP2>(w);
         uint32_t * o = rec.yl + r * GLW4_REC;
-        if (l % 4 == 0) o[l / 4] = w;
+        if (l % 4 == 0) o[l / 4] = (uint32_t) w;
         const float dh = __half2float(__float2half(d));   // d as the q8_1 block holds it
         if (l < 2) o[8 + l] = __float_as_uint(l ? -(dh * (float) sum) : dh);
     }
@@ -131,7 +141,8 @@ __device__ __forceinline__ float gl_block_sum(float v, float * sh) {
     return v;
 }
 
-// single-block-per-row norm+add+norm (reads xi, t, wp, wn ONCE instead of 7x; optional fp16 t/y and optional q8_1)
+// single-block-per-row norm+add+norm (reads xi, t, wp, wn ONCE instead of 7x; optional fp16 t/y and optional q8_1). Every
+// load starts before the first sum (xo is not xi), so the block waits for memory once and not in every round of its three loops.
 template <int MODE, bool T_F16, bool Y_F16, bool WRITE_Q8>
 __global__ void __launch_bounds__(MBS) k_gl_mix_row(const float * __restrict__ xi, const void * __restrict__ tv,
         const float * __restrict__ wp, float eps1, float * __restrict__ xo, const float * __restrict__ wn, float eps2,
@@ -145,33 +156,43 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row(const float * __restrict__ x
     float * yf = Y_F16 ? nullptr : (float *) yv + ro;
     __half * yh = Y_F16 ? (__half *) yv + ro : nullptr;
 
-    float buf[MMAXJ];
+    const int nb = gridDim.y, mb = blockIdx.y;   // several blocks a row: each sums all of it and stores every nb-th round
+    const int tid = threadIdx.x, nf = n / MBS;   // full rounds, then the tail's threads
+    float buf[MMAXJ], x0[MMAXJ], p[MMAXJ], q[MMAXJ];
+    const auto rounds = [&](auto && f) {
+#pragma unroll
+        for (int j = 0; j < MMAXJ; ++j) {
+            if (j < nf) f(j, j * MBS + tid);
+            else if (j == nf && j * MBS + tid < n) f(j, j * MBS + tid);
+        }
+    };
+    rounds([&](int j, int i) {
+        buf[j] = MODE == 0 ? xi[i] : (T_F16 ? __half2float(th[i]) : tf[i]);
+        if constexpr (MODE != 0) { x0[j] = xi[i]; p[j] = wp[i]; }
+        q[j] = wn[i];
+    });
     float s = 0.0f;
-    int nj = 0;
-    for (int i = threadIdx.x; i < n; i += MBS, ++nj) {
-        const float a = MODE == 0 ? xi[i] : (T_F16 ? __half2float(th[i]) : tf[i]);
-        buf[nj] = a;
-        s += a * a;
-    }
+    rounds([&](int j, int) { s += buf[j] * buf[j]; });
     s = gl_block_sum<MBS>(s, sh);
     const float r1 = rsqrtf(s / n + eps1);
 
     float s2 = 0.0f;
-    for (int j = 0, i = threadIdx.x; j < nj; ++j, i += MBS) {
-        const float v = MODE == 0 ? buf[j] * r1 : xi[i] + (buf[j] * r1) * wp[i];
+    rounds([&](int j, int i) {
+        const float v = MODE == 0 ? buf[j] * r1 : x0[j] + (buf[j] * r1) * p[j];
         buf[j] = v;
-        xo[i] = v;
+        if (j % nb == mb) xo[i] = v;
         s2 += v * v;
-    }
+    });
     s2 = gl_block_sum<MBS>(s2, sh);
     const float r2 = rsqrtf(s2 / n + eps2);
 
-    for (int j = 0, i = threadIdx.x; j < nj; ++j, i += MBS) {
-        const float yi = (buf[j] * r2) * wn[i];
+    rounds([&](int j, int i) {
+        if (j % nb != mb) return;
+        const float yi = (buf[j] * r2) * q[j];
         if constexpr (Y_F16) yh[i] = __float2half(yi);
         else yf[i] = yi;
         if constexpr (WRITE_Q8) gl_q8_store(yi, (int64_t) i, yq, rec, (int64_t) (i / 32) * rec.ntl + blockIdx.x);
-    }
+    });
 }
 
 // fallback for n > MBS * MMAXJ (8192)
@@ -217,7 +238,7 @@ template <int MODE, bool T_F16, bool Y_F16, bool WRITE_Q8>
 static void launch_mix(int nt, int E, const float * xi, const void * tv, const float * wp, float eps1,
                        float * xo, const float * wn, float eps2, void * yv, gl_q8_1 * yq, hipStream_t st, GlRecOut rec = {}) {
     if (E <= MBS * MMAXJ)
-        k_gl_mix_row<MODE, T_F16, Y_F16, WRITE_Q8><<<nt, MBS, 0, st>>>(xi, tv, wp, eps1, xo, wn, eps2, yv, yq, E, rec);
+        k_gl_mix_row<MODE, T_F16, Y_F16, WRITE_Q8><<<dim3(nt, std::max(1, std::min(7, 56 / nt))), MBS, 0, st>>>(xi, tv, wp, eps1, xo, wn, eps2, yv, yq, E, rec);
     else
         k_gl_mix<MODE, T_F16, Y_F16, WRITE_Q8><<<dim3((E + NBS - 1) / NBS, nt), NBS, 0, st>>>(xi, tv, wp, eps1, xo, wn, eps2, yv, yq, E, rec);
 }
@@ -560,21 +581,46 @@ __global__ void __launch_bounds__(256) k_gl_attn(const float * __restrict__ q, c
     if (t < G) { pm[((row0 + t) * nch + ch) * 2] = ml[t][0]; pm[((row0 + t) * nch + ch) * 2 + 1] = ml[t][1]; }
 }
 
-// merge the chunks of (q head, token) in chunk order, times sigmoid(gate): ao [token][head][d]; aq (optional): its q8_1
+// merge the chunks of (q head, token) in chunk order, times sigmoid(gate): ao [token][head][d]; aq (optional): its q8_1.
+// A chunk's weight is the same for every d: one thread works it out, LDS shares it. The parts are loaded 8 chunks at a time.
 __global__ void __launch_bounds__(HD) k_gl_comb(const float * __restrict__ part, const float * __restrict__ gate, float * __restrict__ ao,
         int nch, int Hq, int nt, gl_q8_1 * __restrict__ aq, GlRecOut rec) {
     const int h = blockIdx.x, tk = blockIdx.y, d = threadIdx.x;
     const int64_t row = (int64_t) tk * Hq + h;
-    const float * pm = part + (int64_t) nt * Hq * nch * HD + row * nch * 2;
+    const float2 * pm = (const float2 *) (part + (int64_t) nt * Hq * nch * HD) + row * nch;
+    __shared__ float2 cw[HD];   // a chunk's (weight, sum); weight -1: no keys
+    __shared__ float mx[HD / 64];
     float M = -INFINITY;
-    for (int c = 0; c < nch; ++c) M = fmaxf(M, pm[2 * c]);
+    for (int c = d; c < nch; c += HD) M = fmaxf(M, pm[c].x);
+#pragma unroll
+    for (int k = 32; k > 0; k >>= 1) M = fmaxf(M, __shfl_xor(M, k, 64));
+    if (d % 64 == 0) mx[d / 64] = M;
+    __syncthreads();
+#pragma unroll
+    for (int w = 0; w < HD / 64; ++w) M = fmaxf(M, mx[w]);
     float L = 0.0f, o = 0.0f;
-    for (int c = 0; c < nch; ++c) {
-        const float m = pm[2 * c];
-        if (m == -INFINITY) continue;   // an empty chunk
-        const float w = expf(m - M);
-        L += pm[2 * c + 1] * w;
-        o += part[(row * nch + c) * HD + d] * w;
+    const float * pr = part + row * nch * HD + d;
+    for (int c0 = 0; c0 < nch; c0 += HD) {
+        __syncthreads();
+        if (c0 + d < nch) {
+            const float2 e = pm[c0 + d];
+            cw[d] = e.x == -INFINITY ? make_float2(-1.0f, 0.0f) : make_float2(expf(e.x - M), e.y);
+        }
+        __syncthreads();
+        const int ce = min(HD, nch - c0);
+        const auto add = [&](int c, float x) {
+            const float2 e = cw[c];
+            if (e.x >= 0.0f) { L += e.y * e.x; o += x * e.x; }
+        };
+        int c = 0;
+        for (; c + 8 <= ce; c += 8) {
+            float x[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) x[j] = pr[(int64_t) (c0 + c + j) * HD];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) add(c + j, x[j]);
+        }
+        for (; c < ce; ++c) add(c, pr[(int64_t) (c0 + c) * HD]);
     }
     const float g = gate[row * HD + d];
     const float v = (o / L) * (1.0f / (1.0f + expf(-g)));
