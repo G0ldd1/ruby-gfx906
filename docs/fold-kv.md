@@ -1,8 +1,8 @@
-# Fold-KV v4.1 (`--kv fold`)
+# Fold-KV v4.4 (`--kv fold`)
 
-Fold-KV v4.1 is an opt-in, reversible hot/cold KV cache compression runtime for AMD Instinct MI50 (`gfx906` / Wave64). It keeps recent tokens and attention sinks in a compact FP16 ring buffer, compresses aged-out cold pages into a pre-RoPE 3-bit KIVI archive on GPU, and retrieves only the most relevant cold pages per decode step (or feeds an existing model-native sparse indexer).
+Fold-KV v4.4 is an opt-in, reversible hot/cold KV cache compression runtime for AMD Instinct MI50 (`gfx906` / Wave64). It keeps recent tokens and attention sinks in a compact FP16 ring buffer, compresses aged-out cold pages into a pre-RoPE 3-bit KIVI archive on GPU, and retrieves only the most relevant cold pages per decode step (or feeds an existing model-native sparse indexer).
 
-Default behavior (`--kv f16`) is completely unchanged. When `--kv fold` is passed, Ruby automatically chooses whichever representation uses less VRAM for the requested context length—Fold-KV v4.1 above the memory crossover point, or a configurable fallback KV format (`f16` by default, or `--fallback-kv`) below it.
+Default behavior (`--kv f16`) is completely unchanged. When `--kv fold` is passed, Ruby automatically chooses whichever representation uses less VRAM for the requested context length—Fold-KV v4.4 above the memory crossover point, or a configurable fallback KV format (`f16` by default, or `--fallback-kv`) below it.
 
 ---
 
@@ -50,9 +50,9 @@ Sharp, needle-like retrieval produces low $\text{PR}$ (selecting closer to $k_{\
 ### 1.5 GQA-Shared Split-K Wave64 FlashDecode & Zero-Drop Value Moment Residual
 `k_fold_v4_decode_split` processes all hot splits (sinks + hot tail, reading directly from FP16 ring buffers) and all $k_{\text{eff}}$ selected cold pages (dequantizing Lloyd-Max K/V + forward-RoPE in registers) in parallel across splits, sharing KV loads across all $G$ query heads in the GQA group.
 
-To avoid dropping the $M - k_{\text{eff}}$ unretrieved cold pages to zero on diffuse/dense contexts, `k_fold_v4_residual_split` (4 parallel splits per KV head, enabled by default via `G9_FOLD_RESIDUAL=1`) collapses all pruned pages $c \notin \text{Top-}k_{\text{eff}}$ into online log-sum-exp residual splits using each page's stored pre-RoPE key mean $\mu_c$, diagonal key std $\sigma_c$, and FP16 page value mean $\bar{v}_c$ over the RoPE-invariant subspace $M_{\text{IR}}$:
+To avoid dropping the $M - k_{\text{eff}}$ unretrieved cold pages to zero on diffuse/dense contexts, `k_fold_v4_residual_split` (4 parallel splits per KV head, opt-in via `G9_FOLD_RESIDUAL=1`) collapses all pruned pages $c \notin \text{Top-}k_{\text{eff}}$ into online log-sum-exp residual splits using each page's stored pre-RoPE key mean $\mu_c$, diagonal key std $\sigma_c$, and FP16 page value mean $\bar{v}_c$ over the RoPE-invariant subspace $M_{\text{IR}}$:
 $$\ell_{g, c} = \log(64) + (q^{\text{pre,scaled}}_{g, \text{IR}})^\top \mu_c + \min\!\left(\frac{\lambda_{\text{var}}}{2} \sum_{j \in M_{\text{IR}}} \left(q^{\text{pre,scaled}}_{g, j} \, \sigma_{c, j}\right)^2,\; 2.0\right)$$
-where $\lambda_{\text{var}} = 0.5$ by default (`G9_FOLD_RES_VAR`, set `0` for pure first-order Jensen lower bound). `k_fold_v4_combine` merges hot splits, selected cold splits, and residual splits via online log-sum-exp, optionally adding learned per-head attention sink logits (`d_sink`, used by Flint) and applying the post-attention sigmoid gate (`d_gate`, used by Qwen3.5).
+where $\lambda_{\text{var}} = 0.0$ by default (`G9_FOLD_RES_VAR`, pure first-order Jensen lower bound; set `0.5` for second-order diagonal key variance). `k_fold_v4_combine` merges hot splits, selected cold splits, and residual splits via online log-sum-exp, optionally adding learned per-head attention sink logits (`d_sink`, used by Flint) and applying the post-attention sigmoid gate (`d_gate`, used by Qwen3.5).
 
 Optional asymmetric `K3 / V2` compression (`G9_FOLD_V2=1`) keeps keys at 8-level Lloyd-Max 3-bit while packing values onto 4-level optimal Gaussian Lloyd-Max 2-bit ($\{\pm 0.4528, \pm 1.5104\}$, 16 codes per `uint32_t`, with 1-step LSQ scale), reducing cold value code memory and HBM traffic by `38.5%`.
 
@@ -115,7 +115,7 @@ Passing `--kv fold` (or `--fold-kv` / `G9_KV=fold` / `G9_FOLD_KV=1`) always rout
      ```text
      <backend>: --kv fold auto-routed to <fb> at ctx=<C> (fold <X> MB >= <fb> <Y> MB; set G9_FOLD_FORCE=1 to force)
      ```
-   - If `fold_bytes < fallback_bytes`, Fold-KV v4.1 activates.
+   - If `fold_bytes < fallback_bytes`, Fold-KV v4.4 activates.
 4. **Forced override**: Setting `G9_FOLD_FORCE=1` bypasses the crossover gate and forces Fold-KV even at short context. `g9-kld` automatically sets `G9_FOLD_FORCE=1` (without overwriting an explicit `G9_FOLD_FORCE=0`) when `--kv fold` is passed so short-chunk (`c=512` / `c=1024`) KLD tests still exercise the Fold-KV kernels.
 
 ### Environment & CLI Knobs
