@@ -126,23 +126,31 @@ void * CheckpointStore::alloc_host() {
 // used after `older_than` is kept). Null: none.
 void * CheckpointStore::take_host(const Item * older_than) {
     if (void * p = alloc_host()) return p;
-    for (auto it = items_.end(); it != items_.begin();) {
-        if (&*--it == older_than) return nullptr;
-        if (!it->host) continue;
-        void * p = it->host;
-        items_.erase(it);
-        return p;
-    }
+    for (const bool kept : {false, true})   // those to keep only when there is no other
+        for (auto it = items_.end(); it != items_.begin();) {
+            if (&*--it == older_than) break;
+            if (!it->host || it->keep != kept) continue;
+            void * p = it->host;
+            items_.erase(it);
+            return p;
+        }
     return nullptr;
 }
 
-void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, const std::string & ident, bool before_tail) {
+void CheckpointStore::mark_kept() {
+    items_.front().keep = true;
+    int n = 0;
+    for (auto & it : items_) if (it.keep && ++n > KEEP) it.keep = false;
+}
+
+void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, const std::string & ident, bool before_tail, bool keep) {
     settle();
     // Refresh only if the state belongs to the same tokens and image spans.
     for (auto it = items_.begin(); it != items_.end(); ++it)
         if (it->prefix == prefix && it->ident == ident) {
             if (!before_tail) it->before_tail = false;
             items_.splice(items_.begin(), items_, it);
+            if (keep) mark_kept();
             if (ckpt_refresh()) {
                 if (it->vram) copy_out(it->vram, hipMemcpyDeviceToDevice, s);
                 else if (it->host) { copy_out(it->host, hipMemcpyDeviceToHost, s); sync_all(s); }
@@ -157,6 +165,7 @@ void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, c
     item.prefix = prefix;
     item.ident = ident;
     item.before_tail = before_tail;
+    item.keep = false;
     if (!item.vram && !item.host && free_vram_.empty() && !items_.empty()) {
         // demote the least recently used VRAM checkpoint to host (or drop it when no older one can make room there)
         for (auto it = items_.end(); it != items_.begin();) {
@@ -192,6 +201,7 @@ void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, c
         return;   // no room anywhere
     }
     items_.push_front(std::move(item));
+    if (keep) mark_kept();
 }
 
 void * CheckpointStore::reserve(const std::vector<int32_t> & prefix, hipStream_t s, bool & host) {

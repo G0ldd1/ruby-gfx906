@@ -358,6 +358,7 @@ public:
         std::optional<Turn> turn;
         // prefix reuse: the shared prefix (image spans by identity), at most N - 1 (the last token is read again for its logits)
         size_t L = 0;
+        int fork = 0;   // where this prompt parts from the slot's last one, when that far has to be read again (0: no checkpoint there)
         try {
             turn.emplace(*this, S);
             if (S.scope == r.scope) L = shared(S, T, req);
@@ -395,6 +396,10 @@ public:
                         m.reset();
                     }
                     f = (int) c;
+                    static const bool on = !getenv("G9_GL_CKPT_FORK") || atoi(getenv("G9_GL_CKPT_FORK")) != 0;
+                    // at the end of a read pass, as pass_rewind() above: the next chat then reads the rest in a fresh read's passes
+                    if (on) fork = (int) (pass_rewind() ? c + (want - c) / (size_t) m.pchunk() * (size_t) m.pchunk() : want);
+                    if (fork < (int) c + ck_min_) fork = 0;
                 } else if (f == 0) m.reset();
                 else m.set_n_past(f);
                 L = (size_t) f;
@@ -501,10 +506,11 @@ public:
                 }
             };
             if (S.ck && N - 1 >= ck_min_ && (int) L < N - 1) {   // the last token on its own, behind the checkpoint
-                const int sys_cut = sys_checkpoint ? sys_end(T, r.sys_end) : 0;
+                int sys_cut = sys_checkpoint ? sys_end(T, r.sys_end) : 0;
+                if (sys_cut <= (int) L) sys_cut = fork;   // the next chat with the same start goes on from there
                 // a checkpoint's copy: in a turn (taken here, let go by the chunk behind it)
                 S.ck->prefill(T, (int) L, m.stream(), feed, [&] { if (!turn) turn.emplace(*this, S); m.prefill_sync(); set_tap(true); put_bounds(S); },
-                              [&](size_t n) { return img_ident(req, n); }, sys_cut >= ck_min_ ? sys_cut : 0, edit_checkpoint);
+                              [&](size_t n) { return img_ident(req, n); }, sys_cut >= ck_min_ ? sys_cut : 0, edit_checkpoint, sys_cut == fork);
                 feed(N - 1, N);
             } else {   // the last token on its own here too: its rows and logits are the same bits when the rest comes from the cache
                 feed((int) L, N - 1);

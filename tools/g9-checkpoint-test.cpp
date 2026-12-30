@@ -109,6 +109,23 @@ static void test_sys_cut() {
     }
 }
 
+// save(keep): the newest CheckpointStore::KEEP of these outlast ordinary checkpoints when the host budget is spent; an older one
+// goes as any other does, and with nothing else left the store still finds room
+static void test_kept() {
+    Session s(0, 4 * sizeof(uint32_t));
+    auto chat = [](int c) { return std::vector<int32_t>(300, 100 + c); };
+    auto save = [&](int c, bool keep) { s.store.save(chat(c), nullptr, {}, false, keep); };
+    auto has = [&](int c) { return s.store.longest(chat(c)) == 300; };
+    for (int c = 0; c < 3; ++c) save(c, true);        // 0 is one too many
+    for (int c = 3; c < 9; ++c) save(c, false);
+    check(!has(0) && has(1) && has(2), "kept: not the newest two stayed");
+    check(has(7) && has(8) && !has(6), "kept: not the newest ordinary ones stayed");
+    Session t(0, sizeof(uint32_t));                    // room for one
+    t.store.save(chat(1), nullptr, {}, false, true);
+    t.store.save(chat(2), nullptr);
+    check(t.store.longest(chat(2)) == 300 && t.store.count() == 1, "kept: the newest checkpoint found no room");
+}
+
 // chat resume: a conversation a slot lets go, kept with its KV rows; restored on another "slot"
 static void test_archive() {
     const size_t MB = (size_t) 1 << 20, ROWS = 4096;
@@ -327,6 +344,7 @@ static void test_all() {
     test_server_path(false, 2, 64);
     test_server_path(false, 0, 64);
     test_sys_cut();
+    test_kept();
     test_archive();
     test_full_host(0, 6);
     test_full_host(2, 4);

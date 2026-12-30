@@ -32,7 +32,9 @@ public:
     // snapshot the regions as the state after `prefix` (all tokens fed so far). `ident`: what else the state depends
     // on beyond the tokens (Inkling: the image spans below the prefix, by full identity); it stays with the bytes
     // through refresh, host spill and eviction. A checkpoint is the same one only if prefix and ident both match.
-    void save(const std::vector<int32_t> & prefix, hipStream_t s, const std::string & ident = {}, bool before_tail = false);
+    // keep: a place other conversations start from; the newest KEEP of these give way last.
+    static constexpr int KEEP = 2;
+    void save(const std::vector<int32_t> & prefix, hipStream_t s, const std::string & ident = {}, bool before_tail = false, bool keep = false);
 
     // room for the state after `prefix`, which the caller writes itself (Qwen35::capture_state): its bytes in the regions' order, on
     // the card or (host) in pinned RAM. Null: no room. The caller drops it (drop_after) if it could not write it.
@@ -43,20 +45,20 @@ public:
     // are dropped first: the KV rows from there on are rewritten, and a snapshot taken over rows fed in other chunks would no
     // longer match them even for the same token ids. Off (the release path), the server feeds [from, size - 1) in one range.
     // sys_cut (--sys-checkpoint, > 0): also a checkpoint at that length, the end of the system prompt and tools, so a new
-    // conversation that shares them restores there. tail_cut false: no before-tail checkpoint (--edit-checkpoint off).
+    // conversation that shares them restores there; keep_cut: as one to keep (save). tail_cut false: no before-tail checkpoint (--edit-checkpoint off).
     template<class Feed, class Prepare>
     void prefill(const std::vector<int32_t> & tokens, int from, hipStream_t s, Feed feed, Prepare prepare,
-                 const std::function<std::string(size_t)> & identity = {}, int sys_cut = 0, bool tail_cut = true) {
+                 const std::function<std::string(size_t)> & identity = {}, int sys_cut = 0, bool tail_cut = true, bool keep_cut = false) {
         discard_from((size_t) from + 1);
         const int end = (int) tokens.size() - 1;
         if (from >= end) return;
-        auto snapshot = [&](int n, bool before_tail) {
+        auto snapshot = [&](int n, bool before_tail, bool keep = false) {
             prepare();
-            save({tokens.begin(), tokens.begin() + n}, s, identity ? identity(n) : std::string{}, before_tail);
+            save({tokens.begin(), tokens.begin() + n}, s, identity ? identity(n) : std::string{}, before_tail, keep);
         };
         if (sys_cut > from && sys_cut < end && !(tokens[sys_cut - 1] < 0 && tokens[sys_cut] < 0)) {
             feed(from, sys_cut);
-            snapshot(sys_cut, false);
+            snapshot(sys_cut, false, keep_cut);
             from = sys_cut;
         }
         // leave 128 .. 255 tokens for a changing suffix on long prompts, the cut aligned so that small edits on successive
@@ -92,9 +94,10 @@ public:
                         const std::function<void(size_t, const void *, bool)> & f) const;
 
 private:
-    struct Item { std::vector<int32_t> prefix; std::string ident; void * vram = nullptr; void * host = nullptr; bool before_tail = false; };
+    struct Item { std::vector<int32_t> prefix; std::string ident; void * vram = nullptr; void * host = nullptr; bool before_tail = false; bool keep = false; };
     void discard_from(size_t first_length);
     void * alloc_host();
+    void mark_kept();   // the newest item is one to keep: at most KEEP are
     void say(int what, const char * text);   // a log line, once a store and reason (audit 12-16: these were silent)
     std::vector<void *> free_host_;          // G9_CKPT_KEEP_PINNED: pinned buffers of dropped checkpoints, kept for reuse
     unsigned said_ = 0;
