@@ -12,6 +12,7 @@
 struct llama_model;
 struct llama_vocab;
 struct llama_sampler;
+struct llama_token_data;
 struct llama_token_data_array;
 struct common_chat_templates;
 struct common_chat_templates_deleter;
@@ -149,7 +150,10 @@ private:
     bool think_first_ = false;   // a grammar that is not lazy: <think> is allowed until the first constrained token
     int32_t think_start_ = -1, think_end_ = -1;
     llama_sampler * chain_ = nullptr;
-    std::vector<uint8_t> cand_;              // llama_token_data[n_vocab]
+    std::vector<uint8_t> cand_;              // llama_token_data[], grown on demand
+    llama_token_data * cand_buf(size_t n);
+    std::vector<std::pair<float, int32_t>> draw_v_;   // draw_ctr scratch, reused across tokens
+    std::vector<double> draw_e_;
     int n_vocab_;
     int k_need_ = 0;
     int pen_need_ = 0;     // with penalties: how many tokens the rest of the chain needs (0: all of them)
