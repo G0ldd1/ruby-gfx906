@@ -24,6 +24,10 @@ public:
     CheckpointStore(std::vector<StateRegion> regions, int n_vram, size_t host_budget);
     ~CheckpointStore();
     size_t bytes_per_checkpoint() const { return per_; }
+    // Copies to host RAM in the background from here on: a save sets the state aside on the card (one checkpoint's bytes of VRAM,
+    // under 1 ms) and a stream of its own brings it to the host while the caller goes on. False: no room, or regions on two
+    // cards; saves wait for the copy as before. Everything that touches the host bytes waits for it first.
+    bool background(size_t keep_free);
 
     // snapshot the regions as the state after `prefix` (all tokens fed so far). `ident`: what else the state depends
     // on beyond the tokens (Inkling: the image spans below the prefix, by full identity); it stays with the bytes
@@ -99,6 +103,10 @@ private:
     void copy_out(void * dst, hipMemcpyKind k, hipStream_t s);
     void copy_in(const void * src, hipMemcpyKind k, hipStream_t s);
     void sync_all(hipStream_t s);
+    void settle() const;                     // the background copy is done
+    void * aside_ = nullptr;                 // background(): the state on its way to the host
+    hipStream_t bg_ = nullptr;
+    mutable bool moving_ = false;
     std::vector<StateRegion> regions_;
     size_t per_ = 0;
     int n_vram_;
