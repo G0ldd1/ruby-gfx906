@@ -1225,6 +1225,16 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     if (mixed && mv_exact())
         fprintf(stderr, "g9: glimmer: Q8_0 attention / Q4_K FFN batch layout enabled\n");
     G9_CK(hipStreamSynchronize(st_));
+    // the prompt GEMMs' outlier columns, from one read of fixed tokens (the same columns at every start)
+    if (!peer_of && !ts_ && !comm_ && !part_ly_ && has_lm && env_int("G9_MMQ_Q4S", 1) != 0 && pm_ >= 512 && o_.n_ctx >= 512) {
+        std::vector<int32_t> ids(512);
+        uint32_t r = 1;
+        for (auto & t : ids) { r = r * 1664525u + 1013904223u; t = (int32_t) ((r >> 8) % (uint32_t) std::min(c0_.n_vocab, 100000)); }
+        gemm_->calibrate(true, 8192);
+        prefill(ids.data(), (int) ids.size());
+        gemm_->calibrate(false);
+        reset();
+    }
     if (ts_) {
         std::exception_ptr e = ts_->worker->wait();
         if (e) std::rethrow_exception(e);
