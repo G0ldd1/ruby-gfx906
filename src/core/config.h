@@ -5,10 +5,11 @@
 #include <cstdint>
 #include "gguf_file.h"
 #include "nemochonk_config.h"
+#include "gemma4_config.h"
 
 namespace g9 {
 
-enum class Arch { QWEN35, INKLING, FLINT, GLIMMER, NEMOTRON, NEMOCHONK };   // NEMOTRON: Cascade-3 runtime checks the supported tensor contract
+enum class Arch { QWEN35, INKLING, FLINT, GLIMMER, NEMOTRON, NEMOCHONK, GEMMA4 };   // NEMOTRON: Cascade-3 runtime checks the supported tensor contract
 
 // What a block's mixer is. FfnOnly: the block has no mixer, its feed-forward (routed experts or dense) is the
 // block itself, as in Nemotron-Cascade. NemoChonk has a separate mixer and FFN within a block.
@@ -171,6 +172,7 @@ struct ModelConfig {
     FlintConfig flint;
     GlimmerConfig glim;
     NemoChonkConfig nemo;
+    Gemma4Config gemma;
     std::string summary() const;
 };
 
