@@ -386,8 +386,12 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     FitPlan p;
     p.ink = true;
     size_t lm = 0, big = 0;
+    const char * q4e = getenv("G9_MMQ_Q4V");
+    const bool q4on = !(q4e && !strcmp(q4e, "0"));
+    bool q4v = false;   // prompts repack Q4_K / Q5_K layers in the GEMM's slots (gemm.hip Grp::q4v)
     for (const auto & t0 : f.tensors()) {
         if (glimmer_skip(t0, rank, tied)) continue;
+        q4v = q4v || (q4on && t0.name.rfind("blk.", 0) == 0 && (t0.type == GGML_TYPE_Q4_K || t0.type == GGML_TYPE_Q5_K));
         TensorInfo t = t0;
         if (rank >= 0) {
             const TensorSlice s = glimmer_ts_slice(c0, t0);
@@ -414,7 +418,7 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     const size_t lg_bytes = lm_split ? NMAX * (size_t) (c.n_vocab / 2) * 4 : (rank == 1 ? 0 : NMAX * (size_t) c.n_vocab * 4);
     const size_t q8 = (size_t) (std::max(E, F) / 32) * 36;
     p.fixed = T * (4 * E * 4 + q8 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + lg_bytes +
-              T * (size_t) n_taps * E * 4 + (size_t) 1024 * 16 * 130 * 4 + ((size_t) 256 << 20) + 2 * (big * 3 / 2) + SPARE + MISC;
+              T * (size_t) n_taps * E * 4 + (size_t) 1024 * 16 * 130 * 4 + ((size_t) 256 << 20) + 2 * (big * 3 / 2) + (q4v ? big * 3 / 4 : 0) + SPARE + MISC;   // q4v: 2 slots of 19/16 bytes a weight and 11/8 for the rows on their way
     if (rank != 1) p.weights += fit_extra;   // beside it on the home card: g9-server's DFlash2 drafter (weights, ring, scratch)
     if (DFlash2Drafter::Split s; rank >= 0 && glimmer_drafter_split(n_taps, lm_split, c.n_vocab, s)) {
         const size_t ring = DFlash2Ctx::bytes() / 2;

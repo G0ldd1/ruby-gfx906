@@ -480,6 +480,8 @@ def _glimmer_plan(m, c, q8=False, slots=1, rank=-1, lm_split=False):
     big = max(2 * F * E, (2 * HQ + 2 * HK) * E)
     p.fixed = (T * (4 * E * 4 + max(E, F) // 32 * 36 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + 24 * vocab * 4 +
                1024 * 16 * 130 * 4 + 256 * MB + 2 * (big * 3 // 2) + SPARE + MISC)
+    if any(block(t.name) >= 0 and gguf.TYPES[t.type][0] in ("Q4_K", "Q5_K") for t in m.tensors):    # G9_MMQ_Q4V
+        p.fixed += big * 3 // 4
     if slots > 1:    # up to 64 columns a pass: 40 more rows of logits and attention partials
         p.fixed += 40 * (vocab * 4 + H * (256 if two else 128) * (c.D + 2) * 4)
     return p
