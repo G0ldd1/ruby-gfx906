@@ -1995,7 +1995,7 @@ struct FoldKvCache::Impl {
     int    pf_k             = 48;
     bool   use_async_ingest = true;
     float  cold_k_gain      = 1.0172f;
-    int    s15_k            = 48;
+    int    s15_k            = 24;
     float  s15_pair_blend   = 0.5f;
     int    device_id        = 0;
     bool   pipe_retained    = false;
@@ -2069,7 +2069,7 @@ struct FoldKvCache::Impl {
         pf_k = 48;
         use_async_ingest = true;
         cold_k_gain = 1.0172f;
-        s15_k = 48;
+        s15_k = 24;
         s15_pair_blend = 0.5f;
         res_var_scale = 0.0f;
         mu_ready = false;
@@ -2245,7 +2245,7 @@ bool FoldKvCache::init(int n_head, int n_head_kv, int head_dim, int max_ctx,
         const float v = std::strtof(e, nullptr);
         if (v >= 0.5f && v <= 2.0f) impl_->cold_k_gain = v;
     }
-    impl_->s15_k = 48;
+    impl_->s15_k = 24;
     if (const char * e = std::getenv("G9_FOLD_S15_K")) {
         impl_->s15_k = std::max(0, std::min(FOLD_MAX_PF_K, std::atoi(e)));
     }

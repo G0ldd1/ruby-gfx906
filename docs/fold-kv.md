@@ -41,7 +41,7 @@ At decode time (`k_fold_v4_prep_q` + `k_fold_v4_score_pages`), the current query
 $$S_{h,c} = \max_{g \in [0, G)} \max_{s \in \{0,1,2,3\}} \left( s^{(q)}_{h,g} \, s_{c,s} \sum_{j=0}^{d-1} q^{(Q,\text{IR})}_{h,g,j} \, q^{(C)}_{h,c,s,j} \right)$$
 
 ### 1.4 Stage-1.5 Refinement & Z-Scored Participation-Ratio Adaptive Page Selection
-When $M > k_{\max}$ and `G9_FOLD_S15_K > 0` (default `48`), `k_fold_v4_refine_s15` reranks the top $\min(M, \text{s15\_k})$ Stage-1 radar candidates before selection by scanning their exact dequantized 3-bit pre-RoPE $M_{\text{IR}}$ keys across all 64 tokens per page and taking $\max_{t}\!\left(\max(s_t,\; w_{\text{pair}} (s_t + s_{t+1}))\right)$ (with coherent-pair weight `G9_FOLD_S15_PAIR=0.50` by default). This prevents multi-token needles from being diluted by surrounding filler tokens in the 16-token sub-block mean.
+When $M > k_{\max}$ and `G9_FOLD_S15_K > 0` (default `24`), `k_fold_v4_refine_s15` reranks the top $\min(M, \text{s15\_k})$ Stage-1 radar candidates before selection by scanning their exact dequantized 3-bit pre-RoPE $M_{\text{IR}}$ keys across all 64 tokens per page and taking $\max_{t}\!\left(\max(s_t,\; w_{\text{pair}} (s_t + s_{t+1}))\right)$ (with coherent-pair weight `G9_FOLD_S15_PAIR=0.50` by default). This prevents multi-token needles from being diluted by surrounding filler tokens in the 16-token sub-block mean.
 
 `k_fold_v4_select_pages` then computes the mean $\bar{S}_h$ and standard deviation $\sigma_h$ of $\{S_{h,c}\}_{c=0}^{M-1}$, selects the exact top-$K$ pages ($K = \min(M, k_{\max})$, default $k_{\min}=8, k_{\max}=16$), and converts them to z-scores $z_r = (S_{h, c_r} - \bar{S}_h) / \max(\sigma_h, 10^{-6})$.
 
@@ -134,7 +134,7 @@ Passing `--kv fold` (or `--fold-kv` / `G9_KV=fold` / `G9_FOLD_KV=1`) always rout
 | `G9_FOLD_H32` | `1` | Normalized order-32 Sylvester–Hadamard (`H32`) block rotation before 3-bit Lloyd-Max quantization on all `V` dims and NoPE `K` dims (`[align32(rope_dims), d)`). |
 | `G9_FOLD_SPREAD` | `1` | Log-normal within-sub-block variance spread bonus ($+\sigma_{hj}^2/2$, capped at `4.0` logits) in `score_pages` to surface diluted needle sub-blocks. |
 | `G9_FOLD_COLD_K_GAIN` | `1.0172` | MMSE Cold-K Temperature Equalization multiplier ($1/(1 - D_3)$) applied to cold dequantized keys in `decode_split` and `indexed_mqa_decode` (`1.0` to disable). |
-| `G9_FOLD_S15_K` | `48` | Stage-1.5 exact cold-token pre-RoPE refinement candidate count (`0` to disable, max `64`). |
+| `G9_FOLD_S15_K` | `24` | Stage-1.5 exact cold-token pre-RoPE refinement candidate count (`0` to disable, max `128`). |
 | `G9_FOLD_S15_PAIR` | `0.50` | Coherent adjacent-token pair weight $w_{\text{pair}}$ in Stage-1.5 refinement ($\max(s_t, w_{\text{pair}}(s_t + s_{t+1}))$, `0.0` for single-token max only). |
 | `G9_FOLD_HT_TAIL` | `0` | Opt-in exact systematic PPS Horvitz–Thompson tail survey (`0..8` extra cold pages per step with logit shift $\delta_j = -\log \pi_j$, Philox4x32-10). |
 | `G9_FOLD_STRIDE` | `1` | Periodic cold-page radar stride (`1..16`); when `> 1` and `M` is unchanged, reuses `d_sel_pages` across steps to amortize scoring/selection. |
