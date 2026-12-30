@@ -1876,14 +1876,15 @@ struct FoldKvCache::Impl {
     size_t alloc_bytes     = 0;
     bool   skip_radar      = false;
     bool   v2bit           = false;
-    bool   use_h32         = true;
-    bool   use_spread      = true;
-    bool   use_residual    = false;
-    bool   use_sparse_pf   = true;
-    int    pf_k            = 48;
+    bool   use_h32          = true;
+    bool   use_spread       = true;
+    bool   use_residual     = false;
+    bool   use_sparse_pf    = false;
+    int    pf_k             = 48;
     bool   use_async_ingest = true;
-    int    device_id       = 0;
-    float  res_var_scale   = 0.0f;
+    int    device_id        = 0;
+    bool   pipe_retained    = false;
+    float  res_var_scale    = 0.0f;
     bool   mu_ready        = false;
     bool   ready           = false;
 
@@ -1948,7 +1949,7 @@ struct FoldKvCache::Impl {
         use_h32 = true;
         use_spread = true;
         use_residual = false;
-        use_sparse_pf = true;
+        use_sparse_pf = false;
         pf_k = 48;
         use_async_ingest = true;
         res_var_scale = 0.0f;
@@ -1965,6 +1966,19 @@ struct FoldKvIngestPipe {
     hipEvent_t  ev_done  = nullptr;
     bool        inited   = false;
     bool        pending  = false;
+    int         refcount = 0;
+
+    void retain() { ++refcount; }
+
+    void release() {
+        sync_host();
+        if (refcount > 0 && --refcount == 0) {
+            if (ev_ready) { (void) hipEventDestroy(ev_ready); ev_ready = nullptr; }
+            if (ev_done)  { (void) hipEventDestroy(ev_done);  ev_done  = nullptr; }
+            if (stream)   { (void) hipStreamDestroy(stream);  stream   = nullptr; }
+            inited = false;
+        }
+    }
 
     bool ensure(int dev) {
         if (inited) return stream != nullptr;
@@ -2014,7 +2028,12 @@ static inline void resolve_layout(FoldKvLayout l, int Hkv, int d, size_t & rs, s
 FoldKvCache::FoldKvCache() : impl_(new Impl()) {}
 FoldKvCache::~FoldKvCache() {
     if (impl_) {
-        g_fold_ingest_pipes[impl_->device_id].sync_host();
+        if (impl_->pipe_retained) {
+            g_fold_ingest_pipes[impl_->device_id].release();
+            impl_->pipe_retained = false;
+        } else {
+            g_fold_ingest_pipes[impl_->device_id].sync_host();
+        }
         delete impl_;
     }
 }
@@ -2028,6 +2047,12 @@ int    FoldKvCache::packed_chunks() const { return impl_->packed_chunks; }
 
 bool FoldKvCache::init(int n_head, int n_head_kv, int head_dim, int max_ctx,
                        int rope_dims, float rope_base, bool skip_radar) {
+    if (impl_->pipe_retained) {
+        g_fold_ingest_pipes[impl_->device_id].release();
+        impl_->pipe_retained = false;
+    } else {
+        g_fold_ingest_pipes[impl_->device_id].sync_host();
+    }
     impl_->free_all();
     if (n_head_kv <= 0 || head_dim <= 0 || head_dim > FOLD_MAX_D || (head_dim % 64) != 0) return false;
     const int G = n_head / n_head_kv;
@@ -2084,7 +2109,7 @@ bool FoldKvCache::init(int n_head, int n_head_kv, int head_dim, int max_ctx,
     if (const char * e = std::getenv("G9_FOLD_STRIDE")) {
         impl_->sel_stride = std::max(1, std::min(16, std::atoi(e)));
     }
-    impl_->use_sparse_pf = true;
+    impl_->use_sparse_pf = false;
     if (const char * e = std::getenv("G9_FOLD_PF_SPARSE")) {
         impl_->use_sparse_pf = (std::atoi(e) != 0);
     }
@@ -2204,6 +2229,8 @@ bool FoldKvCache::init(int n_head, int n_head_kv, int head_dim, int max_ctx,
 
     impl_->alloc_bytes = total;
     impl_->ready = true;
+    g_fold_ingest_pipes[impl_->device_id].retain();
+    impl_->pipe_retained = true;
     return true;
 }
 
