@@ -82,6 +82,7 @@ Pass these with `-e` in Docker.
 | `G9_GL_DATE` | Today | The date in the system prompt, fixed when the server starts. Empty leaves it out |
 | `G9_GL_SPEC` | 2 | Drafting: `0` none, `1` prompt lookup only, `2` lookup and DFlash-2 |
 | `G9_GL_W4_DOT4` | 1 | The faster decode kernel. Same replies. `0` is the one from 2.2.2 |
+| `G9_GL_PF_SMT` | 1 | Prompt attention: the softmax works in place on scores laid out as the second GEMM reads them. `0`: the transpose, as before |
 | `G9_GL_TRPAD` | 1 | Prompt attention: pads the scores and probabilities so that a column is not on one memory channel. Same bits. `0`: no padding |
 | `G9_GL_GRAPH` | 0 | Decode and draft checks as captured HIP graphs, on one card. Same replies. Off until its speed is measured |
 | `G9_GL_DRAFT_ADAPT` | 1 | With a DFlash-2 drafter: check only the drafts that are expected to pay for their time, and decode plainly for a few passes when drafting doesn't pay. Replies are the same. `0` checks every draft |
