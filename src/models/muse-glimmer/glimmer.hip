@@ -1679,7 +1679,7 @@ void Glimmer::attn_pf_h(int il, int nt, int p0, const void * q_scaled, const voi
     const bool f16 = attn_f16_;
     const int rows = G * nt;
     const int nk_cap = std::min(BK, total_k);
-    grow(as_, (size_t) rows * nk_cap * (f16 ? 2 : 4));
+    grow(as_, (size_t) (rows + 128) * nk_cap * (f16 ? 2 : 4));   // + the transpose's padding
     grow(ap_, (size_t) rows * nk_cap * 2);
     grow(ao2_, (size_t) rows * HD * (f16 ? 2 : 4));
     if (k_q8_) grow(kv_deq_k_, (size_t) nk_cap * HD * 2);
@@ -1735,9 +1735,12 @@ void Glimmer::attn_pf_h(int il, int nt, int p0, const void * q_scaled, const voi
             // transposing P into dead S buffer (as_) and running PV NT hits ~15 TF (4.7x faster, zero extra VRAM).
             static const bool pv_nt_on = env_int("G9_GEMM_BTRANS", 1) != 0;
             if (f16 && pv_nt_on && nrows >= 256 && nk >= 512) {
-                h_trans(ap_.p, as_.p, nrows, nk, st_);
+                // a power-of-two stride puts a column on one memory channel: 7 x slower at 32768 rows
+                static const bool pad = env_int("G9_GL_TRPAD", 1) != 0;
+                const int ldp = !pad ? nrows : (nrows + 64) % 2048 ? nrows + 64 : nrows + 128;
+                h_trans(ap_.p, as_.p, nrows, nk, st_, ldp);
                 GL_RB(rocblas_gemm_ex(h, rocblas_operation_none, rocblas_operation_transpose, HD, nrows, nk, pa,
-                    vp, rocblas_datatype_f16_r, ldv, as_.p, rocblas_datatype_f16_r, nrows,
+                    vp, rocblas_datatype_f16_r, ldv, as_.p, rocblas_datatype_f16_r, ldp,
                     pb, ao2_.p, dt_o, HD, ao2_.p, dt_o, HD, dt_c, rocblas_gemm_algo_standard, 0, 0));
             } else {
                 GL_RB(rocblas_gemm_ex(h, rocblas_operation_none, rocblas_operation_none, HD, nrows, nk, pa,

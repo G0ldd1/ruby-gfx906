@@ -23,7 +23,7 @@ bool dq8_v3(const V4Layout & L);   // superblock types: the V3 per-16 GEMM (int8
 void dq_f16(const DevMat & W, int64_t mat, void * out, bool trans, hipStream_t s, int64_t ldo = 0);   // out: fp16
 void f32_to_f16(const float * x, void * y, int64_t n, hipStream_t s);
 // tiled fp16 matrix transpose: src [rows][cols] -> dst [cols][rows]
-void h_trans(const void * src, void * dst, int rows, int cols, hipStream_t s);
+void h_trans(const void * src, void * dst, int rows, int cols, hipStream_t s, int ld = 0);   // ld: dst's row stride (0: rows)
 
 // a stream on the first n CUs (n <= 0: all). HIP gives a stream with a CU mask a hardware queue of its own; plain streams
 // share 4, and a stream behind another one's kernels in the same queue waits for them.

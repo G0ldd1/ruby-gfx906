@@ -483,7 +483,7 @@ __global__ void k_h2f(const __half * __restrict__ x, int64_t N, float * __restri
     if (i < n) y[(i / N) * ldo + i % N] = __half2float(x[i]);
 }
 // bank-conflict-free 32x32 tiled fp16 transpose: src [rows][cols] -> dst [cols][rows]
-__global__ void __launch_bounds__(256) k_h_trans(const __half * __restrict__ src, __half * __restrict__ dst, int rows, int cols) {
+__global__ void __launch_bounds__(256) k_h_trans(const __half * __restrict__ src, __half * __restrict__ dst, int rows, int cols, int ld) {
     __shared__ __half tile[32][33];
     const int tx = threadIdx.x, ty = threadIdx.y;
     const int c_in = blockIdx.x * 32 + tx, r0_in = blockIdx.y * 32 + ty;
@@ -497,13 +497,13 @@ __global__ void __launch_bounds__(256) k_h_trans(const __half * __restrict__ src
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
         const int c = c0_out + u * 8;
-        if (c < cols && r_out < rows) dst[(int64_t) c * rows + r_out] = tile[tx][ty + u * 8];
+        if (c < cols && r_out < rows) dst[(int64_t) c * ld + r_out] = tile[tx][ty + u * 8];
     }
 }
-void h_trans(const void * src, void * dst, int rows, int cols, hipStream_t s) {
+void h_trans(const void * src, void * dst, int rows, int cols, hipStream_t s, int ld) {
     if (rows <= 0 || cols <= 0) return;
     k_h_trans<<<dim3((unsigned) ((cols + 31) / 32), (unsigned) ((rows + 31) / 32)), dim3(32, 8), 0, s>>>(
-        (const __half *) src, (__half *) dst, rows, cols);
+        (const __half *) src, (__half *) dst, rows, cols, ld ? ld : rows);
 }
 struct SplitOut { float * y[4]; int64_t c0[5]; int n; };   // output j: columns c0[j] .. c0[j + 1] - 1 (ld = its width)
 __global__ void k_h2f_split(const __half * __restrict__ x, int64_t N, SplitOut so, int64_t n) {
