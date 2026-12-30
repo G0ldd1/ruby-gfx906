@@ -23,7 +23,7 @@ runs. If none does, or loading fails, Ruby's own engine runs as always, and the 
 A plugged-in engine is not used with `--mmproj`, `--adapter`, `--lora`, `--kv tq4`, `--dflash`, `--chat-resume`, `--sys-checkpoint`, `--edit-checkpoint`, two
 or more cards, or `G9_KV_HOST`. Text only, so no images either.
 
-It works for every chat model Ruby runs: Qwen4, Qwen3.8, Qwen3.5, Muse Glimmer, NemoChonk, Nemotron Cascade-3, Inkling and Flint. Each of
+It works for every chat model Ruby runs: Qwen4, Qwen3.8, Qwen3.5, Muse Glimmer, NemoChonk, Nemotron Cascade-3, Inkling, Gemma 4 and Flint. Each of
 them writes its thinking, tool calls and message ends in its own way. Ruby handles that, so an engine only returns the model's tokens. A model
 Ruby cannot read at all needs its configuration added first. Clef and the embedding models don't write replies, so they have no slot.
 

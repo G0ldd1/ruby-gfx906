@@ -4,6 +4,15 @@
 
 Not released yet.
 
+### A new model: Gemma 4 26B-A4B
+
+Text and pictures, one chat, on one 32 GB card. By slvragon ([#144](https://github.com/G0ldd1/ruby-gfx906/pull/144), [#145](https://github.com/G0ldd1/ruby-gfx906/pull/145)). [Model page](models/gemma4/README.md)
+
+- It writes 216 tok/s with its MTP head and 119 without, against 135 and 81 for llama.cpp. It reads 8,192 tokens at 1,933 tok/s, against 1,153. Measured by slvragon on one MI50 at 150 W with UD-Q4_K_XL.
+- The whole context of 262,144 tokens fits, with pictures too (`--mmproj`).
+- Thinking, tool calls and JSON schemas work, and a chat is kept between turns.
+- `ruby plan`, `ruby inspect` and `g9-info --fit` know it. E2B, E4B, 12B and 31B are refused.
+
 ### Faster prompts
 
 - **NemoChonk** reads a prompt of 5,115 tokens in 9.4 s, down from 20.1 s. Replies can be worded slightly differently from 2.2.4's. `G9_NEMO_UB=64` goes back.
@@ -11,6 +20,10 @@ Not released yet.
 - The kernels for IQ2 and IQ3 experts behind both are by glock2how.
 - **NemoChonk in long chats:** past 2,048 tokens it chooses the earlier tokens to look at 4 to 6 times faster, for prompts and for every reply token, with the same choice. Prompts score them in one matrix product (`G9_NEMO_SCORES`). Both by akashskypatel ([#126](https://github.com/G0ldd1/ruby-gfx906/pull/126)).
 - **Qwen3.5 4B and 9B** keep the chat between turns with thinking off. They used to read all of it again. At 20,000 tokens the next turn is read in 1.0 s instead of 15.3 s on the 4B, and 1.5 s instead of 27.6 s on the 9B. The reply is the same as after reading everything again. In prompts over 1,024 tokens it can be worded differently from 2.2.4's. `G9_TOOL_CHECKPOINT=0` goes back.
+
+### Faster chats on Muse Glimmer
+
+- With one chat on one card, a request no longer waits until the chat is saved to system RAM. That takes about 30 ms off each request. It uses one checkpoint more VRAM (142 MB in the test), and is skipped when less than 1 GB would be left. `G9_GL_CKPT_BG=0` goes back. By zk35-de ([#143](https://github.com/G0ldd1/ruby-gfx906/pull/143)).
 
 ### Fixed
 
@@ -31,7 +44,7 @@ By iskyun ([#125](https://github.com/G0ldd1/ruby-gfx906/pull/125)). The settings
 
 ### Your own engine, for every chat model
 
-- The [engine plug-in point](docs/engine-slot.md) takes every chat model Ruby runs. It was Qwen and Flint only. Now also Muse Glimmer, NemoChonk, Nemotron Cascade-3 and Inkling, with their own thinking, tool calls and message ends.
+- The [engine plug-in point](docs/engine-slot.md) takes every chat model Ruby runs. It was Qwen and Flint only. Now also Muse Glimmer, NemoChonk, Nemotron Cascade-3, Inkling and Gemma 4, with their own thinking, tool calls and message ends.
 - Tested on a card with Qwen4, and on the CPU with a made-up engine for the others.
 
 ### Several models

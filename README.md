@@ -25,7 +25,7 @@
 </p>
 
 **Ruby** is an inference engine for the AMD Instinct MI50 and MI60, Radeon VII and Radeon Pro VII (gfx906). It runs Qwen, Muse Glimmer, NemoChonk,
-Nemotron Cascade and Inkling GGUF files with its own GPU kernels, and ships as a Docker image that speaks the OpenAI, Ollama, Anthropic and Gemini APIs.
+Nemotron Cascade, Inkling and Gemma 4 GGUF files with its own GPU kernels, and ships as a Docker image that speaks the OpenAI, Ollama, Anthropic and Gemini APIs.
 
 It's more than an inference engine. You can [plug in your own](#bring-your-own-engine): Ruby gives it the APIs, tool calls, streaming and apps, and the engine stays yours.
 
@@ -238,7 +238,7 @@ Ruby 2.2.2 and upstream llama.cpp on the same MI50 32 GB and the same files, at 
 
 Written a faster engine for a model? Put it in front of Ruby's. You write the part that runs the model, and Ruby does the rest:
 
-- **Every chat model Ruby runs:** Qwen, Muse Glimmer, NemoChonk, Nemotron Cascade-3, Inkling and Flint
+- **Every chat model Ruby runs:** Qwen, Muse Glimmer, NemoChonk, Nemotron Cascade-3, Inkling, Gemma 4 and Flint
 - **Everything around it:** the four APIs, chat templates, tool calls, streaming, stop strings, the queue and every app that connects to Ruby
 - **Your engine stays yours:** it lives in its own folder with its own code and licence, and you decide where and whether to publish it
 - **You stay in control:** you choose which files and cards it takes, and it can keep its own generation loop
