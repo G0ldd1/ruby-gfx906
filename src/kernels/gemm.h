@@ -67,7 +67,7 @@ public:
     // G9_HC_PQ: a kernel before the GEMM can write x's int8 rows itself. qx_for gives their places for nt rows of K
     // (run_i8's buffers and layout: xq [nt][K], xd [nt][K / 32], xs [nt][K / 16]); preq(x, nt, K) then has the next
     // run_i8, if it is on exactly that x (ldx K, nt rows, no xjoin), skip its k_qx. Any other run_i8 drops it.
-    void qx_for(int nt, int64_t K, int8_t ** xq, float ** xd, float ** xs);
+    void qx_for(int nt, int64_t K, int8_t ** xq, float ** xd, float ** xs, bool need_xs = true);
     void preq(const float * x, int nt, int64_t K) { pq_x_ = x; pq_nt_ = nt; pq_K_ = K; }
     // Opt into the fused routes for reads of a few tokens (G9_GEMM_SKINNY=1, gemm_skinny.inc). force: any supported shape,
     // for the measuring tool, also where it is not faster.
