@@ -588,7 +588,8 @@ __host__ __device__ __forceinline__ int gl_ch2(int R, int cap) { return ((R + ca
 __host__ __device__ __forceinline__ int gl_lo(int p, int swa) { return swa > 0 && p >= swa ? p - swa + 1 : 0; }
 // chunks a token's keys are cut in at most. A window that slides over absolute chunks touches one more, a pass's later columns another
 __host__ __device__ __forceinline__ int gl_cap2(int nchmax, int swa) { return swa > 0 ? nchmax - 2 : nchmax; }
-__host__ __forceinline__ int gl_v2_mr(int n) { return n >= 3 ? 4 : n; }   // tokens a block for n columns of one sequence
+// tokens a block for n columns of one sequence: 4, or 3 where that takes no more blocks (3, 5, 6, 9 columns)
+__host__ __forceinline__ int gl_v2_mr(int n) { return n < 3 ? n : n == 3 || n == 5 || n == 6 || n == 9 ? 3 : 4; }
 
 // packed fp16 c + a.lo * b (lo) and c + a.hi * b (hi): one half of a against both halves of b
 static __device__ __forceinline__ uint32_t gl_fa_fma_lo(uint32_t a, uint32_t b, uint32_t c) {
@@ -1548,6 +1549,7 @@ void Glimmer::attn_dec(int il, int nt, int p0) {
         const int mr = multi_ ? mmr_ : gl_v2_mr(nt);
         if (mr == 1)      launch_v2(std::integral_constant<int, 1>{});
         else if (mr == 2) launch_v2(std::integral_constant<int, 2>{});
+        else if (mr == 3) launch_v2(std::integral_constant<int, 3>{});
         else              launch_v2(std::integral_constant<int, 4>{});
     }
     else if (k_q8_) launch_dec(no, on, on);
