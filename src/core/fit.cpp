@@ -419,6 +419,9 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     const size_t q8 = (size_t) (std::max(E, F) / 32) * 36;
     p.fixed = T * (4 * E * 4 + q8 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + lg_bytes +
               T * (size_t) n_taps * E * 4 + (size_t) 1024 * 16 * 130 * 4 + ((size_t) 256 << 20) + 2 * (big * 3 / 2) + (q4v ? big * 3 / 4 : 0) + SPARE + MISC;   // q4v: 2 slots of 19/16 bytes a weight and 11/8 for the rows on their way
+    // G9_MMQ_Q4S (one card): 16 input columns in fp32 for every row of a layer's Q4_K / Q5_K matrices, and in the two slots (gemm.h Gemm::XC)
+    const char * q4s = getenv("G9_MMQ_Q4S");
+    if (rank < 0 && q4v && !(q4s && !strcmp(q4s, "0"))) p.fixed += (size_t) (c.n_layer + 2) * (2 * F + 2 * HQ + 2 * HK + E) * 16 * 4;
     if (rank != 1) p.weights += fit_extra;   // beside it on the home card: g9-server's DFlash2 drafter (weights, ring, scratch)
     if (DFlash2Drafter::Split s; rank >= 0 && glimmer_drafter_split(n_taps, lm_split, c.n_vocab, s)) {
         const size_t ring = DFlash2Ctx::bytes() / 2;
