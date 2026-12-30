@@ -26,6 +26,9 @@ struct SoloModel {
     // the token a turn starts with, or null. The last one of a prompt opens the reply: up to there the next turn's prompt is the same, whatever
     // the template then makes of the reply, so that is where the checkpoint goes (SoloEngine::prefill_turn)
     virtual const char * turn_start() const { return nullptr; }
+    // pictures: n rows of n_embd floats at ordinary positions, read in one pass (lg as read's)
+    virtual bool images() const { return false; }
+    virtual void read_rows(const float *, int, float *) { throw std::runtime_error("this model takes text only"); }
     virtual void topk(int, int, int32_t *, float *) {}
     virtual void keep(int) {}
 };
@@ -70,6 +73,8 @@ struct SoloGemma4 final : SoloModel {
     void pair_logits(int row, float * lg) override { m.logits_to_host(lg, row); }
     int drafter() const override { return drafts.from_text ? 1 : 0; }
     const char * turn_start() const override { return "<|turn>"; }
+    bool images() const override { return m.takes_rows(); }
+    void read_rows(const float * rows, int n, float * lg) override { m.read_rows(rows, n, lg != nullptr); if (lg) m.logits_to_host(lg); }
     void keep(int n) override { m.keep(n); drafts.result(columns - 1, n - 1); }
     const char * name() const override { return "Gemma 4"; }
     int n_vocab() const override { return m.n_vocab(); }
@@ -149,7 +154,14 @@ public:
         SoloModel & m = *m_;
         if (T.empty()) throw std::runtime_error("empty prompt");
         if (room_left(n_ctx_, T.size()) < 1) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
-        if (!r.imgs.empty()) throw std::runtime_error(std::string(m.name()) + " takes text only");
+        if (!r.imgs.empty() && !m.images()) throw std::runtime_error(std::string(m.name()) + " takes text only");
+        for (auto & im : r.imgs) {   // sequential spans, inside the prompt, not its last token; each is read in one pass
+            if (!im.seq || im.ny != 1 || !im.embd) throw std::runtime_error("internal: sequential image rows only");
+            if (im.at < 0 || im.at + im.nx >= (int) T.size()) throw std::runtime_error("internal: an image span outside the prompt");
+            if ((int) im.embd->size() != im.nx * m.n_embd()) throw std::runtime_error("internal: image rows are not the decoder width");
+            if (im.nx > m.chunk()) throw std::runtime_error("an image of more than " + std::to_string(m.chunk()) + " rows");
+            if (im.id.empty()) throw std::runtime_error("internal: an image span without its identity");
+        }
         std::lock_guard<std::mutex> lk(mu_);
         g9native::RunningSlot native_slot(native_active_);
         G9_CK(hipSetDevice(dev_));
@@ -157,26 +169,52 @@ public:
         const int N = (int) T.size();
         out.n_prompt = N;
         const auto t0 = clk::now();
+        // a length that cuts an image span: back to the span's start (a span is kept whole or read again), as InkEngine
+        auto uncut = [&](size_t n) {
+            for (auto & im : r.imgs) if ((size_t) im.at < n && n < (size_t) (im.at + im.nx)) return (size_t) im.at;
+            return n;
+        };
+        std::vector<ImgKey> req;   // this request's image spans, by full identity (position, rows, the file's SHA-256)
+        for (auto & im : r.imgs) req.push_back({im.at, im.nx, im.id});
         size_t L = 0;
         while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
+        L = std::min(L, img_agree(cur_imgs_, req, L));
         L = std::min<size_t>(L, N - 1);   // at least the last prompt token is read (its logits)
         if (g9cache::moved(scope_, r.scope, *ck_)) L = 0;
+        L = uncut(L);
         if (L < cur_.size() || m.n_past() != (int) cur_.size()) {   // the recurrent state cannot go back: a checkpoint, or from the start
             const std::vector<int32_t> pre(T.begin(), T.begin() + L);
-            const size_t rr = ck_->restore_longest(pre, m.stream(), [](const std::vector<int32_t> &, const std::string &) { return true; });
+            size_t rr = ck_->restore_longest(pre, m.stream(), [&](const std::vector<int32_t> & p, const std::string & id) { return id == img_ident(req, p.size()); });
+            if (rr > 0 && uncut(rr) != rr) rr = 0;   // never inside an image
             if (rr == 0) m.reset();
             else m.resume(T.data(), (int) rr);
             cur_.assign(T.begin(), T.begin() + rr);
             L = rr;
         }
         if (ckpt_drop_past()) ck_->drop_after(L);
+        cur_imgs_.clear();   // the state's spans: those below L now, the request's once the prompt is read
+        for (auto & k : req) if ((size_t) k.at < L) cur_imgs_.push_back(k);
         out.n_reused = (int) L;
+        out.enc_hits = r.enc_hits;
+        for (auto & im : r.imgs) {
+            out.img_rows += im.nx;
+            out.img_rows_reused += std::max(0, std::min((int) L, im.at + im.nx) - im.at);
+        }
         std::vector<float> lg(m.n_vocab());
         try {
             auto feed = [&](int a, int e) {
                 while (a < e) {
-                    const int n = std::min(m.chunk(), e - a);
-                    m.read(&T[a], n, a + n == N ? lg.data() : nullptr);
+                    const ImgSpan * im = nullptr;
+                    int n = std::min(m.chunk(), e - a);
+                    for (auto & s : r.imgs) {
+                        if (s.at == a) im = &s;
+                        else if (s.at > a && s.at < a + n) n = s.at - a;   // text up to the next image
+                    }
+                    if (im) {
+                        n = im->nx;
+                        if (a + n > e) throw std::runtime_error("internal: a pass cut inside an image");
+                        m.read_rows(im->embd->data(), n, nullptr);
+                    } else m.read(&T[a], n, a + n == N ? lg.data() : nullptr);
                     cur_.insert(cur_.end(), T.begin() + a, T.begin() + a + n);
                     a += n;
                     if (a < N && r.gone && r.gone->load(std::memory_order_relaxed)) throw ReadGone();
@@ -184,8 +222,9 @@ public:
             };
             // a checkpoint before the prompt's changing end too: a chat template writes the last turn differently once the
             // conversation goes on (the thinking left out), and this state cannot be cut back to where the two part
-            if (!prefill_turn(T, (int) L, feed, r.sys_end))
-                ck_->prefill(T, (int) L, m.stream(), feed, [] {}, [](size_t) { return std::string(); }, r.sys_end, true);
+            if (!prefill_turn(T, (int) L, feed, r.sys_end, r.imgs, req))
+                ck_->prefill(T, (int) L, m.stream(), feed, [] {}, [&](size_t n) { return img_ident(req, n); }, r.sys_end, true);
+            cur_imgs_ = req;
             feed(std::max((int) cur_.size(), N - 1), N);
             Sampler smp(r.sp, m.n_vocab());
             if (r.grammar) smp.set_tool_grammar(*tx, *r.grammar);
@@ -317,14 +356,14 @@ public:
             out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
         } catch (const ReadGone &) {
             if (m.n_past() == (int) cur_.size() && cur_.size() > L) {
-                ck_->save(cur_, m.stream(), "");
+                ck_->save(cur_, m.stream(), img_ident(req, cur_.size()));
                 G9_CK(hipStreamSynchronize(m.stream()));
                 fprintf(stderr, "g9-server: the client left while its prompt was read: the %zu tokens read so far are kept\n", cur_.size());
-            } else { m.reset(); cur_.clear(); }
+            } else { m.reset(); cur_.clear(); cur_imgs_.clear(); }
             out.finish = "cancelled";
             out.t_prompt = std::chrono::duration<double>(clk::now() - t0).count();
         } catch (...) {
-            m.reset(); cur_.clear(); ck_->clear();
+            m.reset(); cur_.clear(); cur_imgs_.clear(); ck_->clear();
             throw;
         }
         if (const int d = out.by[0].tokens + out.by[1].tokens; d) fprintf(stderr, "g9-server: %s drafts %d, kept %d (%.0f %%)\n", m.name(), d, out.accepted, 100.0 * out.accepted / d);
@@ -336,23 +375,32 @@ public:
 private:
     // Tokens [from, size - 1) with a checkpoint where the reply's turn starts: a next turn reads that reply and its own message, no more.
     // 256 new tokens or more get one 128 to 255 before their end as well (as CheckpointStore::prefill), for a client that edits the last
-    // message. None at the end: it would be a few tokens after the first. false: no turn start among the last 64, nothing done
-    template <class Feed> bool prefill_turn(const std::vector<int32_t> & T, int from, Feed feed, int sys_cut) {
+    // message. None at the end: it would be a few tokens after the first. With images, one where the last of them ends, and each carries
+    // the identity of the images below it. false: no turn start among the last 64, nothing done
+    template <class Feed> bool prefill_turn(const std::vector<int32_t> & T, int from, Feed feed, int sys_cut, const std::vector<ImgSpan> & imgs,
+                                            const std::vector<ImgKey> & req) {
         const int end = (int) T.size() - 1;
         int turn = end;
         while (turn > from && turn > end - 64 && T[turn] != turn_) --turn;
         if (turn_ < 0 || turn <= from || T[turn] != turn_) return false;
         ck_->drop_after(from);
-        for (int cut : {sys_cut, end - from < 256 ? 0 : (end / 128 - 1) * 128, turn}) {
+        int after = 0;   // where the last image ends: a later question about the same images starts there
+        for (auto & im : imgs) after = std::max(after, im.at + im.nx);
+        const int tail = end - from < 256 ? 0 : (end / 128 - 1) * 128;
+        int cuts[] = {sys_cut, after, tail, turn};
+        std::sort(cuts, cuts + 4);
+        for (int cut : cuts) {
+            for (auto & im : imgs) if (im.at < cut && cut < im.at + im.nx) cut = im.at;   // not inside an image
             if (cut <= from || cut > turn) continue;
             feed(from, cut);
-            ck_->save({T.begin(), T.begin() + cut}, m_->stream(), "", cut != sys_cut && cut != turn);
+            ck_->save({T.begin(), T.begin() + cut}, m_->stream(), img_ident(req, cut), cut == tail && cut != sys_cut && cut != after && cut != turn);
             from = cut;
         }
         feed(from, end);
         return true;
     }
     int32_t turn_ = -1;
+    std::vector<ImgKey> cur_imgs_;   // the image spans the state holds, by full identity (src/core/img_ident.h)
     GGUFFile f_;
     std::unique_ptr<SoloModel> m_;
     std::unique_ptr<CheckpointStore> ck_;

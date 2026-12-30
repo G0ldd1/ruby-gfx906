@@ -426,13 +426,13 @@ __global__ void k_g4_put_o(float * __restrict__ y, const __half * __restrict__ x
 }
 // A tile's scores -> probabilities among its own keys, in place, S [kv head][keys][lt]: a key's rows side by side. A block is 64 rows, a
 // lane each, and its eight waves share out the keys. Row r is token r / G: its keys end at last + r / G (counted from the tile's first)
-// and, with a window, start window - 1 before
-__global__ void G4_BLOCK(512, 2) k_g4_softmax(__half * __restrict__ S, TileState * __restrict__ state, bool start, int rows, int keys, int lt, int G, int last, int window) {
+// and, with a window, start window - 1 before. top >= 0 (a picture's pass): they end at `top` for every row
+__global__ void G4_BLOCK(512, 2) k_g4_softmax(__half * __restrict__ S, TileState * __restrict__ state, bool start, int rows, int keys, int lt, int G, int last, int window, int top) {
     constexpr int W = 8, U = 8;   // U: keys' loads in flight
     __shared__ float part[W][64];
     const int wave = threadIdx.x / 64, lane = threadIdx.x % 64, r = min((int) blockIdx.x * 64 + lane, rows - 1);
     const bool mine = (int) blockIdx.x * 64 + lane < rows;
-    const int end = last + r / G, lo = window ? max(0, end - window + 1) : 0;
+    const int own = last + r / G, end = top >= 0 ? top : own, lo = window ? max(0, own - window + 1) : 0;
     const int each = ((keys + W - 1) / W + U - 1) / U * U, j0 = min(keys, wave * each), j1 = min(keys, j0 + each);
     __half * p = S + (size_t) blockIdx.y * keys * lt + r;
     float m = -INFINITY, d = 0;
@@ -1108,6 +1108,13 @@ void Gemma4::read(const int32_t * tokens, int n, bool logits) {
     const int step = engine->wide ? chunk : narrow;
     for (int i = 0; i < n; i += step) forward(tokens + i, std::min(step, n - i), logits && i + step >= n ? LAST : NONE);
 }
+bool Gemma4::takes_rows() const { return engine->wide; }
+void Gemma4::read_rows(const float * rows, int n, bool logits) {
+    if (!engine->wide) throw std::runtime_error("gemma4: pictures need the batched prompt path (G9_GEMMA_GEMM=0 is set)");
+    if (n < 1 || n > chunk || n > capacity - past) throw std::invalid_argument("gemma4: a picture past the context, or of more than a pass");
+    for (size_t i = 0; i < (size_t) n * c.n_embd; ++i) if (!std::isfinite(rows[i])) throw std::invalid_argument("gemma4: a picture's rows are not finite");
+    forward(nullptr, n, logits ? LAST : NONE, rows);
+}
 void Gemma4::prefill(const std::vector<int32_t> & t) {
     for (size_t i = 0; i < t.size(); i += chunk) {
         const int n = (int) std::min<size_t>(chunk, t.size() - i);
@@ -1126,7 +1133,7 @@ void Gemma4::reserve_wide() {
     Engine & e = *engine;
     size_t scores = 0, sums = 0, rows = 0;
     for (int i = 0; i < c.n_layer; ++i) {
-        const int kh = c.n_head_kv[i], step = c.is_swa[i] ? e.band : chunk, keys = std::min(TILE, c.is_swa[i] ? c.n_swa + e.band : capacity);
+        const int kh = c.n_head_kv[i], step = c.is_swa[i] ? e.band : chunk, keys = std::min(TILE, c.is_swa[i] ? c.n_swa + chunk : capacity);   // a picture's pass: its window and all of itself
         scores = std::max(scores, (size_t) up64(step * c.n_head / kh) * keys * kh * 2);
         sums = std::max(sums, (size_t) c.n_head * step * c.hd(i) * 2);
         if (c.is_swa[i]) rows = std::max(rows, (size_t) (c.n_swa + chunk) * (c.kv_width(i) + 64) * 2);
@@ -1145,7 +1152,7 @@ void Gemma4::reserve_wide() {
 // power of two of bytes a whole column would sit on one memory channel. These matmuls also ADD in fp16: 8,192 equal terms give a quarter
 // of their sum. So the keys go in tiles of TILE, each normalised on its own, and the tiles come together in fp32 (an online softmax). A
 // sliding layer goes in steps of tokens, each with the keys it can see
-void Gemma4::attention_wide(const float * q, const void * k, const void * v, float * out, int nt, int hd, int kv_heads, int ldk, int first, int keys, int window) {
+void Gemma4::attention_wide(const float * q, const void * k, const void * v, float * out, int nt, int hd, int kv_heads, int ldk, int first, int keys, int window, bool whole) {
     Engine & e = *engine;
     hipStream_t st = e.stream;
     const int G = c.n_head / kv_heads, step = window ? std::min(nt, e.band) : nt;
@@ -1155,7 +1162,7 @@ void Gemma4::attention_wide(const float * q, const void * k, const void * v, flo
     auto ok = [](rocblas_status s) { if (s != rocblas_status_success) throw std::runtime_error("gemma4: rocBLAS gemm"); };
     const auto f16 = rocblas_datatype_f16_r;
     for (int t = 0; t < nt; t += step) {
-        const int n = std::min(step, nt - t), rows = n * G, lo = window ? std::max(0, first + t - window + 1) : 0, hi = std::min(keys, first + t + n), lt = up64(rows);
+        const int n = std::min(step, nt - t), rows = n * G, lo = window ? std::max(0, first + t - window + 1) : 0, hi = whole ? keys : std::min(keys, first + t + n), lt = up64(rows);
         const size_t at = (size_t) t * c.n_head * hd;
         const rocblas_stride sq = (rocblas_stride) rows * hd;
         const dim3 grid(hd / 64, n, c.n_head);
@@ -1168,7 +1175,7 @@ void Gemma4::attention_wide(const float * q, const void * k, const void * v, flo
                                                &zero, e.sc.p, f16, lt, (rocblas_stride) nk * lt, e.sc.p, f16, lt, (rocblas_stride) nk * lt, kv_heads, f16,
                                                rocblas_gemm_algo_standard, 0, 0));
             lap("scores");
-            k_g4_softmax<<<dim3((rows + 63) / 64, kv_heads), 512, 0, st>>>(e.sc.as<__half>(), e.tiles.as<TileState>(), k0 == lo, rows, nk, lt, G, first + t - k0, window);
+            k_g4_softmax<<<dim3((rows + 63) / 64, kv_heads), 512, 0, st>>>(e.sc.as<__half>(), e.tiles.as<TileState>(), k0 == lo, rows, nk, lt, G, first + t - k0, window, whole ? keys - 1 - k0 : -1);
             lap("softmax");
             ok(rocblas_gemm_strided_batched_ex(e.blas, rocblas_operation_none, rocblas_operation_transpose, hd, rows, nk, &one, vt, f16, ldk, hd, e.sc.p, f16, lt,
                                                (rocblas_stride) nk * lt, &zero, e.oh.p, f16, hd, sq, e.oh.p, f16, hd, sq, kv_heads, f16, rocblas_gemm_algo_standard, 0, 0));
@@ -1179,7 +1186,7 @@ void Gemma4::attention_wide(const float * q, const void * k, const void * v, flo
     }
 }
 
-void Gemma4::forward(const int32_t * tokens, int nt, int want) {
+void Gemma4::forward(const int32_t * tokens, int nt, int want, const float * rows_in) {
     Engine & e = *engine;
     hipStream_t st = e.stream;
     const int E = c.n_embd, F = c.n_ff, X = c.expert_ff;
@@ -1192,7 +1199,8 @@ void Gemma4::forward(const int32_t * tokens, int nt, int want) {
     // the rows go up from pinned memory, ordered on the stream before the pass (or its replayed graph)
     if (e.pending) G9_CK(hipEventSynchronize(e.copied));
     const float es = sqrtf((float) E);
-    for (int t = 0; t < nt; ++t) {
+    if (rows_in) memcpy(e.rows, rows_in, (size_t) nt * E * 4);   // a picture's rows go in as they are, without the scale of a token's
+    else for (int t = 0; t < nt; ++t) {
         float * r = e.rows + (size_t) t * E;
         embed_row(e.f, e.emb, tokens[t], r);
         for (int i = 0; i < E; ++i) r[i] *= es;
@@ -1200,7 +1208,7 @@ void Gemma4::forward(const int32_t * tokens, int nt, int want) {
     G9_CK(hipMemcpyAsync(x, e.rows, (size_t) nt * E * 4, hipMemcpyHostToDevice, st));
     G9_CK(hipEventRecord(e.copied, st));
     e.pending = true;
-    e.step.set(st, 0, tokens[0], past);
+    e.step.set(st, 0, rows_in ? 0 : tokens[0], past);
 
     // G9_GEMMA_PROF=1: every section of a pass timed on its own (synchronising, no graph)
     const bool prof = e.prof;
@@ -1208,7 +1216,7 @@ void Gemma4::forward(const int32_t * tokens, int nt, int want) {
     e.lap_t = std::chrono::steady_clock::now();
     auto lap = [&](const std::string & what) { if (prof) e.lap(what, nt); };
     lap("rows");
-    const bool big = nt > narrow;   // batched matmuls (e.wide: read() cuts a pass otherwise)
+    const bool big = nt > narrow || rows_in;   // batched matmuls (e.wide: read() cuts a pass otherwise)
     if (big) e.gemm->begin();
     auto pass = [&] {
         const int * pos = e.step.pos();
@@ -1266,7 +1274,7 @@ void Gemma4::forward(const int32_t * tokens, int nt, int want) {
             else k_g4_heads<512><<<blocks, 64, 0, st>>>(qn, q, heads_cut, nt, k, vin, l.q_norm, l.k_norm, inv, Kd, Vd, pos, c.n_head, kh, wrap, kd, c.eps);
             lap("heads");
             if (big && swa) {
-                attention_wide(qn, e.kl.p, e.vl.p, ao, nt, hd, kh, kd, old, old + nt, window);
+                attention_wide(qn, e.kl.p, e.vl.p, ao, nt, hd, kh, kd, old, old + nt, window, rows_in != nullptr);
                 const int n = std::min(nt, rows), skip = old + nt - n;
                 k_g4_unroll<<<dim3(kw / 64, n), 64, 0, st>>>(e.kl.as<__half>() + (size_t) skip * kd, K, from + skip, rows, kd, cw, false);
                 k_g4_unroll<<<dim3(kw / 64, n), 64, 0, st>>>(e.vl.as<__half>() + (size_t) skip * kd, V, from + skip, rows, kd, cw, false);

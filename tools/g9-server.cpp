@@ -3702,7 +3702,7 @@ static int run(int argc, char ** argv) {
             const char * nm = cascade ? "Cascade-3" : arch == Arch::GEMMA4 ? "Gemma 4" : "NemoChonk";
             for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_KV_HOST"})
                 if (const char * x = getenv(v); x && *x && strcmp(x, "0")) throw std::runtime_error(std::string(nm) + " runs on one card with its cache on the card: not with " + v);
-            if (!mmproj.empty()) throw std::runtime_error(std::string(nm) + " takes text only: not with --mmproj");
+            if (!mmproj.empty() && arch != Arch::GEMMA4) throw std::runtime_error(std::string(nm) + " takes text only: not with --mmproj");
             if (!dflash_path.empty()) throw std::runtime_error(std::string(nm) + " has no DFlash drafter: not with --dflash");
             ink_dev = ink_card(cards_arg);
             if (n_slots > 1) fprintf(stderr, "g9-server: %s: one slot\n", nm);
@@ -3892,7 +3892,11 @@ static int run(int argc, char ** argv) {
             return 1;
         }
         try { gvis = std::make_unique<GlimmerImages>(mmproj); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
-    } else if (!mmproj.empty()) vis = std::make_unique<Vision>(mmproj, tx);
+    } else if (!mmproj.empty()) {
+        // Gemma 4: the encoder on the card when there is room (an image takes 0.3 s there, about a minute on the CPU); G9_VISION_GPU says otherwise
+        if (arch == Arch::GEMMA4) setenv("G9_VISION_GPU", "auto", 0);
+        vis = std::make_unique<Vision>(mmproj, tx);
+    }
     // Muse Glimmer's system prompt has "Current date: D.": fixed at start (G9_GL_DATE: another date, "" none), so a cached
     // prompt is not lost at midnight
     std::string glim_date;

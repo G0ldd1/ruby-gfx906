@@ -27,6 +27,8 @@ Download `gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf` and `mtp-gemma-4-26B-A4B-it.gguf` 
 
 ```bash
 build/bin/g9-server ./gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf --host 127.0.0.1 --port 8080 --ctx 131072
+# with pictures
+build/bin/g9-server ./gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf --mmproj ./mmproj-F16.gguf --host 127.0.0.1 --port 8080 --ctx 131072
 ```
 
 The head beside the model is found by itself: up to 5 drafts a cycle, and a chain stops at a draft that leads the second choice by less than
@@ -39,6 +41,9 @@ about 25 GB with the head.
 ## What works
 
 - Chat, thinking, tool calls and JSON schemas, through every API Ruby has.
+- Pictures, with `--mmproj` and the model's `mmproj-F16.gguf` (1.2 GB): several in a message, and a chat about them goes on without reading
+  them again. The encoder runs on the card when there is room (0.2 to 0.35 s a picture; about a minute on the CPU), `G9_VISION_GPU=0` puts
+  it on the CPU.
 - The next turn of a chat reads the last reply and the new message, no more: the server keeps a checkpoint where the reply starts. Ten short
   messages after a text of 3,300 tokens waited 1.5 s in all, against 2.3 s with the checkpoints the other one-chat engines use.
 - Replies are the same with and without the MTP head at temperature 0, and for the same seed.
@@ -48,7 +53,7 @@ about 25 GB with the head.
 ## Limits
 
 - One 32 GB card, one slot, f16 KV cache. It can't be split over two cards.
-- Text only: a picture is refused with an error.
+- Without `--mmproj` a picture is refused with an error. No audio or video. A picture takes at most 1,024 rows (mtmd's default is 280).
 - The 26B-A4B only. E2B and E4B (per-layer embeddings) and the dense 12B and 31B are refused when the file is opened.
 - A reply can be worded differently when the chat goes on from the kept state than when the whole chat is read again: large and small prompt
   batches round differently.
@@ -78,6 +83,9 @@ about 25 GB with the head.
 - **Top-k** above 2 takes the 8 best of each of 64 interleaved blocks and sorts those by counting. When a block might have had a ninth, it falls
   back to K rounds, so the result is always exact.
 
+- **Pictures** enter as the projector's rows, one position each and without a token's scale, in one pass of their own. As llama.cpp
+  reads this model's pictures, every row sees the whole picture in the sliding layers and only the rows before it in the global ones.
+
 ## Quality
 
 16 chunks of 512 tokens against upstream llama.cpp with `-ub 1`, on the same file:
@@ -90,6 +98,17 @@ about 25 GB with the head.
 
 The usual gate (0.01) does not fit this model: on this text llama.cpp is that far from itself when only the batch size changes. Ruby stays at that
 noise.
+
+Pictures, against llama.cpp with the same `mmproj-F16.gguf`: the log-probabilities of the five likeliest first tokens of the reply, three
+pictures made for the test (shapes, a line of text, a bar chart).
+
+| Picture | Ruby | llama.cpp |
+|---|---|---|
+| shapes | Green 0.00, green -10.82, " Green" -18.75 | Green 0.00, green -10.85, " Green" -18.30 |
+| text | 3 0.00, $ -18.88, " " -19.95 | 3 0.00, $ -18.81, " " -20.14 |
+| chart | Thu 0.00, thu -15.39, Thursday -16.51 | Thu 0.00, thu -15.18, Thursday -16.01 |
+
+The replies to five questions about them were the same word for word. `tests/gemma4_images.py PORT` checks a server with `--mmproj`.
 
 `build/bin/g9-gemma4-test MODEL.gguf` checks the engine against itself, bit for bit: prompts in passes of 16 against one token at a time (past the
 window, and past where the ring wraps), a checkpoint put back, checks of 2, 5 and 8 tokens and what `keep` leaves, and top-k against a sort of the logits. With `TEXT N` it compares the
