@@ -1203,10 +1203,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
 
         try:
-            req = R.ops.begin(R, name)
+            reading = self.command in ("GET", "HEAD")   # /metrics, /slots, /v1/diag: what ruby top, bench and doctor poll
+            req = R.ops.begin(R, name, reading)
             if R.play_turns and self.headers.get("X-Ruby-Play"):
                 R.play_turns.bind(self.headers["X-Ruby-Play"], req)
-            b = R.acquire(name, req, ready_only=self.command in ("GET", "HEAD"))
+            b = R.acquire(name, req, ready_only=reading)
             up = http.client.HTTPConnection("127.0.0.1", b.port, timeout=self.request_timeout)
             hdr = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
             hdr["Content-Length"] = str(len(body))
