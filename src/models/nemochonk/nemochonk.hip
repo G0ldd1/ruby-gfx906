@@ -335,6 +335,235 @@ __global__ void __launch_bounds__(64) attention_tiles_wave(const float * q, cons
     }
 }
 
+#define NEMO_CONST __attribute__((address_space(4)))
+template <int C> __device__ __forceinline__ float nemo_dpp(float v) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), C, 0xF, 0xF, false));
+#else
+    return v;
+#endif
+}
+__device__ __forceinline__ float nemo_lane_at(float v, int lane) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), lane));
+#else
+    return v;
+#endif
+}
+template <class F> __device__ __forceinline__ float nemo_fold64(float a, F f) {
+    a = f(a, nemo_dpp<0xB1>(a));
+    a = f(a, nemo_dpp<0x4E>(a));
+    a = f(a, nemo_dpp<0x141>(a));
+    a = f(a, nemo_dpp<0x128>(a));
+    return f(f(nemo_lane_at(a, 0), nemo_lane_at(a, 16)), f(nemo_lane_at(a, 32), nemo_lane_at(a, 48)));
+}
+struct NemoFMax { __device__ __forceinline__ float operator()(float a, float b) const { return fmaxf(a, b); } };
+struct NemoFAdd { __device__ __forceinline__ float operator()(float a, float b) const { return a + b; } };
+
+// Lane-per-key, Q-head-shared (G=16) MQA attention for NemoChonk (Hkv=1, D=128 or 256).
+// Eliminates per-key __shfl_xor + __syncthreads() LDS stalls and shares each K/V row across 16 Q heads.
+// Uses parts = (limit + 63) / 64 <= (limit + 31) / 32, fitting inside the existing partials buffer.
+template <int D>
+__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2)))
+attention_keys(const float * __restrict__ q, const __half * __restrict__ k_cache, const __half * __restrict__ v_cache,
+               const int * __restrict__ positions, float * __restrict__ partials, int heads, int limit,
+               const int * position, int base) {
+    constexpr int G = 16;
+    constexpr int V = D / 64;   // 2 for D=128, 4 for D=256
+    __shared__ float weight[64][G];
+    __shared__ int s_idx[64];
+    const int hg = blockIdx.x, row = blockIdx.y, piece = blockIdx.z, lane = threadIdx.x;
+    const int h0 = hg * G, gn = min(G, heads - h0);
+    const int parts = gridDim.z;
+    const int pos = position ? *position : base + row;
+    const int n = min(limit, pos + 1);
+    const int j0 = piece * 64, j1 = min(n, j0 + 64);
+    if (j0 >= j1) {
+        if (lane < gn) {
+            float * p = partials + (((size_t)row * heads + (h0 + lane)) * parts + piece) * (D + 2);
+            p[D] = -INFINITY;
+            p[D + 1] = 0.0f;
+        }
+        return;
+    }
+    const int cnt = j1 - j0;
+    const bool mine = lane < cnt;
+    const int * pos_row = positions ? (positions + (size_t)row * limit) : nullptr;
+    const int key_idx = pos_row ? pos_row[j0 + (mine ? lane : 0)] : (j0 + (mine ? lane : 0));
+    s_idx[lane] = key_idx;
+
+    const NEMO_CONST float * qs = (const NEMO_CONST float *)(q + ((size_t)row * heads + h0) * D);
+    const __half * kp = k_cache + (size_t)key_idx * D;
+    float s[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) s[g] = 0.0f;
+    for (int i = 0; i < D; i += 32) {
+        uint4 b[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+            b[c] = *(const uint4 *)(kp + i + 8 * c);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const uint32_t h[4] = {b[c].x, b[c].y, b[c].z, b[c].w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(__builtin_bit_cast(__half2, h[j]));
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const int gh = min(g, gn - 1);
+                    s[g] = fmaf(f.y, qs[gh * D + i + 8 * c + 2 * j + 1], fmaf(f.x, qs[gh * D + i + 8 * c + 2 * j], s[g]));
+                }
+            }
+        }
+    }
+
+    const float scale = rsqrtf(float(D));
+    float m[G], d_sum[G], a[G][V];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const float sc = s[g] * scale;
+        const float mx = nemo_fold64(mine ? sc : -INFINITY, NemoFMax());
+        const float e = mine ? expf(sc - mx) : 0.0f;
+        weight[lane][g] = e;
+        m[g] = mx;
+        d_sum[g] = nemo_fold64(e, NemoFAdd());
+#pragma unroll
+        for (int u = 0; u < V; ++u) a[g][u] = 0.0f;
+    }
+    __syncthreads();
+
+    for (int j = 0; j < cnt; j += 4) {
+        if constexpr (V == 2) {
+            uint32_t b[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                b[c] = ((const uint32_t *)(v_cache + (size_t)s_idx[min(j + c, cnt - 1)] * D))[lane];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float2 f = __half22float2(__builtin_bit_cast(__half2, b[c]));
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const float e = weight[j + c][g];
+                    a[g][0] = fmaf(f.x, e, a[g][0]);
+                    a[g][1] = fmaf(f.y, e, a[g][1]);
+                }
+            }
+        } else {
+            uint2 b[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                b[c] = ((const uint2 *)(v_cache + (size_t)s_idx[min(j + c, cnt - 1)] * D))[lane];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float2 f0 = __half22float2(__builtin_bit_cast(__half2, b[c].x));
+                const float2 f1 = __half22float2(__builtin_bit_cast(__half2, b[c].y));
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const float e = weight[j + c][g];
+                    a[g][0] = fmaf(f0.x, e, a[g][0]);
+                    a[g][1] = fmaf(f0.y, e, a[g][1]);
+                    a[g][2] = fmaf(f1.x, e, a[g][2]);
+                    a[g][3] = fmaf(f1.y, e, a[g][3]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        if (g >= gn) break;
+        float * p = partials + (((size_t)row * heads + (h0 + g)) * parts + piece) * (D + 2);
+#pragma unroll
+        for (int u = 0; u < V; ++u) p[V * lane + u] = a[g][u];
+        if (lane == 0) {
+            p[D] = m[g];
+            p[D + 1] = d_sum[g];
+        }
+    }
+}
+
+template <int D>
+__global__ void __launch_bounds__(256)
+attention_sum(const float * __restrict__ partials, float * __restrict__ out, int limit, int stride,
+              const int * position, int base) {
+    constexpr int V = D / 64;
+    __shared__ float l[4], sum[4][D];
+    const int head = blockIdx.x, row = blockIdx.y, wave = threadIdx.x / 64, lane = threadIdx.x % 64;
+    const int pos = position ? *position : base + row;
+    const int n = min(limit, pos + 1);
+    const int used = (n + 63) / 64;
+    const int each = (used + 3) / 4, j0 = min(used, wave * each), j1 = min(used, j0 + each);
+    const float * p = partials + ((size_t)row * gridDim.x + head) * stride * (D + 2);
+    const size_t step = D + 2;
+    float mx = -INFINITY;
+    for (int j = j0 + lane; j < j1; j += 64)
+        mx = fmaxf(mx, p[j * step + D]);
+    mx = nemo_fold64(mx, NemoFMax());
+    if (!lane) l[wave] = mx;
+    __syncthreads();
+    mx = fmaxf(fmaxf(l[0], l[1]), fmaxf(l[2], l[3]));
+    __syncthreads();
+    float a[V] = {}, d = 0.0f;
+    for (int j = j0; j < j1; j += 4) {
+        float m[4], t[4], v[4][V];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float * o = p + min(j + c, j1 - 1) * step;
+            m[c] = o[D];
+            t[c] = o[D + 1];
+#pragma unroll
+            for (int u = 0; u < V; ++u) v[c][u] = o[u * 64 + lane];
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if (j + c >= j1) break;
+            const float u = expf(m[c] - mx);
+            d += t[c] * u;
+#pragma unroll
+            for (int k = 0; k < V; ++k) a[k] = fmaf(v[c][k], u, a[k]);
+        }
+    }
+    if (!lane) l[wave] = d;
+#pragma unroll
+    for (int k = 0; k < V; ++k) sum[wave][k * 64 + lane] = a[k];
+    __syncthreads();
+    d = l[0] + l[1] + l[2] + l[3];
+    const int i = threadIdx.x;
+    if (i < D)
+        out[((size_t)row * gridDim.x + head) * D + i] = (sum[0][i] + sum[1][i] + sum[2][i] + sum[3][i]) / d;
+}
+
+static bool nemo_keys_enabled() {
+    static const bool on = !getenv("G9_NEMO_KEYS") || atoi(getenv("G9_NEMO_KEYS")) != 0;
+    return on;
+}
+
+static void launch_nemo_attention(const float * q, const __half * k, const __half * v, const int * positions,
+                                  float * partials, float * out, int heads, int dim, int limit,
+                                  const int * position, int base, int n_queries, hipStream_t stream) {
+    if (nemo_keys_enabled() && (dim == 128 || dim == 256)) {
+        const int parts = (limit + 63) / 64;
+        const dim3 grid_k((heads + 15) / 16, n_queries, parts);
+        const dim3 grid_s(heads, n_queries);
+        if (dim == 128) {
+            attention_keys<128><<<grid_k, 64, 0, stream>>>(q, k, v, positions, partials, heads, limit, position, base);
+            attention_sum<128><<<grid_s, 256, 0, stream>>>(partials, out, limit, parts, position, base);
+        } else {
+            attention_keys<256><<<grid_k, 64, 0, stream>>>(q, k, v, positions, partials, heads, limit, position, base);
+            attention_sum<256><<<grid_s, 256, 0, stream>>>(partials, out, limit, parts, position, base);
+        }
+        return;
+    }
+    const int tiles = (limit + attention_tile - 1) / attention_tile;
+    if (positions && !position && dim == 128)
+        attention_tiles_wave<2><<<dim3(heads, tiles, n_queries), 64, 0, stream>>>(q, k, v, positions, partials, limit, base);
+    else if (positions && !position && dim == 256)
+        attention_tiles_wave<4><<<dim3(heads, tiles, n_queries), 64, 0, stream>>>(q, k, v, positions, partials, limit, base);
+    else
+        attention_tiles<<<dim3(heads, tiles, n_queries), block, 0, stream>>>(q, k, v, positions, partials, dim, limit, position, base);
+    merge_attention<<<dim3(heads, n_queries), block, 0, stream>>>(partials, out, dim, limit, tiles, position, base);
+}
+
 // index_scores with a key in one wave, R values a lane: the same sums in the same order
 template <int R>
 __global__ void __launch_bounds__(64) index_scores_wave(const float * q, const float * weights, const __half * keys,
@@ -1100,10 +1329,8 @@ private:
             index_scores<<<context, block, 0, s()>>>(aq, aw, cache.idx, device_scores, index, cfg.index_heads, position);
             select_keys<<<1, block, 0, s()>>>(device_scores, device_positions, position, cfg.index_top, 0, 0, index_nonfinite_dev.as<int>());
         }
-        const int tiles = (limit + attention_tile - 1) / attention_tile;
-        attention_tiles<<<dim3(cfg.heads, tiles), block, 0, s()>>>(q, cache.k, cache.v,
-            sparse ? device_positions : nullptr, attention_partials, d, limit, position);
-        merge_attention<<<cfg.heads, block, 0, s()>>>(attention_partials, tmp, d, limit, tiles, position);
+        launch_nemo_attention(q, cache.k, cache.v, sparse ? device_positions : nullptr, attention_partials, tmp, cfg.heads, d, limit,
+                              position, 0, 1, s());
         mv(w.attn_output, tmp, x);
     }
 
@@ -1253,7 +1480,6 @@ private:
             batch_mv(w.indexer_proj, x, b.work[7], nt);
             norm<<<nt, block, 0, s()>>>(x, w.indexer_q_norm, w.indexer_q_norm_bias, cfg.index_eps, cfg.width);
             batch_mv(w.indexer_attn_q_b, x, b.work[8], nt);
-            const int tiles = (cfg.index_top + attention_tile - 1) / attention_tile;
             for (int row = dense; row < nt; row += sparse_rows) {
                 const int sparse = std::min(sparse_rows, nt - row), base = pos + row, count = base + sparse;
                 const float * iq = b.work[8] + row*index*cfg.index_heads, * iw = b.work[7] + row*cfg.index_heads;
@@ -1268,17 +1494,8 @@ private:
                 index_scores<<<dim3(count, sparse), block, 0, s()>>>(b.work[8] + row*index*cfg.index_heads,
                     b.work[7] + row*cfg.index_heads, cache.idx, b.scores, index, cfg.index_heads, nullptr, base, count);
                 select_keys<<<sparse, block, 0, s()>>>(b.scores, b.positions, nullptr, cfg.index_top, base, count, index_nonfinite_dev.as<int>());
-                if (d == 128)
-                    attention_tiles_wave<2><<<dim3(cfg.heads, tiles, sparse), 64, 0, s()>>>(b.work[2] + row*d*cfg.heads,
-                        cache.k, cache.v, b.positions, b.partials, cfg.index_top, base);
-                else if (d == 256)
-                    attention_tiles_wave<4><<<dim3(cfg.heads, tiles, sparse), 64, 0, s()>>>(b.work[2] + row*d*cfg.heads,
-                        cache.k, cache.v, b.positions, b.partials, cfg.index_top, base);
-                else
-                    attention_tiles<<<dim3(cfg.heads, tiles, sparse), block, 0, s()>>>(b.work[2] + row*d*cfg.heads,
-                        cache.k, cache.v, b.positions, b.partials, d, cfg.index_top, nullptr, base);
-                merge_attention<<<dim3(cfg.heads, sparse), block, 0, s()>>>(b.partials, b.work[6] + row*d*cfg.heads,
-                    d, cfg.index_top, tiles, nullptr, base);
+                launch_nemo_attention(b.work[2] + row*d*cfg.heads, cache.k, cache.v, b.positions, b.partials, b.work[6] + row*d*cfg.heads,
+                                      cfg.heads, d, cfg.index_top, nullptr, base, sparse, s());
             }
         }
         batch_mv(w.attn_output, b.work[6], x, nt);
@@ -1752,6 +1969,10 @@ void test_indexed_attention(int rows, int top) {
         for (int i = 0; i < d; ++i) values[head * d + i] /= total;
     }
     compare("indexed MQA", fetch_f32(out), values);
+    launch_nemo_attention(dev_q.as<float>(), kh.as<__half>(), vh.as<__half>(), selection.as<int>(), partials.as<float>(), out.as<float>(),
+                          heads, d, top, nullptr, rows - 1, 1, nullptr);
+    G9_CK(hipGetLastError());
+    compare("indexed MQA keys", fetch_f32(out), values);
 }
 
 // Gemm::index_scores against the sums in double: the queries are rounded to fp16, and keys a query must not see stay as they were
