@@ -17,8 +17,8 @@ class Cascade {
 
   public:
     static constexpr int chunk = 512;
-    // Includes padded expert tiles, Q8 activations and the dense projection buffers.
-    static constexpr size_t scratch_bytes = 136ull << 20;
+    // Includes padded expert tiles, Q8 activations and the dense projection buffers and the attention's pieces.
+    static constexpr size_t scratch_bytes = 170ull << 20;
     static bool matches(const ModelConfig &m) {
         return m.arch == Arch::NEMOTRON && m.qwen.n_layer == 52 && m.qwen.n_embd == 2688 && m.qwen.n_expert == 128;
     }
