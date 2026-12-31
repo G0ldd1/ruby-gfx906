@@ -1853,14 +1853,28 @@ __global__ void k_attn_gate(const float * __restrict__ O, const float * __restri
     ao[o] = gate ? O[i] * (1.0f / (1.0f + expf(-gate[o]))) : O[i];   // no gate (plain attention): the output as is
 }
 
-// Dequantize one KV head g of a q8_0 KV cache ([nk][n_head_kv][16 + hd]) into contiguous fp16 [nk][hd]
-__global__ void __launch_bounds__(256) k_attn_q8_to_f16(const uint8_t * __restrict__ src, __half * __restrict__ dst,
-                                                        int g, int n_head_kv, int hd) {
-    const int t = threadIdx.x;
+// Fused, vectorized K+V q8_0 -> fp16 dequantization for Gemm::attn (ported from llama.cpp #33427):
+// single launch for both K and V, packed __hmul2 scaling, 2 elements per thread (hd/2 threads/block).
+__global__ void __launch_bounds__(128) k_attn_q8_kv_to_f16(
+    const uint8_t * __restrict__ k_src, const uint8_t * __restrict__ v_src,
+    __half * __restrict__ k_dst, __half * __restrict__ v_dst,
+    int g, int n_head_kv, int hd) {
+    const int t2 = threadIdx.x;
+    const int t  = t2 << 1;
+    if (t >= hd) return;
     const int64_t row_idx = (int64_t) blockIdx.x;
-    const uint8_t * row = src + (row_idx * n_head_kv + g) * (16 + hd);
-    const float d = __half2float(((const __half *) row)[t >> 5]);
-    dst[row_idx * hd + t] = __float2half((float) (int8_t) row[16 + t] * d);
+    const int64_t row_off = (row_idx * n_head_kv + g) * (16 + hd);
+    const int sc_idx = t >> 5;
+    const uint8_t * kr = k_src + row_off;
+    const uint8_t * vr = v_src + row_off;
+    const __half2 kd = __half2half2(((const __half *) kr)[sc_idx]);
+    const __half2 vd = __half2half2(((const __half *) vr)[sc_idx]);
+    const int8_t k0 = (int8_t) kr[16 + t], k1 = (int8_t) kr[16 + t + 1];
+    const int8_t v0 = (int8_t) vr[16 + t], v1 = (int8_t) vr[16 + t + 1];
+    reinterpret_cast<__half2 *>(k_dst + row_idx * hd)[t2] =
+        __hmul2(__halves2half2(__float2half((float) k0), __float2half((float) k1)), kd);
+    reinterpret_cast<__half2 *>(v_dst + row_idx * hd)[t2] =
+        __hmul2(__halves2half2(__float2half((float) v0), __float2half((float) v1)), vd);
 }
 
 // Dequantize one KV head g of a TQ4 KV cache ([nk][n_head_kv][136]) into rotated fp16 [nk][hd] (hd = 256)
@@ -1917,8 +1931,9 @@ void Gemm::attn(const float * q, const void * kc, const void * vc, const float *
             rocblas_int ldkv = (rocblas_int) L;
             if (kv_type == 1) {
                 const int64_t off = (int64_t) k0 * n_head_kv * (16 + hd);
-                k_attn_q8_to_f16<<<(unsigned) nk, (unsigned) hd, 0, st_>>>((const uint8_t *) kc + off, ak_.as<__half>(), g, n_head_kv, hd);
-                k_attn_q8_to_f16<<<(unsigned) nk, (unsigned) hd, 0, st_>>>((const uint8_t *) vc + off, av_.as<__half>(), g, n_head_kv, hd);
+                k_attn_q8_kv_to_f16<<<(unsigned) nk, (unsigned) (hd >> 1), 0, st_>>>(
+                    (const uint8_t *) kc + off, (const uint8_t *) vc + off,
+                    ak_.as<__half>(), av_.as<__half>(), g, n_head_kv, hd);
                 kh = ak_.as<__half>();
                 vh = av_.as<__half>();
                 ldkv = (rocblas_int) hd;
