@@ -25,6 +25,8 @@ button:hover{border-color:var(--edge)}button:disabled{opacity:.5;cursor:not-allo
 button.primary{background:var(--ruby);border-color:var(--ruby);color:var(--on-ruby);padding:9px 18px}button.primary:hover:enabled{background:var(--ruby-deep);border-color:var(--ruby-deep)}
 input,select,textarea{display:block;width:100%}input:disabled,select:disabled{color:var(--soft);background:var(--sunk);border-color:var(--line)}
 textarea{resize:vertical;line-height:1.6}input[type=file]{border-style:dashed;font-size:13px}
+input[type=file]::file-selector-button{font:inherit;font-weight:580;color:var(--ink);background:var(--sunk);border:1px solid var(--line);border-radius:7px;padding:6px 12px;margin-right:12px;cursor:pointer}
+input[type=file]::file-selector-button:hover{border-color:var(--edge)}
 input[type=checkbox]{display:inline-block;width:17px;height:17px;vertical-align:-3px;margin:0 6px 0 0;accent-color:var(--ruby)}
 label{display:grid;gap:6px;align-content:start;font-size:14px;font-weight:580}label span{font-weight:400}
 .fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:16px 18px}.fields .full{grid-column:1/-1}
@@ -41,7 +43,7 @@ aside{position:sticky;top:0;height:100dvh;display:flex;flex-direction:column;bac
 nav{display:grid;gap:2px}
 nav a{display:flex;align-items:center;gap:12px;padding:9px 11px;border-radius:7px;color:var(--soft);font-size:14.5px;font-weight:540;text-decoration:none;white-space:nowrap}
 nav a:hover{color:var(--ink)}nav a[aria-current]{background:var(--ruby-tint);color:var(--ruby);font-weight:620}
-.icon{flex:none}
+.icon{flex:none}#more{display:none}
 .account{margin-top:auto;padding:16px 11px 0;font-size:13px;color:var(--soft)}#version{overflow-wrap:anywhere}
 .account button{margin-top:6px;padding:0;border:0;background:none;color:var(--ink);font-size:13px;text-decoration:underline;text-underline-offset:3px}
 main{width:100%;max-width:1480px;margin:0 auto;padding:28px clamp(18px,3vw,48px) 56px}
@@ -114,14 +116,46 @@ dialog .actions{margin-top:24px;justify-content:flex-end}#confirm small{display:
 
 @media(max-width:1000px){.speeds,.talk{grid-template-columns:minmax(0,1fr)}.speeds .metric b{font-size:28px}}
 @media(max-width:760px){
- #shell{display:block}aside{position:static;height:auto;padding:13px 0 9px;overflow:visible;border:0;border-bottom:1px solid var(--line)}.brand{font-size:20px;padding:0 16px 10px}.brand img{width:25px}
- nav{display:flex;overflow-x:auto;padding:2px 12px;scrollbar-width:none}nav a{padding:8px 11px}nav .icon{display:none}
- .account{position:absolute;top:17px;right:16px;display:flex;align-items:center;gap:14px;padding:0;margin:0}.account button{margin:0;min-height:0}
- main{padding:20px 12px 40px}h1{font-size:23px}header{margin-bottom:16px}.panel{padding:17px 16px}button{min-height:40px}
+ #shell{display:block}aside{position:static;height:auto;padding:calc(12px + env(safe-area-inset-top)) 0 10px;overflow:visible;border:0;border-bottom:1px solid var(--line)}
+ .brand{font-size:20px;padding:0 16px}.brand img{width:25px}
+ .account{position:absolute;top:calc(15px + env(safe-area-inset-top));right:16px;display:flex;align-items:center;gap:14px;padding:0;margin:0}.account button{margin:0;min-height:0}
+ main{padding:18px max(12px,env(safe-area-inset-right)) calc(96px + env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
+ h1{font-size:24px}header{margin-bottom:14px}.panel{padding:16px}.head{margin-bottom:12px}#view>*+*,.stack>*+*,#view #registry>*+*{margin-top:12px}
  .plot svg{height:130px}
- .models table,.models tbody{display:block}.models thead,.models td:nth-child(5),.models td:nth-child(6){display:none}
- .models tr{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 12px;align-items:center;padding:13px 0;border-top:1px solid var(--line)}
- .models td{padding:0;border:0;white-space:normal;overflow-wrap:anywhere;font-size:13px;color:var(--soft)}.models td:first-child{font-size:15px;color:var(--ink)}
- .models td:nth-child(3){grid-area:1/2;justify-self:end}.models td:nth-child(2){grid-area:2/1}.models td:nth-child(4){grid-area:3/1}.models td:last-child{grid-area:2/2/4/3}.models td button{display:flex;width:100%;margin-block:4px}
- .install-actions button{width:100%}.turn.user{max-width:92%}}
+ #view :is(input,select,textarea),#login input,dialog select{font-size:16px} /* below 16px, iOS zooms the page on focus */
+
+ /* pages: a bar at the bottom, the less used ones behind "More" */
+ nav{position:fixed;z-index:5;left:0;right:0;bottom:0;grid-template-columns:repeat(5,minmax(0,1fr));padding:6px 6px calc(6px + env(safe-area-inset-bottom));background:var(--surface);border-top:1px solid var(--line)}
+ nav a,#more{display:flex;flex-direction:column;justify-content:center;gap:3px;min-height:50px;padding:5px 2px;border:0;border-radius:10px;background:none;color:var(--soft);font-size:11px;line-height:1.2;font-weight:560}
+ nav .icon{width:22px;height:22px}#more .icon path{stroke-width:3.4}
+ nav a:is([href="#Requests"],[href="#Settings"],[href="#Diagnostics"]){display:none}
+ nav.open{border-radius:16px 16px 0 0;box-shadow:0 -10px 40px #0005}nav.open>*{grid-row:1}nav.open a:is([href="#Requests"],[href="#Settings"],[href="#Diagnostics"]){display:flex;grid-row:2}
+ nav.open #more,nav:has(a:is([href="#Requests"],[href="#Settings"],[href="#Diagnostics"])[aria-current]) #more{color:var(--ruby)}
+
+ /* figures: two to a line */
+ .speeds .main .metric b{font-size:38px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 16px}.metric b{font-size:22px}.metric span{font-size:13px}
+ .gpu dl{display:grid;grid-template-columns:1.5fr 1fr 1fr;gap:10px}
+
+ /* tables: one card a row, each value under its column's name */
+ #view .scroll{overflow:visible}#view :is(table,tbody){display:block;white-space:normal}#view thead{display:none}
+ #view tbody tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px 14px;padding:14px 0;border-top:1px solid var(--line)}
+ #view tbody tr:has(td:nth-child(8)){grid-template-columns:repeat(3,minmax(0,1fr))}
+ #view tbody tr:first-child{border-top:0;padding-top:2px}#view tbody tr:last-child{padding-bottom:0}
+ #view tbody td{display:block;padding:0;border:0;text-align:left;font-size:15px;white-space:normal;overflow-wrap:anywhere}
+ #view tbody td::before{content:attr(data-label);display:block;font-size:12px;font-weight:400;color:var(--soft)}
+ #view tbody td:first-child{grid-column:1/-1;font-size:16px;font-weight:640}#view tbody td:first-child::before,#view tbody td:has(button)::before{display:none}
+ #view tbody td:has(button){grid-column:1/-1;display:flex;flex-wrap:wrap;gap:8px}#view tbody td:empty{display:none}
+ #view tbody td button{flex:1 1 30%;min-height:42px;font-size:14px}
+ /* models: name and state on the first line */
+ #view .models tbody tr{grid-template-columns:repeat(3,minmax(0,1fr))}#view .models td:first-child{grid-area:1/1/2/3}
+ #view .models td:nth-child(3){grid-area:1/3;justify-self:end;font-size:13px}#view .models td:nth-child(3)::before{display:none}
+
+ /* controls a finger can hit */
+ button,select,input:not([type=checkbox],[type=file]){min-height:44px}.account button{min-height:0}#refresh{min-height:40px;min-width:40px}
+ .panel button.primary,#view .fields .full button,.install-actions button{width:100%}.head select{width:100%}.head .actions{width:100%;justify-content:space-between}
+ dialog{padding:20px}dialog .actions button{flex:1}
+
+ /* playground: the page scrolls, not the conversation */
+ .talk>.panel:first-child{min-height:58dvh}#conversation{max-height:none;overflow:visible;padding:0}.hello{padding:24px 0}.turn.user{max-width:92%}
+ #play .actions{gap:10px}#play .attach{flex:1 1 100%;flex-wrap:wrap}#play .attach span{white-space:normal}#play>.actions>.actions{width:100%}#play>.actions>.actions button{flex:1}}
 @media(forced-colors:active){.dot,.key i,.bar rect,.fit rect{forced-color-adjust:none}}
