@@ -428,10 +428,12 @@ def _chonk_plan(m, c, head):
     q8 = lambda v: (v + 31) // 32 * 36
     p.weights, p.per_slot, scratch, cache = _chonk_part(m, c)
     p.per_token = cache + B * 4
-    rows, d = B * top, head is not None
-    floats = ((B + 1) * c.E if d else 0) + B * (10 * n + 3 * c.E + top + c.H * ((c.IT + 31) // 32) * (c.D + 2)) + rows * (2 * c.latent + c.ff)
-    ints = 3 * rows + 3 * c.n_expert + 1 + 4 * rows + B * c.IT
-    p.fixed = scratch + (floats + ints) * 4 + rows * q8((max(c.latent, c.ff) + 31) // 32 * 32) + 2 * SPARE
+    items, d = B * top, head is not None
+    padded = items + min(c.n_expert, items) * 7
+    floats = ((B + 1) * c.E if d else 0) + B * (10 * n + 3 * c.E + top + c.H * ((c.IT + 31) // 32) * (c.D + 2)) + padded * (c.latent + c.ff)
+    ints = 2 * items + padded + 2 + 4 * padded + B * c.IT
+    qbytes = B * q8((c.latent + 31) // 32 * 32) + padded * q8((max(c.latent, c.ff) + 31) // 32 * 32)
+    p.fixed = scratch + (floats + ints) * 4 + qbytes + 2 * SPARE
     if d:
         hw, hs, hx, hc = _chonk_part(head, config(head))
         p.weights += hw

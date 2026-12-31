@@ -201,10 +201,9 @@ void NemoChonk::Impl::pair_layers(bool sparse0, bool sparse1, int limit) {
                     select_keys<<<1, block, 0, s()>>>(device_scores, device_positions, position,
                         cfg.index_top, 0, 0, index_nonfinite_dev.as<int>());
                 }
-                const int tiles = (limit + attention_tile - 1)/attention_tile;
-                attention_tiles<<<dim3(cfg.heads, tiles), block, 0, s()>>>(x[2]+r*d*cfg.heads, cache.k, cache.v,
-                    sparse ? device_positions : nullptr, attention_partials, d, limit, position);
-                merge_attention<<<cfg.heads, block, 0, s()>>>(attention_partials, x[8]+r*d*cfg.heads, d, limit, tiles, position);
+                launch_nemo_attention(x[2]+r*d*cfg.heads, cache.k, cache.v,
+                    sparse ? device_positions : nullptr, attention_partials, x[8]+r*d*cfg.heads,
+                    cfg.heads, d, limit, position, 0, 1, s());
             }
             project2(x[8], {{w.attn_output, x[0]}});
         }

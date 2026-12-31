@@ -218,6 +218,230 @@ __global__ void merge_attention(const float * partials, float * out, int dim, in
     out[head_row*dim+lane] = result / total;
 }
 
+#define NEMO_CONST __attribute__((address_space(4)))
+template <int C> __device__ __forceinline__ float nemo_dpp(float v) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), C, 0xF, 0xF, false));
+#else
+    return v;
+#endif
+}
+__device__ __forceinline__ float nemo_lane_at(float v, int lane) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), lane));
+#else
+    return v;
+#endif
+}
+template <class F> __device__ __forceinline__ float nemo_fold64(float a, F f) {
+    a = f(a, nemo_dpp<0xB1>(a));
+    a = f(a, nemo_dpp<0x4E>(a));
+    a = f(a, nemo_dpp<0x141>(a));
+    a = f(a, nemo_dpp<0x128>(a));
+    return f(f(nemo_lane_at(a, 0), nemo_lane_at(a, 16)), f(nemo_lane_at(a, 32), nemo_lane_at(a, 48)));
+}
+struct NemoFMax { __device__ __forceinline__ float operator()(float a, float b) const { return fmaxf(a, b); } };
+struct NemoFAdd { __device__ __forceinline__ float operator()(float a, float b) const { return a + b; } };
+
+// Lane-per-key, Q-head-shared (G=16) MQA attention for NemoChonk (Hkv=1, D=128 or 256).
+// Eliminates per-key __shfl_xor + __syncthreads() LDS stalls and shares each K/V row across 16 Q heads.
+// Uses parts = (limit + 63) / 64 <= (limit + 31) / 32, fitting inside the existing partials buffer.
+template <int D>
+__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2)))
+attention_keys(const float * __restrict__ q, const __half * __restrict__ k_cache, const __half * __restrict__ v_cache,
+               const int * __restrict__ positions, float * __restrict__ partials, int heads, int limit,
+               const int * position, int base) {
+    constexpr int G = 16;
+    constexpr int V = D / 64;   // 2 for D=128, 4 for D=256
+    __shared__ float weight[64][G];
+    __shared__ int s_idx[64];
+    const int hg = blockIdx.x, row = blockIdx.y, piece = blockIdx.z, lane = threadIdx.x;
+    const int h0 = hg * G, gn = min(G, heads - h0);
+    const int parts = gridDim.z;
+    const int pos = position ? *position : base + row;
+    const int n = min(limit, pos + 1);
+    const int j0 = piece * 64, j1 = min(n, j0 + 64);
+    if (j0 >= j1) {
+        if (lane < gn) {
+            float * p = partials + (((size_t)row * heads + (h0 + lane)) * parts + piece) * (D + 2);
+            p[D] = -INFINITY;
+            p[D + 1] = 0.0f;
+        }
+        return;
+    }
+    const int cnt = j1 - j0;
+    const bool mine = lane < cnt;
+    const int * pos_row = positions ? (positions + (size_t)row * limit) : nullptr;
+    const int key_idx = pos_row ? pos_row[j0 + (mine ? lane : 0)] : (j0 + (mine ? lane : 0));
+    s_idx[lane] = key_idx;
+
+    const NEMO_CONST float * qs = (const NEMO_CONST float *)(q + ((size_t)row * heads + h0) * D);
+    const __half * kp = k_cache + (size_t)key_idx * D;
+    float s[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) s[g] = 0.0f;
+    for (int i = 0; i < D; i += 32) {
+        uint4 b[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+            b[c] = *(const uint4 *)(kp + i + 8 * c);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const uint32_t h[4] = {b[c].x, b[c].y, b[c].z, b[c].w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(__builtin_bit_cast(__half2, h[j]));
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const int gh = min(g, gn - 1);
+                    s[g] = fmaf(f.y, qs[gh * D + i + 8 * c + 2 * j + 1], fmaf(f.x, qs[gh * D + i + 8 * c + 2 * j], s[g]));
+                }
+            }
+        }
+    }
+
+    const float scale = rsqrtf(float(D));
+    float m[G], d_sum[G], a[G][V];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const float sc = s[g] * scale;
+        const float mx = nemo_fold64(mine ? sc : -INFINITY, NemoFMax());
+        const float e = mine ? expf(sc - mx) : 0.0f;
+        weight[lane][g] = e;
+        m[g] = mx;
+        d_sum[g] = nemo_fold64(e, NemoFAdd());
+#pragma unroll
+        for (int u = 0; u < V; ++u) a[g][u] = 0.0f;
+    }
+    __syncthreads();
+
+    for (int j = 0; j < cnt; j += 4) {
+        if constexpr (V == 2) {
+            uint32_t b[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                b[c] = ((const uint32_t *)(v_cache + (size_t)s_idx[min(j + c, cnt - 1)] * D))[lane];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float2 f = __half22float2(__builtin_bit_cast(__half2, b[c]));
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const float e = weight[j + c][g];
+                    a[g][0] = fmaf(f.x, e, a[g][0]);
+                    a[g][1] = fmaf(f.y, e, a[g][1]);
+                }
+            }
+        } else {
+            uint2 b[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                b[c] = ((const uint2 *)(v_cache + (size_t)s_idx[min(j + c, cnt - 1)] * D))[lane];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float2 f0 = __half22float2(__builtin_bit_cast(__half2, b[c].x));
+                const float2 f1 = __half22float2(__builtin_bit_cast(__half2, b[c].y));
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const float e = weight[j + c][g];
+                    a[g][0] = fmaf(f0.x, e, a[g][0]);
+                    a[g][1] = fmaf(f0.y, e, a[g][1]);
+                    a[g][2] = fmaf(f1.x, e, a[g][2]);
+                    a[g][3] = fmaf(f1.y, e, a[g][3]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        if (g >= gn) break;
+        float * p = partials + (((size_t)row * heads + (h0 + g)) * parts + piece) * (D + 2);
+#pragma unroll
+        for (int u = 0; u < V; ++u) p[V * lane + u] = a[g][u];
+        if (lane == 0) {
+            p[D] = m[g];
+            p[D + 1] = d_sum[g];
+        }
+    }
+}
+
+template <int D>
+__global__ void __launch_bounds__(256)
+attention_sum(const float * __restrict__ partials, float * __restrict__ out, int limit, int stride,
+              const int * position, int base) {
+    constexpr int V = D / 64;
+    __shared__ float l[4], sum[4][D];
+    const int head = blockIdx.x, row = blockIdx.y, wave = threadIdx.x / 64, lane = threadIdx.x % 64;
+    const int pos = position ? *position : base + row;
+    const int n = min(limit, pos + 1);
+    const int used = (n + 63) / 64;
+    const int each = (used + 3) / 4, j0 = min(used, wave * each), j1 = min(used, j0 + each);
+    const float * p = partials + ((size_t)row * gridDim.x + head) * stride * (D + 2);
+    const size_t step = D + 2;
+    float mx = -INFINITY;
+    for (int j = j0 + lane; j < j1; j += 64)
+        mx = fmaxf(mx, p[j * step + D]);
+    mx = nemo_fold64(mx, NemoFMax());
+    if (!lane) l[wave] = mx;
+    __syncthreads();
+    mx = fmaxf(fmaxf(l[0], l[1]), fmaxf(l[2], l[3]));
+    __syncthreads();
+    float a[V] = {}, d = 0.0f;
+    for (int j = j0; j < j1; j += 4) {
+        float m[4], t[4], v[4][V];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float * o = p + min(j + c, j1 - 1) * step;
+            m[c] = o[D];
+            t[c] = o[D + 1];
+#pragma unroll
+            for (int u = 0; u < V; ++u) v[c][u] = o[u * 64 + lane];
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if (j + c >= j1) break;
+            const float u = expf(m[c] - mx);
+            d += t[c] * u;
+#pragma unroll
+            for (int k = 0; k < V; ++k) a[k] = fmaf(v[c][k], u, a[k]);
+        }
+    }
+    if (!lane) l[wave] = d;
+#pragma unroll
+    for (int k = 0; k < V; ++k) sum[wave][k * 64 + lane] = a[k];
+    __syncthreads();
+    d = l[0] + l[1] + l[2] + l[3];
+    const int i = threadIdx.x;
+    if (i < D)
+        out[((size_t)row * gridDim.x + head) * D + i] = (sum[0][i] + sum[1][i] + sum[2][i] + sum[3][i]) / d;
+}
+
+static bool nemo_keys_enabled() {
+    static const bool on = !getenv("G9_NEMO_KEYS") || atoi(getenv("G9_NEMO_KEYS")) != 0;
+    return on;
+}
+
+static void launch_nemo_attention(const float * q, const __half * k, const __half * v, const int * positions,
+                                  float * partials, float * out, int heads, int dim, int limit,
+                                  const int * position, int base, int n_queries, hipStream_t stream) {
+    if (nemo_keys_enabled() && (dim == 128 || dim == 256)) {
+        const int parts = (limit + 63) / 64;
+        const dim3 grid_k((heads + 15) / 16, n_queries, parts);
+        const dim3 grid_s(heads, n_queries);
+        if (dim == 128) {
+            attention_keys<128><<<grid_k, 64, 0, stream>>>(q, k, v, positions, partials, heads, limit, position, base);
+            attention_sum<128><<<grid_s, 256, 0, stream>>>(partials, out, limit, parts, position, base);
+        } else {
+            attention_keys<256><<<grid_k, 64, 0, stream>>>(q, k, v, positions, partials, heads, limit, position, base);
+            attention_sum<256><<<grid_s, 256, 0, stream>>>(partials, out, limit, parts, position, base);
+        }
+        return;
+    }
+    const int tiles = (limit + attention_tile - 1) / attention_tile;
+    attention_tiles<<<dim3(heads, tiles, n_queries), block, 0, stream>>>(q, k, v, positions, partials, dim, limit, position, base);
+    merge_attention<<<dim3(heads, n_queries), block, 0, stream>>>(partials, out, dim, limit, tiles, position, base);
+}
+
 __global__ void relu_square(float * x, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -321,50 +545,88 @@ __global__ void convolve_rows(const float * q, const float * k, const float * v,
     history[2*n+i] = c;
 }
 
-__global__ void count_experts(const int * ids, int items, int experts, int * counts) {
-    const int e = blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= experts) return;
-    int count = 0;
-    for (int i = 0; i < items; ++i) count += ids[i] == e;
-    counts[e] = count;
-}
+struct NemoQ8 {
+    __half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(NemoQ8) == Q8_BYTES);
 
-__global__ void expert_tiles(const int * counts, int experts, int up_tile, int down_tile,
-                             int * full_offsets, int * tail_offsets, int2 * up, int2 * down, int * sizes) {
-    const int tile = max(up_tile, down_tile);
-    int full = 0;
-    for (int e = 0; e < experts; ++e) full += counts[e] / tile * tile;
-    int row = 0, tail = full, u = 0, d = 0;
-    for (int e = 0; e < experts; ++e) {
-        const int bulk = counts[e] / tile * tile;
-        full_offsets[e] = row;
-        tail_offsets[e] = tail;
-        for (int i = 0; i < bulk; i += up_tile) up[u++] = make_int2(e, row+i);
-        for (int i = 0; i < bulk; i += down_tile) down[d++] = make_int2(e, row+i);
-        row += bulk;
-        tail += counts[e] - bulk;
-    }
-    sizes[0] = full;
-    sizes[1] = u;
-    sizes[2] = d;
-}
-
-__global__ void group_experts(const float * x, const int * ids, const int * counts, const int * full_offsets,
-                              const int * tail_offsets, int * inverse, int * tail_ids, float * grouped,
-                              int width, int top, int tile, int full) {
-    __shared__ int row;
-    const int item = blockIdx.x;
-    if (threadIdx.x == 0) {
-        const int expert = ids[item], bulk = counts[expert] / tile * tile;
-        int rank = 0;
-        for (int i = 0; i < item; ++i) rank += ids[i] == expert;
-        row = rank < bulk ? full_offsets[expert] + rank : tail_offsets[expert] + rank - bulk;
-        if (rank >= bulk) tail_ids[row-full] = expert;
-        inverse[item] = row;
+// Zero-host-sync MoE expert grouping: pads each active expert to a multiple of `width`
+// (LCM of up_tile and down_tile), marks unused tail tiles in [total, max_n) with expert = -1
+// so mv_q8_items exits immediately without a host hipStreamSynchronize.
+__global__ void group_expert_tiles(const int * __restrict__ ids, int items, int experts, int top,
+                                   int width, int up_tile, int down_tile, int max_n,
+                                   int * __restrict__ inverse, int * __restrict__ src,
+                                   int2 * __restrict__ up_tiles, int2 * __restrict__ down_tiles,
+                                   int * __restrict__ used) {
+    __shared__ int counts[1024], offset[1024], begin[1024], s_total;
+    const int tid = threadIdx.x;
+    for (int e = tid; e < experts; e += blockDim.x) {
+        counts[e] = 0;
+        offset[e] = 0;
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < width; i += blockDim.x)
-        grouped[row * width+i] = x[item / top * width+i];
+    for (int j = tid; j < items; j += blockDim.x)
+        atomicAdd(counts + ids[j], 1);
+    __syncthreads();
+    if (tid == 0) {
+        int row = 0;
+        for (int e = 0; e < experts; ++e) {
+            begin[e] = row;
+            row += (counts[e] + width - 1) / width * width;
+        }
+        *used = row;
+        s_total = row;
+    }
+    __syncthreads();
+    for (int e = tid; e < experts; e += blockDim.x) {
+        const int start = begin[e];
+        const int c = counts[e];
+        const int end = start + (c + width - 1) / width * width;
+        for (int i = start; i < end; i += up_tile) up_tiles[i / up_tile] = make_int2(e, i);
+        for (int i = start; i < end; i += down_tile) down_tiles[i / down_tile] = make_int2(e, i);
+        for (int i = start + c; i < end; ++i) src[i] = 0;
+    }
+    for (int k = s_total / up_tile + tid; k < max_n / up_tile; k += blockDim.x)
+        up_tiles[k] = make_int2(-1, 0);
+    for (int k = s_total / down_tile + tid; k < max_n / down_tile; k += blockDim.x)
+        down_tiles[k] = make_int2(-1, 0);
+    for (int j = tid; j < items; j += blockDim.x) {
+        const int h = ids[j];
+        const int r = begin[h] + atomicAdd(offset + h, 1);
+        inverse[j] = r;
+        src[r] = j / top;
+    }
+}
+
+__global__ void gather_q8(const int * __restrict__ src, const int * __restrict__ x, int * __restrict__ out,
+                          const int * __restrict__ used, int q8_ints) {
+    const int t = blockIdx.x;
+    if (t >= *used) return;
+    const int s = src[t];
+    for (int i = threadIdx.x; i < q8_ints; i += blockDim.x)
+        out[(size_t)t * q8_ints + i] = x[(size_t)s * q8_ints + i];
+}
+
+// Fused tanh-softclipped ReLU^2 + Q8_1 quantization matching relu_square + k_quantize_q8_1,
+// gated on device *used so uninitialized padded tail rows are never read.
+__global__ void relu_square_q8_used(const float * __restrict__ x, NemoQ8 * __restrict__ y,
+                                    int K, const int * __restrict__ used) {
+    const int64_t limit = (int64_t)(*used) * K;
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= limit) return;
+    const float rect = fmaxf(0.0f, 16.0f * tanhf(x[i] / 16.0f));
+    const float v = rect * rect;
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+    const float d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : (int8_t)roundf(v / d);
+    int sum = q;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+    y[i / 32].qs[i % 32] = q;
+    if ((i & 31) == 0) y[i / 32].ds = make_half2(d, d * (float)sum);
 }
 
 __global__ void ungroup_experts(const float * x, const int * inverse, const float * weights,
@@ -709,13 +971,12 @@ private:
         Gemm gemm;
         PinnedBuffer<float> tokens, draft_tokens;
         float * hidden = nullptr;   // with an MTP head: the trunk's output before each token, one row more than a chunk
-        PinnedBuffer<int> counts;
-        DevBuf arena, sizes;
+        DevBuf arena;
         float *work[10]{}, *streams = nullptr, *route_weights = nullptr;
-        float *grouped = nullptr, *up = nullptr, *down = nullptr, *scores = nullptr, *partials = nullptr;
-        int *ids = nullptr, *inverse = nullptr, *counts_dev = nullptr, *offsets = nullptr, *positions = nullptr;
-        int *tail_offsets = nullptr, *tail_ids = nullptr;
+        float *up = nullptr, *down = nullptr, *scores = nullptr, *partials = nullptr;
+        int *ids = nullptr, *inverse = nullptr, *src = nullptr, *used = nullptr, *positions = nullptr;
         int2 *up_tiles = nullptr, *down_tiles = nullptr;
+        void * q_latent = nullptr;
         void * quant = nullptr;
     };
     std::unique_ptr<Batch> batch;
@@ -981,8 +1242,8 @@ private:
                 select_keys<<<1, block, 0, s()>>>(device_scores, device_positions, position, cfg.index_top, 0, 0, index_nonfinite_dev.as<int>());
             }
         }
-        const int tiles = (use_limit + attention_tile - 1) / attention_tile;
         if (use_fold) {
+            const int tiles = (use_limit + attention_tile - 1) / attention_tile;
             const bool fused = fold_kv[layer_idx]->indexed_mqa_decode(
                 q, use_sparse ? device_positions : nullptr,
                 cache.k, cache.v, attention_partials,
@@ -995,11 +1256,11 @@ private:
                 attention_tiles<<<dim3(cfg.heads, tiles), block, 0, s()>>>(q, fold_k_buf.as<__half>(), fold_v_buf.as<__half>(),
                     nullptr, attention_partials, d, use_limit, position, slimmed ? p_l : 0);
             }
+            merge_attention<<<cfg.heads, block, 0, s()>>>(attention_partials, tmp, d, use_limit, tiles, position, slimmed ? p_l : 0);
         } else {
-            attention_tiles<<<dim3(cfg.heads, tiles), block, 0, s()>>>(q, cache.k, cache.v,
-                use_sparse ? device_positions : nullptr, attention_partials, d, use_limit, position);
+            launch_nemo_attention(q, cache.k, cache.v, use_sparse ? device_positions : nullptr,
+                                  attention_partials, tmp, cfg.heads, d, use_limit, position, 0, 1, s());
         }
-        merge_attention<<<cfg.heads, block, 0, s()>>>(attention_partials, tmp, d, use_limit, tiles, position, slimmed ? p_l : 0);
         mv(w.attn_output, tmp, x);
     }
 
@@ -1055,7 +1316,9 @@ private:
     bool start_batch() {
         if (batch) return true;
         constexpr size_t gemm_reserve = 512ull << 20;
-        const size_t n = cfg.scratch_width(), e = cfg.width, top = cfg.active_experts, max_rows = batch_size * top;
+        const size_t n = cfg.scratch_width(), e = cfg.width, top = cfg.active_experts;
+        const size_t items_max = batch_size * top;
+        const size_t max_padded = items_max + std::min<size_t>(cfg.experts, items_max) * 7;
         const size_t partials_per_row = size_t(cfg.heads) * ((cfg.index_top + attention_tile - 1) / attention_tile) *
                                         (cfg.head_dim + 2);
         const size_t bytes = batch_bytes(cfg, context, bool(draft));
@@ -1063,31 +1326,29 @@ private:
         batch = std::make_unique<Batch>(s());
         batch->arena.alloc(bytes);
         batch->tokens.alloc(batch_size * e);
-        batch->counts.alloc(3);
         float * next = batch->arena.as<float>();
         auto take = [&next](size_t count) { auto * buf = next; next += count; return buf; };
         for (auto & ptr : batch->work) ptr = take(batch_size*n);
         batch->streams = take(batch_size * 3 * e);
-        batch->route_weights = take(batch_size * top);
-        batch->grouped = take(max_rows * cfg.latent);
-        batch->up = take(max_rows * cfg.max_ff());
-        batch->down = take(max_rows * cfg.latent);
-        batch->ids = reinterpret_cast<int *>(take(batch_size * top));
-        batch->inverse = reinterpret_cast<int *>(take(batch_size * top));
-        batch->counts_dev = reinterpret_cast<int *>(take(cfg.experts));
-        batch->offsets = reinterpret_cast<int *>(take(cfg.experts));
-        batch->tail_offsets = reinterpret_cast<int *>(take(cfg.experts));
-        batch->tail_ids = reinterpret_cast<int *>(take(batch_size * top));
+        batch->route_weights = take(items_max);
+        batch->up = take(max_padded * cfg.max_ff());
+        batch->down = take(max_padded * cfg.latent);
+        batch->ids = reinterpret_cast<int *>(take(items_max));
+        batch->inverse = reinterpret_cast<int *>(take(items_max));
+        batch->src = reinterpret_cast<int *>(take(max_padded));
+        batch->used = reinterpret_cast<int *>(take(1));
         if (reinterpret_cast<uintptr_t>(next) % alignof(int2)) take(1);
-        batch->up_tiles = reinterpret_cast<int2 *>(take(2 * max_rows));
-        batch->down_tiles = reinterpret_cast<int2 *>(take(2 * max_rows));
+        batch->up_tiles = reinterpret_cast<int2 *>(take(2 * max_padded));
+        batch->down_tiles = reinterpret_cast<int2 *>(take(2 * max_padded));
         batch->scores = take(batch_size * size_t(context));
         batch->partials = take(batch_size * partials_per_row);
         batch->positions = reinterpret_cast<int *>(take(batch_size * cfg.index_top));
         if (draft) { batch->hidden = take((batch_size + 1) * e); batch->draft_tokens.alloc(batch_size * e); }
-        batch->quant = next;
-        batch->sizes.alloc(3 * sizeof(int));
-        fprintf(stderr, "NemoChonk prompt workspace: %zu B, chunk=%d\n", bytes + 3 * sizeof(int), batch_size);
+        auto * qptr = reinterpret_cast<uint8_t *>(next);
+        batch->q_latent = qptr;
+        qptr += batch_size * q8_bytes((cfg.latent + 31) / 32 * 32);
+        batch->quant = qptr;
+        fprintf(stderr, "NemoChonk prompt workspace: %zu B, chunk=%d\n", bytes, batch_size);
         return true;
     }
 
@@ -1152,14 +1413,11 @@ private:
             norm<<<nt, block, 0, s()>>>(x, w.indexer_q_norm, w.indexer_q_norm_bias, cfg.index_eps, cfg.width);
             batch_mv(w.indexer_attn_q_b, x, b.work[8], nt);
             const int sparse = nt - dense, base = p0 + dense, count = p0 + nt;
-            const int tiles = (cfg.index_top + attention_tile - 1) / attention_tile;
             index_scores<<<dim3(count, sparse), block, 0, s()>>>(b.work[8] + dense*index*cfg.index_heads,
                 b.work[7] + dense*cfg.index_heads, cache.idx, b.scores, index, cfg.index_heads, nullptr, base, count);
             select_keys<<<sparse, block, 0, s()>>>(b.scores, b.positions, nullptr, cfg.index_top, base, count, index_nonfinite_dev.as<int>());
-            attention_tiles<<<dim3(cfg.heads, tiles, sparse), block, 0, s()>>>(b.work[2] + dense*d*cfg.heads,
-                k_lin, v_lin, b.positions, b.partials, d, cfg.index_top, nullptr, base);
-            merge_attention<<<dim3(cfg.heads, sparse), block, 0, s()>>>(b.partials, b.work[6] + dense*d*cfg.heads,
-                d, cfg.index_top, tiles, nullptr, base);
+            launch_nemo_attention(b.work[2] + dense*d*cfg.heads, k_lin, v_lin, b.positions,
+                b.partials, b.work[6] + dense*d*cfg.heads, cfg.heads, d, cfg.index_top, nullptr, base, sparse, s());
         }
         batch_mv(w.attn_output, b.work[6], x, nt);
     }
@@ -1179,30 +1437,25 @@ private:
         route<<<nt, block, 0, s()>>>(b.work[3], w.exp_probs_b_bias, cfg.experts, top,
             cfg.norm_experts, cfg.bias_on_logits, cfg.expert_scale, b.ids, b.route_weights);
         const int up_tile = mv_q8_items_nt(*w.ffn_up_exps), down_tile = mv_q8_items_nt(*w.ffn_down_exps);
-        if (!up_tile || !down_tile || up_tile > 8 || down_tile > 8)
+        const int width = (up_tile && down_tile) ? std::lcm(up_tile, down_tile) : 0;
+        if (!up_tile || !down_tile || width > 8)
             throw std::runtime_error("NemoChonk batched experts require supported v4 items");
-        count_experts<<<grid(cfg.experts), block, 0, s()>>>(b.ids, items, cfg.experts, b.counts_dev);
-        expert_tiles<<<1,1,0,s()>>>(b.counts_dev, cfg.experts, up_tile, down_tile, b.offsets,
-                                     b.tail_offsets, b.up_tiles, b.down_tiles, b.sizes.as<int>());
-        G9_CK(hipMemcpyAsync(b.counts.data, b.sizes.p, b.sizes.n, hipMemcpyDeviceToHost, s()));
-        G9_CK(hipStreamSynchronize(s()));
-        const int * sizes = b.counts.data;
-        const int full = sizes[0], tail = items - full;
-        if (full < 0 || tail < 0) throw std::logic_error("invalid NemoChonk expert tile count");
-        group_experts<<<items, block, 0, s()>>>(latent, b.ids, b.counts_dev, b.offsets, b.tail_offsets,
-            b.inverse, b.tail_ids, b.grouped, l, top, std::max(up_tile, down_tile), full);
-        auto experts = [&](const DevMat & w, const int2 * tiles, int count, int k, int n, float * out) {
-            const bool groups_ok = !count || mv_q8_items(w, reinterpret_cast<const int *>(tiles), count,
-                                                       b.quant, k/32, out, n, s());
-            const auto * tail_input = static_cast<const uint8_t *>(b.quant) + size_t(full)*q8_bytes(k);
-            const bool tails_ok = !tail || mv_q8_ids(w, b.tail_ids, tail, tail_input, k/32, out + full*n, n, s());
-            if (!groups_ok || !tails_ok) throw std::runtime_error("NemoChonk batched expert layout refused");
-        };
-        quantize_q8_1(b.grouped, b.quant, l, items, s());
-        experts(*w.ffn_up_exps, b.up_tiles, sizes[1], l, h, b.up);
-        relu_square<<<dim3(grid(h), items), block, 0, s()>>>(b.up, h);
-        quantize_q8_1(b.up, b.quant, h, items, s());
-        experts(*w.ffn_down_exps, b.down_tiles, sizes[2], h, l, b.down);
+        const int max_padded = batch_size * top + std::min(cfg.experts, batch_size * top) * 7;
+        const int max_n = std::min(max_padded, ((items + std::min(cfg.experts, items) * (width - 1)) / width) * width);
+        group_expert_tiles<<<1, block, 0, s()>>>(b.ids, items, cfg.experts, top, width, up_tile, down_tile, max_n,
+                                                 b.inverse, b.src, b.up_tiles, b.down_tiles, b.used);
+        quantize_q8_1(latent, b.q_latent, l, nt, s());
+        const int q8_ints = int(q8_bytes(l) / sizeof(int));
+        gather_q8<<<max_n, block, 0, s()>>>(b.src, reinterpret_cast<const int *>(b.q_latent),
+                                            reinterpret_cast<int *>(b.quant), b.used, q8_ints);
+        if (!mv_q8_items(*w.ffn_up_exps, reinterpret_cast<const int *>(b.up_tiles), max_n / up_tile,
+                         b.quant, l / 32, b.up, h, s()))
+            throw std::runtime_error("NemoChonk batched expert up layout refused");
+        relu_square_q8_used<<<(int64_t(max_n) * h + block - 1) / block, block, 0, s()>>>(
+            b.up, reinterpret_cast<NemoQ8 *>(b.quant), h, b.used);
+        if (!mv_q8_items(*w.ffn_down_exps, reinterpret_cast<const int *>(b.down_tiles), max_n / down_tile,
+                         b.quant, h / 32, b.down, l, s()))
+            throw std::runtime_error("NemoChonk batched expert down layout refused");
         ungroup_experts<<<dim3(grid(l), nt), block, 0, s()>>>(b.down, b.inverse, b.route_weights, latent, l, top);
         norm<<<nt, block, 0, s()>>>(latent, w.ffn_routed_norm, nullptr, cfg.rms_eps, l);
         batch_mv(w.ffn_latent_up, latent, routed, nt);
@@ -1398,14 +1651,16 @@ void NemoChonk::pair_logits(int row, float * dst) { impl_->pair_logits(row, dst)
 
 size_t NemoChonk::Impl::batch_bytes(const NemoChonkConfig & cfg, int context, bool with_draft) {
     const size_t n = cfg.scratch_width(), e = cfg.width, top = cfg.active_experts;
-    // Full expert tiles and the individual tail rows share a compact arena.
-    const size_t max_rows = batch_size * top;
+    // Padded expert tiles (up to width=8) eliminate per-layer host syncs and separate tail launches.
+    const size_t items_max = batch_size * top;
+    const size_t max_padded = items_max + std::min<size_t>(cfg.experts, items_max) * 7;
     const size_t partials_per_row = size_t(cfg.heads) * ((cfg.index_top + attention_tile - 1) / attention_tile) *
                                     (cfg.head_dim + 2);
     const size_t floats = (with_draft ? (batch_size + 1) * e : 0) + batch_size * (10 * n + 3 * e + top + context + partials_per_row) +
-                          max_rows * (2 * cfg.latent + cfg.max_ff());
-    const size_t integers = 3 * batch_size * top + 3 * cfg.experts + 1 + 4 * max_rows + batch_size * cfg.index_top;
-    const size_t qbytes = max_rows * q8_bytes((std::max(cfg.latent, cfg.max_ff()) + 31) / 32 * 32);
+                          max_padded * (cfg.latent + cfg.max_ff());
+    const size_t integers = 2 * items_max + max_padded + 2 + 4 * max_padded + batch_size * cfg.index_top;
+    const size_t qbytes = batch_size * q8_bytes((cfg.latent + 31) / 32 * 32) +
+                          max_padded * q8_bytes((std::max(cfg.latent, cfg.max_ff()) + 31) / 32 * 32);
     const size_t bytes = floats * sizeof(float) + integers * sizeof(int) + qbytes;
     return bytes;
 }
@@ -1609,6 +1864,10 @@ void test_indexed_attention(int rows, int top) {
         for (int i = 0; i < d; ++i) values[head * d + i] /= total;
     }
     compare("indexed MQA", fetch_f32(out), values);
+    launch_nemo_attention(dev_q.as<float>(), kh.as<__half>(), vh.as<__half>(),
+        selection.as<int>(), partials.as<float>(), out.as<float>(), heads, d, top, nullptr, rows - 1, 1, nullptr);
+    G9_CK(hipGetLastError());
+    compare("indexed MQA keys", fetch_f32(out), values);
 }
 
 void test_activation() {
