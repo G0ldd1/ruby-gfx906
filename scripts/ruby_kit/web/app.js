@@ -12,7 +12,9 @@ const icons = {
  Diagnostics:'M4 4h16v16H4zM8 9l3 3-3 3m6 0h3',
  refresh:'M20 10A8 8 0 1 0 19 16M20 4v6h-6',
  gpu:'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3m-6 14v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3',
- more:'M5 12h.01M12 12h.01M19 12h.01'
+ more:'M5 12h.01M12 12h.01M19 12h.01',
+ sun:'M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4m0-14.2-1.4 1.4M6.3 17.7l-1.4 1.4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8',
+ moon:'M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z'
 };
 const svg = k => '<svg class="icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+icons[k]+'"/></svg>';
 const pages=Object.keys(icons).slice(0,7);
@@ -22,6 +24,23 @@ const fold=open=>{$('nav').classList.toggle('open',open);$('#more').setAttribute
 document.addEventListener('click',e=>{if(e.target.closest('#more'))fold(!$('nav').classList.contains('open'));else if(!e.target.closest('nav')||e.target.closest('nav a'))fold(false)});
 document.addEventListener('keydown',e=>{if(e.key==='Escape')fold(false)});
 $('#refresh').innerHTML=svg('refresh');
+// Light or dark follows the system. The button turns it over, and the choice is kept only while it differs from the system's.
+const system=matchMedia('(prefers-color-scheme:dark)');
+function theme(next){
+ const usual=system.matches?'dark':'light';
+ let kept=null;
+ try{
+  if(next===usual)localStorage.removeItem('theme');else if(next)localStorage.setItem('theme',next);
+  kept=localStorage.getItem('theme');
+ }catch{kept=next&&next!==usual?next:null}
+ if(kept!=='dark'&&kept!=='light')kept=null;
+ if(kept)document.documentElement.dataset.theme=kept;else delete document.documentElement.dataset.theme;
+ const now=kept||usual;
+ $('#theme').innerHTML=svg(now==='dark'?'sun':'moon');
+ $('#theme').setAttribute('aria-label','Switch to the '+(now==='dark'?'light':'dark')+' theme');
+ return now;
+}
+theme();system.addEventListener('change',()=>theme());
 const tag = s => '<span class="tag"><i class="dot '+esc(s)+'"></i>'+esc(s)+'</span>';
 const opts = (items, value) => items.map(([k,v])=>'<option value="'+esc(k)+'"'+(k===value?' selected':'')+'>'+esc(v)+'</option>').join('');
 const modelOpts = (value,chat=false) => opts(data.models.filter(m=>!chat||m.type==='chat').map(m=>[m.id,m.id]),value);
@@ -352,6 +371,7 @@ document.addEventListener('click',async e=>{
  try{
   if(act==='refresh'){inspection='';notice('');await refresh(true)}
   if(act==='logout')logout();
+  if(act==='theme')theme(theme()==='dark'?'light':'dark');
   if(act==='files'){
    const stamp=session;
    notice('Checking registered files...');
