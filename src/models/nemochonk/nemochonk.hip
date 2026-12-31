@@ -1248,15 +1248,16 @@ private:
                 q, use_sparse ? device_positions : nullptr,
                 cache.k, cache.v, attention_partials,
                 cfg.heads, d, use_limit, p_l + 1, s(), true, fold_lay);
-            if (!fused) {
+            if (fused) {
+                merge_attention<<<cfg.heads, block, 0, s()>>>(attention_partials, tmp, d, use_limit, tiles, position, slimmed ? p_l : 0);
+            } else {
                 const int n_gather = std::min(use_limit, p_l + 1);
                 fold_kv[layer_idx]->gather_kv(use_sparse ? device_positions : nullptr, n_gather,
                                               cache.k, cache.v, fold_k_buf.as<__half>(), fold_v_buf.as<__half>(),
                                               p_l + 1, s(), true, fold_lay);
-                attention_tiles<<<dim3(cfg.heads, tiles), block, 0, s()>>>(q, fold_k_buf.as<__half>(), fold_v_buf.as<__half>(),
-                    nullptr, attention_partials, d, use_limit, position, slimmed ? p_l : 0);
+                launch_nemo_attention(q, fold_k_buf.as<__half>(), fold_v_buf.as<__half>(), nullptr,
+                                      attention_partials, tmp, cfg.heads, d, use_limit, position, slimmed ? p_l : 0, 1, s());
             }
-            merge_attention<<<cfg.heads, block, 0, s()>>>(attention_partials, tmp, d, use_limit, tiles, position, slimmed ? p_l : 0);
         } else {
             launch_nemo_attention(q, cache.k, cache.v, use_sparse ? device_positions : nullptr,
                                   attention_partials, tmp, cfg.heads, d, use_limit, position, 0, 1, s());
