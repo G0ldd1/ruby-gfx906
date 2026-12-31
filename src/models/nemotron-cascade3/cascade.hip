@@ -5,16 +5,74 @@
 #include "planner.h"
 #include "upload.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <map>
+#include <string>
 #include <hip/hip_fp16.h>
 #include <type_traits>
 namespace g9 {
 namespace {
+#define CASCADE_CONST __attribute__((address_space(4)))   // constant memory: uniform reads become scalar loads
 // One 64-lane wave per reduction on gfx906.
 __device__ float sum64(float a) {
     for (int j = 32; j; j >>= 1)
         a += __shfl_xor(a, j, 64);
     return a;
+}
+// Lanes trading values without the LDS: DPP inside a row of 16 lanes, v_readlane from one row to the next. __shfl_xor waits 45 ns
+// for the block's LDS unit each time (measured on an MI50), and a block's waves queue for it.
+template <int C> __device__ __forceinline__ float dpp(float v) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), C, 0xF, 0xF, false));
+#else
+    return v;
+#endif
+}
+__device__ __forceinline__ float lane_at(float v, int lane) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), lane));
+#else
+    return v;
+#endif
+}
+// over the wave's 64 lanes without the LDS: DPP inside a row of 16, v_readlane for the four rows
+template <class F> __device__ __forceinline__ float fold64(float a, F f) {
+    a = f(a, dpp<0xB1>(a));
+    a = f(a, dpp<0x4E>(a));
+    a = f(a, dpp<0x141>(a));
+    a = f(a, dpp<0x128>(a));
+    return f(f(lane_at(a, 0), lane_at(a, 16)), f(lane_at(a, 32), lane_at(a, 48)));
+}
+__device__ __forceinline__ int lane_at(int v, int lane) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __builtin_amdgcn_readlane(v, lane);
+#else
+    return v;
+#endif
+}
+template <int C> __device__ __forceinline__ int dpp(int v) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __builtin_amdgcn_mov_dpp(v, C, 0xF, 0xF, false);
+#else
+    return v;
+#endif
+}
+// the wave's largest v and its id (of equals the lowest id), in every lane
+__device__ __forceinline__ void best64(float &v, int &id) {
+#define CASCADE_STEP(C) { const float o = dpp<C>(v); const int oi = dpp<C>(id); if (o > v || (o == v && oi < id)) { v = o; id = oi; } }
+    CASCADE_STEP(0xB1) CASCADE_STEP(0x4E) CASCADE_STEP(0x141) CASCADE_STEP(0x128)
+#undef CASCADE_STEP
+    float bv = lane_at(v, 0);
+    int bi = lane_at(id, 0);
+#pragma unroll
+    for (int r = 16; r < 64; r += 16) {
+        const float o = lane_at(v, r);
+        const int oi = lane_at(id, r);
+        if (o > bv || (o == bv && oi < bi)) { bv = o; bi = oi; }
+    }
+    v = bv;
+    id = bi;
 }
 // Only embeddings stay in native GGUF layout for direct graph-safe indexing.
 __device__ float half_at(const unsigned char *p) { return float(*reinterpret_cast<const __half *>(p)); }
@@ -127,15 +185,8 @@ __global__ void route(const float *logits, const float *bias, int *ids, float *s
             v = alt;
             id += 64;
         }
-        for (int k = 32; k; k >>= 1) {
-            float q = __shfl_xor(v, k, 64);
-            int r = __shfl_xor(id, k, 64);
-            if (q > v || (q == v && r < id)) {
-                v = q;
-                id = r;
-            }
-        }
-        float s = __shfl(p[id / 64], id % 64, 64);
+        best64(v, id);   // the same pick as six rounds of __shfl_xor: the order of a maximum does not matter
+        float s = lane_at(id / 64 ? p[1] : p[0], id % 64);
         if (l == id % 64)
             p[id / 64] = -INFINITY;
         if (!l)
@@ -343,6 +394,151 @@ __global__ void attention(float *out, const float *q, const __half *cache, const
     out[i] = a / d;
     out[i + 64] = b / d;
 }
+// The same attention with a lane a key instead of a lane a value, so no score needs a reduction over the lanes (the reduction is
+// what a key cost above: six __shfl_xor wait 270 ns for the block's LDS unit). A block is one wave with one piece of a kv head's
+// keys for the 16 q heads that share them, so a key is read once and not 16 times. It takes 64 keys at a time: first a lane a key
+// (the scores), then a lane two of the 128 values (the weighted sum). The pieces are cut by the row's position alone, so prefill and
+// graph replay add the keys in the same order. part [row][piece][q head]: 128 unnormalised sums, the maximum, the weight sum.
+// attention_sum adds a row's pieces in order.
+constexpr int PARTS = 128, PART = 130, ROWS = 16;   // ROWS: rows a launch (part holds ROWS * PARTS * 32 * PART floats)
+struct FMax { __device__ __forceinline__ float operator()(float a, float b) const { return fmaxf(a, b); } };
+struct FAdd { __device__ __forceinline__ float operator()(float a, float b) const { return a + b; } };
+__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2)))
+attention_keys(float *__restrict__ part, const float *__restrict__ q, const __half *__restrict__ cache, const int *base, int first) {
+    constexpr int HD = 128, G = 16;
+    __shared__ float weight[64][G];
+    const int kh = blockIdx.x, row = blockIdx.y, piece = blockIdx.z, lane = threadIdx.x;
+    const int n = *base + first + row + 1;
+    const int len = ((n + PARTS - 1) / PARTS + 63) / 64 * 64, j0 = min(n, piece * len), j1 = min(n, j0 + len);
+    float *p = part + (((size_t)row * PARTS + piece) * 32 + kh * G) * PART;
+    if (j0 >= j1) {
+        if (lane < G) {
+            p[lane * PART + HD] = -INFINITY;
+            p[lane * PART + HD + 1] = 0;
+        }
+        return;
+    }
+    const CASCADE_CONST float *qs = (const CASCADE_CONST float *)(q + ((size_t)row * 32 + kh * G) * HD);
+    float a[G][2], m[G], d[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        m[g] = -INFINITY;
+        d[g] = a[g][0] = a[g][1] = 0;
+    }
+    for (int t = j0; t < j1; t += 64) {
+        const int cnt = min(64, j1 - t);
+        const bool mine = lane < cnt;
+        const __half *k = cache + (size_t)(t + (mine ? lane : 0)) * 512 + kh * HD;
+        float s[G];
+#pragma unroll
+        for (int g = 0; g < G; ++g)
+            s[g] = 0;
+        for (int i = 0; i < HD; i += 32) {   // four loads in flight
+            uint4 b[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                b[c] = *(const uint4 *)(k + i + 8 * c);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const uint32_t h[4] = {b[c].x, b[c].y, b[c].z, b[c].w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 f = __half22float2(__builtin_bit_cast(__half2, h[j]));
+#pragma unroll
+                    for (int g = 0; g < G; ++g)
+                        s[g] = fmaf(f.y, qs[g * HD + i + 8 * c + 2 * j + 1], fmaf(f.x, qs[g * HD + i + 8 * c + 2 * j], s[g]));
+                }
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const float sc = s[g] * 0.08838834765f;
+            const float mx = fmaxf(fold64(mine ? sc : -INFINITY, FMax()), m[g]);
+            const float u = expf(m[g] - mx), e = mine ? expf(sc - mx) : 0.0f;
+            weight[lane][g] = e;
+            d[g] = d[g] * u + fold64(e, FAdd());
+            m[g] = mx;
+            a[g][0] *= u;
+            a[g][1] *= u;
+        }
+        __syncthreads();
+        for (int j = 0; j < 64; j += 4) {   // four keys' loads in flight; a lane holds values 2 lane and 2 lane + 1
+            if (j >= cnt)
+                break;
+            uint32_t b[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                b[c] = ((const uint32_t *)(cache + (size_t)(t + min(j + c, cnt - 1)) * 512 + 256 + kh * HD))[lane];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float2 f = __half22float2(__builtin_bit_cast(__half2, b[c]));
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const float e = weight[j + c][g];   // 0 past the last key
+                    a[g][0] = fmaf(f.x, e, a[g][0]);
+                    a[g][1] = fmaf(f.y, e, a[g][1]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        p[g * PART + 2 * lane] = a[g][0];
+        p[g * PART + 2 * lane + 1] = a[g][1];
+        if (lane < 2)
+            p[g * PART + HD + lane] = lane ? d[g] : m[g];
+    }
+}
+// the pieces of a head and row added in order, four waves a quarter of them each
+__global__ void __launch_bounds__(256) attention_sum(float *out, const float *__restrict__ part, const int *base, int first) {
+    constexpr int HD = 128;
+    __shared__ float l[4], sum[4][HD];
+    const int head = blockIdx.x, row = blockIdx.y, wave = threadIdx.x / 64, lane = threadIdx.x % 64;
+    const int n = *base + first + row + 1, len = ((n + PARTS - 1) / PARTS + 63) / 64 * 64;
+    const int used = (n + len - 1) / len, each = (used + 3) / 4, j0 = min(used, wave * each), j1 = min(used, j0 + each);
+    const float *p = part + ((size_t)row * PARTS * 32 + head) * PART;
+    const size_t step = (size_t)32 * PART;
+    float mx = -INFINITY;
+    for (int j = j0 + lane; j < j1; j += 64)
+        mx = fmaxf(mx, p[j * step + HD]);
+    mx = fold64(mx, FMax());
+    if (!lane)
+        l[wave] = mx;
+    __syncthreads();
+    mx = fmaxf(fmaxf(l[0], l[1]), fmaxf(l[2], l[3]));
+    __syncthreads();
+    float a[2] = {0, 0}, d = 0;
+    for (int j = j0; j < j1; j += 4) {
+        float m[4], t[4], v[4][2];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float *o = p + min(j + c, j1 - 1) * step;
+            m[c] = o[HD];
+            t[c] = o[HD + 1];
+            v[c][0] = o[lane];
+            v[c][1] = o[64 + lane];
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if (j + c >= j1)
+                break;
+            const float u = expf(m[c] - mx);
+            d += t[c] * u;
+            a[0] = fmaf(v[c][0], u, a[0]);
+            a[1] = fmaf(v[c][1], u, a[1]);
+        }
+    }
+    if (!lane)
+        l[wave] = d;
+    sum[wave][lane] = a[0];
+    sum[wave][64 + lane] = a[1];
+    __syncthreads();
+    d = l[0] + l[1] + l[2] + l[3];
+    const int i = threadIdx.x;
+    if (i < HD)
+        out[((size_t)row * 32 + head) * HD + i] = (sum[0][i] + sum[1][i] + sum[2][i] + sum[3][i]) / d;
+}
 // Query-tiled, GQA-shared (G=16) FP16 FlashPrefill for Cascade-3 (NoPE, H=32, HK=2, D=128).
 // Each 512-thread block owns 1 KV head x 8 query tokens x 16 GQA heads = 128 query vectors,
 // sharing each 64-key KV tile across all 128 queries via GFX906 fdot2 (128x less KV HBM traffic).
@@ -355,7 +551,7 @@ __device__ __forceinline__ pf2_h2 pf2_pair(pf2_h8 x, int i) {
     return pf2_h2{x[2 * i], x[2 * i + 1]};
 }
 
-__global__ void __launch_bounds__(PF2_THREADS, 2) attention_pf2(
+__global__ void __launch_bounds__(PF2_THREADS, 1) attention_pf2(
         float * __restrict__ out, const float * __restrict__ q, const __half * __restrict__ cache,
         int pos0, int T) {
     constexpr int H = 32, G = 16, D = 128, KT = 64, N = PF2_THREADS / 16;
@@ -522,7 +718,7 @@ __global__ void __launch_bounds__(PF2_THREADS, 2) attention_pf2(
     }
 }
 __global__ void save(__half *dst, const float *src, int batch, const int *pos) {
-    dst += 512 * (*pos);
+    dst += size_t(*pos) * 512;
     int i = blockIdx.x * 64 + threadIdx.x;
     dst[blockIdx.y * 512 + i] = __half(src[(i / 256 * batch + blockIdx.y) * 256 + i % 256]);
 }
@@ -638,7 +834,11 @@ struct Cascade::Engine {
     std::unique_ptr<Gemm> gemm;
     DGraphs graph;
     DStepBuf step;
-    bool wide, even, mixed;
+    std::map<std::string, double> laps;   // G9_CASCADE_PROF: ms a section of a prompt pass
+    std::chrono::steady_clock::time_point lap_t;
+    long lap_n = 0;
+    const bool prof = getenv("G9_CASCADE_PROF") && atoi(getenv("G9_CASCADE_PROF"));
+    bool wide, even, mixed, keys, f32_float_gemm;
     Engine(const GGUFFile &f) {
         auto &emb = f.at("token_embd.weight");
         // The mixed Q5_0/Q5_1 family needs separate affine offsets. Uniform
@@ -689,13 +889,16 @@ struct Cascade::Engine {
         }
         step.alloc();
         input.alloc(chunk * 4);
+        keys = !getenv("G9_CASCADE_KEYS") || atoi(getenv("G9_CASCADE_KEYS")) != 0;   // attention_keys; 0: the attention of 2.2.4
+        f32_float_gemm = !getenv("G9_CASCADE_SSM_OUT_F32") || atoi(getenv("G9_CASCADE_SSM_OUT_F32")) != 0;
         G9_CK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
-        // Wide GEMM is opt-in: its activation arithmetic differs from the
-        // decode kernels. Default packed batches preserve byte-exact replay.
-        wide = getenv("G9_CASCADE_GEMM") && atoi(getenv("G9_CASCADE_GEMM"));
+        // Passes of 16 tokens or more go through the GEMMs (G9_CASCADE_GEMM=0: the decode kernels for every pass,
+        // which replay byte for byte). Their activation arithmetic differs from the decode kernels', as on the other models.
+        wide = !getenv("G9_CASCADE_GEMM") || atoi(getenv("G9_CASCADE_GEMM")) != 0;
         if (wide) {
             try {
                 gemm = std::make_unique<Gemm>(stream);
+                gemm->set_even(even);
             } catch (...) {
                 (void)hipStreamDestroy(stream);
                 throw;
@@ -703,6 +906,8 @@ struct Cascade::Engine {
         }
     }
     ~Engine() {
+        for (auto &[k, v] : laps)
+            fprintf(stderr, "cascade: %-22s %9.1f ms, %.3f ms a token\n", k.c_str(), v, v / std::max(1L, lap_n));
         graph.invalidate();
         gemm.reset();
         if (stream)
@@ -847,10 +1052,26 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
         int *ids = (int *)(scores + 6 * chunk), *perm = ids + 6 * chunk, *src = perm + 6 * chunk,
             *used = src + padded;
         auto iu = reinterpret_cast<int2 *>(used + 2), idn = iu + padded;
-        static_assert((131072 + chunk * (3 * 2688 + 10304 + 4096 + 18) + padded * (1856 + 2688 + 756 + 5) + 2) *
-                          4 <=
-                      scratch_bytes);
+        // behind them: attention_keys' pieces
+        constexpr size_t main_floats = 131072 + chunk * (3 * 2688 + 10304 + 4096 + 18) + padded * (1856 + 2688 + 756 + 5) + 2;
+        constexpr size_t part_floats = (size_t)ROWS * PARTS * 32 * PART;
+        static_assert((main_floats + part_floats) * 4 <= scratch_bytes);
+        float *part = logits + main_floats;
         const int *base = e.step.pos();
+        const bool prof = e.prof && batch > 1;
+        auto lap = [&](const char *what) {
+            if (!prof)
+                return;
+            G9_CK(hipStreamSynchronize(stream));
+            const auto now = std::chrono::steady_clock::now();
+            e.laps[what] += std::chrono::duration<double, std::milli>(now - e.lap_t).count();
+            e.lap_t = now;
+        };
+        if (prof) {
+            G9_CK(hipStreamSynchronize(stream));
+            e.lap_t = std::chrono::steady_clock::now();
+            e.lap_n += batch;
+        }
         auto quant = [&](float *in, float *out, int cols, int rows, bool relu = false) {
             int count = cols * rows;
             auto dst = reinterpret_cast<Activation *>(out);
@@ -866,7 +1087,10 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
         };
         auto dense = [&](const DevMat *m, float *dst, float *in, int nt, bool ready = false) {
             if (nt >= 16 && e.wide) {
-                e.gemm->run(*m, in, m->L.K, dst, m->L.N, nt);
+                if (!m->quant() && e.f32_float_gemm)
+                    e.gemm->run_f32(*m, in, m->L.K, dst, m->L.N, nt);
+                else
+                    e.gemm->run(*m, in, m->L.K, dst, m->L.N, nt);
                 return;
             }
             if (!m->quant()) {
@@ -890,6 +1114,13 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
         auto cache = kv.as<__half>();
         int ai = 0;
         const FoldKvLayout cascade_lay{512, 128};
+        auto run_attn_keys = [&](const __half *kv_buf, int n_rows) {
+            for (int r = 0; r < n_rows; r += ROWS) {
+                const int nr = std::min(ROWS, n_rows - r);
+                attention_keys<<<dim3(2, nr, PARTS), 64, 0, stream>>>(part, a + (size_t)r * 4096, kv_buf, base, r);
+                attention_sum<<<dim3(32, nr), 256, 0, stream>>>(c + (size_t)r * 4096, part, base, r);
+            }
+        };
         constexpr int n_layers = (int) (sizeof(e.layers) / sizeof(e.layers[0]));
         if ((int) slim_past.size() != n_layers) slim_past.assign(n_layers, pos);
         const bool do_slim = kv_fold_ && fold_kv_slim_enabled() && batch >= 256;
@@ -902,12 +1133,17 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
             }
             const int pos_l = slim_past[li];
             norm<<<nt_cur, 64, 0, stream>>>(y, x, l.norm, 2688);
+            lap("norm");
             if (l.in) {
                 dense(l.in, a, y, nt_cur);
+                lap("S in");
                 conv<<<96, 64, 0, stream>>>(b, st, a + 4096, l.conv, l.bias, nt_cur);
+                lap("S conv");
                 scan<<<4096, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt, nt_cur);
+                lap("S scan");
                 norm<<<8 * nt_cur, 64, 0, stream>>>(b, c, l.groupNorm, 512, 8);
                 dense(l.out, z, b, nt_cur);
+                lap("S out");
                 st += recurrent;
             } else if (l.q) {
                 if (nt_cur >= 16 && e.wide) {
@@ -923,7 +1159,9 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                         dense(l.v, b + 256 * nt_cur, y, nt_cur, true);
                     }
                 }
+                lap("A qkv");
                 static const bool use_pf2 = !getenv("G9_CASCADE_PF2") || atoi(getenv("G9_CASCADE_PF2")) != 0;
+                const bool pf2_now = nt_cur >= 16 && e.wide && use_pf2;
                 if (kv_fold_) {
                     FoldKvCache::wait_prefill_ingest(stream);
                     if (pos_l != pos) e.step.set(stream, 0, tokens[0], pos_l);
@@ -931,14 +1169,18 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                         int slot = fold_hot_slot(pos_l, FOLD_HOT_SINK_CAP);
                         save_slot<<<8, 64, 0, stream>>>(cache, b, slot);
                         fold_kv[ai]->ingest(cache, cache + 256, pos_l, stream, true, cascade_lay);
-                        if (!fold_kv[ai]->decode_attn(a, cache, cache + 256, nullptr, c, pos_l + 1, 0.08838834765f, stream, true, cascade_lay))
-                            attention<<<dim3(32, 1), 512, 0, stream>>>(c, a, cache, base);
+                        if (!fold_kv[ai]->decode_attn(a, cache, cache + 256, nullptr, c, pos_l + 1, 0.08838834765f, stream, true, cascade_lay)) {
+                            if (e.keys)
+                                run_attn_keys(cache, 1);
+                            else
+                                attention<<<dim3(32, 1), 512, 0, stream>>>(c, a, cache, base);
+                        }
                     } else {
                         __half *pf = fold_pf.as<__half>();
                         save<<<dim3(8, nt_cur), 64, 0, stream>>>(pf, b, nt_cur, base);
                         int pf_pos = pos_l;
                         if (pos_l > 0) {
-                            if (use_pf2)
+                            if (pf2_now)
                                 pf_pos = fold_kv[ai]->materialize_sparse_prefill(
                                     a, false, pf, pf + 256, cache, cache + 256,
                                     pos_l, nt_cur, 0.08838834765f, stream, cascade_lay, cascade_lay);
@@ -947,21 +1189,29 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                         }
                         fold_kv[ai]->ingest_prefill(pf, pf + 256, cache, cache + 256, pos_l, nt_cur, stream, cascade_lay, cascade_lay,
                                                     (pf_pos < pos_l) ? pf_pos : -1);
-                        if (use_pf2)
+                        if (pf2_now)
                             attention_pf2<<<dim3(2, (nt_cur + PF2_TQ - 1) / PF2_TQ), PF2_THREADS, 0, stream>>>(c, a, pf, pf_pos, nt_cur);
+                        else if (e.keys)
+                            run_attn_keys(pf, nt_cur);
                         else
                             attention<<<dim3(32, nt_cur), 512, 0, stream>>>(c, a, pf, base);
                     }
+                    lap("A attention");
                     dense(l.out, z, c, nt_cur);
+                    lap("A out");
                     cache += size_t(kv_rows_per_layer) * 512;
                     ++ai;
                 } else {
                     save<<<dim3(8, nt_cur), 64, 0, stream>>>(cache, b, nt_cur, base);
-                    if (nt_cur > 1 && use_pf2)
+                    if (pf2_now)
                         attention_pf2<<<dim3(2, (nt_cur + PF2_TQ - 1) / PF2_TQ), PF2_THREADS, 0, stream>>>(c, a, cache, pos_l, nt_cur);
+                    else if (e.keys)
+                        run_attn_keys(cache, nt_cur);
                     else
                         attention<<<dim3(32, nt_cur), 512, 0, stream>>>(c, a, cache, base);
+                    lap("A attention");
                     dense(l.out, z, c, nt_cur);
+                    lap("A out");
                     cache += size_t(capacity) * 512;
                     ++ai;
                 }
@@ -969,6 +1219,7 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                 router<<<dim3(128, nt_cur), 64, 0, stream>>>(a, y, l.router);
                 route<<<nt_cur, 64, 0, stream>>>(a, l.correction, ids, scores);
                 quant(y, qbuf, 2688, nt_cur);
+                lap("E router");
                 if (l.affine) {
                     if (l.up->L.type == GGML_TYPE_Q5_1)
                         affine_dot<<<dim3(1856 / 8, 6 * nt_cur), 64, 0, stream>>>(l.up->d, (Activation *)qbuf, b,
@@ -993,8 +1244,10 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                     const int max_n = std::min(padded, ((nt_cur * 6 + std::min(128, nt_cur * 6) * (width - 1)) / width) * width);
                     group<<<1, 128, 0, stream>>>(ids, 6 * nt_cur, width, l.upWidth, l.downWidth, max_n, perm, src, iu, idn,
                                                  used);
+                    lap("E group");
                     gather<<<max_n, 256, 0, stream>>>(src, (int *)qbuf, (int *)tmp, used);
                     mv_q8_items(*l.up, (int *)iu, max_n / l.upWidth, tmp, 2688 / 32, b, 1856, stream);
+                    lap("E experts up");
                     if (e.even)
                         pack<true, true><<<(max_n * 1856 + 255) / 256, 256, 0, stream>>>(
                             b, reinterpret_cast<Activation *>(tmp), max_n * 1856, used, 1856);
@@ -1002,16 +1255,20 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                         pack<true, false><<<(max_n * 1856 + 255) / 256, 256, 0, stream>>>(
                             b, reinterpret_cast<Activation *>(tmp), max_n * 1856, used, 1856);
                     mv_q8_items(*l.down, (int *)idn, max_n / l.downWidth, tmp, 1856 / 32, c, 2688, stream);
+                    lap("E experts down");
                 }
                 dense(l.sharedUp, a, y, nt_cur, true);
+                lap("E shared up");
                 if (nt_cur >= 16 && e.wide)
                     square<<<(nt_cur * 3712 + 255) / 256, 256, 0, stream>>>(a, nt_cur * 3712);
                 else
                     quant(a, qbuf, 3712, nt_cur, true);
                 dense(l.sharedDown, z, a, nt_cur, true);
+                lap("E shared down");
             }
             residual<<<dim3(42, nt_cur), 64, 0, stream>>>(x, z, l.up ? c : nullptr, scores,
                                                          nt_cur > 1 && !l.affine ? perm : nullptr);
+            lap("residual");
             slim_past[li] += nt_cur;
         }
         if (output) {
@@ -1023,6 +1280,11 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
         e.graph.launch(DGraphs::key(1, output ? 1 : 0), stream, run);
     else
         run();
+    if (e.prof && batch > 1) {
+        fprintf(stderr, "cascade: ---- after %ld tokens\n", e.lap_n);
+        for (auto &[k, v] : e.laps)
+            fprintf(stderr, "cascade: %-22s %9.1f ms, %.3f ms a token\n", k.c_str(), v, v / std::max(1L, e.lap_n));
+    }
     G9_CK(hipGetLastError());
     history.insert(history.end(), tokens, tokens + batch);
 }

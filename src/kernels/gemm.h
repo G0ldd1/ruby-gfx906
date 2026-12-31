@@ -48,6 +48,8 @@ public:
     ~Gemm();
     // out[nt][N] (fp32, ldo floats between tokens) = x[nt][K] (fp32, ldx) . W^T
     void run(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt);
+    // FP32-input, FP32-weight, FP32-output rocblas_sgemm for F32/F16/BF16 weights (avoids FP16 truncation on BF16 ssm_out)
+    void run_f32(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt);
     // nw (<= 4) matrices of the same K on the same x: one GEMM over the concatenated weights; out[j] gets W[j]'s
     // [nt][N_j] (ld N_j). All types must be dq_supported.
     void run_multi(const DevMat * const * W, int nw, const float * x, int64_t ldx, float * const * out, int nt);
@@ -72,6 +74,8 @@ public:
     // Opt into the fused routes for reads of a few tokens (G9_GEMM_SKINNY=1, gemm_skinny.inc). force: any supported shape,
     // for the measuring tool, also where it is not faster.
     void set_skinny(bool on, bool force = false) { skinny_ = on; skinny_force_ = on && force; }
+    // Use round-to-nearest-even (nearbyintf) in k_qx activation quantization to match GGML CPU / Cascade decode rounding.
+    void set_even(bool on) { even_ = on; }
     void set_stream(hipStream_t s);   // the old one must be idle
     // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over a KV cache (kv_type: 0 f16, 1 q8_0):
     // ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
@@ -100,7 +104,9 @@ private:
     DevBuf part_;                  // int8 path: split-K partials [ks][T][N] (k_mmq)
     DevBuf qx_;                    // int8 path: activations (int8, scales, 16-sums)     // attention: q fp16, scores fp32, probabilities fp16, output fp32
     DevBuf lra_, lrb_, lry_;       // low_rank: A and B in fp32, A x
+    DevBuf wf32_;                  // run_f32: dequantized F32/F16/BF16 weight scratch [N][K]
     DevBuf qh_;                    // xjoin: this card's half of qx_
+    bool even_ = false;            // k_qx: round-to-nearest-even (nearbyintf)
     bool skinny_force_ = false;
     unsigned long long skinny_dispatches_ = 0;
     bool skinny_ = false;          // gfx906 fused float GEMV/GEMM, G9_GEMM_SKINNY=1

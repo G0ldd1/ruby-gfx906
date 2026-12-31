@@ -27,8 +27,11 @@ build/bin/g9-server ./Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL.gguf --host 127.0.0
 
 - One 32 GB card. A 16 GB card is too small, and it can't be split over two cards.
 - Text only: a picture is refused with an error.
-- llama.cpp reads prompts faster: 1,075 tok/s against 612 on 512 tokens.
-- Long prompts take a while: 5,500 tokens took 11 s to read, 16,400 took 46 s and 32,750 took 152 s. The next turn reads only what is new.
+- Long prompts: 4,700 tokens take 3.7 s to read, 13,800 take 12 s and 29,500 take 30 s, and the model then writes at 128, 123 and 115 tok/s.
+  The next turn reads only what is new.
+- A reply can be worded differently when the chat goes on from the kept state than when the whole chat is read again: passes of 16 tokens
+  or more go through the GEMMs, which round differently from the decode kernels. `G9_CASCADE_GEMM=0` reads every pass with the decode
+  kernels, byte for byte, at about half the speed.
 - F16 KV cache and one slot. `--kv` and `--slots` have no other choice here.
 - **Leave thinking on for tools.** With thinking on, all 113 single tool requests worked. With it off, 84 of 131 answered in text instead of calling the tool. In 10 of 15 longer tasks with thinking on, the model was still calling tools after ten turns.
 - Only IQ4_NL is tested. Ruby also reads Q4_0, Q4_1, IQ4_XS, Q2_K, Q3_K, IQ2 and IQ3 weights in this model.
