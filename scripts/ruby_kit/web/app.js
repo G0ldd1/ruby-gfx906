@@ -11,18 +11,24 @@ const icons = {
  Settings:'M3 7h4m4 0h10M3 17h10m4 0h4M9 4a3 3 0 1 1 0 6 3 3 0 1 1 0-6m6 10a3 3 0 1 1 0 6 3 3 0 1 1 0-6',
  Diagnostics:'M4 4h16v16H4zM8 9l3 3-3 3m6 0h3',
  refresh:'M20 10A8 8 0 1 0 19 16M20 4v6h-6',
- gpu:'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3m-6 14v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3'
+ gpu:'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3m-6 14v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3',
+ more:'M5 12h.01M12 12h.01M19 12h.01'
 };
 const svg = k => '<svg class="icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+icons[k]+'"/></svg>';
 const pages=Object.keys(icons).slice(0,7);
-$('nav').innerHTML=pages.map(p=>'<a href="#'+p+'">'+svg(p)+p+'</a>').join('');
+// On a phone the pages sit in a bar at the bottom: four of them, and "More" for the rest (app.css). On a wide screen the button is hidden.
+$('nav').innerHTML=pages.map(p=>'<a href="#'+p+'">'+svg(p)+p+'</a>').join('')+'<button type="button" id="more" aria-expanded="false">'+svg('more')+'More</button>';
+const fold=open=>{$('nav').classList.toggle('open',open);$('#more').setAttribute('aria-expanded',open)};
+document.addEventListener('click',e=>{if(e.target.closest('#more'))fold(!$('nav').classList.contains('open'));else if(!e.target.closest('nav')||e.target.closest('nav a'))fold(false)});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')fold(false)});
 $('#refresh').innerHTML=svg('refresh');
 const tag = s => '<span class="tag"><i class="dot '+esc(s)+'"></i>'+esc(s)+'</span>';
 const opts = (items, value) => items.map(([k,v])=>'<option value="'+esc(k)+'"'+(k===value?' selected':'')+'>'+esc(v)+'</option>').join('');
 const modelOpts = (value,chat=false) => opts(data.models.filter(m=>!chat||m.type==='chat').map(m=>[m.id,m.id]),value);
 const panel = (title, content, side='') => '<section class="panel"><div class="head"><h2>'+title+'</h2>'+side+'</div>'+content+'</section>';
 const empty = text => '<p class="empty">'+esc(text)+'</p>';
-const table = (labels,rows) => '<div class="scroll"><table><thead><tr>'+labels.map(s=>'<th scope="col">'+s+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(s=>'<td>'+s+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+// Each cell carries its column's name: on a phone a row is shown as a card, and the header row is gone.
+const table = (labels,rows) => '<div class="scroll"><table><thead><tr>'+labels.map(s=>'<th scope="col">'+s+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map((s,i)=>'<td data-label="'+esc(labels[i])+'">'+s+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
 const btn = (action,name,value='')=>'<button type="button" data-act="'+action+'" data-id="'+esc(value)+'">'+name+'</button>';
 const metric = (label,n,unit='')=>'<div class="metric"><span>'+label+'</span><b>'+esc(n)+' <i>'+unit+'</i></b></div>';
 const v= $('#view');
