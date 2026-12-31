@@ -25,6 +25,17 @@ Text and pictures, one chat, on one 32 GB card. By slvragon ([#144](https://gith
 - **NemoChonk's attention** reads each earlier token once for 16 heads. With it and a new expert grouping that 2.2.5 does not take, akashskypatel read 8,650 tokens in 19.2 s instead of 24.4 s. Replies can be worded differently. `G9_NEMO_KEYS=0` goes back. By akashskypatel ([#126](https://github.com/G0ldd1/ruby-gfx906/pull/126#issuecomment-8246023296)).
 - **Qwen3.5 4B and 9B** keep the chat between turns with thinking off. They used to read all of it again. At 20,000 tokens the next turn is read in 1.0 s instead of 15.3 s on the 4B, and 1.5 s instead of 27.6 s on the 9B. The reply is the same as after reading everything again. In prompts over 1,024 tokens it can be worded differently from 2.2.4's. `G9_TOOL_CHECKPOINT=0` goes back.
 
+### Faster Muse Glimmer on one card
+
+By zk35-de, with the figures from their MI50 at 150 W.
+
+- With the DFlash-2 drafter it writes 6 to 14 % faster ([#132](https://github.com/G0ldd1/ruby-gfx906/pull/132)), and another 4 to 8 % on top ([#134](https://github.com/G0ldd1/ruby-gfx906/pull/134)). The replies stay the same.
+- The drafter works out only as many drafts as the text takes, and pauses only when drafting clearly doesn't pay. Over seven requests that wrote 14 % faster on Q4_K_M and 17 % on UD-Q4_K_XL, with the same replies. `G9_GL_DRAFT_LEN=0` always works out all of them ([#139](https://github.com/G0ldd1/ruby-gfx906/pull/139)).
+- Without a drafter it writes up to 2 % faster ([#137](https://github.com/G0ldd1/ruby-gfx906/pull/137)).
+- Prompts of Q4_K and Q5_K files are read 11 to 17 % faster ([#135](https://github.com/G0ldd1/ruby-gfx906/pull/135)), and 11 to 46 % faster again ([#136](https://github.com/G0ldd1/ruby-gfx906/pull/136)). The first takes up to about 450 MB more VRAM. The second makes the start 3 to 7 s longer. Replies can be worded differently from 2.2.4's. `G9_MMQ_Q4S=0` and `G9_MMQ_Q4V=0` go back.
+- Long prompts are read 3 to 8 % faster, and 30 % or more at 88,000 tokens with `G9_PCHUNK=2048`. Replies can be worded differently. `G9_GL_PF_SMT=0` and `G9_GL_TRPAD=0` go back ([#138](https://github.com/G0ldd1/ruby-gfx906/pull/138)).
+- Short follow-ups of 25 to 64 tokens start sooner: 251 ms instead of 529 for 26 tokens on UD-Q4_K_XL. Replies can be worded differently. `G9_PF_MIN=25` goes back ([#142](https://github.com/G0ldd1/ruby-gfx906/pull/142)).
+
 ### Faster chats on Muse Glimmer
 
 - With one chat on one card, a request no longer waits until the chat is saved to system RAM. That takes about 30 ms off each request. It uses one checkpoint more VRAM (142 MB in the test), and is skipped when less than 1 GB would be left. `G9_GL_CKPT_BG=0` goes back. By zk35-de ([#143](https://github.com/G0ldd1/ruby-gfx906/pull/143)).
@@ -38,6 +49,11 @@ Text and pictures, one chat, on one 32 GB card. By slvragon ([#144](https://gith
 - A JSON schema that can't be enforced is no longer dropped in silence. The reply says so in the `X-Ruby-Warning` header, and chat completions list it in `warnings`. [API](docs/api.md#structured-output)
 - Qwen4 says at the start when there is too little free RAM for its n-gram table, and names the setting that helps.
 - Numbers in JSON replies and tool calls have a digit limit again, so a model that keeps writing digits no longer runs to the token limit. Whole numbers can have 20 digits, enough for any 64-bit ID. Found by slvragon ([#124](https://github.com/G0ldd1/ruby-gfx906/issues/124)).
+
+### Smaller things
+
+- Less work for each token in the sampler and the reply stream, and less when weights are loaded. By brabsmit ([#141](https://github.com/G0ldd1/ruby-gfx906/pull/141)).
+- `G9_QSA_AUDIT=1`, a check for Qwen4's attention, no longer crashes on two cards. By brabsmit ([#140](https://github.com/G0ldd1/ruby-gfx906/pull/140)).
 
 ### Qwen3.8 27B on a tensor split
 
@@ -68,10 +84,12 @@ Both by urani-dev, for Qwen4. The replies stay the same.
 
 ### Muse Glimmer on two cards, off by default
 
-Both by brabsmit, for `G9_TSPLIT`. The replies stay the same. [Settings](docs/muse-glimmer.md)
+For `G9_TSPLIT`. [Settings](docs/muse-glimmer.md)
 
-- `G9_GL_TS_LM=1` splits the output head over both cards, for less memory on the first and faster replies ([#128](https://github.com/G0ldd1/ruby-gfx906/pull/128)).
-- `G9_DFL_TS=1` with it splits the DFlash-2 drafter too ([#129](https://github.com/G0ldd1/ruby-gfx906/pull/129)).
+- `G9_GL_TS_LM=1` splits the output head over both cards, for less memory on the first and faster replies. The replies stay the same. By brabsmit ([#128](https://github.com/G0ldd1/ruby-gfx906/pull/128)).
+- `G9_DFL_TS=1` with it splits the DFlash-2 drafter too, with the same replies. By brabsmit ([#129](https://github.com/G0ldd1/ruby-gfx906/pull/129)).
+- `G9_GL_PF_TS16=1` sends half as much between the cards while a prompt is read, and `G9_GL_TS_OVERLAP=13` with it sends both ways at once. In urani-dev's test, prompts were read 17 % faster with the first and 25 % with both. Replies can be worded differently. By urani-dev ([#131](https://github.com/G0ldd1/ruby-gfx906/pull/131)).
+- `G9_GL_W4_DISP=1` launches the decode kernel the way it was before 2.2. In short runs on randomdreft's two-card build, code was written at 139.8 tok/s instead of 128.6 and prose at 63.3 instead of 59.9. Replies can differ in the last bits. By randomdreft ([#153](https://github.com/G0ldd1/ruby-gfx906/pull/153)).
 
 ### Memory planner
 
