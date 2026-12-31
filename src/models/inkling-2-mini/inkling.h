@@ -98,6 +98,7 @@ private:
     };
     int S_ = 1, slot_ = 0;     // slots, the current one
     std::vector<int> npast_;  // each slot's n_past (npast_[slot_] stale while slot_ is current: n_past_)
+    std::vector<int> slim_past_; // per-visit n_past for Tier-3 SlimInfer B=64 block pruning
     size_t convn_ = 0;        // floats of one slot's conv state (every visit the same)
     bool bat_ = false;        // decode_batch running: kernels take their slot and position from step_ (column t)
     void layer(int vi, const float * const * msgs);

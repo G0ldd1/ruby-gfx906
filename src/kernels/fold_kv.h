@@ -314,4 +314,9 @@ int   fold_kv_slim_start_layer(int n_layers);
 int fold_kv_slim_compact(const float * d_x_in, float * d_x_out, int nt, int E, int pbase,
                          float keep_ratio, hipStream_t stream, const float * d_pend = nullptr);
 
+// Multi-buffer variant of fold_kv_slim_compact: scores d_score_x once and compacts all n_bufs
+// buffers (each [nt, E], in-place safe) with the exact same selected B=64 block indices.
+int fold_kv_slim_compact_multi(const float * d_score_x, float ** d_bufs, int n_bufs, int nt, int E, int pbase,
+                               float keep_ratio, hipStream_t stream, const float * d_pend = nullptr);
+
 } // namespace g9

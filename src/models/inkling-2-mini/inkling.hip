@@ -1798,6 +1798,7 @@ void Inkling::reset() {
         G9_CK(hipMemsetAsync(v.conv.as<float>() + (size_t) slot_ * convn_, 0, convn_ * 4, st_));
         if (v.fold_kv) v.fold_kv->reset();
     }
+    slim_past_.clear();
     pend_ = PendConv{};   // a deferred post conv / expert sum of the old sequence must not run in the new one
     pmoe_ = PendMoe{};
     n_past_ = 0;
@@ -2293,7 +2294,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
     const DStepSlot * bs = bat_ ? step_.dev()->s : nullptr;
     const int64_t kvs = (int64_t) (vs.kvb / 2);
     float * sk = cs, * sv = cs + 3 * CK, * sa = cs + 6 * CK, * sf = cs + 6 * CK + 3 * E;
-    const int pos0 = n_past_;
+    const int pos0 = (!bat_ && vi < (int) slim_past_.size()) ? slim_past_[vi] : n_past_;
     const int ext = vs.swa ? c.n_swa : c.rel_extent;
     const bool use_fold = kv_fold_ && !vs.swa && !bat_ && vs.fold_kv;
     const FoldKvLayout hot_lay{(size_t) D, (size_t) vs.kv_rows * (size_t) D};
@@ -2639,9 +2640,29 @@ void Inkling::run(const float * in, int nt, bool all) {
     curp_ = h0;
     std::vector<const float *> & blocks = blocks_;
     blocks.clear();
-    const size_t TE = (size_t) nt * E;
+    if (!bat_ && (int) slim_past_.size() != (int) vis_.size()) slim_past_.assign(vis_.size(), n_past_);
+    const bool do_slim = kv_fold_ && !bat_ && !all && !img_rows_ && S_ == 1 && fold_kv_slim_enabled() && nt >= 256;
+    const int slim_start = fold_kv_slim_start_layer((int) vis_.size());
+    bool slimmed_now = false;
+    size_t TE = (size_t) nt_ * E;
+    auto maybe_slim = [&](int v_idx) {
+        if (!do_slim || slimmed_now || v_idx < slim_start) return;
+        flush();
+        std::vector<float *> pbufs;
+        pbufs.reserve(pool_n_);
+        for (int k = 0; k < pool_n_; ++k) pbufs.push_back(pool_.as<float>() + (size_t) k * T_ * E);
+        const int nt_slim = fold_kv_slim_compact_multi(
+            curp_, pbufs.data(), (int) pbufs.size(), nt_, E, n_past_, fold_kv_slim_keep_ratio(), st_);
+        nt_ = nt_slim;
+        TE = (size_t) nt_ * E;
+        slimmed_now = true;
+    };
+    auto run_visit = [&](int v_idx, const float * const * msgs) {
+        layer(v_idx, msgs);
+        if (!bat_ && v_idx < (int) slim_past_.size()) slim_past_[v_idx] += nt_;
+    };
     int vi = 0;
-    for (int b = 0; b < c.loop_start; ++b) layer(vi++, nullptr);
+    for (int b = 0; b < c.loop_start; ++b) { maybe_slim(vi); run_visit(vi++, nullptr); }
     if (c.loop_count > 1 || c.loop_start < c.loop_end) {
         const float * pre_h = curp_;   // pool rows are written once a chunk: pointers, no copies
         const std::vector<const float *> pre_blocks = blocks;
@@ -2654,21 +2675,22 @@ void Inkling::run(const float * in, int nt, bool all) {
                 blocks = pre_blocks;
             }
             for (int b = c.loop_start; b < c.loop_end; ++b) {
-                if (pass == 0) { layer(vi++, nullptr); continue; }
+                maybe_slim(vi);
+                if (pass == 0) { run_visit(vi++, nullptr); continue; }
                 std::vector<const float *> st = bank; st.push_back(last);
                 float * m = msg_.as<float>();   // 4 messages: q, k, v, ffn
                 attn_res(st, V("blk." + std::to_string(b) + ".loop_msg_query.weight"), 4, m);
                 const float * msgs[4] = {m, m + TE, m + 2 * TE, m + 3 * TE};
-                layer(vi++, msgs);
+                run_visit(vi++, msgs);
             }
         }
     }
-    for (int b = c.loop_end; b < c.n_block; ++b) layer(vi++, nullptr);
+    for (int b = c.loop_end; b < c.n_block; ++b) { maybe_slim(vi); run_visit(vi++, nullptr); }
     // output: the depth mix for every token, the head for every token (all) or the last
     std::vector<const float *> st = blocks; st.push_back(curp_);
     attn_res(st, V("output_res_query.weight"), 1, xm_.as<float>());
     const bool allr = all || bat_;   // decode_batch: a logits row a column
-    const float * xs[1] = {allr ? xm_.as<float>() : xm_.as<float>() + (size_t) (nt - 1) * E}, * ow[1] = {V("output_norm.weight")};
+    const float * xs[1] = {allr ? xm_.as<float>() : xm_.as<float>() + (size_t) (nt_ - 1) * E}, * ow[1] = {V("output_norm.weight")};
     if (!allr) nt_ = 1;
     rms_q8(1, xs, ow, inp_.as<float>(), q8n_.p);
     mvq(M("output.weight"), inp_.as<float>(), q8n_.p, logit_.as<float>());

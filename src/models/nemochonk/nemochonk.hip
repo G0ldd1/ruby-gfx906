@@ -579,6 +579,7 @@ public:
         if (kv_fold_) {
             for (auto & fk : fold_kv) if (fk) fk->reset();
         }
+        slim_past.clear();
         G9_CK(hipStreamSynchronize(s()));
         pos = 0;
     }
@@ -679,6 +680,7 @@ private:
     const int kv_hot_rows = 0;
     int pos = 0, saved_pos = 0;
     std::vector<std::unique_ptr<FoldKvCache>> fold_kv;
+    std::vector<int> slim_past;
     DevBuf fold_k_buf, fold_v_buf;
     std::vector<uint8_t> saved_state;
     std::vector<float> saved_hidden, saved_logits;
@@ -943,9 +945,13 @@ private:
     void attend(const LayerWeights & w, LayerMemory & cache, bool sparse, int limit, int layer_idx = -1) {
         float * x = work[0], * q = work[2], * tmp = work[3], * aq = work[4], * aw = work[5];
         const int d = cfg.head_dim, index = cfg.index_dim;
-        const int * position = step_params.pos();
         const bool use_fold = kv_fold_ && layer_idx >= 0 && layer_idx < int(fold_kv.size()) && fold_kv[layer_idx];
-        if (sparse)
+        const int p_l = (use_fold && layer_idx >= 0 && layer_idx < int(slim_past.size())) ? slim_past[layer_idx] : pos;
+        const bool slimmed = (p_l != pos);
+        const int * position = slimmed ? nullptr : step_params.pos();
+        const bool use_sparse = slimmed ? (p_l + 1 > cfg.index_top) : sparse;
+        const int use_limit = slimmed ? std::min(p_l + 1, cfg.index_top) : limit;
+        if (use_sparse)
             project(x, {{w.attn_q, q}, {w.attn_k, tmp}, {w.attn_v, tmp + d}, {w.indexer_attn_k, tmp + 2*d},
                         {w.indexer_proj, aw}});
         else
@@ -953,41 +959,47 @@ private:
         const FoldKvLayout fold_lay{size_t(d), size_t(128)};
         if (use_fold) {
             FoldKvCache::wait_prefill_ingest(s());
-            const int slot = fold_hot_slot(pos, FOLD_HOT_SINK_CAP);
+            const int slot = fold_hot_slot(p_l, FOLD_HOT_SINK_CAP);
             put_half<<<grid(d), block, 0, s()>>>(tmp, cache.k + size_t(slot) * d, d);
             put_half<<<grid(d), block, 0, s()>>>(tmp + d, cache.v + size_t(slot) * d, d);
-            fold_kv[layer_idx]->ingest(cache.k, cache.v, pos, s(), true, fold_lay);
+            fold_kv[layer_idx]->ingest(cache.k, cache.v, p_l, s(), true, fold_lay);
         } else {
             put_half<<<grid(d), block, 0, s()>>>(tmp, cache.k, d, position);
             put_half<<<grid(d), block, 0, s()>>>(tmp + d, cache.v, d, position);
         }
         norm<<<1, block, 0, s()>>>(tmp + 2*d, w.indexer_k_norm, w.indexer_k_norm_bias, cfg.index_eps, index);
-        put_half<<<grid(index), block, 0, s()>>>(tmp + 2*d, cache.idx, index, position);
-        if (sparse) {
+        if (slimmed) put_half<<<grid(index), block, 0, s()>>>(tmp + 2*d, cache.idx + size_t(p_l) * index, index);
+        else         put_half<<<grid(index), block, 0, s()>>>(tmp + 2*d, cache.idx, index, position);
+        if (use_sparse) {
             norm<<<1, block, 0, s()>>>(x, w.indexer_q_norm, w.indexer_q_norm_bias, cfg.index_eps, cfg.width);
             mv(w.indexer_attn_q_b, x, aq);
-            index_scores<<<context, block, 0, s()>>>(aq, aw, cache.idx, device_scores, index, cfg.index_heads, position);
-            select_keys<<<1, block, 0, s()>>>(device_scores, device_positions, position, cfg.index_top, 0, 0, index_nonfinite_dev.as<int>());
+            if (slimmed) {
+                index_scores<<<p_l + 1, block, 0, s()>>>(aq, aw, cache.idx, device_scores, index, cfg.index_heads, nullptr, p_l, p_l + 1);
+                select_keys<<<1, block, 0, s()>>>(device_scores, device_positions, nullptr, cfg.index_top, p_l, p_l + 1, index_nonfinite_dev.as<int>());
+            } else {
+                index_scores<<<context, block, 0, s()>>>(aq, aw, cache.idx, device_scores, index, cfg.index_heads, position);
+                select_keys<<<1, block, 0, s()>>>(device_scores, device_positions, position, cfg.index_top, 0, 0, index_nonfinite_dev.as<int>());
+            }
         }
-        const int tiles = (limit + attention_tile - 1) / attention_tile;
+        const int tiles = (use_limit + attention_tile - 1) / attention_tile;
         if (use_fold) {
             const bool fused = fold_kv[layer_idx]->indexed_mqa_decode(
-                q, sparse ? device_positions : nullptr,
+                q, use_sparse ? device_positions : nullptr,
                 cache.k, cache.v, attention_partials,
-                cfg.heads, d, limit, pos + 1, s(), true, fold_lay);
+                cfg.heads, d, use_limit, p_l + 1, s(), true, fold_lay);
             if (!fused) {
-                const int n_gather = std::min(limit, pos + 1);
-                fold_kv[layer_idx]->gather_kv(sparse ? device_positions : nullptr, n_gather,
+                const int n_gather = std::min(use_limit, p_l + 1);
+                fold_kv[layer_idx]->gather_kv(use_sparse ? device_positions : nullptr, n_gather,
                                               cache.k, cache.v, fold_k_buf.as<__half>(), fold_v_buf.as<__half>(),
-                                              pos + 1, s(), true, fold_lay);
+                                              p_l + 1, s(), true, fold_lay);
                 attention_tiles<<<dim3(cfg.heads, tiles), block, 0, s()>>>(q, fold_k_buf.as<__half>(), fold_v_buf.as<__half>(),
-                    nullptr, attention_partials, d, limit, position);
+                    nullptr, attention_partials, d, use_limit, position, slimmed ? p_l : 0);
             }
         } else {
             attention_tiles<<<dim3(cfg.heads, tiles), block, 0, s()>>>(q, cache.k, cache.v,
-                sparse ? device_positions : nullptr, attention_partials, d, limit, position);
+                use_sparse ? device_positions : nullptr, attention_partials, d, use_limit, position);
         }
-        merge_attention<<<cfg.heads, block, 0, s()>>>(attention_partials, tmp, d, limit, tiles, position);
+        merge_attention<<<cfg.heads, block, 0, s()>>>(attention_partials, tmp, d, use_limit, tiles, position, slimmed ? p_l : 0);
         mv(w.attn_output, tmp, x);
     }
 
@@ -1110,35 +1122,36 @@ private:
         batch_mv(w.attn_output, b.work[9], x, nt);
     }
 
-    void batch_attend(const LayerWeights & w, LayerMemory & cache, int nt, int layer_idx = -1) {
+    void batch_attend(const LayerWeights & w, LayerMemory & cache, int nt, int layer_idx = -1, int pos_l = -1) {
         auto & b = *batch;
         const int d = cfg.head_dim, index = cfg.index_dim;
+        const int p0 = (pos_l >= 0) ? pos_l : pos;
         auto * x = b.work[0];
         const bool use_fold = kv_fold_ && layer_idx >= 0 && layer_idx < int(fold_kv.size()) && fold_kv[layer_idx];
         const FoldKvLayout fold_lay{size_t(d), size_t(128)};
         __half * k_lin = use_fold ? fold_k_buf.as<__half>() : cache.k;
         __half * v_lin = use_fold ? fold_v_buf.as<__half>() : cache.v;
         if (use_fold) FoldKvCache::wait_prefill_ingest(s());
-        if (use_fold && pos > 0) {
-            fold_kv[layer_idx]->materialize_prefill(k_lin, v_lin, cache.k, cache.v, pos, s(), fold_lay, fold_lay);
+        if (use_fold && p0 > 0) {
+            fold_kv[layer_idx]->materialize_prefill(k_lin, v_lin, cache.k, cache.v, p0, s(), fold_lay, fold_lay);
         }
         batch_project(x, {{w.attn_q, b.work[2]}, {w.attn_k, b.work[3]}, {w.attn_v, b.work[4]},
                           {w.indexer_attn_k, b.work[5]}}, nt);
         norm<<<nt, block, 0, s()>>>(b.work[5], w.indexer_k_norm, w.indexer_k_norm_bias, cfg.index_eps, index);
-        put_half<<<grid(nt*d), block, 0, s()>>>(b.work[3], k_lin + size_t(pos)*d, nt*d);
-        put_half<<<grid(nt*d), block, 0, s()>>>(b.work[4], v_lin + size_t(pos)*d, nt*d);
-        put_half<<<grid(nt*index), block, 0, s()>>>(b.work[5], cache.idx + size_t(pos)*index, nt*index);
+        put_half<<<grid(nt*d), block, 0, s()>>>(b.work[3], k_lin + size_t(p0)*d, nt*d);
+        put_half<<<grid(nt*d), block, 0, s()>>>(b.work[4], v_lin + size_t(p0)*d, nt*d);
+        put_half<<<grid(nt*index), block, 0, s()>>>(b.work[5], cache.idx + size_t(p0)*index, nt*index);
         if (use_fold) {
-            fold_kv[layer_idx]->ingest_prefill(k_lin, v_lin, cache.k, cache.v, pos, nt, s(), fold_lay, fold_lay);
+            fold_kv[layer_idx]->ingest_prefill(k_lin, v_lin, cache.k, cache.v, p0, nt, s(), fold_lay, fold_lay);
         }
-        const int dense = std::clamp(cfg.index_top - pos, 0, nt);
-        if (dense) b.gemm.attn(b.work[2], k_lin, v_lin, nullptr, b.work[6], dense, pos,
+        const int dense = std::clamp(cfg.index_top - p0, 0, nt);
+        if (dense) b.gemm.attn(b.work[2], k_lin, v_lin, nullptr, b.work[6], dense, p0,
                                cfg.heads, 1, d, 1.0f / std::sqrt(float(d)));
         if (dense < nt) {
             batch_mv(w.indexer_proj, x, b.work[7], nt);
             norm<<<nt, block, 0, s()>>>(x, w.indexer_q_norm, w.indexer_q_norm_bias, cfg.index_eps, cfg.width);
             batch_mv(w.indexer_attn_q_b, x, b.work[8], nt);
-            const int sparse = nt - dense, base = pos + dense, count = pos + nt;
+            const int sparse = nt - dense, base = p0 + dense, count = p0 + nt;
             const int tiles = (cfg.index_top + attention_tile - 1) / attention_tile;
             index_scores<<<dim3(count, sparse), block, 0, s()>>>(b.work[8] + dense*index*cfg.index_heads,
                 b.work[7] + dense*cfg.index_heads, cache.idx, b.scores, index, cfg.index_heads, nullptr, base, count);
@@ -1209,34 +1222,43 @@ private:
         G9_CK(hipMemcpyAsync(x, b.tokens.data, size_t(nt)*e*sizeof(float), hipMemcpyHostToDevice, s()));
         b.gemm.begin();
         replicate<<<dim3(grid(e), nt), block, 0, s()>>>(x, b.streams, e);
+        if ((int) slim_past.size() != cfg.layers) slim_past.assign(cfg.layers, pos);
+        const bool do_slim = kv_fold_ && !draft && fold_kv_slim_enabled() && nt >= 256;
+        const int slim_start = fold_kv_slim_start_layer(cfg.layers);
+        int nt_cur = nt;
         auto read_rows = [&](const float * hc, const float * weight, float * y) {
-            weighted_read<<<dim3(grid(e), nt), block, 0, s()>>>(b.streams, hc, y, e);
-            norm<<<nt, block, 0, s()>>>(y, weight, nullptr, cfg.rms_eps, e);
+            weighted_read<<<dim3(grid(e), nt_cur), block, 0, s()>>>(b.streams, hc, y, e);
+            norm<<<nt_cur, block, 0, s()>>>(y, weight, nullptr, cfg.rms_eps, e);
         };
         auto write_rows = [&](const HyperWeights & w) {
-            weighted_write<<<dim3(grid(e), nt), block, 0, s()>>>(b.streams, x, w.write, w.mix, e);
+            weighted_write<<<dim3(grid(e), nt_cur), block, 0, s()>>>(b.streams, x, w.write, w.mix, e);
         };
         for (int i = 0; i < cfg.layers; ++i) {
+            if (do_slim && i == slim_start) {
+                nt_cur = fold_kv_slim_compact(b.streams, b.streams, nt_cur, 3 * e, pos,
+                                              fold_kv_slim_keep_ratio(), s());
+            }
             const auto & w = layer_weights[i];
             read_rows(w.attn.read, w.attn_norm, x);
             if (cfg.expert_ff[i]) read_rows(w.hc_moe_read, w.ffn_pre_exp_norm, b.work[1]);
-            if (cfg.kv_heads[i]) batch_attend(w, layers[i], nt, i);
-            else batch_recurrent(w, layers[i], nt);
+            if (cfg.kv_heads[i]) batch_attend(w, layers[i], nt_cur, i, slim_past[i]);
+            else batch_recurrent(w, layers[i], nt_cur);
             write_rows(w.attn);
             if (cfg.dense_ff[i] || cfg.expert_ff[i]) {
                 read_rows(w.ffn.read, w.ffn_norm, x);
-                batch_ffn(w, i, nt);
+                batch_ffn(w, i, nt_cur);
                 write_rows(w.ffn);
             }
+            slim_past[i] += nt_cur;
         }
         if (draft) {   // every row's output: the head pairs each with the token after it
             G9_CK(hipMemcpyAsync(b.hidden, work[0], e*sizeof(float), hipMemcpyDeviceToDevice, s()));
             read_rows(head_read, output_norm, b.hidden + e);
-            G9_CK(hipMemcpyAsync(work[0], b.hidden + size_t(nt)*e, e*sizeof(float), hipMemcpyDeviceToDevice, s()));
+            G9_CK(hipMemcpyAsync(work[0], b.hidden + size_t(nt_cur)*e, e*sizeof(float), hipMemcpyDeviceToDevice, s()));
             const int first = pos == 0;   // the first token of all has none before it
-            if (nt > first) draft->ingest(ids + first, nt - first, b.hidden + size_t(first)*e, b, s());
+            if (nt_cur > first) draft->ingest(ids + first, nt_cur - first, b.hidden + size_t(first)*e, b, s());
         } else if (score_last) {
-            weighted_read<<<grid(e), block, 0, s()>>>(b.streams + (nt-1)*3*e, head_read, work[0], e);
+            weighted_read<<<grid(e), block, 0, s()>>>(b.streams + (nt_cur-1)*3*e, head_read, work[0], e);
             norm<<<1, block, 0, s()>>>(work[0], output_norm, nullptr, cfg.rms_eps, e);
         }
         if (score_last) {
@@ -1316,6 +1338,7 @@ private:
         step_params.set(s(), 0, id, pos);
         const int limit = std::min(cfg.index_top, pos < 32 ? 32 : pos < 128 ? 128 : pos < 512 ? 512 : cfg.index_top);
         auto run = [&] {
+            if ((int) slim_past.size() != cfg.layers) slim_past.assign(cfg.layers, pos);
             replicate<<<grid(e), block, 0, s()>>>(work[0], streams, e);
             for (int i = 0; i < cfg.layers; ++i) {
                 const auto & w = layer_weights[i];
@@ -1329,6 +1352,7 @@ private:
                     ffn(w, i);
                     write(w.ffn, work[0]);
                 }
+                slim_past[i] += 1;
             }
             if (want_logits || draft) read(head_read, output_norm, work[0]);
             if (want_logits) mv(head, work[0], output);

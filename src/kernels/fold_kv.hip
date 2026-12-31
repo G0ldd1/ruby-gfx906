@@ -1211,8 +1211,22 @@ __global__ void __launch_bounds__(256) k_fold_v4_prep_q_prefill(
     const int half = rope_dims >> 1;
     const int ri   = (t < half) ? t : (t - half);
 
-    // XAttention exact unaveraged strided probe across [0 .. nt-1] (always covers 0 and nt-1).
-    const int tok = (n_qgroups <= 1) ? (nt - 1) : ((b * (nt - 1)) / (n_qgroups - 1));
+    // XAttention exact unaveraged probes: first half strided across [0 .. nt-1] (covers 0),
+    // second half densely covering the chunk tail [max(0, nt - 64) .. nt - 1] so questions/instructions
+    // at the end of the final prompt chunk always score and retain their needle pages.
+    int tok = nt - 1;
+    if (n_qgroups > 1) {
+        const int n_stride = n_qgroups >> 1;
+        const int n_tail   = n_qgroups - n_stride;
+        if (b < n_stride) {
+            tok = (n_stride <= 1) ? 0 : ((b * (nt - 1)) / n_stride);
+        } else {
+            const int tb   = b - n_stride;
+            const int span = min(nt - 1, 63);
+            const int t0   = (nt - 1) - span;
+            tok = (n_tail <= 1) ? (nt - 1) : (t0 + (tb * span) / (n_tail - 1));
+        }
+    }
 
     __shared__ float s_q[FOLD_MAX_D];
     __shared__ float s_red[4];
@@ -2097,23 +2111,27 @@ __global__ void __launch_bounds__(256) k_fold_v4_combine(
     if (tid >= d) return;
 
     const int n_active = n_hot_splits + d_k_eff[h] + res_splits;
+    // Low-register 32-bit pointer stepping (ported from llama.cpp #32741 flash_attn_combine_results)
+    const size_t ml_stride  = (size_t) G * 2;
+    const size_t acc_stride = (size_t) G * d;
+    const float * p_ml  = d_part_ml  + (size_t) h * max_splits * ml_stride  + (size_t) g * 2;
+    const float * p_acc = d_part_acc + (size_t) h * max_splits * acc_stride + (size_t) g * d + tid;
+
     float m_max = d_sink ? d_sink[qh] : -INFINITY;
     for (int sp = 0; sp < n_active; ++sp) {
-        const size_t ml_off = ((size_t) h * max_splits + sp) * G * 2 + g * 2;
-        const float m = d_part_ml[ml_off + 0];
-        if (m > m_max) m_max = m;
+        const float m = p_ml[(size_t) sp * ml_stride];
+        m_max = fmaxf(m_max, m);
     }
 
     float acc = 0.0f;
-    float l_sum = d_sink ? expf(d_sink[qh] - m_max) : 0.0f;
+    float l_sum = d_sink ? __expf(d_sink[qh] - m_max) : 0.0f;
     for (int sp = 0; sp < n_active; ++sp) {
-        const size_t ml_off = ((size_t) h * max_splits + sp) * G * 2 + g * 2;
-        const float m = d_part_ml[ml_off + 0];
-        const float l = d_part_ml[ml_off + 1];
+        const size_t ml_i = (size_t) sp * ml_stride;
+        const float m = p_ml[ml_i + 0];
+        const float l = p_ml[ml_i + 1];
         if (l > 0.0f && m > -INFINITY) {
-            const float w = expf(m - m_max);
-            const size_t acc_off = ((size_t) h * max_splits + sp) * G * d + (size_t) g * d + tid;
-            acc   += w * d_part_acc[acc_off];
+            const float w = __expf(m - m_max);
+            acc   += w * p_acc[(size_t) sp * acc_stride];
             l_sum += w * l;
         }
     }
@@ -2121,7 +2139,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_combine(
     float out = (l_sum > 0.0f) ? (acc / l_sum) : 0.0f;
     if (d_gate) {
         const float gg = d_gate[(size_t) qh * d + tid];
-        out *= 1.0f / (1.0f + expf(-gg));
+        out *= 1.0f / (1.0f + __expf(-gg));
     }
     d_out[(size_t) qh * d + tid] = out;
 }
@@ -2189,7 +2207,8 @@ __global__ void __launch_bounds__(256) k_fold_v4_indexed_mqa_tiles(
     float res_cold = 0.0f;
 
     for (int i = lo; i < hi; ++i) {
-        const int pos = d_positions ? d_positions[i] : i;
+        // Branchless clamped sparse index (llama.cpp #32741)
+        const int pos = d_positions ? max(d_positions[i], 0) : i;
         const bool is_hot = (pos < S || pos >= cold_end);
         float kv = 0.0f;
         float vv = 0.0f;
@@ -2753,8 +2772,11 @@ int FoldKvCache::materialize_sparse_prefill(const void * d_q, bool q_is_f16,
     const int M   = impl_->packed_chunks;
     const int cold_end         = s + M * cfg.C;
     const int tail_n           = std::max(0, pbase - cold_end);
-    const int k_pf             = impl_->pf_k;
-    const int n_sum            = (M > k_pf && impl_->d_v_page_mean) ? std::min(cfg.C, M - k_pf) : 0;
+    static const bool pf_k_fixed    = std::getenv("G9_FOLD_PF_K_FIXED") && std::atoi(std::getenv("G9_FOLD_PF_K_FIXED")) != 0;
+    static const bool pf_mean_sum   = std::getenv("G9_FOLD_PF_MEAN_SUM") && std::atoi(std::getenv("G9_FOLD_PF_MEAN_SUM")) != 0;
+    const int k_pf             = pf_k_fixed ? impl_->pf_k
+                                            : std::min(FOLD_MAX_PF_K, std::max(impl_->pf_k, (M + 2) / 3));
+    const int n_sum            = (pf_mean_sum && M > k_pf && impl_->d_v_page_mean) ? std::min(cfg.C, M - k_pf) : 0;
     const int summary_base     = s + k_pf * cfg.C;
     const int sparse_tail_base = summary_base + n_sum;
     const int n_sparse_prefix  = sparse_tail_base + tail_n;
@@ -3468,6 +3490,81 @@ int fold_kv_slim_compact(const float * d_x_in, float * d_x_out, int nt, int E, i
         s_logged_slim = true;
         fprintf(stderr, "fold_kv: active Tier-3 SlimInfer B=64 block pruning (nt=%d -> %d, blocks=%d -> %d, keep=%.2f)\n",
                 nt, nt_slim, n_blocks, k_keep, keep_ratio);
+    }
+
+    return nt_slim;
+}
+
+int fold_kv_slim_compact_multi(const float * d_score_x, float ** d_bufs, int n_bufs, int nt, int E, int pbase,
+                               float keep_ratio, hipStream_t stream, const float * d_pend) {
+    if (!d_score_x || !d_bufs || n_bufs <= 0 || nt < 4 * FOLD_SLIM_BLOCK || E <= 0) return nt;
+    const int n_blocks = (nt + FOLD_SLIM_BLOCK - 1) / FOLD_SLIM_BLOCK;
+    const int min_keep = (pbase == 0) ? 2 : 1;
+    int k_keep = (int) lroundf((float) n_blocks * keep_ratio);
+    k_keep = std::max(min_keep + 1, std::min(n_blocks, k_keep));
+    if (k_keep >= n_blocks) return nt;
+
+    const int last_blk = n_blocks - 1;
+    const int last_len = nt - last_blk * FOLD_SLIM_BLOCK;
+    const int nt_slim  = (k_keep - 1) * FOLD_SLIM_BLOCK + last_len;
+
+    FoldSlimScratch & sc = g_fold_slim_scratch[fold_current_dev()];
+    if (!sc.ensure(n_blocks, (size_t) nt_slim * E)) return nt;
+
+    hipLaunchKernelGGL(
+        k_fold_slim_block_energy, dim3(n_blocks), dim3(256), 0, stream,
+        d_score_x, d_pend, sc.d_scores, nt, E
+    );
+
+    std::vector<float> h_scores(n_blocks);
+    if (hipMemcpyAsync(h_scores.data(), sc.d_scores, (size_t) n_blocks * sizeof(float),
+                       hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+        return nt;
+    }
+
+    std::vector<int32_t> sel;
+    sel.reserve(k_keep);
+    std::vector<std::pair<float, int32_t>> cand;
+    cand.reserve(n_blocks);
+    for (int b = 0; b < n_blocks; ++b) {
+        if ((pbase == 0 && b == 0) || b == last_blk) {
+            sel.push_back(b);
+        } else {
+            cand.push_back({h_scores[b], b});
+        }
+    }
+    const int need = k_keep - (int) sel.size();
+    if (need > 0 && need < (int) cand.size()) {
+        std::nth_element(cand.begin(), cand.begin() + need, cand.end(),
+                         [](const auto & a, const auto & b) { return a.first > b.first; });
+    }
+    for (int i = 0; i < std::min(need, (int) cand.size()); ++i) {
+        sel.push_back(cand[i].second);
+    }
+    std::sort(sel.begin(), sel.end());
+
+    if (hipMemcpyAsync(sc.d_sel, sel.data(), (size_t) k_keep * sizeof(int32_t),
+                       hipMemcpyHostToDevice, stream) != hipSuccess) {
+        return nt;
+    }
+
+    for (int bi = 0; bi < n_bufs; ++bi) {
+        float * buf = d_bufs[bi];
+        if (!buf) continue;
+        hipLaunchKernelGGL(
+            k_fold_slim_gather_f32, dim3(k_keep), dim3(256), 0, stream,
+            buf, (buf == d_score_x) ? d_pend : nullptr, sc.d_tmp, sc.d_sel, k_keep, nt, E
+        );
+        (void) hipMemcpyAsync(buf, sc.d_tmp, (size_t) nt_slim * E * sizeof(float),
+                              hipMemcpyDeviceToDevice, stream);
+    }
+
+    static bool s_logged_slim_m = false;
+    if (!s_logged_slim_m) {
+        s_logged_slim_m = true;
+        fprintf(stderr, "fold_kv: active Tier-3 SlimInfer B=64 block pruning (nt=%d -> %d, blocks=%d -> %d, keep=%.2f, bufs=%d)\n",
+                nt, nt_slim, n_blocks, k_keep, keep_ratio, n_bufs);
     }
 
     return nt_slim;

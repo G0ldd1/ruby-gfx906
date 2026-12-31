@@ -1978,7 +1978,7 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host, bo
         launch_mix<0, false, false, true>(nt, c.n_embd, t_.as<float>(), nullptr, nullptr, c.eps, xres_[cur_].as<float>(),
             V(0, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_);
     if ((int) slim_past_.size() != c.n_layer) slim_past_.assign(c.n_layer, p0);
-    const bool do_slim = kv_fold_ && !ts_ && !multi_ && lm == 1 && !tap_on_ && fold_kv_slim_enabled() && nt >= 256;
+    const bool do_slim = kv_fold_ && !ts_ && !multi_ && lm != 2 && !tap_on_ && fold_kv_slim_enabled() && nt >= 256;
     const int slim_start = fold_kv_slim_start_layer(c.n_layer);
     int nt_cur = nt;
     for (int il = 0; il < c.n_layer; ++il) {
