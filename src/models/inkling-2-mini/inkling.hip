@@ -312,6 +312,43 @@ __global__ void __launch_bounds__(256) k_ctl_down_g(Ctl t, int n, float eps, flo
     for (int u = 0; u < 4; ++u) cg[((int64_t) tt * 4 + c) * R + j + 16 * u] = a0[u] * sx + a1[u] * sm;
 }
 
+// k_ctl_down_g in smaller blocks for short chunks (the same sums: a token's norm by its 16 lanes, each rank row's FMA
+// chain in column order): a block a (control, 16 tokens, 16 rank rows j + 16 blockIdx.z). A 32-token chunk is 8 blocks
+// of k_ctl_down_g and 32 here, each loading a quarter of the down rows. Checked bit for bit against k_ctl_down_g.
+__global__ void __launch_bounds__(256) k_ctl_down_gs(Ctl t, int n, float eps, float * __restrict__ cg, int T) {
+    constexpr int R = 64, NC = 32, RQ = 16, TK = 16;
+    __shared__ float xs[TK][NC + 1], ms[TK][NC + 1], w0[RQ][NC + 1], w1[RQ][NC + 1];
+    const int c = blockIdx.x, t0 = blockIdx.y * TK, u = blockIdx.z, tid = threadIdx.x, tk = tid >> 4, j = tid & 15;
+    const float * W = t.down[c];
+    float a0 = 0.0f, a1 = 0.0f, nx = 0.0f, nm = 0.0f;
+    for (int i0 = 0; i0 < n; i0 += NC) {
+        for (int e = tid; e < TK * NC; e += 16 * TK) {
+            const int r = e / NC, i = e % NC, tt = t0 + r;
+            const bool ok = tt < T && i0 + i < n;
+            xs[r][i] = ok ? t.x[c][(int64_t) tt * n + i0 + i] : 0.0f;
+            ms[r][i] = ok ? t.m[c][(int64_t) tt * n + i0 + i] : 0.0f;
+        }
+        for (int e = tid; e < RQ * NC; e += 16 * TK) {
+            const int r = e / NC, i = e % NC;
+            const bool ok = i0 + i < n;
+            w0[r][i] = ok ? W[(int64_t) (r + 16 * u) * 2 * n + i0 + i] : 0.0f;
+            w1[r][i] = ok ? W[(int64_t) (r + 16 * u) * 2 * n + n + i0 + i] : 0.0f;
+        }
+        __syncthreads();
+        nx += xs[tk][j] * xs[tk][j] + xs[tk][j + 16] * xs[tk][j + 16];
+        nm += ms[tk][j] * ms[tk][j] + ms[tk][j + 16] * ms[tk][j + 16];
+#pragma unroll 8
+        for (int i = 0; i < NC; ++i) { a0 = fmaf(w0[j][i], xs[tk][i], a0); a1 = fmaf(w1[j][i], ms[tk][i], a1); }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) { nx += __shfl_xor(nx, o, 64); nm += __shfl_xor(nm, o, 64); }
+    const int tt = t0 + tk;
+    if (tt >= T) return;
+    const float sx = rsqrtf(nx / n + eps), sm = rsqrtf(nm / n + eps);
+    cg[((int64_t) tt * 4 + c) * R + j + 16 * u] = fmaf(a0, sx, a1 * sm);   // k_ctl_down_g's a0 * sx + a1 * sm as the compiler contracts it (checked bit for bit)
+}
+
 // prefill: k_ctl_down for up to 4 tokens a block (blockIdx.z = token group), the weight row read once for them
 __global__ void k_ctl_down4(Ctl t, int n, int R, float eps, float * __restrict__ cg, int T) {
     __shared__ float sh[4][4][4];
@@ -523,6 +560,45 @@ __global__ void __launch_bounds__(256) k_gemm_f32(const float * __restrict__ W, 
         if (tt >= T) continue;
 #pragma unroll
         for (int j = 0; j < 4; ++j) if (n0 + tc * 4 + j < N) y[(int64_t) tt * N + n0 + tc * 4 + j] = acc[i][j];
+    }
+}
+
+// k_gemm_f32 with a tile of 16 S tokens x 16 S rows, a thread S tokens x S rows (S 1 or 2; 4 is k_gemm_f32): the same
+// FMA chain in k order for each sum, so the same bits. A short chunk fills too few 64 x 64 tiles to use the card
+// (32 tokens x 384 rows: 6 blocks); smaller tiles give 4 or 16 times the blocks, each shorter.
+template <int S>
+__global__ void __launch_bounds__(256) k_gemm_f32s(const float * __restrict__ W, const float * __restrict__ x, float * __restrict__ y,
+                                                   int K, int N, int T) {
+    constexpr int D = 16 * S, P = D + 1;
+    __shared__ float xs[32 * P], ws[32 * P];   // [k][token / row]
+    const int n0 = blockIdx.x * D, t0 = blockIdx.y * D, tid = threadIdx.x, tr = tid >> 4, tc = tid & 15;
+    float acc[S][S];
+#pragma unroll
+    for (int i = 0; i < S; ++i)
+#pragma unroll
+        for (int j = 0; j < S; ++j) acc[i][j] = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        for (int i = tid; i < D * 32; i += 256) {
+            const int r = i >> 5, k = i & 31, kk = k0 + k;
+            xs[k * P + r] = t0 + r < T && kk < K ? x[(int64_t) (t0 + r) * K + kk] : 0.0f;
+            ws[k * P + r] = n0 + r < N && kk < K ? W[(int64_t) (n0 + r) * K + kk] : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll 8
+        for (int k = 0; k < 32; ++k) {
+#pragma unroll
+            for (int i = 0; i < S; ++i)
+#pragma unroll
+                for (int j = 0; j < S; ++j) acc[i][j] = fmaf(xs[k * P + tr * S + i], ws[k * P + tc * S + j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < S; ++i) {
+        const int tt = t0 + tr * S + i;
+        if (tt >= T) continue;
+#pragma unroll
+        for (int j = 0; j < S; ++j) if (n0 + tc * S + j < N) y[(int64_t) tt * N + n0 + tc * S + j] = acc[i][j];
     }
 }
 
@@ -1845,7 +1921,19 @@ void Inkling::mvd(const float * W, int K, int N, const float * x, float * out) {
         else k_mv_f32<<<dim3((N + 3) / 4, nt_), 256, 0, st_>>>(W, x, out, K, N);
         return;
     }
-    if (gm && nt_ >= 32 && K >= 256 && N >= 256) {   // narrow N: too few blocks (router 128, sink 24 slower than blk8)
+    static const int gmin = getenv("G9_INK_F32G_MIN") ? atoi(getenv("G9_INK_F32G_MIN")) : 32;
+    // short chunks: smaller tiles (the same sums). G9_INK_F32G_S1 / _S2: the longest chunk on 16 x 16 / 32 x 32 tiles
+    static const int gs1 = getenv("G9_INK_F32G_S1") ? atoi(getenv("G9_INK_F32G_S1")) : 384;   // MI50, 384 rows: 32 tokens 31.4 -> 11.9 ms, 256 39.1 -> 16.6
+    static const int gs2 = getenv("G9_INK_F32G_S2") ? atoi(getenv("G9_INK_F32G_S2")) : 1 << 30;   // 512 tokens 41.8 -> 25.8 ms, 1024 44.7 -> 37.4 (the stage, 48 visits)
+    if (gm && nt_ >= gmin && K >= 256 && N >= 256 && nt_ <= gs1) {
+        k_gemm_f32s<1><<<dim3((N + 15) / 16, (nt_ + 15) / 16), 256, 0, st_>>>(W, x, out, K, N, nt_);
+        return;
+    }
+    if (gm && nt_ >= gmin && K >= 256 && N >= 256 && nt_ <= gs2) {
+        k_gemm_f32s<2><<<dim3((N + 31) / 32, (nt_ + 31) / 32), 256, 0, st_>>>(W, x, out, K, N, nt_);
+        return;
+    }
+    if (gm && nt_ >= gmin && K >= 256 && N >= 256) {   // narrow N: too few blocks (router 128, sink 24 slower than blk8)
         k_gemm_f32<<<dim3((N + 63) / 64, (nt_ + 63) / 64), 256, 0, st_>>>(W, x, out, K, N, nt_);
         return;
     }
@@ -1872,7 +1960,10 @@ void Inkling::control(int nc, const float * const * x, const float * const * msg
     if (nt_ > 1 && v4 && !bat_) {   // (decode_batch: the decode kernels below, a column each)
         // G9_INK_CTLG (default 1): R == 64 through k_ctl_down_g (changes the sums: KLD-gated); 0: k_ctl_down4
         static const bool cgm = !getenv("G9_INK_CTLG") || atoi(getenv("G9_INK_CTLG")) != 0;
-        if (cgm && R == 64) k_ctl_down_g<<<dim3(nc, (nt_ + 15) / 16), 256, 0, st_>>>(t, E, 1e-6f, cg_.as<float>(), nt_);
+        // G9_INK_CTLG_S (default 1): k_ctl_down_gs, the same sums in blocks of 16 rank rows; 0: k_ctl_down_g
+        static const bool cgs = !getenv("G9_INK_CTLG_S") || atoi(getenv("G9_INK_CTLG_S")) != 0;   // MI50, both control stages, 48 visits: 32 tokens 34.6 -> 17.6 ms, 1024 134.9 -> 122.8
+        if (cgm && cgs && R == 64) k_ctl_down_gs<<<dim3(nc, (nt_ + 15) / 16, 4), 256, 0, st_>>>(t, E, 1e-6f, cg_.as<float>(), nt_);
+        else if (cgm && R == 64) k_ctl_down_g<<<dim3(nc, (nt_ + 15) / 16), 256, 0, st_>>>(t, E, 1e-6f, cg_.as<float>(), nt_);
         else k_ctl_down4<<<dim3(R, nc, (nt_ + 3) / 4), 256, 0, st_>>>(t, E, R, 1e-6f, cg_.as<float>(), nt_);
         k_ctl_out8<<<dim3(nb(E), nc, (nt_ + 7) / 8), 256, 0, st_>>>(t, E, R, cg_.as<float>(), nt_);
         return;
@@ -1892,19 +1983,23 @@ bool Inkling::mmq_dense(const DevMat & W, const void * xq, float * out) {
     if (!on || bat_ || nt_ < 8 || t8 > T_) return false;   // decode_batch: the matvec kernels (solo-identical)
     const int nc = mv_mmq_cols(W);
     if (!nc) return false;
+    // a short chunk: items of 8 rows, so twice the waves, each half as long (G9_INK_DMMQ_R8: the longest such chunk)
+    static const int r8 = getenv("G9_INK_DMMQ_R8") ? atoi(getenv("G9_INK_DMMQ_R8")) : 384;
     if (nc != dit_nc_) {   // items (matrix 0 | rows << 16, first row) for each chunk size t, rows padded to 8
         dit_sl_ = (T_ + 7) / 8;
         dit_h_.assign((size_t) T_ * dit_sl_ * 2, 0);
         for (int tt = 1; tt <= T_; ++tt) {
             const int p8 = (tt + 7) & ~7;
             int * it = dit_h_.data() + (size_t) (tt - 1) * dit_sl_ * 2;
-            for (int r0 = 0, i = 0; r0 < p8; r0 += nc, ++i) { it[2 * i] = std::min(nc, p8 - r0) << 16; it[2 * i + 1] = r0; }
+            const int w = tt <= r8 ? 8 : nc;
+            for (int r0 = 0, i = 0; r0 < p8; r0 += w, ++i) { it[2 * i] = std::min(w, p8 - r0) << 16; it[2 * i + 1] = r0; }
         }
         dit_.alloc(dit_h_.size() * 4);
         G9_CK(hipMemcpyAsync(dit_.p, dit_h_.data(), dit_h_.size() * 4, hipMemcpyHostToDevice, st_));
         dit_nc_ = nc;
     }
-    return mv_mmq_items(W, dit_.as<int>() + (size_t) (nt_ - 1) * dit_sl_ * 2, (t8 + nc - 1) / nc, xq, W.L.K / QK8, out, W.L.N, st_);
+    const int w = nt_ <= r8 ? 8 : nc;
+    return mv_mmq_items(W, dit_.as<int>() + (size_t) (nt_ - 1) * dit_sl_ * 2, (t8 + w - 1) / w, xq, W.L.K / QK8, out, W.L.N, st_);
 }
 
 void Inkling::mvq(const DevMat & W, const float * x, const void * xq, float * out) {
