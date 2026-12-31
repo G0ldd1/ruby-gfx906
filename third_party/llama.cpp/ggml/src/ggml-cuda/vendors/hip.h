@@ -334,18 +334,13 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
 #endif // __has_builtin(__builtin_amdgcn_is_invocable)
 }
 
-// DPP control codes (ported from llama.cpp #32215 / #32867).
+// DPP control codes (ported from llama.cpp #32215).
 #define GGML_HIP_DPP_QUAD_PERM_1032  0x0b1 // quad_perm:[1,0,3,2]
 #define GGML_HIP_DPP_QUAD_PERM_2301  0x04e // quad_perm:[2,3,0,1]
-#define GGML_HIP_DPP_QUAD_PERM_ID    0x0e4 // quad_perm:[0,1,2,3]
 #define GGML_HIP_DPP_ROW_HALF_MIRROR 0x141 // row_half_mirror
 #define GGML_HIP_DPP_ROW_ROR_8       0x128 // row_ror:8
 #define GGML_HIP_DPP_ROW_BCAST_15    0x142 // row_bcast:15, GCN/CDNA only
 #define GGML_HIP_DPP_ROW_BCAST_31    0x143 // row_bcast:31, GCN/CDNA only
-#define GGML_HIP_DPP_ROW_SHR_1       0x111 // row_shr:1
-#define GGML_HIP_DPP_ROW_SHR_2       0x112 // row_shr:2
-#define GGML_HIP_DPP_ROW_SHR_4       0x114 // row_shr:4
-#define GGML_HIP_DPP_ROW_SHR_8       0x118 // row_shr:8
 #define GGML_HIP_DPP_WAVE_ROR_1      0x13c // wave_ror:1
 
 // DS swizzle mask codes.
