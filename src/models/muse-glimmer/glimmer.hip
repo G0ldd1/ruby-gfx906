@@ -1820,9 +1820,11 @@ const float * Glimmer::pass_head(int nt, int lm, float * host) {
         k_gl_softcap<<<(unsigned) ((V + 255) / 256), 256, 0, st_>>>(lg, V, c_.logit_scale, c_.softcap);
         return lg;
     }
+    // G9_GL_W4_DISP has launches of up to 32 columns: 25 .. 32 rows that stay on the card go to gl_w4_mv whole (it cuts them)
+    const int step = !host && use_w4(*lm_, nt) && gl_w4_disp() ? nb_ : NMAX;
     int m = 0;
-    for (int r0 = 0; r0 < nt; r0 += NMAX) {
-        m = std::min(NMAX, nt - r0);
+    for (int r0 = 0; r0 < nt; r0 += step) {
+        m = std::min(step, nt - r0);
         if (!host) lg = logits_.as<float>() + (size_t) r0 * V;   // every row stays (forward_multi: up to nb_ rows)
         mv(*lm_, nullptr, q8 + (size_t) r0 * ys, lg, m);
         k_gl_softcap<<<(unsigned) ((m * V + 255) / 256), 256, 0, st_>>>(lg, m * V, c_.logit_scale, c_.softcap);

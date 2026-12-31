@@ -37,11 +37,16 @@ namespace g9 {
 
 constexpr int GLW4_JOBS = 4;    // matrices a launch (one K, the same activations)
 constexpr int GLW4_NT = 16;     // columns a launch at most (more: several launches, each reads the weights once)
+// G9_GL_W4_DISP=1 (off; dot4 only): gl_w4.hip's k_gl_w4o and its dispatch. Launches of up to G9_GL_W4_WIDE (32) columns; a launch
+// of at most G9_GL_W4_P2 (96) row groups as two blocks of 4 waves a row group (another order of a row's sum, for every width);
+// G9_GL_W4_PF (9 digits): a superblock of weights ahead at 1, 2, 4, .. 16 columns; G9_GL_W4_REC2=0: one activation record a load.
 
 // Q4_K, one matrix, whole 256-weight superblocks, in ROW (ggml rows) or v4 with one block a superblock (g 1, W 36)
 bool gl_w4_ok(const DevMat & W);
 // true when k_gl_w4 takes v_dot4_i32_i8 and the 10-dword activation records (G9_GL_W4_DOT4, default 1), read once
 bool gl_w4_use_dot4();
+// G9_GL_W4_DISP=1 with the dot4 records, read once
+bool gl_w4_disp();
 // scratch for the packed activations of nt columns at row length K (gl_w4_mv grows a smaller one, which syncs the device)
 size_t gl_w4_rec_bytes(int64_t K, int nt);
 // out[j][t * os[j] + row] = W[j] row . column t, for nw (1 .. GLW4_JOBS) matrices of one K on the same q8_1 columns xq
