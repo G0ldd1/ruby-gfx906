@@ -328,17 +328,18 @@ __global__ void G4_BLOCK(64, 2) k_g4_attn(float * __restrict__ part, const float
             for (int r = 0; r < R; ++r) a[g][r] *= u;
         }
         __syncthreads();
-        for (int j = 0; j < 64; j += 4) {   // four keys' loads in flight; a lane holds values 2 lane, 2 lane + 1 of every 128
+        constexpr int FL = G > 2 ? 2 : 4;   // keys' loads in flight: with 8 q heads four no longer fit in the registers
+        for (int j = 0; j < 64; j += FL) {   // a lane holds values 2 lane, 2 lane + 1 of every 128
             if (j >= cnt) break;
-            uint32_t b[4][R / 2];
+            uint32_t b[FL][R / 2];
 #pragma unroll
-            for (int c = 0; c < 4; ++c) {
+            for (int c = 0; c < FL; ++c) {
                 const uint32_t * v = (const uint32_t *) (V + (size_t) ((lo + t + min(j + c, cnt - 1)) % ring) * w + kh * HD) + lane;
 #pragma unroll
                 for (int r = 0; r < R / 2; ++r) b[c][r] = v[64 * r];
             }
 #pragma unroll
-            for (int c = 0; c < 4; ++c)
+            for (int c = 0; c < FL; ++c)
 #pragma unroll
                 for (int g = 0; g < G; ++g) {
                     const float e = weight[j + c][g];   // 0 past the last key
