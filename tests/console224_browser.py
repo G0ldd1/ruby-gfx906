@@ -74,12 +74,15 @@ def run():
                     p.click('#play .primary')
                     expect(p.locator('#reply')).to_have_text('Simulated reply')
                     p.fill('textarea','follow up')
+                    p.select_option('[name=thinking]','none')
                     with p.expect_request("**/ruby/v1/play") as turn:
                         p.press('textarea','Control+Enter')
                     assert turn.value.post_data_json["messages"] == [
                         {"role":"user","content":"<img src=x>"},
                         {"role":"assistant","content":"Simulated reply"},
                         {"role":"user","content":"follow up"}]
+                    assert turn.value.post_data_json["reasoning_effort"] == "none"
+                    expect(p.locator('#play .primary')).to_have_accessible_name('Send')
                     expect(p.locator('#reply')).to_have_text('Simulated reply (turn 2)')
                     assert not p.locator('#conversation img').count()
                     p.select_option('#chatModel','qwen4-35b')

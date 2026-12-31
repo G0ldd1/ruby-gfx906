@@ -246,6 +246,8 @@ class TestConsole(unittest.TestCase):
     def test_play(self):
         self.assertEqual(self.request("play", body={"model":"qwen4-35b","stream":True})[0], 200)
         self.assertEqual(self.request("play", body={"model":"qwen4-35b","url":"file:///somewhere"})[0], 400)
+        self.assertEqual(self.request("play", body={"model":"qwen4-35b","stream":True,"reasoning_effort":"none"})[0], 200)
+        self.assertEqual(self.request("play", body={"model":"qwen4-35b","stream":True,"reasoning_effort":["high"]})[0], 400)
 
     def test_redaction(self):
         m = {"state":"ready", "name":"secret", "inflight":"secret", "cards":["secret"], "error":"secret"}

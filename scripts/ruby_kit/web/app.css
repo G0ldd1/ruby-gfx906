@@ -49,7 +49,7 @@ aside{position:sticky;top:0;height:100dvh;display:flex;flex-direction:column;bac
 nav{display:grid;gap:2px}
 nav a{display:flex;align-items:center;gap:12px;padding:9px 11px;border-radius:7px;color:var(--soft);font-size:14.5px;font-weight:540;text-decoration:none;white-space:nowrap}
 nav a:hover{color:var(--ink)}nav a[aria-current]{background:var(--ruby-tint);color:var(--ruby);font-weight:620}
-.icon{flex:none}#more{display:none}
+.icon{flex:none}#more{display:none}.send{padding:8px 16px}.send .icon{width:20px;height:20px}.send .icon path{stroke-width:2.4}
 .account{margin-top:auto;padding:16px 11px 0;font-size:13px;color:var(--soft)}#version{overflow-wrap:anywhere}
 .account button{margin-top:6px;padding:0;border:0;background:none;color:var(--ink);font-size:13px;text-decoration:underline;text-underline-offset:3px}
 main{width:100%;max-width:1480px;margin:0 auto;padding:28px clamp(18px,3vw,48px) 56px}
