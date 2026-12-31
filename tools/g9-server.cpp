@@ -2521,7 +2521,16 @@ public:
         mc_ = load_config(f_);
         InkOptions o; o.n_ctx = n_ctx; o.kv_q8 = kv_q8;
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
+        // G9_INK_SPEC: drafts copied from the context, a step at most (0: off); FlintSpec picks how many a step
+        is_.dmax = std::max(0, std::min({7, FlintSpec::envi("G9_INK_SPEC", INK_SPEC_DEFAULT), o.n_ubatch - 1}));
+        is_.mn = std::max(2, FlintSpec::envi("G9_INK_SPEC_MIN", 4));
+        is_.fixed = FlintSpec::envi("G9_INK_SPEC_FIXED", 0) != 0;
+        static const double ms0[8] = {10.6, 15.0, 17.5, 20.0, 22.5, 25.0, 27.5, 30.0};   // MI50 UD-Q4, first measures
+        std::copy(ms0, ms0 + 8, is_.ms);
+        if (is_.dmax > 0) o.n_verify = is_.dmax + 1;
         m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
+        if (is_.dmax > 0 && !m_->chain_ok()) is_.dmax = 0;   // verify_seq needs the device embedding
+        if (is_.dmax > 0) fprintf(stderr, "g9-server: Inkling: drafts copied from the context, up to %d a step (G9_INK_SPEC=0: off)\n", is_.dmax);
         ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), 4, ckpt_host_bytes());
         warmup();
     }
@@ -2543,6 +2552,7 @@ public:
         m.logits_to_host(lg.data());
         m.decode(w[0]);
         m.logits_to_host(lg.data());
+        if (is_.dmax > 0) { m.verify_seq(&w[1], is_.dmax + 1); m.verify_keep(1); }   // a verify's kernels
         G9_CK(hipStreamSynchronize(m.stream()));
         m.reset();
         fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
@@ -2664,11 +2674,75 @@ public:
             // argmax, and decode i + 2 is queued before the host reads token i (its text, stops and streaming overlap
             // the GPU). A decode can run one token past the end: the state then holds that token too (cur_ says so).
             static const bool chain_env = !getenv("G9_INK_CHAIN") || atoi(getenv("G9_INK_CHAIN")) != 0;
-            const bool chain = chain_env && m.chain_ok() && smp.topk_needed() == 1 && !r.grammar && r.logprobs < 0 && r.ink_call < 0;
+            // drafts copied from the context (is_.dmax > 0, the device top-K is enough): the pending token and the drafts
+            // in one verify_seq; each row's pick is taken as one token a step would, while it is the next draft.
+            const bool spec = is_.dmax > 0 && tkK > 0;
+            if (spec) {
+                auto emit = [&](int32_t y) {   // false: the reply ends
+                    smp.accept(y);
+                    is_.tok(y);
+                    if (tx->is_eog(y) || r.fim.stops(y)) { out.finish = "stop"; return false; }
+                    const size_t before_piece = out.text.size();
+                    out.text += tx->piece(y, !r.plain_completion);
+                    ++out.n_gen;
+                    static const std::string TXB = "<|content_text|>";
+                    const size_t tb = out.text.rfind("<|content_");
+                    const bool in_text = tb != std::string::npos && out.text.compare(tb, TXB.size(), TXB) == 0;
+                    if (trim_new_stop(out.text, before_piece, r.stop, out.stop_word, r.plain_completion ? 0 : in_text ? tb + TXB.size() : std::string::npos)) {
+                        out.finish = "stop"; return false;
+                    }
+                    if (out.n_gen >= max_new) return false;
+                    const size_t safe = r.whole ? 0 : utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
+                    if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; return false; }
+                    return true;
+                };
+                std::vector<int32_t> ri(8 * 64); std::vector<float> rv(8 * 64);
+                long drafts = 0, kept = 0;
+                int32_t y = max_new > 0 ? smp.sample_topk(tki, tkv, tkK) : 0;
+                is_.begin();
+                for (bool more = max_new > 0; more;) {
+                    if (!emit(y)) break;
+                    int32_t dr[8], rows[8];
+                    cur_.push_back(y);   // the text so far for the lookup (the pending token's cache row comes below)
+                    const int nd = is_.choose(dr, std::min({is_.find(cur_.data(), (int) cur_.size(), dr), max_new - out.n_gen, is_.dmax}));
+                    cur_.pop_back();
+                    const auto ta = clk::now();
+                    if (nd <= 0) {
+                        m.decode(y);
+                        cur_.push_back(y);
+                        fetch();
+                        y = smp.sample_topk(tki, tkv, tkK);
+                        is_.time(0, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+                        continue;
+                    }
+                    rows[0] = y;
+                    std::copy(dr, dr + nd, rows + 1);
+                    m.verify_seq(rows, nd + 1);
+                    m.topk_rows(nd + 1, tkK, ri.data(), rv.data());
+                    int j = 0;
+                    for (;;) {
+                        const int32_t u = smp.sample_topk(&ri[(size_t) j * tkK], &rv[(size_t) j * tkK], tkK);
+                        if (j < nd && u == dr[j]) {   // the draft is the sampler's own pick
+                            ++j;
+                            if (!emit(u)) { more = false; break; }
+                            continue;
+                        }
+                        y = u;
+                        break;
+                    }
+                    m.verify_keep(j + 1);   // the cache keeps the pending token and the drafts taken
+                    cur_.insert(cur_.end(), rows, rows + j + 1);
+                    drafts += nd; kept += j;
+                    is_.seen(nd, j);
+                    if (more) is_.time(nd, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+                }
+                if (drafts > 0) fprintf(stderr, "g9-server: Inkling drafts %ld, kept %ld (%.0f %%)\n", drafts, kept, 100.0 * kept / drafts);
+            }
+            const bool chain = !spec && chain_env && m.chain_ok() && smp.topk_needed() == 1 && !r.grammar && r.logprobs < 0 && r.ink_call < 0;
             int read = 0, launched = 0;
             std::vector<int32_t> got;   // the tokens read so far (chain)
             if (chain) { m.argmax_async(0); if (launched < max_new) { m.decode_next(); m.argmax_async(1); ++launched; } }
-            while (out.n_gen < max_new) {
+            while (!spec && out.n_gen < max_new) {
                 int32_t y;
                 if (chain) {
                     y = m.argmax_wait(read & 1);
@@ -2730,6 +2804,8 @@ private:
     GGUFFile f_;
     ModelConfig mc_;
     std::unique_ptr<Inkling> m_;
+    FlintSpec is_;
+    static constexpr int INK_SPEC_DEFAULT = 7;
     std::unique_ptr<CheckpointStore> ck_;
     std::vector<int32_t> cur_;   // the tokens the state holds
     g9cache::Scope scope_;       // the session the state belongs to (X-Ruby-Session), or none
