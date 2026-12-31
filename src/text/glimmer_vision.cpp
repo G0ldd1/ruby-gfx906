@@ -363,7 +363,10 @@ void gelu_erf(float * x, size_t n, int nth) {
     (void) nth;   // OpenMP thread count; unused without -fopenmp
     const float r = 0.70710678118654752440f;
 #pragma omp parallel for num_threads(nth)
-    for (size_t i = 0; i < n; ++i) x[i] = 0.5f * x[i] * (1.0f + std::erf(x[i] * r));
+    for (size_t i = 0; i < n; ++i) {
+        const float xi = x[i];
+        x[i] = (xi < -5.5f) ? (0.5f * xi * std::erfc(-xi * r)) : (0.5f * xi * (1.0f + std::erf(xi * r)));
+    }
 }
 
 // 2D RoPE as mtmd's build_rope_2d (ggml_rope_ext mode 0, i.e. adjacent pairs): dims [0, hd/2) rotate by the

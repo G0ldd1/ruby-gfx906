@@ -502,35 +502,65 @@ struct ggml_cuda_unroll<1> {
     }
 };
 
-template<int width = WARP_SIZE>
+// If only_lane0_is_used is set to true, then the performance can be better but only lane 0 is guaranteed to have the correct result.
+// Ported from llama.cpp #32215 (HIP DPP sum reduction for GCN/CDNA Wave64).
+template<typename T, int width, bool only_lane0_is_used = false>
+static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
+#if defined(GGML_USE_HIP)
+    if constexpr (width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
+        static_assert(width >= 2 && width <= 64 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 64");
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
+        if constexpr (width >= 4) {
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x);
+        }
+        if constexpr (width >= 8) {
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(x);
+        }
+        if constexpr (width >= 16) {
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x);
+        }
+        if constexpr (width == 64) {
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15>(x);
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31>(x);
+            if constexpr (only_lane0_is_used) {
+                return ggml_hip_dpp_update<GGML_HIP_DPP_WAVE_ROR_1>(x);
+            } else {
+                return ggml_cuda_shfl(x, 63, 64);
+            }
+        }
+        if constexpr (width == 32) {
+            return x + ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
+        }
+        return x;
+    } else
+#endif // defined(GGML_USE_HIP)
+    {
+#pragma unroll
+        for (int offset = width/2; offset > 0; offset >>= 1) {
+            x += ggml_cuda_shfl_xor(x, offset, width);
+        }
+        return x;
+    }
+}
+
+template<int width = WARP_SIZE, bool only_lane0_is_used = false>
 static __device__ __forceinline__ int warp_reduce_sum(int x) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     return __reduce_add_sync(GGML_CUDA_FULL_THREAD_MASK, x);
 #else
-#pragma unroll
-    for (int offset = width/2; offset > 0; offset >>= 1) {
-        x += ggml_cuda_shfl_xor(x, offset, width);
-    }
-    return x;
+    return warp_reduce_sum_impl<int, width, only_lane0_is_used>(x);
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
 }
 
-template<int width = WARP_SIZE>
+template<int width = WARP_SIZE, bool only_lane0_is_used = false>
 static __device__ __forceinline__ float warp_reduce_sum(float x) {
-#pragma unroll
-    for (int offset = width/2; offset > 0; offset >>= 1) {
-        x += ggml_cuda_shfl_xor(x, offset, width);
-    }
-    return x;
+    return warp_reduce_sum_impl<float, width, only_lane0_is_used>(x);
 }
 
-template<int width = WARP_SIZE>
+template<int width = WARP_SIZE, bool only_lane0_is_used = false>
 static __device__ __forceinline__ float2 warp_reduce_sum(float2 a) {
-#pragma unroll
-    for (int offset = width/2; offset > 0; offset >>= 1) {
-        a.x += ggml_cuda_shfl_xor(a.x, offset, width);
-        a.y += ggml_cuda_shfl_xor(a.y, offset, width);
-    }
+    a.x = warp_reduce_sum_impl<float, width, only_lane0_is_used>(a.x);
+    a.y = warp_reduce_sum_impl<float, width, only_lane0_is_used>(a.y);
     return a;
 }
 
@@ -586,6 +616,31 @@ static __device__ __forceinline__ float warp_reduce_max(float x) {
 
 template<typename T, int width = WARP_SIZE>
 static __device__ __forceinline__ T warp_prefix_inclusive_sum(T x) {
+    static_assert(width <= ggml_cuda_get_physical_warp_size(), "width must not exceed the physical warp size");
+#if defined(GGML_USE_HIP)
+    if constexpr (std::is_same_v<T, float> && (width == 32 || width == 64)) {
+        // Ported from llama.cpp #32867 (HIP DPP warp_prefix_inclusive_sum).
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_1, 0xf, false>(x);
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_2, 0xf, false>(x);
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_4, 0xf, false>(x);
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_8, 0xf, false>(x);
+
+#if defined(GCN) || defined(CDNA)
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15, 0xa, false>(x);
+        if constexpr (width == 64) {
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31, 0xc, false>(x);
+        }
+#else
+        const float sum_16 = __uint_as_float(__builtin_amdgcn_permlanex16(0u, __float_as_uint(x), 0xffffffffu, 0xffffffffu, false, false));
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_ID, 0xa, false>(sum_16);
+        if constexpr (width == 64) {
+            const float sum_32 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x), 31));
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_ID, 0xc, false>(sum_32);
+        }
+#endif // defined(GCN) || defined(CDNA)
+        return x;
+    }
+#endif // defined(GGML_USE_HIP)
     const int lane_id = threadIdx.x % width;
 #pragma unroll
     for (int offset = 1; offset < width; offset <<= 1) {
@@ -907,6 +962,21 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
     const __nv_fp8_e4m3 xf = *reinterpret_cast<const __nv_fp8_e4m3 *>(&bits);
     return static_cast<float>(xf) / 2;
+#elif defined(GGML_USE_HIP) && (defined(GCN) || defined(CDNA))
+    // Ported from llama.cpp #33149: prefer v_ldexp_f32 over 32-bit literals in VGPRs to preserve occupancy on GCN/CDNA.
+    if (x == 0u || x == 0x7Fu) {
+        return 0.0f;
+    }
+    const uint32_t exp = (x >> 3) & 0xFu;
+    const float man = (float) ((x & 7u) | (exp ? 8u : 0u));
+    return ldexpf(man, max((int) exp - 11, -10));
+#elif defined(GGML_USE_HIP)
+    const uint32_t mag = x & 0x7Fu;
+    const uint32_t normal_bits = (mag << 20) + (119u << 23);
+    float normal;
+    memcpy(&normal, &normal_bits, sizeof(float));
+    const float res = (mag < 8u) ? (float) mag * (1.0f / 1024.0f) : normal;
+    return (x == 0x7Fu) ? 0.0f : res;
 #else
     if (x == 0 || (x == 0x7F && x != 0xFF)) { // Convert NaN to 0.0f
         return 0.0f;
@@ -929,6 +999,17 @@ static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8
     __nv_fp8_e4m3 xf;
     xf.__x = x;
     return static_cast<float>(xf);
+#elif defined(__HIP_DEVICE_COMPILE__)
+    // Ported from llama.cpp #33149: use v_ldexp_f32 and inline constant -1 (0xFFFFFFFFu quiet NaN).
+    const uint32_t exp = (x >> 3) & 0xFu;
+    const float man = (float) ((x & 7u) | (exp ? 8u : 0u));
+    float out = ldexpf(man, max((int) exp - 10, -9));
+    uint32_t out_bits;
+    memcpy(&out_bits, &out, sizeof(float));
+    out_bits |= uint32_t(x & 0x80u) << 24;
+    out_bits = ((x & 0x7Fu) == 0x7Fu) ? 0xFFFFFFFFu : out_bits;
+    memcpy(&out, &out_bits, sizeof(float));
+    return out;
 #else
     const uint8_t magnitude = x & 0x7F;
     if (magnitude == 0x7F) {

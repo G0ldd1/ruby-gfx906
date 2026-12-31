@@ -101,6 +101,7 @@ private:
     DevBuf qx_;                    // int8 path: activations (int8, scales, 16-sums)     // attention: q fp16, scores fp32, probabilities fp16, output fp32
     DevBuf lra_, lrb_, lry_;       // low_rank: A and B in fp32, A x
     DevBuf qh_;                    // xjoin: this card's half of qx_
+    DevBuf rb_ws_;                 // fixed rocBLAS workspace on ROCm 7.0+ (llama.cpp #31838)
     bool skinny_force_ = false;
     unsigned long long skinny_dispatches_ = 0;
     bool skinny_ = false;          // gfx906 fused float GEMV/GEMM, G9_GEMM_SKINNY=1

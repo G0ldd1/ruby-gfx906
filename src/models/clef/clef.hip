@@ -71,7 +71,7 @@ static __global__ void plus(float * x,const float * y,int total,int stride,bool 
     int i=blockIdx.x*256+threadIdx.x;
     if(i>=total) return;
     float v=x[i]+y[i%stride];
-    x[i]=gelu ? v*0.5f*(1+erff(v*0.7071067811865475f)) : v;
+    x[i]=gelu ? (v < -5.5f ? 0.5f*v*erfcf(-v*0.7071067811865475f) : v*0.5f*(1.0f+erff(v*0.7071067811865475f))) : v;
 }
 static __global__ void means(const float * x,const Span * spans,float * y) {
     int r=blockIdx.x;

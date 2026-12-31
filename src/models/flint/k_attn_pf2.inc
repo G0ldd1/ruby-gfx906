@@ -70,13 +70,21 @@ __global__ void __launch_bounds__(PF2_THREADS, 2) k_attn_pf2(
     const int kw = group * 32 + (lane ^ ((group >> 1) & 7));
     const int pwxor = (group & 1) << 2;
     const int pw = group * 32 + (lane ^ pwxor);
-    int2 rows = pf2_rows(start, last, group, ring);
+    // Rotate K/V tile read order across query blocks for better L2 cache hit rates
+    // (ported from llama.cpp #32407): online softmax is associative across tiles.
+    const int n_tiles = (last - start) / KT + 1;
+    const int tile_0  = (n_tiles > 4) ? ((int) blockIdx.y % n_tiles) : 0;
+    int tile_i = tile_0;
+    int kb = start + tile_i * KT;
+    int2 rows = pf2_rows(kb, last, group, ring);
     pf2_h8 k0 = keys[(int64_t) rows.x * 16 + lane];
     pf2_h8 k1 = keys[(int64_t) rows.y * 16 + lane];
 
 #pragma unroll 1
-    for (int kb = start; ; kb += KT) {
-        const bool more = last - kb >= KT;
+    for (int step = 0; step < n_tiles; ++step) {
+        const bool more = (step + 1 < n_tiles);
+        const int next_tile = (tile_i + 1 < n_tiles) ? (tile_i + 1) : 0;
+        const int next_kb   = start + next_tile * KT;
         __syncthreads();  // previous P and V reads finished
         kp[kw] = k0;
         kp[kw + 16] = k1;
@@ -160,7 +168,7 @@ __global__ void __launch_bounds__(PF2_THREADS, 2) k_attn_pf2(
 
         // Start the next K loads before the independent PV work.
         if (more) {
-            rows = pf2_rows(kb + KT, last, group, ring);
+            rows = pf2_rows(next_kb, last, group, ring);
             k0 = keys[(int64_t) rows.x * 16 + lane];
             k1 = keys[(int64_t) rows.y * 16 + lane];
         }
@@ -182,7 +190,8 @@ __global__ void __launch_bounds__(PF2_THREADS, 2) k_attn_pf2(
                 }
             }
         }
-        if (!more) break;
+        tile_i = next_tile;
+        kb     = next_kb;
     }
 
     // XORs stay inside a complete group of 16. The sink has no numerator.
