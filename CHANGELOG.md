@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Upstream llama.cpp sync
+
+- Fused and vectorized `q8_0 -> f16` K+V cache dequantization using packed `__hmul2` (`k_attn_q8_kv_to_f16`, upstream `llama.cpp#33427`).
+- Added GCN/CDNA Wave64 DPP `warp_reduce_sum` helpers in `ggml-cuda` and wired them into associative integer reductions (`k_quantize_q8_1`, `mv_store_q8_1`, `k_lora_glu`) as well as prefill softmax and skinny GEMM reductions (`k_attn_softmax`, `k_skinny_r4`, upstream `llama.cpp#32215`).
+- Replaced LUT-based `UE4M3` and `F8_E4M3` to `fp32` decode on HIP/GCN with `v_ldexp_f32` software decode for NVFP4/FP8 paths (upstream `llama.cpp#33149`).
+- Configured a fixed 32 MiB rocBLAS workspace on ROCm 7.0+ via `rocblas_set_workspace` (upstream `llama.cpp#31838`).
+- Fixed catastrophic cancellation in exact GELU below `x = -5.5` using `erfcf` in `ggml-cpu/vec.h`, `clef.hip`, and `glimmer_vision.cpp` (upstream `llama.cpp#35117`).
+
 ## 2.2.4
 
 [Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.4) · [All the docs](docs/README.md)
