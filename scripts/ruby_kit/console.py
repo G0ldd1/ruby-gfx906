@@ -16,7 +16,7 @@ ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascri
           "/install.js": ("install.js", "text/javascript"), "/profiles.js": ("profiles.js", "text/javascript"),
           "/playground.js": ("playground.js", "text/javascript"), "/lang.js": ("lang.js", "text/javascript")}
 # One file a language; lang.js fetches only the one in use.
-ASSETS.update({"/lang-%s.js" % code: ("lang-%s.js" % code, "text/javascript") for code in ("fr", "es", "it", "de", "el")})
+ASSETS.update({"/lang-%s.js" % code: ("lang-%s.js" % code, "text/javascript") for code in ("fr",)})
 ROOT = Path(__file__).with_name("web")
 
 
