@@ -47,6 +47,10 @@ By zk35-de, with the figures from their MI50 at 150 W.
 
 - With one chat, it writes faster where a reply repeats part of the chat, such as a text being corrected: 108 to 178 tok/s instead of 87 in slvragon's test. New text is about as fast as before, and the replies stay the same. `G9_INK_SPEC=0` goes back. By slvragon ([#159](https://github.com/G0ldd1/ruby-gfx906/pull/159)).
 
+### System prompts kept in RAM and on the disk
+
+- `--base-cache MB` keeps each agent's system prompt and tools apart from the chats, and `--base-dir DIR` keeps them after a restart. A new chat then reads only its own words. In zk35-de's test, the first word of a new Muse Glimmer chat with an 11,808-token system prompt came after 0.7 seconds instead of 41. For Qwen models and Muse Glimmer, off by default. By zk35-de ([#160](https://github.com/G0ldd1/ruby-gfx906/pull/160)). [Base prompts](docs/base-prompts.md)
+
 ### Fixed
 
 - NemoChonk with MTP read prompts a token at a time near its longest context. At `--ctx 335872`, 2,087 tokens now take 7.3 s instead of 30.2 s.

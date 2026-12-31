@@ -3719,6 +3719,8 @@ static std::string base_prompt_key(const std::string & model, const std::string 
         k += " lora " + std::to_string(a.scale);
     }
     if (const char * e = getenv("G9_ADAPTER"); e && *e) files.push_back(e);
+    if (const size_t at = model.rfind("-00001-of-"); at != std::string::npos)   // a model in several files: the others too
+        for (int i = 2, n = std::min(999, atoi(model.c_str() + at + 10)); i <= n; ++i) files.push_back(std::string(model).replace(at + 1, 5, std::to_string(100000 + i).substr(1)));
     for (const std::string & f : files) {
         struct stat st{};
         if (f.empty() || ::stat(f.c_str(), &st) != 0) continue;
