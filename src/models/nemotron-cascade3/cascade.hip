@@ -20,6 +20,60 @@ __device__ float sum64(float a) {
         a += __shfl_xor(a, j, 64);
     return a;
 }
+// Lanes trading values without the LDS: DPP inside a row of 16 lanes, v_readlane from one row to the next. __shfl_xor waits 45 ns
+// for the block's LDS unit each time (measured on an MI50), and a block's waves queue for it.
+template <int C> __device__ __forceinline__ float dpp(float v) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), C, 0xF, 0xF, false));
+#else
+    return v;
+#endif
+}
+__device__ __forceinline__ float lane_at(float v, int lane) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), lane));
+#else
+    return v;
+#endif
+}
+// over the wave's 64 lanes without the LDS: DPP inside a row of 16, v_readlane for the four rows
+template <class F> __device__ __forceinline__ float fold64(float a, F f) {
+    a = f(a, dpp<0xB1>(a));
+    a = f(a, dpp<0x4E>(a));
+    a = f(a, dpp<0x141>(a));
+    a = f(a, dpp<0x128>(a));
+    return f(f(lane_at(a, 0), lane_at(a, 16)), f(lane_at(a, 32), lane_at(a, 48)));
+}
+__device__ __forceinline__ int lane_at(int v, int lane) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __builtin_amdgcn_readlane(v, lane);
+#else
+    return v;
+#endif
+}
+template <int C> __device__ __forceinline__ int dpp(int v) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __builtin_amdgcn_mov_dpp(v, C, 0xF, 0xF, false);
+#else
+    return v;
+#endif
+}
+// the wave's largest v and its id (of equals the lowest id), in every lane
+__device__ __forceinline__ void best64(float &v, int &id) {
+#define CASCADE_STEP(C) { const float o = dpp<C>(v); const int oi = dpp<C>(id); if (o > v || (o == v && oi < id)) { v = o; id = oi; } }
+    CASCADE_STEP(0xB1) CASCADE_STEP(0x4E) CASCADE_STEP(0x141) CASCADE_STEP(0x128)
+#undef CASCADE_STEP
+    float bv = lane_at(v, 0);
+    int bi = lane_at(id, 0);
+#pragma unroll
+    for (int r = 16; r < 64; r += 16) {
+        const float o = lane_at(v, r);
+        const int oi = lane_at(id, r);
+        if (o > bv || (o == bv && oi < bi)) { bv = o; bi = oi; }
+    }
+    v = bv;
+    id = bi;
+}
 // Only embeddings stay in native GGUF layout for direct graph-safe indexing.
 __device__ float half_at(const unsigned char *p) { return float(*reinterpret_cast<const __half *>(p)); }
 __device__ float readw(const float *w, int t, size_t i) {
@@ -131,15 +185,8 @@ __global__ void route(const float *logits, const float *bias, int *ids, float *s
             v = alt;
             id += 64;
         }
-        for (int k = 32; k; k >>= 1) {
-            float q = __shfl_xor(v, k, 64);
-            int r = __shfl_xor(id, k, 64);
-            if (q > v || (q == v && r < id)) {
-                v = q;
-                id = r;
-            }
-        }
-        float s = __shfl(p[id / 64], id % 64, 64);
+        best64(v, id);   // the same pick as six rounds of __shfl_xor: the order of a maximum does not matter
+        float s = lane_at(id / 64 ? p[1] : p[0], id % 64);
         if (l == id % 64)
             p[id / 64] = -INFINITY;
         if (!l)
@@ -391,28 +438,6 @@ __global__ void attention(float *out, const float *q, const __half *cache, const
 // graph replay add the keys in the same order. part [row][piece][q head]: 128 unnormalised sums, the maximum, the weight sum.
 // attention_sum adds a row's pieces in order.
 constexpr int PARTS = 128, PART = 130, ROWS = 16;   // ROWS: rows a launch (part holds ROWS * PARTS * 32 * PART floats)
-template <int C> __device__ __forceinline__ float dpp(float v) {
-#ifdef __HIP_DEVICE_COMPILE__
-    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), C, 0xF, 0xF, false));
-#else
-    return v;
-#endif
-}
-__device__ __forceinline__ float lane_at(float v, int lane) {
-#ifdef __HIP_DEVICE_COMPILE__
-    return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), lane));
-#else
-    return v;
-#endif
-}
-// over the wave's 64 lanes without the LDS: DPP inside a row of 16, v_readlane for the four rows
-template <class F> __device__ __forceinline__ float fold64(float a, F f) {
-    a = f(a, dpp<0xB1>(a));
-    a = f(a, dpp<0x4E>(a));
-    a = f(a, dpp<0x141>(a));
-    a = f(a, dpp<0x128>(a));
-    return f(f(lane_at(a, 0), lane_at(a, 16)), f(lane_at(a, 32), lane_at(a, 48)));
-}
 struct FMax { __device__ __forceinline__ float operator()(float a, float b) const { return fmaxf(a, b); } };
 struct FAdd { __device__ __forceinline__ float operator()(float a, float b) const { return a + b; } };
 __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2)))
