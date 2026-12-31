@@ -2022,4 +2022,34 @@ void Gemm::attn(const float * q, const void * kc, const void * vc, const float *
     }
 }
 
+__global__ void k_index_reduce(const float * __restrict__ S, const float * __restrict__ weights,
+                               float * __restrict__ scores, int count, int base, int heads, float inv_scale) {
+    const int pos = blockIdx.x * 256 + threadIdx.x;
+    const int q = blockIdx.y;
+    if (pos >= count || pos > base + q) return;
+    const float * w = weights + (int64_t) q * heads;
+    const float * s = S + (int64_t) q * heads * count + pos;
+    float acc = 0.0f;
+    for (int h = 0; h < heads; ++h) acc += fmaxf(0.0f, s[(int64_t) h * count]) * w[h];
+    scores[(int64_t) q * count + pos] = acc * inv_scale;
+}
+
+void Gemm::index_scores(const float * q, const float * weights, const void * keys, float * scores,
+                        int nt, int count, int base, int heads, int dim) {
+    const int rows = nt * heads;
+    grow(aq_, (size_t) rows * dim * sizeof(__half), st_);
+    grow(as_, (size_t) rows * count * sizeof(float), st_);
+    f32_to_f16(q, aq_.p, (int64_t) rows * dim, st_);
+    const float one = 1.0f, zero = 0.0f;
+    rocblas_handle h = (rocblas_handle) h_;
+    // S[r][pos] (column-major C(pos, r)) = K(pos, :) . Q(r, :)
+    G9_RB(rocblas_gemm_ex(h, rocblas_operation_transpose, rocblas_operation_none, count, rows, dim, &one,
+        keys, rocblas_datatype_f16_r, dim, aq_.p, rocblas_datatype_f16_r, dim,
+        &zero, as_.p, rocblas_datatype_f32_r, count, as_.p, rocblas_datatype_f32_r, count, rocblas_datatype_f32_r,
+        rocblas_gemm_algo_standard, 0, 0));
+    const float inv_scale = 1.0f / std::sqrt(float(dim * heads));
+    k_index_reduce<<<dim3((unsigned) ((count + 255) / 256), (unsigned) nt), 256, 0, st_>>>(
+        as_.as<float>(), weights, scores, count, base, heads, inv_scale);
+}
+
 } // namespace g9

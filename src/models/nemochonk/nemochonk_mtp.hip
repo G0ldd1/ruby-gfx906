@@ -173,8 +173,7 @@ void NemoChonk::Impl::pair_layers(bool sparse0, bool sparse1, int limit) {
                 w.ssm_conv1d, cache.history, x[8], 2, saved + (cache.history - memory.as<float>()));
             gdp<<<dim3(h,v), d, 0, s()>>>(cache.state, x[8], x[5], x[6], w.ssm_a, w.ssm_dt_bias,
                 cfg.decay_min, x[7], x[9], h, 2, saved + (cache.state - memory.as<float>()));
-            norm<<<2*h, block, 0, s()>>>(x[9], nullptr, nullptr, cfg.rms_eps, v);
-            combine<true><<<dim3(grid(h*v), 2), block, 0, s()>>>(x[9], w.ssm_norm, h*v);
+            gdp_norm_scale<<<dim3(h, 2), v, 0, s()>>>(x[9], w.ssm_norm, cfg.rms_eps, h);
             project2(x[9], {{w.attn_output, x[0]}});
         } else {
             const int d = cfg.head_dim, index = cfg.index_dim;
