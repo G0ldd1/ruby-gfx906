@@ -46,6 +46,33 @@ struct SoloCascade final : SoloModel {
     void resume(const int32_t * seq, int n) override { m.resume(seq, (size_t) n); }
     std::vector<StateRegion> regions() const override { return m.state_regions(); }
     hipStream_t stream() const override { return m.stream(); }
+    // Drafts from the text so far, where the reply repeats an earlier stretch of the chat (a file being edited, a tool result): the
+    // model has no drafter here. Without a match there is nothing to check, and the plain decode step runs. G9_CASCADE_LOOKUP=0: never.
+    // A match of 10 tokens to start with, 6 to 32 as its drafts are kept or turned down.
+    SuffixIndex ix;
+    int need = 10, columns = 0;
+    const bool lookup = !getenv("G9_CASCADE_LOOKUP") || atoi(getenv("G9_CASCADE_LOOKUP")) != 0;
+    int check(const std::vector<int32_t> & seen, int32_t y, int room, int32_t * col) override {
+        static_assert(max_columns >= Cascade::few);
+        if (!lookup || room < 2) return 0;
+        ix.sync(seen.data(), seen.size());
+        const int n = (int) seen.size() + 1;
+        auto at = [&](int i) { return i + 1 < n ? seen[i] : y; };
+        const auto hit = ix.find(seen.data(), seen.size(), at, n, col + 1, std::min(room, (int) Cascade::few) - 1, need, true, true);
+        if (hit.c < 1) return 0;
+        col[0] = y;
+        columns = 1 + hit.c;
+        m.check(col, columns);
+        return columns;
+    }
+    void topk(int rows, int K, int32_t * ids, float * vals) override { m.topk(rows, K, ids, vals); }
+    void pair_logits(int row, float * lg) override { m.check_logits_to_host(lg, row); }
+    int drafter() const override { return 1; }
+    void keep(int n) override {
+        m.keep(n);
+        const int drafted = columns - 1, kept = n - 1;
+        need = kept == drafted ? std::max(6, need - 1) : kept * 2 < drafted ? std::min(32, need + 4) : need;
+    }
 };
 
 struct SoloGemma4 final : SoloModel {

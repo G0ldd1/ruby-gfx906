@@ -224,6 +224,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 |---|---|---|---|---|
 | `G9_CASCADE_GEMM` | 1 | Cascade-3: the faster prompt kernels for runs of 16 tokens and more. They round differently from decode. | 0: every prompt row bit for bit as decode computes it. | default |
 | `G9_CASCADE_KEYS` | 1 | Cascade-3: the attention that takes a lane a key, from [#147](https://github.com/G0ldd1/ruby-gfx906/pull/147). `0`: the attention of 2.2.4, which slows down as the context grows. | A/B. | default |
+| `G9_CASCADE_LOOKUP` | 1 | Cascade-3: drafts copied from the chat so far, where the reply repeats a stretch of it (a file being edited, a tool result), checked up to 8 tokens a pass. `0`: one token a step, always. | A/B. | default |
 | `G9_CASCADE_PROF` | 0 | Cascade-3: `1` times each section of the prompt passes and prints the totals after every pass. Syncs after every section, so the whole is slower. | Profiling. | debug |
 | `G9_NEMO_SCORES` | 1 | NemoChonk prompts past 2,048 tokens: the index scores as one matrix product, from [#126](https://github.com/G0ldd1/ruby-gfx906/pull/126). Unused with `G9_NEMO_UB=64`. | 0: a kernel launch for each key. Slower on long prompts, and the wording can differ slightly. | default |
 | `G9_NEMO_UB` | 512 | NemoChonk: prompt tokens a pass, 64 to 1,024. Above 64 the faster prompt kernels run. A nearly full card uses smaller passes by itself. | 64: the prompt kernels up to 2.2.4, which use about 0.7 GB less. | default |
