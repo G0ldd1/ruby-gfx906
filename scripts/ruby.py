@@ -146,13 +146,24 @@ def rocm_smi_cards():
     return out
 
 
+def env_pairs(items):
+    """['K=V', ...] of --env -> {K: V}."""
+    for x in items:
+        if "=" not in x or x.startswith("="):
+            die("--env wants NAME=VALUE; got %r" % x)
+    return dict(x.split("=", 1) for x in items)
+
+
 def parse_vram(spec):
     """'32' / '16,16' / '2x16' / '32,16' -> list of GB per card."""
     spec = spec.strip().lower()
-    if "x" in spec:
-        n, g = spec.split("x", 1)
-        return [float(g)] * int(n)
-    return [float(x) for x in spec.split(",") if x.strip()]
+    try:
+        if "x" in spec:
+            n, g = spec.split("x", 1)
+            return [float(g)] * int(n)
+        return [float(x) for x in spec.split(",") if x.strip()]
+    except ValueError:
+        die("--vram wants gigabytes a card, such as 32, 16,16 or 2x16; got %r" % spec)
 
 
 def detect_cards(vram_override=None):
@@ -717,6 +728,8 @@ def download(f, dest, quiet=False):
                 if have + got < size:
                     print("  %s: connection dropped at %s, resuming in %d s" % (f["name"], human(have + got), delay),
                           file=sys.stderr, flush=True)
+                else:
+                    break                         # complete: no pause before the checksum
         except urllib.error.HTTPError as e:
             if e.code == 416 and have:            # range past the end: the part is complete (or wrong; sha256 says)
                 break
@@ -1027,7 +1040,7 @@ def cmd_add(args):
         e = {"title": title, "type": typ, "quant": quant, "arch": arch or "qwen3", "file": args.file, "ctx": None,
              "embed_ctx": args.embed_ctx or args.ctx, "vram": vram, "files": [args.file], "source": "added"}
         if args.env:
-            e["env"] = dict(x.split("=", 1) for x in args.env)
+            e["env"] = env_pairs(args.env)
         update_registry(rpath, lambda r: r["models"].update({args.name: e}))
         print("Recorded %r (%s model %s) in %s" % (args.name, KIND[typ], args.file, rpath))
         print_command(e, args.name, mdir)
@@ -1040,7 +1053,7 @@ def cmd_add(args):
          "mtp": args.mtp if args.mtp is not None else (0 if arch == "inkling" else "auto" if switch("RUBY_MTP_AUTO") else 1),
          "split": args.split, "vram": vram, "files": [args.file] + ([args.mmproj] if args.mmproj else []), "source": "added"}
     if args.env:
-        e["env"] = dict(x.split("=", 1) for x in args.env)
+        e["env"] = env_pairs(args.env)
     update_registry(rpath, lambda r: r["models"].update({args.name: e}))
     print("Recorded %r (%s) in %s%s" % (args.name, args.file, rpath, " (VRAM need estimated from the file size)" if vram.get("estimate") else ""))
     print_command(e, args.name, mdir)
