@@ -37,7 +37,7 @@ def run():
         browser = pw.chromium.launch(executable_path=os.getenv("RUBY_BROWSER") or None,
                                      args=["--disable-gpu","--disable-background-networking"])
         for w,h in ((1366,840),(390,844)):
-            p = browser.new_page(viewport={"width":w,"height":h})
+            p = browser.new_page(viewport={"width":w,"height":h}, locale="en-US")  # the console follows the browser's language
             p.set_default_timeout(6500)
             errors = []
             p.on("pageerror", lambda e: errors.append(str(e)))

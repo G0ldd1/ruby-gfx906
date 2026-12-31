@@ -55,7 +55,7 @@ nav a:hover{color:var(--ink)}nav a[aria-current]{background:var(--ruby-tint);col
 main{width:100%;max-width:1480px;margin:0 auto;padding:28px clamp(18px,3vw,48px) 56px}
 header,.row,.head,.actions{display:flex;align-items:center;justify-content:space-between;gap:14px}
 header{margin-bottom:24px}.actions{justify-content:flex-start;flex-wrap:wrap;gap:10px}
-#status{font-size:13px;color:var(--soft)}#refresh,#theme{padding:8px;background:none}
+#status{font-size:13px;color:var(--soft)}#refresh,#theme{padding:8px;background:none}#lang{display:block;width:auto;margin-top:8px;padding:5px 8px;background-color:transparent;font-size:13px}
 #notice,.warn{background:var(--amber-tint);color:var(--ink);border-left:3px solid var(--amber);border-radius:4px;padding:11px 15px;margin-bottom:18px;overflow-wrap:anywhere}
 
 /* surfaces */
@@ -157,7 +157,7 @@ dialog .actions{margin-top:24px;justify-content:flex-end}#confirm small{display:
  #view .models td:nth-child(3){grid-area:1/3;justify-self:end;font-size:13px}#view .models td:nth-child(3)::before{display:none}
 
  /* controls a finger can hit */
- button,select,input:not([type=checkbox],[type=file]){min-height:44px}.account button{min-height:0}#refresh,#theme{min-height:40px;min-width:40px}
+ button,select,input:not([type=checkbox],[type=file]){min-height:44px}.account button{min-height:0}#refresh,#theme{min-height:40px;min-width:40px}#lang{min-height:0;margin:0;padding:3px 6px;font-size:13px}
  .panel button.primary,#view .fields .full button,.install-actions button{width:100%}.head select{width:100%}.head .actions{width:100%;justify-content:space-between}
  dialog{padding:20px}dialog .actions button{flex:1}
 

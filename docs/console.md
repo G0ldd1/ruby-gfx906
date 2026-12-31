@@ -65,3 +65,11 @@ With the console on, the older [load and unload calls](model-management-api.md) 
 
 A switch changes which model answers requests that name none. What happens to running requests, and after a crash, is in
 [queue, switching and recovery](router.md). A model that is loaded again has forgotten its cached chats, so they are read once more.
+
+## Languages
+
+The console follows the browser's language when it has it: French, Spanish, Italian, German and Greek, otherwise English. The menu beside the
+version changes it; the choice is kept in the browser only while it differs from the browser's own language. Each language is one file,
+`scripts/ruby_kit/web/lang-xx.js`, whose keys are the console's English text. A phrase that is not in the file stays in English, and what you
+and the model write is never translated. `tests/console_lang_browser.py` opens every page in every language and lists the phrases a file lacks.
+To add a language, copy a file, translate the values, and add its code to `codes` in `lang.js` and to `ASSETS` in `console.py`.
