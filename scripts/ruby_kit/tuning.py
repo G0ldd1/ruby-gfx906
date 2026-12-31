@@ -79,7 +79,10 @@ def check(d):
         bad("cards_gb")
     if not isinstance(d.get("about", ""), str) or len(d.get("about", "")) > 1000:
         bad("about is longer than 1000 characters")
-    return dict(d, env=out, cards_gb=cards, about=d.get("about", ""))
+    # The values that were checked are the ones kept: "8192" and 8192.0 become 8192, as for env above.
+    s = dict(s, ctx=number(s["ctx"], fit.MIN_CTX, 1 << 21, True), slots=number(s["slots"], 1, 8, True),
+             mtp=s["mtp"] if s["mtp"] == "auto" else number(s["mtp"], 0, 8, True))
+    return dict(d, settings=s, env=out, cards_gb=cards, about=d.get("about", ""))
 
 
 def load(path):
