@@ -16,11 +16,12 @@ bool launch_mmq_iq(const DevMat & W, int nc, const int * items, int n, const voi
 // the decode kernels'. width 0: neither takes W.
 struct ExpertItems { int width = 0; bool mmq = false; };
 ExpertItems expert_items(const DevMat & W, bool allow_mmq);
-// ids [rows]: the expert of each (token, choice), `top` choices a token. Every expert's rows are contiguous and padded to 8.
+// ids [rows]: the expert of each (token, choice), `top` choices a token. Every expert's rows are contiguous and
+// padded to `pad`, a multiple of the widths that are not a prompt kernel's.
 // perm [rows]: where a row went; src: the token each grouped row reads; up / down: the items (int2) of both matrices;
 // total [3]: grouped rows, up items, down items. At most 1,024 experts; at most rows + 7 * experts grouped rows.
 void group_rows(const int * ids, int rows, int top, int experts, ExpertItems up, ExpertItems down, int * perm, int * src,
-                int * up_items, int * down_items, int * total, hipStream_t s);
+                int * up_items, int * down_items, int * total, hipStream_t s, int pad = 8);
 // out[i] = x[src[i]], rows of `words` 32-bit words
 void gather_rows(const int * src, const void * x, void * out, int words, int rows, hipStream_t s);
 bool run_expert_items(const DevMat & W, ExpertItems e, const int * items, int n, const void * y, int64_t ys, float * out,

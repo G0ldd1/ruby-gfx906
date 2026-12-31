@@ -463,16 +463,15 @@ static void dispatch_mmq_nl(const DevMat & W, int nc, const int2 * it, int n, co
     }
 }
 
-constexpr int group_pad = 8;
 __global__ void k_group_rows(const int * ids, int count, int top, int experts, int up, bool up_mmq, int down, bool down_mmq,
-                             int * perm, int * src, int2 * iu, int2 * idn, int * total) {
+                             int * perm, int * src, int2 * iu, int2 * idn, int * total, int pad) {
     __shared__ int counts[1024], next[1024];
     const int lane = threadIdx.x, lanes = blockDim.x;
     for (int e = lane; e < experts; e += lanes) counts[e] = 0;
     __syncthreads();
     for (int j = lane; j < count; j += lanes) atomicAdd(counts + ids[j], 1);
     __syncthreads();
-    auto padded = [](int c) { return (c + group_pad - 1) / group_pad * group_pad; };
+    auto padded = [&](int c) { return (c + pad - 1) / pad * pad; };
     // an item of a prompt kernel says how many rows it has, the others always take full tiles of the padded rows
     auto items = [&](int c, int w, bool mmq) { return ((mmq ? c : padded(c)) + w - 1) / w; };
     int row = 0, u = 0, d = 0, at = 0;
@@ -574,9 +573,9 @@ ExpertItems expert_items(const DevMat & W, bool allow_mmq) {
     return {nt == 1 || nt == 2 || nt == 4 || nt == 8 ? nt : 0, false};
 }
 void group_rows(const int * ids, int rows, int top, int experts, ExpertItems up, ExpertItems down, int * perm, int * src,
-                int * up_items, int * down_items, int * total, hipStream_t s) {
+                int * up_items, int * down_items, int * total, hipStream_t s, int pad) {
     k_group_rows<<<1, 256, 0, s>>>(ids, rows, top, experts, up.width, up.mmq, down.width, down.mmq, perm, src,
-                                   (int2 *) up_items, (int2 *) down_items, total);
+                                   (int2 *) up_items, (int2 *) down_items, total, pad);
 }
 void gather_rows(const int * src, const void * x, void * out, int words, int rows, hipStream_t s) {
     k_gather_rows<<<rows, 256, 0, s>>>(src, (const int *) x, (int *) out, words);

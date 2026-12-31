@@ -128,6 +128,7 @@ template <ggml_type T> void mvk_gate8 G9_MVK_IDS {
 // the MoE decode launches, the prefill items, the pair and the quad
 #define G9_INST_FAST_MOE(T) template void mvk_fast_ids<T> G9_MVK_IDS; template void mvk_fast_ids2<T> G9_MVK_IDS2; \
     template void mvk_fast_pair<T> G9_MVK_PAIR; template void mvk_fastn_items<T, 8> G9_MVK_ITEMS; \
+    template void mvk_fastn_items<T, 1> G9_MVK_ITEMS; template void mvk_fastn_items<T, 2> G9_MVK_ITEMS; template void mvk_fastn_items<T, 4> G9_MVK_ITEMS; \
     G9_INST_FAST_QUAD(T, 1) G9_INST_FAST_QUAD(T, 2) G9_INST_FAST_QUAD(T, 3) G9_INST_FAST_QUAD(T, 4) \
     G9_INST_FAST_QUAD(T, 5) G9_INST_FAST_QUAD(T, 6) G9_INST_FAST_QUAD(T, 7) G9_INST_FAST_QUAD(T, 8)
 #define G9_INST_GATE8(T) template void mvk_gate8<T> G9_MVK_IDS;

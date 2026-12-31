@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <map>
 #include <string>
 #include <hip/hip_fp16.h>
@@ -361,6 +362,46 @@ __global__ void __launch_bounds__(256) scan_rows(float *out, float *st, const fl
         cell[4 * m + 64] = v[16 + m];
     }
 }
+// A check's top-k without its rows crossing to the host: a row's logits in 512 pieces of 256, each piece's largest value and where
+// it is (of equals the lowest id). A piece with a value that is not finite answers NaN.
+__global__ void top_pieces(const float *logits, float *best, int *where) {
+    const int lane = threadIdx.x, c = blockIdx.x, row = blockIdx.y;
+    const float *x = logits + (size_t)row * 131072 + c * 256;
+    float v = x[lane];
+    int at = lane;
+    bool bad = !isfinite(v);
+#pragma unroll
+    for (int k = 1; k < 4; ++k) {
+        const float u = x[lane + 64 * k];
+        bad |= !isfinite(u);
+        if (u > v) {
+            v = u;
+            at = lane + 64 * k;
+        }
+    }
+    int flag = bad;
+    for (int j = 32; j; j >>= 1) {
+        const float u = __shfl_xor(v, j, 64);
+        const int o = __shfl_xor(at, j, 64);
+        flag |= __shfl_xor(flag, j, 64);
+        if (u > v || (u == v && o < at)) {
+            v = u;
+            at = o;
+        }
+    }
+    if (!lane) {
+        best[row * 512 + c] = flag ? NAN : v;
+        where[row * 512 + c] = c * 256 + at;
+    }
+}
+// pieces[i] = (row, piece): its 256 values to out[i]
+__global__ void top_gather(const float *logits, const int2 *pieces, float *out) {
+    const int2 p = pieces[blockIdx.x];
+    const float *x = logits + (size_t)p.x * 131072 + p.y * 256;
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+        out[(size_t)blockIdx.x * 256 + threadIdx.x + 64 * k] = x[threadIdx.x + 64 * k];
+}
 // Online softmax, no positional rotation in Nemotron-H.
 // Eight independent segments per query. Each wave carries an unnormalised
 // value sum and its own softmax maximum. Merge them in a fixed order so
@@ -569,6 +610,9 @@ constexpr size_t work_part = (size_t)ROWS * PARTS * 32 * PART;
 // the work buffer after a pass's own buffers: the attention's pieces, a copy of the state for a check, a check's logits
 constexpr size_t snap_floats = (size_t)23 * recurrent;
 constexpr size_t check_snap = (work_main + work_part) * 4;   // bytes into the work buffer
+// behind a check's logits rows, its top-k: [few][512] largest values and their ids, then up to 96 pieces a row and their 256 values
+constexpr int TOP_NP = 512, TOP_MAXP = 96;
+constexpr size_t top_floats = (size_t)Cascade::few * TOP_NP * 2 + (size_t)Cascade::few * TOP_MAXP * (2 + 256);
 } // namespace
 static constexpr char pattern[] = "SESESAESESESAESESESAESESESAESESESAESESESESAESESESESE";
 size_t Cascade::validate(const GGUFFile &f, const ModelConfig &mc, std::vector<const TensorInfo *> &tensors) {
@@ -679,6 +723,10 @@ struct Cascade::Engine {
     std::chrono::steady_clock::time_point lap_t;
     long lap_n = 0;
     const bool prof = getenv("G9_CASCADE_PROF") && atoi(getenv("G9_CASCADE_PROF"));
+    // G9_CASCADE_CHECK_GROUP=0: a check's experts a row, as a decode step. G9_CASCADE_CHECK_SCAN=0: its scan through memory.
+    const bool check_group = !getenv("G9_CASCADE_CHECK_GROUP") || atoi(getenv("G9_CASCADE_CHECK_GROUP")) != 0;
+    const bool check_scan = !getenv("G9_CASCADE_CHECK_SCAN") || atoi(getenv("G9_CASCADE_CHECK_SCAN")) != 0;
+    bool narrow = true;   // every expert matrix has the two-column item kernels
     bool wide, even, mixed, keys;
     Engine(const GGUFFile &f) {
         auto &emb = f.at("token_embd.weight");
@@ -724,6 +772,7 @@ struct Cascade::Engine {
                 l.affine = mixed && l.down->L.type == GGML_TYPE_Q5_1;
                 l.upWidth = mv_q8_items_nt(*l.up);
                 l.downWidth = mv_q8_items_nt(*l.down);
+                narrow = narrow && mv_q8_items_w_ok(*l.up) && mv_q8_items_w_ok(*l.down);
                 if (!l.upWidth || !l.downWidth || l.upWidth > 8 || l.downWidth > 8)
                     throw std::runtime_error("Cascade needs packed expert weights");
             }
@@ -832,33 +881,89 @@ void Cascade::check_logits_to_host(float *dest, int row) {
         if (!std::isfinite(dest[i]))
             throw std::runtime_error("Cascade nonfinite logits");
 }
-// On the host for now: a check comes with a guess from the text, a few times a reply
+// The card finds each row's 512 piece maxima; the host then needs only the pieces that can hold one of the K largest: those whose
+// maximum reaches the K-th largest maximum. Same picks as a scan of the whole row: the largest first, of equals the lower id first.
 void Cascade::topk(int rows, int K, int32_t *ids, float *vals) {
     if (rows < 1 || rows > few || K < 1 || K > 64)
         throw std::invalid_argument("Cascade top-k");
+    auto &e = *engine;
+    constexpr int NP = TOP_NP, MAXP = TOP_MAXP;   // pieces a row; pieces a row the host may ask for
     if (!top_host)
         G9_CK(hipHostMalloc((void **)&top_host, (size_t)few * 131072 * 4, hipHostMallocDefault));
-    G9_CK(hipMemcpyAsync(top_host, work.as<char>() + check_snap + snap_floats * 4, (size_t)rows * 131072 * 4, hipMemcpyDeviceToHost, engine->stream));
-    G9_CK(hipStreamSynchronize(engine->stream));
+    const float *logits = (const float *)(work.as<char>() + check_snap + snap_floats * 4);
+    float *best = (float *)logits + (size_t)few * 131072, *bh = top_host;
+    int *where = (int *)(best + few * NP), *wh = (int *)(bh + few * NP);
+    top_pieces<<<dim3(NP, rows), 64, 0, e.stream>>>(logits, best, where);
+    G9_CK(hipMemcpyAsync(bh, best, (size_t)few * NP * 8, hipMemcpyDeviceToHost, e.stream));
+    G9_CK(hipStreamSynchronize(e.stream));
+    for (int i = 0; i < rows * NP; i++)
+        if (!std::isfinite(bh[i]))
+            throw std::runtime_error("Cascade nonfinite logits");
+    if (K == 1) {
+        for (int r = 0; r < rows; r++) {
+            int c = 0;
+            for (int i = 1; i < NP; i++)
+                if (bh[r * NP + i] > bh[r * NP + c])
+                    c = i;
+            ids[r] = wh[r * NP + c];
+            vals[r] = bh[r * NP + c];
+        }
+        return;
+    }
+    int2 *ph = (int2 *)(wh + few * NP);
+    float *vh = (float *)(ph + few * MAXP);
+    int n = 0, first[few + 1];
+    bool whole = false;
+    for (int r = 0; r < rows && !whole; r++) {
+        float m[NP];
+        std::copy(bh + r * NP, bh + (r + 1) * NP, m);
+        std::nth_element(m, m + K - 1, m + NP, std::greater<float>());
+        const float t = m[K - 1];
+        first[r] = n;
+        for (int i = 0; i < NP; i++)
+            if (bh[r * NP + i] >= t) {
+                if (n - first[r] == MAXP) {
+                    whole = true;
+                    break;
+                }
+                ph[n++] = make_int2(r, i);
+            }
+    }
+    first[rows] = n;
+    if (whole) {   // many equal values: the rows themselves
+        G9_CK(hipMemcpyAsync(top_host, logits, (size_t)rows * 131072 * 4, hipMemcpyDeviceToHost, e.stream));
+        G9_CK(hipStreamSynchronize(e.stream));
+    } else {
+        int2 *pd = (int2 *)(where + few * NP);
+        float *vd = (float *)(pd + few * MAXP);
+        G9_CK(hipMemcpyAsync(pd, ph, (size_t)n * 8, hipMemcpyHostToDevice, e.stream));
+        top_gather<<<n, 64, 0, e.stream>>>(logits, pd, vd);
+        G9_CK(hipMemcpyAsync(vh, vd, (size_t)n * 256 * 4, hipMemcpyDeviceToHost, e.stream));
+        G9_CK(hipStreamSynchronize(e.stream));
+    }
     for (int r = 0; r < rows; r++) {
-        const float *lg = top_host + (size_t)r * 131072;
         float *v = vals + (size_t)r * K;
         int32_t *id = ids + (size_t)r * K;
-        int n = 0;   // v[0 .. n) sorted, the largest first, of equals the lower id first
-        for (int i = 0; i < 131072; i++) {
-            const float x = lg[i];
-            if (!std::isfinite(x))
-                throw std::runtime_error("Cascade nonfinite logits");
-            if (n == K && x <= v[K - 1])
-                continue;
-            int j = n < K ? n++ : K - 1;
-            for (; j > 0 && v[j - 1] < x; j--) {
-                v[j] = v[j - 1];
-                id[j] = id[j - 1];
+        int k = 0;   // v[0 .. k) sorted, the largest first, of equals the lower id first
+        auto take = [&](const float *lg, int from, int count) {
+            for (int i = 0; i < count; i++) {
+                const float x = lg[i];
+                if (k == K && x <= v[K - 1])
+                    continue;
+                int j = k < K ? k++ : K - 1;
+                for (; j > 0 && v[j - 1] < x; j--) {
+                    v[j] = v[j - 1];
+                    id[j] = id[j - 1];
+                }
+                v[j] = x;
+                id[j] = from + i;
             }
-            v[j] = x;
-            id[j] = i;
-        }
+        };
+        if (whole)
+            take(top_host + (size_t)r * 131072, 0, 131072);
+        else
+            for (int i = first[r]; i < first[r + 1]; i++)
+                take(vh + (size_t)i * 256, ph[i].y * 256, 256);
     }
 }
 void Cascade::rewind(size_t pos) {
@@ -914,6 +1019,9 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all) {
         e.step.set_n(stream, batch, tokens, at);
     } else
         e.step.set(stream, 0, tokens[0], pos);
+    // A few rows share experts (8 rows of a check: 56 % of their 48 picks are distinct, 83 % for 2 rows): the prompt's grouping with
+    // items of two rows, for an expert's weights to cross the memory once. It asks the host for the item count, so no graph.
+    const bool grouped = !small || (batch > 1 && e.check_group && e.narrow);
     if (!small)
         G9_CK(hipMemcpyAsync(e.input.p, tokens, batch * 4, hipMemcpyHostToDevice, stream));
     auto run = [&] {
@@ -926,8 +1034,8 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all) {
         int *ids = (int *)(scores + 6 * chunk), *perm = ids + 6 * chunk, *src = perm + 6 * chunk,
             *used = src + padded;   // group_rows' three totals
         auto iu = reinterpret_cast<int2 *>(used + 4), idn = iu + padded;
-        // behind them: attention_keys' pieces, then a check's copy of the state and its logits
-        static_assert(check_snap + (snap_floats + (size_t)few * 131072) * 4 <= scratch_bytes);
+        // behind them: attention_keys' pieces, then a check's copy of the state, its logits and its top-k
+        static_assert(check_snap + (snap_floats + (size_t)few * 131072 + top_floats) * 4 <= scratch_bytes);
         float *part = logits + work_main;
         const int *base = e.step.pos();
         const bool prof = e.prof && batch > 1;
@@ -989,7 +1097,7 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all) {
                 lap("S in");
                 conv<<<96, 64, 0, stream>>>(b, st, a + 4096, l.conv, l.bias, batch);
                 lap("S conv");
-                if (batch >= 16) {
+                if (batch >= 16 || (all && batch > 1 && e.check_scan)) {   // the same sums as scan's, bit for bit
                     scan_order<<<dim3(8, batch), 64, 0, stream>>>(y, b);
                     scan_rows<<<64, 256, 0, stream>>>(c, st + 6144 * 3, a, b, y, l.a, l.d, l.dt, batch);
                 } else
@@ -1049,26 +1157,33 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all) {
                                                                                  1856, 2688, ids, false);
                     else
                         mv_q8_ids(*l.down, ids, batch * 6, tmp, 58, c, 2688, stream);
-                } else if (small) {   // a row's six experts as a decode step takes them
+                } else if (!grouped) {   // a row's six experts as a decode step takes them
                     for (int j = 0; j < batch; j++)
                         mv_q8_ids(*l.up, ids + 6 * j, 6, (Activation *)qbuf + 84 * j, 0, b + 6 * j * 1856, 1856, stream);
                     quant(b, tmp, 1856, 6 * batch, true);
                     mv_q8_ids(*l.down, ids, 6 * batch, tmp, 1856 / 32, c, 2688, stream);
                 } else {
+                    // a check: items of two rows of the decode kernels' arithmetic, and no padding past that
                     const bool fast = batch >= 16 && e.wide;
-                    const auto up = expert_items(*l.up, fast), down = expert_items(*l.down, fast);
+                    const int pad = small ? 2 : 8;
+                    const auto up = small ? ExpertItems{2, false} : expert_items(*l.up, fast);
+                    const auto down = small ? ExpertItems{2, false} : expert_items(*l.down, fast);
+                    auto experts = [&](const DevMat &w, ExpertItems it, int2 *items, int count, int ys, float *out, int os) {
+                        return small ? mv_q8_items_w(w, (int *)items, count, tmp, ys, out, os, stream, it.width)
+                                     : run_expert_items(w, it, (int *)items, count, tmp, ys, out, os, stream);
+                    };
                     int n[3] = {};
-                    group_rows(ids, 6 * batch, 6, 128, up, down, perm, src, (int *)iu, (int *)idn, used, stream);
+                    group_rows(ids, 6 * batch, 6, 128, up, down, perm, src, (int *)iu, (int *)idn, used, stream, pad);
                     G9_CK(hipMemcpyAsync(n, used, sizeof n, hipMemcpyDeviceToHost, stream));
                     G9_CK(hipStreamSynchronize(stream));
-                    if (n[0] < batch * 6 || n[0] > padded || n[0] % 8 || n[1] < 1 || n[2] < 1)
+                    if (n[0] < batch * 6 || n[0] > padded || n[0] % pad || n[1] < 1 || n[2] < 1)
                         throw std::runtime_error("Cascade invalid expert group size");
                     lap("E group");
                     gather_rows(src, qbuf, tmp, 756, n[0], stream);
-                    bool ran = run_expert_items(*l.up, up, (int *)iu, n[1], tmp, 2688 / 32, b, 1856, stream);
+                    bool ran = experts(*l.up, up, iu, n[1], 2688 / 32, b, 1856);
                     lap("E experts up");
                     quant(b, tmp, 1856, n[0], true);
-                    ran &= run_expert_items(*l.down, down, (int *)idn, n[2], tmp, 1856 / 32, c, 2688, stream);
+                    ran &= experts(*l.down, down, idn, n[2], 1856 / 32, c, 2688);
                     lap("E experts down");
                     if (!ran)
                         throw std::runtime_error("Cascade expert layout refused");
@@ -1083,7 +1198,7 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all) {
                 lap("E shared down");
             }
             residual<<<dim3(42, batch), 64, 0, stream>>>(x, z, l.up ? c : nullptr, scores,
-                                                         !small && !l.affine ? perm : nullptr);
+                                                         grouped && !l.affine ? perm : nullptr);
             lap("residual");
         }
         if (output && all) {   // a check: every row's logits
@@ -1094,7 +1209,7 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all) {
             dense(e.head, logits, y, 1);
         }
     };
-    if (small && !e.prof && DGraphs::enabled())
+    if (small && !grouped && !e.prof && DGraphs::enabled())
         e.graph.launch(DGraphs::key(batch, (output ? 1 : 0) | (all ? 2 : 0)), stream, run);
     else
         run();

@@ -78,19 +78,24 @@ static bool compare_check(Cascade &m, const std::vector<int32_t> &seed) {
         m.reset();
         m.prefill(lead);
         m.check(cols.data(), n);
-        std::vector<std::vector<float>> rows(k, row);
-        for (int i = 0; i < k; i++)
+        std::vector<std::vector<float>> rows(n, row);
+        for (int i = 0; i < n; i++)
             m.check_logits_to_host(rows[i].data(), i);
-        int32_t id[8];
-        float val[8];
-        m.topk(1, 8, id, val);
-        std::vector<int> order(m.n_vocab());
-        for (int i = 0; i < m.n_vocab(); i++)
-            order[i] = i;
-        std::partial_sort(order.begin(), order.begin() + 8, order.end(), [&](int a, int b) { return rows[0][a] > rows[0][b] || (rows[0][a] == rows[0][b] && a < b); });
+        // every row's K largest, as a sort of the row gives them: the largest first, of equals the lower id first
         bool top = true;
-        for (int i = 0; i < 8; i++)
-            top = top && id[i] == order[i] && val[i] == rows[0][order[i]];
+        std::vector<int> order(m.n_vocab());
+        for (int K : {1, 8, 64}) {
+            std::vector<int32_t> id(n * K);
+            std::vector<float> val(n * K);
+            m.topk(n, K, id.data(), val.data());
+            for (int r = 0; r < n; r++) {
+                for (int i = 0; i < m.n_vocab(); i++)
+                    order[i] = i;
+                std::partial_sort(order.begin(), order.begin() + K, order.end(), [&](int a, int b) { return rows[r][a] > rows[r][b] || (rows[r][a] == rows[r][b] && a < b); });
+                for (int i = 0; i < K; i++)
+                    top = top && id[r * K + i] == order[i] && val[r * K + i] == rows[r][order[i]];
+            }
+        }
         m.keep(k);
         G9_CK(hipDeviceSynchronize());
         auto got = CascadeFixture::snapshot(m);
