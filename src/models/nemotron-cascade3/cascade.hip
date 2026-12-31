@@ -130,8 +130,8 @@ __device__ float readw(const float *w, int t, size_t i) {
     return half_at(b) * scale * q - half_at(b + 2) * minv;
 }
 
-__global__ void embed(float *x, const float *w, int t, const int *tokens) {
-    int id = tokens[blockIdx.y];
+__global__ void embed(float *x, const float *w, int t, const int *tokens, int stride) {   // stride: ints from a row's token to the next
+    int id = tokens[blockIdx.y * stride];
     x += blockIdx.y * 2688;
     int i = blockIdx.x * 64 + threadIdx.x;
     x[i] = readw(w, t, id * 2688 + i);
@@ -582,6 +582,13 @@ __global__ void save(__half *dst, const float *src, int batch, const int *pos) {
     dst[blockIdx.y * 512 + i] = __half(src[(i / 256 * batch + blockIdx.y) * 256 + i % 256]);
 }
 constexpr int recurrent = 4096 * 128 + 6144 * 3;
+constexpr int padded_rows = Cascade::chunk * 6 + 128 * 7;
+constexpr size_t work_main = 131072 + Cascade::chunk * (3 * 2688 + 10304 + 4096 + 18) + (size_t)padded_rows * (1856 + 2688 + 756 + 5) + 2;
+constexpr size_t work_part = (size_t)ROWS * PARTS * 32 * PART, work_scan = (size_t)SCAN_W * Cascade::chunk * 4096 + (size_t)Cascade::chunk * 128;
+// the work buffer after a pass's own buffers: the attention's pieces, the scan's partial sums, a copy of the state for a check, a
+// check's logits
+constexpr size_t snap_floats = (size_t)23 * recurrent;
+constexpr size_t check_snap = (work_main + work_part + work_scan) * 4;   // bytes into the work buffer
 } // namespace
 static constexpr char pattern[] = "SESESAESESESAESESESAESESESAESESESAESESESESAESESESESE";
 size_t Cascade::validate(const GGUFFile &f, const ModelConfig &mc, std::vector<const TensorInfo *> &tensors) {
@@ -813,6 +820,65 @@ void Cascade::read(const int32_t *tokens, int n, bool logits) {
             throw std::out_of_range("Cascade token");
     forward(tokens, n, logits);
 }
+void Cascade::check(const int32_t *tokens, int n) {
+    if (n < 1 || n > few || size_t(n) > capacity - history.size())
+        throw std::invalid_argument("Cascade check length");
+    for (int i = 0; i < n; i++)
+        if (tokens[i] < 0 || tokens[i] >= n_vocab())
+            throw std::out_of_range("Cascade token");
+    if (state.n != snap_floats * 4)
+        throw std::logic_error("Cascade state size");
+    G9_CK(hipMemcpyAsync(work.as<char>() + check_snap, state.p, state.n, hipMemcpyDeviceToDevice, engine->stream));
+    checked.assign(tokens, tokens + n);
+    forward(tokens, n, true, true);
+}
+void Cascade::keep(int n) {
+    const int read = (int)checked.size();
+    if (n < 1 || n > read)
+        throw std::invalid_argument("Cascade keep");
+    if (n < read) {   // the state as it was before the check, then the kept tokens again
+        history.resize(history.size() - read);
+        G9_CK(hipMemcpyAsync(state.p, work.as<char>() + check_snap, state.n, hipMemcpyDeviceToDevice, engine->stream));
+        forward(checked.data(), n, false);
+    }
+    checked.clear();
+}
+void Cascade::check_logits_to_host(float *dest, int row) {
+    G9_CK(hipMemcpyAsync(dest, work.as<char>() + check_snap + snap_floats * 4 + (size_t)row * 131072 * 4, 131072 * 4, hipMemcpyDeviceToHost, engine->stream));
+    G9_CK(hipStreamSynchronize(engine->stream));
+    for (int i = 0; i < n_vocab(); i++)
+        if (!std::isfinite(dest[i]))
+            throw std::runtime_error("Cascade nonfinite logits");
+}
+// On the host for now: a check comes with a guess from the text, a few times a reply
+void Cascade::topk(int rows, int K, int32_t *ids, float *vals) {
+    if (rows < 1 || rows > few || K < 1 || K > 64)
+        throw std::invalid_argument("Cascade top-k");
+    if (!top_host)
+        G9_CK(hipHostMalloc((void **)&top_host, (size_t)few * 131072 * 4, hipHostMallocDefault));
+    G9_CK(hipMemcpyAsync(top_host, work.as<char>() + check_snap + snap_floats * 4, (size_t)rows * 131072 * 4, hipMemcpyDeviceToHost, engine->stream));
+    G9_CK(hipStreamSynchronize(engine->stream));
+    for (int r = 0; r < rows; r++) {
+        const float *lg = top_host + (size_t)r * 131072;
+        float *v = vals + (size_t)r * K;
+        int32_t *id = ids + (size_t)r * K;
+        int n = 0;   // v[0 .. n) sorted, the largest first, of equals the lower id first
+        for (int i = 0; i < 131072; i++) {
+            const float x = lg[i];
+            if (!std::isfinite(x))
+                throw std::runtime_error("Cascade nonfinite logits");
+            if (n == K && x <= v[K - 1])
+                continue;
+            int j = n < K ? n++ : K - 1;
+            for (; j > 0 && v[j - 1] < x; j--) {
+                v[j] = v[j - 1];
+                id[j] = id[j - 1];
+            }
+            v[j] = x;
+            id[j] = i;
+        }
+    }
+}
 void Cascade::rewind(size_t pos) {
     if (pos > history.size())
         throw std::out_of_range("Cascade rewind");
@@ -852,19 +918,26 @@ void Cascade::decode(int32_t token) {
         throw std::out_of_range("Cascade token or position");
     forward(&token, 1, true);
 }
-void Cascade::forward(const int32_t *tokens, int batch, bool output) {
+void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all) {
     auto &e = *engine;
     auto stream = e.stream;
     int pos = history.size();
     // DStepBuf is ordered by the stream. This avoids a pageable host
     // copy racing the first kernel in a replayed graph.
-    e.step.set(stream, 0, tokens[0], pos);
-    if (batch > 1)
+    const bool small = batch <= few;   // a graph can hold it: the tokens in the step's slots, the experts without a host round trip
+    if (small && batch > 1) {
+        int at[few];
+        for (int i = 0; i < batch; i++)
+            at[i] = pos + i;
+        e.step.set_n(stream, batch, tokens, at);
+    } else
+        e.step.set(stream, 0, tokens[0], pos);
+    if (!small)
         G9_CK(hipMemcpyAsync(e.input.p, tokens, batch * 4, hipMemcpyHostToDevice, stream));
     auto run = [&] {
         // Each expert wastes at most seven rows when both item widths are
         // powers of two <= 8. Only real rows appear in the inverse map.
-        constexpr int padded = chunk * 6 + 128 * 7;
+        constexpr int padded = padded_rows;
         auto logits = work.as<float>(), x = logits + 131072, y = x + chunk * 2688, z = y + chunk * 2688,
              a = z + chunk * 2688, b = a + chunk * 10304, c = b + padded * 1856, qbuf = c + padded * 2688,
              tmp = qbuf + chunk * 4096, scores = tmp + padded * 756;
@@ -872,9 +945,8 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
             *used = src + padded;
         auto iu = reinterpret_cast<int2 *>(used + 2), idn = iu + padded;
         // behind them: attention_keys' pieces, then scan_rows' partial sums and steps
-        constexpr size_t main_floats = 131072 + chunk * (3 * 2688 + 10304 + 4096 + 18) + padded * (1856 + 2688 + 756 + 5) + 2;
-        constexpr size_t part_floats = (size_t)ROWS * PARTS * 32 * PART, scan_floats = (size_t)SCAN_W * chunk * 4096 + (size_t)chunk * 128;
-        static_assert((main_floats + part_floats + scan_floats) * 4 <= scratch_bytes);
+        constexpr size_t main_floats = work_main, part_floats = work_part, scan_floats = work_scan;
+        static_assert((main_floats + part_floats + scan_floats + snap_floats + (size_t)few * 131072) * 4 <= scratch_bytes);
         float *part = logits + main_floats, *sp = part + part_floats, *sd = sp + (size_t)SCAN_W * chunk * 4096;
         const int *base = e.step.pos();
         const bool prof = e.prof && batch > 1;
@@ -924,8 +996,8 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
         };
         if (batch >= 16 && e.wide)
             e.gemm->begin();
-        embed<<<dim3(42, batch), 64, 0, stream>>>(x, e.embedding.as<float>(), e.type,
-                                                  batch == 1 ? e.step.tok() : e.input.as<int>());
+        embed<<<dim3(42, batch), 64, 0, stream>>>(x, e.embedding.as<float>(), e.type, small ? e.step.tok() : e.input.as<int>(),
+                                                  small ? int(sizeof(DStepSlot) / 4) : 1);
         auto st = state.as<float>();
         auto cache = kv.as<__half>();
         for (auto &l : e.layers) {
@@ -995,10 +1067,11 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                                                                                  1856, 2688, ids, false);
                     else
                         mv_q8_ids(*l.down, ids, batch * 6, tmp, 58, c, 2688, stream);
-                } else if (batch == 1) {
-                    mv_q8_ids(*l.up, ids, 6, qbuf, 0, b, 1856, stream);
-                    quant(b, tmp, 1856, 6, true);
-                    mv_q8_ids(*l.down, ids, 6, tmp, 1856 / 32, c, 2688, stream);
+                } else if (small) {   // a row's six experts as a decode step takes them
+                    for (int j = 0; j < batch; j++)
+                        mv_q8_ids(*l.up, ids + 6 * j, 6, (Activation *)qbuf + 84 * j, 0, b + 6 * j * 1856, 1856, stream);
+                    quant(b, tmp, 1856, 6 * batch, true);
+                    mv_q8_ids(*l.down, ids, 6 * batch, tmp, 1856 / 32, c, 2688, stream);
                 } else {
                     int width = std::max(l.upWidth, l.downWidth), n = 0;
                     group<<<1, 128, 0, stream>>>(ids, 6 * batch, width, l.upWidth, l.downWidth, perm, src, iu, idn,
@@ -1025,16 +1098,19 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                 lap("E shared down");
             }
             residual<<<dim3(42, batch), 64, 0, stream>>>(x, z, l.up ? c : nullptr, scores,
-                                                         batch > 1 && !l.affine ? perm : nullptr);
+                                                         !small && !l.affine ? perm : nullptr);
             lap("residual");
         }
-        if (output) {
+        if (output && all) {   // a check: every row's logits
+            norm<<<batch, 64, 0, stream>>>(y, x, e.finalNorm, 2688);
+            dense(e.head, logits + main_floats + part_floats + scan_floats + snap_floats, y, batch);
+        } else if (output) {
             norm<<<1, 64, 0, stream>>>(y, x + (batch - 1) * 2688, e.finalNorm, 2688);
             dense(e.head, logits, y, 1);
         }
     };
-    if (batch == 1 && DGraphs::enabled())
-        e.graph.launch(DGraphs::key(1, output ? 1 : 0), stream, run);
+    if (small && !e.prof && DGraphs::enabled())
+        e.graph.launch(DGraphs::key(batch, (output ? 1 : 0) | (all ? 2 : 0)), stream, run);
     else
         run();
     if (e.prof && batch > 1) {

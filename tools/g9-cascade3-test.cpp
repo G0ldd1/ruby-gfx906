@@ -70,6 +70,54 @@ static bool compare(Cascade &m, const std::vector<int32_t> &seed) {
     m.reset();
     return exact;
 }
+// A check of n tokens of which k are kept leaves the state of k tokens read one at a time, and its rows are a decode step's logits
+static bool compare_check(Cascade &m, const std::vector<int32_t> &seed) {
+    bool all = true;
+    std::vector<float> one(m.n_vocab()), row(m.n_vocab());
+    for (auto [n, k] : {std::pair<int, int>{2, 1}, {5, 5}, {8, 3}, {8, 8}}) {
+        std::vector<int32_t> lead, cols;
+        for (int i = 0; i < 40; i++)
+            lead.push_back(seed[i % seed.size()]);
+        for (int i = 0; i < n; i++)
+            cols.push_back(seed[(i * 3 + 1) % seed.size()]);
+        m.reset();
+        m.prefill(lead);
+        m.check(cols.data(), n);
+        std::vector<std::vector<float>> rows(k, row);
+        for (int i = 0; i < k; i++)
+            m.check_logits_to_host(rows[i].data(), i);
+        int32_t id[8];
+        float val[8];
+        m.topk(1, 8, id, val);
+        std::vector<int> order(m.n_vocab());
+        for (int i = 0; i < m.n_vocab(); i++)
+            order[i] = i;
+        std::partial_sort(order.begin(), order.begin() + 8, order.end(), [&](int a, int b) { return rows[0][a] > rows[0][b] || (rows[0][a] == rows[0][b] && a < b); });
+        bool top = true;
+        for (int i = 0; i < 8; i++)
+            top = top && id[i] == order[i] && val[i] == rows[0][order[i]];
+        m.keep(k);
+        G9_CK(hipDeviceSynchronize());
+        auto got = CascadeFixture::snapshot(m);
+        m.reset();
+        m.prefill(lead);
+        bool logits = true;
+        for (int i = 0; i < k; i++) {
+            m.decode(cols[i]);
+            m.logits_to_host(one.data());
+            logits = logits && one == rows[i];
+        }
+        G9_CK(hipDeviceSynchronize());
+        auto want = CascadeFixture::snapshot(m);
+        // the snapshot ends with the last decode's logits, which a check keeps elsewhere: compare the state and the KV rows
+        const size_t n_state = want.size() - 4 * m.n_vocab();
+        const bool state = std::equal(want.begin(), want.begin() + n_state, got.begin());
+        printf("check of %d, %d kept: state_equal=%d logits_equal=%d topk=%d\n", n, k, state, logits, top);
+        all = all && state && logits && top;
+    }
+    m.reset();
+    return all;
+}
 static int needle(Cascade &m, Text &tx, int ctx) {
     std::string filler;
     for (int i = 0; i < 3500; i++)
@@ -128,6 +176,8 @@ int main(int argc, char **argv) try {
         return needle(m, tx, ctxSize);
     if (!compare(m, tokens))
         return 3;
+    if (!compare_check(m, tokens))
+        return 4;
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
     mp.load_mode = LLAMA_LOAD_MODE_MMAP;
