@@ -1195,19 +1195,19 @@ __global__ void __launch_bounds__(256) k_fold_v4_select_pages(
 //     - FlashPrefill V2 64-bin histogram single-pass selection + edge pinning (0, M-2, M-1).
 // ============================================================================
 __global__ void __launch_bounds__(256) k_fold_v4_prep_q_prefill(
-    const void  * __restrict__ d_q,             // [nt, H, d] post-RoPE (FP32 or FP16)
+    const void  * __restrict__ d_q,             // post-RoPE query (FP32 or FP16)
     const float * __restrict__ d_rope_freq,     // [rope_dims/2]
     const float * __restrict__ d_ir_mask,       // [d]
     int8_t      * __restrict__ d_pf_q_ir_i8,    // [Hkv, n_qgroups, G, d]
     float       * __restrict__ d_pf_q_ir_scale, // [Hkv, n_qgroups, G]
     float       * __restrict__ d_pf_q_ir_nrm2,  // [Hkv, n_qgroups, G]
-    int H, int G, int d, int rope_dims, int pbase, int nt, int n_qgroups, int q_is_f16
+    int H, int G, int d, int rope_dims, int pbase, int nt, int n_qgroups, int q_is_f16,
+    size_t q_tok_stride, size_t q_hkv_stride
 ) {
     const int b    = blockIdx.x;
     const int g    = blockIdx.y;
     const int h    = blockIdx.z;
     const int t    = threadIdx.x;
-    const int qh   = h * G + g;
     const int half = rope_dims >> 1;
     const int ri   = (t < half) ? t : (t - half);
 
@@ -1233,7 +1233,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_prep_q_prefill(
 
     const float  * q_f32 = reinterpret_cast<const float  *>(d_q);
     const __half * q_f16 = reinterpret_cast<const __half *>(d_q);
-    const size_t q_off = ((size_t) tok * H + qh) * d + t;
+    const size_t q_off = (size_t) tok * q_tok_stride + (size_t) h * q_hkv_stride + (size_t) g * d + t;
     const float q_post = (t < d) ? (q_is_f16 ? __half2float(q_f16[q_off]) : q_f32[q_off]) : 0.0f;
     if (t < d) s_q[t] = q_post;
     __syncthreads();
@@ -2760,7 +2760,9 @@ int FoldKvCache::materialize_sparse_prefill(const void * d_q, bool q_is_f16,
                                             __half * d_K_lin, __half * d_V_lin,
                                             const __half * d_K_hot, const __half * d_V_hot,
                                             int pbase, int nt, float attn_scale, hipStream_t stream,
-                                            FoldKvLayout lin_layout, FoldKvLayout hot_layout) {
+                                            FoldKvLayout lin_layout, FoldKvLayout hot_layout,
+                                            size_t q_tok_stride, size_t q_hkv_stride,
+                                            bool strict_causal) {
     if (!impl_->ready || pbase <= 0) return pbase;
     g_fold_ingest_pipes[impl_->device_id].wait_on(stream);
     const FoldKvConfig & cfg = impl_->cfg;
@@ -2774,6 +2776,7 @@ int FoldKvCache::materialize_sparse_prefill(const void * d_q, bool q_is_f16,
     const int tail_n           = std::max(0, pbase - cold_end);
     static const bool pf_k_fixed    = std::getenv("G9_FOLD_PF_K_FIXED") && std::atoi(std::getenv("G9_FOLD_PF_K_FIXED")) != 0;
     static const bool pf_mean_sum   = std::getenv("G9_FOLD_PF_MEAN_SUM") && std::atoi(std::getenv("G9_FOLD_PF_MEAN_SUM")) != 0;
+    static const bool pf_causal     = std::getenv("G9_FOLD_CAUSAL") && std::atoi(std::getenv("G9_FOLD_CAUSAL")) != 0;
     const int k_pf             = pf_k_fixed ? impl_->pf_k
                                             : std::min(FOLD_MAX_PF_K, std::max(impl_->pf_k, (M + 2) / 3));
     const int n_sum            = (pf_mean_sum && M > k_pf && impl_->d_v_page_mean) ? std::min(cfg.C, M - k_pf) : 0;
@@ -2781,7 +2784,7 @@ int FoldKvCache::materialize_sparse_prefill(const void * d_q, bool q_is_f16,
     const int sparse_tail_base = summary_base + n_sum;
     const int n_sparse_prefix  = sparse_tail_base + tail_n;
 
-    if (!impl_->use_sparse_pf || impl_->skip_radar || !d_q || nt <= 0 ||
+    if (strict_causal || pf_causal || !impl_->use_sparse_pf || impl_->skip_radar || !d_q || nt <= 0 ||
         M <= k_pf || (n_sparse_prefix + nt) > pbase) {
         materialize_prefill(d_K_lin, d_V_lin, d_K_hot, d_V_hot, pbase, stream, lin_layout, hot_layout);
         return pbase;
@@ -2799,13 +2802,16 @@ int FoldKvCache::materialize_sparse_prefill(const void * d_q, bool q_is_f16,
     }
 
     const int n_qgroups = std::max(1, std::min(FOLD_PF_QGROUPS, nt));
+    const size_t q_ts = q_tok_stride ? q_tok_stride : (size_t) H * d;
+    const size_t q_hs = q_hkv_stride ? q_hkv_stride : (size_t) G * d;
 
     // 1. Extract XAttention unaveraged strided probes + Prism spectral RMS energy calibration
     hipLaunchKernelGGL(
         k_fold_v4_prep_q_prefill, dim3(n_qgroups, G, Hkv), dim3(256), 0, stream,
         d_q, impl_->d_rope_freq, impl_->d_ir_mask,
         impl_->d_pf_q_ir_i8, impl_->d_pf_q_ir_scale, impl_->d_pf_q_ir_nrm2,
-        H, G, d, cfg.rope_dims, pbase, nt, n_qgroups, q_is_f16 ? 1 : 0
+        H, G, d, cfg.rope_dims, pbase, nt, n_qgroups, q_is_f16 ? 1 : 0,
+        q_ts, q_hs
     );
 
     // 2. Hardware sdot4 radar scoring over all M cold pages (bath-centered K + variance protection)

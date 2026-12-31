@@ -2294,7 +2294,8 @@ void Inkling::layer(int vi, const float * const * msgs) {
     const DStepSlot * bs = bat_ ? step_.dev()->s : nullptr;
     const int64_t kvs = (int64_t) (vs.kvb / 2);
     float * sk = cs, * sv = cs + 3 * CK, * sa = cs + 6 * CK, * sf = cs + 6 * CK + 3 * E;
-    const int pos0 = (!bat_ && vi < (int) slim_past_.size()) ? slim_past_[vi] : n_past_;
+    const bool slim_on = kv_fold_ && !bat_ && S_ == 1 && fold_kv_slim_enabled();
+    const int pos0 = (slim_on && vi < (int) slim_past_.size()) ? slim_past_[vi] : n_past_;
     const int ext = vs.swa ? c.n_swa : c.rel_extent;
     const bool use_fold = kv_fold_ && !vs.swa && !bat_ && vs.fold_kv;
     const FoldKvLayout hot_lay{(size_t) D, (size_t) vs.kv_rows * (size_t) D};
@@ -2360,7 +2361,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
         if (c.rel_extent <= FOLD_CHUNK_SIZE * 4) {
             pf_pos0 = vs.fold_kv->materialize_sparse_prefill(
                 q, false, pf_k_.as<__half>(), pf_v_.as<__half>(), kcache, vcache,
-                pos0, T, 1.0f / sqrtf((float) D), st_, lin_lay, hot_lay);
+                pos0, T, 1.0f / sqrtf((float) D), st_, lin_lay, hot_lay, 0, 0, all_);
         } else {
             vs.fold_kv->materialize_prefill(
                 pf_k_.as<__half>(), pf_v_.as<__half>(), kcache, vcache,
@@ -2640,8 +2641,9 @@ void Inkling::run(const float * in, int nt, bool all) {
     curp_ = h0;
     std::vector<const float *> & blocks = blocks_;
     blocks.clear();
-    if (!bat_ && (int) slim_past_.size() != (int) vis_.size()) slim_past_.assign(vis_.size(), n_past_);
-    const bool do_slim = kv_fold_ && !bat_ && !all && !img_rows_ && S_ == 1 && fold_kv_slim_enabled() && nt >= 256;
+    const bool slim_on = kv_fold_ && !bat_ && S_ == 1 && fold_kv_slim_enabled();
+    if (slim_on && (int) slim_past_.size() != (int) vis_.size()) slim_past_.assign(vis_.size(), n_past_);
+    const bool do_slim = slim_on && !all && !img_rows_ && nt >= 256;
     const int slim_start = fold_kv_slim_start_layer((int) vis_.size());
     bool slimmed_now = false;
     size_t TE = (size_t) nt_ * E;
@@ -2659,7 +2661,7 @@ void Inkling::run(const float * in, int nt, bool all) {
     };
     auto run_visit = [&](int v_idx, const float * const * msgs) {
         layer(v_idx, msgs);
-        if (!bat_ && v_idx < (int) slim_past_.size()) slim_past_[v_idx] += nt_;
+        if (slim_on && v_idx < (int) slim_past_.size()) slim_past_[v_idx] += nt_;
     };
     int vi = 0;
     for (int b = 0; b < c.loop_start; ++b) { maybe_slim(vi); run_visit(vi++, nullptr); }

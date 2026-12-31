@@ -215,13 +215,17 @@ public:
     // scores all cold pages via the M_IR INT8 radar + variance protection, unpacks the top-k_pf
     // cold pages + 1 FlashPrefill V2 zero-order mean-correction summary page covering unselected
     // cold pages + hot sinks/tail + new chunk into d_K_lin[0..n_sparse+nt-1], and returns n_sparse.
-    // Falls back to dense materialize_prefill() and returns pbase when G9_FOLD_PF_SPARSE=0 or when
-    // cold pages are too few for disjoint compaction.
+    // Falls back to dense materialize_prefill() and returns pbase when G9_FOLD_PF_SPARSE=0,
+    // G9_FOLD_CAUSAL=1, strict_causal is true, or cold pages are too few for disjoint compaction.
+    // q_tok_stride / q_hkv_stride optionally override the default [nt, Hkv, G, d] query strides
+    // (0 uses H*d and G*d respectively, e.g. Glimmer pf_f16 uses [Hkv, nt, G, d]).
     int materialize_sparse_prefill(const void * d_q, bool q_is_f16,
                                    __half * d_K_lin, __half * d_V_lin,
                                    const __half * d_K_hot, const __half * d_V_hot,
                                    int pbase, int nt, float attn_scale, hipStream_t stream,
-                                   FoldKvLayout lin_layout = {}, FoldKvLayout hot_layout = {});
+                                   FoldKvLayout lin_layout = {}, FoldKvLayout hot_layout = {},
+                                   size_t q_tok_stride = 0, size_t q_hkv_stride = 0,
+                                   bool strict_causal = false);
 
     // Prefill helper (ring mode): pack newly aged-out cold pages from linear d_K_lin/d_V_lin
     // into KIVI-3 and update the compact FP16 hot ring buffer d_K_hot/d_V_hot.

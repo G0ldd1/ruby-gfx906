@@ -129,6 +129,7 @@ public:
     int rewind_floor(int want) const { return want <= 0 ? 0 : want >= min_rewind() ? want : 0; }
     int swa_base() const { return sbase_; }   // the oldest position the sliding-window rings hold
     int swa_rows() const { return W_; }
+    bool kv_fold() const { return kv_fold_; }
 
     // ---- checkpoints (ckpt.h) of a state at n_past(): what a rewind below min_rewind() cannot rebuild
     // state_regions(rank): the sliding-window rings on card `rank` (0: home; 1: peer, empty when not tensor-split).
@@ -229,7 +230,7 @@ private:
     const float * pass_head(int nt, int lm, float * host);
     const float * prefill_any(const int32_t * toks, const float * rows, int n, float * all_logits);
     void upload_rows(const float * rows, int nt);
-    void layer(int il, int nt, int p0, bool gemm, bool pf_f16);   // gemm: the matmuls through gemm_ (pf_f16: fused fp16 prefill path)
+    void layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool strict_causal = false);   // gemm: the matmuls through gemm_ (pf_f16: fused fp16 prefill path)
     void attn_dec(int il, int nt, int p0);    // nt <= nb_: split-K attention (decode / verify / a matvec pass)
     void attn_pf(int il, int nt, int p0);     // prefill chunk: K-tiled online-softmax rocBLAS
     void attn_pf_h(int il, int nt, int p0, const void * q_scaled, const void * fg_gate, int64_t fg_stride, int64_t gate_off, void * ao_h);

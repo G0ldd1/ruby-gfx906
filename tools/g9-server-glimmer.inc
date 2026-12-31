@@ -1236,11 +1236,13 @@ private:
         m_->select(0);
         fprintf(stderr, "g9-server: Muse Glimmer: %.0f MB a checkpoint%s%s\n", (b[0] + b[1]) / 1048576.0,
                 sys_checkpoint ? ", one where the system prompt ends" : "", edit_checkpoint ? ", one before the last message's end" : "");
-        if (chat_resume_mb > 0) {   // one archive for all slots: a conversation comes back in whichever slot its request takes
+        if (chat_resume_mb > 0 && !m_->kv_fold()) {   // one archive for all slots: a conversation comes back in whichever slot its request takes
             const int ranks = S_[0]->part[1].empty() ? 1 : 2;
             for (int k = 0; k < ranks; ++k) arch_[k] = std::make_unique<ConvArchive>((chat_resume_mb << 20) / ranks, b[k]);
             part_bytes_ = b[0];
             fprintf(stderr, "g9-server: Muse Glimmer: chat resume: up to %zu MB of host RAM\n", chat_resume_mb);
+        } else if (chat_resume_mb > 0 && m_->kv_fold()) {
+            fprintf(stderr, "g9-server: Muse Glimmer: --chat-resume is disabled under --kv fold\n");
         }
     }
     // G9_GL_PREFIX_SHARE: off unless it says session or all (a value it does not know is off, and said so)

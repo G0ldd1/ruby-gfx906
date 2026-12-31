@@ -302,7 +302,7 @@ private:
     void layer_gdn(int il);
     void layer_gdn_n(int il, int nt, const int * slots = nullptr, int C = 0, const float *projected = nullptr);   // slots: nt / C of them, C columns each              // forward_n: no state write, saves k / v / gates for commit
     void layer_gdn_pf(int il, int nt);             // prefill: the chunk's tokens, state committed
-    void layer_attn(int il, const int pos4[4], int nt, int pbase);
+    void layer_attn(int il, const int pos4[4], int nt, int pbase, bool strict_causal = false);
     void layer_ffn(int il, int nt = 1);
     // SwiGLU on xn_ (nt rows) into out: the dense FFN (ffn_gate / up / down) or qwen35moe's shared expert (*_shexp)
     void ffn_dense(int il, int nt, const char * gate, const char * up, const char * down, float * out);

@@ -4176,7 +4176,7 @@ static bool attn2_on() {
     return on;
 }
 
-void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
+void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase, bool strict_causal) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, hd = c.head_dim;
     const bool r8 = c.qwen4 && q4_r8_on() && nt >= 1 && nt <= 5 && nt <= mv_cols_ && !attn_old_ &&
@@ -4249,7 +4249,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
             if (use_sparse_pf)
                 pf_base = fold_kv_[il]->materialize_sparse_prefill(
                     q_.as<float>(), false, pfk, pfv, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(),
-                    pbase, nt, c.attn_scale, st_);
+                    pbase, nt, c.attn_scale, st_, {}, {}, 0, 0, strict_causal);
             else
                 fold_kv_[il]->materialize_prefill(pfk, pfv, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), pbase, st_);
         }
@@ -4958,8 +4958,9 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
         for (int i = 0; i < P; ++i) embed_row(f_, *emb_, toks[s + i], hrow_.data() + (size_t) i * E);
         G9_CK(hipMemcpyAsync(xres_[cur_].p, hrow_.data(), (size_t) P * E * 4, hipMemcpyHostToDevice, st_));
         const int pp0 = n_past_ + pos_off_;
-        if ((int) slim_past_.size() != c.n_layer) slim_past_.assign(c.n_layer, n_past_);
-        const bool do_slim = kv_fold_ && !c.qwen4 && !split_ && !ts_ && !all_logits && !mtp_on_ && !cap_dst_ && fold_kv_slim_enabled() && P >= 256;
+        const bool slim_on = kv_fold_ && !c.qwen4 && !split_ && !ts_ && fold_kv_slim_enabled();
+        if (slim_on && (int) slim_past_.size() != c.n_layer) slim_past_.assign(c.n_layer, n_past_);
+        const bool do_slim = slim_on && !all_logits && !mtp_on_ && !cap_dst_ && P >= 256;
         const int slim_start = fold_kv_slim_start_layer(c.n_layer);
         int P_cur = P;
         const float * pend = nullptr;
@@ -4970,16 +4971,16 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
                 P_cur = fold_kv_slim_compact(xres_[cur_].as<float>(), xres_[cur_].as<float>(), P_cur, E, n_past_, fold_kv_slim_keep_ratio(), st_, pend);
                 pend = nullptr;
             }
-            const int p_il = slim_past_[il];
+            const int p_il = slim_on ? slim_past_[il] : n_past_;
             int pos4[4] = {p_il + pos_off_, p_il + pos_off_, p_il + pos_off_, p_il + pos_off_};
             norm_q8(pend, Vv(L(il, "attn_norm.weight")), P_cur);
-            if (c.is_recr(il)) layer_gdn_pf(il, P_cur); else layer_attn(il, pos4, P_cur, p_il);
+            if (c.is_recr(il)) layer_gdn_pf(il, P_cur); else layer_attn(il, pos4, P_cur, p_il, all_logits != nullptr);
             ts_sum(t_.as<float>(), (size_t) P_cur * E);
             norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), P_cur);
             layer_ffn(il, P_cur);
             ts_sum(t_.as<float>(), (size_t) P_cur * E);
             pend = t_.as<float>();
-            slim_past_[il] += P_cur;
+            if (slim_on) slim_past_[il] += P_cur;
         }
         (void) pp0;
         P_last = P_cur;
@@ -5117,11 +5118,12 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
     if (pos4in) for (int i = 0; i < 4; ++i) pos4[i] = pos4in[i];
     auto body = [&]() {
     const float * pend = nullptr;   // residual not yet added (the last FFN output): fused into the next norm
-    if ((int) slim_past_.size() != c.n_layer) slim_past_.assign(c.n_layer, n_past_);
+    const bool slim_on = kv_fold_ && !c.qwen4 && !split_ && !ts_ && fold_kv_slim_enabled();
+    if (slim_on && (int) slim_past_.size() != c.n_layer) slim_past_.assign(c.n_layer, n_past_);
     for (int il = 0; il < c.n_layer; ++il) {
         if (split_ && il == split_) { hop_x(pend, 1); pend = nullptr; }
         norm_q8(pend, Vv(L(il, "attn_norm.weight")));
-        const int p_il = (kv_fold_ && !c.qwen4) ? slim_past_[il] : n_past_;
+        const int p_il = slim_on ? slim_past_[il] : n_past_;
         int pos4_il[4] = {p_il + pos_off_, p_il + pos_off_, p_il + pos_off_, p_il + pos_off_};
         if (pos4in) for (int i = 0; i < 4; ++i) pos4_il[i] = pos4in[i];
         if (c.is_recr(il)) layer_gdn(il); else layer_attn(il, pos4_il, 1, p_il);
@@ -5130,7 +5132,7 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
         layer_ffn(il);
         ts_sum(t_.as<float>(), E);
         pend = t_.as<float>();
-        slim_past_[il] += 1;
+        if (slim_on) slim_past_[il] += 1;
     }
     norm_q8(pend, Vv("output_norm.weight"));
     const bool tied = f_.find("output.weight") == nullptr;

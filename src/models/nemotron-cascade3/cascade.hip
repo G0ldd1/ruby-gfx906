@@ -1122,8 +1122,9 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
             }
         };
         constexpr int n_layers = (int) (sizeof(e.layers) / sizeof(e.layers[0]));
-        if ((int) slim_past.size() != n_layers) slim_past.assign(n_layers, pos);
-        const bool do_slim = kv_fold_ && fold_kv_slim_enabled() && batch >= 256;
+        const bool slim_on = kv_fold_ && fold_kv_slim_enabled();
+        if (slim_on && (int) slim_past.size() != n_layers) slim_past.assign(n_layers, pos);
+        const bool do_slim = slim_on && batch >= 256;
         const int slim_start = fold_kv_slim_start_layer(n_layers);
         int nt_cur = batch;
         for (int li = 0; li < n_layers; ++li) {
@@ -1131,7 +1132,7 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
             if (do_slim && li == slim_start) {
                 nt_cur = fold_kv_slim_compact(x, x, nt_cur, 2688, pos, fold_kv_slim_keep_ratio(), stream);
             }
-            const int pos_l = slim_past[li];
+            const int pos_l = slim_on ? slim_past[li] : pos;
             norm<<<nt_cur, 64, 0, stream>>>(y, x, l.norm, 2688);
             lap("norm");
             if (l.in) {
@@ -1269,7 +1270,7 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
             residual<<<dim3(42, nt_cur), 64, 0, stream>>>(x, z, l.up ? c : nullptr, scores,
                                                          nt_cur > 1 && !l.affine ? perm : nullptr);
             lap("residual");
-            slim_past[li] += nt_cur;
+            if (slim_on) slim_past[li] += nt_cur;
         }
         if (output) {
             norm<<<1, 64, 0, stream>>>(y, x + (nt_cur - 1) * 2688, e.finalNorm, 2688);

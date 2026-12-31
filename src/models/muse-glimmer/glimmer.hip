@@ -1420,9 +1420,13 @@ std::vector<StateRegion> Glimmer::state_regions(int rank) const {
 std::vector<StateRegion> Glimmer::seq_regions(int rank, int n) const {
     if (pipe_) const_cast<Glimmer *>(this)->pipe_gate(-1);
     if (rank == 1) return ts_ ? ts_->peer->seq_regions(0, n) : std::vector<StateRegion>{};
+    if (kv_fold_) throw std::runtime_error("glimmer: seq_regions / chat-resume is not supported with --kv fold");
     std::vector<StateRegion> r;
     for (int il = 0; il < c_.n_layer; ++il)
-        if (!c_.is_swa[il]) { r.push_back({kc_[il].p, (size_t) n * k_rb_}); r.push_back({vc_[il].p, (size_t) n * v_rb_}); }
+        if (!c_.is_swa[il]) {
+            r.push_back({kc_[il].p, std::min((size_t) n * k_rb_, kc_[il].n)});
+            r.push_back({vc_[il].p, std::min((size_t) n * v_rb_, vc_[il].n)});
+        }
     return r;
 }
 
@@ -1727,7 +1731,7 @@ void Glimmer::attn_pf(int il, int nt, int p0) {
     attn_pf_h(il, nt, p0, nullptr, nullptr, 0, 0, nullptr);
 }
 
-void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
+void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool strict_causal) {
     const GlimmerConfig & c = c_;
     auto kv_tags = [&](auto && launch) {   // the KV format as template arguments
         const std::true_type on; const std::false_type no;
@@ -1759,7 +1763,8 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
             // q_ is already scaled by c.attn_scale in k_gl_qk_h, so pass attn_scale = 1.0f
             pf_p0 = fold_kv_[il]->materialize_sparse_prefill(
                 q_.p, true, fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
-                kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, 1.0f, st_);
+                kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, 1.0f, st_,
+                {}, {}, (size_t) (Hq / Hkv) * HD, (size_t) nt * (Hq / Hkv) * HD, strict_causal);
         }
         if (use_fold) {
             fold_kv_[il]->ingest_prefill(fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
@@ -1847,7 +1852,8 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
         if (pf)
             pf_p0 = fold_kv_[il]->materialize_sparse_prefill(
                 q_.as<float>(), false, fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
-                kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, c.attn_scale, st_);
+                kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, c.attn_scale, st_,
+                {}, {}, 0, 0, strict_causal);
         else
             fold_kv_[il]->materialize_prefill(fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
                                               kc_[il].as<__half>(), vc_[il].as<__half>(), p0, st_);
@@ -1977,8 +1983,9 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host, bo
     else
         launch_mix<0, false, false, true>(nt, c.n_embd, t_.as<float>(), nullptr, nullptr, c.eps, xres_[cur_].as<float>(),
             V(0, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_);
-    if ((int) slim_past_.size() != c.n_layer) slim_past_.assign(c.n_layer, p0);
-    const bool do_slim = kv_fold_ && !ts_ && !multi_ && lm != 2 && !tap_on_ && fold_kv_slim_enabled() && nt >= 256;
+    const bool slim_on = kv_fold_ && !ts_ && !multi_ && fold_kv_slim_enabled();
+    if (slim_on && (int) slim_past_.size() != c.n_layer) slim_past_.assign(c.n_layer, p0);
+    const bool do_slim = slim_on && lm != 2 && !tap_on_ && nt >= 256;
     const int slim_start = fold_kv_slim_start_layer(c.n_layer);
     int nt_cur = nt;
     for (int il = 0; il < c.n_layer; ++il) {
@@ -2000,15 +2007,15 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host, bo
                     V(il, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_);
             cur_ ^= 1;
         }
-        const int p0_il = slim_past_[il];
+        const int p0_il = slim_on ? slim_past_[il] : p0;
         const int saved_ring = ring_;
         if (c.is_swa[il] && p0_il != p0) {
             int dummy_sb = sbase_;
             ring_ = swa_ring_of(p0_il, nt_cur, dummy_sb);
         }
-        layer(il, nt_cur, p0_il, gemm, pf_f16);
+        layer(il, nt_cur, p0_il, gemm, pf_f16, lm == 2);
         ring_ = saved_ring;
-        slim_past_[il] += nt_cur;
+        if (slim_on) slim_past_[il] += nt_cur;
     }
     if (tap_on_ && !taps_.empty() && rank_ == 0) {
         tap_n_ = nt_cur; tap_p0_ = p0;

@@ -1662,8 +1662,9 @@ private:
         G9_CK(hipMemcpyAsync(x, b.tokens.data, size_t(nt)*e*sizeof(float), hipMemcpyHostToDevice, s()));
         b.gemm.begin();
         replicate<<<dim3(grid(e), nt), block, 0, s()>>>(x, b.streams, e);
-        if ((int) slim_past.size() != cfg.layers) slim_past.assign(cfg.layers, pos);
-        const bool do_slim = kv_fold_ && !draft && fold_kv_slim_enabled() && nt >= 256;
+        const bool slim_on = kv_fold_ && !draft && fold_kv_slim_enabled();
+        if (slim_on && (int) slim_past.size() != cfg.layers) slim_past.assign(cfg.layers, pos);
+        const bool do_slim = slim_on && nt >= 256;
         const int slim_start = fold_kv_slim_start_layer(cfg.layers);
         int nt_cur = nt;
         auto read_rows = [&](const float * hc, const float * weight, float * y) {
@@ -1681,7 +1682,7 @@ private:
             const auto & w = layer_weights[i];
             read_rows(w.attn.read, w.attn_norm, x);
             if (cfg.expert_ff[i]) read_rows(w.hc_moe_read, w.ffn_pre_exp_norm, b.work[1]);
-            if (cfg.kv_heads[i]) batch_attend(w, layers[i], nt_cur, i, slim_past[i]);
+            if (cfg.kv_heads[i]) batch_attend(w, layers[i], nt_cur, i, slim_on ? slim_past[i] : pos);
             else batch_recurrent(w, layers[i], nt_cur);
             write_rows(w.attn);
             if (cfg.dense_ff[i] || cfg.expert_ff[i]) {
@@ -1689,7 +1690,7 @@ private:
                 batch_ffn(w, i, nt_cur);
                 write_rows(w.ffn);
             }
-            slim_past[i] += nt_cur;
+            if (slim_on) slim_past[i] += nt_cur;
         }
         if (draft) {   // every row's output: the head pairs each with the token after it
             G9_CK(hipMemcpyAsync(b.hidden, work[0], e*sizeof(float), hipMemcpyDeviceToDevice, s()));

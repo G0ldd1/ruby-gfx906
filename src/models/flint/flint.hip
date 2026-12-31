@@ -939,7 +939,7 @@ void Flint::layer(int il) {
             if (T > 1 && !vb_ && pf_attn) {
                 pf_past = fold_kv_[il]->materialize_sparse_prefill(
                     q_.as<float>(), false, k_dst, v_dst, (const __half *) ly.k.p, (const __half *) ly.v.p,
-                    n_past_, T, scale, st_, pf_lay, hot_lay);
+                    n_past_, T, scale, st_, pf_lay, hot_lay, 0, 0, all_);
             } else {
                 fold_kv_[il]->materialize_prefill(k_dst, v_dst, (const __half *) ly.k.p, (const __half *) ly.v.p,
                                                   n_past_, st_, pf_lay, hot_lay);
@@ -1051,8 +1051,9 @@ void Flint::run(int nt, bool all) {
     nt_ = nt; all_ = all;
     vb_ = !kv_fold_ && nt > 1 && nt <= FLINT_VB && flint_vb();
     norm_ready_ = shexp_done_ = false;
-    if ((int) slim_past_.size() != c.n_layer) slim_past_.assign(c.n_layer, n_past_);
-    const bool do_slim = kv_fold_ && fold_kv_slim_enabled() && !all && !vb_ && nt >= 256;
+    const bool slim_on = kv_fold_ && fold_kv_slim_enabled();
+    if (slim_on && (int) slim_past_.size() != c.n_layer) slim_past_.assign(c.n_layer, n_past_);
+    const bool do_slim = slim_on && !all && !vb_ && nt >= 256;
     const int slim_start = fold_kv_slim_start_layer(c.n_layer);
     int nt_cur = nt;
     const int saved_past = n_past_;
@@ -1063,9 +1064,9 @@ void Flint::run(int nt, bool all) {
             nt_ = nt_cur;
             norm_ready_ = false;
         }
-        n_past_ = slim_past_[il];
+        n_past_ = slim_on ? slim_past_[il] : saved_past;
         layer(il);
-        slim_past_[il] += nt_cur;
+        if (slim_on) slim_past_[il] += nt_cur;
     }
     n_past_ = saved_past;
     const float * x = all ? h_.as<float>() : h_.as<float>() + (size_t) (nt_cur - 1) * E;
