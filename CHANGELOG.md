@@ -19,13 +19,18 @@ Text and pictures, one chat, on one 32 GB card. By slvragon ([#144](https://gith
 - **NemoChonk** reads a prompt of 5,115 tokens in 9.4 s, down from 20.1 s. Replies can be worded slightly differently from 2.2.4's. `G9_NEMO_UB=64` goes back.
 - **Nemotron Cascade-3** reads prompts more than twice as fast, and no longer slows down in long chats. In slvragon's test on 2.2.4, reading 29,481 tokens went from 114 s to 30 s, and writing after them from 43.5 to 115 tok/s. Replies can be worded differently from 2.2.4's. `G9_CASCADE_GEMM=0` and `G9_CASCADE_KEYS=0` go back. By slvragon ([#147](https://github.com/G0ldd1/ruby-gfx906/pull/147)).
 - **Nemotron Cascade-3** writes faster where a reply repeats part of the chat, such as a file being edited: 306 tok/s instead of 128 on slvragon's rewrite test. New text is as fast as before. `G9_CASCADE_LOOKUP=0` goes back. By slvragon ([#148](https://github.com/G0ldd1/ruby-gfx906/pull/148)).
+- **Nemotron Cascade-3** reads prompts closer to how it writes: `ssm_out` stays in full precision and rounding matches. In akashskypatel's test the top token agreed 95.98 % of the time, up from 95.49 %. It uses 42 MB more VRAM. `G9_CASCADE_SSM_OUT_F32=0` goes back to half precision. By akashskypatel ([#147](https://github.com/G0ldd1/ruby-gfx906/pull/147#issuecomment-8244325029)).
 - The kernels for IQ2 and IQ3 experts behind both are by glock2how.
 - **NemoChonk in long chats:** past 2,048 tokens it chooses the earlier tokens to look at 4 to 6 times faster, for prompts and for every reply token, with the same choice. Prompts score them in one matrix product (`G9_NEMO_SCORES`). Both by akashskypatel ([#126](https://github.com/G0ldd1/ruby-gfx906/pull/126)).
+- **NemoChonk's attention** reads each earlier token once for 16 heads. With it and a new expert grouping that 2.2.5 does not take, akashskypatel read 8,650 tokens in 19.2 s instead of 24.4 s. Replies can be worded differently. `G9_NEMO_KEYS=0` goes back. By akashskypatel ([#126](https://github.com/G0ldd1/ruby-gfx906/pull/126#issuecomment-8246023296)).
 - **Qwen3.5 4B and 9B** keep the chat between turns with thinking off. They used to read all of it again. At 20,000 tokens the next turn is read in 1.0 s instead of 15.3 s on the 4B, and 1.5 s instead of 27.6 s on the 9B. The reply is the same as after reading everything again. In prompts over 1,024 tokens it can be worded differently from 2.2.4's. `G9_TOOL_CHECKPOINT=0` goes back.
 
 ### Faster chats on Muse Glimmer
 
 - With one chat on one card, a request no longer waits until the chat is saved to system RAM. That takes about 30 ms off each request. It uses one checkpoint more VRAM (142 MB in the test), and is skipped when less than 1 GB would be left. `G9_GL_CKPT_BG=0` goes back. By zk35-de ([#143](https://github.com/G0ldd1/ruby-gfx906/pull/143)).
+- New chats that start with the same long text, such as a system prompt, no longer read all of it again from the third chat on: 2.0 s instead of 21.4 s in zk35-de's test. It needs no setting. `G9_GL_CKPT_FORK=0` goes back. By zk35-de ([#150](https://github.com/G0ldd1/ruby-gfx906/pull/150)).
+- Writing without a drafter is 4 to 6 % faster in zk35-de's test, with the same replies. By zk35-de ([#151](https://github.com/G0ldd1/ruby-gfx906/pull/151)).
+- `G9_GL_ATTN_V2=1` (off by default) is about 1 % faster with 3, 5, 6 or 9 tokens a pass. By zk35-de ([#152](https://github.com/G0ldd1/ruby-gfx906/pull/152)).
 
 ### Fixed
 
