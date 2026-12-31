@@ -43,12 +43,19 @@ By zk35-de, with the figures from their MI50 at 150 W.
 - Writing without a drafter is 4 to 6 % faster in zk35-de's test, with the same replies. By zk35-de ([#151](https://github.com/G0ldd1/ruby-gfx906/pull/151)).
 - `G9_GL_ATTN_V2=1` (off by default) is about 1 % faster with 3, 5, 6 or 9 tokens a pass. By zk35-de ([#152](https://github.com/G0ldd1/ruby-gfx906/pull/152)).
 
+### Faster Inkling 2 Mini
+
+- With one chat, it writes faster where a reply repeats part of the chat, such as a text being corrected: 108 to 178 tok/s instead of 87 in slvragon's test. New text is about as fast as before, and the replies stay the same. `G9_INK_SPEC=0` goes back. By slvragon ([#159](https://github.com/G0ldd1/ruby-gfx906/pull/159)).
+
 ### Fixed
 
 - NemoChonk with MTP read prompts a token at a time near its longest context. At `--ctx 335872`, 2,087 tokens now take 7.3 s instead of 30.2 s.
 - A JSON schema that can't be enforced is no longer dropped in silence. The reply says so in the `X-Ruby-Warning` header, and chat completions list it in `warnings`. [API](docs/api.md#structured-output)
 - Qwen4 says at the start when there is too little free RAM for its n-gram table, and names the setting that helps.
 - Numbers in JSON replies and tool calls have a digit limit again, so a model that keeps writing digits no longer runs to the token limit. Whole numbers can have 20 digits, enough for any 64-bit ID. Found by slvragon ([#124](https://github.com/G0ldd1/ruby-gfx906/issues/124)).
+- With `RUBY_ADMISSION_QUEUE=1`, `ruby top` and other status reads no longer wait behind a running reply or take a place in the queue. By slvragon ([#157](https://github.com/G0ldd1/ruby-gfx906/pull/157)).
+- `ruby doctor --fix` removes a missing MTP head completely, `ruby profile import` keeps numbers as numbers, `ruby pull` no longer waits before the checksum, and `ruby add --env` and `--vram` explain a wrong value. By slvragon ([#157](https://github.com/G0ldd1/ruby-gfx906/pull/157)).
+- The console's "Check fit" works with up to eight cards. It refused more than two. Found by slvragon ([#157](https://github.com/G0ldd1/ruby-gfx906/pull/157)).
 
 ### Smaller things
 
