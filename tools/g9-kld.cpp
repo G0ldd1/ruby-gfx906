@@ -29,7 +29,7 @@ using namespace g9;
 int main(int argc, char ** argv) {
     if (argc < 3) { fprintf(stderr, "usage: g9-kld MODEL.gguf BASE.kldbase [--chunks N] [--prefill] [--kv f16|q8_0|tq4]\n"); return 1; }
     int max_chunks = 1 << 30, kv_type = 0;
-    bool lead = false;   // --prefill on Cascade-3 / NemoChonk / Gemma 4: the tokens before the first scored one in batches, as a server reads a prompt
+    bool lead = false;   // --prefill on Cascade-3 / NemoChonk: the tokens before the first scored one in batches, as a server reads a prompt
     bool pf = false;   // --prefill: every chunk through Qwen35::prefill (GEMM), all logits from it
     for (int i = 3; i < argc; ++i) {
         if (!strcmp(argv[i], "--chunks")) max_chunks = atoi(argv[++i]);
