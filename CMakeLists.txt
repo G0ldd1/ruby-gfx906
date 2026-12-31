@@ -55,7 +55,7 @@ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
 set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/adapter_stack.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp src/core/launch_vram.cpp src/models/nemochonk/nemochonk_config.cpp src/models/gemma4/gemma4_config.cpp)
-foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/gemm.hip src/core/model.cpp
+foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/base_cache.cpp src/core/device.hip src/core/dgraph.hip src/kernels/gemm.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
           src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip src/models/nemotron-cascade3/cascade.hip src/models/nemochonk/nemochonk.hip src/models/gemma4/gemma4.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
@@ -151,6 +151,7 @@ g9_tool(g9-nemochonk-test g9text)
 g9_tool(g9-gemma4-test g9text)
 g9_tool(g9-fit-test)   # the per-position cache charge shared by the fit plan and the DSA case (no GPU needed)
 g9_tool(g9-checkpoint-test)
+g9_tool(g9-base-test)        # base prompts: the three places, their budgets, damaged and foreign files (a card, no model)
 g9_tool(g9-repack-test)
 g9_tool(g9-mvtest)
 g9_tool(g9-shortlist-test)   # the draft head's shortlist kernels alone: identity, survival, time against the whole head

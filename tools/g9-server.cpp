@@ -44,6 +44,7 @@
 #include "flint_spec.h"
 #include "text.h"
 #include "ckpt.h"
+#include "base_cache.h"
 #include "img_ident.h"
 #include "vision.h"
 #include "g9-stream.h"
@@ -392,6 +393,52 @@ static size_t vision_reserve_extra() {
     return e ? (size_t) std::max(0, atoi(e)) * ((size_t) 1 << 20) : ((size_t) 512 << 20);
 }
 static int chat_resume_min = 512;
+// --base-cache MB (or G9_BASE_CACHE_MB), default 0 (off), Qwen models and Muse Glimmer: host RAM for base prompts, the system prompt
+// with the tools (BaseCache). Turns --sys-checkpoint on. A new chat with a kept one reads only its own messages, whatever other
+// clients did meanwhile. --base-dir DIR also keeps them on the disk (--base-disk MB), across restarts; --base-card MB also in
+// VRAM, given back after --base-card-idle seconds. --base-ram-idle: RAM given back too, when the prompt is on the disk.
+static size_t base_mb = 0, base_card_mb = 0, base_disk_mb = 8192;
+static int base_card_idle = 600, base_ram_idle = 0, base_min = 1024;   // base_min (G9_BASE_MIN): shorter ones are read
+static std::string base_dir, base_key;
+static bool base_per_card = false;   // --cards A,B: an engine a card, each with a directory of its own below base_dir
+
+// The store of one engine; who: its name in the log. `state`: a checkpoint's bytes. several: rows or state on two cards.
+static std::unique_ptr<BaseCache> make_base_cache(const char * who, size_t state, int dev, bool several) {
+    BaseCache::Options o;
+    o.ram = base_mb << 20; o.card = several ? 0 : base_card_mb << 20; o.disk = base_disk_mb << 20;
+    if (several && base_card_mb > 0) fprintf(stderr, "g9-server: %s: --base-card: one card only, not used\n", who);
+    o.card_idle = base_card_idle; o.ram_idle = base_ram_idle;
+    o.device = dev; o.dir = base_dir; o.key = base_key;
+    if (!o.dir.empty() && base_per_card) { (void) ::mkdir(o.dir.c_str(), 0700); o.dir += "/card" + std::to_string(dev); }
+    std::unique_ptr<BaseCache> b;
+    try { b = std::make_unique<BaseCache>(o, state); }
+    catch (const std::runtime_error & e) {   // the directory cannot be used: said, and the server goes on without it
+        fprintf(stderr, "g9-server: %s: %s: kept in RAM only\n", who, e.what());
+        o.dir.clear();
+        b = std::make_unique<BaseCache>(o, state);
+    }
+    fprintf(stderr, "g9-server: %s: base prompts: up to %zu MB of host RAM, %zu MB of the card%s; %zu found on the disk\n", who, base_mb, o.card >> 20,
+            o.dir.empty() ? "" : ", and the disk", b->stats().on_disk);
+    return b;
+}
+// T[0 .. n), the system prompt with the tools of a request whose prompt has been read: keep it. ck: the slot's checkpoints, taken while
+// it was read; rows(n): the KV regions of n tokens
+template <class Rows> static void keep_base_prompt(BaseCache & base, const char * who, const CheckpointStore & ck, const std::vector<int32_t> & T, int n, Rows && rows, hipStream_t st) {
+    if (n < std::max(1, base_min) || n >= (int) T.size() || std::any_of(T.begin(), T.begin() + n, [](int32_t t) { return t < 0; })) return;
+    if (base.touch(T, (size_t) n)) return;
+    const void * state = nullptr;
+    bool host = false;
+    ck.each_prefix_of(T, (size_t) n - 1, (size_t) n, [&](size_t, const void * p, bool h) { state = p; host = h; });
+    if (!state) return;   // the slot came here from a kept chat
+    const auto ta = clk::now();
+    const bool ok = base.put(T, (size_t) n, rows(n), state, host, st);
+    const auto t = base.stats();
+    fprintf(stderr, "g9-server: %s: base prompt: %s %d tokens in %.1f ms; %zu kept, %.0f MB in RAM, %.0f MB on the card\n", who, ok ? "kept" : "no room for", n,
+            std::chrono::duration<double, std::milli>(clk::now() - ta).count(), t.entries, t.ram / 1048576.0, t.card / 1048576.0);
+}
+static const char * base_from(BaseCache::From f) {
+    return f == BaseCache::From::card ? "the card, a base prompt" : f == BaseCache::From::ram ? "host RAM, a base prompt" : "the disk, a base prompt";
+}
 
 // Live per-slot telemetry for GET /slots (llama-server compatible, lock-free and per-Engine so --cards does not collide).
 struct LiveSlot {
@@ -474,14 +521,18 @@ public:
             S_[s].ck = std::make_unique<CheckpointStore>(m_->state_regions(), nv, ckpt_host_bytes() / n_slots);
         }
         m_->use_slot(0);
-        if (chat_resume_mb > 0) {   // the KV rows must be plain prefixes on one card, the state copied on the model's stream
+        if (chat_resume_mb > 0 || base_mb > 0) {   // the KV rows must be plain prefixes on one card, the state copied on the model's stream
             bool one_card = !m_->seq_regions(1).empty();
             // G9_SPLIT_RESUME=1 (default 0, opt-in): a layer split too, each card's rows and state on that card's stream. Measured
             // (issue 37, 2 cards, 6 agents on 4 slots): 47.3 s instead of 94.9 s, the replies those of kept slots; but against
             // 2.1.2's re-read (4 pi sessions on 2 slots, greedy) KLD 6-7e-4, top-1 99.7 %, 15 of 16 tool calls valid: not the bar
             const bool split_ok = m_->split() && !m_->tsplit() && getenv("G9_SPLIT_RESUME") && atoi(getenv("G9_SPLIT_RESUME")) != 0;
             if (!split_ok) for (auto & r : m_->state_regions()) one_card = one_card && !r.s;
-            if (one_card) {
+            // not on a layer split: a new server's first chat from the disk had other logprobs than the prompt read whole (up to 0.06)
+            if (one_card && base_mb > 0 && !m_->split()) base_ = make_base_cache("base cache", S_[0].ck->bytes_per_checkpoint(), dev, false);
+            else if (base_mb > 0) fprintf(stderr, "g9-server: --base-cache off: Qwen with host KV or on two cards\n");
+            if (chat_resume_mb == 0) {}
+            else if (one_card) {
                 arch_ = std::make_unique<ConvArchive>(chat_resume_mb << 20, S_[0].ck->bytes_per_checkpoint());
                 fprintf(stderr, "g9-server: chat resume: up to %zu MB of host RAM for conversations slots let go (%.0f MB state a checkpoint)\n",
                         chat_resume_mb, S_[0].ck->bytes_per_checkpoint() / 1048576.0);
@@ -882,13 +933,17 @@ private:
         if (rewind) pre.assign(T.begin(), T.begin() + std::min<size_t>(mtp_stale ? std::min(L, S.mtp_n) : L, N - 1));
         // chat resume: a kept conversation that covers more of T than this slot can give
         bool resumed = false;
-        if (arch_ && !S.scope && j.r.imgs.empty()) {
+        if ((arch_ || base_) && !S.scope && j.r.imgs.empty()) {
             ConvArchive::Ref ref;
-            const size_t ak = arch_->find(T, (size_t) N - 1, ref);
+            size_t ak = arch_ ? arch_->find(T, (size_t) N - 1, ref) : 0;
             std::vector<StateRegion> rows;
-            if (ak > (rewind ? S.ck->longest(pre) : L) && !(rows = m.seq_regions((int) ak)).empty()) {
-                const auto ta = clk::now();
-                arch_->load(ref, rows, m.state_regions(), st);
+            const size_t have = rewind ? S.ck->longest(pre) : L, nb = base_ ? base_->find(T, (size_t) N - 1) : 0;   // nb: a base prompt
+            const auto ta = clk::now();
+            BaseCache::From bf = BaseCache::From::none;
+            if (nb > have && nb > ak && !(rows = m.seq_regions((int) nb)).empty()) bf = base_->load(T, nb, rows, m.state_regions(), st);
+            if (bf != BaseCache::From::none) ak = nb;
+            if (bf != BaseCache::From::none || (ak > have && !(rows = m.seq_regions((int) ak)).empty())) {
+                if (bf == BaseCache::From::none) arch_->load(ref, rows, m.state_regions(), st);
                 m.set_n_past((int) ak);
                 m.restore_checkpoint_prefix(T.data(), (int) ak);
                 m.seq_restored((int) ak);   // text rows: position offset 0, also in the pool positions of a slot that read an image
@@ -900,8 +955,8 @@ private:
                 S.mtp_n = mtp_d_ > 0 ? ak : 0;
                 L = ak;
                 resumed = true;
-                fprintf(stderr, "g9-server: slot %d: chat resume: %zu tokens restored from host RAM in %.1f ms\n",
-                        s, ak, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+                fprintf(stderr, "g9-server: slot %d: chat resume: %zu tokens restored from %s in %.1f ms\n",
+                        s, ak, bf == BaseCache::From::none ? "host RAM" : base_from(bf), std::chrono::duration<double, std::milli>(clk::now() - ta).count());
             }
         }
         if (al.owns_lock()) al.unlock();
@@ -1030,6 +1085,10 @@ private:
         const std::vector<int32_t> & T = j.T;
         Qwen35 & m = *m_;
         m.use_slot(s);
+        if (base_ && !S.scope && j.r.imgs.empty() && j.r.sys_end > 0) {   // its rows are the slot's: before the reply, the only time this prompt is new
+            try { keep_base_prompt(*base_, "base cache", *S.ck, T, j.r.sys_end, [&](int n) { return m.seq_regions(n); }, m.stream()); }
+            catch (const std::exception & e) { fprintf(stderr, "g9-server: base prompt not kept: %s\n", e.what()); }
+        }
         // mode 1 takes the largest logit without the sampler, so a greedy request with penalties goes through mode 2
         const bool pen = j.r.sp.penalties();
         S.mode = mtp_d_ <= 0 || (pen && !pen_mtp()) ? 0 : j.r.sp.temp <= 0.f && !pen ? 1 : !getenv("G9_NO_SMTP") ? 2 : 0;
@@ -2326,6 +2385,7 @@ private:
     std::unique_ptr<Qwen35> m_;
     std::vector<Slot> S_;
     std::unique_ptr<ConvArchive> arch_;   // chat resume (G9_CHAT_RESUME_MB), else none
+    std::unique_ptr<BaseCache> base_;     // --base-cache, else none
     int mtp_d_, n_ctx_, bmax_;
     uint64_t tick_ = 0;
     // ---- scheduler
@@ -2470,6 +2530,7 @@ public:
         tx = std::make_unique<Text>(path);
         const int n = (int) devs.size(), per = (n_slots + n - 1) / n;
         chat_resume_mb /= n;
+        base_mb /= n; base_disk_mb /= n; base_per_card = n > 1;
         for (int d : devs) {
             fprintf(stderr, "g9-server: card %d: the whole model, %d slots\n", d, per);
             C_.emplace_back();
@@ -3648,6 +3709,27 @@ static int ink_card(const std::string & cards_arg) {
 }
 
 int clef_main(int argc, char ** argv);
+// What a kept base prompt depends on besides its tokens: the model files, this program, the KV type and every G9_ setting (those
+// of the base prompts themselves aside). Anything else: its files are not used.
+static std::string base_prompt_key(const std::string & model, const std::string & drafter, const std::string & mtp, int kv_type) {
+    std::string k = "kv " + std::to_string(kv_type);
+    std::vector<std::string> files{model, drafter, mtp, "/proc/self/exe"};
+    for (auto & a : adapter_specs) {   // --lora: other weights, other states; a PEFT directory by its two files
+        for (const char * in : {"", "/adapter_config.json", "/adapter_model.safetensors"}) files.push_back(a.path + in);
+        k += " lora " + std::to_string(a.scale);
+    }
+    if (const char * e = getenv("G9_ADAPTER"); e && *e) files.push_back(e);
+    for (const std::string & f : files) {
+        struct stat st{};
+        if (f.empty() || ::stat(f.c_str(), &st) != 0) continue;
+        k += "\n" + std::to_string((long long) st.st_size) + " " + std::to_string((long long) st.st_mtim.tv_sec) + "." + std::to_string((long) st.st_mtim.tv_nsec) + " " + std::to_string((unsigned long long) st.st_ino);
+    }
+    std::vector<std::string> env;
+    for (char ** e = environ; *e; ++e) if (!strncmp(*e, "G9_", 3) && strncmp(*e, "G9_BASE_", 8)) env.push_back(*e);
+    std::sort(env.begin(), env.end());
+    for (auto & e : env) k += "\n" + e;
+    return k;
+}
 static int run(int argc, char ** argv) {
     if (argc>1 && std::string(argv[1])=="--clef") return clef_main(argc,argv);
     std::string cards_arg = getenv("G9_CARDS") ? getenv("G9_CARDS") : "";   // --cards A,B
@@ -3656,12 +3738,17 @@ static int run(int argc, char ** argv) {
     if (const char * e = getenv("G9_EDIT_CHECKPOINT")) edit_checkpoint = atoi(e) != 0;   // --edit-checkpoint also turns it on
     if (const char * e = getenv("G9_SYS_CHECKPOINT")) sys_checkpoint = atoi(e) != 0;     // --sys-checkpoint also turns it on
     if (const char * e = getenv("G9_CHAT_RESUME_MB")) chat_resume_mb = (size_t) std::max(0, atoi(e));   // --chat-resume MB
+    auto env_n = [](const char * k, auto & v) { if (const char * e = getenv(k)) v = std::max(0, atoi(e)); };
+    env_n("G9_BASE_CACHE_MB", base_mb); env_n("G9_BASE_CARD_MB", base_card_mb); env_n("G9_BASE_DISK_MB", base_disk_mb);
+    env_n("G9_BASE_CARD_IDLE", base_card_idle); env_n("G9_BASE_RAM_IDLE", base_ram_idle); env_n("G9_BASE_MIN", base_min);
+    if (const char * e = getenv("G9_BASE_DIR")) base_dir = e;
     if (const char * e = getenv("G9_CHAT_RESUME_MIN")) chat_resume_min = std::max(1, atoi(e));
     if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == '-') return g9rag::rag_main(argc, argv);   // no chat model: --embed / --rerank only
     if (argc < 2) {
         fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D|auto] [--mtp-file F|none] [--alias NAME] [--no-think]\n"
                         "                 [--kv q8_0|tq4] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
                         "                 [--draft-vocab N] [--mtp-gap G] [--edit-checkpoint] [--sys-checkpoint] [--chat-resume MB]\n"
+                        "                 [--base-cache MB] [--base-dir DIR] [--base-disk MB] [--base-card MB] [--base-card-idle S] [--base-ram-idle S]\n"
                         "                 [--lora PATH[:SCALE]] [--lora-scaled PATH SCALE] (repeatable, one card)\n"
                         "                 [--dflash-file F] [--dflash-n-max N]   (Muse Glimmer: DFlash-2 drafts)\n"
                         "                 [--engine auto|off|NAME] [--engine-check]   (engines written for one file and card)\n"
@@ -3723,6 +3810,12 @@ static int run(int argc, char ** argv) {
         else if (a == "--edit-checkpoint") edit_checkpoint = true;
         else if (a == "--sys-checkpoint") sys_checkpoint = true;
         else if (a == "--chat-resume") chat_resume_mb = (size_t) std::max(0, std::stoi(next()));
+        else if (a == "--base-cache") base_mb = (size_t) std::max(0, std::stoi(next()));
+        else if (a == "--base-card") base_card_mb = (size_t) std::max(0, std::stoi(next()));
+        else if (a == "--base-disk") base_disk_mb = (size_t) std::max(0, std::stoi(next()));
+        else if (a == "--base-dir") base_dir = next();
+        else if (a == "--base-card-idle") base_card_idle = std::max(0, std::stoi(next()));
+        else if (a == "--base-ram-idle") base_ram_idle = std::max(0, std::stoi(next()));
         else if (a == "--engine") engine_mode = next();   // auto, off or the name of a plugged-in engine
         else if (a == "--engine-check") engine_check = true;
         else if (a == "--no-warmup") setenv("G9_WARMUP", "0", 1);   // no load-time warm-up (Engine / InkEngine warmup)
@@ -3811,6 +3904,8 @@ static int run(int argc, char ** argv) {
             if (!dflash_path.empty()) throw std::runtime_error(std::string(nm) + " has no DFlash drafter: not with --dflash");
             if (chat_resume_mb > 0) { fprintf(stderr, "g9-server: %s: --chat-resume is not used\n", nm); chat_resume_mb = 0; }
         }
+        if (base_mb > 0 && arch != Arch::GLIMMER && arch != Arch::QWEN35) { fprintf(stderr, "g9-server: --base-cache: Qwen models and Muse Glimmer only, not used\n"); base_mb = 0; }
+        if (base_mb > 0) { sys_checkpoint = true; base_key = base_prompt_key(argv[1], dflash_path, mtp_file, kv_type); }
         if (arch == Arch::QWEN35) kv_type = qwen_kv_type(kv_type);
         if (!adapter_specs.empty()) {
             if (arch != Arch::QWEN35) throw std::runtime_error("lora: Qwen models only");
