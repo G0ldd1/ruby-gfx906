@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Base prompts (--base-cache) on the disk and LoRA adapters: a state read with other weights is never used.
 
-  tests/base_prompt_lora.py SERVER_BINARY QWEN_MODEL.gguf [server options ...]        (standard library and numpy; four starts of the server)
+  tests/base_prompt_lora.py SERVER_BINARY QWEN_MODEL.gguf [server options ...]        (standard library only; four starts of the server)
 
 Makes a small random adapter (a PEFT directory) for the model. Each start asks the same system prompt:
   no adapter: read, kept        the same again (counter-check): from the disk
   with the adapter: read        the adapter's weights changed in place, same sizes: read again
 """
-import json, pathlib, shutil, struct, subprocess, sys, tempfile, time, urllib.request
-import numpy as np
+import array, json, pathlib, random, shutil, struct, subprocess, sys, tempfile, time, urllib.request
 
 PORT, NAME = 18096, "blk.0.ffn_down.weight"
 SYSTEM = "You answer in one word. " + " ".join(f"rule{i}: keep the note {i * 7} short." for i in range(200))
@@ -51,8 +50,8 @@ def shape(path, name):   # of a tensor, from the GGUF's header
 def adapter(d, k, n, seed):
     d.mkdir(exist_ok=True)
     (d / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 1, "lora_alpha": 1, "bias": "none", "rank_pattern": {}, "alpha_pattern": {}}))
-    g = np.random.default_rng(seed)
-    a, b = (g.standard_normal(x).astype(np.float32) * 0.01 for x in (k, n))
+    g = random.Random(seed)
+    a, b = (array.array("f", (g.gauss(0, 0.01) for _ in range(x))) for x in (k, n))
     m = "base_model.model.model.layers.0.mlp.down_proj.lora_"
     head = json.dumps({m + "A.weight": {"dtype": "F32", "shape": [1, k], "data_offsets": [0, 4 * k]},
                        m + "B.weight": {"dtype": "F32", "shape": [n, 1], "data_offsets": [4 * k, 4 * (k + n)]}}).encode()
