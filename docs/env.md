@@ -219,6 +219,8 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
+| `G9_CASCADE_CHECK_GROUP` | 1 | Cascade-3 draft checks: rows that picked the same expert share one pass over its weights (items of two rows). `0`: six experts a row, as a decode step takes them. Same bits. | A/B. | default |
+| `G9_CASCADE_CHECK_SCAN` | 1 | Cascade-3 draft checks: the scan keeps a layer's state in registers for the rows of the check, with the decode scan's own sums. `0`: the decode scan, which goes to memory for the state at every row. Same bits. | A/B. | default |
 | `G9_CASCADE_GEMM` | 1 | Cascade-3: prompt passes of 16 tokens or more through the GEMMs and the scan that keeps its state in registers. `0`: the decode kernels for every pass, which replay byte for byte and read about half as fast. | Checks. | default |
 | `G9_CASCADE_KEYS` | 1 | Cascade-3: the attention that takes a lane a key. `0`: the attention of 2.2.4, a lane a value, which slows down as the context grows. | A/B. | default |
 | `G9_CASCADE_LOOKUP` | 1 | Cascade-3: drafts copied from the chat so far, where the reply repeats a stretch of it (a file being edited, a tool result), checked up to 8 tokens a pass. `0`: one token a step, always. | A/B. | default |
