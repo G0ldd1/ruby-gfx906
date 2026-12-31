@@ -4,7 +4,7 @@ const chat = (() => {
  const chats = new Map();
  let current;
  function state(name) {
-  if(!chats.has(name)) chats.set(name,{messages:[],draft:'',format:'Chat',note:''});
+  if(!chats.has(name)) chats.set(name,{messages:[],draft:'',format:'Chat',thinking:'',note:''});
   return chats.get(name);
  }
  function stop() {
@@ -40,10 +40,11 @@ const chat = (() => {
    '<p id="turnNote" role="status">'+esc(thread.note)+'</p>'+
    '<form id="play"><textarea name="prompt" rows="3" aria-label="Message" placeholder="Write a message" required>'+esc(thread.draft)+'</textarea>'+
    '<div class="actions"><label class="attach"><span>Image, up to 4 MiB</span><input name="image" type="file" accept="image/png,image/jpeg,image/webp"></label>'+
-   '<div class="actions"><button type="button" data-act="stop" disabled>Stop</button><button class="primary">Send</button></div></div></form>',
+   '<div class="actions"><button type="button" data-act="stop" disabled>Stop</button><button class="primary send" aria-label="Send">'+svg('send')+'</button></div></div></form>',
    btn('new-chat','New chat'))+
    '<div class="side">'+panel('Setup','<div class="fields"><label>Model<select name="model" form="play" id="chatModel">'+modelOpts(selected,true)+'</select></label>'+
    '<label>Reply format<select name="format" form="play">'+opts(['Chat','JSON object','Tool call'].map(s=>[s,s]),thread.format)+'</select></label>'+
+   '<label>Thinking<select name="thinking" form="play">'+opts([['','Model default'],['none','Off'],['low','Low'],['medium','Medium'],['high','High']],thread.thinking)+'</select></label>'+
    '<small>Press Ctrl and Enter to send. Each model keeps its own chat until you disconnect or reload. Tool calls are shown, never run.</small></div>')+
    panel('Connect a client','<p>Run this on the machine your client uses.</p><pre>ruby client claude --url http://127.0.0.1:'+
    (Number.isInteger(data.inference_port)?data.inference_port:8080)+'</pre>')+'</div></div>';
@@ -60,6 +61,7 @@ const chat = (() => {
    if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&!e.isComposing){e.preventDefault();form.requestSubmit()}
   };
   form.elements.format.onchange=e=>{thread.format=e.target.value};
+  form.elements.thinking.onchange=e=>{thread.thinking=e.target.value};
   form.elements.model.onchange=e=>{selected=e.target.value;redraw()};
   $('[data-act="new-chat"]').onclick=()=>{chats.delete(name);redraw();$('#play textarea').focus()};
   scroll();
@@ -70,7 +72,8 @@ const chat = (() => {
   const values=new FormData(form), name=values.get('model'), thread=state(name);
   const file=values.get('image'), prompt=values.get('prompt'), kind=values.get('format');
   if(!prompt.trim())throw Error('Write a message first.');
-  thread.draft=prompt;thread.format=kind;
+  const effort=values.get('thinking');
+  thread.draft=prompt;thread.format=kind;thread.thinking=effort;
   const c={controller:new AbortController(),session,ticket:null};
   current=c;
   const alive=()=>current===c && !c.controller.signal.aborted && form.isConnected;
@@ -91,6 +94,7 @@ const chat = (() => {
    if(!alive())return;
    const user={role:'user',content};
    const request={model:name,messages:thread.messages.concat(user),max_tokens:1024,stream:true};
+   if(effort)request.reasoning_effort=effort; // the model's own level when left alone
    if(kind==='JSON object')request.response_format={type:'json_object'};
    if(kind==='Tool call')request.tools=[{type:'function',function:{name:'lookup',description:'Look up a phrase',parameters:{type:'object',properties:{query:{type:'string'}},required:['query']}}}];
    if(request.messages.length>63 || new Blob([JSON.stringify(request)]).size>6*1024*1024-128)

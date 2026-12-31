@@ -184,10 +184,12 @@ class Console(http.server.BaseHTTPRequestHandler):
     def play(self, body):
         # Only this fixed route on our own listener. No client-supplied destinations or headers.
         ticket = body.pop("ticket", None)
-        allowed = {"model", "messages", "max_tokens", "temperature", "tools", "response_format", "stream"}
+        allowed = {"model", "messages", "max_tokens", "temperature", "tools", "response_format", "stream", "reasoning_effort"}
         if (set(body) - allowed or not isinstance(body.get("model"), str)
                 or body["model"] not in self.server.router.backends or self.server.router.typ(body["model"]) != "chat"):
             return self.fail(400, "invalid_chat", "Select a registered chat model.")
+        if body.get("reasoning_effort", "low") not in ("none", "low", "medium", "high"):
+            return self.fail(400, "invalid_chat", "Thinking is none, low, medium or high.")
         headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.server.key}
         turns = self.server.router.play_turns
         if ticket is not None:
