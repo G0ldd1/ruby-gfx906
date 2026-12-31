@@ -1602,9 +1602,7 @@ __global__ void k_lora_glu(LowRankMul m, const float * __restrict__ ax, float * 
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
     const float d = amax / 127.0f;
     const int8_t c = amax == 0.0f ? 0 : roundf(x / d);
-    int sum = c;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+    const int sum = warp_reduce_sum<32>((int) c);
     block_q8_1 * b = q + (size_t) t * (N / 32) + n / 32;
     b->qs[n % 32] = c;
     if (n % 32 == 0) b->ds = make_half2(d, d * sum);
@@ -1806,8 +1804,7 @@ __global__ void __launch_bounds__(256) k_attn_softmax(const float * __restrict__
     __syncthreads();
     float sum = 0.0f;
     for (int k = t; k < nv; k += 256) sum += expf(s[k] - m);
-#pragma unroll
-    for (int o = 32; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
+    sum = warp_reduce_sum<64, true>(sum);
     if ((t & 63) == 0) red[t / 64] = sum;
     __syncthreads();
     const float inv = 1.0f / (red[0] + red[1] + red[2] + red[3]);

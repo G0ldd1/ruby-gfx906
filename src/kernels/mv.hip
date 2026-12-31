@@ -81,9 +81,7 @@ __global__ void k_quantize_q8_1(const float * __restrict__ x, block_q8_1 * __res
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
     const float d = amax / 127.0f;
     const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
-    int sum = q;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+    const int sum = warp_reduce_sum<32>((int) q);
     const int64_t t = i / K, k = i % K;
     block_q8_1 * b = y + t * (K / QK8_1) + k / QK8_1;
     b->qs[k % QK8_1] = q;
@@ -748,9 +746,7 @@ static __device__ __forceinline__ void mv_store_q8_1(float xi, block_q8_1 * row,
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
     const float d = amax / 127.0f;
     const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
-    int sum = q;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+    const int sum = warp_reduce_sum<32>((int) q);
     block_q8_1 * b = row + k / QK8_1;
     b->qs[k % QK8_1] = q;
     if (k % QK8_1 == 0) b->ds = make_half2(d, d * sum);

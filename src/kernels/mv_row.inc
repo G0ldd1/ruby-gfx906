@@ -1050,8 +1050,7 @@ template <int M, int O> struct rs_red {
                 idx += hi ? h : 0;
                 rs_red<h, O / 2>::go(v, lane, idx);
             } else {
-                v[0] += __shfl_xor(v[0], O, 64);
-                rs_red<1, O / 2>::go(v, lane, idx);
+                v[0] = warp_reduce_sum<2 * O, (O == 32)>(v[0]);
             }
         }
     }
@@ -1181,13 +1180,11 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_kernel(const void * 
         }
     } else {
 #pragma unroll
-        for (int o = 32; o > 0; o >>= 1)
+        for (int r = 0; r < R; ++r) {
 #pragma unroll
-            for (int r = 0; r < R; ++r) {
-#pragma unroll
-                for (int j = 0; j < NC; ++j) acc[r][j] += __shfl_xor(acc[r][j], o, 64);
-                if constexpr (GATE) accg[r] += __shfl_xor(accg[r], o, 64);
-            }
+            for (int j = 0; j < NC; ++j) acc[r][j] = warp_reduce_sum<64, true>(acc[r][j]);
+            if constexpr (GATE) accg[r] = warp_reduce_sum<64, true>(accg[r]);
+        }
         if (lane == 0)
 #pragma unroll
             for (int r = 0; r < R; ++r) {
@@ -1279,13 +1276,11 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_persist(const void *
         }
     }
 #pragma unroll
-    for (int o = 32; o > 0; o >>= 1)
+    for (int r = 0; r < R; ++r) {
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
-#pragma unroll
-            for (int j = 0; j < NC; ++j) acc[r][j] += __shfl_xor(acc[r][j], o, 64);
-            if constexpr (GATE) accg[r] += __shfl_xor(accg[r], o, 64);
-        }
+        for (int j = 0; j < NC; ++j) acc[r][j] = warp_reduce_sum<64, true>(acc[r][j]);
+        if constexpr (GATE) accg[r] = warp_reduce_sum<64, true>(accg[r]);
+    }
     const int wv = t >> 6, nw = (TPB + 63) >> 6;
     if (lane == 0)
 #pragma unroll
@@ -1408,13 +1403,11 @@ __global__ void __launch_bounds__(MAXT) mmvq1p_kernel(const void * vx, const voi
             }
         }
 #pragma unroll
-        for (int o = 32; o > 0; o >>= 1)
+        for (int r = 0; r < R; ++r) {
 #pragma unroll
-            for (int r = 0; r < R; ++r) {
-#pragma unroll
-                for (int j = 0; j < NC; ++j) acc[r][j] += __shfl_xor(acc[r][j], o, 64);
-                if constexpr (GATE) accg[r] += __shfl_xor(accg[r], o, 64);
-            }
+            for (int j = 0; j < NC; ++j) acc[r][j] = warp_reduce_sum<64, true>(acc[r][j]);
+            if constexpr (GATE) accg[r] = warp_reduce_sum<64, true>(accg[r]);
+        }
         const int p = it & 1;
         if (lane == 0)
 #pragma unroll

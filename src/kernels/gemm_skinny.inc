@@ -107,8 +107,7 @@ __global__ void __launch_bounds__(256) k_skinny_r4(const uint8_t * __restrict__ 
 #pragma unroll
     for (int c = 0; c < Width; ++c) {
         if (c < nt) {
-#pragma unroll
-            for (int step = 32; step > 0; step /= 2) sums[c] += __shfl_down(sums[c], step, 64);
+            sums[c] = warp_reduce_sum<64, true>(sums[c]);
             if (lane == 0) out[c * ldo + row] = sums[c];
         }
     }
