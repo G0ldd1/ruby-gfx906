@@ -48,6 +48,10 @@ Ruby keeps checkpoints of a chat in system RAM, up to 4 GB for all slots (`G9_CK
 before the change and doesn't read the whole chat again. `--chat-resume MB` (Docker: `-e G9_CHAT_RESUME_MB=4096`) also keeps chats that lost
 their slot to another one.
 
+## New chats with the same system prompt
+
+`--base-cache MB` keeps the system prompts of your agents, so that a new chat reads only its own words: [Base prompts](base-prompts.md).
+
 ## Runtime limits
 
 - Ruby runs one chat at a time by default and queues concurrent requests. `--slots N` (up to 8) keeps N chats, each with

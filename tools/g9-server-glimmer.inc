@@ -355,7 +355,7 @@ public:
                 if (dft_) S.dctx.reset();
                 S.scope = r.scope;
             }
-            bool resumed = arch_[0] && !S.scope && r.imgs.empty() && resume(S, T, L);
+            bool resumed = (arch_[0] || base_) && !S.scope && r.imgs.empty() && resume(S, T, L);
             if (!resumed) resumed = borrow(S, T, r.scope.get(), L, sl);
             if (!resumed && (L != S.cur.size() || m.n_past() != (int) S.cur.size())) {
                 int f = m.n_past() == (int) S.cur.size() ? m.rewind_floor((int) L) : 0;
@@ -751,6 +751,10 @@ public:
             fprintf(stderr, "g9-server: %simages %zu, rows %d: encoder cache hits %d, decoder prefix reused %d of %d image rows (%d of %d tokens)\n", sl.c_str(),
                     r.imgs.size(), out.img_rows, out.enc_hits, out.img_rows_reused, out.img_rows, out.n_reused, out.n_prompt);
         on_text(out.text, true);
+        if (base_ && S.ck && !S.scope && out.finish != "cancelled") {
+            try { keep_base(S, T, sys_end(T, r.sys_end)); }
+            catch (const std::exception & e) { fprintf(stderr, "g9-server: Muse Glimmer: base prompt not kept: %s\n", e.what()); }
+        }
         return out;
     }
 
@@ -1242,6 +1246,7 @@ private:
             part_bytes_ = b[0];
             fprintf(stderr, "g9-server: Muse Glimmer: chat resume: up to %zu MB of host RAM\n", chat_resume_mb);
         }
+        if (base_mb > 0) base_ = make_base_cache("Muse Glimmer", b[0] + b[1], dev_, !S_[0]->part[1].empty());
     }
     // G9_GL_PREFIX_SHARE: off unless it says session or all (a value it does not know is off, and said so)
     void init_share() {
@@ -1308,21 +1313,47 @@ private:
                 pts[0].size(), std::chrono::duration<double, std::milli>(clk::now() - ta).count(), arch_[0]->entries(),
                 (arch_[0]->bytes_used() + (arch_[1] ? arch_[1]->bytes_used() : 0)) / 1048576.0);
     }
+    // both cards' rows for n tokens and both cards' state, in the order of a checkpoint's bytes; each region with its card's stream
+    std::vector<StateRegion> base_rows(int n) const {
+        auto r = m_->seq_regions(0, n);
+        for (auto x : m_->seq_regions(1, n)) { x.s = part_stream(1); r.push_back(x); }
+        return r;
+    }
+    static std::vector<StateRegion> base_state(const Slot & S) {
+        auto r = S.part[0];
+        r.insert(r.end(), S.part[1].begin(), S.part[1].end());
+        return r;
+    }
+    // --base-cache: the system prompt with the tools (T[0 .. n)) of a request that is done. Its rows are still the slot's, its checkpoint
+    // was taken while it was read. After the reply, so that nobody waits for the copy but the other slots' next turn
+    void keep_base(Slot & S, const std::vector<int32_t> & T, int n) {
+        if (n < std::max(1, base_min) || n >= (int) T.size() || base_->touch(T, (size_t) n)) return;
+        Turn turn(*this, S);
+        if ((int) S.cur.size() < n || !std::equal(T.begin(), T.begin() + n, S.cur.begin())) return;
+        keep_base_prompt(*base_, "Muse Glimmer", *S.ck, T, n, [&](int k) { return base_rows(k); }, m_->stream());
+    }
     // a kept conversation that covers more of T than the L tokens (or the checkpoint below them) this slot can give; L: what it then holds
     bool resume(Slot & S, const std::vector<int32_t> & T, size_t & L) {
         Glimmer & m = *m_;
         const bool here = m.n_past() == (int) S.cur.size() && (L == S.cur.size() || m.rewind_floor((int) L) == (int) L);
         const size_t have = here ? L : S.ck->longest(std::vector<int32_t>(T.begin(), T.begin() + L));
         ConvArchive::Ref ref[2];
-        size_t n = arch_[0]->find(T, T.size() - 1, ref[0]);
+        size_t n = arch_[0] ? arch_[0]->find(T, T.size() - 1, ref[0]) : 0;
         while (n > 0 && arch_[1]) {   // the longest both cards have
             const size_t n1 = arch_[1]->find(T, n, ref[1]);
             if (n1 == n) break;
             n = n1 > 0 ? arch_[0]->find(T, n1, ref[0]) : 0;
         }
-        if (n <= have) return false;
         const auto ta = clk::now();
-        for (int k = 0; k < 2; ++k)
+        const char * from = "host RAM";
+        const size_t nb = base_ ? base_->find(T, T.size() - 1) : 0;
+        BaseCache::From bf = BaseCache::From::none;
+        if (nb > have && nb > n) bf = base_->load(T, nb, base_rows((int) nb), base_state(S), m.stream());
+        if (bf != BaseCache::From::none) {
+            n = nb;
+            from = base_from(bf);
+        } else if (n <= have) return false;
+        else for (int k = 0; k < 2; ++k)
             if (arch_[k]) arch_[k]->load(ref[k], m.seq_regions(k, (int) n), S.part[k], part_stream(k));
         got_state(S, (int) n);
         S.cur.assign(T.begin(), T.begin() + n);
@@ -1332,7 +1363,7 @@ private:
         S.ck->clear();   // taken over the rows just replaced
         S.ck->save(S.cur, m.stream());
         L = n;
-        fprintf(stderr, "g9-server: Muse Glimmer: chat resume: %zu tokens restored from host RAM in %.1f ms\n", n,
+        fprintf(stderr, "g9-server: Muse Glimmer: chat resume: %zu tokens restored from %s in %.1f ms\n", n, from,
                 std::chrono::duration<double, std::milli>(clk::now() - ta).count());
         return true;
     }
@@ -1420,6 +1451,7 @@ private:
     size_t part_bytes_ = 0;              // a checkpoint's bytes of card 0 (every slot's are as many)
     int ck_min_ = 512;                   // G9_GL_CKPT_MIN
     std::unique_ptr<ConvArchive> arch_[2];   // all slots', used in turns
+    std::unique_ptr<BaseCache> base_;        // --base-cache
     int n_ctx_, dev_ = 0;
     int slot_keep_ = 50;                 // G9_GL_SLOT_KEEP
     g9turn::SlotGate gate_;              // which request has which slot
