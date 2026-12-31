@@ -46,6 +46,7 @@ By zk35-de, with the figures from their MI50 at 150 W.
 ### Faster Inkling 2 Mini
 
 - With one chat, it writes faster where a reply repeats part of the chat, such as a text being corrected: 108 to 178 tok/s instead of 87 in slvragon's test. New text is about as fast as before, and the replies stay the same. `G9_INK_SPEC=0` goes back. By slvragon ([#159](https://github.com/G0ldd1/ruby-gfx906/pull/159)).
+- Short prompts are read faster, such as the next turn of a chat or a tool result: 233 instead of 163 tok/s at 32 tokens and 343 instead of 258 at 64 in slvragon's test. Long prompts are about as fast as before. By slvragon ([#161](https://github.com/G0ldd1/ruby-gfx906/pull/161)).
 
 ### System prompts kept in RAM and on the disk
 
