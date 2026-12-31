@@ -50,6 +50,8 @@ public:
     ~Gemm();
     // out[nt][N] (fp32, ldo floats between tokens) = x[nt][K] (fp32, ldx) . W^T
     void run(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt);
+    // the same for F32, F16 and BF16 weights with everything in fp32: run() rounds the weights and x to fp16. Other types: run()
+    void run_f32(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt);
     // nw (<= 4) matrices of the same K on the same x: one GEMM over the concatenated weights; out[j] gets W[j]'s
     // [nt][N_j] (ld N_j). All types must be dq_supported.
     void run_multi(const DevMat * const * W, int nw, const float * x, int64_t ldx, float * const * out, int nt);
@@ -74,6 +76,8 @@ public:
     // Opt into the fused routes for reads of a few tokens (G9_GEMM_SKINNY=1, gemm_skinny.inc). force: any supported shape,
     // for the measuring tool, also where it is not faster.
     void set_skinny(bool on, bool force = false) { skinny_ = on; skinny_force_ = on && force; }
+    // the int8 activations round halves to even, as decode kernels that do so (Cascade-3's for IQ4_NL, Q5_0 and Q5_1)
+    void set_even(bool on) { even_ = on; }
     void set_stream(hipStream_t s);   // the old one must be idle
     // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over a KV cache (kv_type: 0 f16, 1 q8_0):
     // ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
@@ -133,6 +137,8 @@ private:
     DevBuf xs32_;                  // q4v: activation sums a 32-block
     DevBuf raw_;                   // q4v: one group's dequantised rows on their way into a slot; both slots use it, one after the other
     DevBuf qh_;                    // xjoin: this card's half of qx_
+    DevBuf wf32_;                  // run_f32: the weights in fp32, [N][K]
+    bool even_ = false;
     bool skinny_force_ = false;
     unsigned long long skinny_dispatches_ = 0;
     bool skinny_ = false;          // gfx906 fused float GEMV/GEMM, G9_GEMM_SKINNY=1

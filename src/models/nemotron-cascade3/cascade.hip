@@ -599,7 +599,7 @@ __global__ void __launch_bounds__(256) attention_sum(float *out, const float *__
         out[((size_t)row * 32 + head) * HD + i] = (sum[0][i] + sum[1][i] + sum[2][i] + sum[3][i]) / d;
 }
 __global__ void save(__half *dst, const float *src, int batch, const int *pos) {
-    dst += 512 * (*pos);
+    dst += size_t(*pos) * 512;
     int i = blockIdx.x * 64 + threadIdx.x;
     dst[blockIdx.y * 512 + i] = __half(src[(i / 256 * batch + blockIdx.y) * 256 + i % 256]);
 }
@@ -727,7 +727,7 @@ struct Cascade::Engine {
     const bool check_group = !getenv("G9_CASCADE_CHECK_GROUP") || atoi(getenv("G9_CASCADE_CHECK_GROUP")) != 0;
     const bool check_scan = !getenv("G9_CASCADE_CHECK_SCAN") || atoi(getenv("G9_CASCADE_CHECK_SCAN")) != 0;
     bool narrow = true;   // every expert matrix has the two-column item kernels
-    bool wide, even, mixed, keys;
+    bool wide, even, mixed, keys, full;   // full: fp32 for the prompt's matrices that are not quantized (ssm_out)
     Engine(const GGUFFile &f) {
         auto &emb = f.at("token_embd.weight");
         // The mixed Q5_0/Q5_1 family needs separate affine offsets. Uniform
@@ -779,6 +779,7 @@ struct Cascade::Engine {
         }
         step.alloc();
         input.alloc(chunk * 4);
+        full = !getenv("G9_CASCADE_SSM_OUT_F32") || atoi(getenv("G9_CASCADE_SSM_OUT_F32")) != 0;
         keys = !getenv("G9_CASCADE_KEYS") || atoi(getenv("G9_CASCADE_KEYS")) != 0;   // attention_keys; 0: the attention of 2.2.4
         G9_CK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
         // Runs of 16 tokens and more go through the prompt kernels, which round differently from the decode kernels, as on the
@@ -787,6 +788,7 @@ struct Cascade::Engine {
         if (wide) {
             try {
                 gemm = std::make_unique<Gemm>(stream);
+                gemm->set_even(even);
             } catch (...) {
                 (void)hipStreamDestroy(stream);
                 throw;
@@ -1067,7 +1069,10 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all) {
         };
         auto dense = [&](const DevMat *m, float *dst, float *in, int nt, bool ready = false) {
             if (nt >= 16 && e.wide) {
-                e.gemm->run(*m, in, m->L.K, dst, m->L.N, nt);
+                if (e.full && !m->quant())
+                    e.gemm->run_f32(*m, in, m->L.K, dst, m->L.N, nt);
+                else
+                    e.gemm->run(*m, in, m->L.K, dst, m->L.N, nt);
                 return;
             }
             if (!m->quant()) {

@@ -23,6 +23,7 @@ class Cascade {
     // Includes padded expert tiles, Q8 activations, the dense projection buffers, the attention's pieces, and a check's copy of the
     // state and its logits.
     static constexpr size_t scratch_bytes = 212ull << 20;
+    static constexpr size_t full_bytes = (size_t)4096 * 2688 * 4;   // ssm_out in fp32 (Gemm::run_f32), beside the scratch
     static bool matches(const ModelConfig &m) {
         return m.arch == Arch::NEMOTRON && m.qwen.n_layer == 52 && m.qwen.n_embd == 2688 && m.qwen.n_expert == 128;
     }

@@ -382,6 +382,26 @@ __global__ void __launch_bounds__(256) k_dq_f(const uint8_t * __restrict__ mat, 
     put32(out, p, n, s, y, trans);
 }
 
+// fp32 / fp16 / bf16 weights -> fp32 [N][K] row-major for rocblas_sgemm(T, N)
+template <int E>   // 0 f32, 1 f16, 2 bf16
+__global__ void __launch_bounds__(256) k_dq_f32(const uint8_t * __restrict__ mat, DqP p, float * __restrict__ out) {
+    const int64_t ns = p.K / 32, i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i >= p.N * ns) return;
+    const int64_t n = i / ns;
+    const int s = (int) (i % ns);
+    constexpr int ES = E == 0 ? 4 : 2;
+    float * o = out + n * p.K + (int64_t) s * 32;
+    for (int j = 0; j < 32; ++j) {
+        const int64_t byte = ((int64_t) s * 32 + j) * ES;
+        uint32_t u;
+        if (p.layout == 0) u = ES == 4 ? ld32(mat + n * p.row_bytes + byte) : ld16(mat + n * p.row_bytes + byte);
+        else { u = v4_word(mat, p, n, byte); if (ES == 2) u = (byte & 2) ? u >> 16 : u & 0xFFFF; }
+        if (E == 0) o[j] = __uint_as_float(u);
+        else if (E == 1) { __half_raw h; h.x = (uint16_t) u; o[j] = __half2float(__half(h)); }
+        else o[j] = __uint_as_float(u << 16);
+    }
+}
+
 // k_dq<Q4_K> of a v4 matrix, transposed, in the layout's own shape: a wave takes one 64-row group and one 256-weight
 // superblock, reads its 9 coalesced quads a lane (no LDS) and stores each k's 64 fp16 values as one 128-byte run.
 __global__ void __launch_bounds__(64) k_dq_q4kv4(const uint8_t * __restrict__ mat, size_t rg_bytes, int N, int64_t ldo, __half * __restrict__ out) {
@@ -835,6 +855,7 @@ __global__ void __launch_bounds__(256) k_q8w(const uint8_t * __restrict__ mat, D
 }
 
 // activations: x [T][K] (ldx) -> xq int8 [T][K], xd [T][K/32] (amax / 127, q8_1's math), xs [T][K/16] = xd * sum16 q
+template <bool Even>   // halves to even, and x times 127 / amax instead of x over d, as Cascade-3's decode does
 __global__ void k_qx(const float * __restrict__ x, int64_t ldx, int64_t K, int64_t n, int8_t * __restrict__ xq, float * __restrict__ xd,
                      float * __restrict__ xs) {
     const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;   // (t, 32-block)
@@ -845,9 +866,10 @@ __global__ void k_qx(const float * __restrict__ x, int64_t ldx, int64_t K, int64
 #pragma unroll
     for (int j = 0; j < 32; ++j) { v[j] = xr[j]; amax = fmaxf(amax, fabsf(v[j])); }
     const float d = amax / 127.0f;
+    const float inv = Even && amax != 0.0f ? 127.0f / amax : 0.0f;
     int q[32], s0 = 0, s1 = 0;
 #pragma unroll
-    for (int j = 0; j < 32; ++j) { q[j] = amax == 0.0f ? 0 : (int) roundf(v[j] / d); if (j < 16) s0 += q[j]; else s1 += q[j]; }
+    for (int j = 0; j < 32; ++j) { q[j] = amax == 0.0f ? 0 : (int) (Even ? nearbyintf(v[j] * inv) : roundf(v[j] / d)); if (j < 16) s0 += q[j]; else s1 += q[j]; }
     int pk[8];
 #pragma unroll
     for (int k = 0; k < 8; ++k) pk[k] = (q[4 * k] & 0xFF) | (q[4 * k + 1] & 0xFF) << 8 | (q[4 * k + 2] & 0xFF) << 16 | (q[4 * k + 3] & 0xFF) << 24;
@@ -855,6 +877,10 @@ __global__ void k_qx(const float * __restrict__ x, int64_t ldx, int64_t K, int64
     o[0] = make_int4(pk[0], pk[1], pk[2], pk[3]); o[1] = make_int4(pk[4], pk[5], pk[6], pk[7]);
     xd[i] = d;
     if (xs) { xs[2 * i] = d * (float) s0; xs[2 * i + 1] = d * (float) s1; }
+}
+template <bool Even>
+static void launch_qx(const float * x, int64_t ldx, int64_t K, int64_t n, int8_t * xq, float * xd, float * xs, hipStream_t st) {
+    k_qx<Even><<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(x, ldx, K, n, xq, xd, xs);
 }
 
 // out (split by rows into SplitOut) [t][n] = sum_b ws[n][b] * xd[t][b] * (int8 dot of the 32 (SP 1) or 16 (SP 2) weights)
@@ -1614,6 +1640,21 @@ void Gemm::run(const DevMat & W, const float * x, int64_t ldx, float * out, int6
     run_multi(&w1, 1, x, ldx, &out, nt);
 }
 
+void Gemm::run_f32(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt) {
+    const V4Layout & L = W.L;
+    if (L.K % 32 || (L.type != GGML_TYPE_F32 && L.type != GGML_TYPE_F16 && L.type != GGML_TYPE_BF16)) return run(W, x, ldx, out, ldo, nt);
+    grow(wf32_, (size_t) L.N * L.K * 4, st_);
+    const DqP p{L.N, L.K, L.row_bytes, L.row ? (L.r4 ? 2 : 0) : 1, L.r4, L.W, L.nsb_full, L.rg_bytes, L.blck, L.bs, L.N};
+    const dim3 grid((unsigned) ((L.N * (L.K / 32) + 255) / 256));
+    float * w = wf32_.as<float>();
+    if (L.type == GGML_TYPE_F32) k_dq_f32<0><<<grid, 256, 0, st_>>>(W.mat(0), p, w);
+    else if (L.type == GGML_TYPE_F16) k_dq_f32<1><<<grid, 256, 0, st_>>>(W.mat(0), p, w);
+    else k_dq_f32<2><<<grid, 256, 0, st_>>>(W.mat(0), p, w);
+    const float one = 1.0f, zero = 0.0f;
+    G9_RB(rocblas_sgemm((rocblas_handle) h_, rocblas_operation_transpose, rocblas_operation_none, (rocblas_int) L.N, nt, (rocblas_int) L.K,
+                        &one, w, (rocblas_int) L.K, x, (rocblas_int) ldx, &zero, out, (rocblas_int) ldo));
+}
+
 static bool gemm_i8on() { static const bool v = !(getenv("G9_GEMM_I8") && !strcmp(getenv("G9_GEMM_I8"), "0")); return v; }
 bool Gemm::int8_path(const DevMat & W) { return gemm_i8on() && W.L.K % 128 == 0 && dq8_supported(W.L.type); }
 
@@ -1926,7 +1967,7 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         grow(qh_, (xqb + xdb + xsb) / 2 + 64, st_);
         int8_t * hq = qh_.as<int8_t>();
         float * hd = (float *) (hq + xqb / 2), * hs = g.mn ? (float *) ((uint8_t *) hd + xdb / 2) : nullptr;
-        k_qx<<<(unsigned) ((nb / 2 + 255) / 256), 256, 0, st_>>>(x, K / 2, K / 2, nb / 2, hq, hd, hs);
+        (even_ ? launch_qx<true> : launch_qx<false>)(x, K / 2, K / 2, nb / 2, hq, hd, hs, st_);
         const int nr = (int) (nt * (K / 2 / xj_kd));
         xjoin(hq, xq, xj_kd / 4, nr);
         xjoin(hd, xd, xj_kd / 32, nr);
@@ -1935,7 +1976,7 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
     k_qx64<<<(unsigned) ((nb + 255) / 256), 256, 0, st_>>>(x, ldx, K, nb, xq, xd, xs, g.xc ? XC : 0, g.xc ? g.xc->idx.as<int>() : nullptr,
                                                              g.xc ? g.xc->mask.as<uint32_t>() : nullptr);
     else if (!pre)
-    k_qx<<<(unsigned) ((nb + 255) / 256), 256, 0, st_>>>(x, ldx, K, nb, xq, xd, g.mn ? xs : nullptr);
+    (even_ ? launch_qx<true> : launch_qx<false>)(x, ldx, K, nb, xq, xd, g.mn ? xs : nullptr, st_);
     const int i = pos_++;
     cur_.push_back(g);
     const void * wp = nullptr;
