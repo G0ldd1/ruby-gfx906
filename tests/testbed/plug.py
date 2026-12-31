@@ -476,7 +476,10 @@ def clients_that_leave():
 @check
 def a_failed_step_ends_one_request():
     with serve("saves,break=throw", "--mtp", "0") as s, serve("saves", "--mtp", "0") as p:
-        st, _, d = s.raw("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": words(30)}], "max_tokens": 300, "temperature": 0})
+        for k in range(40):   # the 40th step fails: replies that end by themselves before it are whole
+            st, _, d = s.raw("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": words(30, k)}], "max_tokens": 300, "temperature": 0})
+            if st != 200: break
+            r = json.loads(d); assert r["choices"][0]["finish_reason"] == "stop" and r["usage"]["completion_tokens"] <= 40, d
         assert st >= 500 and b"fell over" in d, (st, d)
         eq(said(ask(s, words(700))), said(ask(p, words(700))), "the next request")
 
