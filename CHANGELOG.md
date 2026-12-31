@@ -6,9 +6,10 @@ Not released yet.
 
 ### A new model: Gemma 4 26B-A4B
 
-Text and pictures, one chat, on one 32 GB card. By slvragon ([#144](https://github.com/G0ldd1/ruby-gfx906/pull/144), [#145](https://github.com/G0ldd1/ruby-gfx906/pull/145)). [Model page](models/gemma4/README.md)
+Text and pictures, one chat, on one 32 GB card. By slvragon ([#144](https://github.com/G0ldd1/ruby-gfx906/pull/144), [#145](https://github.com/G0ldd1/ruby-gfx906/pull/145), [#146](https://github.com/G0ldd1/ruby-gfx906/pull/146)). [Model page](models/gemma4/README.md)
 
 - It writes 216 tok/s with its MTP head and 119 without, against 135 and 81 for llama.cpp. It reads 8,192 tokens at 1,933 tok/s, against 1,153. Measured by slvragon on one MI50 at 150 W with UD-Q4_K_XL.
+- How many tokens the head drafts is learnt as the reply is written, which made a story 4 % faster. `G9_GEMMA_DRAFT_WORTH=0` always drafts the full depth.
 - The whole context of 262,144 tokens fits, with pictures too (`--mmproj`).
 - Thinking, tool calls and JSON schemas work, and a chat is kept between turns.
 - `ruby plan`, `ruby inspect` and `g9-info --fit` know it. E2B, E4B, 12B and 31B are refused.
