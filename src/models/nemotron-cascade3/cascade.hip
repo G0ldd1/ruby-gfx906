@@ -5,11 +5,15 @@
 #include "planner.h"
 #include "upload.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <map>
+#include <string>
 #include <hip/hip_fp16.h>
 #include <type_traits>
 namespace g9 {
 namespace {
+#define CASCADE_CONST __attribute__((address_space(4)))   // constant memory: uniform reads become scalar loads
 // One 64-lane wave per reduction on gfx906.
 __device__ float sum64(float a) {
     for (int j = 32; j; j >>= 1)
@@ -280,6 +284,55 @@ __global__ void scan(float *out, float *st, const float *z, const float *x, cons
             out[i] = (s + x[i] * D[h]) * (z[i] / (1 + expf(-z[i])));
     }
 }
+// The same scan with the state in registers for the whole pass. scan above takes a block a channel and goes to memory for its 128
+// state values at every row, with a reduction over the lanes a row. Here a wave is the 64 channels of one head (a lane a channel) and a
+// quarter of the state: 32 values a lane stay in registers from the first row to the last. dt, the decay and the group's B and C are
+// the same for the whole wave: scalar loads. A row's four partial sums are added by scan_out.
+constexpr int SCAN_W = 4, SCAN_J = 128 / SCAN_W;
+// dt and exp(dt A) of every head of every row: step [row][2][64]
+__global__ void scan_dt(float *step, const float *z, const float *A, const float *bias) {
+    const int h = threadIdx.x, row = blockIdx.x;
+    float dt = z[(size_t)row * 10304 + 10240 + h] + bias[h];
+    if (dt < 20)
+        dt = log1pf(expf(dt));
+    step[row * 128 + h] = dt;
+    step[row * 128 + 64 + h] = expf(dt * A[h]);
+}
+__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2)))
+scan_rows(float *__restrict__ part, float *__restrict__ st, const float *__restrict__ x, const float *__restrict__ step, int batch) {
+    const int h = blockIdx.x, w = blockIdx.y, i = h * 64 + threadIdx.x, g = h / 8;
+    float *mine = st + (size_t)128 * i + w * SCAN_J;
+    float v[SCAN_J];
+#pragma unroll
+    for (int j = 0; j < SCAN_J; ++j)
+        v[j] = mine[j];
+    part += (size_t)w * batch * 4096;
+    for (int row = 0; row < batch; ++row, x += 6144) {
+        const CASCADE_CONST float *bc = (const CASCADE_CONST float *)(x + 4096 + 128 * g + w * SCAN_J);
+        const CASCADE_CONST float *sd = (const CASCADE_CONST float *)(step + row * 128);
+        const float dt = sd[h], decay = sd[64 + h], t = x[i] * dt;
+        float s = 0;
+#pragma unroll
+        for (int j = 0; j < SCAN_J; ++j) {
+            v[j] = fmaf(v[j], decay, t * bc[j]);
+            s = fmaf(v[j], bc[1024 + j], s);
+        }
+        part[(size_t)row * 4096 + i] = s;
+    }
+#pragma unroll
+    for (int j = 0; j < SCAN_J; ++j)
+        mine[j] = v[j];
+}
+__global__ void scan_out(float *out, const float *part, const float *z, const float *x, const float *D, int batch) {
+    const int i = blockIdx.x * 64 + threadIdx.x, row = blockIdx.y;
+    const size_t at = (size_t)row * 4096 + i, plane = (size_t)batch * 4096;
+    float s = part[at];
+#pragma unroll
+    for (int w = 1; w < SCAN_W; ++w)
+        s += part[w * plane + at];
+    const float zi = z[(size_t)row * 10304 + i];
+    out[at] = (s + x[(size_t)row * 6144 + i] * D[i / 64]) * (zi / (1 + expf(-zi)));
+}
 // Online softmax, no positional rotation in Nemotron-H.
 // Eight independent segments per query. Each wave carries an unnormalised
 // value sum and its own softmax maximum. Merge them in a fixed order so
@@ -362,7 +415,6 @@ template <class F> __device__ __forceinline__ float fold64(float a, F f) {
 }
 struct FMax { __device__ __forceinline__ float operator()(float a, float b) const { return fmaxf(a, b); } };
 struct FAdd { __device__ __forceinline__ float operator()(float a, float b) const { return a + b; } };
-#define CASCADE_CONST __attribute__((address_space(4)))   // constant memory: uniform reads become scalar loads
 __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2)))
 attention_keys(float *__restrict__ part, const float *__restrict__ q, const __half *__restrict__ cache, const int *base, int first) {
     constexpr int HD = 128, G = 16;
@@ -603,7 +655,7 @@ struct Cascade::Engine {
         bool affine;
     } layers[52]{};
     Weights weights;
-    DevBuf embedding, input, part;
+    DevBuf embedding, input;
     int type;
     const float *finalNorm;
     const DevMat *head;
@@ -611,6 +663,10 @@ struct Cascade::Engine {
     std::unique_ptr<Gemm> gemm;
     DGraphs graph;
     DStepBuf step;
+    std::map<std::string, double> laps;   // G9_CASCADE_PROF: ms a section of a prompt pass
+    std::chrono::steady_clock::time_point lap_t;
+    long lap_n = 0;
+    const bool prof = getenv("G9_CASCADE_PROF") && atoi(getenv("G9_CASCADE_PROF"));
     bool wide, even, mixed, keys;
     Engine(const GGUFFile &f) {
         auto &emb = f.at("token_embd.weight");
@@ -663,12 +719,10 @@ struct Cascade::Engine {
         step.alloc();
         input.alloc(chunk * 4);
         keys = !getenv("G9_CASCADE_KEYS") || atoi(getenv("G9_CASCADE_KEYS")) != 0;   // attention_keys; 0: the attention of 2.2.4
-        if (keys)
-            part.alloc((size_t)ROWS * PARTS * 32 * PART * 4);
         G9_CK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
-        // Wide GEMM is opt-in: its activation arithmetic differs from the
-        // decode kernels. Default packed batches preserve byte-exact replay.
-        wide = getenv("G9_CASCADE_GEMM") && atoi(getenv("G9_CASCADE_GEMM"));
+        // Passes of 16 tokens or more go through the GEMMs and scan_rows (G9_CASCADE_GEMM=0: the decode kernels for every pass,
+        // which replay byte for byte). Their activation arithmetic differs from the decode kernels', as on the other models.
+        wide = !getenv("G9_CASCADE_GEMM") || atoi(getenv("G9_CASCADE_GEMM")) != 0;
         if (wide) {
             try {
                 gemm = std::make_unique<Gemm>(stream);
@@ -679,6 +733,8 @@ struct Cascade::Engine {
         }
     }
     ~Engine() {
+        for (auto &[k, v] : laps)
+            fprintf(stderr, "cascade: %-22s %9.1f ms, %.3f ms a token\n", k.c_str(), v, v / std::max(1L, lap_n));
         graph.invalidate();
         gemm.reset();
         if (stream)
@@ -790,10 +846,26 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
         int *ids = (int *)(scores + 6 * chunk), *perm = ids + 6 * chunk, *src = perm + 6 * chunk,
             *used = src + padded;
         auto iu = reinterpret_cast<int2 *>(used + 2), idn = iu + padded;
-        static_assert((131072 + chunk * (3 * 2688 + 10304 + 4096 + 18) + padded * (1856 + 2688 + 756 + 5) + 2) *
-                          4 <=
-                      scratch_bytes);
+        // behind them: attention_keys' pieces, then scan_rows' partial sums and steps
+        constexpr size_t main_floats = 131072 + chunk * (3 * 2688 + 10304 + 4096 + 18) + padded * (1856 + 2688 + 756 + 5) + 2;
+        constexpr size_t part_floats = (size_t)ROWS * PARTS * 32 * PART, scan_floats = (size_t)SCAN_W * chunk * 4096 + (size_t)chunk * 128;
+        static_assert((main_floats + part_floats + scan_floats) * 4 <= scratch_bytes);
+        float *part = logits + main_floats, *sp = part + part_floats, *sd = sp + (size_t)SCAN_W * chunk * 4096;
         const int *base = e.step.pos();
+        const bool prof = e.prof && batch > 1;
+        auto lap = [&](const char *what) {
+            if (!prof)
+                return;
+            G9_CK(hipStreamSynchronize(stream));
+            const auto now = std::chrono::steady_clock::now();
+            e.laps[what] += std::chrono::duration<double, std::milli>(now - e.lap_t).count();
+            e.lap_t = now;
+        };
+        if (prof) {
+            G9_CK(hipStreamSynchronize(stream));
+            e.lap_t = std::chrono::steady_clock::now();
+            e.lap_n += batch;
+        }
         auto quant = [&](float *in, float *out, int cols, int rows, bool relu = false) {
             int count = cols * rows;
             auto dst = reinterpret_cast<Activation *>(out);
@@ -833,12 +905,22 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
         auto cache = kv.as<__half>();
         for (auto &l : e.layers) {
             norm<<<batch, 64, 0, stream>>>(y, x, l.norm, 2688);
+            lap("norm");
             if (l.in) {
                 dense(l.in, a, y, batch);
+                lap("S in");
                 conv<<<96, 64, 0, stream>>>(b, st, a + 4096, l.conv, l.bias, batch);
-                scan<<<4096, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt, batch);
+                lap("S conv");
+                if (e.keys && e.wide && batch >= 16) {   // fewer rows: scan, with decode's own sums
+                    scan_dt<<<batch, 64, 0, stream>>>(sd, a, l.a, l.dt);
+                    scan_rows<<<dim3(64, SCAN_W), 64, 0, stream>>>(sp, st + 6144 * 3, b, sd, batch);
+                    scan_out<<<dim3(64, batch), 64, 0, stream>>>(c, sp, a, b, l.d, batch);
+                } else
+                    scan<<<4096, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt, batch);
+                lap("S scan");
                 norm<<<8 * batch, 64, 0, stream>>>(b, c, l.groupNorm, 512, 8);
                 dense(l.out, z, b, batch);
+                lap("S out");
                 st += recurrent;
             } else if (l.q) {
                 if (batch >= 16 && e.wide) {
@@ -854,21 +936,25 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                         dense(l.v, b + 256 * batch, y, batch, true);
                     }
                 }
+                lap("A qkv");
                 save<<<dim3(8, batch), 64, 0, stream>>>(cache, b, batch, base);
                 if (e.keys)
                     for (int r = 0; r < batch; r += ROWS) {
                         const int nr = std::min(ROWS, batch - r);
-                        attention_keys<<<dim3(2, nr, PARTS), 64, 0, stream>>>(e.part.as<float>(), a + (size_t)r * 4096, cache, base, r);
-                        attention_sum<<<dim3(32, nr), 256, 0, stream>>>(c + (size_t)r * 4096, e.part.as<float>(), base, r);
+                        attention_keys<<<dim3(2, nr, PARTS), 64, 0, stream>>>(part, a + (size_t)r * 4096, cache, base, r);
+                        attention_sum<<<dim3(32, nr), 256, 0, stream>>>(c + (size_t)r * 4096, part, base, r);
                     }
                 else
                     attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, cache, base);
+                lap("A attention");
                 dense(l.out, z, c, batch);
+                lap("A out");
                 cache += capacity * 512;
             } else {
                 router<<<dim3(128, batch), 64, 0, stream>>>(a, y, l.router);
                 route<<<batch, 64, 0, stream>>>(a, l.correction, ids, scores);
                 quant(y, qbuf, 2688, batch);
+                lap("E router");
                 if (l.affine) {
                     if (l.up->L.type == GGML_TYPE_Q5_1)
                         affine_dot<<<dim3(1856 / 8, 6 * batch), 64, 0, stream>>>(l.up->d, (Activation *)qbuf, b,
@@ -896,20 +982,26 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                     G9_CK(hipStreamSynchronize(stream));
                     if (n < batch * 6 || n > padded || n % width)
                         throw std::runtime_error("Cascade invalid expert group size");
+                    lap("E group");
                     gather<<<n, 256, 0, stream>>>(src, (int *)qbuf, (int *)tmp);
                     mv_q8_items(*l.up, (int *)iu, n / l.upWidth, tmp, 2688 / 32, b, 1856, stream);
+                    lap("E experts up");
                     quant(b, tmp, 1856, n, true);
                     mv_q8_items(*l.down, (int *)idn, n / l.downWidth, tmp, 1856 / 32, c, 2688, stream);
+                    lap("E experts down");
                 }
                 dense(l.sharedUp, a, y, batch, true);
+                lap("E shared up");
                 if (batch >= 16 && e.wide)
                     square<<<(batch * 3712 + 255) / 256, 256, 0, stream>>>(a, batch * 3712);
                 else
                     quant(a, qbuf, 3712, batch, true);
                 dense(l.sharedDown, z, a, batch, true);
+                lap("E shared down");
             }
             residual<<<dim3(42, batch), 64, 0, stream>>>(x, z, l.up ? c : nullptr, scores,
                                                          batch > 1 && !l.affine ? perm : nullptr);
+            lap("residual");
         }
         if (output) {
             norm<<<1, 64, 0, stream>>>(y, x + (batch - 1) * 2688, e.finalNorm, 2688);
@@ -920,6 +1012,11 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
         e.graph.launch(DGraphs::key(1, output ? 1 : 0), stream, run);
     else
         run();
+    if (e.prof && batch > 1) {
+        fprintf(stderr, "cascade: ---- after %ld tokens\n", e.lap_n);
+        for (auto &[k, v] : e.laps)
+            fprintf(stderr, "cascade: %-22s %9.1f ms, %.3f ms a token\n", k.c_str(), v, v / std::max(1L, e.lap_n));
+    }
     G9_CK(hipGetLastError());
     history.insert(history.end(), tokens, tokens + batch);
 }

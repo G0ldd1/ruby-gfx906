@@ -393,7 +393,7 @@ def _cascade_plan(m, c):
     p = Plan()
     p.weights = sum(_pad(t.nbytes) if gguf.TYPES[t.type][0] == "F32" or t.name == "token_embd.weight" else mat_bytes(t) for t in m.tensors)
     p.per_token, p.per_slot = 6 * 512 * 2, 23 * (4096 * 128 + 6144 * 3) * 4
-    p.fixed = 56 * MB + SPARE
+    p.fixed = 200 * MB + SPARE
     return p
 
 

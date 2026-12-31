@@ -219,7 +219,9 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
-| `G9_CASCADE_GEMM` | 0 | Cascade-3: the wide prompt kernel for its dense matrices. | A/B. | opt-in |
+| `G9_CASCADE_GEMM` | 1 | Cascade-3: prompt passes of 16 tokens or more through the GEMMs and the scan that keeps its state in registers. `0`: the decode kernels for every pass, which replay byte for byte and read about half as fast. | Checks. | default |
+| `G9_CASCADE_KEYS` | 1 | Cascade-3: the attention that takes a lane a key. `0`: the attention of 2.2.4, a lane a value, which slows down as the context grows. | A/B. | default |
+| `G9_CASCADE_PROF` | 0 | Cascade-3: `1` times each section of the prompt passes and prints the totals after every pass. Syncs after every section, so the whole is slower. | Profiling. | debug |
 | `G9_GEMM_SKINNY` | 0 | Any model: `1` reads a few prompt tokens at a time with fused kernels, from [#114](https://github.com/G0ldd1/ruby-gfx906/pull/114). | New, no gain measured yet. | optional |
 
 ## Generation tools (g9-gen, g9-server)
