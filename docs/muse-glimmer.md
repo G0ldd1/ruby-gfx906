@@ -86,6 +86,7 @@ Pass these with `-e` in Docker.
 | `G9_GL_REC` | 1 | The kernels that write the q8_1 activations also write `k_gl_w4`'s records. `0`: a pack launch before every product, as before. Same bits |
 | `G9_GL_PF_SMT` | 1 | Prompt attention: the softmax works in place on scores laid out as the second GEMM reads them. `0`: the transpose, as before |
 | `G9_GL_TRPAD` | 1 | Prompt attention: pads the scores and probabilities so that a column is not on one memory channel. Same bits. `0`: no padding |
+| `G9_GL_W4_DISP` | 0 | `1`: the decode kernel is launched as the tree before 2.2 did on two MI50s: small matrices as twice as many half-size blocks, the weights asked for ahead by matrix and width, and up to 32 columns a launch (`G9_GL_W4_WIDE`, 16 to 32). Needs `G9_GL_W4_DOT4=1`. Replies can differ from the default's in the last bits of a sum (a different order), the same way for every width. `G9_GL_W4_P2=0` keeps the default order. Off by default |
 | `G9_GL_GRAPH` | 0 | Decode and draft checks as captured HIP graphs, on one card. Same replies. Off until its speed is measured |
 | `G9_GL_DRAFT_ADAPT` | 1 | With a DFlash-2 drafter: check only the drafts that are expected to pay for their time, and decode plainly for up to 4 passes, or 16 when several chats share the pass, when drafting clearly doesn't pay. Replies are the same. `0` checks every draft |
 | `G9_GL_DRAFT_LEN` | 1 | With `G9_GL_DRAFT_ADAPT` and one chat in the pass: the drafter works out 3 to 15 drafts, by how many the last passes took. Replies are the same. `0` always works out all of them |

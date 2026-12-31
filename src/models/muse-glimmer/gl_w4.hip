@@ -2,10 +2,15 @@
 // glimmer.hip (Wave 2A) so Glimmer's passes and the DFlash-2 drafter run the same kernel. Built -ffp-contract=off (CMake).
 #include "gl_w4.h"
 #include <hip/hip_fp16.h>
+#include <algorithm>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <type_traits>
+#include <vector>
 
 namespace g9 {
 namespace {
@@ -355,6 +360,355 @@ static void launch_w4(int ntl, dim3 g, const GlW4A & a, const uint32_t * y, hipS
     }
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------------
+// G9_GL_W4_DISP=1 (off): the dot4 kernel and its dispatch as the tree before 2.2 ran them on two MI50s. What differs from
+// k_gl_w4 above:
+//   - PARTS 2: a launch of few row groups (a rank's q / k / v / gate, the drafter's) runs each row group as two blocks of 4
+//     waves instead of one of 8, twice the blocks to fill the card with. A row's sum is then (w0 + .. + w3) + (w4 + .. + w7)
+//     instead of ((w0 + w1) + ..) + w7: the last bits of a product differ from k_gl_w4's, for every width alike (decode and
+//     forward_n still agree bit for bit).
+//   - how far ahead the weights are asked for, by matrix and width (TOP: a superblock, 2 waves a SIMD; else a pair of quads,
+//     4 waves a SIMD), where k_gl_w4 goes by the width alone.
+//   - launches of up to 32 columns (G9_GL_W4_WIDE): 32 dot4 records are as large as 16 of the other kind, and past 16 columns
+//     the ALUs are the bound, so a wider launch saves a reading of the weights.
+// GR: activation records a load, as k_gl_w4's (2 from 4 columns; G9_GL_W4_REC2=0: 1).
+constexpr int GW_NTP = 32;        // columns of a launch at most, and of a PARTS 2 partial
+static_assert(GW_NTP * GW_REC_D4 <= GW_NT * GW_REC, "the widest dot4 launch fits the buffers sized for GLW4_NT");
+
+template <int NT, int S, bool TOP_PREF, int PARTS, int GR>
+__global__ void __launch_bounds__(S * 64)
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu(TOP_PREF ? 2 : 4)))
+#endif
+k_gl_w4o(GlW4A A, const uint32_t * __restrict__ ylg, int * __restrict__ flag, float * __restrict__ pbuf) {
+    typedef GlW4Sub<true> Sub;
+    typedef typename Sub::Y YV;
+    static_assert(NT % GR == 0 && (GR == 1 || GR == 2), "k_gl_w4o: records a load must divide the columns");
+    constexpr int W_TOT = S * PARTS;
+    __shared__ float red[NT == 1 ? 1 : 2][S * 64];
+    const int lane = threadIdx.x % 64, wv = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
+    const int pt = (PARTS > 1) ? __builtin_amdgcn_readfirstlane((int) blockIdx.y) : 0;
+    const int wave = pt * S + wv;
+    int i_v = 0;
+#pragma unroll
+    for (int z = 1; z < GW_JOBS; ++z) i_v += (int) blockIdx.x >= A.rg0[z];
+    const int i = __builtin_amdgcn_readfirstlane(i_v);
+    const uint8_t * Wm = A.j[i].W;
+    const int rg = __builtin_amdgcn_readfirstlane((int) blockIdx.x - A.rg0[i]);
+    const uint8_t * lp;
+    int64_t sbs, qst;
+    if (A.j[i].row) { lp = Wm + (int64_t) min(rg * 64 + lane, A.j[i].N - 1) * A.j[i].rowb; sbs = 144; qst = 16; }
+    else { lp = Wm + (int64_t) rg * A.j[i].rgb + lane * 16; sbs = 36 * 256; qst = 1024; }
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    const int nsb = A.nsb;
+    if (wave < nsb) {
+        constexpr int64_t SBR = 8 * NT * Sub::REC;   // dwords of a superblock's records
+        const GL_CAS uint32_t * q = (const GL_CAS uint32_t *) ylg + (int64_t) wave * SBR;
+        YV n[GR];
+        gl_u32x2 nd[GR];
+        const auto load = [&](const GL_CAS uint32_t * at) {
+            if constexpr (GR == 2) {   // two records are 20 dwords in a row: two loads instead of four
+                const gl_u32x16 v = *(const GL_CAS gl_u32x16 *) at;
+                const gl_u32x4 z = *(const GL_CAS gl_u32x4 *) (at + 16);
+                const gl_u32x16 zz = __builtin_shufflevector(z, z, 0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+                n[0] = __builtin_shufflevector(v, v, 0, 1, 2, 3, 4, 5, 6, 7);
+                nd[0] = __builtin_shufflevector(v, v, 8, 9);
+                n[1] = __builtin_shufflevector(v, zz, 10, 11, 12, 13, 14, 15, 16, 17);
+                nd[1] = __builtin_shufflevector(z, z, 2, 3);
+            } else { n[0] = *(const GL_CAS YV *) at; nd[0] = *(const GL_CAS gl_u32x2 *) (at + Sub::YW); }
+        };
+        load(q);
+// the columns of sub-block sb on the unpacked weights wq (scales dsc, dm): the records one load ahead, as k_gl_w4's
+#define G9_W4O_COLS \
+        for (int t = 0; t < NT; t += GR) { \
+            YV y[GR]; \
+            gl_u32x2 yd[GR]; \
+            _Pragma("unroll") for (int g = 0; g < GR; ++g) { gl_sync_s(q, n[g][Sub::YW - 1]); gl_sync_s(q, nd[g][1]); y[g] = n[g]; yd[g] = nd[g]; } \
+            const int64_t nx = sb == 7 && t + GR == NT ? W_TOT * SBR : (int64_t) (sb * NT + t + GR) * Sub::REC; \
+            load(q + nx); \
+            _Pragma("unroll") for (int g = 0; g < GR; ++g) { \
+                const float f = wq.dot(y[g]); \
+                acc[t + g] = fmaf(__uint_as_float(yd[g][0]) * dsc, f, acc[t + g]); \
+                acc[t + g] = fmaf(__uint_as_float(yd[g][1]), dm, acc[t + g]); \
+            } \
+        }
+        if constexpr (TOP_PREF) {
+            gl_u32x4 wn[9];
+            gl_w4_load(wn, lp + wave * sbs, qst);
+#pragma clang loop unroll(disable)
+            for (int j = wave; j < nsb; j += W_TOT) {
+                const uint8_t * lp_next = j + W_TOT < nsb ? lp + (j + W_TOT) * sbs : lp;
+                gl_u32x4 cur[9];
+#pragma unroll
+                for (int qq = 0; qq < 9; ++qq) cur[qq] = wn[qq];
+                if (j + W_TOT < nsb) gl_w4_load(wn, lp_next, qst);
+                const float dx = __half2float(__ushort_as_half((unsigned short) (cur[0].x & 0xFFFFu)));
+                const float dy = __half2float(__ushort_as_half((unsigned short) (cur[0].x >> 16)));
+                const uint32_t hr[4] = {cur[0].x, cur[0].y, cur[0].z, cur[0].w};
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const uint32_t qs[8] = {cur[1 + 2 * p].x, cur[1 + 2 * p].y, cur[1 + 2 * p].z, cur[1 + 2 * p].w,
+                                            cur[2 + 2 * p].x, cur[2 + 2 * p].y, cur[2 + 2 * p].z, cur[2 + 2 * p].w};
+#pragma unroll
+                    for (int u = 0; u < 2; ++u) {
+                        const int sb = 2 * p + u;
+                        int sc, mm;
+                        glw4::scale_min(hr, sb, sc, mm);
+                        const float dsc = dx * (float) sc, dm = dy * (float) mm;
+                        Sub wq;
+                        wq.unpack(qs, u);
+#pragma unroll
+                        G9_W4O_COLS
+                    }
+                }
+                q += W_TOT * SBR;
+            }
+        } else {
+            const int is_row = __builtin_amdgcn_readfirstlane(A.j[i].row);
+            const uint8_t * base_p = is_row ? Wm : (Wm + (int64_t) rg * A.j[i].rgb);
+            const int64_t loff = is_row ? (int64_t) min(rg * 64 + lane, A.j[i].N - 1) * A.j[i].rowb : (int64_t) (lane << 4);
+            const int64_t sbs_u = __builtin_amdgcn_readfirstlane(sbs);
+            const int64_t qst_u = __builtin_amdgcn_readfirstlane(qst);
+            const int64_t step_u = (int64_t) W_TOT * sbs_u;
+            int64_t sb_off = (int64_t) wave * sbs_u;
+            gl_u32x4 hdr = __builtin_nontemporal_load((const GL_GAS gl_u32x4 *) (base_p + sb_off + loff));
+            gl_u32x4 q0  = __builtin_nontemporal_load((const GL_GAS gl_u32x4 *) (base_p + sb_off + 1 * qst_u + loff));
+            gl_u32x4 q1  = __builtin_nontemporal_load((const GL_GAS gl_u32x4 *) (base_p + sb_off + 2 * qst_u + loff));
+#pragma clang loop unroll(disable)
+            for (int j = wave; j < nsb; j += W_TOT) {
+                const float dx = __half2float(__ushort_as_half((unsigned short) (hdr.x & 0xFFFFu)));
+                const float dy = __half2float(__ushort_as_half((unsigned short) (hdr.x >> 16)));
+                const uint32_t h1 = hdr.y, h2 = hdr.z, h3 = hdr.w;
+                const int64_t next_sb = j + W_TOT < nsb ? sb_off + step_u : sb_off;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const uint32_t qs[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+#pragma unroll
+                    for (int u = 0; u < 2; ++u) {
+                        const int sb = 2 * p + u;
+                        const uint32_t hr[4] = {0u, h1, h2, h3};
+                        int sc, mm;
+                        glw4::scale_min(hr, sb, sc, mm);
+                        const float dsc = dx * (float) sc, dm = dy * (float) mm;
+                        Sub wq;
+                        wq.unpack(qs, u);
+                        if (u == 1) {
+                            if (sb == 7) hdr = __builtin_nontemporal_load((const GL_GAS gl_u32x4 *) (base_p + next_sb + loff));
+                            const int64_t nq = p < 3 ? sb_off + (int64_t) (1 + 2 * (p + 1)) * qst_u : next_sb + qst_u;
+                            q0 = __builtin_nontemporal_load((const GL_GAS gl_u32x4 *) (base_p + nq + loff));
+                            q1 = __builtin_nontemporal_load((const GL_GAS gl_u32x4 *) (base_p + nq + qst_u + loff));
+                        }
+#pragma unroll
+                        G9_W4O_COLS
+                        __builtin_amdgcn_sched_barrier(0);
+                    }
+                }
+                sb_off = next_sb;
+                q += W_TOT * SBR;
+            }
+        }
+#undef G9_W4O_COLS
+    }
+    const int N = A.j[i].N, row = rg * 64 + lane;
+    float * const out = A.j[i].out;
+    const int64_t os = A.j[i].os;
+    if constexpr (PARTS > 1) {
+        // the two blocks of a row group: each stores its waves' sums, counts itself in the flag, and the one that counts last
+        // adds the two in order (part 0 + part 1). No block waits for the other
+        int * const fl = flag + (int) blockIdx.x * 16;
+        const int rg_gl = (int) blockIdx.x;
+        float * const p_mine = pbuf + (size_t) (rg_gl * 2 + pt) * GW_NTP * 64;
+        if constexpr (NT == 1) {
+            red[0][wv * 64 + lane] = acc[0];
+            __syncthreads();
+            if (wv == 0) {
+                if (row < N && A.nt > 0) {
+                    float s0 = 0.0f;
+#pragma unroll
+                    for (int v = 0; v < S; ++v) s0 += red[0][v * 64 + lane];
+                    __builtin_nontemporal_store(s0, p_mine + lane);
+                }
+                __threadfence();
+                int old = 0;
+                if (lane == 0) old = __hip_atomic_fetch_add(fl, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                old = __shfl(old, 0, 64);
+                if (old == 1) {
+                    if (lane == 0) __hip_atomic_store(fl, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    if (row < N && A.nt > 0) {
+                        const float * const p0 = pbuf + (size_t) (rg_gl * 2) * GW_NTP * 64;
+                        const float * const p1 = p0 + (size_t) GW_NTP * 64;
+                        out[row] = __builtin_nontemporal_load(p0 + lane) + __builtin_nontemporal_load(p1 + lane);
+                    }
+                }
+            }
+        } else {
+            static_assert(NT % 2 == 0, "NT even");
+#pragma unroll
+            for (int t0 = 0; t0 < NT; t0 += 2) {
+                red[0][wv * 64 + lane] = acc[t0];
+                red[1][wv * 64 + lane] = acc[t0 + 1];
+                __syncthreads();
+                if (wv == 0 && row < N) {
+                    if (t0 < A.nt) {
+                        float s0 = 0.0f;
+#pragma unroll
+                        for (int v = 0; v < S; ++v) s0 += red[0][v * 64 + lane];
+                        __builtin_nontemporal_store(s0, p_mine + t0 * 64 + lane);
+                    }
+                    if (t0 + 1 < A.nt) {
+                        float s1 = 0.0f;
+#pragma unroll
+                        for (int v = 0; v < S; ++v) s1 += red[1][v * 64 + lane];
+                        __builtin_nontemporal_store(s1, p_mine + (t0 + 1) * 64 + lane);
+                    }
+                }
+                if (t0 + 2 < NT) __syncthreads();
+            }
+            if (wv == 0) {
+                __threadfence();
+                int old = 0;
+                if (lane == 0) old = __hip_atomic_fetch_add(fl, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                old = __shfl(old, 0, 64);
+                if (old == 1) {
+                    if (lane == 0) __hip_atomic_store(fl, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    if (row < N) {
+                        const float * const p0 = pbuf + (size_t) (rg_gl * 2) * GW_NTP * 64;
+                        const float * const p1 = p0 + (size_t) GW_NTP * 64;
+#pragma unroll
+                        for (int t = 0; t < NT; ++t) {
+                            if (t < A.nt)
+                                out[t * os + row] = __builtin_nontemporal_load(p0 + t * 64 + lane)
+                                                  + __builtin_nontemporal_load(p1 + t * 64 + lane);
+                        }
+                    }
+                }
+            }
+        }
+    } else if constexpr (NT == 1) {
+        red[0][wv * 64 + lane] = acc[0];
+        __syncthreads();
+        if (wv == 0 && row < N && A.nt > 0) {
+            float s0 = 0.0f;
+#pragma unroll
+            for (int v = 0; v < S; ++v) s0 += red[0][v * 64 + lane];
+            out[row] = s0;
+        }
+    } else {
+        static_assert(NT % 2 == 0, "NT even");
+#pragma unroll
+        for (int t0 = 0; t0 < NT; t0 += 2) {
+            red[0][wv * 64 + lane] = acc[t0];
+            red[1][wv * 64 + lane] = acc[t0 + 1];
+            __syncthreads();
+            if (wv == 0 && row < N) {
+                if (t0 < A.nt) {
+                    float s0 = 0.0f;
+#pragma unroll
+                    for (int v = 0; v < S; ++v) s0 += red[0][v * 64 + lane];
+                    out[t0 * os + row] = s0;
+                }
+                if (t0 + 1 < A.nt) {
+                    float s1 = 0.0f;
+#pragma unroll
+                    for (int v = 0; v < S; ++v) s1 += red[1][v * 64 + lane];
+                    out[(t0 + 1) * os + row] = s1;
+                }
+            }
+            if (t0 + 2 < NT) __syncthreads();
+        }
+    }
+}
+
+static int w4_env(const char * n, int d) { const char * v = getenv(n); return v && *v ? atoi(v) : d; }
+
+// a PARTS 2 launch's flags and partial sums, one set a (card, stream): the launches of a stream run one after the other,
+// those of two streams may run together. Never freed or moved (a captured step keeps the pointers). false: no set (not
+// enough memory, or more streams than expected), and the launch runs without PARTS 2
+struct W4PartPool {
+    static constexpr int MAX_RG = 256, MAX_SETS = 32;
+    struct Ent { int dev; hipStream_t st; int * fl; float * pb; };
+    std::mutex mu;
+    std::vector<Ent> ents;
+    bool get(hipStream_t st, int *& fl, float *& pb) {
+        int dev = 0;
+        if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); return false; }
+        std::lock_guard<std::mutex> lk(mu);
+        for (const Ent & e : ents)
+            if (e.dev == dev && e.st == st) { fl = e.fl; pb = e.pb; return fl != nullptr; }
+        Ent e{dev, st, nullptr, nullptr};
+        const size_t fb = (size_t) MAX_RG * 16 * sizeof(int), pbb = (size_t) MAX_RG * 2 * GW_NTP * 64 * sizeof(float);
+        size_t fr = 0, tot = 0;
+        const bool room = (int) ents.size() < MAX_SETS && hipMemGetInfo(&fr, &tot) == hipSuccess && fr > fb + pbb + ((size_t) 64 << 20);
+        if (room && hipMalloc((void **) &e.fl, fb) == hipSuccess && hipMalloc((void **) &e.pb, pbb) == hipSuccess &&
+            hipMemset(e.fl, 0, fb) == hipSuccess && hipDeviceSynchronize() == hipSuccess) {
+        } else {
+            (void) hipGetLastError();
+            if (e.fl) (void) hipFree(e.fl);
+            if (e.pb) (void) hipFree(e.pb);
+            e.fl = nullptr; e.pb = nullptr;
+            fprintf(stderr, "g9: k_gl_w4 (G9_GL_W4_DISP): no room for a two-part launch's sums on card %d: its row groups run as one block\n", dev);
+        }
+        ents.push_back(e);
+        fl = e.fl; pb = e.pb;
+        return fl != nullptr;
+    }
+};
+static W4PartPool g_w4_parts;
+
+template <int S, int PARTS, int GRX>
+static void launch_w4o(int ntl, bool top, dim3 g, const GlW4A & a, const uint32_t * y, int * fl, float * pb, hipStream_t st) {
+#define G9_W4O(NT, GR) \
+    if (top) k_gl_w4o<NT, S, true,  PARTS, GR><<<g, S * 64, 0, st>>>(a, y, fl, pb); \
+    else     k_gl_w4o<NT, S, false, PARTS, GR><<<g, S * 64, 0, st>>>(a, y, fl, pb); \
+    break;
+#define G9_W4OW(NT) case NT: k_gl_w4o<NT, S, false, PARTS, GRX><<<g, S * 64, 0, st>>>(a, y, fl, pb); break;
+    switch (ntl) {
+        case 1:  G9_W4O(1, 1)
+        case 2:  G9_W4O(2, 1)
+        case 4:  G9_W4O(4, GRX)
+        case 6:  G9_W4O(6, GRX)
+        case 8:  G9_W4O(8, GRX)
+        case 10: G9_W4O(10, GRX)
+        case 12: G9_W4O(12, GRX)
+        case 14: G9_W4O(14, GRX)
+        case 16: G9_W4O(16, GRX)
+        G9_W4OW(18) G9_W4OW(20) G9_W4OW(22) G9_W4OW(24) G9_W4OW(26) G9_W4OW(28) G9_W4OW(30) G9_W4OW(32)
+        default: throw std::runtime_error("k_gl_w4: a launch of more than 32 columns");
+    }
+#undef G9_W4OW
+#undef G9_W4O
+}
+
+// S (from the row groups) and PARTS fix the order of a row's sum, so they depend on the matrices only, never on the width.
+// How far ahead the weights are asked for is free (the same bits): a superblock ahead paid for gate / up and the lm head up
+// to 4 columns on an MI50, where the memory is the bound. G9_GL_W4_PF: 9 digits (0 / 1), a superblock ahead at 1, 2, 4, 6, ..
+// 16 columns, for every matrix. G9_GL_W4_P2: row groups up to which a launch is split in two parts (96; 0: never)
+static void dispatch_w4o(int S, int ntl, const GlW4A & a, const uint32_t * y, hipStream_t st) {
+    static const char * const pf_env = getenv("G9_GL_W4_PF");
+    static const bool pf_ok = pf_env && strlen(pf_env) == 9;
+    static const int p2_max = w4_env("G9_GL_W4_P2", 96);
+    static const bool rec2 = w4_env("G9_GL_W4_REC2", 1) != 0;
+    const int nrg = a.rg0[GW_JOBS], wi = ntl == 1 ? 0 : std::min(ntl, 16) / 2;
+    int * fl = nullptr; float * pb = nullptr;
+    const bool p2 = S == 8 && nrg <= p2_max && nrg <= W4PartPool::MAX_RG && a.nsb >= 12 && g_w4_parts.get(st, fl, pb);
+    const bool big = !p2 && (S == 4 || !(nrg <= 72 || a.nsb <= 16));
+    bool top = big && (ntl <= 1 || (nrg >= 256 && ntl <= 4));
+    if (pf_ok && ntl <= 16) top = pf_env[wi] != '0';
+    const dim3 g((unsigned) nrg, p2 ? 2u : 1u);
+    if (rec2) {
+        if (p2)          launch_w4o<4, 2, 2>(ntl, top, g, a, y, fl, pb, st);
+        else if (S == 4) launch_w4o<4, 1, 2>(ntl, top, g, a, y, nullptr, nullptr, st);
+        else             launch_w4o<8, 1, 2>(ntl, top, g, a, y, nullptr, nullptr, st);
+    } else {
+        if (p2)          launch_w4o<4, 2, 1>(ntl, top, g, a, y, fl, pb, st);
+        else if (S == 4) launch_w4o<4, 1, 1>(ntl, top, g, a, y, nullptr, nullptr, st);
+        else             launch_w4o<8, 1, 1>(ntl, top, g, a, y, nullptr, nullptr, st);
+    }
+}
+
 // columns a launch for cw real ones: 1, else even (the kernels instantiated)
 int ntl_of(int cw) { return cw == 1 ? 1 : (cw + 1) & ~1; }
 static_assert(GLW4_REC == GW_REC_D4, "the record in gl_w4.h");
@@ -366,6 +720,11 @@ int gl_w4_cols(int nt) { return ntl_of(nt); }
 bool gl_w4_use_dot4() {
     static const bool on = !getenv("G9_GL_W4_DOT4") || atoi(getenv("G9_GL_W4_DOT4")) != 0;
     return on;
+}
+
+bool gl_w4_disp() {
+    static const bool on = w4_env("G9_GL_W4_DISP", 0) != 0;
+    return on && gl_w4_use_dot4();
 }
 
 bool gl_w4_ok(const DevMat & W) {
@@ -400,8 +759,11 @@ void gl_w4_mv(const DevMat * const * W, int nw, const void * xq, float * const *
     static const int waves = getenv("G9_GL_W4_WAVES") ? atoi(getenv("G9_GL_W4_WAVES")) : 4;
     const int C = s_env == 4 ? 4 : s_env == 8 ? 8 : (A.rg0[GW_JOBS] >= 1024 ? 4 : 8);
     const bool d4 = gl_w4_use_dot4();
-    const int nl = (nt + GW_NT - 1) / GW_NT;
-    if (packed && (nl != 1 || !d4)) throw std::runtime_error("gl_w4_mv: packed records of another shape");
+    const bool disp = gl_w4_disp();
+    static const int wide = std::max(GW_NT, std::min(GW_NTP, w4_env("G9_GL_W4_WIDE", GW_NTP)));
+    const int wmax = disp ? wide : GW_NT;   // columns a launch at most
+    const int nl = (nt + wmax - 1) / wmax;
+    if (packed && (nl != 1 || nt > GW_NT || !d4)) throw std::runtime_error("gl_w4_mv: packed records of another shape");
     for (int l = 0, c0 = 0; l < nl; ++l) {
         const int cw = (nt - c0) / (nl - l), ntl = ntl_of(cw);
         const size_t need = gl_w4_rec_bytes(K, cw);
@@ -417,7 +779,8 @@ void gl_w4_mv(const DevMat * const * W, int nw, const void * xq, float * const *
         const dim3 g((unsigned) A.rg0[GW_JOBS]);
         const uint32_t * y = yl.as<uint32_t>();
         const int wv = d4 && nsb >= 8 ? waves : 8;   // the int16 records have not been measured on 4
-        if (d4) {
+        if (disp) dispatch_w4o(C, ntl, a, y, st);
+        else if (d4) {
             if (C == 4) launch_w4<4, true>(ntl, g, a, y, st, wv);
             else        launch_w4<8, true>(ntl, g, a, y, st, wv);
         } else {
