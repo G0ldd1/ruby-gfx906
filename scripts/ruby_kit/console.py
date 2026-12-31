@@ -14,7 +14,9 @@ from .playground import Turns
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/app.css": ("app.css", "text/css"), "/gem.svg": ("gem.svg", "image/svg+xml"),
           "/install.js": ("install.js", "text/javascript"), "/profiles.js": ("profiles.js", "text/javascript"),
-          "/playground.js": ("playground.js", "text/javascript")}
+          "/playground.js": ("playground.js", "text/javascript"), "/lang.js": ("lang.js", "text/javascript")}
+# One file a language; lang.js fetches only the one in use.
+ASSETS.update({"/lang-%s.js" % code: ("lang-%s.js" % code, "text/javascript") for code in ("fr", "es", "it", "de", "el")})
 ROOT = Path(__file__).with_name("web")
 
 
