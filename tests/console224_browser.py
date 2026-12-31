@@ -105,6 +105,20 @@ def run():
                     assert 'fixture' not in p.locator('#report').inner_text()
             p.click('[data-act=logout]')
             expect(p.locator('#login')).to_be_visible()
+            # The theme button keeps a choice only while it differs from the system's, and never a key.
+            p.fill('[name=key]', 'fixture-user')
+            p.click('#login button')
+            p.click('#theme')
+            assert p.evaluate("document.documentElement.dataset.theme") == 'dark' and p.evaluate("localStorage.theme") == 'dark'
+            assert p.evaluate("getComputedStyle(document.body).backgroundColor") == 'rgb(19, 19, 21)'
+            p.reload()
+            assert p.evaluate("document.documentElement.dataset.theme") == 'dark'
+            p.fill('[name=key]', 'fixture-user')
+            p.click('#login button')
+            expect(p.locator('#theme')).to_have_attribute('aria-label', 'Switch to the light theme')
+            p.click('#theme')
+            assert p.evaluate("document.documentElement.dataset.theme") is None
+            p.click('[data-act=logout]')
             assert p.evaluate("!localStorage.length && !sessionStorage.length")
             src, dst = ("qwen4-35b", "qwen3.8-27b") if w>500 else ("qwen3.8-27b", "qwen4-35b")
             p.fill('[name=key]', 'fixture-user')
