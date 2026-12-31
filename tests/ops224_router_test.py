@@ -271,6 +271,26 @@ class RouterOps(unittest.TestCase):
                 response.read()
         self.assertEqual([j["prompt"] for _, j, _ in self.incoming], ["hold", "second", "first"])
 
+    def test_reads_do_not_wait_for_a_slot_or_fill_the_queue(self):
+        # ruby top, bench and doctor poll /metrics, /slots and /v1/diag while a reply is being written.
+        pending = self.connection("/v1/chat/completions", {"model": "old", "prompt": "hold"})
+        self.assertTrue(self.entered.wait(3))
+        for _ in range(3):
+            conn = http.client.HTTPConnection("127.0.0.1", self.front.server_port, timeout=2)
+            self.addCleanup(conn.close)
+            conn.request("GET", "/metrics?model=old", headers={"Authorization": "Bearer fixture-key"})
+            with conn.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                response.read()
+        self.assertFalse([r for r in self.snapshot()["requests"] if r["state"] == "queued"])
+        waiting = self.connection("/v1/chat/completions", {"model": "old", "prompt": "next"})
+        self.row("old", "queued")
+        self.resume.set()
+        for conn in (pending, waiting):
+            with conn.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                response.read()
+
     def test_switch_drain_timeout_then_failed_load_restores_saved_launch(self):
         generation = self.snapshot()["generations"]["old"]
         pending = self.connection("/v1/chat/completions", {"model": "old", "prompt": "hold"})
