@@ -13,14 +13,14 @@ The model and projector are from [ggml-org](https://huggingface.co/ggml-org/Muse
 This example expects the three GGUFs in `~/models` and exposes the API on loopback. It starts at a 4,096-token context on a card with enough free VRAM.
 
 ```bash
-docker pull ghcr.io/g0ldd1/ruby-gfx906:2.2.4
+docker pull ghcr.io/g0ldd1/ruby-gfx906:2.2.5
 docker run --pull=never --device=/dev/kfd --device=/dev/dri --group-add video \
   --group-add "$(getent group render | cut -d: -f3)" --security-opt seccomp=unconfined \
   -p 127.0.0.1:8080:8080 -v ~/models:/models:ro \
   -e MODEL=Muse-Glimmer-1.5-30B-Q4_K_M.gguf -e CTX=4096 \
   -e MMPROJ=mmproj-Muse-Glimmer-1.5-30B-BF16.gguf \
   -e 'ARGS=--dflash-file /models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf' \
-  ghcr.io/g0ldd1/ruby-gfx906:2.2.4
+  ghcr.io/g0ldd1/ruby-gfx906:2.2.5
 ```
 
 In a second terminal, send a text request. The default API model ID is the GGUF basename.

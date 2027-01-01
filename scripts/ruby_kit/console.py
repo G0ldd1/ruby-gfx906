@@ -233,6 +233,6 @@ def start(router, inference, handler, port, *, read=None, simulated=False):
     srv.admin = handler.models_admin_key if handler.models_admin_enabled else None
     srv.monitor = Monitor(router, **({"read": read} if read else {}))
     srv.source = "simulation" if simulated else "router"
-    srv.version = os.getenv("RUBY_VERSION", "2.2.4")
+    srv.version = os.getenv("RUBY_VERSION", "2.2.5")
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
