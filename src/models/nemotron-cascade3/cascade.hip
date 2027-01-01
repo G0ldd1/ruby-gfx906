@@ -1,3 +1,4 @@
+#include "cascade_mv.h"
 #include "cascade.h"
 #include "dgraph.h"
 #include "gemm.h"
@@ -62,7 +63,7 @@ template <int C> __device__ __forceinline__ int dpp(int v) {
 }
 // the wave's largest v and its id (of equals the lowest id), in every lane
 __device__ __forceinline__ void best64(float &v, int &id) {
-#define CASCADE_STEP(C) { const float o = dpp<C>(v); const int oi = dpp<C>(id); if (o > v || (o == v && oi < id)) { v = o; id = oi; } }
+#define CASCADE_STEP(C) { const float o = dpp<C>(v); const int oi = dpp<C>(id); const bool t = (o > v) | ((o == v) & (oi < id)); v = t ? o : v; id = t ? oi : id; }
     CASCADE_STEP(0xB1) CASCADE_STEP(0x4E) CASCADE_STEP(0x141) CASCADE_STEP(0x128)
 #undef CASCADE_STEP
     float bv = lane_at(v, 0);
@@ -138,41 +139,124 @@ __global__ void embed(float *x, const float *w, int t, const int *tokens, int st
     int i = blockIdx.x * 64 + threadIdx.x;
     x[i] = readw(w, t, id * 2688 + i);
 }
-__global__ void norm(float *y, const float *x, const float *w, int n, int groups = 1) {
-    // Each token reuses the same norm weights. Only SSM has eight distinct groups.
-    int off = blockIdx.x * n;
-    int weightOffset = (blockIdx.x % groups) * n;
-    float a = 0;
-    for (int j = threadIdx.x; j < n; j += 64) {
-        float v = x[off + j];
-        a += v * v;
-    }
-    float scale = rsqrtf(sum64(a) / n + 1e-5f);
-    for (int j = threadIdx.x; j < n; j += 64)
-        y[off + j] = x[off + j] * scale * w[weightOffset + j];
+// One wave a row. Every load is issued before the first wait, so a row costs one trip to memory and not one for each of a lane's N / 64
+// values; each lane adds its values in the order of a plain loop, so the sum has the same bits.
+template <int N> __global__ void __launch_bounds__(64) norm(float *__restrict__ y, const float *__restrict__ x, const float *__restrict__ w, int n, int groups) {
+    constexpr int M = N / 64;
+    x += (size_t)blockIdx.x * N;
+    y += (size_t)blockIdx.x * N;
+    w += (blockIdx.x % groups) * N;
+    float v[M], g[M], a = 0;
+#pragma unroll
+    for (int j = 0; j < M; j++)
+        v[j] = x[j * 64 + threadIdx.x];
+#pragma unroll
+    for (int j = 0; j < M; j++)
+        g[j] = w[j * 64 + threadIdx.x];
+#pragma unroll
+    for (int j = 0; j < M; j++)
+        a = fmaf(v[j], v[j], a);   // written out: the compiler would fuse the first two squares the other way round
+    const float scale = rsqrtf(sum64(a) / n + 1e-5f);
+#pragma unroll
+    for (int j = 0; j < M; j++)
+        y[j * 64 + threadIdx.x] = v[j] * scale * g[j];
 }
-__global__ void residual(float *x, const float *y, const float *experts, const float *scores, const int *perm) {
+__global__ void residual(float *x, const float *y, const float *experts, const float *scores, const int *perm, bool parts = false) {
     int i = blockIdx.x * 64 + threadIdx.x;
     int row = blockIdx.y;
     x += row * 2688;
-    y += row * 2688;
+    y += row * 2688 * (parts ? 8 : 1);
     scores += row * 6;
 
     float v = 0;
     if (experts)
         for (int e = 0; e < 6; e++)
             v += experts[(perm ? perm[row * 6 + e] : row * 6 + e) * 2688 + i] * scores[e];
-    x[i] += v + y[i];
+    float u = y[i];
+    if (parts) {   // bf16_parts' eight, in order
+#pragma unroll
+        for (int p = 1; p < 8; p++)
+            u += y[p * 2688 + i];
+    }
+    x[i] += v + u;
 }
 // F32 router weights must not be rounded to q8.
-__global__ void router(float *out, const float *x, const float *w) {
-    int h = blockIdx.x, t = blockIdx.y;
-    float s = 0;
-    for (int i = threadIdx.x; i < 2688; i += 64)
-        s = fmaf(x[t * 2688 + i], w[h * 2688 + i], s);
+__global__ void __launch_bounds__(64) router(float *__restrict__ out, const float *__restrict__ x, const float *__restrict__ w) {
+    constexpr int M = 42;
+    const int h = blockIdx.x, t = blockIdx.y;
+    x += (size_t)t * 2688;
+    w += (size_t)h * 2688;
+    float u[M], v[M], s = 0;
+#pragma unroll
+    for (int j = 0; j < M; j++) {
+        u[j] = x[j * 64 + threadIdx.x];
+        v[j] = w[j * 64 + threadIdx.x];
+    }
+#pragma unroll
+    for (int j = 0; j < M; j++)
+        s = fmaf(u[j], v[j], s);
     s = sum64(s);
     if (!threadIdx.x)
         out[t * 128 + h] = s;
+}
+// A wave that brings 16 KB of the next matrix into the card's L2 while a small step leaves the memory idle. Nothing reads the values.
+__device__ __forceinline__ void fetch16k(const uint8_t *next, int wave) {
+#ifdef __HIP_DEVICE_COMPILE__
+    const uint8_t *p = next + (size_t)wave * 16384 + threadIdx.x % 64 * 16;
+    for (int i = 0; i < 16; i += 4) {
+        const uint8_t *q = p + i * 1024;
+        asm volatile("global_load_dwordx4 v[40:43], %0, off\n global_load_dwordx4 v[40:43], %0, off offset:1024\n global_load_dwordx4 v[40:43], %0, off offset:2048\n global_load_dwordx4 v[40:43], %0, off offset:3072\n"
+                     :: "v"(q) : "v40", "v41", "v42", "v43", "memory");
+    }
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#endif
+}
+// router for a prompt pass: a wave takes R rows and H experts, so a row and an expert's weights are read once for H x R products, and
+// the reductions run side by side
+template <int H, int R> __global__ void __launch_bounds__(64) router_rows(float *__restrict__ out, const float *__restrict__ x, const float *__restrict__ w, int batch) {
+    constexpr int M = 42, N = H * R;
+    const int h = blockIdx.x * H, t0 = blockIdx.y * R, l = threadIdx.x;
+    w += (size_t)h * 2688 + l;
+    float s[N];
+#pragma unroll
+    for (int e = 0; e < N; e++)
+        s[e] = 0;
+    for (int j = 0; j < M; j += 2) {
+        float u[2][R], v[2][H];
+#pragma unroll
+        for (int k = 0; k < 2; k++) {
+#pragma unroll
+            for (int q = 0; q < R; q++)
+                u[k][q] = x[(size_t)min(t0 + q, batch - 1) * 2688 + (j + k) * 64 + l];
+#pragma unroll
+            for (int e = 0; e < H; e++)
+                v[k][e] = w[e * 2688 + (j + k) * 64];
+        }
+#pragma unroll
+        for (int k = 0; k < 2; k++)
+#pragma unroll
+            for (int q = 0; q < R; q++)
+#pragma unroll
+                for (int e = 0; e < H; e++)
+                    s[q * H + e] = fmaf(u[k][q], v[k][e], s[q * H + e]);
+    }
+#pragma unroll
+    for (int j = 32; j; j >>= 1) {
+        float o[N];
+#pragma unroll
+        for (int e = 0; e < N; e++)
+            o[e] = __shfl_xor(s[e], j, 64);
+#pragma unroll
+        for (int e = 0; e < N; e++)
+            s[e] += o[e];
+    }
+    if (l < N && t0 + l / H < batch) {
+        float v = s[0];
+#pragma unroll
+        for (int e = 1; e < N; e++)
+            v = l == e ? s[e] : v;
+        out[(size_t)(t0 + l / H) * 128 + h + l % H] = v;
+    }
 }
 __global__ void route(const float *logits, const float *bias, int *ids, float *scores) {
     int row = blockIdx.x, l = threadIdx.x;
@@ -258,6 +342,178 @@ template <bool Relu, bool Even> __global__ void pack(const float *x, Activation 
     if (!(i % 32))
         out[i / 32].ds = make_half2(d, d * total);
 }
+// norm<512> of a token's eight groups, with the next matrix's first `waves` pieces on their way
+__global__ void __launch_bounds__(64) norm8_ahead(float *__restrict__ y, const float *__restrict__ x, const float *__restrict__ w, const uint8_t *next) {
+    if (blockIdx.x >= 8) {
+        fetch16k(next, blockIdx.x - 8);
+        return;
+    }
+    x += blockIdx.x * 512;
+    y += blockIdx.x * 512;
+    w += blockIdx.x * 512;
+    float v[8], g[8], a = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        v[j] = x[j * 64 + threadIdx.x];
+        g[j] = w[j * 64 + threadIdx.x];
+    }
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+        a = fmaf(v[j], v[j], a);
+    const float scale = rsqrtf(sum64(a) / 512 + 1e-5f);
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+        y[j * 64 + threadIdx.x] = v[j] * scale * g[j];
+}
+// The eight partial sums of mv_f32 for a BF16 matrix of whole superblocks (64 weights of 64 rows, 8 KB), a block a wave: mv_f32 keeps a
+// row group's eight waves in one block to add them, and 42 blocks leave 18 of the card's 60 compute units without work. between adds
+// them, in the same order. Wave w of a row group takes superblocks w, w + 8, ..: parts [8][rows].
+typedef uint32_t Words4 __attribute__((ext_vector_type(4)));
+// NT columns: x [NT][4096], parts [NT][8][rows]
+template <int NT> __global__ void __launch_bounds__(64) bf16_parts(const uint8_t *__restrict__ W, const float *__restrict__ x, float *__restrict__ part, size_t group, int blocks, int rows) {
+    const int wave = blockIdx.x, lane = threadIdx.x;
+    const uint8_t *base = W + blockIdx.y * group;
+    float s[NT];
+#pragma unroll
+    for (int t = 0; t < NT; t++)
+        s[t] = 0;
+    for (int j = wave; j < blocks; j += 8) {
+        Words4 v[8];
+#pragma unroll
+        for (int i = 0; i < 8; i++)
+            v[i] = __builtin_nontemporal_load((const __attribute__((address_space(1))) Words4 *)(base + (size_t)j * 8192 + i * 1024) + lane);
+        const CASCADE_CONST float *a = (const CASCADE_CONST float *)(x + j * 64);
+#pragma unroll
+        for (int i = 0; i < 32; i++) {
+            const uint32_t u = v[i >> 2][i & 3];
+            const float lo = __uint_as_float(u << 16), hi = __uint_as_float(u & 0xffff0000u);
+#pragma unroll
+            for (int t = 0; t < NT; t++) {
+                s[t] = fmaf(lo, a[t * 4096 + 2 * i], s[t]);
+                s[t] = fmaf(hi, a[t * 4096 + 2 * i + 1], s[t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; t++)
+        part[(t * 8 + wave) * rows + blockIdx.y * 64 + lane] = s[t];
+}
+// What lies between two layers of one token, in one launch: residual, the next layer's norm and pack<false, Even> of it, each with its own
+// arithmetic and order. One block of 14 waves holds the row, a thread three of its values. Experts: the layer's six are added as well.
+template <bool Even, bool Experts, bool Parts = false> __global__ void __launch_bounds__(896) between(float *__restrict__ x, const float *__restrict__ z, const float *__restrict__ experts,
+        const float *__restrict__ scores, const float *__restrict__ w, float *__restrict__ y, Activation *__restrict__ out, const uint8_t *next) {
+    __shared__ float row[2688], scale;
+    if (blockIdx.x) {
+        fetch16k(next, (blockIdx.x - 1) * 14 + threadIdx.x / 64);
+        return;
+    }
+    constexpr int M = 3, T = 896;
+    const int t = threadIdx.x;
+    float a[M], r[M], g[M], v[M];
+#pragma unroll
+    for (int k = 0; k < M; k++) {
+        a[k] = x[t + k * T];
+        r[k] = z[t + k * T];
+        g[k] = w[t + k * T];
+        v[k] = 0;
+    }
+    if (Parts) {
+        float o[7][M];
+#pragma unroll
+        for (int q = 0; q < 7; q++)
+#pragma unroll
+            for (int k = 0; k < M; k++)
+                o[q][k] = z[(q + 1) * 2688 + t + k * T];
+#pragma unroll
+        for (int q = 0; q < 7; q++)
+#pragma unroll
+            for (int k = 0; k < M; k++)
+                r[k] += o[q][k];
+    }
+    if (Experts) {
+        const CASCADE_CONST float *s = (const CASCADE_CONST float *)scores;
+        float e[6][M];
+#pragma unroll
+        for (int q = 0; q < 6; q++)
+#pragma unroll
+            for (int k = 0; k < M; k++)
+                e[q][k] = experts[q * 2688 + t + k * T];
+#pragma unroll
+        for (int q = 0; q < 6; q++)
+#pragma unroll
+            for (int k = 0; k < M; k++)
+                v[k] = fmaf(e[q][k], s[q], v[k]);
+    }
+#pragma unroll
+    for (int k = 0; k < M; k++) {
+        v[k] = a[k] + (v[k] + r[k]);
+        x[t + k * T] = v[k];
+        row[t + k * T] = v[k];
+    }
+    __syncthreads();
+    if (t < 64) {   // norm's sum: a lane adds its 42 values in order
+        float s = 0;
+#pragma unroll
+        for (int j = 0; j < 42; j++) {
+            const float u = row[j * 64 + t];
+            s = fmaf(u, u, s);
+        }
+        const float q = rsqrtf(sum64(s) / 2688 + 1e-5f);
+        if (!t)
+            scale = q;
+    }
+    __syncthreads();
+    const float q = scale;
+#pragma unroll
+    for (int k = 0; k < M; k++) {
+        v[k] = v[k] * q * g[k];
+        y[t + k * T] = v[k];
+    }
+#pragma unroll
+    for (int k = 0; k < M; k++) {
+        float m = fabsf(v[k]);
+        m = fmaxf(m, dpp<0xB1>(m));
+        m = fmaxf(m, dpp<0x4E>(m));
+        m = fmaxf(m, dpp<0x141>(m));
+        m = fmaxf(m, dpp<0x128>(m));
+        m = fmaxf(m, __shfl_xor(m, 16, 32));
+        const float d = m / 127.f;
+        const int c = m ? (Even ? nearbyintf(v[k] * (127.f / m)) : roundf(v[k] / d)) : 0;
+        int n = c;
+        n += dpp<0xB1>(n);
+        n += dpp<0x4E>(n);
+        n += dpp<0x141>(n);
+        n += dpp<0x128>(n);
+        n += __shfl_xor(n, 16, 32);
+        const int i = t + k * T;
+        out[i / 32].q[i % 32] = c;
+        if (!(i % 32))
+            out[i / 32].ds = make_half2(d, d * n);
+    }
+}
+// pack<true, Even> of two rows of activations in one launch: nx values of x, then ny of y, each from a block of its own
+template <bool Even> __global__ void pack_two(const float *__restrict__ x, Activation *__restrict__ ox, int nx, const float *__restrict__ y, Activation *__restrict__ oy, int ny) {
+    const int split = (nx + 255) / 256;
+    const bool second = (int)blockIdx.x >= split;
+    const int i = (blockIdx.x - (second ? split : 0)) * 256 + threadIdx.x;
+    if (i >= (second ? ny : nx))
+        return;
+    const float *in = second ? y : x;
+    Activation *out = second ? oy : ox;
+    float v = fmaxf(in[i], 0.f);
+    v *= v;
+    float a = fabsf(v);
+    for (int j = 16; j; j >>= 1)
+        a = fmaxf(a, __shfl_xor(a, j, 32));
+    float d = a / 127.f;
+    int q = a ? (Even ? nearbyintf(v * (127.f / a)) : roundf(v / d)) : 0;
+    int total = q;
+    for (int j = 16; j; j >>= 1)
+        total += __shfl_xor(total, j, 32);
+    out[i / 32].q[i % 32] = q;
+    if (!(i % 32))
+        out[i / 32].ds = make_half2(d, d * total);
+}
 __global__ void square(float *x, int n) {
     int i = blockIdx.x * 256 + threadIdx.x;
     if (i < n) {
@@ -276,6 +532,37 @@ __global__ void conv(float *out, float *past, const float *in, const float *w, c
         }
         out[i] = v / (1 + expf(-v));
     }
+}
+// conv of a pass with its rows side by side: a row only needs the three inputs before it. R rows a wave. The state is read here and
+// left for conv_state, which runs next.
+constexpr int CONV_R = 8;
+__global__ void __launch_bounds__(64) conv_rows(float *__restrict__ out, const float *__restrict__ past, const float *__restrict__ in, const float *__restrict__ w,
+                                                const float *__restrict__ b, int batch) {
+    const int i = blockIdx.x * 64 + threadIdx.x, r0 = blockIdx.y * CONV_R, n = min(CONV_R, batch - r0);
+    const float4 f = ((const float4 *)w)[i];
+    const float bi = b[i];
+    float v[CONV_R + 3];
+#pragma unroll
+    for (int j = 0; j < CONV_R + 3; j++) {
+        const int r = r0 + j - 3;
+        v[j] = r < 0 ? past[3 * i + r + 3] : r < batch ? in[(size_t)r * 10304 + i] : 0.f;
+    }
+#pragma unroll
+    for (int j = 0; j < CONV_R; j++) {
+        if (j >= n)
+            break;
+        float a = fmaf(v[j + 3], f.w, bi);
+        a = fmaf(v[j], f.x, a);
+        a = fmaf(v[j + 1], f.y, a);
+        a = fmaf(v[j + 2], f.z, a);
+        out[(size_t)(r0 + j) * 6144 + i] = a / (1 + expf(-a));
+    }
+}
+__global__ void conv_state(float *__restrict__ past, const float *__restrict__ in, int batch) {   // batch >= 3
+    const int i = blockIdx.x * 64 + threadIdx.x;
+#pragma unroll
+    for (int j = 0; j < 3; j++)
+        past[3 * i + j] = in[(size_t)(batch - 3 + j) * 10304 + i];
 }
 __global__ void scan(float *out, float *st, const float *z, const float *x, const float *A, const float *D,
                      const float *bias, int batch) {
@@ -360,6 +647,108 @@ __global__ void __launch_bounds__(256) scan_rows(float *out, float *st, const fl
     for (int m = 0; m < 16; m++) {
         cell[4 * m] = v[m];
         cell[4 * m + 64] = v[16 + m];
+    }
+}
+// scan for one token with C channels a wave instead of a block a channel: their state is on its way at once, and the reductions over the
+// lanes run side by side. A lane holds the same two of a channel's 128 values as in scan, and the lanes add up in sum64's order.
+template <int C> __global__ void __launch_bounds__(64) scan_one(float *__restrict__ out, float *__restrict__ st, const float *__restrict__ z, const float *__restrict__ x,
+                                                                const float *__restrict__ A, const float *__restrict__ D, const float *__restrict__ bias) {
+    const int l = threadIdx.x, i = blockIdx.x * C, h = i / 64, g = h / 8;
+    float *mine = st + (size_t)128 * i + l;
+    float v[C][2], s[C];
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        v[c][0] = mine[c * 128];
+        v[c][1] = mine[c * 128 + 64];
+    }
+    const float *bc = x + 4096 + 128 * g + l;
+    const float b0 = bc[0], b1 = bc[64], c0 = bc[1024], c1 = bc[1088];
+    const CASCADE_CONST float *xs = (const CASCADE_CONST float *)(x + i);
+    float dt = z[10240 + h] + bias[h];
+    if (dt < 20)
+        dt = log1pf(expf(dt));
+    const float decay = expf(dt * A[h]);
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        const float t = xs[c] * dt;
+        v[c][0] = fmaf(v[c][0], decay, t * b0);
+        v[c][1] = fmaf(v[c][1], decay, t * b1);
+        s[c] = fmaf(v[c][1], c1, v[c][0] * c0);
+    }
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        mine[c * 128] = v[c][0];
+        mine[c * 128 + 64] = v[c][1];
+    }
+#pragma unroll
+    for (int j = 32; j; j >>= 1) {
+        float o[C];
+#pragma unroll
+        for (int c = 0; c < C; ++c)
+            o[c] = __shfl_xor(s[c], j, 64);
+#pragma unroll
+        for (int c = 0; c < C; ++c)
+            s[c] += o[c];
+    }
+    if (l < C) {
+        float sum = s[0];
+#pragma unroll
+        for (int c = 1; c < C; ++c)
+            sum = l == c ? s[c] : sum;
+        const float zi = z[i + l];
+        out[i + l] = (sum + x[i + l] * D[h]) * (zi / (1 + expf(-zi)));
+    }
+}
+// scan_one for a few tokens in a row: the state stays in registers from the first to the last
+template <int C> __global__ void __launch_bounds__(64) scan_few(float *__restrict__ out, float *__restrict__ st, const float *__restrict__ z, const float *__restrict__ x,
+                                                                const float *__restrict__ A, const float *__restrict__ D, const float *__restrict__ bias, int batch) {
+    const int l = threadIdx.x, i = blockIdx.x * C, h = i / 64, g = h / 8;
+    float *mine = st + (size_t)128 * i + l;
+    float v[C][2];
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        v[c][0] = mine[c * 128];
+        v[c][1] = mine[c * 128 + 64];
+    }
+    const float ah = A[h], dh = D[h], bh = bias[h];
+    for (int row = 0; row < batch; ++row, z += 10304, x += 6144, out += 4096) {
+        const float *bc = x + 4096 + 128 * g + l;
+        const float b0 = bc[0], b1 = bc[64], c0 = bc[1024], c1 = bc[1088], zi = z[i + l % C], xl = x[i + l % C];
+        const CASCADE_CONST float *xs = (const CASCADE_CONST float *)(x + i);
+        float dt = z[10240 + h] + bh;
+        if (dt < 20)
+            dt = log1pf(expf(dt));
+        const float decay = expf(dt * ah);
+        float s[C];
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            const float t = xs[c] * dt;
+            v[c][0] = fmaf(v[c][0], decay, t * b0);
+            v[c][1] = fmaf(v[c][1], decay, t * b1);
+            s[c] = fmaf(v[c][1], c1, v[c][0] * c0);
+        }
+#pragma unroll
+        for (int j = 32; j; j >>= 1) {
+            float o[C];
+#pragma unroll
+            for (int c = 0; c < C; ++c)
+                o[c] = __shfl_xor(s[c], j, 64);
+#pragma unroll
+            for (int c = 0; c < C; ++c)
+                s[c] += o[c];
+        }
+        if (l < C) {
+            float sum = s[0];
+#pragma unroll
+            for (int c = 1; c < C; ++c)
+                sum = l == c ? s[c] : sum;
+            out[i + l] = (sum + xl * dh) * (zi / (1 + expf(-zi)));
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        mine[c * 128] = v[c][0];
+        mine[c * 128 + 64] = v[c][1];
     }
 }
 // A check's top-k without its rows crossing to the host: a row's logits in 512 pieces of 256, each piece's largest value and where
@@ -462,14 +851,15 @@ __global__ void attention(float *out, const float *q, const __half *cache, const
 constexpr int PARTS = 128, PART = 130, ROWS = 16;   // ROWS: rows a launch (part holds ROWS * PARTS * 32 * PART floats)
 struct FMax { __device__ __forceinline__ float operator()(float a, float b) const { return fmaxf(a, b); } };
 struct FAdd { __device__ __forceinline__ float operator()(float a, float b) const { return a + b; } };
-__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2)))
+// G: the q heads a wave takes. 16 reads each key once; one token of a short chat takes fewer, as its waves have one round of keys each.
+template <int G = 16> __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2)))
 attention_keys(float *__restrict__ part, const float *__restrict__ q, const __half *__restrict__ cache, const int *base, int first) {
-    constexpr int HD = 128, G = 16;
+    constexpr int HD = 128;
     __shared__ float weight[64][G];
-    const int kh = blockIdx.x, row = blockIdx.y, piece = blockIdx.z, lane = threadIdx.x;
+    const int first_q = blockIdx.x * G, kh = first_q / 16, row = blockIdx.y, piece = blockIdx.z, lane = threadIdx.x;
     const int n = *base + first + row + 1;
     const int len = ((n + PARTS - 1) / PARTS + 63) / 64 * 64, j0 = min(n, piece * len), j1 = min(n, j0 + len);
-    float *p = part + (((size_t)row * PARTS + piece) * 32 + kh * G) * PART;
+    float *p = part + (((size_t)row * PARTS + piece) * 32 + first_q) * PART;
     if (j0 >= j1) {
         if (lane < G) {
             p[lane * PART + HD] = -INFINITY;
@@ -477,7 +867,7 @@ attention_keys(float *__restrict__ part, const float *__restrict__ q, const __ha
         }
         return;
     }
-    const CASCADE_CONST float *qs = (const CASCADE_CONST float *)(q + ((size_t)row * 32 + kh * G) * HD);
+    const CASCADE_CONST float *qs = (const CASCADE_CONST float *)(q + ((size_t)row * 32 + first_q) * HD);
     float a[G][2], m[G], d[G];
 #pragma unroll
     for (int g = 0; g < G; ++g) {
@@ -708,7 +1098,7 @@ struct Cascade::Engine {
         const float *norm, *conv, *bias, *dt, *a, *d, *groupNorm, *router, *correction;
         const DevMat *in, *out, *q, *k, *v, *up, *down, *sharedUp, *sharedDown;
         int upWidth, downWidth;
-        bool affine;
+        bool affine, both;   // both: cascade_mv takes the layer
     } layers[52]{};
     Weights weights;
     DevBuf embedding, input;
@@ -726,6 +1116,9 @@ struct Cascade::Engine {
     // G9_CASCADE_CHECK_GROUP=0: a check's experts a row, as a decode step. G9_CASCADE_CHECK_SCAN=0: its scan through memory.
     const bool check_group = !getenv("G9_CASCADE_CHECK_GROUP") || atoi(getenv("G9_CASCADE_CHECK_GROUP")) != 0;
     const bool check_scan = !getenv("G9_CASCADE_CHECK_SCAN") || atoi(getenv("G9_CASCADE_CHECK_SCAN")) != 0;
+    // The kernels for a token by itself, for a check's few and for a pass's router and conv: the sums of the ones they replace, bit for bit.
+    // G9_CASCADE_ONE=0: the old ones.
+    const bool one = !getenv("G9_CASCADE_ONE") || atoi(getenv("G9_CASCADE_ONE")) != 0;
     bool narrow = true;   // every expert matrix has the two-column item kernels
     bool wide, even, mixed, keys, full;   // full: fp32 for the prompt's matrices that are not quantized (ssm_out)
     Engine(const GGUFFile &f) {
@@ -770,6 +1163,7 @@ struct Cascade::Engine {
                 l.router = vec("ffn_gate_inp.weight");
                 l.correction = vec("exp_probs_b.bias");
                 l.affine = mixed && l.down->L.type == GGML_TYPE_Q5_1;
+                l.both = one && !l.affine && cascade_mv_ok(*l.up, *l.sharedUp) && cascade_mv_ok(*l.down, *l.sharedDown);
                 l.upWidth = mv_q8_items_nt(*l.up);
                 l.downWidth = mv_q8_items_nt(*l.down);
                 narrow = narrow && mv_q8_items_w_ok(*l.up) && mv_q8_items_w_ok(*l.down);
@@ -861,7 +1255,8 @@ void Cascade::check(const int32_t *tokens, int n) {
             throw std::out_of_range("Cascade token");
     if (state.n != snap_floats * 4)
         throw std::logic_error("Cascade state size");
-    G9_CK(hipMemcpyAsync(work.as<char>() + check_snap, state.p, state.n, hipMemcpyDeviceToDevice, engine->stream));
+    if (n > 1)   // one column is always kept
+        G9_CK(hipMemcpyAsync(work.as<char>() + check_snap, state.p, state.n, hipMemcpyDeviceToDevice, engine->stream));
     checked.assign(tokens, tokens + n);
     forward(tokens, n, true, true);
 }
@@ -1026,6 +1421,7 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all) {
     const bool grouped = !small || (batch > 1 && e.check_group && e.narrow);
     if (!small)
         G9_CK(hipMemcpyAsync(e.input.p, tokens, batch * 4, hipMemcpyHostToDevice, stream));
+    const bool spread = batch == 1 && e.one && pos < 2048;   // one token of a short chat: its heads over more waves
     auto run = [&] {
         // Each expert wastes at most seven rows when both item widths are
         // powers of two <= 8. Only real rows appear in the inverse map.
@@ -1094,22 +1490,45 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all) {
                                                   small ? int(sizeof(DStepSlot) / 4) : 1);
         auto st = state.as<float>();
         auto cache = kv.as<__half>();
+        bool parts = false;   // z holds the layer's output as eight partial sums
+        bool ready = false;   // one token: y and qbuf already hold the row's norm and its q8_1, from the layer before
         for (auto &l : e.layers) {
-            norm<<<batch, 64, 0, stream>>>(y, x, l.norm, 2688);
+            if (!ready)
+                norm<2688><<<batch, 64, 0, stream>>>(y, x, l.norm, 2688, 1);
             lap("norm");
             if (l.in) {
-                dense(l.in, a, y, batch);
+                dense(l.in, a, y, batch, ready);
                 lap("S in");
-                conv<<<96, 64, 0, stream>>>(b, st, a + 4096, l.conv, l.bias, batch);
+                if (batch >= 3 && e.one) {
+                    conv_rows<<<dim3(96, (batch + CONV_R - 1) / CONV_R), 64, 0, stream>>>(b, st, a + 4096, l.conv, l.bias, batch);
+                    conv_state<<<96, 64, 0, stream>>>(st, a + 4096, batch);
+                } else
+                    conv<<<96, 64, 0, stream>>>(b, st, a + 4096, l.conv, l.bias, batch);
                 lap("S conv");
-                if (batch >= 16 || (all && batch > 1 && e.check_scan)) {   // the same sums as scan's, bit for bit
+                if (batch > 1 && batch < 16 && e.one)
+                    scan_few<8><<<512, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt, batch);
+                else if (batch >= 16 || (all && batch > 1 && e.check_scan)) {   // the same sums as scan's, bit for bit
                     scan_order<<<dim3(8, batch), 64, 0, stream>>>(y, b);
                     scan_rows<<<64, 256, 0, stream>>>(c, st + 6144 * 3, a, b, y, l.a, l.d, l.dt, batch);
-                } else
+                } else if (batch == 1 && e.one)
+                    scan_one<8><<<512, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt);
+                else
                     scan<<<4096, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt, batch);
                 lap("S scan");
-                norm<<<8 * batch, 64, 0, stream>>>(b, c, l.groupNorm, 512, 8);
-                dense(l.out, z, b, batch);
+                if (batch == 1 && e.one)
+                    norm8_ahead<<<8 + std::min<size_t>(128, l.out->L.mat_bytes / 16384), 64, 0, stream>>>(b, c, l.groupNorm, l.out->d);
+                else
+                norm<512><<<8 * batch, 64, 0, stream>>>(b, c, l.groupNorm, 512, 8);
+                lap("S norm8");
+                parts = (batch == 1 ? &l != e.layers + 51 : small) && e.one && l.out->L.type == GGML_TYPE_BF16 && !l.out->L.rem && mv_q8_waves(l.out->L, false) == 8 && l.out->L.nsb_full >= 8;
+                if (parts)
+#define CASCADE_PARTS(N) case N: bf16_parts<N><<<dim3(8, l.out->L.n_rg), 64, 0, stream>>>(l.out->d, b, z, l.out->L.rg_bytes, l.out->L.nsb_full, 2688); break;
+                    switch (batch) {
+                        CASCADE_PARTS(1) CASCADE_PARTS(2) CASCADE_PARTS(3) CASCADE_PARTS(4) CASCADE_PARTS(5) CASCADE_PARTS(6) CASCADE_PARTS(7) CASCADE_PARTS(8)
+                    }
+#undef CASCADE_PARTS
+                else
+                    dense(l.out, z, b, batch);
                 lap("S out");
                 st += recurrent;
             } else if (l.q) {
@@ -1118,7 +1537,7 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all) {
                     float *o[] = {a, b, b + batch * 256};
                     e.gemm->run_multi(m, 3, y, 2688, o, batch);
                 } else {
-                    dense(l.q, a, y, batch);
+                    dense(l.q, a, y, batch, ready);
                     if (!l.q->quant())
                         quant(y, qbuf, 2688, batch);   // k and v read it
                     if (batch != 1 || !l.k->quant() || !l.v->quant() || !mv_q8_pair(*l.k, qbuf, b, *l.v, qbuf, b + 256, stream)) {
@@ -1128,10 +1547,14 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all) {
                 }
                 lap("A qkv");
                 save<<<dim3(8, batch), 64, 0, stream>>>(cache, b, batch, base);
+                lap("A save");
                 if (e.keys)
                     for (int r = 0; r < batch; r += ROWS) {
                         const int nr = std::min(ROWS, batch - r);
-                        attention_keys<<<dim3(2, nr, PARTS), 64, 0, stream>>>(part, a + (size_t)r * 4096, cache, base, r);
+                        if (spread)
+                            attention_keys<2><<<dim3(16, nr, PARTS), 64, 0, stream>>>(part, a + (size_t)r * 4096, cache, base, r);
+                        else
+                            attention_keys<><<<dim3(2, nr, PARTS), 64, 0, stream>>>(part, a + (size_t)r * 4096, cache, base, r);
                         attention_sum<<<dim3(32, nr), 256, 0, stream>>>(c + (size_t)r * 4096, part, base, r);
                     }
                 else if (batch >= 16 && e.wide)
@@ -1143,10 +1566,28 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all) {
                 lap("A out");
                 cache += capacity * 512;
             } else {
-                router<<<dim3(128, batch), 64, 0, stream>>>(a, y, l.router);
-                route<<<batch, 64, 0, stream>>>(a, l.correction, ids, scores);
-                quant(y, qbuf, 2688, batch);
+                if (batch >= 2 && e.one)
+                    router_rows<8, 4><<<dim3(16, (batch + 3) / 4), 64, 0, stream>>>(a, y, l.router, batch);
+                else
+                    router<<<dim3(128, batch), 64, 0, stream>>>(a, y, l.router);
                 lap("E router");
+                route<<<batch, 64, 0, stream>>>(a, l.correction, ids, scores);
+                lap("E route");
+                if (!ready)
+                    quant(y, qbuf, 2688, batch);
+                lap("E pack");
+                if (batch == 1 && l.both) {   // the experts and the shared one side by side
+                    cascade_mv(*l.up, ids, qbuf, 0, b, 1856, *l.sharedUp, qbuf, a, stream);
+                    lap("E up");
+                    constexpr int ne = 6 * 1856, ns = 3712;
+                    if (e.even)
+                        pack_two<true><<<(ne + 255) / 256 + (ns + 255) / 256, 256, 0, stream>>>(b, (Activation *)tmp, ne, a, (Activation *)qbuf, ns);
+                    else
+                        pack_two<false><<<(ne + 255) / 256 + (ns + 255) / 256, 256, 0, stream>>>(b, (Activation *)tmp, ne, a, (Activation *)qbuf, ns);
+                    lap("E pack two");
+                    cascade_mv(*l.down, ids, tmp, 1856 / 32, c, 2688, *l.sharedDown, qbuf, z, stream);
+                    lap("E down");
+                } else {
                 if (l.affine) {
                     if (l.up->L.type == GGML_TYPE_Q5_1)
                         affine_dot<<<dim3(1856 / 8, 6 * batch), 64, 0, stream>>>(l.up->d, (Activation *)qbuf, b,
@@ -1199,23 +1640,42 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all) {
                     square<<<(batch * 3712 + 255) / 256, 256, 0, stream>>>(a, batch * 3712);
                 else
                     quant(a, qbuf, 3712, batch, true);
+                lap("E shared pack");
                 dense(l.sharedDown, z, a, batch, true);
                 lap("E shared down");
+                }
             }
-            residual<<<dim3(42, batch), 64, 0, stream>>>(x, z, l.up ? c : nullptr, scores,
-                                                         grouped && !l.affine ? perm : nullptr);
+            const bool last = &l == e.layers + 51;
+            ready = batch == 1 && e.one && (!last || output);
+            if (ready) {
+                const float *w = last ? e.finalNorm : (&l + 1)->norm;
+                const auto q = reinterpret_cast<Activation *>(qbuf);
+                const auto *n = &l + 1;
+                const DevMat *m = last ? e.head : n->in ? n->in : n->q ? n->q : n->sharedUp;
+                const uint8_t *next = m->d;
+                const unsigned blocks = 1 + std::min<size_t>(8, m->L.mat_bytes / (14 * 16384));   // the row's, and 2 MB of the next matrix at most
+                if (e.even)
+                    l.up ? between<true, true><<<blocks, 896, 0, stream>>>(x, z, c, scores, w, y, q, next) : parts ? between<true, false, true><<<blocks, 896, 0, stream>>>(x, z, c, scores, w, y, q, next) : between<true, false><<<blocks, 896, 0, stream>>>(x, z, c, scores, w, y, q, next);
+                else
+                    l.up ? between<false, true><<<blocks, 896, 0, stream>>>(x, z, c, scores, w, y, q, next) : parts ? between<false, false, true><<<blocks, 896, 0, stream>>>(x, z, c, scores, w, y, q, next) : between<false, false><<<blocks, 896, 0, stream>>>(x, z, c, scores, w, y, q, next);
+            } else
+                residual<<<dim3(42, batch), 64, 0, stream>>>(x, z, l.up ? c : nullptr, scores,
+                                                         grouped && !l.affine ? perm : nullptr, parts);
+            parts = false;
             lap("residual");
         }
         if (output && all) {   // a check: every row's logits
-            norm<<<batch, 64, 0, stream>>>(y, x, e.finalNorm, 2688);
-            dense(e.head, logits + work_main + work_part + snap_floats, y, batch);
+            if (!ready)
+                norm<2688><<<batch, 64, 0, stream>>>(y, x, e.finalNorm, 2688, 1);
+            dense(e.head, logits + work_main + work_part + snap_floats, y, batch, ready);
         } else if (output) {
-            norm<<<1, 64, 0, stream>>>(y, x + (batch - 1) * 2688, e.finalNorm, 2688);
-            dense(e.head, logits, y, 1);
+            if (!ready)
+                norm<2688><<<1, 64, 0, stream>>>(y, x + (batch - 1) * 2688, e.finalNorm, 2688, 1);
+            dense(e.head, logits, y, 1, ready);
         }
     };
     if (small && !grouped && !e.prof && DGraphs::enabled())
-        e.graph.launch(DGraphs::key(batch, (output ? 1 : 0) | (all ? 2 : 0)), stream, run);
+        e.graph.launch(DGraphs::key(batch, (output ? 1 : 0) | (all ? 2 : 0) | (spread ? 4 : 0)), stream, run);
     else
         run();
     if (e.prof && batch > 1) {
