@@ -51,7 +51,7 @@ for suite in kit_test plan224_test update224_test console224_test console_profil
   fi
 done
 checks A.harness "$OUT/A-harness.txt" "" timeout 900 python3 -I "$T/harness_unit.py"   # Ruby-Harness against stub servers (no GPU)
-checks A.inkspec "$OUT/A-inkspec.txt" "" timeout 300 python3 -IB "$T/ink_spec_cpu.py"   # Inkling's drafts on a made-up model (no GPU)
+checks A.inkspec "$OUT/A-inkspec.txt" "A." timeout 300 python3 -IB "$T/ink_spec_cpu.py"   # Inkling's drafts on a made-up model (no GPU)
 # What the engine reads out of a GGUF, on made-up files (CPU): layer kinds and KV counts, refused hybrid configurations, header checks
 mkdir -p build
 if [ -n "${G9_SKIP_BUILD:-}" ] || bash scripts/build.sh g9-info g9-ggufscan g9-loader-test g9-fit-test > "$OUT/A-build-gguf.log" 2>&1; then
