@@ -3898,10 +3898,12 @@ static int run(int argc, char ** argv) {
         arch = mc.arch;
         cascade = Cascade::matches(mc);
         const bool solo = cascade || arch == Arch::NEMOCHONK || arch == Arch::GEMMA4;
-        if (solo) {   // one text sequence on one card (SoloEngine); what cannot run is said before anything loads
+        if (solo) {   // one text sequence (SoloEngine); what cannot run is said before anything loads
             const char * nm = cascade ? "Cascade-3" : arch == Arch::GEMMA4 ? "Gemma 4" : "NemoChonk";
-            for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_KV_HOST"})
+            for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_KV_HOST"}) {
+                if (arch == Arch::NEMOCHONK && strcmp(v, "G9_RSPLIT") == 0) continue;
                 if (const char * x = getenv(v); x && *x && strcmp(x, "0")) throw std::runtime_error(std::string(nm) + " runs on one card with its cache on the card: not with " + v);
+            }
             if (!mmproj.empty() && arch != Arch::GEMMA4) throw std::runtime_error(std::string(nm) + " takes text only: not with --mmproj");
             if (!dflash_path.empty()) throw std::runtime_error(std::string(nm) + " has no DFlash drafter: not with --dflash");
             if (chat_resume_mb > 0) { fprintf(stderr, "g9-server: %s: --chat-resume is not used\n", nm); chat_resume_mb = 0; }
@@ -3978,8 +3980,18 @@ static int run(int argc, char ** argv) {
             n_slots = 1;
             if (kv_type) fprintf(stderr, "g9-server: %s: f16 KV cache only (--kv ignored)\n", nm);
             kv_type = 0;
-            ink_dev = ink_card(cards_arg);   // a HIP call: not before a plugged-in engine was asked
-            if (ink_dev) G9_CK(hipSetDevice(ink_dev));   // the fit reads this card's free VRAM
+            const char * nemo_rs = arch == Arch::NEMOCHONK ? getenv("G9_RSPLIT") : nullptr;
+            if (nemo_rs && *nemo_rs && strcmp(nemo_rs, "0")) {
+                int nd = 0, a = 0, b = 1;
+                G9_CK(hipGetDeviceCount(&nd));
+                parse_nemochonk_rsplit(nemo_rs, nd, a, b);
+                if (!cards_arg.empty()) fprintf(stderr, "g9-server: NemoChonk: --cards is not used with G9_RSPLIT=%s\n", nemo_rs);
+                ink_dev = a;
+                G9_CK(hipSetDevice(ink_dev));
+            } else {
+                ink_dev = ink_card(cards_arg);   // a HIP call: not before a plugged-in engine was asked
+                if (ink_dev) G9_CK(hipSetDevice(ink_dev));   // the fit reads this card's free VRAM
+            }
             if (cascade) {
                 if (mtp_d > 0 || (!mtp_file.empty() && mtp_file != "none")) fprintf(stderr, "g9-server: Cascade-3: no MTP head: --mtp off\n");
                 mtp_d = 0; mtp_file.clear();

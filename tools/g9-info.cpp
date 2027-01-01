@@ -213,8 +213,17 @@ int main(int argc, char ** argv) {
         }
         if (fit && mc.arch == Arch::NEMOCHONK) {
             const std::string head = NemoChonk::find_draft(argv[1], mc.nemo, "");
-            fit_line(NemoChonk::fit(f, mc.nemo, "", false), "off", mc.nemo.max_ctx, fit_gb);
-            if (!head.empty()) fit_line(NemoChonk::fit(f, mc.nemo, head, false), "on ", mc.nemo.max_ctx, fit_gb);
+            fit_line(NemoChonk::fit_split(f, mc.nemo, "", 1, false), "off", mc.nemo.max_ctx, fit_gb);
+            if (!head.empty()) fit_line(NemoChonk::fit_split(f, mc.nemo, head, 1, false), "on ", mc.nemo.max_ctx, fit_gb);
+            try {
+                auto show2 = [&](FitPlan p, const char * mtp) {
+                    p.free = size_t(fit_gb * 1e9);
+                    printf("    G9_RSPLIT (per card), MTP %s: weights %.2f GB + buffers %.2f GB + KV %.1f KiB a token: most that fits --ctx %d\n",
+                           mtp, p.weights / 1e9, (p.fixed + p.per_slot) / 1e9, p.per_token / 1024.0, std::min(p.max_ctx(1), mc.nemo.max_ctx));
+                };
+                show2(NemoChonk::fit_split(f, mc.nemo, "", 2, false), "off");
+                if (!head.empty()) show2(NemoChonk::fit_split(f, mc.nemo, head, 2, false), "on ");
+            } catch (const std::exception &) {}
         }
     } catch (std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());

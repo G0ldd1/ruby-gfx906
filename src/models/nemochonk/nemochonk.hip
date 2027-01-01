@@ -9,13 +9,19 @@
 #include <hip/hip_fp16.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 
 namespace g9 {
@@ -24,6 +30,7 @@ namespace {
 constexpr int block = 256;
 __global__ void mtp_embedding(const uint8_t *, float *, int, bool);
 __global__ void mtp_argmax(const float *, int, int *);
+__global__ void mtp_argmax_val(const float *, int, int, NemoArgmax *);
 int grid(int n) { return (n + block - 1) / block; }
 
 template<int N>
@@ -816,27 +823,332 @@ __global__ void select_keys(const float * scores, int * positions, const int * p
     }
 }
 
+constexpr int NEMO_TS_NB = 8;
+constexpr int NEMO_TS_FS = 16;
+constexpr size_t NEMO_TS_SMALL = 8192;       // Channel 0: decode & MTP verify (n <= 8192, 1 block)
+constexpr size_t NEMO_TS_PIECE = 1u << 18;   // Channel 1: batched prefill (262144 floats = 1 MiB, 8 blocks)
+constexpr int NEMO_TS_ERR = 16;
+
+// Graph-safe in-kernel two-card all-reduce.
+// Each block keeps its own device sequence counter d_seq[blockIdx.x], so the kernel has no host-side sequence
+// argument and can be captured and replayed inside HIP Graphs (DGraphs). Both ranks add rank 0 + rank 1 in
+// identical fp32 order so mirrored state stays bit-identical across cards.
+__global__ void __launch_bounds__(256)
+k_nemo_allreduce(float * __restrict__ x, float * __restrict__ mine_base, const float * __restrict__ other_base,
+                 int n, int slot_stride, int * __restrict__ fm_base, const int * __restrict__ fo_base,
+                 int * __restrict__ d_seq, int * __restrict__ err, unsigned long long limit, int rank) {
+    __shared__ int sh_seq;
+    const int tid = threadIdx.x, b = blockIdx.x;
+    if (tid == 0) {
+        const int sq = d_seq[b] + 1;
+        d_seq[b] = sq;
+        sh_seq = sq;
+    }
+    __syncthreads();
+    const int seq = sh_seq;
+    const int slot = seq & 1;
+    float * __restrict__ mine = mine_base + size_t(slot) * slot_stride;
+    const float * __restrict__ other = other_base + size_t(slot) * slot_stride;
+    const int gt = b * 256 + tid, gn = gridDim.x * 256, n4 = n / 4;
+    for (int i = gt; i < n4; i += gn) ((float4 *) mine)[i] = ((const float4 *) x)[i];
+    if (gt < n - 4 * n4) mine[4 * n4 + gt] = x[4 * n4 + gt];
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        const int foff = (slot * NEMO_TS_NB + b) * NEMO_TS_FS;
+        *(volatile int *) (fm_base + foff) = seq;
+        __threadfence_system();
+        const volatile int * fo = fo_base + foff;
+        const unsigned long long t0 = wall_clock64();
+        while (*fo - seq < 0) {
+            __builtin_amdgcn_s_sleep(2);
+            if (wall_clock64() - t0 > limit) {
+                *(volatile int *) err = seq;
+                __threadfence_system();
+                break;
+            }
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    for (int i = gt; i < n4; i += gn) {
+        const float4 a = ((const float4 *) x)[i], o = ((const float4 *) other)[i];
+        float4 s;
+        if (rank == 0) { s.x = a.x + o.x; s.y = a.y + o.y; s.z = a.z + o.z; s.w = a.w + o.w; }
+        else           { s.x = o.x + a.x; s.y = o.y + a.y; s.z = o.z + a.z; s.w = o.w + a.w; }
+        ((float4 *) x)[i] = s;
+    }
+    if (gt < n - 4 * n4) {
+        const int idx = 4 * n4 + gt;
+        x[idx] = rank == 0 ? (x[idx] + other[idx]) : (other[idx] + x[idx]);
+    }
+}
+
+struct NemoComm {
+    int dev[2] = {0, 0};
+    unsigned long long limit[2] = {0, 0};
+    float * buf0[2] = {}, * buf1[2] = {};
+    int * flags0 = nullptr, * flags1 = nullptr, * err = nullptr;
+    float * dbuf0[2][2] = {}, * dbuf1[2][2] = {};
+    int * dfl0[2][2] = {}, * dfl1[2][2] = {};
+    int * derr[2] = {};
+    int * d_seq0[2] = {}, * d_seq1[2] = {};
+    void * p2p_mem = nullptr;
+    int p2p_dev = -1;
+
+    static constexpr size_t FLAG_INTS = size_t(2) * 2 * NEMO_TS_NB * NEMO_TS_FS;
+
+    NemoComm(int a, int b) {
+        dev[0] = a; dev[1] = b;
+        const unsigned fl = hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped;
+        for (int r = 0; r < 2; ++r) {
+            G9_CK(hipHostMalloc((void **) &buf0[r], 2 * NEMO_TS_SMALL * sizeof(float), fl));
+            G9_CK(hipHostMalloc((void **) &buf1[r], 2 * NEMO_TS_PIECE * sizeof(float), fl));
+        }
+        G9_CK(hipHostMalloc((void **) &flags0, FLAG_INTS * sizeof(int), fl));
+        G9_CK(hipHostMalloc((void **) &flags1, FLAG_INTS * sizeof(int), fl));
+        G9_CK(hipHostMalloc((void **) &err, 2 * NEMO_TS_ERR * sizeof(int), fl));
+        std::memset(flags0, 0, FLAG_INTS * sizeof(int));
+        std::memset(flags1, 0, FLAG_INTS * sizeof(int));
+        std::memset(err, 0, 2 * NEMO_TS_ERR * sizeof(int));
+        for (int r = 0; r < 2; ++r) {
+            G9_CK(hipSetDevice(dev[r]));
+            for (int q = 0; q < 2; ++q) {
+                G9_CK(hipHostGetDevicePointer((void **) &dbuf0[r][q], buf0[q], 0));
+                G9_CK(hipHostGetDevicePointer((void **) &dbuf1[r][q], buf1[q], 0));
+            }
+            int * df0 = nullptr, * df1 = nullptr;
+            G9_CK(hipHostGetDevicePointer((void **) &df0, flags0, 0));
+            G9_CK(hipHostGetDevicePointer((void **) &df1, flags1, 0));
+            for (int q = 0; q < 2; ++q) {
+                dfl0[r][q] = df0 + size_t(q) * 2 * NEMO_TS_NB * NEMO_TS_FS;
+                dfl1[r][q] = df1 + size_t(q) * 2 * NEMO_TS_NB * NEMO_TS_FS;
+            }
+            G9_CK(hipHostGetDevicePointer((void **) &derr[r], err, 0));
+            derr[r] += r * NEMO_TS_ERR;
+            G9_CK(hipMalloc((void **) &d_seq0[r], NEMO_TS_NB * sizeof(int)));
+            G9_CK(hipMalloc((void **) &d_seq1[r], NEMO_TS_NB * sizeof(int)));
+            G9_CK(hipMemset(d_seq0[r], 0, NEMO_TS_NB * sizeof(int)));
+            G9_CK(hipMemset(d_seq1[r], 0, NEMO_TS_NB * sizeof(int)));
+            int khz = 0;
+            G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev[r]));
+            limit[r] = (unsigned long long) (khz > 0 ? khz : 100000) * 1000ull * 30ull;
+        }
+        p2p_init();
+        G9_CK(hipSetDevice(dev[0]));
+    }
+
+    ~NemoComm() {
+        if (p2p_mem) {
+            (void) hipSetDevice(p2p_dev);
+            (void) hipFree(p2p_mem);
+            p2p_mem = nullptr;
+        }
+        for (int r = 0; r < 2; ++r) {
+            (void) hipSetDevice(dev[r]);
+            if (d_seq0[r]) (void) hipFree(d_seq0[r]);
+            if (d_seq1[r]) (void) hipFree(d_seq1[r]);
+        }
+        for (int r = 0; r < 2; ++r) {
+            if (buf0[r]) (void) hipHostFree(buf0[r]);
+            if (buf1[r]) (void) hipHostFree(buf1[r]);
+        }
+        if (flags0) (void) hipHostFree(flags0);
+        if (flags1) (void) hipHostFree(flags1);
+        if (err) (void) hipHostFree(err);
+        (void) hipSetDevice(dev[0]);
+    }
+
+    // Asymmetric-BAR safe P2P (matching src/models/qwen3.8-27b/rs_p2p.inc): if at least one card can reach
+    // the other's VRAM, rank B's mailboxes and flags live in card A's uncached/fine-grained VRAM while rank A
+    // stays in host memory. Never uses hipMemcpyPeer. G9_RS_P2P=0 forces host memory for both.
+    void p2p_init() {
+        const char * e = getenv("G9_RS_P2P");
+        if (e && !atoi(e)) return;
+        int can[2] = {0, 0};
+        for (int r = 0; r < 2; ++r)
+            if (dev[0] == dev[1] || hipDeviceCanAccessPeer(&can[r], dev[r], dev[r ^ 1]) != hipSuccess) {
+                (void) hipGetLastError();
+                can[r] = 0;
+            }
+        auto host = [&](const char * why) {
+            fprintf(stderr, "NemoChonk G9_RS_P2P: %s (can-access-peer %d->%d %d, %d->%d %d): exchanges through host memory\n",
+                    why, dev[0], dev[1], can[0], dev[1], dev[0], can[1]);
+            G9_CK(hipSetDevice(dev[0]));
+        };
+        if (!can[0] && !can[1]) return host("neither card reaches the other's memory");
+        const int b = can[1] ? 1 : 0, a = b ^ 1;
+        G9_CK(hipSetDevice(dev[b]));
+        const hipError_t pe = hipDeviceEnablePeerAccess(dev[a], 0);
+        if (pe != hipSuccess && pe != hipErrorPeerAccessAlreadyEnabled) {
+            (void) hipGetLastError();
+            return host("peer access refused");
+        }
+        (void) hipGetLastError();
+        G9_CK(hipSetDevice(dev[a]));
+        const size_t nb0 = 2 * NEMO_TS_SMALL * sizeof(float);
+        const size_t nb1 = 2 * NEMO_TS_PIECE * sizeof(float);
+        const size_t nf = size_t(2) * NEMO_TS_NB * NEMO_TS_FS * sizeof(int);
+        const size_t total = nb0 + nb1 + 2 * nf;
+        void * p = nullptr;
+        const char * kind = "uncached";
+#ifdef hipDeviceMallocUncached
+        if (hipExtMallocWithFlags(&p, total, hipDeviceMallocUncached) != hipSuccess) {
+            (void) hipGetLastError();
+            p = nullptr;
+        }
+#endif
+        if (!p) {
+            kind = "fine-grained";
+            if (hipExtMallocWithFlags(&p, total, hipDeviceMallocFinegrained) != hipSuccess) {
+                (void) hipGetLastError();
+                return host("no fine-grained memory");
+            }
+        }
+        G9_CK(hipMemset(p, 0, total));
+        G9_CK(hipDeviceSynchronize());
+        p2p_mem = p;
+        p2p_dev = dev[a];
+        char * c = static_cast<char *>(p);
+        for (int r = 0; r < 2; ++r) {
+            dbuf0[r][b] = reinterpret_cast<float *>(c);
+            dbuf1[r][b] = reinterpret_cast<float *>(c + nb0);
+            dfl0[r][b] = reinterpret_cast<int *>(c + nb0 + nb1);
+            dfl1[r][b] = reinterpret_cast<int *>(c + nb0 + nb1 + nf);
+        }
+        fprintf(stderr, "NemoChonk G9_RS_P2P: rank %d (card %d) writes halves and flags into card %d's VRAM (%s; peer %d->%d %d, %d->%d %d)\n",
+                b, dev[b], dev[a], kind, dev[0], dev[1], can[0], dev[1], dev[0], can[1]);
+        G9_CK(hipSetDevice(dev[0]));
+    }
+
+    void sum(int r, float * x, size_t n, hipStream_t st) const {
+        if (!n) return;
+        if (n <= NEMO_TS_SMALL) {
+            k_nemo_allreduce<<<1, 256, 0, st>>>(x, dbuf0[r][r], dbuf0[r][r ^ 1], int(n), int(NEMO_TS_SMALL),
+                                                dfl0[r][r], dfl0[r][r ^ 1], d_seq0[r], derr[r], limit[r], r);
+            return;
+        }
+        for (size_t o = 0; o < n; o += NEMO_TS_PIECE) {
+            const int m = int(std::min(NEMO_TS_PIECE, n - o));
+            k_nemo_allreduce<<<NEMO_TS_NB, 256, 0, st>>>(x + o, dbuf1[r][r], dbuf1[r][r ^ 1], m, int(NEMO_TS_PIECE),
+                                                         dfl1[r][r], dfl1[r][r ^ 1], d_seq1[r], derr[r], limit[r], r);
+        }
+    }
+
+    void check() const {
+        const int e0 = ((volatile int *) err)[0];
+        const int e1 = ((volatile int *) err)[NEMO_TS_ERR];
+        if (e0 || e1) {
+            fprintf(stderr, "NemoChonk two-card exchange timed out (card %d seq=%d, card %d seq=%d)\n",
+                    dev[0], e0, dev[1], e1);
+            abort();
+        }
+    }
+};
+
+class NemoWorker {
+public:
+    explicit NemoWorker(int dev)
+        : bal_(!getenv("G9_RS_BAL") || atoi(getenv("G9_RS_BAL")) != 0),
+          th_([this, dev] { loop(dev); }) {}
+    ~NemoWorker() {
+        { std::lock_guard<std::mutex> l(m_); quit_.store(true, std::memory_order_release); posted_.fetch_add(1, std::memory_order_release); }
+        cv_.notify_one();
+        if (th_.joinable()) th_.join();
+    }
+    void post(std::function<void()> fn) {
+        err_ = nullptr;
+        fn_ = std::move(fn);
+        const uint32_t next = posted_.load(std::memory_order_relaxed) + 1;
+        if (bal_) {
+            posted_.store(next, std::memory_order_release);
+        } else {
+            { std::lock_guard<std::mutex> l(m_); posted_.store(next, std::memory_order_release); }
+            cv_.notify_one();
+        }
+    }
+    std::exception_ptr wait() {
+        const uint32_t target = posted_.load(std::memory_order_relaxed);
+        if (bal_) {
+            while (done_.load(std::memory_order_acquire) != target) pause();
+        } else {
+            std::unique_lock<std::mutex> l(m_);
+            cv_done_.wait(l, [&] { return done_.load(std::memory_order_acquire) == target; });
+        }
+        return err_;
+    }
+private:
+    static void pause() {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
+    void loop(int dev) {
+        G9_CK(hipSetDevice(dev));
+        uint32_t seen = 0;
+        for (;;) {
+            if (bal_) {
+                while (posted_.load(std::memory_order_acquire) == seen) pause();
+            } else {
+                std::unique_lock<std::mutex> l(m_);
+                cv_.wait(l, [&] { return posted_.load(std::memory_order_acquire) != seen; });
+            }
+            ++seen;
+            if (quit_.load(std::memory_order_acquire)) return;
+            try { fn_(); } catch (...) { err_ = std::current_exception(); }
+            if (bal_) {
+                done_.store(seen, std::memory_order_release);
+            } else {
+                { std::lock_guard<std::mutex> l(m_); done_.store(seen, std::memory_order_release); }
+                cv_done_.notify_one();
+            }
+        }
+    }
+    bool bal_ = true;
+    std::atomic<bool> quit_{false};
+    std::atomic<uint32_t> posted_{0}, done_{0};
+    std::mutex m_;
+    std::condition_variable cv_, cv_done_;
+    std::function<void()> fn_;
+    std::exception_ptr err_;
+    std::thread th_;
+};
+
+struct NemoPeerArg {
+    NemoComm * comm = nullptr;
+    int rank = 0;
+    int dev = 0;
+};
 
 } // namespace
 
 class NemoChonk::Impl {
 public:
-    Impl(const GGUFFile & f, int ctx, bool side = false) : file(f), cfg(load_nemochonk_config(f)), context(ctx) {
-        if (cfg.draft_only != side || cfg.nextn != int(side))
+    Impl(const GGUFFile & f, int ctx, bool side = false, const NemoPeerArg * peer_arg = nullptr)
+        : file(f), full_cfg(load_nemochonk_config(f)),
+          n_cards(init_cards(peer_arg, side, rank, dev, peer_dev)),
+          cfg(n_cards == 2 ? split_nemochonk_config(full_cfg) : full_cfg),
+          context(ctx) {
+        if (full_cfg.draft_only != side || full_cfg.nextn != int(side))
             throw std::runtime_error("NemoChonk expected separate trunk and single-block draft GGUFs");
-        if (ctx < 1 || ctx > cfg.max_ctx)
+        if (ctx < 1 || ctx > full_cfg.max_ctx)
             throw std::runtime_error("NemoChonk context is outside the trained range");
 
+        G9_CK(hipSetDevice(dev));
+        if (peer_arg) comm = peer_arg->comm;
         mv_set_multi(true);
-        const auto plan = fit_nemochonk(f, cfg);
+        const auto plan = fit_nemochonk(f, full_cfg, n_cards);
         const auto free = device_free_bytes();
         const size_t payload = plan.bytes(ctx);
-        fprintf(stderr, "NemoChonk fit: weights=%zu state=%zu scratch=%zu cache_per_token=%zu context=%d"
+        fprintf(stderr, "NemoChonk%s fit: weights=%zu state=%zu scratch=%zu cache_per_token=%zu context=%d"
                         " payload=%zu reserve=%zu free=%zu total=%zu\n",
+                n_cards == 2 ? (rank ? " [card 1]" : " [card 0]") : "",
                 plan.weights, plan.state, plan.scratch, plan.cache_per_token, ctx,
                 payload, plan.reserve, free, device_total_bytes());
-        if (ctx > plan.max_ctx(free, cfg.max_ctx))
-            throw std::runtime_error("NemoChonk VRAM fit refused: max context " + std::to_string(plan.max_ctx(free, cfg.max_ctx)));
+        if (ctx > plan.max_ctx(free, full_cfg.max_ctx))
+            throw std::runtime_error("NemoChonk VRAM fit refused: max context " + std::to_string(plan.max_ctx(free, full_cfg.max_ctx)));
 
         stream = std::make_unique<Stream>();
         weights.alloc(plan.weights);
@@ -849,9 +1161,33 @@ public:
         index_nonfinite_host.alloc(1);
         *index_nonfinite_host.data = 0;
         step_params.alloc();
-        logits.resize(cfg.vocab);
-        reset();
-        fprintf(stderr, "NemoChonk loaded: %s, free_after=%zu\n", device_caps_line().c_str(), device_free_bytes());
+        if (rank == 0) logits.resize(full_cfg.vocab);
+        else rank_logits.resize(cfg.vocab);
+        reset_local();
+        fprintf(stderr, "NemoChonk%s loaded: %s, free_after=%zu\n",
+                n_cards == 2 ? (rank ? " [card 1]" : " [card 0]") : "",
+                device_caps_line().c_str(), device_free_bytes());
+
+        if (!peer_arg && n_cards == 2) {
+            owned_comm = std::make_unique<NemoComm>(dev, peer_dev);
+            comm = owned_comm.get();
+            worker = std::make_unique<NemoWorker>(peer_dev);
+            NemoPeerArg arg{comm, 1, peer_dev};
+            worker->post([&] { peer = std::make_unique<Impl>(f, ctx, side, &arg); });
+            if (auto e = worker->wait()) std::rethrow_exception(e);
+            G9_CK(hipSetDevice(dev));
+        }
+    }
+
+    ~Impl() {
+        draft.reset();
+        if (peer && worker) {
+            worker->post([this] { peer.reset(); });
+            (void) worker->wait();
+        }
+        worker.reset();
+        owned_comm.reset();
+        (void) hipSetDevice(dev);
     }
 
     void attach(const std::string & path) {
@@ -859,12 +1195,25 @@ public:
         side_file = std::make_unique<GGUFFile>();
         side_file->open(path);
         const auto c = load_nemochonk_config(*side_file);
-        if (!c.draft_only || c.layers != cfg.layers || c.width != cfg.width || c.vocab != cfg.vocab ||
-            c.scratch_width() < 2 * c.width || c.head_dim != cfg.head_dim || c.heads != cfg.heads ||
-            c.experts != cfg.experts || c.latent != cfg.latent)
+        if (!c.draft_only || c.layers != full_cfg.layers || c.width != full_cfg.width || c.vocab != full_cfg.vocab ||
+            c.scratch_width() < 2 * c.width || c.head_dim != full_cfg.head_dim || c.heads != full_cfg.heads ||
+            c.experts != full_cfg.experts || c.latent != full_cfg.latent)
             throw std::runtime_error("incompatible NemoChonk --mtp-file");
-        draft = std::make_unique<Impl>(*side_file, context, true);
-        prepare_pair();
+        if (n_cards == 2) {
+            const auto sc = split_nemochonk_config(c);
+            if (sc.scratch_width() < 2 * sc.width)
+                throw std::runtime_error("incompatible NemoChonk --mtp-file for two-card split");
+            NemoPeerArg a0{comm, 0, dev}, a1{comm, 1, peer->dev};
+            G9_CK(hipSetDevice(dev));
+            draft = std::make_unique<Impl>(*side_file, context, true, &a0);
+            worker->post([&] { peer->draft = std::make_unique<Impl>(*side_file, context, true, &a1); });
+            if (auto e = worker->wait()) std::rethrow_exception(e);
+            G9_CK(hipSetDevice(dev));
+            run_both([](Impl & m) { m.prepare_pair(); });
+        } else {
+            draft = std::make_unique<Impl>(*side_file, context, true);
+            prepare_pair();
+        }
     }
 
     bool has_draft() const { return bool(draft); }
@@ -886,16 +1235,24 @@ public:
     }
     void resume(int n) {
         if (n < 0 || n > context) throw std::runtime_error("NemoChonk resume outside the context");
-        pos = n;
-        saved_pos = 0;
-        if (draft) draft->pos = std::max(0, n - 1);   // the head's rows trail the trunk's by one
+        auto one = [n](Impl & m) {
+            m.pos = n;
+            m.saved_pos = 0;
+            if (m.draft) m.draft->pos = std::max(0, n - 1);   // the head's rows trail the trunk's by one
+        };
+        one(*this);
+        if (peer) one(*peer);
     }
     int n_past() const { return pos; }
     // the recurrent state, and the trunk's last output (the head's next input)
     std::vector<StateRegion> state_regions() const {
         std::vector<StateRegion> r;
-        if (state_bytes) r.push_back({memory.p, state_bytes});
-        if (draft) r.push_back({work[0], cfg.width * sizeof(float)});
+        if (state_bytes) r.push_back({memory.p, state_bytes, nullptr});
+        if (draft) r.push_back({work[0], cfg.width * sizeof(float), nullptr});
+        if (peer) {
+            if (peer->state_bytes) r.push_back({peer->memory.p, peer->state_bytes, peer->s()});
+            if (peer->draft) r.push_back({peer->work[0], peer->cfg.width * sizeof(float), peer->s()});
+        }
         return r;
     }
     hipStream_t stream_handle() const { return s(); }
@@ -924,37 +1281,19 @@ public:
 
     void save_prompt() {
         if (!pos) throw std::logic_error("empty NemoChonk checkpoint");
-        saved_pos = 0;
-        saved_state.resize(state_bytes);
-        G9_CK(hipMemcpy(saved_state.data(), memory.p, state_bytes, hipMemcpyDeviceToHost));
-        if (draft) {
-            saved_hidden.resize(cfg.width);
-            G9_CK(hipMemcpy(saved_hidden.data(), work[0], cfg.width * sizeof(float), hipMemcpyDeviceToHost));
-        }
+        run_both([](Impl & m) { m.save_prompt_local(); });
         saved_logits = logits;
-        saved_pos = pos;
     }
 
     const std::vector<float> & restore_prompt() {
         if (!saved_pos) throw std::logic_error("no NemoChonk checkpoint");
-        // KV and index rows are append-only. Rewinding the cursors hides every
-        // later row. GDP and convolution history are updated in place.
-        G9_CK(hipMemcpy(memory.p, saved_state.data(), state_bytes, hipMemcpyHostToDevice));
-        if (draft) {
-            G9_CK(hipMemcpy(work[0], saved_hidden.data(), cfg.width * sizeof(float), hipMemcpyHostToDevice));
-            draft->pos = saved_pos - 1;
-        }
-        pos = saved_pos;
+        run_both([](Impl & m) { m.restore_prompt_local(); });
         logits = saved_logits;
         return logits;
     }
 
     void reset() {
-        saved_pos = 0;
-        if (draft) draft->reset();
-        if (state_bytes) G9_CK(hipMemsetAsync(memory.p, 0, state_bytes, s()));
-        G9_CK(hipStreamSynchronize(s()));
-        pos = 0;
+        run_both([](Impl & m) { m.reset_local(); });
     }
 
     const std::vector<float> & prefill(const std::vector<int32_t> & ids) {
@@ -973,7 +1312,7 @@ public:
         } else {
             for (size_t i = 0; i < n; ++i) {
                 step(ids[i], all_logits || i + 1 == n);
-                if (all_logits) std::copy(logits.begin(), logits.end(), all_logits + i * cfg.vocab);
+                if (all_logits) std::copy(logits.begin(), logits.end(), all_logits + i * full_cfg.vocab);
             }
         }
         return logits;
@@ -1044,11 +1383,18 @@ private:
         __half * k = nullptr, * v = nullptr, * idx = nullptr;
     };
 
-    std::unique_ptr<GGUFFile> side_file;
-    std::unique_ptr<Impl> draft;
     const GGUFFile & file;
+    const NemoChonkConfig full_cfg;
+    int rank = 0, dev = 0, peer_dev = 0;
+    const int n_cards;
     const NemoChonkConfig cfg;
     const int context;
+    std::unique_ptr<NemoComm> owned_comm;
+    NemoComm * comm = nullptr;
+    std::unique_ptr<NemoWorker> worker;
+    std::unique_ptr<Impl> peer;
+    std::unique_ptr<GGUFFile> side_file;
+    std::unique_ptr<Impl> draft;
     int pos = 0, saved_pos = 0;
     std::vector<uint8_t> saved_state;
     std::vector<float> saved_hidden, saved_logits;
@@ -1057,6 +1403,8 @@ private:
     DevBuf pair_memory, device_embedding;
     void prepare_pair();
     void pair_layers(bool sparse0, bool sparse1, int limit);
+    void verify_local(int32_t committed, int32_t proposed, bool sparse0, bool sparse1, int limit);
+    void settle_local(int32_t proposed, bool hit);
     int32_t pending_draft = -1;      // between verify and settle
     float * pair_rows = nullptr;     // the pair's two rows of logits
     struct Batch;
@@ -1089,9 +1437,10 @@ private:
     std::unique_ptr<Batch> batch;
     PinnedBuffer<float> pinned_tokens;
     PinnedBuffer<int> winners;
+    PinnedBuffer<NemoArgmax> winners_pair;
     DevBuf index_nonfinite_dev;
     PinnedBuffer<int> index_nonfinite_host;
-    std::vector<float> logits;
+    std::vector<float> logits, rank_logits;
     DStepBuf step_params;
     DGraphs graphs;
     size_t state_bytes = 0;
@@ -1100,13 +1449,85 @@ private:
     int * route_ids = nullptr, * device_positions = nullptr;
     void * quant = nullptr;
 
+    static int init_cards(const NemoPeerArg * peer_arg, bool side, int & rank_out, int & dev_out, int & peer_dev_out) {
+        if (peer_arg) {
+            rank_out = peer_arg->rank;
+            dev_out = peer_arg->dev;
+            peer_dev_out = peer_arg->dev;
+            return 2;
+        }
+        int cur = 0;
+        G9_CK(hipGetDevice(&cur));
+        rank_out = 0;
+        dev_out = cur;
+        peer_dev_out = cur;
+        if (side) return 1;
+        const char * rs = getenv("G9_RSPLIT");
+        if (!rs || !*rs || std::strcmp(rs, "0") == 0) return 1;
+        int nd = 0;
+        G9_CK(hipGetDeviceCount(&nd));
+        if (parse_nemochonk_rsplit(rs, nd, dev_out, peer_dev_out)) return 2;
+        return 1;
+    }
+
+    template <class F>
+    void run_both(F && f) {
+        if (!peer) { f(*this); return; }
+        G9_CK(hipSetDevice(dev));
+        worker->post([&] { f(*peer); });
+        std::exception_ptr e0;
+        try { f(*this); } catch (...) { e0 = std::current_exception(); }
+        std::exception_ptr e1 = worker->wait();
+        if (comm) comm->check();
+        if (e0) std::rethrow_exception(e0);
+        if (e1) std::rethrow_exception(e1);
+    }
+
+    void allreduce(float * ptr, size_t n) {
+        if (comm) comm->sum(rank, ptr, n, s());
+    }
+
+    void save_prompt_local() {
+        saved_pos = 0;
+        saved_state.resize(state_bytes);
+        G9_CK(hipMemcpy(saved_state.data(), memory.p, state_bytes, hipMemcpyDeviceToHost));
+        if (draft) {
+            saved_hidden.resize(cfg.width);
+            G9_CK(hipMemcpy(saved_hidden.data(), work[0], cfg.width * sizeof(float), hipMemcpyDeviceToHost));
+        }
+        saved_pos = pos;
+    }
+
+    void restore_prompt_local() {
+        // KV and index rows are append-only. Rewinding the cursors hides every
+        // later row. GDP and convolution history are updated in place.
+        G9_CK(hipMemcpy(memory.p, saved_state.data(), state_bytes, hipMemcpyHostToDevice));
+        if (draft) {
+            G9_CK(hipMemcpy(work[0], saved_hidden.data(), cfg.width * sizeof(float), hipMemcpyHostToDevice));
+            draft->pos = saved_pos - 1;
+        }
+        pos = saved_pos;
+    }
+
+    void reset_local() {
+        saved_pos = 0;
+        if (draft) draft->reset_local();
+        if (state_bytes) G9_CK(hipMemsetAsync(memory.p, 0, state_bytes, s()));
+        G9_CK(hipStreamSynchronize(s()));
+        pos = 0;
+    }
+
     hipStream_t s() const { return stream->value; }
 
     void upload() {
-        std::vector<uint8_t> packed;
-        for (const auto & w : plan_nemochonk_weights(file, cfg)) {
+        std::vector<uint8_t> sliced, packed;
+        for (const auto & w : plan_nemochonk_weights(file, full_cfg, n_cards)) {
             auto * target = weights.as<uint8_t>() + w.offset;
             const auto * source = file.data(*w.tensor);
+            if (w.slice != NemoSlice::NONE) {
+                slice_nemochonk_tensor(w, source, rank, full_cfg, sliced);
+                source = sliced.data();
+            }
             if (w.layout.blck) {
                 packed.resize(w.bytes);
                 v4_pack(w.layout, source, packed.data());
@@ -1157,7 +1578,7 @@ private:
     }
 
     void check_token(int32_t id) const {
-        if (id < 0 || id >= cfg.vocab) throw std::runtime_error("NemoChonk token outside vocabulary");
+        if (id < 0 || id >= full_cfg.vocab) throw std::runtime_error("NemoChonk token outside vocabulary");
     }
 
     void bind_weights() {
@@ -1308,6 +1729,7 @@ private:
         norm<<<h, block, 0, s()>>>(work[7], nullptr, nullptr, cfg.rms_eps, v);
         combine<true><<<grid(h * v), block, 0, s()>>>(work[7], w.ssm_norm, h * v);
         mv(w.attn_output, work[7], x);
+        allreduce(x, cfg.width);
     }
 
     void attend(const LayerWeights & w, LayerMemory & cache, bool sparse, int limit) {
@@ -1332,6 +1754,7 @@ private:
         launch_nemo_attention(q, cache.k, cache.v, sparse ? device_positions : nullptr, attention_partials, tmp, cfg.heads, d, limit,
                               position, 0, 1, s());
         mv(w.attn_output, tmp, x);
+        allreduce(x, cfg.width);
     }
 
     void ffn(const LayerWeights & w, int layer) {
@@ -1340,6 +1763,7 @@ private:
             mv(w.ffn_up, x, tmp);
             relu_square<<<grid(dense), block, 0, s()>>>(tmp, dense);
             mv(w.ffn_down, tmp, x);
+            allreduce(x, cfg.width);
             return;
         }
         const int h = cfg.expert_ff[layer], l = cfg.latent, top = cfg.active_experts;
@@ -1357,11 +1781,13 @@ private:
         if (!mv_q8_ids(down, route_ids, top, quant, h / 32, expert_down, l, s()))
             throw std::runtime_error("NemoChonk expert down matvec rejected its layout");
         expert_sum<<<grid(l), block, 0, s()>>>(expert_down, route_weights, latent, l, top);
+        allreduce(latent, l);
         norm<<<1, block, 0, s()>>>(latent, w.ffn_routed_norm, nullptr, cfg.rms_eps, l);
         mv(w.ffn_latent_up, latent, routed);
         mv(w.ffn_up_shexp, x, tmp);
         relu_square<<<grid(h), block, 0, s()>>>(tmp, h);
         mv(w.ffn_down_shexp, tmp, x);
+        allreduce(x, cfg.width);
         combine<false><<<grid(cfg.width), block, 0, s()>>>(x, routed, cfg.width);
     }
 
@@ -1386,14 +1812,30 @@ private:
     bool start_batch() {
         if (batch) return true;
         constexpr size_t gemm_reserve = 512ull << 20;
+        size_t free_min = device_free_bytes();
+        if (peer) {
+            size_t peer_free = 0;
+            worker->post([&] { peer_free = device_free_bytes(); });
+            if (auto e = worker->wait()) std::rethrow_exception(e);
+            G9_CK(hipSetDevice(dev));
+            free_min = std::min(free_min, peer_free);
+        }
         // a card with little left reads in smaller pieces rather than a token at a time
-        while (batch_size > small_chunk && device_free_bytes() <= batch_bytes(cfg, context, bool(draft), batch_size) + gemm_reserve)
+        while (batch_size > small_chunk && free_min <= batch_bytes(cfg, context, bool(draft), batch_size) + gemm_reserve)
             batch_size = std::max(small_chunk, batch_size / 2);
+        const size_t bytes = batch_bytes(cfg, context, bool(draft), batch_size);
+        if (free_min <= bytes + gemm_reserve) return false;
+        const int chosen = batch_size;
+        run_both([chosen](Impl & m) { m.start_batch_local(chosen); });
+        return true;
+    }
+
+    void start_batch_local(int chosen) {
+        batch_size = chosen;
         const size_t e = cfg.width, top = cfg.active_experts, max_rows = batch_rows(cfg, batch_size);
         const size_t partials_per_row = size_t(cfg.heads) * ((cfg.index_top + attention_tile - 1) / attention_tile) *
                                         (cfg.head_dim + 2);
         const size_t bytes = batch_bytes(cfg, context, bool(draft), batch_size);
-        if (device_free_bytes() <= bytes + gemm_reserve) return false;
         batch = std::make_unique<Batch>(s());
         batch->arena.alloc(bytes);
         batch->tokens.alloc(batch_size * e);
@@ -1423,8 +1865,9 @@ private:
         if (draft) { batch->hidden = take((batch_size + 1) * e); batch->draft_tokens.alloc(batch_size * e); }
         batch->quant = next;
         batch->sizes.alloc(3 * sizeof(int));
-        fprintf(stderr, "NemoChonk prompt workspace: %zu B, chunk=%d\n", bytes + 3 * sizeof(int), batch_size);
-        return true;
+        fprintf(stderr, "NemoChonk%s prompt workspace: %zu B, chunk=%d\n",
+                n_cards == 2 ? (rank ? " [card 1]" : " [card 0]") : "",
+                bytes + 3 * sizeof(int), batch_size);
     }
 
     void batch_mv(const DevMat * w, const float * x, float * y, int nt) {
@@ -1461,6 +1904,7 @@ private:
         norm<<<h*nt, block, 0, s()>>>(b.work[9], nullptr, nullptr, cfg.rms_eps, v);
         combine<true><<<dim3(grid(h*v), nt), block, 0, s()>>>(b.work[9], w.ssm_norm, h*v);
         batch_mv(w.attn_output, b.work[9], x, nt);
+        allreduce(x, size_t(nt) * cfg.width);
     }
 
     void batch_attend(const LayerWeights & w, LayerMemory & cache, int nt) {
@@ -1499,6 +1943,7 @@ private:
             }
         }
         batch_mv(w.attn_output, b.work[6], x, nt);
+        allreduce(x, size_t(nt) * cfg.width);
     }
 
     void batch_ffn(const LayerWeights & w, int layer, int nt) {
@@ -1508,6 +1953,7 @@ private:
             batch_mv(w.ffn_up, x, tmp, nt);
             relu_square<<<dim3(grid(dense), nt), block, 0, s()>>>(tmp, dense);
             batch_mv(w.ffn_down, tmp, x, nt);
+            allreduce(x, size_t(nt) * cfg.width);
             return;
         }
         const int h = cfg.expert_ff[layer], l = cfg.latent, top = cfg.active_experts, items = nt*top;
@@ -1568,15 +2014,23 @@ private:
         const int l = cfg.latent, top = cfg.active_experts;
         auto * x = b.work[0], * tmp = b.work[2], * latent = b.work[4], * routed = b.work[5];
         ungroup_experts<<<dim3(grid(l), nt), block, 0, s()>>>(b.down, b.inverse, b.route_weights, latent, l, top);
+        allreduce(latent, size_t(nt) * l);
         norm<<<nt, block, 0, s()>>>(latent, w.ffn_routed_norm, nullptr, cfg.rms_eps, l);
         batch_mv(w.ffn_latent_up, latent, routed, nt);
         batch_mv(w.ffn_up_shexp, x, tmp, nt);
         relu_square<<<dim3(grid(h), nt), block, 0, s()>>>(tmp, h);
         batch_mv(w.ffn_down_shexp, tmp, x, nt);
+        allreduce(x, size_t(nt) * cfg.width);
         combine<false><<<dim3(grid(cfg.width), nt), block, 0, s()>>>(x, routed, cfg.width);
     }
 
     void forward_chunk(const int32_t * ids, int nt, bool score_last) {
+        run_both([&](Impl & m) { m.forward_chunk_local(ids, nt, score_last); });
+        if (peer && score_last)
+            std::memcpy(logits.data() + cfg.vocab, peer->rank_logits.data(), size_t(cfg.vocab) * sizeof(float));
+    }
+
+    void forward_chunk_local(const int32_t * ids, int nt, bool score_last) {
         auto & b = *batch;
         const int e = cfg.width;
         const bool check_index = pos + nt > cfg.index_top;
@@ -1618,7 +2072,8 @@ private:
         }
         if (score_last) {
             mv(head, work[0], output);
-            G9_CK(hipMemcpyAsync(logits.data(), output, logits.size()*sizeof(float), hipMemcpyDeviceToHost, s()));
+            float * dst = rank == 0 ? logits.data() : rank_logits.data();
+            G9_CK(hipMemcpyAsync(dst, output, size_t(cfg.vocab)*sizeof(float), hipMemcpyDeviceToHost, s()));
         }
         if (check_index)
             G9_CK(hipMemcpyAsync(index_nonfinite_host.data, index_nonfinite_dev.p, sizeof(int), hipMemcpyDeviceToHost, s()));
@@ -1666,13 +2121,22 @@ private:
                 combine<false><<<grid(e), block, 0, s()>>>(x, residual, e);
                 rms(x, w.nextn_shared_head_norm);
                 mv(head, x, output);
-                mtp_argmax<<<1, block, 0, s()>>>(output, cfg.vocab, route_ids);
+                if (n_cards == 2)
+                    mtp_argmax_val<<<1, block, 0, s()>>>(output, cfg.vocab, rank * cfg.vocab,
+                                                         reinterpret_cast<NemoArgmax *>(work[1]));
+                else
+                    mtp_argmax<<<1, block, 0, s()>>>(output, cfg.vocab, route_ids);
             }
         };
         if (DGraphs::enabled())
             graphs.launch(DGraphs::key(1, (limit << 2) | (int(sparse) << 1) | int(score)), s(), run);
         else run();
-        if (score) G9_CK(hipMemcpyAsync(winners.data, route_ids, sizeof(int), hipMemcpyDeviceToHost, s()));
+        if (score) {
+            if (n_cards == 2)
+                G9_CK(hipMemcpyAsync(winners_pair.data, work[1], sizeof(NemoArgmax), hipMemcpyDeviceToHost, s()));
+            else
+                G9_CK(hipMemcpyAsync(winners.data, route_ids, sizeof(int), hipMemcpyDeviceToHost, s()));
+        }
         if (sparse)
             G9_CK(hipMemcpyAsync(index_nonfinite_host.data, index_nonfinite_dev.p, sizeof(int), hipMemcpyDeviceToHost, s()));
         G9_CK(hipGetLastError());
@@ -1680,11 +2144,20 @@ private:
         if (sparse && *index_nonfinite_host.data)
             throw std::runtime_error("NemoChonk indexer produced a non-finite score");
         ++pos;
-        if (score && winners.data[0] < 0) throw std::runtime_error("NemoChonk draft produced non-finite logits");
-        return score ? winners.data[0] : -1;
+        if (score && n_cards == 1) {
+            if (winners.data[0] < 0) throw std::runtime_error("NemoChonk draft produced non-finite logits");
+            return winners.data[0];
+        }
+        return -1;
     }
 
     void step(int32_t id, bool want_logits) {
+        run_both([&](Impl & m) { m.step_local(id, want_logits); });
+        if (peer && want_logits)
+            std::memcpy(logits.data() + cfg.vocab, peer->rank_logits.data(), size_t(cfg.vocab) * sizeof(float));
+    }
+
+    void step_local(int32_t id, bool want_logits) {
         const int e = cfg.width;
         if (draft && pos) draft->predict(id, work[0], false);
         embedding(id);
@@ -1714,7 +2187,8 @@ private:
             graphs.launch(DGraphs::key(1, (limit << 2) | (int(sparse) << 1) | int(bool(draft))), s(), run);
         else run();
         if (want_logits) {
-            G9_CK(hipMemcpyAsync(logits.data(), output, logits.size() * sizeof(float), hipMemcpyDeviceToHost, s()));
+            float * dst = rank == 0 ? logits.data() : rank_logits.data();
+            G9_CK(hipMemcpyAsync(dst, output, size_t(cfg.vocab) * sizeof(float), hipMemcpyDeviceToHost, s()));
         }
         if (sparse) {
             G9_CK(hipMemcpyAsync(index_nonfinite_host.data, index_nonfinite_dev.p, sizeof(int), hipMemcpyDeviceToHost, s()));
@@ -1770,8 +2244,10 @@ size_t NemoChonk::Impl::batch_bytes(const NemoChonkConfig & cfg, int context, bo
     return bytes;
 }
 
-FitPlan NemoChonk::fit(const GGUFFile & file, const NemoChonkConfig & cfg, const std::string & draft, bool card) {
-    const auto trunk = fit_nemochonk(file, cfg);
+FitPlan NemoChonk::fit_split(const GGUFFile & file, const NemoChonkConfig & full, const std::string & draft,
+                             int n_cards, bool card) {
+    const NemoChonkConfig cfg = n_cards == 2 ? split_nemochonk_config(full) : full;
+    const auto trunk = fit_nemochonk(file, full, n_cards);
     FitPlan p;
     p.weights = trunk.weights;
     p.per_token = trunk.cache_per_token + Impl::sparse_rows * sizeof(float);   // and the index scores of a run of queries
@@ -1782,7 +2258,7 @@ FitPlan NemoChonk::fit(const GGUFFile & file, const NemoChonkConfig & cfg, const
         GGUFFile side;
         side.open(draft);
         const auto c = load_nemochonk_config(side);
-        const auto head = fit_nemochonk(side, c);
+        const auto head = fit_nemochonk(side, c, n_cards);
         const size_t n = cfg.scratch_width(), top = cfg.active_experts;
         p.weights += head.weights;
         p.per_token += head.cache_per_token;
@@ -1790,8 +2266,34 @@ FitPlan NemoChonk::fit(const GGUFFile & file, const NemoChonkConfig & cfg, const
         p.fixed += head.state + head.scratch + trunk.state + 2 * sizeof(float) * (10*n + cfg.streams*cfg.width + cfg.vocab +
                    top*(cfg.max_ff() + cfg.latent + 2)) + 2*top*q8_bytes((n+31)/32*32);
     }
-    if (card) { p.free = device_free_bytes(); p.total = device_total_bytes(); }
+    if (card) {
+        if (n_cards == 2) {
+            int nd = 0, a = 0, b = 1, prev = 0;
+            G9_CK(hipGetDeviceCount(&nd));
+            G9_CK(hipGetDevice(&prev));
+            if (!parse_nemochonk_rsplit(getenv("G9_RSPLIT"), nd, a, b))
+                throw std::runtime_error("NemoChonk two-card fit requires G9_RSPLIT=a,b");
+            G9_CK(hipSetDevice(a));
+            const size_t fa = device_free_bytes(), ta = device_total_bytes();
+            G9_CK(hipSetDevice(b));
+            const size_t fb = device_free_bytes(), tb = device_total_bytes();
+            G9_CK(hipSetDevice(prev));
+            fprintf(stderr, "fit: NemoChonk G9_RSPLIT=%d,%d: card %d free %zu / %zu, card %d free %zu / %zu\n",
+                    a, b, a, fa, ta, b, fb, tb);
+            if (fa <= fb) { p.free = fa; p.total = ta; }
+            else          { p.free = fb; p.total = tb; }
+        } else {
+            p.free = device_free_bytes();
+            p.total = device_total_bytes();
+        }
+    }
     return p;
+}
+
+FitPlan NemoChonk::fit(const GGUFFile & file, const NemoChonkConfig & cfg, const std::string & draft, bool card) {
+    const char * rs = getenv("G9_RSPLIT");
+    const int n_cards = (rs && *rs && std::strcmp(rs, "0") != 0) ? 2 : 1;
+    return fit_split(file, cfg, draft, n_cards, card);
 }
 
 std::string NemoChonk::find_draft(const std::string & model, const NemoChonkConfig & cfg, const std::string & arg) {

@@ -41,6 +41,7 @@ public:
     void pair_logits(int row, float * dst);
     // what the constructor allocates (the batched prompt reading's buffers and the MTP head included), and the card's free memory
     static FitPlan fit(const GGUFFile & file, const NemoChonkConfig & cfg, const std::string & draft, bool card = true);
+    static FitPlan fit_split(const GGUFFile & file, const NemoChonkConfig & cfg, const std::string & draft, int n_cards, bool card = true);
     // the MTP head to use: `arg` when given ("none": no head), else the one mtp-*.gguf beside the model that fits it, or ""
     static std::string find_draft(const std::string & model, const NemoChonkConfig & cfg, const std::string & arg);
 private:
