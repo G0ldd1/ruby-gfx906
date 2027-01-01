@@ -2,6 +2,8 @@
 
 [Muse Glimmer 1.5 30B](../docs/muse-glimmer.md) supports text, tools and still images. Its setup guide covers the projector, optional drafter and two-card tensor split.
 
+[Agnes 3.1 Flash 42B-A4B](agnes-3.1-flash/README.md) runs on the Qwen4 kernels: text, pictures, tool calls and several chats on one 32 GB card.
+
 ## One chat, one card
 
 - **[NemoChonk Nano 95B-A7B](nemochonk/README.md)** runs one chat on one 32 GB card, with its MTP head. Thanks to @akashskypatel for the engine in [#112](https://github.com/G0ldd1/ruby-gfx906/pull/112).

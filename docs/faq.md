@@ -73,7 +73,7 @@ Any GGUF of a Qwen3.8-27B or Inkling 2 Mini fine-tune should work, as long as it
 quant types Ruby supports. `g9-info MODEL.gguf` checks both. Fine-tunes measured so far are in
 [fine-tunes](fine-tunes.md), for example Caveling 2 Mini.
 
-Qwen4-35B-A3B needs a 32 GB card or two 16 GB cards; 7 of its UD quants are tested (see its page). [Qwen3.5 9B and
+Qwen4-35B-A3B needs a 32 GB card or two 16 GB cards; 7 of its UD quants are tested (see its page). [Agnes 3.1 Flash](../models/agnes-3.1-flash/README.md) is the same kind of model with 48 layers. [Qwen3.5 9B and
 4B](../models/qwen3.5/README.md) work too. [Muse Glimmer 1.5 30B](muse-glimmer.md) supports text and still images on one or two cards. [NemoChonk](../models/nemochonk/README.md) and [Nemotron Cascade-3](../models/nemotron-cascade3/README.md) run one text chat on a 32 GB card, and so does [Gemma 4 26B-A4B](../models/gemma4/README.md). [Flint 40B](../models/flint/README.md) and
 [Clef-2](../models/clef-2/README.md) are experimental. Other architectures are not supported.
 
@@ -125,7 +125,7 @@ llama.cpp, and 139 tok/s without, 2.0×. Ruby 2.2.5 reads prompts at 2,207 tok/s
 before it ships, so the output should match llama.cpp's closely. The speed-ups are in
 the [README](../README.md#speed-on-the-mi50).
 
-Use llama.cpp for other models, other GPUs, more than two GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Qwen3.8-27B,
+Use llama.cpp for other models, other GPUs, more than two GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Agnes 3.1 Flash, Qwen3.8-27B,
 Qwen3.5 9B and 4B, Muse Glimmer, NemoChonk, Nemotron Cascade-3, Gemma 4 26B-A4B or Inkling 2 Mini on gfx906 cards.
 
 ## How does it compare with other engines?

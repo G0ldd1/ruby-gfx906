@@ -24,7 +24,7 @@
   <a href="https://ko-fi.com/g0ldd1"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/Ko--fi-support%20Ruby-ff5e5b?logo=ko-fi&logoColor=white"></a>
 </p>
 
-**Ruby** is an inference engine for the AMD Instinct MI50 and MI60, Radeon VII and Radeon Pro VII (gfx906). It runs Qwen, Muse Glimmer, NemoChonk,
+**Ruby** is an inference engine for the AMD Instinct MI50 and MI60, Radeon VII and Radeon Pro VII (gfx906). It runs Qwen, Agnes, Muse Glimmer, NemoChonk,
 Nemotron Cascade, Inkling and Gemma 4 GGUF files with its own GPU kernels, and ships as a Docker image that speaks the OpenAI, Ollama, Anthropic and Gemini APIs.
 
 It's more than an inference engine. You can [plug in your own](#bring-your-own-engine): Ruby gives it the APIs, tool calls, streaming and apps, and the engine stays yours.
@@ -51,6 +51,7 @@ Largest first. Speeds are for one chat on one MI50 at 150 W, "against" is upstre
 | Model | Takes | Writes, tok/s | Against llama.cpp | Reads, tok/s | Against llama.cpp |
 |---|---|--:|--:|--:|--:|
 | <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/634c17653d11eaedd88b314d/9OgyfKstSZtbmsmuG8MbU.png" alt="Mistral AI" width="20" height="20" align="absmiddle">&nbsp;[**NemoChonk Nano 95B-A7B**](models/nemochonk/README.md) | text | **79.1** with MTP | 1.4× | **616** | 1.2× |
+| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/695fa41c18729d7dc9a21b5c/91L1ZXlyTEwq0iMNLjNgJ.png" alt="Agnes AI" width="20" height="20" align="absmiddle">&nbsp;[**Agnes 3.1 Flash 42B-A4B**](models/agnes-3.1-flash/README.md) | text, images | – | – | – | – |
 | <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/650bb539ba3bc336065efadd/kMhNB7BzPxsPBeg0Kc982.png" alt="Cloudflare" width="20" height="20" align="absmiddle">&nbsp;[**Clef-2**](models/clef-2/README.md) · experimental | picks from a list of choices | – | – | – | – |
 | <img src="assets/look/flint.png" alt="RecursiveSI" width="20" height="20" align="absmiddle">&nbsp;[**Flint 40B**](models/flint/README.md) · experimental | text | **132** | 1.6× | **1,838** | 1.4× |
 | <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;[**Qwen4-35B-A3B**](models/qwen4-35b-a3b/README.md) | text, images, video | **257** with MTP | 3.7× | **2,207** | 2.0× |
@@ -80,6 +81,17 @@ Click a model for its quants, sizes and quality. Brackets show the speed-up over
 Ruby 2.2.5, one MI50 at 150 W. ¹ With the separate MTP head file (3.53 GB), average of six tasks of up to 400 tokens. One chat, one 32 GB card. [Setup and limits](models/nemochonk/README.md)
 
 Thanks to [@akashskypatel](https://github.com/akashskypatel) for the engine ([#112](https://github.com/G0ldd1/ruby-gfx906/pull/112)).
+
+</details>
+
+<details>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/695fa41c18729d7dc9a21b5c/91L1ZXlyTEwq0iMNLjNgJ.png" alt="Agnes AI" width="20" height="20" align="absmiddle">&nbsp;<b>Agnes 3.1 Flash 42B-A4B</b> · 1 file</summary>
+
+| Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | On the card <img width="1000" height="0"> | Writes with MTP <img width="1000" height="0"> | Reads 4,300 tokens <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
+|---|--:|--:|--:|--:|--:|
+| **Q4_K_M** | 38.7 GB | 26.4 GB | 156 to 220 tok/s | 1,750 tok/s | 0.0087 |
+
+Ruby 2.2.6, one MI50 at 150 W. Writing speed is the slowest and the fastest of nine replies. It isn't compared with llama.cpp yet. Several chats, context to 1M tokens. [Setup and limits](models/agnes-3.1-flash/README.md)
 
 </details>
 

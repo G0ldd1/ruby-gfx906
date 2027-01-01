@@ -1,6 +1,7 @@
-# tests/solo.sh, sourced by release.sh. Layer SO: the models with one chat (tests/solo.conf: NemoChonk, Nemotron Cascade-3).
+# tests/solo.sh, sourced by release.sh. Layer SO: the models with a short set of their own (tests/solo.conf: NemoChonk, Nemotron Cascade-3, Agnes).
 # Their server checks (solo_server.py), tool calls at temperature 0 (tools.py --quick) and a short KLD against llama.cpp.
-# They have one slot and no images, so the other layers' slot, golden-reply and vision checks do not apply to them.
+# The first two have one slot and no images, so the other layers' slot, golden-reply and vision checks do not apply to them.
+# Agnes runs on the Qwen4 kernels, which those layers cover.
 [ -x build/bin/g9-kld ] || bash scripts/build.sh g9-kld > "$OUT/SO-build.log" 2>&1 || res SO.build FAIL "g9-kld did not build (SO-build.log)"
 while read -r name dir file kb kmax tmax lmax drafts env; do
   case "$name" in ""|\#*) continue ;; esac
@@ -39,5 +40,12 @@ PY
   if [ -z "$k" ]; then res SO.$name.kld FAIL "no Mean KLD (SO-$name-kld.txt)"
   elif python3 -c "import sys; sys.exit(0 if $k <= $kmax else 1)"; then res SO.$name.kld PASS "mean KLD $k (bound $kmax)"
   else res SO.$name.kld FAIL "mean KLD $k over the bound $kmax"; fi
+  # Agnes: a token at a time too. Its all-Q4_K expert layers have a step of their own there (qwen4_q4x.inc), which --prefill does not run
+  if [ "$name" = agnes ]; then
+    G9_ENV="${G9_ENV:-} -v $dir:$dir:ro -v $(dirname "$kb"):$(dirname "$kb"):ro $(for e in $env; do printf -- '-e %s ' "$e"; done)" timeout 1200 bash scripts/run.sh build/bin/g9-kld "$M" "$kb" --chunks 8 > "$OUT/SO-$name-kld1.txt" 2>&1 < /dev/null
+    k=$(grep -oE 'Mean KLD[^0-9]*[0-9.]+' "$OUT/SO-$name-kld1.txt" | grep -oE '[0-9.]+$' | head -1)
+    if [ -n "$k" ] && python3 -c "import sys; sys.exit(0 if $k <= $kmax else 1)"; then res SO.$name.kld1 PASS "a token at a time: mean KLD $k (bound $kmax)"
+    else res SO.$name.kld1 FAIL "a token at a time: mean KLD ${k:-missing}, bound $kmax (SO-$name-kld1.txt)"; fi
+  fi
   gpu_clean "after $name kld" || break
 done < "$T/solo.conf"

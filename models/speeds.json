@@ -16,6 +16,16 @@
       "thanks": "Thanks to [@akashskypatel](https://github.com/akashskypatel) for the engine ([#112](https://github.com/G0ldd1/ruby-gfx906/pull/112))."
     },
     {
+      "name": "Agnes 3.1 Flash 42B-A4B",
+      "logo": ["Agnes AI", "https://cdn-avatars.huggingface.co/v1/production/uploads/695fa41c18729d7dc9a21b5c/91L1ZXlyTEwq0iMNLjNgJ.png"],
+      "page": "models/agnes-3.1-flash/README.md", "takes": "text, images",
+      "table": [
+        ["Quant", "Size", "On the card", "Writes with MTP", "Reads 4,300 tokens", "Quality (KLD)"],
+        ["**Q4_K_M**", "38.7 GB", "26.4 GB", "156 to 220 tok/s", "1,750 tok/s", "0.0087"]
+      ],
+      "text": "Ruby 2.2.6, one MI50 at 150 W. Writing speed is the slowest and the fastest of nine replies. It isn't compared with llama.cpp yet. Several chats, context to 1M tokens. [Setup and limits](models/agnes-3.1-flash/README.md)"
+    },
+    {
       "name": "Clef-2",
       "logo": ["Cloudflare", "https://cdn-avatars.huggingface.co/v1/production/uploads/650bb539ba3bc336065efadd/kMhNB7BzPxsPBeg0Kc982.png"],
       "page": "models/clef-2/README.md", "takes": "picks from a list of choices", "experimental": true,

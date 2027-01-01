@@ -4,6 +4,11 @@
 
 Not released yet.
 
+### A new model: Agnes 3.1 Flash
+
+- **[Agnes 3.1 Flash 42B-A4B](models/agnes-3.1-flash/README.md)** runs with text, pictures, tool calls, several chats, its MTP head and up to 1M tokens of context. Q4_K_M needs one 32 GB card. It uses the faster Qwen4 kernels from the start; `G9_FAST=0` goes back.
+- Agnes runs some layers three times. Ruby stores such layers once, which saves 0.4 GB of VRAM. `G9_SHARE_LAYERS=0` goes back.
+
 ### Faster models
 
 - **Nemotron Cascade-3** writes 223 tok/s instead of 153 over six tasks, with the same replies. Measured by slvragon on one MI50 at 150 W with IQ4_NL. `G9_CASCADE_ONE=0` goes back. By slvragon ([#162](https://github.com/G0ldd1/ruby-gfx906/pull/162)).
@@ -22,6 +27,10 @@ Not released yet.
 - A layer split can use three or four cards: `G9_SPLIT=a,b,c[,d]`. By randomdreft ([#164](https://github.com/G0ldd1/ruby-gfx906/pull/164)).
 - NemoChonk can run on two cards with `G9_RSPLIT=0,1`, so larger files fit, such as UD-Q4_K_XL. By brabsmit ([#172](https://github.com/G0ldd1/ruby-gfx906/pull/172)).
 - **Fixed:** on a layer split with MTP, a waiting request could stop every chat that was writing ([#166](https://github.com/G0ldd1/ruby-gfx906/issues/166)). Found and fixed by lailalaod ([#167](https://github.com/G0ldd1/ruby-gfx906/pull/167)), with slvragon's rule for when a round may end early.
+
+### Fixed
+
+- **g9-server** could quit at start-up with Qwen4-type models when several chats and a large context left too little VRAM for the prompt reader. It now reads prompts in turns instead, as the docs say.
 
 ### Console
 
