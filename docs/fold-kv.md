@@ -148,7 +148,7 @@ $$
 \end{cases}
 $$
 
-The kernel evaluates attention over all visible rows for dense prefill, or the caller’s causal position list for indexed prefill. It decodes keys and values into shared memory one tile at a time. Original positions determine RoPE and bias even when storage offsets change. With tile logits $x_i$, values $v_i$ and a running state $(m,l,u_v)$, the online update is
+Dense prefill covers all causally visible rows **supplied to that layer**. Indexed prefill uses the caller’s causal position list. Optional SlimInfer pruning can remove prompt rows before a layer receives them (section 3.1). The kernel decodes keys and values into shared memory one tile at a time. The layer’s logical positions determine RoPE and bias even when storage offsets change. With tile logits $x_i$, values $v_i$ and a running state $(m,l,u_v)$, the online update is
 
 $$
 m'=\max(m,\max_i x_i),\quad
@@ -199,7 +199,7 @@ Tiled scratch scales with the submitted batch and ring allowance. Native indexer
 
 `FoldKvLayout` records row and head strides in FP16 elements. The offset for channel $j$ of head $h$ at physical row $r$ is $r\,s_{row}+h\,s_{head}+j$. At decode, write the new KV pair to `fold_hot_slot` after preparing the ring. Shared attention uses the per-head page selection in section 1. Native indexers supply their own positions.
 
-`begin_prefill` copies sinks and the hot tail into batch scratch. Append current rows at `tile.prefix`. The tile reader uses absolute positions for causality and maps historical rows to either the packed archive or the compact FP16 slice. Call `ingest_prefill` after attention. Wait before reusing shared buffers. Before a single-token write, call `prepare_ring` to restore archived rows if the conversation was shortened. Scratch grows with the largest submitted batch plus the ring allowance. Rewind recovers previously quantized rows. A partial archived page can retain quantization error from its original page fit. Replay from an earlier complete page when the application requires a fresh prefix fit.
+`begin_prefill` copies sinks and the hot tail into batch scratch. Append current rows at `tile.prefix`. The tile reader uses the layer’s logical positions for causality and maps historical rows to either the packed archive or the compact FP16 slice. Call `ingest_prefill` after attention. Wait before reusing shared buffers. Before a single-token write, call `prepare_ring` to restore archived rows if the conversation was shortened. Scratch grows with the largest submitted batch plus the ring allowance. Rewind recovers previously quantized rows. A partial archived page can retain quantization error from its original page fit. Replay from an earlier complete page when the application requires a fresh prefix fit.
 
 The generic kernel shares a 32-key tile among 64 queries. Cascade uses its own PF2 layout. NemoChonk retains native indexed positions and reads two 128-channel slices for a 256-channel key. Qwen4 retains its block cache. A per-layer HIP event protects QSA writes and reads. The next group's index scores can run during unpack because they use separate storage from the selected block IDs.
 
@@ -233,7 +233,29 @@ Ruby compares Fold storage with the backend’s supported fallback. Choose a fal
 | `G9_FOLD_RESIDUAL` | 1 | Zero omits residual bins for comparison. |
 | `G9_FOLD_COLD_K_GAIN` | 1.0177 | Adjust K residual scaling. |
 | `G9_FOLD_ASYNC_INGEST` | 1 | Zero keeps ingest and QSA transfers on the caller stream. |
+| `G9_FOLD_PF_SLIM` | 0 | Set 1 to enable optional hidden-state pruning during eligible Fold prefill passes. |
+| `G9_FOLD_PF_SLIM_KEEP` | 0.50 | Target fraction of 64-row blocks to retain. Ruby clamps it to 0.15–0.95. |
+| `G9_FOLD_PF_SLIM_LAYER` | `max(1, floor(depth/4))` | Zero-based start index. Ruby counts all layers, or visits for Inkling. For depth greater than one, Ruby clamps an explicit index to 1 through `depth - 1`. |
 | `G9_CASCADE_PF2` | 1 | Zero uses the general tiled Fold path for Cascade. |
+
+### 3.1 Optional SlimInfer pruning
+
+**Leave `G9_FOLD_PF_SLIM=0` when every prompt row must reach every layer.** With pruning enabled, Ruby can compact the current chunk once, before the selected layer or visit. Earlier layers process the full chunk. The selected layer and later layers process only the retained rows and advance their own past counts by that length. The input prompt still advances by the original chunk length. Pruned rows have no KV entries in those later layers, so decode residuals cannot recover them.
+
+The helper skips chunks shorter than 256 rows. It divides an eligible chunk into 64-row blocks and scores each by the mean squared activation across its rows and channels, including a pending residual when supplied. It always keeps the final block, including a partial block, and keeps the first block when the chunk starts at position zero. It fills the remaining quota by descending score, then restores chronological order.
+
+For `N` blocks, Ruby rounds `N × KEEP` to the nearest integer, with halves rounded up. It keeps at least three blocks at position zero and at least two elsewhere, up to `N`. For example, a 256-row first chunk with the default ratio keeps 192 rows. A later 256-row chunk keeps 128. If all blocks qualify, the length stays unchanged.
+
+| Fold adapter | Additional conditions for pruning |
+| --- | --- |
+| Qwen3.5 / Qwen3.8 | No layer split, tensor split, all-logits request, MTP or state capture |
+| Muse Glimmer | No tensor split, multi-sequence pass, all-logits request or activation tap |
+| Flint | No all-logits request or verification batch |
+| Inkling 2 Mini | Single slot, no batched decode, all-logits request or image rows. One block selection applies to all aligned pool buffers. |
+| NemoChonk | No draft model attached |
+| Cascade-3 | Fold active and batch length at least 256 |
+
+Qwen4 QSA uses its native indexer and does not apply this pruning step. Keep the settings fixed for a cached sequence. When comparing retrieval results, record the three controls and the prefill chunk size because chunk boundaries affect which rows survive.
 
 ## 4. Observed Measurements (AMD Instinct MI50 32 GB, `gfx906`)
 
