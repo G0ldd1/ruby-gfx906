@@ -1757,7 +1757,7 @@ private:
     // two groups of writers in flight, each with its own drafts (core/pipe_groups.h; Qwen35::pipe_far / pipe_home): while the
     // far card checks one group's drafts, the home card finishes the other's and drafts again for it. A group's settle is the
     // paired pass's (settle, commit_col), so the replies are plain decoding's. Up to G9_PIPE_STEPS / 2 checks a group a call (a
-    // check keeps about two tokens), fewer when a request waits for a slot, a reply has ended (the groups are made anew without
+    // check keeps about two tokens), fewer when a waiting request can have a slot, a reply has ended (the groups are made anew without
     // it) or one nears the end of its context. Both groups are finished before it returns.
     void pipe_mtp(const std::vector<int> & act) {
         Qwen35 & m = *m_;
@@ -1768,12 +1768,12 @@ private:
         pipe_split(act, grp);
         Proposals prop[2];
         PipeRows rows[2];
-        int n[2] = {0, 0};
-        bool stop = false;
+        PipeTurns turns(nmax);
         pipe_groups(
             [&](int g) {   // the group's drafts
-                for (int s : grp[g]) stop = stop || S_[s].done || !pipe_room(S_[s]);
-                if (stop || n[g]++ >= nmax) return false;
+                bool over = false;
+                for (int s : grp[g]) over = over || S_[s].done || !pipe_room(S_[s]);
+                if (!turns.next(g, over, wanted())) return false;
                 propose_group(grp[g], prop[g], pipe_drafts((int) grp[g].size()));
                 rows[g].lay((int) grp[g].size(), [&](int i) { return prop[g][i].depth; }, [&](int i, int k) { return prop[g][i].drafts[k]; },
                             [&](int i) { return S_[grp[g][i]].y; });
@@ -1865,7 +1865,7 @@ private:
     }
     // layer split, 2 .. 2 bmax_ active slots: two groups in flight (Qwen35::decode_batch_begin / _end): while the home
     // card finishes one group's step the far card starts the other's next one. Up to G9_PIPE_STEPS (16) steps a call, fewer
-    // when a request waits for a slot; both groups are drained before it returns. Per column the arithmetic is
+    // when a waiting request can have a slot; both groups are drained before it returns. Per column the arithmetic is
     // plain_step's. G9_SPLIT_PIPE=0: off (plain_step).
     bool pipe_step(const std::vector<int> & act) {
         Qwen35 & m = *m_;
@@ -1899,8 +1899,7 @@ private:
                 for (int s : grp[g]) if (!S_[s].done) keep.push_back(s);
                 grp[g] = keep;
                 bool more = !grp[g].empty() && step < nmax;
-                if (more) { std::lock_guard<std::mutex> lk(qm_); more = q_.empty(); }
-                if (more) begin(g);
+                if (more && !wanted()) begin(g);
             }
         return true;
     }
@@ -2069,6 +2068,14 @@ private:
         for (int s : act) if (S_[s].job && S_[s].done) finish(s);
     }
 
+    // a waiting request could take a slot now, or as soon as this round ends. With every slot still writing it has to wait whatever
+    // the round does, so that is no reason to cut the round short
+    bool wanted() {
+        std::lock_guard<std::mutex> lk(qm_);
+        if (q_.empty()) return false;
+        for (const Slot & S : S_) if (!S.job || S.done) return true;
+        return false;
+    }
     // waiting requests into idle slots
     void admit() {
         std::lock_guard<std::mutex> lk(qm_);

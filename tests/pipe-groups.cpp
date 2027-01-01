@@ -143,6 +143,21 @@ int main() {
                     [&](int) { host = std::max(host, home); ++checks; });
         CHECK(checks == 2 * cycles && std::max(host, home) <= 10.0 * checks + 12);
     }
+    // a request that waits (#166): a call ends after a check a group when it could have a slot, and never before one
+    for (int most : {1, 2, 8})
+        for (bool wanted : {false, true}) {
+            PipeTurns t(most);
+            int checks[2] = {0, 0};
+            pipe_groups([&](int g) { return t.next(g, false, wanted); }, [](int) {}, [](int) {}, [&](int g) { ++checks[g]; });
+            CHECK(checks[0] == (wanted ? 1 : most) && checks[1] == (wanted ? 1 : most));
+        }
+    for (int after = 1; after < 8; ++after)   // one that arrives meanwhile: no more than the checks in flight are finished
+        for (int over = 0; over < 2; ++over) {
+            PipeTurns t(8);
+            int checks = 0;
+            pipe_groups([&](int g) { return t.next(g, over && checks >= after, !over && checks >= after); }, [](int) {}, [](int) {}, [&](int) { ++checks; });
+            CHECK(checks >= after && checks <= after + 1);
+        }
     for (int bad = 0; bad < 3; ++bad) {   // no lanes, a chat without a draft, more rows than fit
         PipeRows p; bool threw = false;
         try { p.lay(bad == 0 ? 0 : bad == 1 ? 2 : 4, [&](int i) { return bad == 1 ? i : 2; }, [](int, int) { return 1; }, [](int) { return 1; }); }

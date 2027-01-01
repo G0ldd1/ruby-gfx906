@@ -46,6 +46,19 @@ struct PipeRows {
     int first(int lane) const { return lane * width; }
 };
 
+// How long one call of pipe_groups goes on: `most` checks a group, fewer when a chat of it has ended or is out of room (over), or when a
+// waiting request could take a slot now (wanted). That last one never stops a group's first check, so every call gets the chats on:
+// a call that did nothing would be made again at once, for ever (#166)
+struct PipeTurns {
+    int most, n[2] = {0, 0};
+    bool stop = false;
+    explicit PipeTurns(int m) : most(std::max(1, m)) {}
+    bool next(int g, bool over, bool wanted) {
+        stop = stop || over || (wanted && n[g] > 0);
+        return !stop && n[g]++ < most;
+    }
+};
+
 // The order of the calls:
 //   draft(g)   the group's drafts, on the home card; false: the group stops here
 //   far(g)     its check's first layers, queued on the far card
