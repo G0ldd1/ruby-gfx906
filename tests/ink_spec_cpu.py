@@ -223,7 +223,7 @@ static Res reply(const std::vector<int32_t> & prompt, int dmax, bool fixed, doub
 }
 // the rows a matrix launch of verify_seq writes, for every depth of drafts and batch size: never more than the buffers hold
 struct Cols { bool seq_; int nt_, T_, C_; @COLS@ };
-#define NEED(c) do { if (!(c)) { fprintf(stderr, "FAIL case %d: %s\n", n, #c); return 1; } } while (0)
+#define NEED(c) do { if (!(c)) { printf("FAIL inkspec case %d: %s\n", n, #c); return 1; } } while (0)
 int main() {
     std::mt19937 g(@SEED@); int n = 0; long fewer = 0, kept = 0, drafted = 0, ends[4] = {};
     for (int ub = 2; ub <= 64; ++ub) for (int dmax = 1; dmax <= std::min(7, ub - 1); ++dmax) for (int t = 2; t <= dmax + 1; ++t) {
@@ -260,7 +260,7 @@ int main() {
         fewer += a.steps - b.steps; kept += b.kept; drafted += b.drafted; ++ends[a.out.finish == "stop" ? 0 : a.out.finish == "length" ? 1 : 2];
     }
     NEED(kept > 100); NEED(drafted > 100); NEED(ends[0] && ends[1] && ends[2]);
-    printf("ink spec: %d cases PASS (%ld copied drafts kept, %ld passes of the drafter, %ld steps fewer; ended by stop %ld, length %ld, client %ld)\n", n, kept, drafted, fewer, ends[0], ends[1], ends[2]);
+    printf("PASS inkspec %d cases (%ld copied drafts kept, %ld passes of the drafter, %ld steps fewer; ended by stop %ld, length %ld, client %ld)\n", n, kept, drafted, fewer, ends[0], ends[1], ends[2]);
 }
 '''
 code = CPP

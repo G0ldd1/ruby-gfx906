@@ -224,6 +224,10 @@ if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)   # the image is built without tha
     add_executable(g9-split-test EXCLUDE_FROM_ALL tests/split-test.cpp)   # CPU only: G9_SPLIT parsing, bounds, choice of cuts (src/core/split_plan.h)
     target_include_directories(g9-split-test PRIVATE src/core)
     set_target_properties(g9-split-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    # CPU only, no model: two-card NemoChonk row split (G9_RSPLIT) config, tensor slicing, fit and split argmax merge
+    add_executable(g9-nemo-rsplit-test EXCLUDE_FROM_ALL tests/test_nemochonk_rsplit.cpp)
+    target_link_libraries(g9-nemo-rsplit-test PRIVATE g9core)
+    set_target_properties(g9-nemo-rsplit-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
 # Image identity regression on the device and host checkpoint stores.
 add_executable(g9-ckpt-image-test EXCLUDE_FROM_ALL tools/g9-ckpt-image-test.cpp)
@@ -346,10 +350,6 @@ if (G9_GLIMMER_TESTS)
     target_include_directories(test_dflash2_ts PRIVATE src/models/muse-glimmer src/models/nemochonk src/models/gemma4 src/models/nemotron-cascade3 src/core src/kernels ${LCPP}/ggml/include)
     target_link_libraries(test_dflash2_ts PRIVATE hip::host)
     set_target_properties(test_dflash2_ts PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-    # CPU only, no model: two-card NemoChonk row split (G9_RSPLIT) config, tensor slicing, fit and split argmax merge
-    add_executable(test_nemochonk_rsplit tests/test_nemochonk_rsplit.cpp)
-    target_link_libraries(test_nemochonk_rsplit PRIVATE g9core)
-    set_target_properties(test_nemochonk_rsplit PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
 # CPU only, no model: greedy acceptance, the image cache and size check, the two-card wait message
 if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)
