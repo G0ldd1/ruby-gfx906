@@ -877,6 +877,7 @@ k_gl_attn_v2_t(const float * __restrict__ q, float * __restrict__ part, const Gl
     gl_attn_v2_body<MR>(q, (const __half *) kv.k, (const __half *) kv.v, part, t0, span >> 8, c.pos - t0, gl_lo(c.pos, swa), swa > 0 ? c.base : 0, W, swa, kvrow, Hq, nt, nch, cap, scale);
 }
 
+#include "k_gl_attn_pf2.inc"
 // ---- prefill attention (K-tiled online softmax + rocBLAS fp16/fp32) ----
 __global__ void k_gl_q2h_scale(const float * __restrict__ q, __half * __restrict__ qh, int t0, int rows, int G, int g, int Hq, float scale) {
     const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
@@ -1934,6 +1935,15 @@ void Glimmer::attn_pf_h(int il, int nt, int p0, const void * q_scaled, const voi
 }
 
 void Glimmer::attn_pf(int il, int nt, int p0) {
+    // one kernel for the scores, the softmax and the values. One card: a head split is not tested
+    static const int pf2 = env_int("G9_GL_ATTN_PF2", 1);
+    const GlimmerConfig & c = c_;
+    const int swa = c.is_swa[il] ? c.n_swa : 0;
+    if (pf2 > 0 && !ts_ && !comm_ && attn_f16_ && !k_q8_ && !v_q8_ && c.n_head == 16 * c.n_head_kv) {
+        k_gl_attn_pf2<<<dim3(c.n_head_kv, (nt + PF2_TQ - 1) / PF2_TQ), PF2_THREADS, 0, st_>>>(q_.as<float>(), kc_[il].as<__half>(), vc_[il].as<__half>(),
+            c.n_head, nt, p0, swa, swa ? ring_ : 0, W_, kvrow_, c.attn_scale, g_.as<float>(), ao_.as<float>());
+        return;
+    }
     attn_pf_h(il, nt, p0, nullptr, nullptr, 0, 0, nullptr);
 }
 
