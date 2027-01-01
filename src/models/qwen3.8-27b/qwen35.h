@@ -382,9 +382,10 @@ private:
     // card's next chunk then queues while the home card still runs the last one (the hop's event pair already orders
     // everything else; see pf_embed_slot).
     float * pf_embed_slot();               // the ring slot for this chunk's embed rows (hrow_ if the ring is off)
-    float * epin_[2] = {nullptr, nullptr};
-    hipEvent_t epev_[2] = {nullptr, nullptr};
-    int epi_ = 0;
+    float * epin_[4] = {};
+    hipEvent_t epev_[4] = {};
+    int epi_ = 0, epd_ = 2;                // epd_: the ring's depth, as mpd_
+    int pin_ring(float ** pin, hipEvent_t * ev, size_t bytes);   // fills a ring of pinned buffers and events; its depth, 0: no memory
     DevBuf q8b_;                           // a second q8_1 buffer (fused kernels write it while q8_ is still read)
     DevBuf tkv_, tki_;                     // top-K: per-block candidates (topk_to_host)
     float * tk_mapped_ = nullptr;          // device alias of tk_host_ for small synchronous results

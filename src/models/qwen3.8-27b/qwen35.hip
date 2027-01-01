@@ -3889,8 +3889,6 @@ Qwen35::~Qwen35() {
     for (int g = 0; g < 4; ++g) {
         if (mpin_[g]) (void) hipHostFree(mpin_[g]);
         if (mpev_[g]) (void) hipEventDestroy(mpev_[g]);
-    }
-    for (int g = 0; g < 2; ++g) {
         if (epin_[g]) (void) hipHostFree(epin_[g]);
         if (epev_[g]) (void) hipEventDestroy(epev_[g]);
     }
@@ -6123,6 +6121,27 @@ const float * Qwen35::gather_rows(const float * src, int64_t stride, int nrows, 
     return ga_host_ + GATHER;
 }
 
+// a ring of pinned upload buffers, each with its event recorded on the current stream: two, and on a layer split over three
+// or four cards one a card (as many prefill chunks are in flight). No memory for the extra ones: the ring stays shorter.
+int Qwen35::pin_ring(float ** pin, hipEvent_t * ev, size_t bytes) {
+    float * pair[2] = {nullptr, nullptr};
+    if (!pin_upload_pair(pair, bytes)) return 0;
+    pin[0] = pair[0]; pin[1] = pair[1];
+    int d = 2;
+    for (; d < nst_; ++d) {
+        void * p = nullptr;
+        const hipError_t rc = hipHostMalloc(&p, bytes, hipHostMallocDefault);
+        if (rc == hipErrorOutOfMemory) { (void) hipGetLastError(); break; }
+        G9_CK(rc);
+        pin[d] = (float *) p;
+    }
+    for (int i = 0; i < d; ++i) {
+        G9_CK(hipEventCreateWithFlags(&ev[i], hipEventDisableTiming));
+        G9_CK(hipEventRecord(ev[i], st_));
+    }
+    return d;
+}
+
 void Qwen35::mtp_upload(const float * rows, int n) {
     const size_t bytes = (size_t) n * c_.n_embd * 4;
     // Large Qwen4 prefill uploads from a pageable vector can leave USERPTR ranges
@@ -6132,24 +6151,11 @@ void Qwen35::mtp_upload(const float * rows, int n) {
         return;
     }
     if (!mpin_[0] && mpi_ >= 0) {
-        const size_t pb = (size_t) std::max(NMAX, pm_) * c_.n_embd * 4;
-        float * pair[2] = {nullptr, nullptr};
-        if (pin_upload_pair(pair, pb)) {
-            mpin_[0] = pair[0]; mpin_[1] = pair[1];
-            // Layer split over three or four cards: a buffer a card. Home uploads chunk i's rows behind that chunk's trunk
-            // while the first card is n - 1 chunks ahead; with two buffers the host would wait here for chunk i before it
-            // could queue chunk i + 3, and the first card would idle. No memory for the extra ones: the ring stays shorter.
-            for (mpd_ = 2; mpd_ < nst_; ++mpd_) {
-                void * p = nullptr;
-                const hipError_t rc = hipHostMalloc(&p, pb, hipHostMallocDefault);
-                if (rc == hipErrorOutOfMemory) { (void) hipGetLastError(); break; }
-                G9_CK(rc);
-                mpin_[mpd_] = (float *) p;
-            }
-            for (int i = 0; i < mpd_; ++i) {
-                G9_CK(hipEventCreateWithFlags(&mpev_[i], hipEventDisableTiming));
-                G9_CK(hipEventRecord(mpev_[i], st_));
-            }
+        // Layer split over three or four cards: home uploads chunk i's rows behind that chunk's trunk while the first card is
+        // n - 1 chunks ahead; with two buffers the host would wait here for chunk i before it could queue chunk i + 3, and
+        // the first card would idle.
+        if (const int d = pin_ring(mpin_, mpev_, (size_t) std::max(NMAX, pm_) * c_.n_embd * 4)) {
+            mpd_ = d;
         } else {
             fprintf(stderr, "MTP upload: pinned staging unavailable, using small pageable copies\n");
             mpi_ = -1;  // avoid retrying on every chunk
@@ -6170,16 +6176,16 @@ void Qwen35::mtp_upload(const float * rows, int n) {
 // pinned pair cannot be had (then the chunk edges block again, as without the switch).
 float * Qwen35::pf_embed_slot() {
     if (!epin_[0] && epi_ >= 0) {
-        if (pin_upload_pair(epin_, (size_t) pm_ * c_.n_embd * 4)) {
-            for (auto & ev : epev_) { G9_CK(hipEventCreateWithFlags(&ev, hipEventDisableTiming)); G9_CK(hipEventRecord(ev, st_)); }
+        if (const int d = pin_ring(epin_, epev_, (size_t) pm_ * c_.n_embd * 4)) {
+            epd_ = d;
         } else {
             fprintf(stderr, "g9: pf pipe: pinned staging unavailable, chunk embeds stay pageable (G9_PF_PIPE)\n");
             epi_ = -1;   // do not retry the allocation every chunk
         }
     }
     if (epi_ < 0) return hrow_.data();
-    epi_ ^= 1;
-    G9_CK(hipEventSynchronize(epev_[epi_]));   // its upload two chunks ago
+    epi_ = (epi_ + 1) % epd_;
+    G9_CK(hipEventSynchronize(epev_[epi_]));   // its upload two chunks ago (epd_ chunks: a layer split over more cards)
     return epin_[epi_];
 }
 
