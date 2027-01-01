@@ -54,14 +54,16 @@ struct SoloCascade final : SoloModel {
     const bool lookup = !getenv("G9_CASCADE_LOOKUP") || atoi(getenv("G9_CASCADE_LOOKUP")) != 0;
     int check(const std::vector<int32_t> & seen, int32_t y, int room, int32_t * col) override {
         static_assert(max_columns >= Cascade::few);
-        if (!lookup || room < 2) return 0;
+        if (room < 1) return 0;
+        // no draft: the token by itself, a check of one column. Its largest logits come off the card, not the whole row
+        col[0] = y;
+        columns = 1;
+        if (!lookup || room < 2) { m.check(col, 1); return 1; }
         ix.sync(seen.data(), seen.size());
         const int n = (int) seen.size() + 1;
         auto at = [&](int i) { return i + 1 < n ? seen[i] : y; };
         const auto hit = ix.find(seen.data(), seen.size(), at, n, col + 1, std::min(room, (int) Cascade::few) - 1, need, true, true);
-        if (hit.c < 1) return 0;
-        col[0] = y;
-        columns = 1 + hit.c;
+        columns = 1 + std::max(0, (int) hit.c);
         m.check(col, columns);
         return columns;
     }
@@ -71,6 +73,7 @@ struct SoloCascade final : SoloModel {
     void keep(int n) override {
         m.keep(n);
         const int drafted = columns - 1, kept = n - 1;
+        if (!drafted) return;
         need = kept == drafted ? std::max(6, need - 1) : kept * 2 < drafted ? std::min(32, need + 4) : need;
     }
 };
@@ -348,10 +351,12 @@ public:
                     }
                     m.keep(i + 1);
                     cur_.insert(cur_.end(), col, col + i + 1);
-                    ++out.cycles;
-                    out.accepted += i;
-                    auto & by = out.by[m.drafter()];
-                    ++by.cycles; by.tokens += n - 1; by.kept += i;
+                    if (n > 1) {
+                        ++out.cycles;
+                        out.accepted += i;
+                        auto & by = out.by[m.drafter()];
+                        ++by.cycles; by.tokens += n - 1; by.kept += i;
+                    }
                     if (more && closed && !close_think(true)) y = pick_at(i);
                     continue;
                 }
