@@ -2,7 +2,7 @@
 
 ## 2.2.5
 
-Not released yet.
+[Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.5) · [All the docs](docs/README.md)
 
 ### A new model: Gemma 4 26B-A4B
 

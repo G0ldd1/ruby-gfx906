@@ -39,7 +39,7 @@ It's more than an inference engine. You can [plug in your own](#bring-your-own-e
 UD-Q4_K_XL, one chat on an MI50 32 GB. Ruby 2.2.2 ran at 150 W with its [MTP head](docs/mtp-head.md). llama.cpp ran without one, at 190 W and with other prompts, on 9 December.
 [Settings and all six tasks](bench/2.2.2.md)
 
-**New in 2.2.4:** two new models, faster Qwen4 prompts, a [web dashboard](docs/console.md), switching between models, `ruby update`, and a Docker image of about 2 GB. [What changed](CHANGELOG.md#224)
+**New in 2.2.5:** Gemma 4 26B-A4B with pictures, faster prompts on NemoChonk and Nemotron Cascade-3, faster Muse Glimmer, and system prompts kept in RAM and on the disk. [What changed](CHANGELOG.md#225)
 
 ## Models
 
