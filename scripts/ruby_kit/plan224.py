@@ -71,8 +71,8 @@ def incompatible(settings, arch, slots_max=None, ctx_max=None, draft="unknown"):
         return "Use at most four slots on a tensor split, or choose a layer split."
     if arch and layout == "layer" and arch not in QWEN:
         return "This architecture has no layer split. Choose one card."
-    if arch and layout == "row" and arch != "qwen4exp":
-        return "Choose layer for Qwen3.x or tensor for Muse Glimmer. Row split requires Qwen4."
+    if arch and layout == "row" and arch not in ("qwen4exp", "nemochonk"):
+        return "Choose layer for Qwen3.x or tensor for Muse Glimmer. Row split requires Qwen4 or NemoChonk."
     if arch and layout == "tensor" and arch not in ("qwen35", "muse-glimmer"):
         return "Choose layer for Qwen4 or one card for a model without tensor split support."
     if arch and kv == "tq4" and arch not in QWEN:

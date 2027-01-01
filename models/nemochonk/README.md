@@ -17,22 +17,29 @@ Download `NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf` and `mtp-NemoChonk-Nan
 build/bin/g9-server ./NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf --host 127.0.0.1 --port 8080 --ctx 32768 --mtp auto
 ```
 
-`--mtp auto` finds the head beside the model. `--mtp-file none` leaves it out, which frees about 4 GB for a longer context. The model's authors suggest `temperature` 1.0 and `min_p` 0.005.
+On two cards (`G9_RSPLIT=0,1`, opt-in), both cards split the attention heads, GDP heads, FFN/expert widths and output head in parallel, including the MTP sidecar:
+
+```bash
+G9_RSPLIT=0,1 build/bin/g9-server ./NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --host 127.0.0.1 --port 8080 --ctx 32768 --mtp auto
+```
+
+`--mtp auto` finds the head beside the model. `--mtp-file none` leaves it out, which frees about 4 GB (about 2 GB a card with `G9_RSPLIT`) for a longer context. The model's authors suggest `temperature` 1.0 and `min_p` 0.005.
 
 ## What works
 
 - Chat, thinking, tool calls and JSON schemas, through every API Ruby has.
+- One 32 GB card, or two cards with `G9_RSPLIT=0,1` (fits UD-IQ2_XXS on two 16 GB cards, and larger quants such as UD-Q4_K_XL with the MTP head on two 32 GB cards).
 - The next turn of a chat reads only what is new.
 - One request runs at a time. Others wait their turn.
 
 ## Limits
 
-- One 32 GB card. A 16 GB card is too small, and it can't be split over two cards.
+- One 32 GB card, or two cards with `G9_RSPLIT=0,1`. A single 16 GB card is too small.
 - Text only: a picture is refused with an error.
 - Long prompts take a while: 5,115 tokens took 9.4 s to read (20.1 s in 2.2.4). The next turn reads only what is new.
 - F16 KV cache and one slot. `--kv` and `--slots` have no other choice here.
 - A reply can be worded differently when the chat goes on from the kept state than when the whole chat is read again. Large and small prompt batches round differently on this file.
 - It always thinks: the model has no setting without it. `reasoning_effort: "low"` keeps it shorter.
-- Only UD-IQ2_XXS is tested. The larger files don't fit on one card.
+- On one card, only UD-IQ2_XXS fits. Larger files require two cards (`G9_RSPLIT=0,1`).
 
 [`ruby plan`](../../docs/planning.md) and `g9-info MODEL.gguf --fit` show the context that fits before you load it.
