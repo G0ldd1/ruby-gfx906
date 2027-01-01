@@ -2021,8 +2021,8 @@ bool Inkling::mmq_dense(const DevMat & W, const void * xq, float * out) {
 }
 
 // verify_seq of 7 tokens: the 8-column kernel reads a matrix once, 4 + 3 columns twice. The same sums a column, the eighth row is
-// scratch (MI50 UD-Q4: 29.0 -> 27.2 ms a step; 5 or 6 tokens: no gain)
-int Inkling::seq_cols() const { return seq_ && nt_ == 7 ? 8 : nt_; }
+// scratch (MI50 UD-Q4: 29.0 -> 27.2 ms a step; 5 or 6 tokens: no gain). Only where the buffers hold an eighth row (G9_INK_SPEC=6: no)
+int Inkling::seq_cols() const { return seq_ && nt_ == 7 && T_ >= 8 && C_ >= 8 ? 8 : nt_; }
 
 void Inkling::mvq(const DevMat & W, const float * x, const void * xq, float * out) {
     if (!W.quant()) { mv_f32(W, 0, x, W.L.K, out, W.L.N, nt_, st_); return; }

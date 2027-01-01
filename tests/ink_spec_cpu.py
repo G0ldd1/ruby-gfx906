@@ -221,9 +221,15 @@ static Res reply(const std::vector<int32_t> & prompt, int dmax, bool fixed, doub
     for (auto & v : m.vis_) R.st.insert(R.st.end(), v.conv.v.begin(), v.conv.v.begin() + m.convn_);
     return R;
 }
+// the rows a matrix launch of verify_seq writes, for every depth of drafts and batch size: never more than the buffers hold
+struct Cols { bool seq_; int nt_, T_, C_; @COLS@ };
 #define NEED(c) do { if (!(c)) { fprintf(stderr, "FAIL case %d: %s\n", n, #c); return 1; } } while (0)
 int main() {
     std::mt19937 g(@SEED@); int n = 0; long fewer = 0, kept = 0, drafted = 0, ends[4] = {};
+    for (int ub = 2; ub <= 64; ++ub) for (int dmax = 1; dmax <= std::min(7, ub - 1); ++dmax) for (int t = 2; t <= dmax + 1; ++t) {
+        const int w = Cols{true, t, ub, dmax + 1}.seq_cols();
+        NEED(w >= t && w <= ub && w <= dmax + 1);
+    }
     // verify_keep(k) of every length, against the same tokens read one at a time
     for (int T = 2; T <= 8; ++T) for (int k = 1; k <= T; ++k, ++n) {
         Inkling a, b; int t[8]; for (int & x : t) x = (int) (g() % VOCAB);
@@ -258,7 +264,7 @@ int main() {
 }
 '''
 code = CPP
-for k, v in (("KERNELS", kernels), ("PACE", body(dfl, "struct InkPace {")), ("METHODS", methods), ("LOOP", loop), ("CASES", "1200"), ("SEED", sys.argv[1] if len(sys.argv) > 1 else "1")):
+for k, v in (("KERNELS", kernels), ("PACE", body(dfl, "struct InkPace {")), ("METHODS", methods), ("COLS", body(ink, "int Inkling::seq_cols(").replace("Inkling::", "")), ("LOOP", loop), ("CASES", "1200"), ("SEED", sys.argv[1] if len(sys.argv) > 1 else "1")):
     code = code.replace("@%s@" % k, v)
 with tempfile.TemporaryDirectory() as d:
     (Path(d) / "t.cpp").write_text(code)
