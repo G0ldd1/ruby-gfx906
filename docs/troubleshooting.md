@@ -325,7 +325,7 @@ extra block in the GGUF (`blk.64.nextn.*` for Qwen3.8-27B).
 - A file without the head runs with MTP off. If you have the head as a separate GGUF, load it with
   `--mtp-file F` (Docker: `ARGS="--mtp-file /models/F.gguf"`). It must hold the `blk.64.nextn` block, or Ruby stops
   with `qwen35: F has no blk.64.nextn block`.
-- Inkling 2 Mini, Nemotron Cascade-3 and Flint have no MTP. Muse Glimmer uses an optional DFlash-2 drafter instead of an MTP head.
+- Nemotron Cascade-3 and Flint have no MTP. For Inkling 2 Mini, Ruby runs a DFlash2 drafter (`--dflash`), not the model's own DSpark one. Muse Glimmer uses an optional DFlash-2 drafter instead of an MTP head.
 - If the MTP head makes the model just miss a 16 GB card, `--mtp 0` leaves it unloaded.
 
 ## Request errors

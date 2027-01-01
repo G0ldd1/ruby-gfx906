@@ -706,6 +706,20 @@ __global__ void k_conv_shift(const float * __restrict__ x, int T, float * __rest
     }
 }
 
+// verify_keep: k_conv_shift of every conv of every visit (blockIdx.y) in one launch. A visit's rows h: [8][C] of its K, V, attention
+// out and ffn out convs; its state st: [3][C] of each in that order; C = CK, CK, E, E
+__global__ void k_conv_keep(const float * __restrict__ hist, float * const * __restrict__ states, int64_t slot, int T, int CK, int E) {
+    const int i = blockIdx.x * 256 + threadIdx.x, W = 2 * (CK + E);
+    if (i >= W) return;
+    const int C = i < 2 * CK ? CK : E, o = i < CK ? 0 : i < 2 * CK ? CK : i < 2 * CK + E ? 2 * CK : 2 * CK + E, c = i - o;
+    const float * x = hist + (int64_t) blockIdx.y * 8 * W + 8 * o;
+    float * st = states[blockIdx.y] + slot + 3 * o;
+    for (int j = 0; j < 3; ++j) {
+        const int k = T + j;
+        st[j * C + c] = k < 3 ? st[k * C + c] : x[(k - 3) * C + c];
+    }
+}
+
 // 128 floats a block (2 waves): the sum of squares
 __device__ __forceinline__ float sum128(float v, float * sh) {
     v = wave_sum(v);
@@ -1845,6 +1859,8 @@ void Inkling::reset() {
     for (Visit & v : vis_) G9_CK(hipMemsetAsync(v.conv.as<float>() + (size_t) slot_ * convn_, 0, convn_ * 4, st_));
     pend_ = PendConv{};   // a deferred post conv / expert sum of the old sequence must not run in the new one
     pmoe_ = PendMoe{};
+    vt_ = 0;
+    dst_.clear();
     n_past_ = 0;
 }
 
@@ -1860,6 +1876,7 @@ std::vector<StateRegion> Inkling::state_regions() {
 void Inkling::use_slot(int s) {
     if (s < 0 || s >= S_) throw std::runtime_error("inkling: slot out of range");
     if (s == slot_) return;
+    settle();
     npast_[slot_] = n_past_;
     slot_ = s;
     n_past_ = npast_[s];
@@ -1911,10 +1928,11 @@ void Inkling::mvd(const float * W, int K, int N, const float * x, float * out) {
     // G9_INK_F32G (default 1): 32+ tokens through k_gemm_f32 (changes the sums: KLD-gated); 0: k_mv_f32_blk8
     static const bool gm = !getenv("G9_INK_F32G") || atoi(getenv("G9_INK_F32G")) != 0;
     if (bat_) {   // decode_batch: decode's kernels, a column each (blockIdx.y)
-        if (K == 2304 && nt_ >= 2 && nt_ <= 4) {
+        if (K == 2304 && nt_ >= 2 && nt_ <= 5) {   // 6 to 8: a block a row and column is faster (MI50, 8: 29.2 against 31.1 ms a step)
             if (nt_ == 2) k_router_cols<2><<<N, 256, 0, st_>>>(W, x, out, N);
             if (nt_ == 3) k_router_cols<3><<<N, 256, 0, st_>>>(W, x, out, N);
             if (nt_ == 4) k_router_cols<4><<<N, 256, 0, st_>>>(W, x, out, N);
+            if (nt_ == 5) k_router_cols<5><<<N, 256, 0, st_>>>(W, x, out, N);
             return;
         }
         if (K >= 1024) k_mv_f32_blk<<<dim3(N, nt_), 256, 0, st_>>>(W, x, out, K, N);
@@ -2002,10 +2020,14 @@ bool Inkling::mmq_dense(const DevMat & W, const void * xq, float * out) {
     return mv_mmq_items(W, dit_.as<int>() + (size_t) (nt_ - 1) * dit_sl_ * 2, (t8 + w - 1) / w, xq, W.L.K / QK8, out, W.L.N, st_);
 }
 
+// verify_seq of 7 tokens: the 8-column kernel reads a matrix once, 4 + 3 columns twice. The same sums a column, the eighth row is
+// scratch (MI50 UD-Q4: 29.0 -> 27.2 ms a step; 5 or 6 tokens: no gain)
+int Inkling::seq_cols() const { return seq_ && nt_ == 7 ? 8 : nt_; }
+
 void Inkling::mvq(const DevMat & W, const float * x, const void * xq, float * out) {
     if (!W.quant()) { mv_f32(W, 0, x, W.L.K, out, W.L.N, nt_, st_); return; }
     if (mmq_dense(W, xq, out)) return;
-    mv_q8(W, 0, xq, W.L.K / QK8, out, W.L.N, nt_, st_);
+    mv_q8(W, 0, xq, W.L.K / QK8, out, W.L.N, seq_cols(), st_);
 }
 
 void Inkling::rms_q8(int nr, const float * const * x, const float * const * w, float * y, void * yq) {
@@ -2022,7 +2044,7 @@ void Inkling::mvx(const DevMat & W, const float * x, float * out) {
     if (!W.quant()) { mv_f32(W, 0, x, K, out, W.L.N, nt_, st_); return; }
     quantize_q8_1(x, q8_.p, K, nt_, st_);
     if (mmq_dense(W, q8_.p, out)) return;
-    mv_q8(W, 0, q8_.p, K / QK8, out, W.L.N, nt_, st_);
+    mv_q8(W, 0, q8_.p, K / QK8, out, W.L.N, seq_cols(), st_);
 }
 
 void Inkling::moe_sum(const PendMoe & m) {
@@ -2055,9 +2077,8 @@ void Inkling::conv(const float * x, const float * w, float * st, int C, const fl
         return;
     }
     if (nt_ > 1 && !dyn) {   // prefill: the tokens in parallel, then the state shift
-        if (seq_) seq_note(x, st, C);
         k_conv_n<<<dim3(nb(C), nt_), 256, 0, st_>>>(x, w, st, C, scale, out, res);
-        k_conv_shift<<<nb(C), 256, 0, st_>>>(x, nt_, st, C);
+        if (!seq_) k_conv_shift<<<nb(C), 256, 0, st_>>>(x, nt_, st, C);   // verify_seq: x is the visit's row of chist_, verify_keep shifts
         return;
     }
     if (seq_) throw std::runtime_error("inkling: verify_seq has no dynamic conv outside K / V");   // verify_keep could not take it back
@@ -2264,6 +2285,10 @@ void Inkling::layer(int vi, const float * const * msgs) {
     Visit & vs = vis_[vi];
     const int b = vs.block, E = c.n_embd, H = c.n_head[b], HK = c.n_head_kv[b], D = c.head_dim, CK = HK * D, T = nt_;
     const size_t TE = (size_t) T * E;
+    // the inputs of the visit's four convs: verify_seq keeps them for verify_keep
+    float * const hv = seq_ ? chist_.as<float>() + (size_t) vi * convn_ / 3 * 8 : nullptr;
+    float * const kcv = hv ? hv : kc_.as<float>(), * const vcv = hv ? hv + 8 * CK : vc_.as<float>();
+    float * const aov = hv ? hv + 16 * CK : ao_.as<float>(), * const mov = hv ? hv + 16 * CK + 8 * E : moe_.as<float>();
     const std::string p = "blk." + std::to_string(b) + ".";
     std::vector<const float *> & blocks = blocks_;
     const float * inp = curp_;   // inpSA: pool rows, never rewritten this chunk (they may become a block state)
@@ -2304,7 +2329,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
     static const bool quad = !getenv("G9_INK_QUAD") || atoi(getenv("G9_INK_QUAD")) != 0;
     const DevMat * qW[4] = {&M(p + "attn_q.weight"), &M(p + "attn_gate.weight"), &M(p + "attn_k.weight"), &M(p + "attn_v.weight")};
     const void * qY[4] = {qq, qq, qk, qv};
-    float * qO[4] = {q, gate_.as<float>(), kc_.as<float>(), vc_.as<float>()};
+    float * qO[4] = {q, gate_.as<float>(), kcv, vcv};
     const float * dk = vs.swa ? nullptr : dk_.as<float>(), * dv = vs.swa ? nullptr : dv_.as<float>();
     static const bool fp32_multi = !getenv("G9_INK_MVMULTI") || atoi(getenv("G9_INK_MVMULTI")) != 0;   // 0: a launch each (A/B)
     // G9_INK_QUADF (default 1): the fp32 jobs in the quad launch
@@ -2336,9 +2361,9 @@ void Inkling::layer(int vi, const float * const * msgs) {
             mvq(M(p + "attn_q.weight"), xq, qq, q);
             mvq(M(p + "attn_gate.weight"), xq, qq, gate_.as<float>());
         }
-        if (!(fz && mv_q8_pair(M(p + "attn_k.weight"), qk, kc_.as<float>(), M(p + "attn_v.weight"), qv, vc_.as<float>(), st_))) {
-            mvq(M(p + "attn_k.weight"), xk, qk, kc_.as<float>());
-            mvq(M(p + "attn_v.weight"), xv, qv, vc_.as<float>());
+        if (!(fz && mv_q8_pair(M(p + "attn_k.weight"), qk, kcv, M(p + "attn_v.weight"), qv, vcv, st_))) {
+            mvq(M(p + "attn_k.weight"), xk, qk, kcv);
+            mvq(M(p + "attn_v.weight"), xv, qv, vcv);
         }
     }
     if (fdone) {
@@ -2372,37 +2397,34 @@ void Inkling::layer(int vi, const float * const * msgs) {
         __half * kcs = (__half *) ((char *) vs.k.p + slot_ * vs.kvb), * vcs = (__half *) ((char *) vs.v.p + slot_ * vs.kvb);
         if (!vs.swa && pos0 + T > vs.kv_rows) throw std::runtime_error("inkling: context full");
         auto * kkv = kvq_ ? k_kv_n<true> : k_kv_n<false>;
-        kkv<<<dim3(2 * HK, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
+        kkv<<<dim3(2 * HK, T), 128, 0, st_>>>(kcv, vcv, V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
                                               dk, dv, cscale, c.qk_clip, c.eps, kcs, vcs, pos0, ring, vs.kv_rows);
-        seq_note(kc_.as<float>(), sk, CK); seq_note(vc_.as<float>(), sv, CK);
-        k_conv_shift<<<nb(CK), 256, 0, st_>>>(kc_.as<float>(), T, sk, CK);
-        k_conv_shift<<<nb(CK), 256, 0, st_>>>(vc_.as<float>(), T, sv, CK);
     } else if (bat_ && bquad) {   // decode_batch: k_kvqr over the columns (k_kv's and k_qr's bodies, a column each)
         auto * kkv = kvq_ ? k_kvqr<true> : k_kvqr<false>;
-        kkv<<<dim3(2 * HK + 2 * H, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
+        kkv<<<dim3(2 * HK + 2 * H, T), 128, 0, st_>>>(kcv, vcv, V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
             dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, nullptr, q, V(p + "attn_q_clip.weight"), rr,
             V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext,
             tbl_.as<float>(), H, bs, (int64_t) convn_, kvs);
     } else if (bat_) {   // decode_batch: a block a (kv head, K or V) and column
         auto * kkv = kvq_ ? k_kv<true> : k_kv<false>;
-        kkv<<<dim3(2 * HK, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
+        kkv<<<dim3(2 * HK, T), 128, 0, st_>>>(kcv, vcv, V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
                                               dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, nullptr, bs,
                                               (int64_t) convn_, kvs);
     } else if (T > 1) {   // prefill: the tokens in parallel, then the state shifts
         auto * kkv = kvq_ ? k_kv_n<true> : k_kv_n<false>;
-        kkv<<<dim3(2 * HK, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
+        kkv<<<dim3(2 * HK, T), 128, 0, st_>>>(kcv, vcv, V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
                                               dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows);
-        k_conv_shift<<<nb(CK), 256, 0, st_>>>(kc_.as<float>(), T, sk, CK);
-        k_conv_shift<<<nb(CK), 256, 0, st_>>>(vc_.as<float>(), T, sv, CK);
+        k_conv_shift<<<nb(CK), 256, 0, st_>>>(kcv, T, sk, CK);
+        k_conv_shift<<<nb(CK), 256, 0, st_>>>(vcv, T, sv, CK);
     } else if (fz) {
         auto * kkv = kvq_ ? k_kvqr<true> : k_kvqr<false>;
-        kkv<<<2 * HK + 2 * H, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
+        kkv<<<2 * HK + 2 * H, 128, 0, st_>>>(kcv, vcv, V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
             dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, dpos_, q, V(p + "attn_q_clip.weight"), rr,
             V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext,
             tbl_.as<float>(), H, nullptr, 0, 0);
     } else {
         auto * kkv = kvq_ ? k_kv<true> : k_kv<false>;
-        kkv<<<2 * HK, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK, dk, dv,
+        kkv<<<2 * HK, 128, 0, st_>>>(kcv, vcv, V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK, dk, dv,
                                      cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, dpos_, nullptr, 0, 0);
     }
     // G9_INK_RTBL (default 1): prefill, the table by k_rtbl (k_qr's sums, 8 tokens a block); 0: k_qr's table
@@ -2458,13 +2480,13 @@ void Inkling::layer(int vi, const float * const * msgs) {
                                         tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), gate_.as<float>(), att_.as<float>(), dpos_,
                                         aq ? (Q8B *) q8_.p : nullptr, att_smin_, apart_.as<float>(), (unsigned *) acnt_.p, nullptr, 0, 0, 0);
     }
-    if (aq) mv_q8(Wo, 0, q8_.p, Wo.L.K / QK8, ao_.as<float>(), Wo.L.N, 1, st_);
-    else mvx(Wo, att_.as<float>(), ao_.as<float>());
+    if (aq) mv_q8(Wo, 0, q8_.p, Wo.L.K / QK8, aov, Wo.L.N, 1, st_);
+    else mvx(Wo, att_.as<float>(), aov);
     // post conv + residual: a block's first layer restarts the stream (its input joins the blocks)
     const bool restart = b % c.attn_res_block == 0;
     if (restart) blocks.push_back(inp);
     float * rk = pool_new();
-    conv(ao_.as<float>(), V(p + "attn_post_conv.weight"), sa, E, nullptr, 1, rk, restart ? nullptr : inp);
+    conv(aov, V(p + "attn_post_conv.weight"), sa, E, nullptr, 1, rk, restart ? nullptr : inp);
     // MoE
     std::vector<const float *> st = blocks; st.push_back(rk);
     float * mi = xm_.as<float>();
@@ -2479,13 +2501,14 @@ void Inkling::layer(int vi, const float * const * msgs) {
     float * xf = inp_.as<float>();
     const float * mis[1] = {mi}, * fw[1] = {V(p + "ffn_norm.weight")};
     rms_q8(1, mis, fw, xf, q8n_.p);
-    moe(b, xf, q8n_.p, moe_.as<float>());
+    moe(b, xf, q8n_.p, mov);
     float * out = pool_new();
-    conv(moe_.as<float>(), V(p + "ffn_post_conv.weight"), sf, E, nullptr, 1, out, rk);
+    conv(mov, V(p + "ffn_post_conv.weight"), sf, E, nullptr, 1, out, rk);
     curp_ = out;
 }
 
 const float * Inkling::forward(const int * toks, int nt, bool all) {
+    settle();
     if (all && nt > 1 && !o_.all_logits) throw std::runtime_error("inkling: forward(all) of several tokens needs InkOptions.all_logits");
     const InklingConfig & c = c_;
     const int E = c.n_embd;
@@ -2498,6 +2521,7 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
         // a kernel; an 8-byte host-to-device copy is not ordered before the replay's first kernel on ROCm)
         step_.set(st_, 0, toks[0], n_past_);
         launch_decode();
+        if (dfl_) dfl_->feed(dst_, taps_.as<float>(), 1, n_past_);
         n_past_ += 1;
         nt_ = 1;
         return logit_.as<float>();
@@ -2527,6 +2551,7 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
         else G9_CK(hipMemcpyAsync(inp_.p, hrow_.data(), bytes, hipMemcpyHostToDevice, st_));
         run(inp_.as<float>(), nt, all);
     }
+    if (dfl_) dfl_->feed(dst_, taps_.as<float>(), nt, n_past_);
     n_past_ += nt;
     nt_ = all ? nt : 1;
     return logit_.as<float>();
@@ -2558,6 +2583,7 @@ void Inkling::launch_decode() {
 }
 
 const float * Inkling::decode_batch(const int * slots, const int * toks, int B) {
+    settle();
     if (B < 1 || B > 8 || B > S_ || B > T_) throw std::runtime_error("inkling: decode_batch of 1 .. min(8, n_slots) columns");
     if (B == 1) {   // the single-sequence decode of that slot
         const int old = slot_;
@@ -2603,17 +2629,20 @@ const float * Inkling::decode_batch(const int * slots, const int * toks, int B) 
 }
 
 const float * Inkling::verify_seq(const int * toks, int T) {
+    settle();
     if (T < 2 || T > 8 || T > C_ || T > T_ || o_.n_verify < T) throw std::runtime_error("inkling: verify_seq of 2 .. n_verify tokens");
     if (n_past_ + T > o_.n_ctx) throw std::runtime_error("inkling: context full");
     if (!chain_) throw std::runtime_error("inkling: verify_seq needs the device embedding");
     const InklingConfig & c = c_;
     const int E = c.n_embd;
     flush();
-    const size_t cb = convn_ * 4;
-    if (!cbak_.p) { cbak_.alloc(vis_.size() * cb); chist_.alloc(vis_.size() * cb / 3 * 8); }
-    sconv_.clear(); chist_n_ = 0;
-    for (size_t v = 0; v < vis_.size(); ++v)
-        G9_CK(hipMemcpyAsync((char *) cbak_.p + v * cb, (char *) vis_[v].conv.p + slot_ * cb, cb, hipMemcpyDeviceToDevice, st_));
+    if (!chist_.p) {
+        chist_.alloc(vis_.size() * convn_ / 3 * 8 * 4);
+        cst_.alloc(vis_.size() * sizeof(float *));
+        std::vector<float *> p;
+        for (const Visit & v : vis_) p.push_back(v.conv.as<float>());
+        G9_CK(hipMemcpy(cst_.p, p.data(), cst_.n, hipMemcpyHostToDevice));
+    }
     int pos[8], kv[8];
     for (int t = 0; t < T; ++t) { pos[t] = n_past_ + t; kv[t] = slot_; }
     step_.set_n(st_, T, toks, pos, kv);
@@ -2626,32 +2655,25 @@ const float * Inkling::verify_seq(const int * toks, int T) {
     } catch (...) { bat_ = false; seq_ = false; throw; }
     bat_ = false; seq_ = false;
     n_past_ += T; npast_[slot_] = n_past_;
-    vt_ = T;
+    vt_ = T; vslot_ = slot_;
     nt_ = T; all_ = true;
     return logit_.as<float>();
 }
 
-void Inkling::seq_note(const float * x, float * st, int C) {
-    const size_t n = (size_t) nt_ * C;
-    if (chist_n_ + n > chist_.n / 4) throw std::runtime_error("inkling: verify_seq history full");
-    G9_CK(hipMemcpyAsync(chist_.as<float>() + chist_n_, x, n * 4, hipMemcpyDeviceToDevice, st_));
-    sconv_.push_back({chist_n_, st, C});
-    chist_n_ += n;
-}
-
 void Inkling::verify_keep(int n) {
     if (!vt_ || n < 1 || n > vt_) throw std::runtime_error("inkling: verify_keep of 1 .. T tokens after a verify_seq");
+    const int E = c_.n_embd, CK = (int) (convn_ / 6) - E;
+    k_conv_keep<<<dim3(nb(2 * (CK + E)), (unsigned) vis_.size()), 256, 0, st_>>>(chist_.as<float>(), cst_.as<float *>(), (int64_t) (vslot_ * convn_), n, CK, E);
+    if (dfl_) dfl_->feed(dst_, taps_.as<float>(), n, npast_[vslot_] - vt_);
     if (n < vt_) {
-        const size_t cb = convn_ * 4;
-        for (size_t v = 0; v < vis_.size(); ++v)
-            G9_CK(hipMemcpyAsync((char *) vis_[v].conv.p + slot_ * cb, (char *) cbak_.p + v * cb, cb, hipMemcpyDeviceToDevice, st_));
-        for (const SeqConv & c : sconv_) k_conv_shift<<<nb(c.C), 256, 0, st_>>>(chist_.as<float>() + c.off, n, c.st, c.C);
-        n_past_ -= vt_ - n; npast_[slot_] = n_past_;
+        npast_[vslot_] -= vt_ - n;
+        if (vslot_ == slot_) n_past_ = npast_[slot_];
     }
     vt_ = 0;
 }
 
-void Inkling::topk_rows(int B, int K, int32_t * ids, float * vals) {
+void Inkling::topk_rows(int B, int K, int32_t * ids, float * vals) { topk_of(logit_.as<float>(), B, K, ids, vals); }
+void Inkling::topk_of(const float * lg, int B, int K, int32_t * ids, float * vals) {
     if (K < 1 || K > 64 || B < 1 || B > C_) throw std::runtime_error("inkling: topk_rows sizes");
     const int n = c_.n_vocab_unpadded, nb = (n + 4095) / 4096, m = nb * K;
     if (!tkh_) {
@@ -2662,7 +2684,7 @@ void Inkling::topk_rows(int B, int K, int32_t * ids, float * vals) {
     // fit in each half of the existing 8 x 128 host buffer.
     float * cv = tkv_.as<float>(), * fv = cv + B * m;
     int * ci = tki_.as<int>(), * fi = ci + B * m;
-    k_topk<4><<<dim3(nb, B), 1024, 0, st_>>>(logit_.as<float>(), nullptr, n, K, cv, ci, c_.n_vocab, m);
+    k_topk<4><<<dim3(nb, B), 1024, 0, st_>>>(lg, nullptr, n, K, cv, ci, c_.n_vocab, m);
     if (nb <= 64 && K >= 16) k_merge64<<<B, 256, 0, st_>>>(cv, ci, nb, K, fv, fi);
     else if (m <= 4096) k_topk<4><<<dim3(1, B), 1024, 0, st_>>>(cv, ci, m, K, fv, fi, m, K);
     else k_topk<16><<<dim3(1, B), 1024, 0, st_>>>(cv, ci, m, K, fv, fi, m, K);
@@ -2672,10 +2694,49 @@ void Inkling::topk_rows(int B, int K, int32_t * ids, float * vals) {
     memcpy(vals, tkh_, B * K * 4); memcpy(ids, tkh_ + 512, B * K * 4);
 }
 
+void Inkling::drafter(const std::string & path) {
+    if (S_ != 1 || !chain_) throw std::runtime_error("inkling: the DFlash2 drafter needs one slot and the Q8_0 embedding on the device");
+    const int E = c_.n_embd;
+    dfl_ = std::make_unique<InkDFlash2>(path, c_.n_vocab_unpadded, st_);
+    if (E != InkDFlash2::E || dfl_->tap_index((int) vis_.size()) != 3) throw std::runtime_error("inkling: a DFlash2 drafter for another model");
+    taps_.alloc((size_t) T_ * InkDFlash2::TW * 4);
+    dlog_.alloc((size_t) InkDFlash2::T * c_.n_vocab * 4);
+    demb_.alloc((size_t) 4 * (E + 1) * 4);
+    const int st[2] = {dfl_->mask_token(), 0};
+    DevBuf id(8);
+    G9_CK(hipMemcpy(id.p, st, 8, hipMemcpyHostToDevice));
+    float * e = demb_.as<float>();
+    k_embed_q8<<<1, 256, 0, st_>>>((const uint8_t *) emb_dev_.p, (int64_t) ggml_row_size(emb_->type, E), id.as<int>(), e + E + 1, E);
+    k_rms<<<1, 256, 0, st_>>>(e + E + 1, V("token_embd_norm.weight"), e + 3 * (E + 1), E, c_.eps);
+    G9_CK(hipStreamSynchronize(st_));
+}
+
+int Inkling::draft(int32_t last, int n, int32_t * out, float * conf) {
+    settle();
+    if (!dfl_ || n < 1 || dst_.hi != n_past_ || !dst_.ring.p) return 0;
+    n = std::min(n, InkDFlash2::P);
+    const int E = c_.n_embd;
+    float * e = demb_.as<float>();
+    step_.set(st_, 0, last, n_past_);
+    k_embed_q8<<<1, 256, 0, st_>>>((const uint8_t *) emb_dev_.p, (int64_t) ggml_row_size(emb_->type, E), step_.tok(), e, E);
+    k_rms<<<1, 256, 0, st_>>>(e, V("token_embd_norm.weight"), e + 2 * (E + 1), E, c_.eps);
+    dfl_->body(dst_, n_past_, e + 2 * (E + 1), e + 3 * (E + 1), n + 1);
+    const DevMat & H = M("output.weight");
+    const int r0 = n + 1 == 8 ? 0 : 1;   // 7 drafts: all 8 rows, one read of the head
+    mv_q8(H, 0, (const char *) dfl_->hq8() + (size_t) r0 * (E / QK8) * Q8_BYTES, E / QK8, dlog_.as<float>() + (size_t) r0 * c_.n_vocab, H.L.N, n + 1 - r0, st_);
+    constexpr int TOP = InkDFlash2::TOP;
+    int32_t ids[InkDFlash2::P * TOP]; float vals[InkDFlash2::P * TOP];
+    topk_of(dlog_.as<float>() + c_.n_vocab, n, TOP, ids, vals);
+    dfl_->walk(last, n, ids, vals, out, conf);
+    return n;
+}
+
 void Inkling::decode_next() {
+    settle();
     if (!chain_) throw std::runtime_error("inkling: decode_next needs the greedy chain");
     if (n_past_ + 1 > o_.n_ctx) throw std::runtime_error("inkling: context full");
     launch_decode();
+    if (dfl_) dfl_->feed(dst_, taps_.as<float>(), 1, n_past_);
     n_past_ += 1;
     nt_ = 1;
     all_ = false;
@@ -2730,7 +2791,7 @@ void Inkling::run(const float * in, int nt, bool all) {
     blocks.clear();
     const size_t TE = (size_t) nt * E;
     int vi = 0;
-    for (int b = 0; b < c.loop_start; ++b) layer(vi++, nullptr);
+    for (int b = 0; b < c.loop_start; ++b) visit(vi++, nullptr);
     if (c.loop_count > 1 || c.loop_start < c.loop_end) {
         const float * pre_h = curp_;   // pool rows are written once a chunk: pointers, no copies
         const std::vector<const float *> pre_blocks = blocks;
@@ -2743,19 +2804,20 @@ void Inkling::run(const float * in, int nt, bool all) {
                 blocks = pre_blocks;
             }
             for (int b = c.loop_start; b < c.loop_end; ++b) {
-                if (pass == 0) { layer(vi++, nullptr); continue; }
+                if (pass == 0) { visit(vi++, nullptr); continue; }
                 std::vector<const float *> st = bank; st.push_back(last);
                 float * m = msg_.as<float>();   // 4 messages: q, k, v, ffn
                 attn_res(st, V("blk." + std::to_string(b) + ".loop_msg_query.weight"), 4, m);
                 const float * msgs[4] = {m, m + TE, m + 2 * TE, m + 3 * TE};
-                layer(vi++, msgs);
+                visit(vi++, msgs);
             }
         }
     }
-    for (int b = c.loop_end; b < c.n_block; ++b) layer(vi++, nullptr);
+    for (int b = c.loop_end; b < c.n_block; ++b) visit(vi++, nullptr);
     // output: the depth mix for every token, the head for every token (all) or the last
     std::vector<const float *> st = blocks; st.push_back(curp_);
     attn_res(st, V("output_res_query.weight"), 1, xm_.as<float>());
+    if (dfl_) dfl_->tap(xm_.as<float>(), nt, 3, taps_.as<float>(), V("output_norm.weight"));
     const bool allr = all || bat_;   // decode_batch: a logits row a column
     const float * xs[1] = {allr ? xm_.as<float>() : xm_.as<float>() + (size_t) (nt - 1) * E}, * ow[1] = {V("output_norm.weight")};
     if (!allr) nt_ = 1;
@@ -2769,6 +2831,7 @@ void Inkling::run(const float * in, int nt, bool all) {
     } else
         k_softcap<<<nb((int64_t) nt_ * c.n_vocab), 256, 0, st_>>>(logit_.as<float>(), (int64_t) nt_ * c.n_vocab, c.softcap);
     flush();
+    if (dfl_) for (int k = 0; k < 3; ++k) dfl_->tap(tapp_[k], nt, k, taps_.as<float>());   // pool rows: as they were at their visit
 }
 
 void Inkling::logits_to_host(float * out) const {

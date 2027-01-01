@@ -353,7 +353,8 @@ static const double px_a_ema = getenv("G9_PNXT_A_EMA") ? atof(getenv("G9_PNXT_A_
 struct PxAStat { long cycles = 0, nod = 0, err = 0, gated = 0, launch = 0, hit = 0, miss = 0, cold = 0, cold_hit = 0; };
 static PxAStat px_a_;
 // --dflash FILE (or G9_DFLASH), default off: a DFlash2 drafter GGUF for Qwen4-35B-A3B on one card (or --cards): up to 7 drafts
-// a pass beside the MTP head's; the verify is the same, so the text is too. Needs --mtp on.
+// a pass beside the MTP head's; the verify is the same, so the text is too. Needs --mtp on. Inkling 2 Mini (one slot) takes its own
+// drafter there (ink_dflash2.h), beside the drafts copied from the context.
 static std::string dflash_path;
 static std::vector<AdapterSpec> adapter_specs;
 // --edit-checkpoint (or G9_EDIT_CHECKPOINT=1), default off: a prompt's prefill also keeps a checkpoint 128 .. 255 tokens before
@@ -2604,7 +2605,7 @@ private:
 
 class InkEngine : public GenEngine {
 public:
-    InkEngine(const std::string & path, int n_ctx, bool kv_q8, int dev = 0) : n_ctx_(n_ctx), dev_(dev) {
+    InkEngine(const std::string & path, int n_ctx, bool kv_q8, int dev = 0, const std::string & dflash = "") : n_ctx_(n_ctx), dev_(dev) {
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev));   // the llama backend init leaves another card current; requests run on HTTP threads (card 0 unless set)
         f_.open(path);
@@ -2615,11 +2616,13 @@ public:
         is_.dmax = std::max(0, std::min({7, FlintSpec::envi("G9_INK_SPEC", INK_SPEC_DEFAULT), o.n_ubatch - 1}));
         is_.mn = std::max(2, FlintSpec::envi("G9_INK_SPEC_MIN", 4));
         is_.fixed = FlintSpec::envi("G9_INK_SPEC_FIXED", 0) != 0;
-        static const double ms0[8] = {10.6, 15.0, 17.5, 20.0, 22.5, 25.0, 27.5, 30.0};   // MI50 UD-Q4, first measures
+        static const double ms0[8] = {10.6, 13.8, 16.3, 18.5, 21.5, 24.3, 27.2, 29.2};   // MI50 UD-Q4, first measures
         std::copy(ms0, ms0 + 8, is_.ms);
         if (is_.dmax > 0) o.n_verify = is_.dmax + 1;
         m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
         if (is_.dmax > 0 && !m_->chain_ok()) is_.dmax = 0;   // verify_seq needs the device embedding
+        if (!dflash.empty() && is_.dmax == 0) fprintf(stderr, "g9-server: Inkling: no checks of drafts (G9_INK_SPEC=0): --dflash is not loaded\n");
+        else if (!dflash.empty()) m_->drafter(dflash);
         if (is_.dmax > 0) fprintf(stderr, "g9-server: Inkling: drafts copied from the context, up to %d a step (G9_INK_SPEC=0: off)\n", is_.dmax);
         ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), 4, ckpt_host_bytes());
         warmup();
@@ -2643,6 +2646,7 @@ public:
         m.decode(w[0]);
         m.logits_to_host(lg.data());
         if (is_.dmax > 0) { m.verify_seq(&w[1], is_.dmax + 1); m.verify_keep(1); }   // a verify's kernels
+        if (m.has_drafter()) { int32_t d[7]; float q[7]; m.draft(w[2], is_.dmax, d, q); }
         G9_CK(hipStreamSynchronize(m.stream()));
         m.reset();
         fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
@@ -2787,15 +2791,25 @@ public:
                     return true;
                 };
                 std::vector<int32_t> ri(8 * 64); std::vector<float> rv(8 * 64);
-                long drafts = 0, kept = 0;
+                long drafts = 0, kept = 0, dfl_drafts = 0, dfl_kept = 0;
+                ip_.begin();
                 int32_t y = max_new > 0 ? smp.sample_topk(tki, tkv, tkK) : 0;
                 is_.begin();
                 for (bool more = max_new > 0; more;) {
                     if (!emit(y)) break;
                     int32_t dr[8], rows[8];
                     cur_.push_back(y);   // the text so far for the lookup (the pending token's cache row comes below)
-                    const int nd = is_.choose(dr, std::min({is_.find(cur_.data(), (int) cur_.size(), dr), max_new - out.n_gen, is_.dmax}));
+                    int nd = is_.choose(dr, std::min({is_.find(cur_.data(), (int) cur_.size(), dr), max_new - out.n_gen, is_.dmax}));
                     cur_.pop_back();
+                    // nothing to copy: the DFlash2 drafter (--dflash)
+                    const int room = std::min(max_new - out.n_gen, is_.dmax);
+                    bool dfl = false;
+                    const auto td = clk::now();
+                    if (nd <= 0 && room > 0 && m.has_drafter() && m.n_past() + 9 < n_ctx_ && ip_.on()) {
+                        float q[8];
+                        const int n = m.draft(y, room, dr, q);
+                        if (n > 0) { dfl = true; nd = ip_.choose(q, n, is_.ms); ip_.drafted(std::chrono::duration<double, std::milli>(clk::now() - td).count()); }
+                    }
                     const auto ta = clk::now();
                     if (nd <= 0) {
                         m.decode(y);
@@ -2803,6 +2817,7 @@ public:
                         fetch();
                         y = smp.sample_topk(tki, tkv, tkK);
                         is_.time(0, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+                        if (dfl) ip_.step(1, std::chrono::duration<double, std::milli>(clk::now() - td).count(), is_.ms[0]);
                         continue;
                     }
                     rows[0] = y;
@@ -2822,10 +2837,11 @@ public:
                     }
                     m.verify_keep(j + 1);   // the cache keeps the pending token and the drafts taken
                     cur_.insert(cur_.end(), rows, rows + j + 1);
-                    drafts += nd; kept += j;
-                    is_.seen(nd, j);
+                    if (dfl) { dfl_drafts += nd; dfl_kept += j; ip_.step(j + 1, std::chrono::duration<double, std::milli>(clk::now() - td).count(), is_.ms[0]); }
+                    else { drafts += nd; kept += j; is_.seen(nd, j); }
                     if (more) is_.time(nd, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
                 }
+                if (dfl_drafts > 0) fprintf(stderr, "g9-server: Inkling DFlash2 drafts checked %ld, kept %ld (%.0f %%)\n", dfl_drafts, dfl_kept, 100.0 * dfl_kept / dfl_drafts);
                 if (drafts > 0) fprintf(stderr, "g9-server: Inkling drafts %ld, kept %ld (%.0f %%)\n", drafts, kept, 100.0 * kept / drafts);
             }
             const bool chain = !spec && chain_env && m.chain_ok() && smp.topk_needed() == 1 && !r.grammar && r.logprobs < 0 && r.ink_call < 0;
@@ -2895,6 +2911,7 @@ private:
     ModelConfig mc_;
     std::unique_ptr<Inkling> m_;
     FlintSpec is_;
+    InkPace ip_;                 // the DFlash2 drafter's
     static constexpr int INK_SPEC_DEFAULT = 7;
     std::unique_ptr<CheckpointStore> ck_;
     std::vector<int32_t> cur_;   // the tokens the state holds
@@ -4020,8 +4037,15 @@ static int run(int argc, char ** argv) {
             if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
             mtp_d = 0;
             if (kv_type == 2) { fprintf(stderr, "g9-server: Inkling: f16 or q8_0 KV only (--kv tq4 -> q8_0)\n"); kv_type = 1; }
-            n_ctx = fit_ctx(fit_ink(ff, mc.ink, getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch,
-                                    n_slots > 1 ? std::max(1, 4 / n_slots) : 4, kv_type != 0),
+            const int ink_ub = getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch;
+            if (!dflash_path.empty() && n_slots > 1) { fprintf(stderr, "g9-server: Inkling: --dflash with one slot only, not used\n"); dflash_path.clear(); }
+            FitPlan ip = fit_ink(ff, mc.ink, ink_ub, n_slots > 1 ? std::max(1, 4 / n_slots) : 4, kv_type != 0);
+            if (!dflash_path.empty()) {
+                struct stat sd;
+                if (stat(dflash_path.c_str(), &sd) != 0) throw std::runtime_error("cannot read the DFlash2 drafter " + dflash_path);
+                ip.weights += InkDFlash2::vram_bytes((size_t) sd.st_size, ink_ub);
+            }
+            n_ctx = fit_ctx(ip,
                             n_ctx, ctx_given, n_slots, argv[1]);
         }
         if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && !bmax_given) bmax = n_slots;   // Qwen4 batches all its slots (up to 8)
@@ -4084,7 +4108,7 @@ static int run(int argc, char ** argv) {
         else
         if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max, n_slots, glimmer_kv_of(kv_type));
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_type != 0, n_slots, ink_dev);
-        else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_type != 0, ink_dev);
+        else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_type != 0, ink_dev, dflash_path);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
         else if (cascade || arch == Arch::NEMOCHONK || arch == Arch::GEMMA4) engp = std::make_unique<SoloEngine>(argv[1], n_ctx, ink_dev, mtp_file, mtp_d, mtp_gap);
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_type, n_slots, bmax, cards.empty() ? 0 : cards[0]);
