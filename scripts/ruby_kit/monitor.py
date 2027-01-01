@@ -33,6 +33,7 @@ def probe(port):
         m = parse_metrics(get("/metrics"))
         for field, key in {
                 "read": "llamacpp:prompt_tokens_total", "generated": "llamacpp:tokens_predicted_total",
+                "read_seconds": "llamacpp:prompt_seconds_total", "generated_seconds": "llamacpp:tokens_predicted_seconds_total",
                 "reused": "ruby_prompt_tokens_reused_total", "running": "llamacpp:requests_processing",
                 "waiting": "llamacpp:requests_deferred", "finished": "ruby_requests_total",
                 "errors": "ruby_request_errors_total"}.items():
@@ -143,10 +144,12 @@ class Monitor:
                     old, history = self.prev.get(key, ({}, collections.deque(maxlen=90)))
                     dt = now - self.last
                     if 0 < dt <= max(10, self.interval * 3):
-                        for field, source in (("decode_tps", "generated"), ("prefill_tps", "read")):
-                            a, b = old.get(source), row.get(source)
-                            if None not in (a, b) and b >= a:
-                                row[field] = round((b - a) / dt, 1)
+                        for field, source, duration in (("decode_tps", "generated", "generated_seconds"),
+                                                        ("prefill_tps", "read", "read_seconds")):
+                            before, after = old.get(source), row.get(source)
+                            start, end = old.get(duration), row.get(duration)
+                            if None not in (before, after, start, end) and after >= before and end > start:
+                                row[field] = round((after - before) / (end - start), 1)
                     else:
                         history.clear()
                     history.append([round(time.time(), 2), row["decode_tps"], row["prefill_tps"]])

@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import ruby_router as rr
 import ruby_ops
 from ruby_kit import console, monitor, top
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 @contextlib.contextmanager
@@ -27,7 +27,8 @@ def fixture():
             "qwen3.8-27b": {"file": "27.gguf", "model": "qwen38", "quant": "Q4_K_M", "slots": 2, "ctx": 32768},
             "glimmer-30b": {"file": "glimmer.gguf", "model": "glimmer", "quant": "Q4_K_M", "slots": 1, "ctx": 32768},
             "inkling-2": {"file": "ink.gguf", "model": "inkling", "quant": "IQ3_S", "slots": 1, "ctx": 8192}}}
-        r = rr.Router(registry, td, [{"label": "AMD Instinct MI50", "vram": 32 << 30, "index": n} for n in range(2)], "unused", td)
+        with patch.dict(os.environ, RUBY_BACKEND_PORT="49200"):
+            r = rr.Router(registry, td, [{"label": "AMD Instinct MI50", "vram": 32 << 30, "index": n} for n in range(2)], "unused", td)
         r.registry_path = str(Path(td) / "ruby-models.json")
         Path(r.registry_path).write_text(json.dumps(registry), encoding="utf-8")
         for n, b in enumerate(list(r.backends.values())[:2]):
@@ -41,7 +42,9 @@ def fixture():
             i = port - r.backends["qwen4-35b"].port
             calls.append(i)
             n = len(calls) // 2
-            return dict(read=28020+n*75, generated=8503+n*(127-i*40), reused=18300, running=2-i,
+            return dict(read=28020+n*75, generated=8503+n*(127-i*40),
+                        read_seconds=12+n*0.5, generated_seconds=20+n*2,
+                        reused=18300, running=2-i,
                         waiting=i, mtp=4-i, errors=0, finished=134 + n, sensors=[
                             dict(vram_used=int((22.4-i*4.7)*(1<<30)), vram_total=32<<30, busy_percent=87-i*24, edge_c=61-i*6)])
         class TestHandler(rr.Handler):
@@ -277,6 +280,21 @@ class TestConsole(unittest.TestCase):
         self.assertEqual(len(c["models"][0]["history"]), 1)
         self.assertIsNotNone(c["models"][1]["decode_tps"])
         self.assertNotIn(2, self.calls)
+
+    def test_completed_rate_uses_backend_execution_time(self):
+        clock = [100]
+        count = [0]
+        samples = ((0, 0), (4096, 32.41), (4096, 32.41))
+        def read(port):
+            value = samples[min(count[0] // 2, 2)]
+            count[0] += 1
+            return dict(generated=value[0], generated_seconds=value[1], read=0, read_seconds=0)
+        mon = monitor.Monitor(self.srv.router, read, lambda: clock[0])
+        self.assertIsNone(mon.snapshot()["models"][0]["decode_tps"])
+        clock[0] += 2
+        self.assertEqual(mon.snapshot()["models"][0]["decode_tps"], 126.4)
+        clock[0] += 2
+        self.assertIsNone(mon.snapshot()["models"][0]["decode_tps"])
 
 
 if __name__ == "__main__":
