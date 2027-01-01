@@ -87,11 +87,12 @@ public:
     // slots[b]. Per column the arithmetic is decode()'s (the multi-column matvecs are bit-identical per column).
     static constexpr int BMAX = 8;
     const float * decode_batch(const int * slots, const int32_t * toks, int B);
-    // two groups of slots in flight (layer split: the far card runs one group's next step while the home card finishes
-    // the other's). begin queues group g's step (g 0 / 1; B 1..BMAX slots, decode() for B = 1, else decode_batch()) and
+    // groups of slots in flight (layer split: the far card runs one group's next step while the home card finishes
+    // the other's; as many groups as cards, split_cards()). begin queues group g's step (g 0 .. GMAX - 1; B 1..BMAX slots, decode() for B = 1, else decode_batch()) and
     // its top K (1..64, B K <= 512) into g's own logits and host buffers; end waits for it: ids / vals [B][K], returns
     // its logits rows (valid until g's next begin). The same arithmetic as decode_batch() a column. Nothing else may run
-    // on the model between a begin and its end except the other group's begin / end.
+    // on the model between a begin and its end except the other groups' begin / end.
+    static constexpr int GMAX = 4;
     void decode_batch_begin(int g, const int * slots, const int32_t * toks, int B, int K);
     const float * decode_batch_end(int g, int32_t * ids, float * vals);
     // one decode step; token >= 0 looks up the embedding, else embd (n_embd floats, host) is the input row.
@@ -102,8 +103,10 @@ public:
     // the K (1..64) largest logits, ids and values, largest first (equal values: lower id first), synchronous
     void topk_to_host(int K, int32_t * ids, float * vals);
     hipStream_t stream() const { return st_; }
-    // two-card layer split (G9_SPLIT=far,home:K): layers [0, K) on card far, the rest and the head on card home; 0: one card
+    // layer split (G9_SPLIT=far,home:K): layers [0, K) on card far, the rest and the head on card home; 0: one card.
+    // Three and four cards (G9_SPLIT=a,b,c[,d]:K1,K2[,K3]): the first cut
     int split() const { return split_; }
+    int split_cards() const { return split_ ? nst_ : 0; }   // the cards of the layer split (0: none)
     // two-card tensor split (G9_TSPLIT=a,b; tsplit.inc): this object is card a's half and drives card b's. 0 / 1 rank
     bool tsplit() const { return ts_ != nullptr; }
     bool rsplit() const { return rs_; }
@@ -324,8 +327,8 @@ private:
     struct LoraMat { DevBuf A, B; int K = 0, N = 0, r = 0; float s = 1; };
     std::map<std::string, std::vector<std::shared_ptr<const LoraMat>>> lora_;
     size_t lora_passes_ = 0;
-    DevBuf lora_ax_[2];                    // A x of one step; [1]: the far card's
-    void lora_load(const std::function<TensorSlice(const TensorInfo &)> & cut, const std::function<bool(const TensorInfo &)> & far);
+    DevBuf lora_ax_[4];                    // A x of one step, a card (layer split: side_)
+    void lora_load(const std::function<TensorSlice(const TensorInfo &)> & cut, const std::function<int(const TensorInfo &)> & dev);   // dev: the card a tensor's layer is on (-1: this one)
     bool lora_mul(std::initializer_list<std::pair<std::string, float *>> mo, int64_t K, LowRankMul & m, size_t pass = 0) const;   // false: none in this pass
     void lora_add(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt);
     void mv0(const std::string & name, const float * x, int64_t K, float * out, int nt);   // mv without it
@@ -361,27 +364,28 @@ private:
     DevBuf xn_, q8_, t_, qkv_, z_, beta_, alpha_, co_, g_, b_, go_, gn_, qg_, kk_, vv_, q_, gate_, ao_, fg_, fu_, fh_, logits_, scores_;
     std::vector<float> hrow_;
     // decode_batch_begin / _end: per group its logits rows, pinned top-K (512 values, 512 ids) and input rows, its event
-    DevBuf glog_[2], gh_[2];               // gh_: its MTP h rows
-    float * gtk_[2] = {nullptr, nullptr}, * gin_[2] = {nullptr, nullptr};
-    hipEvent_t gev_[2] = {nullptr, nullptr};
-    int gB_[2] = {0, 0}, gK_[2] = {0, 0}, gq_ = -1;   // gq_: the group being queued (its input rows go through gin_)
+    DevBuf glog_[GMAX], gh_[GMAX];         // gh_: its MTP h rows
+    float * gtk_[GMAX] = {}, * gin_[GMAX] = {};
+    hipEvent_t gev_[GMAX] = {};
+    int gB_[GMAX] = {}, gK_[GMAX] = {}, gq_ = -1;   // gq_: the group being queued (its input rows go through gin_)
     const float * up_rows(const float * rows, int n);   // rows for an upload: gin_[gq_] (pinned) while a group is queued
     void topk_enqueue(const float * src, int64_t stride, int nrows, int K, float * host, int nv = 0);
-    // the MTP head's input rows (host) into mtpe_: more than NMAX (a prefill chunk's pairs) through two pinned buffers,
-    // each reused once its last upload is done. A pageable copy of MBs holds the host until the stream gets there, and on
+    // the MTP head's input rows (host) into mtpe_: more than NMAX (a prefill chunk's pairs) through a ring of pinned buffers
+    // (two; a layer split over three or four cards: one a card, as many chunks are in flight), each reused once its last upload is done. A pageable copy of MBs holds the host until the stream gets there, and on
     // a layer split the far card would wait for its next chunk meanwhile.
     void mtp_upload(const float * rows, int n);
-    float * mpin_[2] = {nullptr, nullptr};
-    hipEvent_t mpev_[2] = {nullptr, nullptr};
-    int mpi_ = 0;
+    float * mpin_[4] = {};
+    hipEvent_t mpev_[4] = {};
+    int mpi_ = 0, mpd_ = 2;                // mpd_: the ring's depth
     // G9_PF_PIPE=1 (off by default): the prefill chunk's embed rows go through the same kind of pinned ring, so the one
     // host-blocking copy left between two chunks (hrow_ is pageable) is enqueued and left to the stream instead: the far
     // card's next chunk then queues while the home card still runs the last one (the hop's event pair already orders
     // everything else; see pf_embed_slot).
     float * pf_embed_slot();               // the ring slot for this chunk's embed rows (hrow_ if the ring is off)
-    float * epin_[2] = {nullptr, nullptr};
-    hipEvent_t epev_[2] = {nullptr, nullptr};
-    int epi_ = 0;
+    float * epin_[4] = {};
+    hipEvent_t epev_[4] = {};
+    int epi_ = 0, epd_ = 2;                // epd_: the ring's depth, as mpd_
+    int pin_ring(float ** pin, hipEvent_t * ev, size_t bytes);   // fills a ring of pinned buffers and events; its depth, 0: no memory
     DevBuf q8b_;                           // a second q8_1 buffer (fused kernels write it while q8_ is still read)
     DevBuf tkv_, tki_;                     // top-K: per-block candidates (topk_to_host)
     float * tk_mapped_ = nullptr;          // device alias of tk_host_ for small synchronous results
@@ -425,10 +429,10 @@ private:
     std::set<int> moe_checked_;            // the layers G9_MOE_CHECK has checked
     struct SlotState {                     // a parked slot's sequence state (the current slot's lives in the members)
         std::vector<DevBuf> kv_k, kv_v, ssm, conv;
-        DevBuf hpend, cl, alt_cl;          // alt_cl: layer split, the far card's commit table
+        DevBuf hpend, cl, alt_cl[3];       // alt_cl: layer split, the far cards' commit tables
         int n_past = 0, pos_off = 0;
         // qwen4: the PLE conv history (+ its half) and token history, the QSA indexer cache, the image pool positions
-        DevBuf pconv, pool_pos, pool_pos_alt;
+        DevBuf pconv, pool_pos, pool_pos_alt[4];
         int pcp = 0;
         std::vector<int32_t> ptok;
         std::vector<DevBuf> ik, ip;
@@ -448,27 +452,35 @@ private:
     int build_commit_table(const std::vector<DevBuf> & ssm, const std::vector<DevBuf> & conv, DevBuf & cl, int lo = 0, int hi = 1 << 30);
     int nr_home_ = 0;                      // recurrent layers in cl_ (all of them on one card)
 
-    // ---- two-card layer split. One object drives both cards: every scratch buffer in reg_ has a copy on each card and
-    // swap_side() exchanges them (with the stream and the GEMM) at the split layer; weights and per-layer state live on the
-    // card that runs the layer. The head card (home) is the current one between calls, so stream() and every device
-    // pointer the callers read are home's. The residual crosses through pinned host memory (G9_SPLIT_P2P=1: one peer
-    // copy, off by default).
-    int split_ = 0, dev_far_ = -1, dev_home_ = -1;
-    bool far_ = false;                     // the far card's buffers are swapped in
-    Weights wf_;                           // the far card's layers
+    // ---- layer split over 2 to 4 cards. One object drives all of them: every scratch buffer in reg_ has a copy on each card
+    // and go() exchanges them (with the stream and the GEMM) at a cut; weights and per-layer state live on the
+    // card that runs the layer. The head card (home, the last one) is the current one between calls, so stream() and every
+    // device pointer the callers read are home's. The residual crosses through pinned host memory (G9_SPLIT_P2P=1: one
+    // peer copy, off by default), each cut through its own buffer and events.
+    int split_ = 0;                        // the first cut (0: one card)
+    int nst_ = 1;                          // cards, in layer order: card s runs layers [cut_[s], cut_[s + 1]); the last one is home
+    int cut_[5] = {0, 0, 0, 0, 0}, dev_[4] = {-1, -1, -1, -1};
+    int side_ = 0;                         // the card whose buffers are swapped in
+    Weights wf_[3];                        // the far cards' layers (card s < home)
     std::vector<DevBuf *> reg_;
-    std::vector<DevBuf> alt_;              // the other card's copies of reg_
-    hipStream_t alt_st_ = nullptr;
-    std::unique_ptr<Gemm> alt_gemm_;
-    DevBuf alt_cl_;                        // the far card's commit table
-    int nr_far_ = 0;
-    float * xfer_ = nullptr;               // pinned: the residual rows of a hop
-    hipEvent_t ev_far_ = nullptr, ev_home_ = nullptr;
-    bool p2p_ = false;                     // G9_SPLIT_P2P: the hop as one peer copy (hop_src_ holds the far side's rows)
-    const void * hop_src_ = nullptr;
-    int owner(int il) const { return split_ && il < split_ ? dev_far_ : dev_home_; }
-    void swap_side();
-    void go_far() { if (split_ && !far_) swap_side(); }
+    std::vector<DevBuf> alt_[4];           // card s's copies of reg_ while another card is current
+    hipStream_t alt_st_[4] = {};           // and its stream, GEMM
+    std::unique_ptr<Gemm> alt_gemm_[4];
+    DevBuf alt_cl_[3];                     // the far cards' commit tables
+    int nr_far_[3] = {0, 0, 0};
+    float * xfer_[3] = {};                 // pinned: the residual rows of a hop, a cut
+    hipEvent_t ev_far_[3] = {}, ev_home_[3] = {};
+    bool p2p_[3] = {};                     // G9_SPLIT_P2P, a cut: the hop as one peer copy (hop_src_ holds the sending card's rows)
+    const void * hop_src_[3] = {};
+    int home() const { return nst_ - 1; }
+    int stage(int il) const { int s = 0; while (s < nst_ - 1 && il >= cut_[s + 1]) ++s; return s; }   // the card that runs layer il (the MTP block: home)
+    int owner(int il) const { return dev_[stage(il)]; }
+    const Weights & wl(int il) const { const int s = stage(il); return s == nst_ - 1 ? w_ : wf_[s]; }   // the weights of layer il's card
+    Weights & wl(int il) { const int s = stage(il); return s == nst_ - 1 ? w_ : wf_[s]; }
+    void swap_side(int s);                 // the current members <-> card s's place in alt_
+    void go_pool(int a, int b) { if (a != b) { std::swap(q4_pool_pos_, q4_pool_pos_alt_[a]); std::swap(q4_pool_pos_, q4_pool_pos_alt_[b]); } }   // q4_pool_pos_ alone from card a's to card b's
+    void go(int s);                        // card s becomes current
+    void go_far() { go(0); }               // the first layers' card
     // G9_PNXT_A=2: two verifies overlapped on a layer split. While the home card runs its half of verify k, the far
     // card already runs its half of verify k + 1, on the guess that k keeps every draft and is followed by toks[0].
     // The far card's part of the state exists twice (px_): the guess commits k into the other set and runs there, with its
@@ -491,7 +503,7 @@ private:
         std::vector<int32_t> ptok;
     } px_;
     int px_st_ = 0;                                    // 0 not tried, 1 on, -1 no memory for it
-    bool px_hold_ = false, px_rdy_ = false, px_pend_ = false, px_pass_ = false;   // px_rdy_: any other far pass clears it (swap_side)
+    bool px_hold_ = false, px_rdy_ = false, px_pend_ = false, px_pass_ = false;   // px_rdy_: any other pass on the first card clears it (go)
     int px_pos_ = 0, px_slot_ = 0;
     std::vector<int32_t> px_toks_;
     std::map<std::vector<const void *>, DevBuf> px_cl_;   // k_gdn_commit tables by (state read, state written, scratch)
@@ -500,9 +512,11 @@ private:
     void px_far_pass(const int32_t * toks, int n);
     bool px_odd_ = false;                              // the slot's S / conv are in the second set's buffers
     void px_canon(bool copy);                          // back into its own (checkpoints name those), with their contents or without
-    void go_home() { if (split_ && far_) swap_side(); }
-    hipStream_t far_st() const { return far_ ? st_ : alt_st_; }
-    hipStream_t lst(int il) const { return !split_ || (owner(il) == dev_far_) == far_ ? st_ : alt_st_; }   // layer il's card's stream
+    void go_home() { go(nst_ - 1); }
+    bool at_cut(int il) const { return side_ + 1 < nst_ && il == cut_[side_ + 1]; }   // layer il is the next card's first: the residual hops
+    hipStream_t sst(int s) const { return s == side_ ? st_ : alt_st_[s]; }   // card s's stream
+    hipStream_t lst(int il) const { return sst(stage(il)); }   // layer il's card's stream
+    hipStream_t rst(int il) const { const int s = stage(il); return s == nst_ - 1 ? nullptr : sst(s); }   // a region of layer il: its far card's stream (home: the caller's)
     int cap_pos_ = -1;             // capture_state
     bool grid_ = false;            // grid_next
     uint8_t * cap_dst_ = nullptr;
@@ -511,9 +525,10 @@ private:
     size_t cap_off(int il) const;
     void cap_copy(size_t off, const void * src, size_t bytes);
     void cap_gdn(int il, int n, const float * sin);
-    void sync_both() { G9_CK(hipStreamSynchronize(st_)); if (split_) G9_CK(hipStreamSynchronize(alt_st_)); }   // the far card's stream, whichever side is active
-    void hop(DevBuf & b, size_t bytes);    // on the far side: b's first bytes to home's b, home becomes current
-    void hop_out(DevBuf & b, size_t bytes), hop_in(DevBuf & b, size_t bytes);   // its two halves: far's copy out, home's copy in
+    void sync_both() { for (int s = 0; s < nst_; ++s) G9_CK(hipStreamSynchronize(sst(s))); }   // every card's stream, whichever is current
+    void sync_quiet() { for (int s = 0; s < nst_; ++s) if (sst(s)) (void) hipStreamSynchronize(sst(s)); }   // the same on an error path
+    void hop(DevBuf & b, size_t bytes);    // b's first bytes to the next card's b, which becomes current
+    void hop_out(DevBuf & b, size_t bytes), hop_in(DevBuf & b, size_t bytes);   // its two halves: this card's copy out, the next card's copy in
     void hop_x(const float * pend, int nt); // qwen35: add the pending FFN output, hop xres_
     void zero_state(std::vector<DevBuf> & v);   // per-layer buffers on their cards (stream-ordered on one card)
 
@@ -600,7 +615,7 @@ private:
     void ple_commit(const int32_t * toks, int a, int col = 0);   // conv history + token history after a committed tokens (pn_ from column col)
     const float * q4_prefill_image(const float * embd, int nx, int ny, bool mtp_pairs);
     void q4_record_pool_positions(int pbase, int nt);
-    DevBuf q4_pool_pos_alt_;   // layer split: the other card's copy (swap_side swaps them)
+    DevBuf q4_pool_pos_alt_[4];   // layer split: the other cards' copies (go() swaps them)
     DevBuf q4_pool_pos_;   // position of each QSA pool’s first KV row; allocated on first image
     void qsa_index(int il, int nt, int pbase, bool defer);       // indexer cache: raw + pooled keys (phase 2 groundwork)
     std::unique_ptr<GGUFFile> pf_;                               // the file holding per_layer_token_embd (null: the model file)

@@ -119,7 +119,7 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
     const float * pend = nullptr;
     for (int il = half == 2 ? split_ : 0; il < c.n_layer; ++il) {
         if (il == c.ple_layer) { if (pend) hc_post(B); pend = nullptr; ple_apply(B, slots); }
-        if (split_ && il == split_) {   // the combine first, then the hc residual crosses (as q4_body)
+        if (at_cut(il) || (half == 2 && il == split_)) {   // the combine first, then the hc residual crosses (as q4_body); half 2 is on the receiving card already
             if (pend) hc_post(B);
             pend = nullptr;
             if (half == 1) { hop_out(hres_, (size_t) B * HW * 4); return nullptr; }

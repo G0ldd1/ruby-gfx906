@@ -5,7 +5,7 @@ void Qwen35::prepare_checkpoint() {
     px_canon(true);
     if (!pconv_.p || pcp_ == 0) return;
     const size_t bytes = pconv_.n / 2;
-    hipStream_t s = split_ && c_.ple_layer < split_ ? far_st() : st_;   // layer split: pconv_ lives on the far card
+    hipStream_t s = lst(c_.ple_layer);   // layer split: pconv_ lives on the first card
     G9_CK(hipMemcpyAsync(pconv_.p, pconv_.as<uint8_t>() + bytes, bytes, hipMemcpyDeviceToDevice, s));
     pcp_ = 0;
 }

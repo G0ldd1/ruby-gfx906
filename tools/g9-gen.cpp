@@ -1158,14 +1158,17 @@ static int run(int argc, char ** argv) {
             pipe_groups(draft, [&](int g) { m.pipe_far(g, grp[g].data(), rows[g].lanes, rows[g].toks.data(), rows[g].width); },
                         [&](int g) { m.pipe_home(g); }, settle);
         } else if (pipe && B >= 2) {   // group 0: the first (B + 1) / 2 slots, group 1 the rest; each group's next step queued at once
-            const int h = (B + 1) / 2, gb[2] = {0, h}, gn[2] = {h, B - h};
+            // (a layer split over three or four cards: as many groups as cards, as g9-server's pipe_step)
+            const int NG = std::max(2, std::min({m.split_cards(), B, (int) Qwen35::GMAX}));
+            int gb[Qwen35::GMAX], gn[Qwen35::GMAX];
+            for (int g = 0, at = 0; g < NG; ++g) { gb[g] = at; gn[g] = (B - at + NG - g - 1) / (NG - g); at += gn[g]; }
             std::vector<int32_t> gi(B); std::vector<float> gv(B);
-            for (int g = 0; g < 2; ++g) {
+            for (int g = 0; g < NG; ++g) {
                 for (int b = gb[g]; b < gb[g] + gn[g]; ++b) got[b].push_back(y[b]);
                 m.decode_batch_begin(g, &sl[gb[g]], &y[gb[g]], gn[g], 1);
             }
             for (int i = 0; i < n_gen; ++i)
-                for (int g = 0; g < 2; ++g) {
+                for (int g = 0; g < NG; ++g) {
                     m.decode_batch_end(g, &gi[gb[g]], &gv[gb[g]]);
                     for (int b = gb[g]; b < gb[g] + gn[g]; ++b) { y[b] = gi[b]; gotv[b].push_back(gv[b]); }
                     if (i + 1 < n_gen) {
@@ -1190,8 +1193,10 @@ static int run(int argc, char ** argv) {
             if (k < n_gen) fprintf(stderr, "slot %d: first difference at token %d\n", b, k);
             else if (kv < n_gen) fprintf(stderr, "slot %d: tokens identical, first top-1 logit difference at step %d (%.9g vs %.9g)\n", b, kv, refv[b][kv], gotv[b][kv]);
         }
+        char gs[40] = "";
+        if (pipe) snprintf(gs, sizeof gs, " (%d groups in flight)", std::max(2, std::min({m.split_cards(), B, (int) Qwen35::GMAX})));
         fprintf(stderr, "batch %d%s: %d tokens a slot; alone %.1f tok/s, batched %.1f tok/s total (%.1f a slot, %.2fx); %d of %d slots token- and logit-identical\n",
-                B, pipe ? " (2 groups in flight)" : "", n_gen, B * n_gen / t_alone, B * n_gen / t_b, n_gen / t_b, t_alone / t_b, same, B);
+                B, gs, n_gen, B * n_gen / t_alone, B * n_gen / t_b, n_gen / t_b, t_alone / t_b, same, B);
         if (pipe_mtp) fprintf(stderr, "with drafts: %ld checks, %.2f drafts and %.2f kept a check; %.1f tok/s while all %d slots were writing\n",
                               checks, (double) drafted / std::max(1L, checks), (double) held / std::max(1L, checks), n_full / std::max(1e-9, t_full), B);
         // kmap reads the last decode line: here a batched step is one "token" (B tokens, one a slot)

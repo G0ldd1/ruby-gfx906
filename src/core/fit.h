@@ -46,7 +46,8 @@ FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, i
                       int lo, int hi, bool head, int dev, int n_ctx = 0);
 
 // fit_ctx(fit_qwen(...)), or with G9_SPLIT=far,home[:K] both cards of the layer split (no K: picks the K that fits the
-// most context and writes it back into G9_SPLIT for the model constructor), or with G9_TSPLIT=a,b both cards of the tensor split
+// most context and writes it back into G9_SPLIT for the model constructor; the same for 3 and 4 cards,
+// G9_SPLIT=a,b,c[,d][:K1,K2[,K3]], split_plan.h), or with G9_TSPLIT=a,b both cards of the tensor split
 // (G9_FIT_TSPLIT=0: the whole model on one card, the bound up to 2.2.3)
 extern size_t fit_left;    // VRAM the last fit found free beyond what the model will need at its context (SIZE_MAX: no fit was made); embed.hip grows into it
 extern size_t fit_extra;   // VRAM fit_qwen_ctx keeps free on one card for what is loaded beside the model (the DFlash2 drafter)

@@ -497,10 +497,10 @@ void Qwen35::ple_commit(const int32_t * toks, int a, int col) {
     const QwenConfig & c = c_;
     const int HW = c.hcw(), HN = (c.ple_conv - 1) * c.ple_ngram;
     float * h = pconv_.as<float>();
-    const bool home = split_ && !far_;   // the PLE layer's buffers are on the far card
+    const int at = side_;   // the PLE layer's buffers are on the first card
     go_far();
     k_ple_hist<<<(HW + 255) / 256, 256, 0, st_>>>(h + (size_t) pcp_ * HN * HW, pn_.as<float>() + (size_t) col * HW, a, HW, HN, h + (size_t) (pcp_ ^ 1) * HN * HW);
-    if (home) go_home();
+    go(at);
     ple_advance(toks, a);
 }
 
@@ -613,7 +613,7 @@ bool Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, int part_, 
     for (int il = part_ == 2 ? split_ : 0; il < c.n_layer; ++il) {
         if (il && mode == 2) pf_yield(true);
         if (il == c.ple_layer) { if (pend) hc_post(nt); pend = nullptr; ple_apply(nt); }
-        if (split_ && il == split_) {   // the combine first (as for PLE), then the hc residual crosses
+        if (at_cut(il)) {   // the combine first (as for PLE), then the hc residual crosses
             if (pend) hc_post(nt);
             pend = nullptr;
             if (part_ == 1) return false;
@@ -738,7 +738,7 @@ void Qwen35::q4_forward_n(const int32_t * toks, int n) {
 
 bool Qwen35::px_start() {
     const QwenConfig & c = c_;
-    if (!c.qwen4 || !split_ || ts_ || comm_ || kvh_ || dfl_ || c.ple_layer < 0 || c.ple_layer >= split_ || !nr_far_ || q4_pool_pos_.p) return false;
+    if (!c.qwen4 || !split_ || ts_ || comm_ || kvh_ || dfl_ || c.ple_layer < 0 || c.ple_layer >= split_ || !nr_far_[0] || q4_pool_pos_.p) return false;
     if (px_st_) return px_st_ == 1;
     if (last_n_) return false;
     go_far();
@@ -778,7 +778,7 @@ const DevBuf & Qwen35::px_cl(bool to_other) {
 
 void Qwen35::px_canon(bool copy) {
     if (!px_odd_) return;
-    const bool home = !far_;
+    const int at = side_;
     go_far();   // (also drops a far half that is ready)
     for (int il = 0; il < split_; ++il) if (c_.is_recr(il)) {
         if (copy) {
@@ -788,7 +788,7 @@ void Qwen35::px_canon(bool copy) {
         std::swap(ssm_[il], px_.ssm[il]); std::swap(conv_[il], px_.conv[il]);
     }
     px_odd_ = false;
-    if (home) go_home();
+    go(at);
 }
 
 void Qwen35::px_flip() {
@@ -824,7 +824,7 @@ void Qwen35::spec_far(const int32_t * toks, int n) {
     const int a = last_n_;
     if (px_st_ != 1 || !a || n < 1 || n > NMAX || n_past_ + a + n > o_.n_ctx) return;
     go_far();
-    k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr_far_), 512, 0, st_>>>((const GdnCommitRow *) px_cl(true).p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
+    k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr_far_[0]), 512, 0, st_>>>((const GdnCommitRow *) px_cl(true).p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
         (int64_t) c.conv_dim() * (c.ssm_conv - 1), n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_ > 0 ? qst_ : (int64_t) c.conv_dim());
     {   // the PLE history after them: its conv half is the one a commit would write, so a commit after a wrong guess writes it again
         const std::vector<int32_t> pt = ptok_;
@@ -1345,7 +1345,7 @@ const DevMat * Qwen35::q4_qkvz_mat(int il) {
     static const bool on = !getenv("G9_QKVZ") || atoi(getenv("G9_QKVZ")) != 0;
     const QwenConfig & c = c_;
     if (!on || !c.qwen4 || !fuse_) return nullptr;   // the unfused GDN path reads z_
-    const DevMat * Wm = (split_ && il < split_ ? wf_ : w_).find_mat(L(il, "attn_qkv_gate.weight"));   // layer split: the far card's layers in wf_
+    const DevMat * Wm = wl(il).find_mat(L(il, "attn_qkv_gate.weight"));   // layer split: a far card's layers in wf_
     const int64_t C = c.conv_dim();
     if (!Wm || !Wm->quant() || Wm->L.row || Wm->L.n_mat != 1 || Wm->L.K != c.n_embd || Wm->L.N != C + c.ssm_inner || C % 64 ||
         qkv_.n < (size_t) Wm->L.N * 4 || mv_splits(*Wm) != 1) return nullptr;

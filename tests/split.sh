@@ -27,6 +27,39 @@ else
       [[ "$l" == *" 0 failures, 0 text mismatches"* ]] && res S.qwen4.pipe-soak PASS "$l" || res S.qwen4.pipe-soak FAIL "${l:-no result} (S-pipe-soak.txt)"
     else res S.qwen4.pipe.start FAIL "split server with SLOTS=4 did not come up"; fi
     srv_stop qwen4-S-pipe; gpu_clean "after qwen4 S pipe" || true
+  fi
+  # three and four cards (G9_SPLIT=2,1,0 / 3,2,1,0, the cuts picked by the fit check): the golden replies, and with 4 slots
+  # (as many slot groups in flight as cards) concurrent = solo replies. Skipped when the job has fewer cards.
+  NV=$(echo "${ROCR_VISIBLE_DEVICES:-}" | tr , "\n" | grep -c .)
+  for nc in 3 4; do
+    sp=$(seq -s, $((nc - 1)) -1 0)
+    if [ "$NV" -lt $nc ]; then echo "SKIP   S.split$nc: needs $nc GPUs, this job has $NV" | tee -a "$OUT/SUMMARY.txt"; continue; fi
+    for name in qwen38 qwen4; do
+      [ -z "$ONLY" ] || [[ ",$ONLY," == *",$name,"* ]] || continue
+      read -r _ dir file env < <(models_conf | awk -v n=$name "\$1 == n")
+      M=$(models_dir)/$dir/$file; [ -f "$M" ] || { res S.split$nc.$name.model FAIL "model file missing: $M"; continue; }
+      if ! srv_start "$name-S$nc" "$(dirname "$M")" "$(basename "$M")" $env G9_SPLIT=$sp G9_VRAM_LIMIT_GB=16; then
+        res S.split$nc.$name.start FAIL "split server did not come up ($name-S$nc-server.log)"; srv_stop "$name-S$nc"; continue; fi
+      timeout 3600 python3 -I "$T/contract.py" $PORT "$name" "$T/golden/$name.json" "$OUT" > "$OUT/S$nc-$name-contract.txt" 2> "$OUT/S$nc-$name-contract.txt.err" < /dev/null; rc=$?
+      while read -r st c detail; do res "${c/C./S.split$nc.}" "$st" "$detail"; done < "$OUT/S$nc-$name-contract.txt"
+      ended S.split$nc.$name.contract-end "$OUT/S$nc-$name-contract.txt" $rc
+      srv_stop "$name-S$nc"
+      l=$(grep -E "layer split: layers" "$OUT/$name-S$nc-server.log" | head -1)
+      [ -n "$l" ] && res S.split$nc.$name.on PASS "$l" || res S.split$nc.$name.on FAIL "the server did not split ($name-S$nc-server.log)"
+      gpu_clean "after $name S $nc cards" || break
+    done
+    if [ -z "$ONLY" ] || [[ ",$ONLY," == *",qwen4,"* ]]; then
+      read -r _ dir file env < <(models_conf | awk '$1 == "qwen4"')
+      M=$(models_dir)/$dir/$file
+      if srv_start qwen4-S$nc-pipe "$(dirname "$M")" "$(basename "$M")" $env G9_SPLIT=$sp G9_VRAM_LIMIT_GB=16 CTX=16384 SLOTS=4; then
+        timeout 3600 python3 -I "$T/soak.py" $PORT "$OUT/S$nc-pipe-soak.json" 32 4 > "$OUT/S$nc-pipe-soak.txt" 2>&1
+        l=$(grep -E '^soak:' "$OUT/S$nc-pipe-soak.txt")
+        [[ "$l" == *" 0 failures, 0 text mismatches"* ]] && res S.split$nc.qwen4.pipe-soak PASS "$l" || res S.split$nc.qwen4.pipe-soak FAIL "${l:-no result} (S$nc-pipe-soak.txt)"
+      else res S.split$nc.qwen4.pipe.start FAIL "split server over $nc cards with SLOTS=4 did not come up"; fi
+      srv_stop qwen4-S$nc-pipe; gpu_clean "after qwen4 S $nc cards pipe" || true
+    fi
+  done
+  if [ -z "$ONLY" ] || [[ ",$ONLY," == *",qwen4,"* ]]; then
     # row split (both cards on every token) and --cards (the whole model on each card): the golden replies, and concurrent = solo
     for kind in rsplit:G9_RSPLIT cards:G9_CARDS; do
       k=${kind%%:*}; v=${kind#*:}

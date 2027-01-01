@@ -1866,18 +1866,24 @@ private:
     // layer split, 2 .. 2 bmax_ active slots: two groups in flight (Qwen35::decode_batch_begin / _end): while the home
     // card finishes one group's step the far card starts the other's next one. Up to G9_PIPE_STEPS (16) steps a call, fewer
     // when a waiting request can have a slot; both groups are drained before it returns. Per column the arithmetic is
-    // plain_step's. G9_SPLIT_PIPE=0: off (plain_step).
+    // plain_step's. G9_SPLIT_PIPE=0: off (plain_step). Three and four cards: as many groups as cards (fewer active slots:
+    // a group a slot), up to that many times bmax_ slots.
     bool pipe_step(const std::vector<int> & act) {
         Qwen35 & m = *m_;
         static const bool on = !getenv("G9_SPLIT_PIPE") || atoi(getenv("G9_SPLIT_PIPE")) != 0;
         static const int nmax = getenv("G9_PIPE_STEPS") ? std::max(1, atoi(getenv("G9_PIPE_STEPS"))) : 16;
-        if (!on || !m.split() || act.size() < 2 || act.size() > 2 * (size_t) bmax_) return false;
+        const int NG = (int) std::min<size_t>({(size_t) m.split_cards(), act.size(), (size_t) Qwen35::GMAX});   // groups in flight: two cards, two
+        if (!on || !m.split() || act.size() < 2 || act.size() > NG * (size_t) bmax_) return false;
         make_room(act, nmax);
-        std::vector<int> grp[2];
-        const size_t h = (act.size() + 1) / 2;
-        grp[0].assign(act.begin(), act.begin() + h); grp[1].assign(act.begin() + h, act.end());
-        int K[2] = {1, 1};
-        bool live[2] = {false, false};
+        std::vector<int> grp[Qwen35::GMAX];
+        for (size_t g = 0, at = 0; g < (size_t) NG; ++g) {   // equal groups, the first ones a slot more
+            const size_t h = (act.size() - at + NG - g - 1) / (NG - g);
+            grp[g].assign(act.begin() + at, act.begin() + at + h);
+            at += h;
+        }
+        int K[Qwen35::GMAX] = {1, 1, 1, 1};
+        bool live[Qwen35::GMAX] = {false, false, false, false};
+        auto any = [&] { for (int g = 0; g < NG; ++g) if (live[g]) return true; return false; };
         auto begin = [&](int g) {
             std::vector<int32_t> tk;
             K[g] = 1;
@@ -1885,9 +1891,9 @@ private:
             m.decode_batch_begin(g, grp[g].data(), tk.data(), (int) grp[g].size(), K[g]);
             live[g] = true;
         };
-        begin(0); begin(1);
-        for (int step = 1; live[0] || live[1]; ++step)
-            for (int g = 0; g < 2; ++g) {
+        for (int g = 0; g < NG; ++g) begin(g);
+        for (int step = 1; any(); ++step)
+            for (int g = 0; g < NG; ++g) {
                 if (!live[g]) continue;
                 const int B = (int) grp[g].size();
                 std::vector<int32_t> ki((size_t) B * K[g]);

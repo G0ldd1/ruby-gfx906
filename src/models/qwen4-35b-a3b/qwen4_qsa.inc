@@ -1204,12 +1204,13 @@ void Qwen35::kvh_reset() {
         G9_CK(hipMemsetAsync(krev_[il].p, 0xff, krev_[il].n, s));
         G9_CK(hipMemsetAsync(kstamp_[il].p, 0xff, kstamp_[il].n, s));
     }
-    for (int side = 0; side < (split_ ? 2 : 1); ++side) {   // the scratch: each card's copy
-        if (side) swap_side();
+    const int at = side_;
+    for (int i = 0; i < nst_; ++i) {   // the scratch: each card's copy, this card's first
+        go((at + i) % nst_);
         G9_CK(hipMemsetAsync(kneed_.p, 0xff, kneed_.n, st_));
         G9_CK(hipMemsetAsync(kst_.p, 0, kst_.n, st_));
-        if (side) swap_side();
     }
+    go(at);
 }
 
 // host KV: copy the ring rows [hc_, hc_ + H) of every attention layer to host RAM once no pass rewrites them
