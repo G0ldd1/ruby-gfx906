@@ -2,6 +2,7 @@
 // This is the shipped server's source, included whole: its routes, request preparation, chat templates, tokenizer, reply
 // parsers and streaming. Only the engine behind GenEngine::generate is replaced (fake_engine.h). Of MODEL the header is
 // read (vocabulary, chat template, sizes), never the weights. Never part of the shipped server or image.
+namespace g9 { void launch_vram_default() {} }   // launch_vram.cpp is not in this program: no card, nothing to set up
 #include <memory>
 #include <signal.h>
 #include <sys/prctl.h>
