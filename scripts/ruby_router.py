@@ -1046,6 +1046,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_GET(self):
+        # A body isn't read here. Left on the connection it would be taken for the next request, so this one is the last.
+        if self.headers.get_all("Content-Length", []) not in ([], ["0"]) or "Transfer-Encoding" in self.headers:
+            self.close_connection = True
         u = urllib.parse.urlsplit(self.path)
         if console_route(u.path):
             return self.console_not_found()
