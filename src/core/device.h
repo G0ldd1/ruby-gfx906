@@ -95,6 +95,7 @@ inline const bool g9_userptr_default = [] {
 namespace g9 {
 
 [[noreturn]] void out_of_vram(size_t bytes);   // a readable message (sizes, what to try) and exit(2)
+extern thread_local bool vram_optional;        // true: out_of_vram throws instead (what is being opened can be done without)
 
 // one device allocation; move-only
 struct DevBuf {

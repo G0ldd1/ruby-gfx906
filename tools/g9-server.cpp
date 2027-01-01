@@ -2251,11 +2251,16 @@ private:
             return;
         }
         o.share = m_.get(); o.reader = true; o.n_slots = 1; o.prefill_chunk = m_->pchunk();
-        try { rd_ = std::make_unique<Qwen35>(f_, mc_.qwen, o); }
+        struct Optional { Optional() { vram_optional = true; } ~Optional() { vram_optional = false; } };   // no room: no reader, not the end of the server
+        try { Optional room; rd_ = std::make_unique<Qwen35>(f_, mc_.qwen, o); }
         catch (const std::exception & e) { fprintf(stderr, "g9-server: prompts are read in turns with decode (no reader beside it: %s)\n", e.what()); rd_.reset(); return; }
         { size_t fr2 = device_free_bytes();
           fprintf(stderr, "g9-server: the reader took %.2f GB of VRAM (%.2f GB left free, gate asked %.2f)\n",
-                  (double) (rd_fr_ > fr2 ? rd_fr_ - fr2 : 0) / 1e9, fr2 / 1e9, need / 1e9); }
+                  (double) (rd_fr_ > fr2 ? rd_fr_ - fr2 : 0) / 1e9, fr2 / 1e9, need / 1e9);
+          if (fr2 < spare + vision_vram) {   // it fits, but the rest would not
+              fprintf(stderr, "g9-server: prompts are read in turns with decode (beside a reader %.2f GB of VRAM would stay free, %.2f GB are needed)\n", fr2 / 1e9, (spare + vision_vram) / 1e9);
+              rd_.reset(); return;
+          } }
         if (rd_->pchunk() != m_->pchunk()) {   // other chunks would be other arithmetic
             fprintf(stderr, "g9-server: prompts are read in turns with decode (the reader's chunk would be %d tokens, not %d)\n", rd_->pchunk(), m_->pchunk());
             rd_.reset(); return;

@@ -58,9 +58,9 @@ def penalties():
     say(st == 200 and t != pb, "presence-applies", "status %s, %s" % (st, "text differs" if t != pb else "same text as without it"))
     st, t = gen({"frequency_penalty": 1.5})
     say(st == 200 and t != base, "frequency-applies", "status %s, %s" % (st, "text differs" if t != base else "same text as without it"))
-    st, t = gen({"repeat_penalty": 1.5, "repeat_last_n": -1})
+    st, t = gen({"repeat_penalty": 2.0, "repeat_last_n": -1})   # Agnes is sure enough to keep its reply at 1.5
     say(st == 200 and t != base, "repeat-applies", "status %s, %s" % (st, "text differs" if t != base else "same text as without it"))
-    st, t2 = gen({"repeat_penalty": 1.5, "repeat_last_n": -1})
+    st, t2 = gen({"repeat_penalty": 2.0, "repeat_last_n": -1})
     say(st == 200 and t2 == t, "repeat-deterministic", "same text twice" if t2 == t else "differs between two identical requests")
     for bad, v in (("presence_penalty", 3), ("frequency_penalty", -2.5), ("repeat_penalty", 0)):
         st, _, _ = chat({bad: v}, n=4)

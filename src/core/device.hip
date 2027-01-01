@@ -16,7 +16,9 @@ size_t device_free_bytes() {
     return f;
 }
 
+thread_local bool vram_optional = false;
 void out_of_vram(size_t bytes) {
+    if (vram_optional) { (void) hipGetLastError(); throw std::runtime_error("not enough free VRAM"); }
     size_t f = 0, t = 0;
     int dev = -1;
     (void) hipMemGetInfo(&f, &t);

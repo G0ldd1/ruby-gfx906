@@ -282,6 +282,18 @@ else
     [[ "$l" == *" 0 failures, 0 text mismatches"* ]] && res I.soak8 PASS "$l" || res I.soak8 FAIL "${l:-no result} (I-soak8.txt)"
   else res I.soak8.start FAIL "server did not come up with SLOTS=8"; fi
   srv_stop qwen4-I-soak8; gpu_clean "after I soak8" || finish
+  # two slots at the largest context the fit check allows: no room for the prompt reader, which must not end the server (2.2.6)
+  n=
+  if srv_start qwen4-I-room0 "$(dirname "$M")" "$(basename "$M")" $env CTX=8192 SLOTS=2; then
+    n=$(docker logs "$TPRE-qwen4-I-room0" 2>&1 | grep -oE 'most that fits: --ctx [0-9]+' | grep -oE '[0-9]+$' | head -1); fi
+  srv_stop qwen4-I-room0; gpu_clean "after I room0" || finish
+  if [ -z "$n" ]; then res I.room.start FAIL "no largest context in the log"
+  elif srv_start qwen4-I-room "$(dirname "$M")" "$(basename "$M")" $env CTX=$n SLOTS=2; then
+    timeout 600 python3 -I "$T/soak.py" $PORT "$OUT/I-room.json" 6 2 "$T/longprompt.txt" > "$OUT/I-room.txt" 2>&1
+    l=$(grep -E '^soak:' "$OUT/I-room.txt")
+    [[ "$l" == *" 0 failures, 0 text mismatches"* ]] && res I.room PASS "ctx $n x 2: $l" || res I.room FAIL "ctx $n x 2: ${l:-no result} (I-room.txt)"
+  else res I.room FAIL "server did not come up at ctx $n x 2, which the fit check allows"; fi
+  srv_stop qwen4-I-room; gpu_clean "after I room" || finish
   fi
   # a main chat and 3 subagents on one card (bench/agent_slots.py): every reply equal to its solo one, no pause over 1.5 s
   if part IA; then

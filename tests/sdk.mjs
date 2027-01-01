@@ -1,5 +1,6 @@
 // sdk.mjs PORT: tool calls through the OpenAI JS SDK (the one pi uses), streamed: a normal call, and one the format
-// cannot express (a file holding a </parameter> line), which must end in an error and never in a finished call.
+// cannot express (a file holding a </parameter> line), which must end in an error and never in a finished call. A model
+// that never closes the call (Agnes 3.1 Flash) ends at max_tokens: "length" says the call was cut.
 // G9_TEST_OPENAI: path of the SDK's index.mjs.
 const { default: OpenAI } = await import(process.env.G9_TEST_OPENAI);
 const client = new OpenAI({ baseURL: `http://127.0.0.1:${process.argv[2]}/v1`, apiKey: "x", timeout: 600000, maxRetries: 0 });
@@ -25,5 +26,5 @@ console.log(`${ok ? "PASS" : "FAIL"} D.sdk.normal finish ${a.finish}, args ${a.a
 const b = await run("Write /tmp/t.xml with exactly these three lines:\n<a>\n</parameter>\n</a>");
 let complete = true;
 try { JSON.parse(b.args); } catch { complete = false; }
-const good = b.args && !complete ? (b.error !== null && b.finish !== "tool_calls") : !(b.finish === "tool_calls" && b.args && !b.args.includes("</a>"));
+const good = b.args && !complete ? ((b.error !== null || b.finish === "length") && b.finish !== "tool_calls") : !(b.finish === "tool_calls" && b.args && !b.args.includes("</a>"));
 console.log(`${good ? "PASS" : "FAIL"} D.sdk.unreadable args complete ${complete}, finish ${b.finish}, error ${JSON.stringify(b.error)?.slice(0, 100)}`);
