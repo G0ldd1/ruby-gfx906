@@ -143,7 +143,8 @@ __device__ __forceinline__ float gl_block_sum(float v, float * sh) {
 
 // single-block-per-row norm+add+norm (reads xi, t, wp, wn ONCE instead of 7x; optional fp16 t/y and optional q8_1). Every
 // load starts before the first sum (xo is not xi), so the block waits for memory once and not in every round of its three loops.
-template <int MODE, bool T_F16, bool Y_F16, bool WRITE_Q8>
+// LATE: xi and the weights are read where they are used, which frees 48 registers: two blocks fit a CU. Faster from 64 rows on.
+template <int MODE, bool T_F16, bool Y_F16, bool WRITE_Q8, bool LATE = false>
 __global__ void __launch_bounds__(MBS) k_gl_mix_row(const float * __restrict__ xi, const void * __restrict__ tv,
         const float * __restrict__ wp, float eps1, float * __restrict__ xo, const float * __restrict__ wn, float eps2,
         void * __restrict__ yv, gl_q8_1 * __restrict__ yq, int n, GlRecOut rec) {
@@ -168,6 +169,7 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row(const float * __restrict__ x
     };
     rounds([&](int j, int i) {
         buf[j] = MODE == 0 ? xi[i] : (T_F16 ? __half2float(th[i]) : tf[i]);
+        if constexpr (LATE) return;
         if constexpr (MODE != 0) { x0[j] = xi[i]; p[j] = wp[i]; }
         q[j] = wn[i];
     });
@@ -178,7 +180,7 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row(const float * __restrict__ x
 
     float s2 = 0.0f;
     rounds([&](int j, int i) {
-        const float v = MODE == 0 ? buf[j] * r1 : x0[j] + (buf[j] * r1) * p[j];
+        const float v = MODE == 0 ? buf[j] * r1 : (LATE ? xi[i] : x0[j]) + (buf[j] * r1) * (LATE ? wp[i] : p[j]);
         buf[j] = v;
         if (j % nb == mb) xo[i] = v;
         s2 += v * v;
@@ -188,7 +190,7 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row(const float * __restrict__ x
 
     rounds([&](int j, int i) {
         if (j % nb != mb) return;
-        const float yi = (buf[j] * r2) * q[j];
+        const float yi = (buf[j] * r2) * (LATE ? wn[i] : q[j]);
         if constexpr (Y_F16) yh[i] = __float2half(yi);
         else yf[i] = yi;
         if constexpr (WRITE_Q8) gl_q8_store(yi, (int64_t) i, yq, rec, (int64_t) (i / 32) * rec.ntl + blockIdx.x);
@@ -237,7 +239,9 @@ __global__ void __launch_bounds__(NBS) k_gl_mix(const float * __restrict__ xi, c
 template <int MODE, bool T_F16, bool Y_F16, bool WRITE_Q8>
 static void launch_mix(int nt, int E, const float * xi, const void * tv, const float * wp, float eps1,
                        float * xo, const float * wn, float eps2, void * yv, gl_q8_1 * yq, hipStream_t st, GlRecOut rec = {}) {
-    if (E <= MBS * MMAXJ)
+    if (E <= MBS * MMAXJ && nt >= 64)
+        k_gl_mix_row<MODE, T_F16, Y_F16, WRITE_Q8, true><<<dim3(nt, 1), MBS, 0, st>>>(xi, tv, wp, eps1, xo, wn, eps2, yv, yq, E, rec);
+    else if (E <= MBS * MMAXJ)
         k_gl_mix_row<MODE, T_F16, Y_F16, WRITE_Q8><<<dim3(nt, std::max(1, std::min(7, 56 / nt))), MBS, 0, st>>>(xi, tv, wp, eps1, xo, wn, eps2, yv, yq, E, rec);
     else
         k_gl_mix<MODE, T_F16, Y_F16, WRITE_Q8><<<dim3((E + NBS - 1) / NBS, nt), NBS, 0, st>>>(xi, tv, wp, eps1, xo, wn, eps2, yv, yq, E, rec);
@@ -308,6 +312,50 @@ __global__ void __launch_bounds__(HD) k_gl_qk(float * __restrict__ q, const floa
     const float vv = v[((int64_t) tk * Hkv + hk) * HD + d];
     if constexpr (VQ8) gl_kv_q8_store(vv, d, (GlKvQ8Head *) ((uint8_t *) vc + row * v_rb) + hk);
     else ((__half *) ((uint8_t *) vc + row * v_rb))[(int64_t) hk * HD + d] = __float2half(vv);
+}
+
+// k_gl_qk for a prompt chunk with fp16 KV, the same bits: a block is a KV head of a token with its NQ query heads, so the
+// rotation's angles are computed once for NQ + 1 heads
+template <int NQ>
+__global__ void __launch_bounds__(HD) k_gl_qk1(float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
+        const float * __restrict__ qn, const float * __restrict__ kn, __half * __restrict__ kc, __half * __restrict__ vc,
+        int Hkv, float eps, int p0, int base, int W, int rope, float theta_scale, int64_t kvrow) {
+    __shared__ float sh[2][NQ + 1];
+    const int hk = blockIdx.x, tk = blockIdx.y, d = threadIdx.x, w = d / 64;
+    float * qr = q + (((int64_t) tk * Hkv + hk) * NQ) * HD + d;
+    const int64_t kat = ((int64_t) tk * Hkv + hk) * HD + d;
+    float x[NQ + 1], s[NQ + 1];
+#pragma unroll
+    for (int h = 0; h < NQ; ++h) x[h] = qr[h * HD];
+    x[NQ] = k[kat];
+    const float vv = v[kat], nq = qn[d], nk = kn[d];
+#pragma unroll
+    for (int h = 0; h <= NQ; ++h) {
+        s[h] = x[h] * x[h];
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) s[h] += __shfl_xor(s[h], o, 64);
+    }
+    if (d % 64 == 0)
+#pragma unroll
+        for (int h = 0; h <= NQ; ++h) sh[w][h] = s[h];
+    __syncthreads();
+    float sn = 0.0f, c = 1.0f;
+    const int p = p0 + tk;
+    if (rope) sincosf((float) p * powf(theta_scale, (float) (d >> 1)), &sn, &c);
+#pragma unroll
+    for (int h = 0; h <= NQ; ++h) {
+        const float r = rsqrtf((sh[0][h] + sh[1][h]) / HD + eps);
+        float y = (x[h] * r) * (h < NQ ? nq : nk);
+        if (rope) {
+            const float o = __shfl_xor(y, 1, 64), x0 = d & 1 ? o : y, x1 = d & 1 ? y : o;
+            y = (d & 1) ? x0 * sn + x1 * c : x0 * c - x1 * sn;
+        }
+        x[h] = y;
+    }
+#pragma unroll
+    for (int h = 0; h < NQ; ++h) qr[h * HD] = x[h];
+    const int64_t at = (int64_t) gl_row(p, base, W) * kvrow + (int64_t) hk * HD + d;
+    kc[at] = __float2half(x[NQ]); vc[at] = __float2half(vv);
 }
 
 // fused prefill fp16 variant: reads concatenated fp16 [q | k | v | gate] (stride ntot), writes pre-scaled fp16 Q
@@ -2036,6 +2084,9 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
         k_gl_qk<true, KQ8, VQ8><<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"),
             V(il, "attn_k_norm.weight"), nullptr, nullptr, Hq, Hkv, c.eps, 0, 0, W_, swa ? 1 : 0, ts, k_rb_, v_rb_,
             cols_.as<GlCol>(), kvt_.as<GlKv>() + (size_t) il * seqs_.size());
+    else if (!KQ8 && !VQ8 && nt >= 64 && Hq == 16 * Hkv)
+        k_gl_qk1<16><<<dim3(Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"), V(il, "attn_k_norm.weight"),
+            kc_[il].as<__half>(), vc_[il].as<__half>(), Hkv, c.eps, p0, swa ? ring_ : 0, W_, swa ? 1 : 0, ts, kvrow_);
     else
         k_gl_qk<false, KQ8, VQ8><<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"),
             V(il, "attn_k_norm.weight"), kc_[il].p, vc_[il].p, Hq, Hkv, c.eps, p0, swa ? ring_ : 0, W_, swa ? 1 : 0, ts, k_rb_, v_rb_,
@@ -2063,8 +2114,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
         const DevMat * W[2] = {&Wfg, &Wfu};
         float * out[2] = {fg_.as<float>(), fu_.as<float>()};
         gemm_->run_multi(W, 2, xn_.as<float>(), E, out, nt);
-        k_gl_silu_mul<<<(n + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fg_.as<float>(), n);
-        gemm_->run(Wfd, fg_.as<float>(), F, t_.as<float>(), E, nt);
+        gemm_->run_glu(Wfd, fg_.as<float>(), fu_.as<float>(), t_.as<float>(), nt);
     } else {
         const bool w4gu = use_w4(Wfg, nt) && gl_w4_ok(Wfu) && Wfu.L.K == Wfg.L.K;
         if (nt == 1 && glu && !w4gu && mv_q8_glu(Wfu, Wfg, q8_.p, fg_.as<float>(), st_)) {   // decode: gate + up + SwiGLU in one kernel
