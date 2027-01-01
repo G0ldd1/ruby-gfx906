@@ -47,7 +47,7 @@ tested them. Results from those cards are welcome in
 
 Two, yes. The layer split (`-e G9_SPLIT=1,0`) puts the first layers on one card and the rest on the other; replies are
 the same as on one card, long prompts and several chats at once get faster, and it is the mode for two 16 GB cards.
-The tensor split (`-e G9_TSPLIT=0,1`) is an opt-in for Qwen3.8-27B that makes a single chat faster; it is not available
+The tensor split (`-e G9_TSPLIT=0,1`) is an opt-in for Qwen3.8-27B and Muse Glimmer that makes a single chat faster; it is not available
 for Qwen4. On two 32 GB cards, the row split (`-e G9_RSPLIT=0,1`) makes a single Qwen4 chat faster, and `-e G9_CARDS=0,1` puts
 a whole copy on each card for several chats at once. See [multi-gpu.md](multi-gpu.md). More than two cards: not yet.
 
@@ -62,8 +62,8 @@ set `G9_KV_HOST=1` ([context and memory](../models/qwen4-35b-a3b/README.md#conte
 
 ## Which apps work with it?
 
-Any app that speaks the OpenAI chat API. Point it at `http://127.0.0.1:8080/v1`.
-[docs/clients.md](clients.md) has tested settings for Open WebUI, SillyTavern, pi and the OpenAI SDK, and lists the
+Any app that speaks the OpenAI, Ollama, Anthropic or Gemini API. OpenAI apps use `http://127.0.0.1:8080/v1`, most others `http://127.0.0.1:8080`.
+[docs/clients.md](clients.md) has settings for Open WebUI, SillyTavern, pi, Codex, Claude Code, opencode, Gemini CLI and the SDKs, and lists the
 parts of the API that aren't there.
 
 ## Will my fine-tune work?
@@ -107,7 +107,7 @@ one reply is being written; several at once use it or batched steps, whichever i
 
 ## How were the numbers measured?
 
-The headline results are rows in [bench/results.csv](../bench/results.csv): the date, the commit, the file, the power cap,
+[bench/results.csv](../bench/results.csv) has the runs up to Ruby 2.1.3, with the date, the commit, the file, the power cap,
 the KLD against llama.cpp, and a llama.cpp baseline on the same file. The 2.2.0 release checks are in [bench/2.2.0.md](../bench/2.2.0.md).
 The README's tables are Ruby 2.2.2 and upstream llama.cpp on the same card and files, measured from 22 to 24 December 2026: 256 tokens written, or a 512-token prompt after a warm-up pass (1,556 tokens on Inkling),
 the middle of three runs. llama.cpp's figure is its best run. The figures marked Ruby 2.2.5 were measured on 1 January 2027: NemoChonk, Nemotron Cascade-3, Muse Glimmer and UD-Q4_K_XL's prompt speed. Gemma 4's are slvragon's.
@@ -152,9 +152,9 @@ Ruby writes faster than upstream llama.cpp on the models below, on the same card
 Apart from Gemma 4, the figures with MTP are against llama.cpp without speculative decoding. Users have measured both with MTP: on two
 Radeon Pro VII, Ruby 114-120 tok/s against llama.cpp's 57-58 ([#22](https://github.com/G0ldd1/ruby-gfx906/issues/22));
 on one MI50 with a GSQ-RCO IQ3_XXS file, Ruby 128.5 against 71.0, but there llama.cpp's prefill was faster
-([#23](https://github.com/G0ldd1/ruby-gfx906/discussions/23)). llama.cpp is also faster on a first image request while Ruby's vision encoder runs on the CPU (its default).
+([#23](https://github.com/G0ldd1/ruby-gfx906/discussions/23)). On the Qwen models llama.cpp is also faster on a first image request, because Ruby's vision encoder runs on the CPU there unless you set `G9_VISION_GPU=1`.
 
 Not measured yet on the same card and file: Strata, the vLLM forks for gfx906, other llama.cpp builds for gfx906
-(such as iacopPBK's fork and sixvolts' furnace) and reinstinct. Some of them publish Qwen4-35B-A3B figures from their
+(such as iacopPBK's fork) and reinstinct. sixvolts' furnace has been measured on [Gemma 4](../models/gemma4/README.md) only. Some of them publish Qwen4-35B-A3B figures from their
 own setups; until I run them side by side I make no claim either way. If you have numbers from one of them on your card, please post them in
 [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions/2).

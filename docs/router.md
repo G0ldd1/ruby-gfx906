@@ -122,7 +122,7 @@ errors preserve their original response body and can include these headers.
 Standard strict declarations continue through the backend, with
 `X-Ruby-Strict-Mode: backend-dependent` on the response for supported wire
 shapes. Use `X-Ruby-Require-Strict: 1` to explicitly require verified strict
-enforcement. 2.2.4's router cannot verify that requirement and returns
+enforcement. The router cannot verify that requirement and returns
 `strict_unavailable` before dispatch, including for streaming requests.
 
 ```json

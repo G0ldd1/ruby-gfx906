@@ -64,7 +64,7 @@ their slot to another one.
   from the other slot's cache on the cards instead. It is off by default, because a copy shows: the reply starts sooner
   and its cache count (`timings.cache_n`, `cache_read_input_tokens`) includes the copied tokens, so a client can find out that another chat starts like its prompt. See
   [Sharing a prompt prefix between slots](#sharing-a-prompt-prefix-between-slots).
-- On two cards, add `-e G9_TSPLIT=0,1` before the image name. These are visible HIP device indices. This splits the model tensors across both cards. The drafter stays on the first card.
+- On two cards, add `-e G9_TSPLIT=0,1` before the image name. These are visible HIP device indices. This splits the model tensors across both cards. The drafter stays on the first card unless you set `G9_GL_TS_LM=1` and `G9_DFL_TS=1`.
 - The selected layout must fit the model, KV cache and working buffers, plus the drafter if enabled. With `CTX` omitted, the server starts from 32,768 tokens and lowers the context to fit available VRAM. An explicit context that exceeds available VRAM produces a fit error.
 - The entrypoint passes `MODEL` as the positional GGUF, `CTX` as `--ctx`, and `MMPROJ` as `--mmproj`. `--dflash-file` takes an explicit container path. DFlash-2 drafts up to 15 tokens per cycle by default. Set `MTP=0` to disable DFlash-2.
 - ATEM renders chat and tool calls. A grammar holds the reply to them: a call names one of the request's tools and gives its required parameters (not checked for a tool with more than 6 of them), `tool_choice: required` ends in a call, and with `response_format` the answer is JSON of the schema. Reasoning stays free text. `response_format` together with tools is a 400.

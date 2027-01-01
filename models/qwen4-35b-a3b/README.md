@@ -2,7 +2,7 @@
 
 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), file
 `Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (two parts; keep both in the same folder and point Ruby at the first).
-Text, MTP speculative decoding (the MTP head is in the file; for Qwen's newer 2026-12-07 MTP head, put
+Text, images and video (with `--mmproj`), MTP speculative decoding (the MTP head is in the file; for Qwen's newer 2026-12-07 MTP head, put
 [the separate head file](../../docs/mtp-head.md) next to the model). Seven unsloth UD quants are tested, from UD-IQ2_M to
 UD-Q5_K_XL: see [Quants](#quants). Context goes past 2051 tokens with QSA block selection, as in llama.cpp, and up
 to 1M tokens with the KV cache in host RAM: see [Context and memory](#context-and-memory).

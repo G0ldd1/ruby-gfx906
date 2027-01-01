@@ -208,10 +208,10 @@ What the server supports:
 | `presence_penalty`, `frequency_penalty`, `repeat_penalty` | Yes, off by default. On Qwen, MTP stays on for a request with one |
 | Images (`image_url` content parts, data URLs) | Yes, when the server is started with `--mmproj` |
 | Video (`video_url` content parts) | Yes, on the Qwen models with `--mmproj` ([docs/video.md](video.md)) |
-| Fields sent as `null`, and fields Ruby doesn't use (`n`, `user`, `logit_bias`, `metadata`) | Ignored safely |
+| Fields sent as `null`, and fields Ruby doesn't use (`user`, `metadata`) | Ignored safely |
 | `response_format` (`json_object`, `json_schema`) | Yes, enforced by the grammar ([docs/api.md](api.md#structured-output)) |
 | `logprobs`, `top_logprobs` | Yes ([docs/api.md](api.md#logprobs)) |
-| `n` > 1 | Not supported |
+| `n` > 1, `logit_bias` | Not supported: error 400 |
 | `/v1/responses` | Yes ([docs/api.md](api.md#openai-responses-v1responses)) |
 | `/v1/completions` | Yes: plain text, with `suffix` for [autocomplete](fim.md) |
 

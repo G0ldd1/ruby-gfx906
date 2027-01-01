@@ -134,17 +134,21 @@ a layer split over two, and an f16 cache before q8_0. If nothing reaches the goa
 |---|---|
 | `--ctx N` | This context |
 | `--slots N` | Requests at once, each with the full context |
-| `--kv f16`, `--kv q8_0` | This KV cache |
+| `--preset NAME` | A ready context and slot count: `chat`, `coding`, `agents`, `long` or `throughput` |
+| `--kv f16`, `q8_0`, `tq4` | This KV cache. `tq4` is 4-bit, for Qwen |
+| `--kv-host`, `--host-gib N` | The KV cache in system RAM (Qwen4), and how much RAM there is |
 | `--one-card`, `--split` | Only one card, or only a layer split over two |
-| `--no-mtp` | Without speculative decoding |
+| `--layout NAME` | `auto`, `single`, `layer`, `row` (Qwen4) or `tensor` (Qwen3.8-27B, Muse Glimmer) |
+| `--mtp N`, `--no-mtp` | This draft depth (`auto` or 0 to 7), or none |
+| `--adapter FILE`, `--lora PATH` | Count a LoRA GGUF, or preview a stacked or PEFT one |
 | `--mmproj FILE`, `--no-vision` | Another vision projector, or none. Default: the model's own when it is in the folder |
 | `--free-now` | Plan with the VRAM that is free right now, not with idle cards |
 | `--name NAME` | The model name in the printed command |
 | `--save NAME` | Record it in `ruby-models.json`, for `ruby serve` |
 | `--write FILE.sh` | Write the Docker command to a script |
 
-It doesn't plan the row split (`G9_RSPLIT`), the tensor split (`G9_TSPLIT`), the 4-bit KV cache or a LoRA adapter. Add those to the command
-yourself: [two GPUs](multi-gpu.md), [settings](env.md), [adapters](adapters.md).
+`--save` refuses row split, tensor split and adapter plans, so write those with `--write`. More in [Planning](planning.md#workload-and-hardware-settings);
+about the settings themselves: [two GPUs](multi-gpu.md), [all settings](env.md), [adapters](adapters.md).
 
 ## doctor
 

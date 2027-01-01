@@ -117,7 +117,7 @@ If something is wrong, [`ruby doctor`](utilities.md#doctor) checks the machine, 
 
 ## Settings
 
-Pass these with `-e NAME=value` on `docker run`. [`ruby configure`](utilities.md#configure) can choose the main ones for your cards. [Muse Glimmer](muse-glimmer.md) keeps its KV cache in f16 and has a few settings of its own.
+Pass these with `-e NAME=value` on `docker run`. [`ruby configure`](utilities.md#configure) can choose the main ones for your cards. [Muse Glimmer](muse-glimmer.md) has a few settings of its own. It also takes `KV=q8_0`.
 
 | Variable | Default | What it does |
 |---|---|---|

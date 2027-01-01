@@ -151,8 +151,8 @@ def architecture(t):
                                                                   "Lossless: same output distribution"], t, accent=True))
     o.append(arrow(585, 218, 585, 280, a))
     # serve row
-    o.append(box(32, 512, 520, 96, "Text and image side (vendored llama.cpp, CPU)", ["Tokenizer, chat templates, sampler settings", "Image encoder (mmproj): its rows go to our prefill"], t))
-    o.append(box(600, 512, 568, 96, "g9-server: OpenAI-compatible HTTP",
+    o.append(box(32, 512, 520, 96, "Text and image side (vendored llama.cpp)", ["Tokenizer, chat templates, sampler settings", "Image encoder (mmproj): its rows go to our prefill"], t))
+    o.append(box(600, 512, 568, 96, "g9-server: OpenAI, Ollama, Anthropic, Gemini",
                  ["Tool calls, thinking, streaming", "Prefix reuse + recurrent-state checkpoints between turns"], t))
     o.append(arrow(884, 430, 884, 512, a) + arrow(552, 560, 600, 560, a))
     return svg(W, H, "".join(o), "Ruby architecture")

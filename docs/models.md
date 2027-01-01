@@ -25,6 +25,7 @@ To see what fits before you start, set up a coding agent, check an installation 
 - **[NemoChonk Nano 95B-A7B](../models/nemochonk/README.md)** runs one chat on one 32 GB card, with its MTP head. Thanks to @akashskypatel for the engine in [#112](https://github.com/G0ldd1/ruby-gfx906/pull/112).
 - **[Nemotron-Labs-Cascade-3 30B-A3B](../models/nemotron-cascade3/README.md)** runs one chat on one 32 GB card. Thanks to @akashskypatel for the engine in [#111](https://github.com/G0ldd1/ruby-gfx906/pull/111).
 - **[Gemma 4 26B-A4B](../models/gemma4/README.md)** runs one chat on one 32 GB card, text and pictures, with its MTP head. Thanks to @slvragon for the engine in [#144](https://github.com/G0ldd1/ruby-gfx906/pull/144).
+- **[Muse Glimmer 1.5 30B](muse-glimmer.md)** runs text and still images on one or two cards, with an optional DFlash-2 drafter. Thanks to @brabsmit for the engine in [#60](https://github.com/G0ldd1/ruby-gfx906/pull/60).
 - **[Flint 40B](../models/flint/README.md)** (experimental) runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
 - **[Clef-2](../models/clef-2/README.md)** (experimental) scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
 
@@ -78,7 +79,7 @@ files in the folder, and what `ruby pull` would pick for each model. A GGUF of y
 too:
 
 ```bash
-ruby add mymodel My-Finetune-Q4_K_M.gguf --ctx 32768      # also --mmproj, --kv, --slots, --mtp, --split, --env
+ruby add mymodel My-Finetune-Q4_K_M.gguf --ctx 32768      # also --mmproj, --kv, --slots, --mtp, --split, --env, --args
 ruby remove mymodel                                        # forgets it; the files stay
 ```
 
@@ -126,6 +127,9 @@ one). Switches, each `0` for 2.1.2's behaviour: `RUBY_DOCKER_CMD` (those printed
 count every AMD GPU ROCm sees, in its order), `RUBY_MTP_AUTO` (pulled entries run `--mtp auto`, as the image does),
 `RUBY_HEAD_OPTIONAL` (a failed MTP head download doesn't stop the pull), `RUBY_SERVE_OLLAMA` (`ruby serve` answers
 `/api/tags` and `/api/version` itself).
+
+Defaults for the options: `RUBY_HOST` (`--host`), `RUBY_IDLE_UNLOAD_MIN` (`--idle-unload`), `RUBY_SERVER_BIN` (`--server-bin`), `RUBY_REGISTRY` (`--registry`) and
+`RUBY_VRAM` (`--vram`). `RUBY_HF_ENDPOINT` is a Hugging Face mirror to download from.
 
 Other settings: `RUBY_LOAD_TIMEOUT` (seconds a model may take to load, default 900), `RUBY_QUEUE_TIMEOUT` (seconds a
 request waits for busy models to free a card, not counting its own model's load, default 600), `RUBY_REQUEST_TIMEOUT` (seconds of silence from a model
