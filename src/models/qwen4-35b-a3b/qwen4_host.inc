@@ -1133,6 +1133,8 @@ bool Qwen35::q4_moe(int il, int nt) {
     // The first fused path changed greedy output for Q5_K_XL's all-Q6_K layers, so they stay on layer_moe,
     // unless q4_r11_names packed them for G9_Q6_EXACT (qwen4_q6x.inc). Readers inherit the owner's layout.
     const bool q6x = tg == GGML_TYPE_Q6_K && Wg.L.r11 && Wu.L.r11 && Wd.L.r11 && td == GGML_TYPE_Q6_K;
+    const bool q4x = tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q4_K && Wg.L.r11 && Wu.L.r11 && Wd.L.r11;   // qwen4_q4x.inc
+    if (q4x && (NE > 256 || nt > 64)) return false;
     if (tg == GGML_TYPE_Q6_K && !q6x) {
         static const bool requested = getenv("G9_Q6_FUSE") && atoi(getenv("G9_Q6_FUSE")) != 0;
         if (requested) {
@@ -1149,7 +1151,7 @@ bool Qwen35::q4_moe(int il, int nt) {
     else {
         const bool tg_ok = q6x || tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K ||
                            (iq_fuse && (tg == GGML_TYPE_IQ4_XS || tg == GGML_TYPE_Q3_K || tg == GGML_TYPE_Q2_K));
-        const bool td_ok = td == GGML_TYPE_Q5_K || td == GGML_TYPE_Q6_K ||
+        const bool td_ok = q4x || td == GGML_TYPE_Q5_K || td == GGML_TYPE_Q6_K ||
                            (iq_fuse && (td == GGML_TYPE_IQ4_XS || td == GGML_TYPE_Q4_K));
         if (!tg_ok || !td_ok) return false;
         if (!kq(Wg, tg, E, F) || !kq(Wu, tg, E, F) || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes || !kq(Wd, td, F, E)) return false;
@@ -1168,7 +1170,10 @@ bool Qwen35::q4_moe(int il, int nt) {
     int * ids = msel_.as<int>();
     float * wts = (float *) (ids + (size_t) mnb_ * K), * sg = wts + (size_t) mnb_ * K;
     static const bool r1 = !getenv("G9_ROUTE1") || atoi(getenv("G9_ROUTE1")) != 0;   // 0: router and route as 2 launches
-    if (r1 && q6x && NE <= 256 && nt <= 64)
+    if (q4x)
+        q4x_router(nt, Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), c.expert_weights_scale,
+                   Vv(L(il, "ffn_gate_inp_shexp.weight")), ids, wts, sg, o_.reader ? 64 : 0, st_);
+    else if (r1 && q6x && NE <= 256 && nt <= 64)
         q6x_router(nt, Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), c.expert_weights_scale,
                    Vv(L(il, "ffn_gate_inp_shexp.weight")), ids, wts, sg, o_.reader ? 64 : 0, st_);
     else if (r1 && NE <= 256 && nt <= 64)
@@ -1224,6 +1229,10 @@ bool Qwen35::q4_moe(int il, int nt) {
             throw std::runtime_error("qwen4: incompatible R11 expert layouts");
         if (q6x) {
             q6x_moe(nt, Wg, Wu, Wd, Sg, Su, Sd, ids, wts, sg, y8, hq, shq, out, st_);
+            return true;
+        }
+        if (q4x) {
+            q4x_moe(nt, Wg, Wu, Wd, Sg, Su, Sd, ids, wts, sg, y8, hq, shq, out, st_);
             return true;
         }
         static const bool r25 = q4_opt("G9_R25_ASM");

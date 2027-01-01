@@ -120,7 +120,6 @@ int main(int argc, char ** argv) {
         ok(same && fast_source_layer(48, 48) == 40 && fast_source_layer(40, 40) == 40, "source layers");
         ok(fast_agnes("qwen4exp", "Agnes-3.1-Flash", 256) && !fast_agnes("qwen4exp", "Qwen4-35B-A3B", 256) && !fast_agnes("qwen4exp", "Agnes-3.1-Flash", 512) &&
            !fast_identity("qwen4exp", "Agnes-3.1-Flash", 256), "Agnes by name");
-        unsetenv("G9_FAST"); ok(!fast_agnes_on(), "Agnes: off until asked for"); setenv("G9_FAST", "0", 1); ok(!fast_agnes_on(), "Agnes: 0"); setenv("G9_FAST", "1", 1); ok(fast_agnes_on(), "Agnes: 1");
     }
     {   // the five smaller files: known by one digest of their tensor types
         Table f;

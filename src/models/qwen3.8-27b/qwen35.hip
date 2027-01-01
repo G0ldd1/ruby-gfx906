@@ -3162,6 +3162,9 @@ static bool q4_r11_mmq_ok(const V4Layout & v) {
 }
 
 // Opt in a whole layer at a time, before the one and only upload. Never repack shared or draft weights.
+// G9_Q4_DOWN4: layers whose experts are all Q4_K (half of Agnes 3.1 Flash's in Q4_K_M) packed too, run by qwen4_q4x.inc
+// in layer_moe's own rounding. 0: left on layer_moe.
+static bool q4_down4(const QwenConfig & c) { static const bool on = !getenv("G9_Q4_DOWN4") || atoi(getenv("G9_Q4_DOWN4")); return on && c.n_layer == 48; }
 static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig & c) {
     std::set<std::string> names;
     const char * flag = getenv("G9_R11_PACK");
@@ -3181,12 +3184,14 @@ static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig &
         const auto & g = f.at(L(i, "ffn_gate_exps.weight")), & u = f.at(L(i, "ffn_up_exps.weight")), & d = f.at(L(i, "ffn_down_exps.weight"));
         const bool exact = q6x && g.type == GGML_TYPE_Q6_K && d.type == GGML_TYPE_Q6_K;
         if (g.type != u.type || !(g.type == GGML_TYPE_Q4_K || g.type == GGML_TYPE_Q5_K || exact) ||
-            !(d.type == GGML_TYPE_Q5_K || d.type == GGML_TYPE_Q6_K)) continue;
+            !(d.type == GGML_TYPE_Q5_K || d.type == GGML_TYPE_Q6_K || (d.type == GGML_TYPE_Q4_K && g.type == GGML_TYPE_Q4_K && q4_down4(c)))) continue;
         if (!fits(g, E, F, ne) || !fits(u, E, F, ne) || !fits(d, F, E, ne) ||
             !fits(f.at(L(i, "ffn_gate_shexp.weight")), E, F, 1) || !fits(f.at(L(i, "ffn_up_shexp.weight")), E, F, 1) ||
             !fits(f.at(L(i, "ffn_down_shexp.weight")), F, E, 1)) continue;
         // Q6x replays these stock reductions. Leave other wave tunings on layer_moe.
-        if (exact && (mv_q8_waves(weight_layout(g), true) != 3 ||
+        const bool four = d.type == GGML_TYPE_Q4_K;   // Q4x the same, with 2 waves for down
+        if (four && mv_q8_waves(weight_layout(d), true) != 2) continue;
+        if ((exact || four) && (mv_q8_waves(weight_layout(g), true) != 3 ||
                       mv_q8_waves(weight_layout(f.at(L(i, "ffn_gate_shexp.weight"))), false) != 8 ||
                       mv_q8_waves(weight_layout(f.at(L(i, "ffn_down_shexp.weight"))), false) != 8)) continue;
         names.insert({g.name, u.name, d.name});
@@ -3209,7 +3214,6 @@ static void q4_fast(const GGUFFile & f, const QwenConfig & c, const QwenOptions 
         const auto ft = f.get_int("general.file_type", -1);
         const bool q5 = ft == 17;         // the two XL files by the complete tensor table, the other five by the digest of their types
         if (!((ft == 15 || q5) && fast_matches(f, q5, c.n_layer)) && !(agnes ? fast_agnes_file(f, int(ft)) : fast_file(f, int(ft)))) return;
-        if (agnes && !fast_agnes_on()) { fprintf(stderr, "g9: faster Qwen4 kernels off: not tested on Agnes yet (G9_FAST=1 turns them on)\n"); return; }
         const bool head = o.load_mtp && !o.mtp_path.empty();
         const auto off = [](const char * why) { fprintf(stderr, "g9: faster Qwen4 kernels off: %s\n", why); };
         if (head) {

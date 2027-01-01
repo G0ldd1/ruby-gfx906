@@ -60,7 +60,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | Unset or `1` | On when the file and the setup below match |
 | `0` or anything else | Off: the kernels 2.2.1 uses by default |
 
-Agnes 3.1 Flash has the same layers, 48 of them, and can use the same kernels for Preyazz's IQ4_XS and Q4_K_M and for files with the Q4_K_XL or Q5_K_XL types. They have not been tested on it yet, so there only `G9_FAST=1` turns them on.
+Agnes 3.1 Flash has the same layers, 48 of them, and uses the same kernels with Preyazz's IQ4_XS and Q4_K_M files.
 
 It stays off:
 
@@ -85,6 +85,7 @@ The settings below come from [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53
 | `G9_R11_PACK=1` | Repacks supported K-quant experts at load. Packed experts take precedence over R3 and R9. |
 | `G9_R12_DOWN=1` | With `G9_R11_PACK=1`, stages the packed expert down projection for 2–5 columns. Other widths keep the existing path. |
 | `G9_R27_HC=1` | Stream-ordered inject mixer for 1 to 3 columns. On with `G9_FAST` on one card. |
+| `G9_Q4_DOWN4` | With `G9_R11_PACK=1`, Agnes 3.1 Flash Q4_K_M: fuses the experts of the 24 layers that are all Q4_K, with the stock sum order and rounding, so the output does not change. On by default; `0` turns it off. |
 | `G9_Q6_EXACT=1` | With `G9_R11_PACK=1` on one card: fuses the experts of the all-Q6_K layers (32 to 39 of UD-Q5_K_XL) with the stock sum order and rounding, so the output does not change. On with `G9_FAST` on one card. |
 
 Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The older Q6_K fusion changed greedy output and remains disabled even with `G9_Q6_FUSE=1`. The [fixed-layout HIP launch](#q6_k-gate-and-up-projections) is a separate experiment.

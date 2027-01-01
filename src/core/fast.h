@@ -58,13 +58,8 @@ inline bool fast_identity(const std::string & arch, const std::string & name, in
 }
 
 // Agnes 3.1 Flash: Qwen4-35B-A3B's layers, fine-tuned, with 16 to 19 run three times (48 in all).
-// Opt-in (G9_FAST=1) until the card checks have passed on its files: see fast_agnes_on().
 inline bool fast_agnes(const std::string & arch, const std::string & name, int experts) {
     return arch == "qwen4exp" && name == "Agnes-3.1-Flash" && experts == 256;
-}
-inline bool fast_agnes_on() {
-    const char * v = getenv("G9_FAST");
-    return v && !strcmp(v, "1");
 }
 
 struct FastSwitch { const char * name, * value; };
