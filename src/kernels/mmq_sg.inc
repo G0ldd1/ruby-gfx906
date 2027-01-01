@@ -9,14 +9,16 @@
 // (+27 %) stay on k_mmq_pf (launch: N >= 2048, no split-K).
 // Block order: groups of 8 row blocks, the token tiles inside a group (a group's weights and the tiles' activations
 // stay in L2): -12 % kernel time against plain token-fastest order. Block order only: same bits.
-// SUB: weights with integer sub-scales (k_q4s) and an activation scale per 64 k: K % 256 == 0, no split-K.
+// SUB: weights with integer sub-scales (k_q4s) and an activation scale per 64 k: K % 256 == 0, no split-K. Its activations
+// lie tile by tile in the order of the k loop (k_qx64), and the groups are 2 row blocks: together -14 to -20 % kernel time
+// (MI50, 200 W cap, T 2048), the same bits. Either one alone: 0 to -13 %.
 #include "mmq_sg_asm.inc"
 #include "mmq_sgs_asm.inc"
 template <bool SUB = false>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(3, 3), amdgpu_num_vgpr(84)))
 k_mmq_sg(const int8_t * __restrict__ xq, const float * __restrict__ xd, SplitOut so, int N, int K, int T, int kc,
          float * __restrict__ part, Q8Src q8) {
-    constexpr int TB = 32, GM = 8;
+    constexpr int TB = 32, GM = SUB ? 2 : 8;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64;
     const int L = blockIdx.x + blockIdx.y * gridDim.x, per = GM * gridDim.x, g = L / per, rem = L % per;
     const int gm = min(GM, (int) gridDim.y - g * GM), rb = g * GM + rem % gm, tt = rem / gm;
@@ -43,11 +45,13 @@ k_mmq_sg(const int8_t * __restrict__ xq, const float * __restrict__ xd, SplitOut
     // activations: the tile's first token; byte offsets of token t, k: t K + k (quants), t K / 8 + k / 8 (scales):
     // < 2^31, checked at launch
     const uint64_t yq = (uint64_t) (uintptr_t) (xq + (size_t) t0 * K), yd = (uint64_t) (uintptr_t) (xd + (size_t) t0 * (K / (SUB ? 64 : 32)));
-    const uint32_t kq = (uint32_t) K, kd = (uint32_t) K / (SUB ? 16 : 8);
-    uint32_t koq = (uint32_t) kb, kod = (uint32_t) kb / (SUB ? 16 : 8), oqm = (uint32_t) (nt - 1) * kq + koq, odm = (uint32_t) (nt - 1) * kd + kod;
+    const uint32_t kq = (uint32_t) K, kd = (uint32_t) K / 8;
+    uint32_t koq = (uint32_t) kb, kod = (uint32_t) kb / 8, oqm = (uint32_t) (nt - 1) * kq + koq, odm = (uint32_t) (nt - 1) * kd + kod;
     uint32_t oq, od;
     // the L2 prefetch's per-lane token offset (lane % 32: the tile's tokens, clamped) and its last k
-    const uint32_t ptb = (uint32_t) min(lane % 32, nt - 1) * kq, ptm = ptb + (uint32_t) (ke - 64);
+    // SUB: the line's offset in the next superblock's 2048 bytes, and in the tile's last one
+    const uint32_t ptb = SUB ? (uint32_t) (lane % 32) * 64 + 2048 : (uint32_t) min(lane % 32, nt - 1) * kq;
+    const uint32_t ptm = SUB ? (uint32_t) (lane % 32) * 64 + (uint32_t) (K - 64) * 32 : ptb + (uint32_t) (ke - 64);
     float acc[TB] = {};
     if constexpr (SUB) G9_MMQ_SGS_ASM(acc);
     else G9_MMQ_SG_ASM(acc);
