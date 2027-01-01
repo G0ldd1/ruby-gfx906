@@ -8,7 +8,7 @@
 //    64 lines per instruction, then jumps to it.
 //
 // The HSA entry points below are found before libhsa-runtime64's own ones (they live in the executable, or in a preloaded library).
-// G9_R23_KARG=1 and G9_R23_CODE=1 turn the parts on. If anything fails during set-up, HIP is left as it is. x86-64, gfx906 only.
+// G9_R23_KARG=1 and G9_R23_CODE=1 turn the parts on; g9-server has them on for Qwen4. If anything fails during set-up, HIP is left as it is. x86-64, gfx906 only.
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
 #include <drm/amdgpu_drm.h>
@@ -32,7 +32,8 @@ namespace {
 constexpr uint32_t SLOT = 512;                       // argument slot
 constexpr uint32_t STUB = 256, KD = 192, PAGE = 4096;   // stub slot: code, then its kernel descriptor
 int env(const char * n, int d) { const char * v = getenv(n); return v ? atoi(v) : d; }
-const bool want_karg = env("G9_R23_KARG", 0) == 1, want_code = env("G9_R23_CODE", 0) == 1, on = want_karg || want_code, stats = env("G9_R23_STATS", 0) == 1;
+bool want_karg = env("G9_R23_KARG", 0) == 1, want_code = env("G9_R23_CODE", 0) == 1, on = want_karg || want_code;   // set before the first HIP call, never after
+const bool stats = env("G9_R23_STATS", 0) == 1;
 struct Kernel { uint32_t args = 0, size = 0; uint64_t entry = 0, stub = 0, owner = 0; };
 struct Card { hsa_agent_t gpu{}; hsa_amd_hdp_flush_t hdp{}; int render = -1; char * pool = nullptr; size_t pool_size = 0, pool_used = 0; };
 Card cards[4]; int n_cards = 0;   // every gfx906 the process sees; more than four: the others keep HIP's own path
@@ -186,6 +187,8 @@ void doorbell(hsa_signal_t s, int64_t v) {
     }
 }
 } // namespace
+// both parts on unless the environment says otherwise: before the first HIP call of the process
+namespace g9 { void launch_vram_default() { want_karg = env("G9_R23_KARG", 1) == 1; want_code = env("G9_R23_CODE", 1) == 1; on = want_karg || want_code; } }
 namespace g9 { int launch_vram_on() { return want_karg | want_code << 1; } }   // called at start-up: keeps this file in the link
 
 #define G9_HSA extern "C" __attribute__((visibility("default")))
