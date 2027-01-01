@@ -388,7 +388,7 @@ Off by default and read once. The results do not change. With two cards, both us
 
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
-| `G9_R23_KARG` | 0 | Copies each launch's arguments to CPU-visible VRAM before the doorbell. | 1 turns it on. | opt-in |
+| `G9_R23_KARG` | 0 | Copies each launch's arguments to CPU-visible VRAM before the doorbell. | 1 turns it on. With `G9_R23_CODE=1`, one MI50 at 150 W, `bench6.py`: a UD-Q4_K_XL file of a model derived from Qwen4-35B-A3B, `--mtp 4`, 196,608 tokens of context: 252 to 265 tok/s. Same replies. | opt-in |
 | `G9_R23_COHERENT` | 1 | Asks for coherent VRAM for those arguments, and does without it where the driver refuses. | 0 never asks, for tests. | default |
 | `G9_R23_CODE` | 0 | A stub in front of each kernel loads its code with a few wide reads. | 1 turns it on. | opt-in |
 
