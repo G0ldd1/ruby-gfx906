@@ -12,12 +12,16 @@
 // SUB: weights with integer sub-scales (k_q4s) and an activation scale per 64 k: K % 256 == 0, no split-K. Its activations
 // lie tile by tile in the order of the k loop (k_qx64), and the groups are 2 row blocks: together -14 to -20 % kernel time
 // (MI50, 200 W cap, T 2048), the same bits. Either one alone: 0 to -13 %.
+// A second loop adds the mins (k_q4s's wm, k_xs16's xm and mf, mq columns): fp16 pairs in fp32 sums (v_dot2_f32_f16), the
+// acc in units of 1 / mf[t], a power of two. As a GEMM of their own in fp32 they took 1.7 times as long.
 #include "mmq_sg_asm.inc"
 #include "mmq_sgs_asm.inc"
+#include "mmq_sgm_asm.inc"
 template <bool SUB = false>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(3, 3), amdgpu_num_vgpr(84)))
 k_mmq_sg(const int8_t * __restrict__ xq, const float * __restrict__ xd, SplitOut so, int N, int K, int T, int kc,
-         float * __restrict__ part, Q8Src q8) {
+         float * __restrict__ part, Q8Src q8, const uint8_t * __restrict__ wm = nullptr, const uint32_t * __restrict__ xm = nullptr,
+         const float * __restrict__ mf = nullptr, int mq = 0) {
     constexpr int TB = 32, GM = SUB ? 2 : 8;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64;
     const int L = blockIdx.x + blockIdx.y * gridDim.x, per = GM * gridDim.x, g = L / per, rem = L % per;
@@ -55,6 +59,18 @@ k_mmq_sg(const int8_t * __restrict__ xq, const float * __restrict__ xd, SplitOut
     float acc[TB] = {};
     if constexpr (SUB) G9_MMQ_SGS_ASM(acc);
     else G9_MMQ_SG_ASM(acc);
+    if constexpr (SUB) {
+#pragma unroll
+        for (int t = 0; t < TB; ++t) acc[t] *= mf[min(t0 + t, T - 1)];
+        const uint64_t ma = (uint64_t) (uintptr_t) wm, yq = (uint64_t) (uintptr_t) (xm + (size_t) t0 * (mq / 2));
+        const i4v rw = {(int) (uint32_t) ma, (int) (uint32_t) (ma >> 32), -1, 0x00020000};
+        uint32_t sw = 0, cnt = (uint32_t) mq / 32, oq = 0;   // 32 columns a step: 4096 bytes of wm, 2048 of xm
+        const uint32_t swl = (cnt - 1) * 4096, wmo = (uint32_t) (nr / 64) * (cnt * 4096) + 16 * lane;
+        const uint32_t ptb = (uint32_t) (lane % 32) * 64 + 2048 - 128, ptm = (uint32_t) (lane % 32) * 64 + swl / 2;   // oq is 2 tokens ahead
+        G9_MMQ_SGM_ASM(acc);
+#pragma unroll
+        for (int t = 0; t < TB; ++t) acc[t] *= 1.0f / mf[min(t0 + t, T - 1)];
+    }
     const int n = n0 + lane;
     if (n >= N) return;
     if (part) {
