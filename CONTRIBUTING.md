@@ -24,6 +24,8 @@ chunks after it, and a short prompt never reaches the second.
 - Compare against a same-day llama.cpp baseline on the same file and the same power cap.
 - Report decode (tok/s), pp512 and pp8192, plus the power cap and clocks if prefill is power-bound.
 
+New speeds go into `models/speeds.json`, and a script writes the README from it: [Updating the README](docs/updating-the-readme.md).
+
 ## Commits
 
 One change a commit, with the measured effect in the message.

@@ -16,18 +16,22 @@
 ## Chat benchmarks
 
 [Ruby 2.2.0 measurements](../bench/2.2.0.md) cover five models, including quality checks for Inkling.
-The table below is Ruby against upstream llama.cpp at 150 W: Ruby 2.2.5 for NemoChonk, Nemotron Cascade-3, Muse Glimmer and Gemma 4, 2.2.2 for the rest. The pages it links to have older measurements, with their dates.
+The table below is Ruby against upstream llama.cpp at 150 W, with the version each row was measured on. The pages it links to have older measurements, with their dates.
 
-| Model | Decode, Ruby vs llama.cpp | Folder |
-|---|--:|---|
-| NemoChonk Nano 95B-A7B (UD-IQ2_XXS) | 67.1 vs 55.1 tok/s (1.2×); 79.1 with MTP (1.4×) | [nemochonk](nemochonk/README.md) |
-| Qwen4-35B-A3B (UD-Q4_K_XL; 7 quants on its page) | 139 vs 69.4 tok/s (2.0×); 257 with MTP (3.7×) | [qwen4-35b-a3b](qwen4-35b-a3b) |
-| Nemotron-Labs-Cascade-3 30B-A3B (IQ4_NL) | 129 vs 111 tok/s (1.2×) | [nemotron-cascade3](nemotron-cascade3/README.md) |
-| Muse Glimmer 1.5 30B (Q4_K_M) | 33.6 vs 24.6 tok/s (1.4×); 70.1 with DFlash-2 (2.8×) | [setup](../docs/muse-glimmer.md) |
-| Qwen3.8-27B (UD-IQ3_XXS) | 36.7 vs 18.9 tok/s (1.9×); 58.8 with MTP (3.1×) | [qwen3.8-27b](qwen3.8-27b) |
-| Gemma 4 26B-A4B (UD-Q4_K_XL) | 119 vs 80.8 tok/s (1.5×); 216 with MTP (2.7×; llama.cpp with the same head: 135) | [gemma4](gemma4/README.md) |
-| Inkling 2 Mini (UD-Q4_K_XL) | 92.4 vs 42.2 tok/s (2.2×) | [inkling-2-mini](inkling-2-mini) |
-| Qwen3.5 9B and 4B (IQ4_XS) | 104 vs 85.8 tok/s (1.2×) and 164 vs 115 tok/s (1.4×) | [qwen3.5](qwen3.5/README.md) |
+<!-- speeds: models, from models/speeds.json by scripts/readme.py -->
+| Model | Decode, Ruby vs llama.cpp | Ruby |
+|---|--:|--:|
+| [NemoChonk Nano 95B-A7B](nemochonk/README.md) (UD-IQ2_XXS) | 67.1 vs 55.1 tok/s (1.2×); 79.1 with MTP (1.4×) | 2.2.5 |
+| [Flint 40B](flint/README.md) (UD-Q4_K_XL) | 132 tok/s (1.6×) | 2.2.2 |
+| [Qwen4-35B-A3B](qwen4-35b-a3b/README.md) (UD-Q4_K_XL; 7 files in the README) | 139 vs 69.4 tok/s (2.0×); 257 with MTP (3.7×) | 2.2.2 |
+| [Nemotron-Labs-Cascade-3 30B-A3B](nemotron-cascade3/README.md) (IQ4_NL) | 129 vs 111 tok/s (1.2×) | 2.2.5 |
+| [Muse Glimmer 1.5 30B](../docs/muse-glimmer.md) (Q4_K_M) | 33.6 vs 24.6 tok/s (1.4×); 70.1 with DFlash-2 (2.8×) | 2.2.5 |
+| [Qwen3.8-27B](qwen3.8-27b/README.md) (unsloth UD-IQ3_XXS; 4 files in the README) | 36.7 vs 18.9 tok/s (1.9×); 58.8 with MTP (3.1×) | 2.2.2 |
+| [Gemma 4 26B-A4B](gemma4/README.md) (unsloth UD-Q4_K_XL) | 119 vs 80.8 tok/s (1.5×); 216 with MTP (2.7×) | 2.2.5 |
+| [Inkling 2 Mini](inkling-2-mini/README.md) (unsloth UD-Q4_K_XL; 2 files in the README) | 92.4 vs 42.2 tok/s (2.2×) | 2.2.2 |
+| [Qwen3.5-9B](qwen3.5/README.md) (IQ4_XS) | 104 vs 85.8 tok/s (1.2×); 141 with MTP (1.6×) | 2.2.2 |
+| [Qwen3.5-4B](qwen3.5/README.md) (IQ4_XS) | 164 vs 115 tok/s (1.4×); 210 with MTP (1.8×) | 2.2.2 |
+<!-- speeds: end of models -->
 
 [`kld.sh`](kld.sh) is the quality gate for any file; each folder's `bench.sh` runs its speed comparison. The
 benchmark results are in [bench/](../bench/README.md). Model files are not in this repository: each folder links to where

@@ -4,7 +4,7 @@
     "each GPU tier (1x16, 1x32, 2x16, 2x32 GB cards). Sizes and sha256 are Hugging Face's LFS metadata at the pinned",
     "revision. vram: what Ruby's fit check reported loading the quant (weights_gb, buffers_gb) and its KV cache in KiB",
     "a token with MTP on and an f16 cache (kv_kib); the router plans with these. Tiers are tried biggest first.",
-    "speed: Ruby 2.2.2 on one MI50 32 GB at 150 W, as in the README; - where there is no such figure.",
+    "speed: on one MI50 32 GB at 150 W, written from models/speeds.json by scripts/readme.py; - where there is no such figure.",
     "images: for a model whose projector ruby pull does not fetch, where it is.",
     "host_ram_gb: system RAM the model needs besides the GPU (Qwen4's per-layer embeddings).",
     "type: chat, or embed / rerank (g9-server --embed / --rerank: /v1/embeddings, /v1/rerank). Their vram numbers are estimates from the file size."
@@ -51,7 +51,7 @@
           "files": [
             {"path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "size": 24719106144, "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"},
             {"path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", "size": 11520258240, "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4", "host": true}]},
-        "UD-Q5_K_XL": {"speed": "119 tok/s, 208 with MTP", "vram": {"weights_gb": 27.4, "buffers_gb": 2.4, "kv_kib": 26}, "host_ram_gb": 16,
+        "UD-Q5_K_XL": {"speed": "119 tok/s, 232 with MTP", "vram": {"weights_gb": 27.4, "buffers_gb": 2.4, "kv_kib": 26}, "host_ram_gb": 16,
           "files": [
             {"path": "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf", "size": 27838636640, "sha256": "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a"},
             {"path": "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf", "size": 15360344256, "sha256": "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e", "host": true}]}
