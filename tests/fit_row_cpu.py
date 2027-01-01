@@ -16,6 +16,7 @@ src = src[:src.index('static size_t mat_bytes(')] + src[src.index('FitPlan fit_q
 shim = r"""
 #include "fit.h"
 #include "split_plan.h"
+#include "tsplit_cut.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -23,12 +24,13 @@ shim = r"""
 #include <stdexcept>
 namespace g9 {
 GGUFFile::~GGUFFile() = default;
-void GGUFFile::open(const std::string &) { std::abort(); }
+void GGUFFile::open(const std::string &, bool) { std::abort(); }
 const TensorInfo *GGUFFile::find(const std::string &s) const {
     for (auto &t : tensors()) if (t.name==s) return &t;
     return nullptr;
 }
 static size_t mat_bytes(const TensorInfo &t) { return t.nbytes; }
+static bool kernels_match_device(int, std::string &) { return true; }
 static size_t q8_bytes(int64_t k) { return k/32*36; }
 static int dev=0;
 static int ndev=2;
@@ -145,7 +147,8 @@ int main() {
 }
 """
 cmd = ['g++','-std=c++17','-ffunction-sections','-fdata-sections','-Wl,--gc-sections',
-       '-I'+str(core),'-I'+str(root/'third_party/llama.cpp/ggml/include'),
+       '-I'+str(core),*('-I'+str(d) for d in sorted((root/'src/models').iterdir()) if d.is_dir()),
+       '-I'+str(root/'third_party/llama.cpp/ggml/include'),
        str(core/'config.cpp'),'-x','c++','-','-o',str(args.out)]
 if args.dry_run:
     print(*cmd)
