@@ -244,8 +244,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
 | `G9_GEMMA_GEMM` | 1 | Prompts of more than 16 tokens in batched matmuls. `0`: through the decode kernels, slower and with decode's bits. | Checks. | default |
-| `G9_GEMMA_DRAFT_WORTH` | 0.6 | The MTP head drafts one more token while the chance that the chain holds that far, learnt from the reply so far, is above this. `0`: always the whole `--mtp` depth. | A/B. | default |
-| `G9_GEMMA_BAND` | 256 | Tokens a step of a sliding layer's prompt attention. | A/B. | default |
+| `G9_GEMMA_DRAFT_WORTH` | 0.5 | The MTP head drafts one more token while the chance that the chain holds that far, learnt from the reply so far, is above this. `0`: always the whole `--mtp` depth. | A/B. | default |
 | `G9_GEMMA_PROF` | 0 | `1`: the time of each section of a pass, printed when the model unloads. Syncs after every section, so the whole is slower. | Profiling. | debug |
 
 ## Generation tools (g9-gen, g9-server)

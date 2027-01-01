@@ -1,4 +1,6 @@
 #include "gemma4.h"
+#include "gemma4_mv.h"
+#include "gemma4_wide.h"
 #include "dgraph.h"
 #include "gemm.h"
 #include "model.h"
@@ -10,7 +12,6 @@
 #include <cstring>
 #include <filesystem>
 #include <hip/hip_fp16.h>
-#include <rocblas/rocblas.h>
 #include <set>
 #include <stdexcept>
 #include <type_traits>
@@ -20,8 +21,10 @@ namespace {
 
 constexpr int EXPERTS = 128, TOP = 8, PAD = 8;   // PAD: an expert's rows of a prompt pass are filled up to a multiple of it
 // pieces a kv head's keys are cut in: a sliding layer's window, a global layer's whole context
-constexpr int PARTS_SWA = 16, PARTS_FULL = 256;
-constexpr int TILE = 2048;                        // keys a matmul of the prompt attention takes (attention_wide)
+constexpr int PARTS_SWA = 18, PARTS_FULL = 256;   // pieces of 64 keys that the windows of a pass touch
+constexpr int QUAD = 6;      // columns up to which four matrices go in one launch: with more the kernel for that runs out of registers
+constexpr int FULL = 640;    // from so many tokens on a sliding layer's waves take both q heads of a kv head
+constexpr int NEAR = 2048;   // up to so many keys a wave of a global layer takes few q rows, past them all eight heads of a kv head
 
 #define G4_CAS __attribute__((address_space(4)))   // constant memory: uniform reads become scalar loads
 
@@ -81,6 +84,22 @@ __device__ __forceinline__ void best64(float & v, int & i) {
     v = bv;
     i = bi;
 }
+// Blocks past a launch's own read the start of the matrix the next launch multiplies by into the card's cache, while the memory would
+// wait for the launch's few waves: a wave takes 16 KB
+__device__ __forceinline__ void fetch16k(const uint8_t * m, int wave) {
+#ifdef __HIP_DEVICE_COMPILE__
+    const uint8_t * p = m + (size_t) wave * 16384 + threadIdx.x % 64 * 16;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t * q = p + i * 4096;
+        asm volatile("global_load_dwordx4 v[24:27], %0, off\n global_load_dwordx4 v[24:27], %0, off offset:1024\n global_load_dwordx4 v[24:27], %0, off offset:2048\n "
+                     "global_load_dwordx4 v[24:27], %0, off offset:3072" :: "v"(q) : "v24", "v25", "v26", "v27", "memory");
+    }
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#endif
+}
+struct Ahead { const uint8_t * m; int rows; };   // the launch's own rows (grid.y) come first; m null: none past them
+#define G4_AHEAD(waves) if ((int) blockIdx.y >= ahead.rows) { fetch16k(ahead.m, ((blockIdx.y - ahead.rows) * gridDim.x + blockIdx.x) * (waves) + threadIdx.x / 64); return; }
 struct Add { template <class T> __device__ __forceinline__ T operator()(T a, T b) const { return a + b; } };
 struct Max { __device__ __forceinline__ float operator()(float a, float b) const { return fmaxf(a, b); } };
 __device__ __forceinline__ float sum64(float a) { return fold64(a, Add()); }
@@ -187,7 +206,8 @@ __global__ void G4_BLOCK(64, 2) k_g4_heads(float * __restrict__ qo, const float 
 template <int I>
 __global__ void G4_BLOCK(256, 2) k_g4_mid(const float * __restrict__ x, const float * __restrict__ a, float * __restrict__ r, void * __restrict__ dense, void * __restrict__ moe,
                          float * __restrict__ route, const float * __restrict__ post, const float * __restrict__ w_dense, const float * __restrict__ w_moe,
-                         const float * __restrict__ w_route, float eps, float gain) {
+                         const float * __restrict__ w_route, float eps, float gain, Ahead ahead) {
+    G4_AHEAD(4)
     __shared__ float l0[4], l1[4];
     const int t = threadIdx.x;
     const size_t off = (size_t) blockIdx.y * 256 * I + t;
@@ -217,7 +237,9 @@ __global__ void G4_BLOCK(256, 2) k_g4_mid(const float * __restrict__ x, const fl
 template <int I>
 __global__ void G4_BLOCK(256, 1) k_g4_last(float * __restrict__ x, const float * __restrict__ r, const float * __restrict__ dense, const float * __restrict__ experts,
                           const float * __restrict__ weights, const int * __restrict__ perm, const float * __restrict__ w_dense, const float * __restrict__ w_moe,
-                          const float * __restrict__ w_post, float scale, void * __restrict__ next, float * __restrict__ hidden, const float * __restrict__ w_next, float eps) {
+                          const float * __restrict__ w_post, float scale, void * __restrict__ next, float * __restrict__ hidden, const float * __restrict__ w_next, float eps,
+                          Ahead ahead) {
+    G4_AHEAD(4)
     __shared__ float l0[4], l1[4], l2[4], l3[4];
     const int row = blockIdx.y, t = threadIdx.x;
     const size_t off = (size_t) row * 256 * I + t;
@@ -226,15 +248,16 @@ __global__ void G4_BLOCK(256, 1) k_g4_last(float * __restrict__ x, const float *
     if (experts) {
         float m[I], cd[I], cm[I], s = 0, z = 0;
         G4_I { m[i] = 0; cd[i] = w_dense[t + 256 * i]; cm[i] = w_moe[t + 256 * i]; }
-#pragma unroll 2
+        float y[TOP][I], w[TOP];   // all of them in flight
+#pragma unroll
         for (int e = 0; e < TOP; ++e) {
             const int j = row * TOP + e;
             const float * o = experts + (size_t) (perm ? perm[j] : j) * 256 * I + t;
-            const float w = weights[j];
-            float y[I];
-            G4_I y[i] = o[256 * i];
-            G4_I m[i] += y[i] * w;
+            w[e] = weights[j];
+            G4_I y[e][i] = o[256 * i];
         }
+#pragma unroll
+        for (int e = 0; e < TOP; ++e) G4_I m[i] += y[e][i] * w[e];
         G4_I { s += m[i] * m[i]; z += d[i] * d[i]; }
         s = inv_rms(s, l0, 256 * I, eps);
         z = inv_rms(z, l1, 256 * I, eps);
@@ -267,110 +290,140 @@ __global__ void k_g4_copy(float * y, const float * x, int n) {
     for (int i = threadIdx.x; i < n; i += 256) y[i] = x[i];
 }
 
-// Decode attention, softmax(q . k) v over the keys a layer sees, in two launches. A block is one wave with one piece of a kv
-// head's keys, for the G q heads that share them, so each key is read once. It works 64 keys at a time: first a lane takes a key
-// (the scores: no exchange between lanes), then a lane takes hd / 64 values (the weighted sum). The pieces are cut by the row's
-// position alone: a prompt pass of a few tokens and a decode step add the keys in the same order. part [row][piece][q head]: the
-// unnormalised value sum (hd), its maximum and its weight sum (online softmax).
-template <int HD, int G, int PARTS>
+// Decode attention, softmax(q . k) v over the keys a layer sees, in two launches. The keys are cut into pieces of 64 2^s at multiples of that
+// in the text, so the rows of a check, whose windows begin a token apart, share their pieces. A block is one wave with one piece of a kv
+// head's keys, for G of the q heads that use them in NR rows: the keys and values are read once for all of those. It works 64 keys at a
+// time: first a lane takes a key (the scores: no exchange between lanes), then a lane takes hd / 64 values (the weighted sum). Keys
+// outside a row's window weigh nothing. The pieces and their order follow from the row's position alone, so a check and a decode step
+// add the same numbers in the same order, whatever G and NR. part [row][piece][q head]: the unnormalised value sum (hd), its maximum
+// and its weight sum (online softmax).
+struct Span {   // of a row's keys: positions lo .. pos in pieces first .. last, of `len` keys
+    int lo, pos, len, first, last;
+    __host__ __device__ Span(int p, int window, int parts) : lo(window && p >= window ? p - window + 1 : 0), pos(p), len(64) {
+        if (!window) while (p / len >= parts) len *= 2;
+        first = lo / len;
+        last = p / len;
+    }
+};
+template <int HD, int G, int NR, int PARTS>
 __global__ void G4_BLOCK(64, 2) k_g4_attn(float * __restrict__ part, const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V,
-                          const int * base, int kv_heads, int window, int ring, int w) {   // w: values between cache rows
-    constexpr int R = HD / 64;
-    __shared__ float weight[64][G];
-    const int kh = blockIdx.x, row = blockIdx.y, piece = blockIdx.z, lane = threadIdx.x;
-    const int pos = *base + row, heads = kv_heads * G;
-    const int lo = window ? max(0, pos - window + 1) : 0, n = pos + 1 - lo;
-    const int len = ((n + PARTS - 1) / PARTS + 63) / 64 * 64, j0 = min(n, piece * len), j1 = min(n, j0 + len);
-    float * p = part + (((size_t) row * PARTS + piece) * heads + kh * G) * (HD + 64);
-    if (j0 >= j1) {
-        if (lane < G) { p[lane * (HD + 64) + HD] = -INFINITY; p[lane * (HD + 64) + HD + 1] = 0; }
-        return;
+                          const int * base, int nt, int heads, int kv_heads, int window, int ring, int w) {   // w: values between cache rows
+    constexpr int R = HD / 64, U = G * NR;   // u: a q head of a row
+    __shared__ float weight[64][U];
+    const int h0 = blockIdx.x * G, kh = h0 / (heads / kv_heads), r0 = blockIdx.y * NR, lane = threadIdx.x;
+    const Span s0(*base + r0, window, PARTS);
+    const int piece = Span(*base, window, PARTS).first + blockIdx.z, rows = min(NR, nt - r0), end = s0.pos + rows - 1;   // end: the newest row's own key
+    if (piece < s0.first || piece * s0.len > end) return;
+    const float * qg = q + ((size_t) r0 * heads + h0) * HD;
+    auto into = [&](int u) { return part + (((size_t) (r0 + u / G) * PARTS + blockIdx.z) * heads + h0 + u % G) * (HD + 64); };
+    // few q rows: in the wave's registers, read by lane number without a trip to memory; else through the scalar cache
+    constexpr bool held = U <= 4;
+    float qv[held ? U * R : 1];
+    if constexpr (held)
+#pragma unroll
+        for (int u = 0; u < U; ++u)
+#pragma unroll
+            for (int r = 0; r < R; ++r) qv[u * R + r] = qg[((size_t) min(u / G, rows - 1) * heads + u % G) * HD + 64 * r + lane];
+    const G4_CAS float * qs[U];
+#pragma unroll
+    for (int u = 0; u < U; ++u) qs[u] = (const G4_CAS float *) (qg + ((size_t) min(u / G, rows - 1) * heads + u % G) * HD);
+    float a[U][R], m[U], d[U];
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+        m[u] = -INFINITY;
+        d[u] = 0;
+#pragma unroll
+        for (int r = 0; r < R; ++r) a[u][r] = 0;
     }
-    const G4_CAS float * qs = (const G4_CAS float *) (q + ((size_t) row * heads + kh * G) * HD);
-    float a[G][R], m[G], d[G];
+    const int t1 = min(piece * s0.len + s0.len, end + 1);
+    for (int t = piece * s0.len; t < t1; t += 64) {
+        const int key = min(t + lane, end);
+        const size_t at = (size_t) (t % ring) * w + kh * HD;   // a ring holds whole tiles
+        const __half * k = K + at + (size_t) (key - t) * w;
+        float s[U];
 #pragma unroll
-    for (int g = 0; g < G; ++g) {
-        m[g] = -INFINITY;
-        d[g] = 0;
+        for (int u = 0; u < U; ++u) s[u] = 0;
+        constexpr int KL = U > 4 ? 4 : U > 1 ? 8 : 16;   // a key's loads in flight, eight values each
+#pragma clang loop unroll(disable)
+        for (int i = 0; i < HD; i += 8 * KL) {   // unrolled, every load would be in flight at once, in registers there are not
+            uint4 b[KL];
 #pragma unroll
-        for (int r = 0; r < R; ++r) a[g][r] = 0;
-    }
-    for (int t = j0; t < j1; t += 64) {
-        const int cnt = min(64, j1 - t);
-        const bool mine = lane < cnt;
-        const __half * k = K + (size_t) ((lo + t + (mine ? lane : 0)) % ring) * w + kh * HD;
-        float s[G];
+            for (int c = 0; c < KL; ++c) b[c] = *(const uint4 *) (k + i + 8 * c);
 #pragma unroll
-        for (int g = 0; g < G; ++g) s[g] = 0;
-        for (int i = 0; i < HD; i += 32) {   // four loads in flight
-            uint4 b[4];
-#pragma unroll
-            for (int c = 0; c < 4; ++c) b[c] = *(const uint4 *) (k + i + 8 * c);
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
+            for (int c = 0; c < KL; ++c) {
                 const uint32_t h[4] = {b[c].x, b[c].y, b[c].z, b[c].w};
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const float2 f = __half22float2(__builtin_bit_cast(__half2, h[j]));
 #pragma unroll
-                    for (int g = 0; g < G; ++g) s[g] = fmaf(f.y, qs[g * HD + i + 8 * c + 2 * j + 1], fmaf(f.x, qs[g * HD + i + 8 * c + 2 * j], s[g]));
+                    for (int u = 0; u < U; ++u) {
+                        const int e = i + 8 * c + 2 * j;
+                        if constexpr (held) s[u] = fmaf(f.y, lane_at(qv[u * R + e / 64], e % 64 + 1), fmaf(f.x, lane_at(qv[u * R + e / 64], e % 64), s[u]));
+                        else s[u] = fmaf(f.y, qs[u][e + 1], fmaf(f.x, qs[u][e], s[u]));
+                    }
                 }
             }
         }
 #pragma unroll
-        for (int g = 0; g < G; ++g) {
-            const float mx = fmaxf(fold64(mine ? s[g] : -INFINITY, Max()), m[g]);
-            const float u = expf(m[g] - mx), e = mine ? expf(s[g] - mx) : 0.0f;
-            weight[lane][g] = e;
-            d[g] = d[g] * u + sum64(e);
-            m[g] = mx;
+        for (int u = 0; u < U; ++u) {
+            const int pos = s0.pos + u / G;
+            const bool mine = t + lane <= min(pos, end) && (!window || t + lane > pos - window);
+            const float mx = fmaxf(fold64(mine ? s[u] : -INFINITY, Max()), m[u]);
+            const float f = expf(m[u] - mx), e = mine ? expf(s[u] - mx) : 0.0f;
+            weight[lane][u] = e;
+            d[u] = d[u] * f + sum64(e);
+            m[u] = mx;
 #pragma unroll
-            for (int r = 0; r < R; ++r) a[g][r] *= u;
+            for (int r = 0; r < R; ++r) a[u][r] *= f;
         }
         __syncthreads();
-        constexpr int FL = G > 2 ? 2 : 4;   // keys' loads in flight: with 8 q heads four no longer fit in the registers
+        constexpr int FL = U > 4 ? 4 : U * R > 8 ? 4 : U > 1 || R > 4 ? 8 : 16;   // keys' loads in flight: as many as the registers hold
+        const int cnt = min(64, t1 - t);
+#pragma clang loop unroll(disable)
         for (int j = 0; j < 64; j += FL) {   // a lane holds values 2 lane, 2 lane + 1 of every 128
             if (j >= cnt) break;
             uint32_t b[FL][R / 2];
 #pragma unroll
             for (int c = 0; c < FL; ++c) {
-                const uint32_t * v = (const uint32_t *) (V + (size_t) ((lo + t + min(j + c, cnt - 1)) % ring) * w + kh * HD) + lane;
+                const uint32_t * v = (const uint32_t *) (V + at + (size_t) min(j + c, cnt - 1) * w) + lane;
 #pragma unroll
                 for (int r = 0; r < R / 2; ++r) b[c][r] = v[64 * r];
             }
 #pragma unroll
             for (int c = 0; c < FL; ++c)
 #pragma unroll
-                for (int g = 0; g < G; ++g) {
-                    const float e = weight[j + c][g];   // 0 past the last key
+                for (int u = 0; u < U; ++u) {
+                    const float e = weight[j + c][u];   // 0 past the last key
 #pragma unroll
                     for (int r = 0; r < R / 2; ++r) {
                         const float2 f = __half22float2(__builtin_bit_cast(__half2, b[c][r]));
-                        a[g][2 * r] = fmaf(f.x, e, a[g][2 * r]);
-                        a[g][2 * r + 1] = fmaf(f.y, e, a[g][2 * r + 1]);
+                        a[u][2 * r] = fmaf(f.x, e, a[u][2 * r]);
+                        a[u][2 * r + 1] = fmaf(f.y, e, a[u][2 * r + 1]);
                     }
                 }
         }
         __syncthreads();
     }
 #pragma unroll
-    for (int g = 0; g < G; ++g) {
+    for (int u = 0; u < U; ++u) {
+        if (u / G >= rows) break;
+        float * p = into(u);
 #pragma unroll
-        for (int r = 0; r < R; ++r) p[g * (HD + 64) + 128 * (r / 2) + 2 * lane + r % 2] = a[g][r];
-        if (lane < 2) p[g * (HD + 64) + HD + lane] = lane ? d[g] : m[g];
+        for (int r = 0; r < R; ++r) p[128 * (r / 2) + 2 * lane + r % 2] = a[u][r];
+        if (lane < 2) p[HD + lane] = lane ? d[u] : m[u];
     }
 }
-// the pieces of a head and row added in order (four waves, a quarter of them each) and q8_1 of the result. Pieces past the last
-// key were not written
+// the pieces of a head and row added in order (four waves, a quarter of them each) and q8_1 of the result
 template <int HD, int PARTS>
-__global__ void G4_BLOCK(256, 2) k_g4_attn_sum(void * out, const float * __restrict__ part, const int * base, int heads, int window) {
+__global__ void G4_BLOCK(256, 2) k_g4_attn_sum(void * out, const float * __restrict__ part, const int * base, int heads, int window, Ahead ahead) {
+    G4_AHEAD(4)
     constexpr int R = HD / 64;
     __shared__ float l[4], sum[4][HD];
     const int head = blockIdx.x, row = blockIdx.y, wave = threadIdx.x / 64, lane = threadIdx.x % 64;
-    const int pos = *base + row, n = window ? min(window, pos + 1) : pos + 1, len = ((n + PARTS - 1) / PARTS + 63) / 64 * 64;
-    const int used = (n + len - 1) / len, each = (used + 3) / 4, j0 = min(used, wave * each), j1 = min(used, j0 + each);
-    const float * p = part + ((size_t) row * PARTS * heads + head) * (HD + 64);
+    const Span s(*base + row, window, PARTS);
+    const int used = s.last - s.first + 1, each = (used + 3) / 4, j0 = min(used, wave * each), j1 = min(used, j0 + each);
     const size_t step = (size_t) heads * (HD + 64);
+    const float * p = part + ((size_t) row * PARTS * heads + head) * (HD + 64) + (s.first - Span(*base, window, PARTS).first) * step;
     float mx = -INFINITY;
     for (int j = j0 + lane; j < j1; j += 64) mx = fmaxf(mx, p[j * step + HD]);
     mx = fold64(mx, Max());
@@ -409,75 +462,6 @@ __global__ void G4_BLOCK(256, 2) k_g4_attn_sum(void * out, const float * __restr
     for (int i = threadIdx.x; i < HD; i += 256) pack_q8(out, off + i, (sum[0][i] + sum[1][i] + sum[2][i] + sum[3][i]) / d);
 }
 
-// Prompt attention goes through two batched GEMMs (attention_wide), a kv head a batch. The rows of its G q heads:
-// x [nt][heads][hd] -> y [kv head][nt G][hd]
-__global__ void k_g4_take_q(__half * __restrict__ y, const float * __restrict__ x, int G, int heads, int hd) {
-    const int t = blockIdx.y, head = blockIdx.z, i = blockIdx.x * 64 + threadIdx.x, nt = gridDim.y;
-    y[((size_t) (head / G) * nt * G + t * G + head % G) * hd + i] = __float2half(x[((size_t) t * heads + head) * hd + i]);
-}
-// a tile's sums into the result: y = y a + x b, a and b from the row's TileState
-struct TileState { float m, d, a, b; };   // of the keys so far: the largest score, the sum of exp(score - m); then this tile's weights
-__global__ void k_g4_put_o(float * __restrict__ y, const __half * __restrict__ x, const TileState * __restrict__ state, int G, int heads, int hd) {
-    const int t = blockIdx.y, head = blockIdx.z, i = blockIdx.x * 64 + threadIdx.x;
-    const size_t r = (size_t) (head / G) * gridDim.y * G + t * G + head % G, o = ((size_t) t * heads + head) * hd + i;
-    const float a = state[r].a, b = state[r].b;
-    if (b == 0 && a != 0) return;   // no keys of this row in the tile
-    const float v = __half2float(x[r * hd + i]) * b;
-    y[o] = a == 0 ? v : fmaf(y[o], a, v);   // the first tile finds an old pass's numbers in y
-}
-// A tile's scores -> probabilities among its own keys, in place, S [kv head][keys][lt]: a key's rows side by side. A block is 64 rows, a
-// lane each, and its eight waves share out the keys. Row r is token r / G: its keys end at last + r / G (counted from the tile's first)
-// and, with a window, start window - 1 before. top >= 0 (a picture's pass): they end at `top` for every row
-__global__ void G4_BLOCK(512, 2) k_g4_softmax(__half * __restrict__ S, TileState * __restrict__ state, bool start, int rows, int keys, int lt, int G, int last, int window, int top) {
-    constexpr int W = 8, U = 8;   // U: keys' loads in flight
-    __shared__ float part[W][64];
-    const int wave = threadIdx.x / 64, lane = threadIdx.x % 64, r = min((int) blockIdx.x * 64 + lane, rows - 1);
-    const bool mine = (int) blockIdx.x * 64 + lane < rows;
-    const int own = last + r / G, end = top >= 0 ? top : own, lo = window ? max(0, own - window + 1) : 0;
-    const int each = ((keys + W - 1) / W + U - 1) / U * U, j0 = min(keys, wave * each), j1 = min(keys, j0 + each);
-    __half * p = S + (size_t) blockIdx.y * keys * lt + r;
-    float m = -INFINITY, d = 0;
-    for (int j = j0; j < j1; j += U) {
-        float v[U];
-#pragma unroll
-        for (int u = 0; u < U; ++u) v[u] = __half2float(p[(size_t) min(j + u, j1 - 1) * lt]);
-#pragma unroll
-        for (int u = 0; u < U; ++u) if (j + u >= lo && j + u <= end && j + u < j1) m = fmaxf(m, v[u]);
-    }
-    part[wave][lane] = m;
-    __syncthreads();
-#pragma unroll
-    for (int w = 0; w < W; ++w) m = fmaxf(m, part[w][lane]);
-    __syncthreads();
-    for (int j = j0; j < j1; j += U) {
-        float v[U];
-#pragma unroll
-        for (int u = 0; u < U; ++u) v[u] = __half2float(p[(size_t) min(j + u, j1 - 1) * lt]);
-#pragma unroll
-        for (int u = 0; u < U; ++u) if (j + u >= lo && j + u <= end && j + u < j1) d += expf(v[u] - m);
-    }
-    part[wave][lane] = d;
-    __syncthreads();
-    d = 0;
-#pragma unroll
-    for (int w = 0; w < W; ++w) d += part[w][lane];
-    if (!wave && mine) {
-        TileState * q = state + (size_t) blockIdx.y * rows + r;
-        const float m0 = start ? -INFINITY : q->m, d0 = start ? 0.0f : q->d, mx = fmaxf(m0, m);
-        const float before = d0 > 0 ? d0 * expf(m0 - mx) : 0.0f, now = d > 0 ? d * expf(m - mx) : 0.0f, all = before + now;
-        *q = {mx, all, all > 0 ? before / all : 0.0f, all > 0 ? now / all : 0.0f};
-    }
-    d = d > 0 ? 1.0f / d : 0.0f;
-    for (int j = j0; j < j1; j += U) {
-        float v[U];
-#pragma unroll
-        for (int u = 0; u < U; ++u) v[u] = __half2float(p[(size_t) min(j + u, j1 - 1) * lt]);
-#pragma unroll
-        for (int u = 0; u < U; ++u) v[u] = j + u >= lo && j + u <= end ? expf(v[u] - m) * d : 0.0f;
-#pragma unroll
-        for (int u = 0; u < U; ++u) if (mine && j + u < j1) p[(size_t) (j + u) * lt] = __float2half(v[u]);
-    }
-}
 // rows between a ring and a buffer in order: to: row r of y = the ring's row of position first + r; else the other way
 __global__ void k_g4_unroll(__half * __restrict__ y, __half * __restrict__ ring, int first, int rows, int wy, int wr, bool to) {
     const int i = blockIdx.x * 64 + threadIdx.x, r = blockIdx.y;
@@ -494,13 +478,46 @@ __global__ void k_g4_geglu(float * h, const float * gate, const float * up, int 
 }
 
 // its q8_1. gate and up may come in two pieces (mv_q8_quad: each piece's rows together), the first `cut` values wide
-__global__ void k_g4_geglu_q8(void * h, const float * gate, const float * up, int is, int os, int cut, int rows) {
+__device__ __forceinline__ void geglu_q8(void * h, const float * gate, const float * up, int is, int os, int cut, int rows) {
     const int i = blockIdx.x * 64 + threadIdx.x, row = blockIdx.y;
     const size_t a = !cut ? (size_t) row * is + i : i < cut ? (size_t) row * cut + i : (size_t) rows * cut + (size_t) row * (is - cut) + i - cut;
     pack_q8(h, (size_t) row * os + i, gelu(gate[a]) * up[a]);
 }
+__global__ void k_g4_geglu_q8(void * h, const float * gate, const float * up, int is, int os, int cut, int rows) { geglu_q8(h, gate, up, is, os, cut, rows); }
 
 // fp32 router: logits [rows][EXPERTS]. The sums of mv_q8_quad's fp32 jobs, bit for bit: a decode step runs it there
+// A prompt pass: 64 rows x 16 experts a block. Four waves with a quarter of the values each; a lane is a row with its values in registers,
+// the experts' weights are scalars
+__global__ void G4_BLOCK(256, 2) k_g4_router_wide(float * __restrict__ out, const float * __restrict__ x, const float * __restrict__ w, int n, int rows) {
+    __shared__ float l[4][16][64];
+    constexpr int AT = 32;   // values of a row in flight
+    const int wave = threadIdx.x / 64, lane = threadIdx.x % 64, row = blockIdx.x * 64 + lane, e0 = blockIdx.y * 16, each = n / 4;
+    const float * in = x + (size_t) min(row, rows - 1) * n + wave * each;
+    const G4_CAS float * c = (const G4_CAS float *) (w + (size_t) e0 * n + __builtin_amdgcn_readfirstlane(wave) * each);
+    float s[16];
+#pragma unroll
+    for (int e = 0; e < 16; ++e) s[e] = 0;
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < each; i += AT) {
+        float4 a[AT / 4];
+#pragma unroll
+        for (int k = 0; k < AT / 4; ++k) a[k] = *(const float4 *) (in + i + 4 * k);
+#pragma unroll
+        for (int k = 0; k < AT / 4; ++k) {
+            const float v[4] = {a[k].x, a[k].y, a[k].z, a[k].w};
+#pragma unroll
+            for (int e = 0; e < 16; ++e)
+#pragma unroll
+                for (int t = 0; t < 4; ++t) s[e] = fmaf(c[(size_t) e * n + i + 4 * k + t], v[t], s[e]);
+        }
+    }
+#pragma unroll
+    for (int e = 0; e < 16; ++e) l[wave][e][lane] = s[e];
+    __syncthreads();
+    if (row >= rows) return;
+#pragma unroll
+    for (int e = 0; e < 16; e += 4) out[(size_t) row * EXPERTS + e0 + e + wave] = l[0][e + wave][lane] + l[1][e + wave][lane] + l[2][e + wave][lane] + l[3][e + wave][lane];
+}
 __global__ void k_g4_router(float * out, const float * x, const float * w, int n) {
     __shared__ float l[4];
     const int e = blockIdx.x, row = blockIdx.y;
@@ -514,8 +531,8 @@ __global__ void k_g4_router(float * out, const float * x, const float * w, int n
 }
 
 // softmax over the experts, the TOP largest (ties: the lower id), renormalised over those and times each expert's own scale
-__global__ void k_g4_route(const float * logits, const float * scale, int * ids, float * weights) {
-    const int row = blockIdx.x, l = threadIdx.x;
+__device__ __forceinline__ void route_row(const float * logits, const float * scale, int * ids, float * weights, int row) {
+    const int l = threadIdx.x;
     float p[2] = {logits[row * EXPERTS + l], logits[row * EXPERTS + l + 64]};
     float mx = fmaxf(p[0], p[1]);
     mx = fold64(mx, Max());
@@ -546,6 +563,14 @@ __global__ void k_g4_route(const float * logits, const float * scale, int * ids,
     sum = fmaxf(sum, 6.103515625e-5f);
     ids[row * TOP + l] = mi;
     weights[row * TOP + l] = mv / sum * (scale ? scale[mi] : 1.0f);
+}
+__global__ void k_g4_route(const float * logits, const float * scale, int * ids, float * weights) { route_row(logits, scale, ids, weights, blockIdx.x); }
+// the dense feed-forward's geglu and, in each row's last block, the row's experts: both wait for the same launch
+__global__ void k_g4_geglu_route(void * h, const float * gate, const float * up, int F, int cut, int rows, const float * logits, const float * scale, int * ids,
+                                 float * weights, Ahead ahead) {
+    G4_AHEAD(1)
+    if (blockIdx.x + 1 == gridDim.x) route_row(logits, scale, ids, weights, blockIdx.y);
+    else geglu_q8(h, gate, up, F, F, cut, rows);
 }
 
 // Prompt passes: the (row, choice) pairs sorted by expert. Each expert's rows start at a multiple of PAD and are filled up to one
@@ -584,75 +609,6 @@ __global__ void k_g4_gather(const int * src, const int * x, int * out, int w) {
     const int t = blockIdx.x;
     for (int i = threadIdx.x; i < w; i += 256) out[(size_t) t * w + i] = x[(size_t) src[t] * w + i];
 }
-// Q5_1 expert matrices (unsloth's ffn_down_exps) for a prompt pass, as k_mmq_items does for Q8_0, which has no form for this type: an item
-// (expert | rows << 16, first row) a block, a lane a weight row, each 32-weight block loaded and decoded once for up to 16 columns. The
-// columns come through scalar loads. A v4 block is six words: d and m (fp16), the fifth bits, 16 bytes of nibbles.
-//   acc += d_w d_y sum(q x) + m_w (d_y sum x)
-__global__ void G4_BLOCK(64, 2) k_g4_q51_items(const uint8_t * __restrict__ W, size_t mat_bytes, size_t rg_bytes, const int2 * __restrict__ items, const void * __restrict__ y,
-                                               int ys, float * __restrict__ out, int os, int N, int blocks) {
-    constexpr int NC = 16;
-    typedef uint32_t quad __attribute__((ext_vector_type(4)));
-    const int2 it = items[blockIdx.y];
-    const int e = it.x & 0xFFFF, nr = it.x >> 16, lane = threadIdx.x, yc = ys * 9;
-    const uint8_t * base = W + e * mat_bytes + blockIdx.x * rg_bytes;
-    const G4_CAS uint32_t * y0 = (const G4_CAS uint32_t *) y + (size_t) it.y * yc;
-    float acc[NC];
-#pragma unroll
-    for (int c = 0; c < NC; ++c) acc[c] = 0;
-    auto load = [&](int j, quad & a, uint32_t & b, uint32_t & c) {
-        const uint8_t * p = base + (size_t) j * 1536;
-        a = ((const quad *) p)[lane];
-        b = ((const uint32_t *) (p + 1024))[lane];
-        c = ((const uint32_t *) (p + 1280))[lane];
-    };
-    quad a, a1 = {};
-    uint32_t b, c, b1 = 0, c1 = 0;
-    load(0, a, b, c);
-    for (int j = 0; j < blocks; ++j) {
-        if (j + 1 < blocks) load(j + 1, a1, b1, c1);   // in flight while this block is worked on
-        const uint32_t n[4] = {a.z, a.w, b, c};
-        int q[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-            q[i] = (int) (((i < 4 ? n[i] : n[i - 4] >> 4) & 0x0F0F0F0Fu) | ((((a.y >> (4 * i)) & 15u) * 0x00204081u) & 0x01010101u) << 4);
-        const float2 dm = __half22float2(__builtin_bit_cast(__half2, a.x));
-        const G4_CAS uint32_t * yj = y0 + j * 9;
-#pragma unroll
-        for (int h = 0; h < NC / 8; ++h)
-            if (h * 8 < nr)
-#pragma unroll
-                for (int t = 0; t < 8; ++t) {
-                    const G4_CAS uint32_t * x = yj + (h * 8 + t) * yc;
-                    const float2 ds = __half22float2(__builtin_bit_cast(__half2, x[0]));
-                    int sum = 0;
-#ifdef __HIP_DEVICE_COMPILE__
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) sum = __builtin_amdgcn_sdot4(q[i], (int) x[1 + i], sum, false);
-#endif
-                    acc[h * 8 + t] = fmaf(dm.y, ds.y, fmaf(dm.x * ds.x, (float) sum, acc[h * 8 + t]));
-                }
-        a = a1;
-        b = b1;
-        c = c1;
-    }
-    const int row = blockIdx.x * 64 + lane;
-    if (row >= N) return;
-    float * o = out + (size_t) it.y * os + row;
-#pragma unroll
-    for (int h = 0; h < NC / 8; ++h)
-        if (h * 8 < nr)
-#pragma unroll
-            for (int t = 0; t < 8; ++t) o[(size_t) (h * 8 + t) * os] = acc[h * 8 + t];
-}
-bool q51_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t st) {
-    const V4Layout & L = W.L;
-    for (int i = 0; i < n; i += 65535)   // the grid's limit
-        k_g4_q51_items<<<dim3((unsigned) L.n_rg, (unsigned) std::min(65535, n - i)), 64, 0, st>>>(W.d, L.mat_bytes, L.rg_bytes, (const int2 *) items + i, y, (int) ys, out, (int) os,
-                                                                                                    (int) L.N, (int) L.nsb_full);
-    return true;
-}
-bool q51_fits(const DevMat & W) { return W.L.type == GGML_TYPE_Q5_1 && !W.L.row && !W.L.rem && W.L.W == 6; }
-
 // every row of w ints TOP times: the inputs of a few tokens' experts, one a (token, choice)
 __global__ void k_g4_spread(const int * x, int * out, int w) {
     const int z = blockIdx.x;
@@ -759,12 +715,13 @@ __global__ void k_g4_top_sort(const float * __restrict__ x, const int * __restri
     __syncthreads();
     if (!t) oi[K] = all;
 }
+
+// The scratch buffer, cut once: every place is a multiple of 256 bytes.
 __global__ void k_g4_softcap(float * x, float cap, int n) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i < n) x[i] = tanhf(x[i] / cap) * cap;
 }
 
-// The scratch buffer, cut once: every place is a multiple of 256 bytes.
 struct Scratch {
     size_t n = 0;
     size_t logits, hidden, topv, topi, x, r, t, route, dense, next, moe, q, qn, k, v, ao, part, gate, up, h, qx, gu, qh, eo, gx, probs, ids, weights, perm, src, i0, i1, total;
@@ -982,9 +939,7 @@ struct Gemma4::Engine {
     float * top_v = nullptr;       // pinned: topk's results, values then ids
     bool wide;                     // G9_GEMMA_GEMM (default 1): prompts in batched matmuls; 0: the decode kernels, the same bits as decode
     std::unique_ptr<Gemm> gemm;
-    rocblas_handle blas = nullptr;
-    int band = getenv("G9_GEMMA_BAND") ? std::max(16, atoi(getenv("G9_GEMMA_BAND"))) : 256;   // tokens a step of a sliding layer's prompt attention
-    DevBuf qh, sc, oh, tiles, kl, vl;   // attention_wide: q rows, scores, sums, TileState a row; a ring's keys and values in order
+    DevBuf wide_tmp, kl, vl;   // WideAttention's; a ring's keys and values in order
 
     Engine(const GGUFFile & file, const Gemma4Config & c, const GGUFFile * draft) : f(file), emb(file.at("token_embd.weight")), at(c) {
         const bool tied = !f.find("output.weight");
@@ -1025,7 +980,7 @@ struct Gemma4::Engine {
                 step = wide ? mv_mmq_cols(a) : 0;
                 if (b && mv_mmq_cols(*b) != step) step = 0;
                 mmq = step != 0;   // 2: this file's own kernel
-                if (wide && !step && q51_fits(a) && (!b || q51_fits(*b))) { step = 16; mmq = 2; }
+                if (const int n = b ? std::min(g4_mmq_rows(a), g4_mmq_rows(*b)) : g4_mmq_rows(a); wide && n) { step = n; mmq = 2; }
                 if (!step) step = std::min(mv_q8_items_nt(a), b ? mv_q8_items_nt(*b) : PAD);
                 if (b && !mmq && mv_q8_items_nt(a) != mv_q8_items_nt(*b)) step = 0;
                 if (step < 1 || (!mmq && PAD % step)) throw std::runtime_error("gemma4: no grouped kernel for the experts of layer " + std::to_string(i));
@@ -1060,15 +1015,12 @@ struct Gemma4::Engine {
         G9_CK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
         if (!wide) return;
         gemm = std::make_unique<Gemm>(stream);
-        if (rocblas_create_handle(&blas) != rocblas_status_success || rocblas_set_stream(blas, stream) != rocblas_status_success)
-            throw std::runtime_error("gemma4: rocBLAS");
     }
     ~Engine() {
         for (auto & [k, v] : laps) fprintf(stderr, "gemma4: %-24s %8.1f ms, %.3f ms a token\n", k.c_str(), v.first, v.first / v.second);
         if (stream) (void) hipStreamSynchronize(stream);
         graphs.invalidate();
         gemm.reset();
-        if (blas) (void) rocblas_destroy_handle(blas);
         if (copied) (void) hipEventDestroy(copied);
         for (float * p : {rows, draft_row, top_v}) if (p) (void) hipHostFree(p);
         if (stream) (void) hipStreamDestroy(stream);
@@ -1123,70 +1075,55 @@ void Gemma4::prefill(const std::vector<int32_t> & t) {
     }
 }
 void Gemma4::logits_to_host(float * out, int row) {
+    // the cap keeps the order, so a pass leaves it out, and topk works it out for the logits it returns. All of a row's: here, once
+    if (c.softcap > 0 && !(capped >> row & 1)) {
+        k_g4_softcap<<<(c.n_vocab + 255) / 256, 256, 0, engine->stream>>>((float *) (work.as<char>() + engine->at.logits) + (size_t) row * c.n_vocab, c.softcap, c.n_vocab);
+        capped |= 1u << row;
+    }
     G9_CK(hipMemcpyAsync(out, work.as<char>() + engine->at.logits + (size_t) row * c.n_vocab * 4, (size_t) c.n_vocab * 4, hipMemcpyDeviceToHost, engine->stream));
     G9_CK(hipStreamSynchronize(engine->stream));
     for (int i = 0; i < c.n_vocab; ++i) if (!std::isfinite(out[i])) throw std::runtime_error("gemma4: non-finite logits");
 }
+void Gemma4::cap(float * v, int rows, int n) const {
+    if (c.softcap > 0) for (int i = 0; i < rows * n; ++i) if (!(capped >> i / n & 1)) v[i] = tanhf(v[i] / c.softcap) * c.softcap;
+}
 
 static int up64(int n) { return (n + 63) / 64 * 64 + 64; }
-// The buffers of attention_wide: of one tile of scores, whatever the context
+// WideAttention's buffers, the same whatever the context
 void Gemma4::reserve_wide() {
     Engine & e = *engine;
-    size_t scores = 0, sums = 0, rows = 0;
+    size_t tmp = 0, rows = 0;
     for (int i = 0; i < c.n_layer; ++i) {
-        const int kh = c.n_head_kv[i], step = c.is_swa[i] ? e.band : chunk, keys = std::min(TILE, c.is_swa[i] ? c.n_swa + chunk : capacity);   // a picture's pass: its window and all of itself
-        scores = std::max(scores, (size_t) up64(step * c.n_head / kh) * keys * kh * 2);
-        sums = std::max(sums, (size_t) c.n_head * step * c.hd(i) * 2);
-        if (c.is_swa[i]) rows = std::max(rows, (size_t) (c.n_swa + chunk) * (c.kv_width(i) + 64) * 2);
+        const int kh = c.n_head_kv[i];
+        tmp = std::max(tmp, WideAttention::bytes(chunk, c.hd(i), c.n_head / kh, kh, c.is_swa[i] ? c.n_swa : 0));
+        if (c.is_swa[i]) rows = std::max(rows, (size_t) (c.n_swa + chunk + WideAttention::slack) * (c.kv_width(i) + 64) * 2);
     }
-    e.sc.alloc(scores);
-    e.qh.alloc(sums);
-    e.oh.alloc(sums);
+    e.wide_tmp.alloc(tmp);
     e.kl.alloc(rows);
     e.vl.alloc(rows);
-    e.tiles.alloc((size_t) c.n_head * chunk * sizeof(TileState));
 }
 
-// softmax(q . k) v of a prompt pass over keys [keys][ldk] in order; row 0 of the pass is key `first`. Per kv head: scores = q . K,
-// probabilities, then V . probabilities. rocBLAS multiplies fp16 by a transposed second matrix several times faster than by a plain one here
-// (as Glimmer::attn_pf_h found), so the scores are made in that order from the start. Their rows are 64 values longer than needed: at a
-// power of two of bytes a whole column would sit on one memory channel. These matmuls also ADD in fp16: 8,192 equal terms give a quarter
-// of their sum. So the keys go in tiles of TILE, each normalised on its own, and the tiles come together in fp32 (an online softmax). A
-// sliding layer goes in steps of tokens, each with the keys it can see
-void Gemma4::attention_wide(const float * q, const void * k, const void * v, float * out, int nt, int hd, int kv_heads, int ldk, int first, int keys, int window, bool whole) {
-    Engine & e = *engine;
-    hipStream_t st = e.stream;
-    const int G = c.n_head / kv_heads, step = window ? std::min(nt, e.band) : nt;
-    const uint16_t one = 0x3C00, zero = 0;
-    auto lap = [&, n0 = nt](const char * what) { if (e.prof) e.lap(std::string(window ? "  sliding " : "  global ") + what, n0); };
-    lap("before");
-    auto ok = [](rocblas_status s) { if (s != rocblas_status_success) throw std::runtime_error("gemma4: rocBLAS gemm"); };
-    const auto f16 = rocblas_datatype_f16_r;
-    for (int t = 0; t < nt; t += step) {
-        const int n = std::min(step, nt - t), rows = n * G, lo = window ? std::max(0, first + t - window + 1) : 0, hi = whole ? keys : std::min(keys, first + t + n), lt = up64(rows);
-        const size_t at = (size_t) t * c.n_head * hd;
-        const rocblas_stride sq = (rocblas_stride) rows * hd;
-        const dim3 grid(hd / 64, n, c.n_head);
-        k_g4_take_q<<<grid, 64, 0, st>>>(e.qh.as<__half>(), q + at, G, c.n_head, hd);
-        lap("q");
-        for (int k0 = lo; k0 < hi; k0 += TILE) {
-            const int nk = std::min(TILE, hi - k0);
-            const __half * kt = (const __half *) k + (size_t) k0 * ldk, * vt = (const __half *) v + (size_t) k0 * ldk;
-            ok(rocblas_gemm_strided_batched_ex(e.blas, rocblas_operation_transpose, rocblas_operation_none, rows, nk, hd, &one, e.qh.p, f16, hd, sq, kt, f16, ldk, hd,
-                                               &zero, e.sc.p, f16, lt, (rocblas_stride) nk * lt, e.sc.p, f16, lt, (rocblas_stride) nk * lt, kv_heads, f16,
-                                               rocblas_gemm_algo_standard, 0, 0));
-            lap("scores");
-            k_g4_softmax<<<dim3((rows + 63) / 64, kv_heads), 512, 0, st>>>(e.sc.as<__half>(), e.tiles.as<TileState>(), k0 == lo, rows, nk, lt, G, first + t - k0, window, whole ? keys - 1 - k0 : -1);
-            lap("softmax");
-            ok(rocblas_gemm_strided_batched_ex(e.blas, rocblas_operation_none, rocblas_operation_transpose, hd, rows, nk, &one, vt, f16, ldk, hd, e.sc.p, f16, lt,
-                                               (rocblas_stride) nk * lt, &zero, e.oh.p, f16, hd, sq, e.oh.p, f16, hd, sq, kv_heads, f16, rocblas_gemm_algo_standard, 0, 0));
-            lap("values");
-            k_g4_put_o<<<grid, 64, 0, st>>>(out + at, e.oh.as<__half>(), e.tiles.as<TileState>(), G, c.n_head, hd);
-            lap("sums");
-        }
+// Grid rows past a launch's own (`width` waves each) that read up to two megabytes of m ahead
+static int extra(const DevMat * m, int width) { return m ? std::min(128 / width, (int) (m->L.bytes / 16384 / width)) : 0; }
+// How a pass's q rows are dealt to the waves of k_g4_attn, G * 10 + NR. Few to a wave while there are waves to spare; more rows of a check
+// together than that read the same keys too often, and then the card's cache is what they wait for
+static int attn_split(bool full, int past, int nt) {
+    if (full && past + nt > NEAR) return 81;
+    if (full && Span(past, 0, PARTS_FULL).len != Span(past + nt - 1, 0, PARTS_FULL).len) return 11;
+    if (past >= FULL && !full) return nt == 1 ? 21 : 22;
+    return nt == 1 ? 11 : nt == 2 ? 12 : 22;
+}
+template <int HD, int PARTS>
+static void attend(hipStream_t st, int how, int pieces, float * part, const float * q, const __half * K, const __half * V, const int * pos, int nt, int heads, int kv_heads,
+                   int window, int ring, int w) {
+    switch (how) {
+#define C(G, NR) case G * 10 + NR: k_g4_attn<HD, G, NR, PARTS><<<dim3(heads / G, (nt + NR - 1) / NR, pieces), 64, 0, st>>>(part, q, K, V, pos, nt, heads, kv_heads, window, ring, w); break;
+        C(1, 1) C(1, 2) C(2, 1) C(2, 2)
+        case 81: if constexpr (HD == 512) k_g4_attn<HD, 8, 1, PARTS><<<dim3(heads / 8, nt, pieces), 64, 0, st>>>(part, q, K, V, pos, nt, heads, kv_heads, window, ring, w); break;
+#undef C
+        default: throw std::runtime_error("gemma4: attention split");
     }
 }
-
 void Gemma4::forward(const int32_t * tokens, int nt, int want, const float * rows_in) {
     Engine & e = *engine;
     hipStream_t st = e.stream;
@@ -1217,6 +1154,8 @@ void Gemma4::forward(const int32_t * tokens, int nt, int want, const float * row
     e.lap_t = std::chrono::steady_clock::now();
     auto lap = [&](const std::string & what) { if (prof) e.lap(what, nt); };
     lap("rows");
+    const bool near = past + nt <= NEAR;
+    const int how_swa = nt <= narrow ? attn_split(false, past, nt) : 0, how_full = nt <= narrow ? attn_split(true, past, nt) : 0;
     const bool big = nt > narrow || rows_in;   // batched matmuls (e.wide: read() cuts a pass otherwise)
     if (big) e.gemm->begin();
     auto pass = [&] {
@@ -1243,7 +1182,7 @@ void Gemma4::forward(const int32_t * tokens, int nt, int want, const float * row
                 const int64_t s0 = l.qkv[0]->L.N;
                 const void * y[] = {next, next, next, next};
                 float * o[] = {q, q + nt * s0, l.v ? k : q + 2 * nt * s0, l.v ? v : k};
-                if (nt <= few && mv_q8_quad(l.qkv, y, o, st, nullptr, nt)) heads_cut = (int) (s0 / hd);
+                if (nt <= QUAD && mv_q8_quad(l.qkv, y, o, st, nullptr, nt)) heads_cut = (int) (s0 / hd);
                 else {
                     mul(l.q, next, q);
                     mul(l.k, next, k);
@@ -1274,21 +1213,22 @@ void Gemma4::forward(const int32_t * tokens, int nt, int want, const float * row
             if (hd == 256) k_g4_heads<256><<<blocks, 64, 0, st>>>(qn, q, heads_cut, nt, k, vin, l.q_norm, l.k_norm, inv, Kd, Vd, pos, c.n_head, kh, wrap, kd, c.eps);
             else k_g4_heads<512><<<blocks, 64, 0, st>>>(qn, q, heads_cut, nt, k, vin, l.q_norm, l.k_norm, inv, Kd, Vd, pos, c.n_head, kh, wrap, kd, c.eps);
             lap("heads");
+            if (big) WideAttention{nt, hd, c.n_head / kh, kh, kd, swa ? old : past, window, rows_in != nullptr}.run(qn, swa ? e.kl.as<__half>() : K, swa ? e.vl.as<__half>() : V, ao, e.wide_tmp.p, st);
             if (big && swa) {
-                attention_wide(qn, e.kl.p, e.vl.p, ao, nt, hd, kh, kd, old, old + nt, window, rows_in != nullptr);
                 const int n = std::min(nt, rows), skip = old + nt - n;
                 k_g4_unroll<<<dim3(kw / 64, n), 64, 0, st>>>(e.kl.as<__half>() + (size_t) skip * kd, K, from + skip, rows, kd, cw, false);
                 k_g4_unroll<<<dim3(kw / 64, n), 64, 0, st>>>(e.vl.as<__half>() + (size_t) skip * kd, V, from + skip, rows, kd, cw, false);
-            } else if (big) attention_wide(qn, K, V, ao, nt, hd, kh, cw, past, past + nt, 0);
-            else {
+            } else if (!big) {
                 float * part = fp(a.part);
-                const dim3 sums(c.n_head, nt);
+                const int more = extra(l.o, 4 * c.n_head);
+                const dim3 sums(c.n_head, nt + more);
+                const Ahead ahead{l.o->d, nt};
                 if (swa && hd == 256 && c.n_head == 2 * kh) {
-                    k_g4_attn<256, 2, PARTS_SWA><<<dim3(kh, nt, PARTS_SWA), 64, 0, st>>>(part, qn, K, V, pos, kh, window, rows, cw);
-                    k_g4_attn_sum<256, PARTS_SWA><<<sums, 256, 0, st>>>(qx, part, pos, c.n_head, window);
+                    attend<256, PARTS_SWA>(st, how_swa, PARTS_SWA, part, qn, K, V, pos, nt, c.n_head, kh, window, rows, cw);
+                    k_g4_attn_sum<256, PARTS_SWA><<<sums, 256, 0, st>>>(qx, part, pos, c.n_head, window, ahead);
                 } else if (!swa && hd == 512 && c.n_head == 8 * kh) {
-                    k_g4_attn<512, 8, PARTS_FULL><<<dim3(kh, nt, PARTS_FULL), 64, 0, st>>>(part, qn, K, V, pos, kh, window, rows, cw);
-                    k_g4_attn_sum<512, PARTS_FULL><<<sums, 256, 0, st>>>(qx, part, pos, c.n_head, window);
+                    attend<512, PARTS_FULL>(st, how_full, near ? NEAR / 64 : PARTS_FULL, part, qn, K, V, pos, nt, c.n_head, kh, window, rows, cw);
+                    k_g4_attn_sum<512, PARTS_FULL><<<sums, 256, 0, st>>>(qx, part, pos, c.n_head, window, ahead);
                 } else throw std::runtime_error("gemma4: no attention kernel for these heads");
             }
             lap(swa ? "attention sliding" : "attention global");
@@ -1297,7 +1237,8 @@ void Gemma4::forward(const int32_t * tokens, int nt, int want, const float * row
             lap("output");
             // ---- the feed-forwards' inputs, the dense one and (in the same launch when it can be) the router
             float * gate = fp(a.gate), * up = fp(a.up), * h = fp(a.h), * route = fp(a.route), * probs = fp(a.probs);
-            G4_ROWS(E, k_g4_mid, <<<dim3(big ? 1 : E / 256, nt), 256, 0, st>>>(x, t, r, qx, qm, route, l.post_attn, l.ffn_norm, l.pre_moe, l.router_scale, c.eps, 1.0f / sqrtf((float) E)));
+            G4_ROWS(E, k_g4_mid, <<<dim3(big ? 1 : E / 256, nt + (big ? 0 : extra(l.gate, E / 64))), 256, 0, st>>>(x, t, r, qx, qm, route, l.post_attn, l.ffn_norm, l.pre_moe, l.router_scale, c.eps, 1.0f / sqrtf((float) E),
+                                               Ahead{l.gate->d, nt}));
             lap("mid");
             bool routed = false;
             if (big) {
@@ -1313,34 +1254,37 @@ void Gemma4::forward(const int32_t * tokens, int nt, int want, const float * row
                 float * o[] = {gate, gate + nt * s0, up, up + nt * s0};
                 F32Jobs job{};
                 job.W[0] = l.router; job.x[0] = route; job.y[0] = probs; job.n0[1] = EXPERTS; job.nj = 1; job.K = E;
-                routed = nt <= few && mv_q8_quad(l.gu, y, o, st, &job, nt);
+                routed = nt <= QUAD && mv_q8_quad(l.gu, y, o, st, &job, nt);
                 if (!routed) { mul(l.gate, qx, gate); mul(l.up, qx, up); }
-                k_g4_geglu_q8<<<dim3(F / 64, nt), 64, 0, st>>>(qx, gate, up, F, F, routed ? (int) s0 : 0, nt);
+                if (!routed) k_g4_router<<<dim3(EXPERTS, nt), 256, 0, st>>>(probs, route, l.router, E);
+                k_g4_geglu_route<<<dim3(F / 64 + 1, nt + extra(l.down, F / 64 + 1)), 64, 0, st>>>(qx, gate, up, F, routed ? (int) s0 : 0, nt, probs, l.expert_scale, ip(a.ids), fp(a.weights), Ahead{l.down->d, nt});
                 mul(l.down, qx, dense);
             }
-            lap("dense ffn");
+            lap("dense ffn, router");
             // ---- the experts
             int * ids = ip(a.ids), * perm = nullptr;
             float * weights = fp(a.weights), * gu = fp(a.gu), * eo = fp(a.eo);
             void * qh = base + a.qh;
             if (big) {
-                const float one = 1, zero = 0;
-                if (rocblas_sgemm(e.blas, rocblas_operation_transpose, rocblas_operation_none, EXPERTS, nt, E, &one, l.router, E, route, E, &zero, probs, EXPERTS) != rocblas_status_success)
-                    throw std::runtime_error("gemma4: rocBLAS router");
-            } else if (!routed) k_g4_router<<<dim3(EXPERTS, nt), 256, 0, st>>>(probs, route, l.router, E);
-            k_g4_route<<<nt, 64, 0, st>>>(probs, l.expert_scale, ids, weights);
-            lap("router");
-            if (nt <= few) {   // no host round trip: a graph can hold it
+                k_g4_router_wide<<<dim3((nt + 63) / 64, EXPERTS / 16), 256, 0, st>>>(probs, route, l.router, E, nt);
+                k_g4_route<<<nt, 64, 0, st>>>(probs, l.expert_scale, ids, weights);
+                lap("router");
+            }
+            const bool own = !big && l.e_gu && g4_ids_ok(*l.e_gu) && g4_ids_ok(*l.e_down);
+            if (own || nt <= few) {   // no host round trip: a graph can hold it
                 const int nz = nt * TOP;
-                const void * y = qm;
-                if (nt > 1) { k_g4_spread<<<nz, 256, 0, st>>>((const int *) qm, (int *) (base + a.gx), (int) (q8_bytes(E) / 4)); y = base + a.gx; }
-                const int64_t ys = nt > 1 ? E / QK8 : 0;
                 bool ok = true;
-                if (l.e_gu) ok = mv_q8_ids(*l.e_gu, ids, nz, y, ys, gu, 2 * X, st);
-                else if (!mv_q8_ids2(*l.e_gate, *l.e_up, ids, nz, y, ys, gu, gu + X, 2 * X, st))
-                    ok = mv_q8_ids(*l.e_gate, ids, nz, y, ys, gu, 2 * X, st) && mv_q8_ids(*l.e_up, ids, nz, y, ys, gu + X, 2 * X, st);
+                if (own) ok = g4_ids(*l.e_gu, ids, nz, TOP, qm, E / QK8, gu, 2 * X, st);
+                else {
+                    const void * y = qm;
+                    if (nt > 1) { k_g4_spread<<<nz, 256, 0, st>>>((const int *) qm, (int *) (base + a.gx), (int) (q8_bytes(E) / 4)); y = base + a.gx; }
+                    const int64_t ys = nt > 1 ? E / QK8 : 0;
+                    if (l.e_gu) ok = mv_q8_ids(*l.e_gu, ids, nz, y, ys, gu, 2 * X, st);
+                    else if (!mv_q8_ids2(*l.e_gate, *l.e_up, ids, nz, y, ys, gu, gu + X, 2 * X, st))
+                        ok = mv_q8_ids(*l.e_gate, ids, nz, y, ys, gu, 2 * X, st) && mv_q8_ids(*l.e_up, ids, nz, y, ys, gu + X, 2 * X, st);
+                }
                 k_g4_geglu_q8<<<dim3(X / 64, nz), 64, 0, st>>>(qh, gu, gu + X, 2 * X, X, 0, 0);
-                ok = ok && mv_q8_ids(*l.e_down, ids, nz, qh, X / QK8, eo, E, st);
+                ok = ok && (own ? g4_ids(*l.e_down, ids, nz, 1, qh, X / QK8, eo, E, st) : mv_q8_ids(*l.e_down, ids, nz, qh, X / QK8, eo, E, st));
                 if (!ok) throw std::runtime_error("gemma4: no kernel for the experts of layer " + std::to_string(il));
             } else {
                 perm = ip(a.perm);
@@ -1354,7 +1298,8 @@ void Gemma4::forward(const int32_t * tokens, int nt, int want, const float * row
                 void * gx = base + a.gx;
                 k_g4_gather<<<n, 256, 0, st>>>(src, (const int *) qm, (int *) gx, (int) (q8_bytes(E) / 4));
                 auto items = [&](const DevMat & m, int mmq, const int * it, int ni, const void * y, int64_t ys, float * out, int64_t os) {
-                    return mmq == 2 ? q51_items(m, it, ni, y, ys, out, os, st) : mmq ? mv_mmq_items(m, it, ni, y, ys, out, os, st) : mv_q8_items(m, it, ni, y, ys, out, os, st);
+                    if (mmq == 2) { g4_mmq(m, it, ni, y, ys, out, os, st); return true; }
+                    return mmq ? mv_mmq_items(m, it, ni, y, ys, out, os, st) : mv_q8_items(m, it, ni, y, ys, out, os, st);
                 };
                 lap("experts sort");
                 bool ok = items(l.e_gu ? *l.e_gu : *l.e_gate, l.mmq.x, i0, tot[1], gx, E / QK8, gu, 2 * X);
@@ -1366,9 +1311,10 @@ void Gemma4::forward(const int32_t * tokens, int nt, int want, const float * row
             }
             lap("experts");
             const bool end = il + 1 == c.n_layer;
+            const DevMat * then = !end ? e.layers[il + 1].q : want ? e.head : nullptr;
             void * after = big || (end && !want) ? nullptr : next;
-            G4_ROWS(E, k_g4_last, <<<dim3(big ? 1 : E / 256, nt), 256, 0, st>>>(x, r, dense, eo, weights, perm, l.post_dense, l.post_moe, l.post_ffn, l.out_scale, after, end ? fp(a.hidden) : nullptr,
-                                                end ? e.out_norm : e.layers[il + 1].attn_norm, c.eps));
+            G4_ROWS(E, k_g4_last, <<<dim3(big ? 1 : E / 256, nt + (big ? 0 : extra(then, E / 64))), 256, 0, st>>>(x, r, dense, eo, weights, perm, l.post_dense, l.post_moe, l.post_ffn, l.out_scale, after, end ? fp(a.hidden) : nullptr,
+                                                end ? e.out_norm : e.layers[il + 1].attn_norm, c.eps, Ahead{then ? then->d : nullptr, nt}));
             lap("last");
         }
         if (want) {
@@ -1378,14 +1324,14 @@ void Gemma4::forward(const int32_t * tokens, int nt, int want, const float * row
             if (big) G4_ROWS(E, k_g4_norm_q8, <<<1, 256, 0, st>>>(x + (size_t) (nt - 1) * E, e.out_norm, next, fp(a.hidden), c.eps));
             else in += (nt - rows) * q8_bytes(E);
             mv_q8(*e.head, 0, in, E / QK8, lg, c.n_vocab, rows, st);
-            if (c.softcap > 0) k_g4_softcap<<<((size_t) rows * c.n_vocab + 255) / 256, 256, 0, st>>>(lg, c.softcap, rows * c.n_vocab);
             lap("head");
         }
     };
-    if (nt <= few && !prof && DGraphs::enabled()) e.graphs.launch(DGraphs::key(nt, want), st, pass);
+    if (nt <= few && !prof && DGraphs::enabled()) e.graphs.launch(DGraphs::key(nt + 100 * how_full + 10000 * how_swa, want), st, pass);
     else pass();
     G9_CK(hipGetLastError());
     past += nt;
+    capped = 0;
     hidden = big ? 0 : nt - 1;
 }
 
@@ -1414,7 +1360,7 @@ void Gemma4::topk(int rows, int K, int32_t * ids, float * vals) {
             all = all && hi[(size_t) r * (K + 1) + K];
         }
         for (int i = 0; all && i < rows * K; ++i) if (!std::isfinite(vals[i])) throw std::runtime_error("gemma4: non-finite logits");
-        if (all) return;
+        if (all) { cap(vals, rows, K); return; }
     }
     k_g4_topk<<<dim3(nb, rows), 1024, 0, st>>>(lg, nullptr, V, V, K, cv, ci, cs);
     k_g4_topk<<<dim3(1, rows), 1024, 0, st>>>(cv, ci, cs, m, K, fv, fi, K);
@@ -1424,6 +1370,7 @@ void Gemma4::topk(int rows, int K, int32_t * ids, float * vals) {
     memcpy(vals, e.top_v, (size_t) rows * K * 4);
     memcpy(ids, e.top_v + few * 64, (size_t) rows * K * 4);
     for (int i = 0; i < rows * K; ++i) if (!std::isfinite(vals[i])) throw std::runtime_error("gemma4: non-finite logits");
+    cap(vals, rows, K);
 }
 
 bool Gemma4::has_draft() const { return engine->drafter != nullptr; }
@@ -1458,6 +1405,7 @@ void Gemma4::draft_step(int32_t token, int from) {
         e.step.set(st, 1, token, past);
         e.step.set(st, 2, token, past - 1);
     }
+    const bool near = past <= NEAR;
     auto pass = [&] {
         auto mul = [&](const DevMat * m, const void * y, float * out) { mv_q8(*m, 0, y, m->L.K / QK8, out, m->L.N, 1, st); };
         const int * pos = e.step.pos(1), * last = e.step.pos(2);
@@ -1475,25 +1423,26 @@ void Gemma4::draft_step(int32_t token, int from) {
         G4_ROWS(E, k_g4_norm_q8, <<<1, 256, 0, st>>>(d.x, d.layers[0].attn_norm, d.next, nullptr, c.eps));
         for (size_t il = 0; il < d.layers.size(); ++il) {
             const Drafter::Layer & l = d.layers[il];
+            const DevMat * then = il + 1 < d.layers.size() ? d.layers[il + 1].q : d.head;
             mul(l.q, d.next, d.q);
             if (l.swa) {
                 const int kh = ws / 256;
                 k_g4_heads<256><<<c.n_head, 64, 0, st>>>(d.qn, d.q, c.n_head, 1, nullptr, nullptr, l.q_norm, nullptr, e.inv_swa.as<float>(), nullptr, nullptr, pos, c.n_head, 0, 1, 0, c.eps);
-                k_g4_attn<256, 2, PARTS_SWA><<<dim3(kh, 1, PARTS_SWA), 64, 0, st>>>(part, d.qn, Ks, Vs, last, kh, c.n_swa - 1, ring, cs);
-                k_g4_attn_sum<256, PARTS_SWA><<<c.n_head, 256, 0, st>>>(d.qx, part, last, c.n_head, c.n_swa - 1);
+                attend<256, PARTS_SWA>(st, attn_split(false, past, 1), PARTS_SWA, part, d.qn, Ks, Vs, last, 1, c.n_head, kh, c.n_swa - 1, ring, cs);
+                k_g4_attn_sum<256, PARTS_SWA><<<dim3(c.n_head, 1 + extra(l.o, 4 * c.n_head)), 256, 0, st>>>(d.qx, part, last, c.n_head, c.n_swa - 1, Ahead{l.o->d, 1});
             } else {
                 const int kh = wg / 512;
                 k_g4_heads<512><<<c.n_head, 64, 0, st>>>(d.qn, d.q, c.n_head, 1, nullptr, nullptr, l.q_norm, nullptr, e.inv_full.as<float>(), nullptr, nullptr, pos, c.n_head, 0, 1, 0, c.eps);
-                k_g4_attn<512, 8, PARTS_FULL><<<dim3(kh, 1, PARTS_FULL), 64, 0, st>>>(part, d.qn, Kg, Vg, last, kh, 0, capacity, cg);
-                k_g4_attn_sum<512, PARTS_FULL><<<c.n_head, 256, 0, st>>>(d.qx, part, last, c.n_head, 0);
+                attend<512, PARTS_FULL>(st, near ? 11 : 81, near ? NEAR / 64 : PARTS_FULL, part, d.qn, Kg, Vg, last, 1, c.n_head, kh, 0, capacity, cg);
+                k_g4_attn_sum<512, PARTS_FULL><<<dim3(c.n_head, 1 + extra(l.o, 4 * c.n_head)), 256, 0, st>>>(d.qx, part, last, c.n_head, 0, Ahead{l.o->d, 1});
             }
             mul(l.o, d.qx, d.a);
-            G4_ROWS(E, k_g4_mid, <<<dim3(E / 256, 1), 256, 0, st>>>(d.x, d.a, d.r, d.qx, nullptr, nullptr, l.post_attn, l.ffn_norm, nullptr, nullptr, c.eps, 1.0f));
+            G4_ROWS(E, k_g4_mid, <<<dim3(E / 256, 1 + extra(l.gate, E / 64)), 256, 0, st>>>(d.x, d.a, d.r, d.qx, nullptr, nullptr, l.post_attn, l.ffn_norm, nullptr, nullptr, c.eps, 1.0f, Ahead{l.gate->d, 1}));
             if (!mv_q8_pair(*l.gate, d.qx, d.gate, *l.up, d.qx, d.up, st)) { mul(l.gate, d.qx, d.gate); mul(l.up, d.qx, d.up); }
             k_g4_geglu_q8<<<dim3(d.s.ff / 64, 1), 64, 0, st>>>(d.qx, d.gate, d.up, d.s.ff, d.s.ff, 0, 0);
             mul(l.down, d.qx, d.down);
-            G4_ROWS(E, k_g4_last, <<<dim3(E / 256, 1), 256, 0, st>>>(d.x, d.r, d.down, nullptr, nullptr, nullptr, nullptr, nullptr, l.post_ffn, l.scale, d.next, nullptr,
-                                               il + 1 < d.layers.size() ? d.layers[il + 1].attn_norm : d.out_norm, c.eps));
+            G4_ROWS(E, k_g4_last, <<<dim3(E / 256, 1 + extra(then, E / 64)), 256, 0, st>>>(d.x, d.r, d.down, nullptr, nullptr, nullptr, nullptr, nullptr, l.post_ffn, l.scale, d.next, nullptr,
+                                               il + 1 < d.layers.size() ? d.layers[il + 1].attn_norm : d.out_norm, c.eps, Ahead{then->d, 1}));
         }
         mul(d.head, d.next, d.logits);
         mul(d.post, d.next, d.in + c.n_embd);
@@ -1503,7 +1452,7 @@ void Gemma4::draft_step(int32_t token, int from) {
         k_g4_topk<<<nb, 1024, 0, st>>>(d.logits, nullptr, c.n_vocab, c.n_vocab, 2, cv, ci, nb * 2);
         k_g4_topk<<<1, 1024, 0, st>>>(cv, ci, nb * 2, nb * 2, 2, cv + nb * 2, ci + nb * 2, 2);
     };
-    if (DGraphs::enabled()) e.graphs.launch(DGraphs::key(0, 0), st, pass);
+    if (DGraphs::enabled()) e.graphs.launch(DGraphs::key((near ? 100 : 0) + (past >= FULL ? 10000 : 0), 0), st, pass);
     else pass();
 }
 int Gemma4::draft(int32_t token, int n, float gap, int32_t * out) {
