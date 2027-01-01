@@ -29,6 +29,9 @@
 # the acc is in units of D, rescaled by D / D_next once in 256 k (the last time by D itself). Same registers. The tail
 # word of a 64-k step holds the two integers (bytes 0, 1) and, in the third step of four, the ratio's low half; in the
 # fourth the ratio's high half comes first and the integers are bytes 2, 3. The quants are aligned: no realign.
+# Their activations lie in the order the kernel reads them (k_qx64): a tile's [k / 64][32 tokens][64 quants], the scales
+# [k / 64][32 tokens], so the offsets only count up. With tokens K bytes apart, a tile's 32 lines of one k fell on 8 of the
+# scalar cache's 64 sets (K 6656, 19968; one set with K 4096), and its scales took 32 more lines: the waves waited.
 import sys
 
 SUB = len(sys.argv) > 1 and sys.argv[1] == "sub"
@@ -69,6 +72,10 @@ def yload(b):   # the next pair: tokens at the running offsets oq / od, clamped 
             e("s_load_dword s%d, %%[yd], %%[od]" % YD[b][u])
         else:
             e("s_load_dwordx2 s[%d:%d], %%[yd], %%[od]" % (YD[b][u], YD[b][u] + 1))
+        if SUB:
+            e("s_add_u32 %[oq], %[oq], 64")
+            e("s_add_u32 %[od], %[od], 4")
+            continue
         e("s_add_u32 %[oq], %[oq], %[kq]")
         e("s_min_u32 %[oq], %[oq], %[oqm]")
         e("s_add_u32 %[od], %[od], %[kd]")
@@ -76,10 +83,13 @@ def yload(b):   # the next pair: tokens at the running offsets oq / od, clamped 
 
 
 def next_sb():   # the next superblock's y: k offsets and clamps + 64 / + 8 bytes, back to token 0
+    if SUB:   # the next superblock's follow this one's
+        e("s_add_u32 %[koq], %[koq], 0x800")
+        return
     e("s_add_u32 %[koq], %[koq], 64")
     e("s_add_u32 %[oqm], %[oqm], 64")
-    e("s_add_u32 %%[kod], %%[kod], %d" % (4 if SUB else 8))
-    e("s_add_u32 %%[odm], %%[odm], %d" % (4 if SUB else 8))
+    e("s_add_u32 %[kod], %[kod], 8")
+    e("s_add_u32 %[odm], %[odm], 8")
     e("s_mov_b32 %[oq], %[koq]")
     e("s_mov_b32 %[od], %[kod]")
 
@@ -138,7 +148,10 @@ def superblock(x, last_half, step=0):
     wload(SETS[1 - x][0])
     # L2 prefetch: one dword of each tile token's 64-byte activation line of the next superblock (clamped to the
     # token's k range), so its scalar loads find the line in L2, not in HBM. Waited with the weights; v9 is never read.
-    e("v_add3_u32 %s, %%[ptb], %%[koq], 64" % V(T2))
+    if SUB:   # ptb: the line's offset in the next superblock
+        e("v_add_u32 %s, %%[koq], %%[ptb]" % V(T2))
+    else:
+        e("v_add3_u32 %s, %%[ptb], %%[koq], 64" % V(T2))
     e("v_min_u32 %s, %s, %%[ptm]" % (V(T2), V(T2)))
     e("global_load_dword v9, %s, %%[yq]" % V(T2))
     for p in range(NP):
@@ -164,7 +177,7 @@ def superblock(x, last_half, step=0):
 e("s_waitcnt vmcnt(0) lgkmcnt(0)")   # nothing of the compiler's in flight into the registers below
 wload(SETS[0][0])
 e("s_mov_b32 %[oq], %[koq]")
-e("s_mov_b32 %[od], %[kod]")
+e("s_mov_b32 %[od], " + ("0" if SUB else "%[kod]"))
 yload(0)
 e("1:")
 if SUB:
@@ -184,6 +197,8 @@ w("#define G9_MMQ_SG%s_ASM(acc) \\\n  asm volatile( \\\n" % ("S" if SUB else "")
 for l in out:
     w('    "%s\\n" \\\n' % l)
 accs = ", ".join('"+{v%d}"(acc[%d])' % (ACC + t, t) for t in range(TB))
-w('    : %s, \\\n      [sw] "+s"(sw), [cnt] "+s"(cnt), [koq] "+s"(koq), [kod] "+s"(kod), [oqm] "+s"(oqm), [odm] "+s"(odm), [oq] "=&s"(oq), [od] "=&s"(od) \\\n' % accs)
-w('    : [wo] "v"(wo), [wot] "v"(wot), [rw] "s"(rw), [swl] "s"(swl), [kq] "s"(kq), [kd] "s"(kd), [yq] "s"(yq), [yd] "s"(yd), [ptb] "v"(ptb), [ptm] "v"(ptm) \\\n')
+clamped = "" if SUB else '[kod] "+s"(kod), [oqm] "+s"(oqm), [odm] "+s"(odm), '
+strides = "" if SUB else '[kq] "s"(kq), [kd] "s"(kd), '
+w('    : %s, \\\n      [sw] "+s"(sw), [cnt] "+s"(cnt), [koq] "+s"(koq), ' % accs + clamped + '[oq] "=&s"(oq), [od] "=&s"(od) \\\n')
+w('    : [wo] "v"(wo), [wot] "v"(wot), [rw] "s"(rw), [swl] "s"(swl), ' + strides + '[yq] "s"(yq), [yd] "s"(yd), [ptb] "v"(ptb), [ptm] "v"(ptm) \\\n')
 w('    : %s, \\\n      %s, "scc", "memory")\n' % (", ".join('"v%d"' % r for r in [9] + list(range(12, ACC))), ", ".join('"s%d"' % r for r in sorted({r + i for bq in YQ for r in bq for i in range(16)} | {r + i for bd in YD for r in bd for i in range(2)}))))

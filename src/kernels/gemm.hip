@@ -1423,7 +1423,8 @@ __global__ void __launch_bounds__(256) k_q4s(const uint8_t * __restrict__ mat, i
     }
 }
 // q4s activations: k_qx with a scale per 64 k (the two threads of a 64-block share their maxima); xs [T][K/32 + X]: xd * sum32 q,
-// then the X outlier columns as they are, which are 0 in the int8 rows
+// then the X outlier columns as they are, which are 0 in the int8 rows. xq, xd: in tiles of 32 tokens, a tile's [K/64][32][64]
+// and [K/64][32], as k_mmq_sg<true> reads them; a last tile that is not full has room for all 32 (qx_for)
 __global__ void __launch_bounds__(256) k_qx64(const float * __restrict__ x, int64_t ldx, int64_t K, int64_t n, int8_t * __restrict__ xq,
                                               float * __restrict__ xd, float * __restrict__ xs, int X, const int * __restrict__ idx, const uint32_t * __restrict__ mask) {
     __shared__ float am[256];
@@ -1450,9 +1451,10 @@ __global__ void __launch_bounds__(256) k_qx64(const float * __restrict__ x, int6
         for (int j = 0; j < 4; ++j) { q[j] = amax == 0.0f ? 0 : (int) roundf(v[4 * k + j] / d); s += q[j]; }
         pk[k] = (q[0] & 0xFF) | (q[1] & 0xFF) << 8 | (q[2] & 0xFF) << 16 | (q[3] & 0xFF) << 24;
     }
-    int4 * o = (int4 *) (xq + t * K + b * 32);
+    const int64_t line = t / 32 * 32 * (K / 64) + b / 2 * 32 + t % 32;   // the 64 k's place
+    int4 * o = (int4 *) (xq + line * 64 + (b & 1) * 32);
     o[0] = make_int4(pk[0], pk[1], pk[2], pk[3]); o[1] = make_int4(pk[4], pk[5], pk[6], pk[7]);
-    if (!(tid & 1)) xd[i / 2] = d;
+    if (!(tid & 1)) xd[line] = d;
     xs[t * (ns + X) + b] = d * (float) s;
     if (b < X) xs[t * (ns + X) + ns + b] = x[t * ldx + idx[b]];   // X <= K / 32
 }
@@ -1947,7 +1949,8 @@ void Gemm::low_rank(const LowRankMul & m, const float * x, int nt) {
 }
 
 void Gemm::qx_for(int nt, int64_t K, int8_t ** xq, float ** xd, float ** xs, bool need_xs) {
-    const size_t xqb = (size_t) nt * K, xdb = (size_t) nt * (K / 32) * 4, xsb = need_xs ? (size_t) nt * (K / 16) * 4 : 0;
+    const size_t nt32 = ((size_t) nt + 31) / 32 * 32;   // whole tiles (k_qx64)
+    const size_t xqb = nt32 * K, xdb = nt32 * (K / 32) * 4, xsb = need_xs ? (size_t) nt * (K / 16) * 4 : 0;
     grow(qx_, xqb + xdb + xsb + 64, st_);
     *xq = qx_.as<int8_t>();
     *xd = (float *) (*xq + xqb); *xs = need_xs ? (float *) ((uint8_t *) *xd + xdb) : nullptr;
