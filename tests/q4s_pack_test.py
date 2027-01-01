@@ -54,12 +54,11 @@ using ggml_type = int;
 struct dim3 { uint32_t x, y, z; };
 static dim3 blockIdx, threadIdx;
 struct int4 { int x, y, z, w; };
-struct float4 { float x, y, z, w; };
 static int4 make_int4(int x, int y, int z, int w) { return {x,y,z,w}; }
-static float4 make_float4(float x, float y, float z, float w) { return {x,y,z,w}; }
 struct __half_raw { uint16_t x; };
 struct __half {
     uint16_t x;
+    __half() : x(0x7e00) {}
     explicit __half(__half_raw r) : x(r.x) {}
 };
 static float __half2float(__half h) {
@@ -99,6 +98,7 @@ static uint16_t float2half(float f) {
     if (mant & 0x1000) ++half;
     return uint16_t(sign | half);
 }
+static __half __float2half(float f) { return __half(__half_raw{float2half(f)}); }
 static uint32_t __float_as_uint(float f) { uint32_t u; std::memcpy(&u,&f,4); return u; }
 
 // Extracted verbatim from src/kernels/gemm.hip by q4s_pack_test.py.
@@ -172,7 +172,7 @@ static void check(bool ok, const std::string &msg) {
 }
 
 // c0: the matrix's first row in a group of several matrices (k_q4s's c)
-static void run_case(bool q5, int rows, int nb, int zero_mode, int seed, int c0 = 0) {
+static void run_case(bool q5, int rows, int nb, int zero_mode, int seed, int c0 = 0, int X = 0) {
     const int W = q5 ? 44 : 36;
     const size_t sb_bytes = size_t(W) * 256;
     const int groups = (rows + 63) / 64;
@@ -211,23 +211,30 @@ static void run_case(bool q5, int rows, int nb, int zero_mode, int seed, int c0 
     }
 
     std::vector<uint8_t> packed(size_t((c0 + rows + 63) / 64) * nb * 4 * 4352, 0xcd);
-    std::vector<float> wm(size_t(c0 + rows) * nb * 8, -777.0f);
+    // mins and outlier columns: fp16 times Q4S_WS, [64 rows][8 columns a record], padded to 32 columns
+    const int Qp = (nb * 8 + X + 31) / 32 * 32;
+    std::vector<__half> wm(size_t((c0 + rows + 63) / 64) * 64 * Qp);
+    std::vector<float> wx(size_t(c0 + rows) * X);
+    for (size_t i = 0; i < wx.size(); ++i) wx[i] = float(int(i % 509) - 254) / 512.0f;
+    const auto wm_at = [&](int row, int j) { return wm[size_t(row / 64) * 64 * Qp + size_t(j / 8) * 512 + (row % 64) * 8 + j % 8].x; };
     const int threads = groups * nb * 64;
     for (int i = 0; i < threads; ++i) {
         blockIdx = {uint32_t(i/256),0,0}; threadIdx = {uint32_t(i%256),0,0};
-        if (q5) k_q4s<GGML_TYPE_Q5_K>(mat.data(),rows,nb*256,sb_bytes*nb,c0,wm.data(),packed.data());
-        else k_q4s<GGML_TYPE_Q4_K>(mat.data(),rows,nb*256,sb_bytes*nb,c0,wm.data(),packed.data());
+        if (q5) k_q4s<GGML_TYPE_Q5_K>(mat.data(),rows,nb*256,sb_bytes*nb,c0,wm.data(),packed.data(),X,wx.data());
+        else k_q4s<GGML_TYPE_Q4_K>(mat.data(),rows,nb*256,sb_bytes*nb,c0,wm.data(),packed.data(),X,wx.data());
     }
 
-    for (int i = 0; i < c0 * nb * 8; ++i) check(wm[i] == -777.0f, "a row before the offset was written");
+    for (int n = 0; n < c0; ++n) for (int j = 0; j < Qp; ++j) check(wm_at(n, j) == 0x7e00, "a row before the offset was written");
     for (int n = 0; n < rows; ++n) {
         std::vector<Block> rowblocks(blocks.begin()+size_t(n)*nb,blocks.begin()+size_t(n+1)*nb);
         std::vector<unsigned> rq; std::vector<float> rm; std::vector<uint32_t> rr;
         reference(rowblocks,q5,rq,rm,rr);
         const int d = c0 + n;   // the destination row
+        for (int j = nb * 8; j < Qp; ++j)
+            check(wm_at(d, j) == (j < nb * 8 + X ? float2half(wx[size_t(d) * X + j - nb * 8] * 256.0f) : 0), "outlier column or padding mismatch");
         for (int b = 0; b < nb; ++b) {
             for (int j = 0; j < 8; ++j)
-                check(wm[(size_t(d)*nb+b)*8+j] == rm[b*8+j],"wm32 min mismatch");
+                check(wm_at(d, b*8+j) == float2half(rm[b*8+j] * 256.0f),"min mismatch");
             for (int h = 0; h < 4; ++h) {
                 const size_t rec = (size_t(d)/64*nb+b)*4+h;
                 const uint8_t *o = packed.data() + rec*4352 + (d%64)*16;
@@ -266,6 +273,8 @@ int main() {
         run_case(q5,64,1,1,16); // sole D=0: fallback D=1 and final ratio D
         run_case(q5,64,4,0,17,128); // second matrix of a group
         run_case(q5,70,4,2,18,10);  // an offset that is no multiple of 64
+        run_case(q5,64,8,0,19,0,16);   // outlier columns, padded
+        run_case(q5,70,6,0,20,10,16);  // outlier columns that fill the last 32
     }
     if (failures) { std::fprintf(stderr,"%d checks failed\n",failures); return 1; }
     std::puts("PASS q4s: Q4_K/Q5_K, quants, scales, mins, D/D_next, D=0 positions, partial row group");
@@ -277,7 +286,9 @@ int main() {
 def extract_kernel(source: str) -> str:
     start = source.index("template <ggml_type T>\n__global__ void __launch_bounds__(256) k_q4s")
     next_kernel = source.index("\n// q4s activations:", start)
-    kernel = source[start:next_kernel]
+    helpers = source.index("static constexpr float Q4S_WS")   # the scale of the mins and their padded row length
+    helpers_end = source.index("}\n", source.index("static inline int q4s_qp", helpers)) + 2
+    kernel = source[helpers:helpers_end] + source[start:next_kernel]
     # CPU execution supplies one thread at a time; no GPU launcher is included.
     return kernel
 
@@ -308,7 +319,7 @@ def main() -> int:
         cpp.write_text(CPP.replace("@@KERNEL@@", kernel))
         build = subprocess.run([cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Wno-unknown-pragmas", str(cpp), "-o", str(exe)])
         if build.returncode:
-            return build.returncode
+            return 2   # not 1: that is the self-test's success
         result = subprocess.run([str(exe)])
         if args.self_test:
             if result.returncode == 1:

@@ -116,7 +116,7 @@ private:
         int64_t mk() const { return w[0]->L.K / 32 + (xc ? XC : 0); }   // q4v / q4s: inner size of the mins' GEMM
         size_t bytes() const;          // slot bytes
         size_t raw_bytes() const;      // [int8 N x K][scales][mins a 16-block]: dequantised rows (q4v: in raw_, only until they are packed)
-        size_t m32_off() const;        // q4v: offset of the mins in the slot, one a 32-block, behind the packed weights
+        size_t m32_off() const;        // q4v, q4s: offset of the mins in the slot, one a 32-block, behind the packed weights
         int64_t N() const { int64_t s = 0; for (int j = 0; j < n; ++j) s += w[j]->L.N; return s; }
         bool operator==(const Grp & o) const { if (n != o.n || i8 != o.i8 || mn != o.mn || v3 != o.v3 || sp != o.sp || q8v != o.q8v || q4v != o.q4v || q4s != o.q4s || xc != o.xc) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
     };
@@ -134,7 +134,7 @@ private:
     DevBuf part_;                  // int8 path: split-K partials [ks][T][N] (k_mmq)
     DevBuf qx_;                    // int8 path: activations (int8, scales, 16-sums)     // attention: q fp16, scores fp32, probabilities fp16, output fp32
     DevBuf lra_, lrb_, lry_;       // low_rank: A and B in fp32, A x
-    DevBuf xs32_;                  // q4v: activation sums a 32-block
+    DevBuf xs32_;                  // q4v, q4s: activation sums a 32-block (q4s: fp16, k_xs16)
     DevBuf raw_;                   // q4v: one group's dequantised rows on their way into a slot; both slots use it, one after the other
     DevBuf qh_;                    // xjoin: this card's half of qx_
     DevBuf wf32_;                  // run_f32: the weights in fp32, [N][K]

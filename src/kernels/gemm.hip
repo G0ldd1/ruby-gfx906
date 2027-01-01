@@ -1364,11 +1364,15 @@ __global__ void k_q4v_xd(float * __restrict__ xd, const float * __restrict__ xs,
 // q4s: a Q4_K / Q5_K matrix straight from its v4 bytes to k_mmq_sg<true>'s layout: k_q4v_pack's, with whole quants and, in
 // the tail word, the two blocks' integer sub-scales and once in 256 k D / D_next (mmq_sg_asm.py). A wave: one 256-k
 // superblock of the 64 rows of a row group, so every load and store is contiguous. c: the matrix's first row in the group.
+// wm: the mins times Q4S_WS in fp16, then the X outlier columns' weights, then zeros up to a multiple of 32 columns (q4s_qp):
+// [row group][columns / 8][64 rows][8], as the second loop of k_mmq_sg<true> reads them.
+static constexpr float Q4S_WS = 256.0f;   // small mins stay normal fp16 numbers; the largest may be 255
+__host__ __device__ static inline int q4s_qp(int K, int X) { return (K / 32 + X + 31) / 32 * 32; }
 static bool q4s_type(const V4Layout & L) {
     return (L.type == GGML_TYPE_Q4_K || L.type == GGML_TYPE_Q5_K) && !L.row && !L.r11 && !L.r4 && L.K % 256 == 0 && L.g == 1 && L.rem == 0;
 }
 template <ggml_type T>
-__global__ void __launch_bounds__(256) k_q4s(const uint8_t * __restrict__ mat, int64_t N, int K, size_t rg_bytes, int64_t c, float * __restrict__ wm32,
+__global__ void __launch_bounds__(256) k_q4s(const uint8_t * __restrict__ mat, int64_t N, int K, size_t rg_bytes, int64_t c, __half * __restrict__ wm,
                                              uint8_t * __restrict__ v4, int X = 0, const float * __restrict__ wx = nullptr) {
     constexpr int W = T == GGML_TYPE_Q5_K ? 44 : 36, QW = W - 32;   // words a superblock; the first word of the low nibbles
     const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x, u = i / 64;
@@ -1396,14 +1400,12 @@ __global__ void __launch_bounds__(256) k_q4s(const uint8_t * __restrict__ mat, i
     // scales and mins, 6 bits each (scale_min_k4): blocks 0 .. 3 in words 1 and 2, the upper ones in word 3 and the top bits
     const uint32_t s0 = w[1] & 0x3F3F3F3F, m0 = w[2] & 0x3F3F3F3F;
     const uint32_t s1 = (w[3] & 0x0F0F0F0F) | ((w[1] >> 2) & 0x30303030), m1 = ((w[3] >> 4) & 0x0F0F0F0F) | ((w[2] >> 2) & 0x30303030);
-    float * o32 = wm32 + n * (K / 32 + X) + 8 * b;
-    if (b == 0) for (int j = 0; j < X; ++j) wm32[n * (K / 32 + X) + K / 32 + j] = wx[n * X + j];   // the outlier columns
-    float ms[8];
+    const int ol = (int) (n % 64), Qp = q4s_qp(K, X);
+    __half * om = wm + n / 64 * 64 * Qp + ol * 8;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) ms[j] = -(mn * (float) (((j < 4 ? m0 : m1) >> 8 * (j & 3)) & 0xFF));
-    ((float4 *) o32)[0] = make_float4(ms[0], ms[1], ms[2], ms[3]); ((float4 *) o32)[1] = make_float4(ms[4], ms[5], ms[6], ms[7]);
+    for (int j = 0; j < 8; ++j) om[b * 512 + j] = __float2half(-(mn * (float) (((j < 4 ? m0 : m1) >> 8 * (j & 3)) & 0xFF)) * Q4S_WS);
+    if (b == 0) for (int j = 0; j < Qp - K / 32; ++j) om[(nb + j / 8) * 512 + j % 8] = __float2half(j < X ? wx[n * X + j] * Q4S_WS : 0.0f);
     uint8_t * o = v4 + ((size_t) (n / 64) * (K / 64) + 4 * b) * 4352;
-    const int ol = (int) (n % 64);
 #pragma unroll
     for (int h = 0; h < 4; ++h, o += 4352) {   // 64 weights: blocks 2 h (low nibbles) and 2 h + 1 (high)
         uint32_t q[16];
@@ -1458,6 +1460,24 @@ __global__ void __launch_bounds__(256) k_qx64(const float * __restrict__ x, int6
         xr[c] = d * (float) s;
         if (c < X) xr[2 * S + c] = x[(int64_t) t * ldx + idx[c]];   // X <= K / 32
     }
+}
+// q4s: the sums xs [T][Q] for k_mmq_sg<true>'s second loop: fp16, [tile of 32 tokens][Qp / 32][32 tokens][32], columns past Q 0.
+// A token's row is scaled by the power of two that brings its largest value to 2^13 .. 2^14; mf[t] is that times Q4S_WS.
+__global__ void __launch_bounds__(64) k_xs16(const float * __restrict__ xs, int Q, int Qp, int T, uint32_t * __restrict__ xm, float * __restrict__ mf) {
+    const int t = blockIdx.x, l = threadIdx.x;
+    if (t >= T) return;
+    const float * x = xs + (int64_t) t * Q;
+    float m = 0.0f;
+    for (int i = l; i < Q; i += 64) m = fmaxf(m, fabsf(x[i]));
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 64));
+    const float f = m > 0.0f && m < 1e30f ? ldexpf(1.0f, max(-100, min(100, 13 - ilogbf(m)))) : 1.0f;
+    uint32_t * o = xm + (int64_t) (t / 32 * 32) * (Qp / 2) + (t % 32) * 16;
+    for (int i = l; i < Qp / 2; i += 64) {
+        const __half a = __float2half(2 * i < Q ? x[2 * i] * f : 0.0f), b = __float2half(2 * i + 1 < Q ? x[2 * i + 1] * f : 0.0f);
+        o[i / 16 * 512 + i % 16] = (uint32_t) *(const uint16_t *) &a | (uint32_t) *(const uint16_t *) &b << 16;
+    }
+    if (l == 0) mf[t] = f * Q4S_WS;
 }
 // columns idx[0 .. X) of a Q4_K / Q5_K v4 matrix in fp32: w[c + n][X] (k_q4s's layout of the source)
 template <ggml_type T>
@@ -1539,7 +1559,8 @@ size_t Gemm::Grp::raw_bytes() const {
 }
 size_t Gemm::Grp::m32_off() const { return (size_t) ((N() + 63) / 64) * (size_t) (w[0]->L.K / 64) * 4352; }
 size_t Gemm::Grp::bytes() const {
-    if (q4v || q4s) return m32_off() + (mn ? (size_t) N() * mk() * 4 : 0);
+    if (q4s) return m32_off() + (size_t) ((N() + 63) / 64 * 64) * q4s_qp((int) w[0]->L.K, xc ? XC : 0) * 2;
+    if (q4v) return m32_off() + (mn ? (size_t) N() * mk() * 4 : 0);
     const int64_t Nt = N(), K = w[0]->L.K;
     if (!i8) return (size_t) Nt * K * 2;
     if (v3) return (size_t) Nt * K + (mn ? (size_t) Nt * (K / 16) * 4 : 0) + (size_t) Nt * (K / 16) + (size_t) Nt * (K / 256) * 4 +
@@ -1554,11 +1575,11 @@ void Gemm::dq_group(const Grp & g, void * dst, bool trans, hipStream_t s) {
         for (int j = 0; j < g.n; ++j) {
             const V4Layout & L = g.w[j]->L;
             const unsigned gr = (unsigned) (((L.N + 63) / 64 * (K / 256) * 64 + 255) / 256);
-            float * m32 = (float *) ((uint8_t *) dst + g.m32_off());
+            __half * wm = (__half *) ((uint8_t *) dst + g.m32_off());
             const int X = g.xc ? XC : 0;
             const float * wx = g.xc ? g.xc->w.as<float>() : nullptr;
-            if (L.type == GGML_TYPE_Q5_K) k_q4s<GGML_TYPE_Q5_K><<<gr, 256, 0, s>>>(g.w[j]->mat(0), L.N, (int) K, L.rg_bytes, c, m32, (uint8_t *) dst, X, wx);
-            else k_q4s<GGML_TYPE_Q4_K><<<gr, 256, 0, s>>>(g.w[j]->mat(0), L.N, (int) K, L.rg_bytes, c, m32, (uint8_t *) dst, X, wx);
+            if (L.type == GGML_TYPE_Q5_K) k_q4s<GGML_TYPE_Q5_K><<<gr, 256, 0, s>>>(g.w[j]->mat(0), L.N, (int) K, L.rg_bytes, c, wm, (uint8_t *) dst, X, wx);
+            else k_q4s<GGML_TYPE_Q4_K><<<gr, 256, 0, s>>>(g.w[j]->mat(0), L.N, (int) K, L.rg_bytes, c, wm, (uint8_t *) dst, X, wx);
             c += L.N;
         }
         return;
@@ -2042,8 +2063,14 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
     float * part = nullptr;
     if (ks > 1) { grow(part_, (size_t) ks * nt * N * 4, st_); part = part_.as<float>(); }
     const dim3 grk(gr.x, gr.y, (unsigned) ks);
-    if (g.q4s) {
-        k_mmq_sg<true><<<dim3((unsigned) ((nt + 31) / 32), (unsigned) ((N + 255) / 256)), 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, kc, nullptr, q8);
+    if (g.q4s) {   // with the mins
+        const int Q = (int) g.mk(), Qp = q4s_qp((int) K, g.xc ? XC : 0), nt32 = (nt + 31) / 32 * 32;
+        grow(xs32_, (size_t) nt32 * (Qp * 2 + 4), st_);
+        uint32_t * xm = xs32_.as<uint32_t>();
+        float * mf = (float *) (xm + (size_t) nt32 * (Qp / 2));
+        k_xs16<<<(unsigned) nt, 64, 0, st_>>>(xs, Q, Qp, nt, xm, mf);
+        k_mmq_sg<true><<<dim3((unsigned) ((nt + 31) / 32), (unsigned) ((N + 255) / 256)), 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, kc, nullptr, q8,
+                                                                                                        (const uint8_t *) wp + g.m32_off(), xm, mf, Qp);
     } else if (g.v3) {
         const int8_t * wsi = (const int8_t *) (ws + (g.mn ? (size_t) N * (K / 16) : 0));
         const float * wr = (const float *) (wsi + (size_t) N * (K / 16)) + (size_t) N * (K / 256);
@@ -2072,13 +2099,13 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         else k_mmq<1, false><<<grk, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
     }
     if (part) k_mmq_red<<<(unsigned) (((int64_t) N * nt + 255) / 256), 256, 0, st_>>>(part, ks, (int) N, nt, so);
-    if (g.mn) {   // + sum_k16 wm[n][k16] xs[t][k16], per affine member
+    if (g.mn && !g.q4s) {   // + sum_k16 wm[n][k16] xs[t][k16], per affine member
         rocblas_handle h = (rocblas_handle) h_;
         const float one = 1.0f;
         for (int j = 0; j < g.n; ++j) {
             if (!dq8_min(g.w[j]->L)) continue;
-            const int Nj = (int) g.w[j]->L.N, K16 = (int) (g.q4v || g.q4s ? g.mk() : K / 16);
-            const float * wmj = g.q4v || g.q4s ? (const float *) ((const uint8_t *) wp + g.m32_off()) : wm, * xsj = g.q4v ? xs32_.as<float>() : xs;
+            const int Nj = (int) g.w[j]->L.N, K16 = (int) (g.q4v ? g.mk() : K / 16);
+            const float * wmj = g.q4v ? (const float *) ((const uint8_t *) wp + g.m32_off()) : wm, * xsj = g.q4v ? xs32_.as<float>() : xs;
             G9_RB(rocblas_sgemm(h, rocblas_operation_transpose, rocblas_operation_none, Nj, nt, K16, &one, wmj + (size_t) so.c0[j] * K16, K16,
                                 xsj, K16, &one, out[j], Nj));
         }
