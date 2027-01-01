@@ -1772,7 +1772,6 @@ private:
         bool stop = false;
         pipe_groups(
             [&](int g) {   // the group's drafts
-                { std::lock_guard<std::mutex> lk(qm_); stop = stop || !q_.empty(); }
                 for (int s : grp[g]) stop = stop || S_[s].done || !pipe_room(S_[s]);
                 if (stop || n[g]++ >= nmax) return false;
                 propose_group(grp[g], prop[g], pipe_drafts((int) grp[g].size()));
