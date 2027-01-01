@@ -30,7 +30,10 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
     static const size_t STAGE = (size_t) std::max(1, getenv("G9_LOAD_STAGE_MB") ? atoi(getenv("G9_LOAD_STAGE_MB")) : 64) << 20;
     struct Item { const TensorInfo * t; bool mat; V4Layout L; size_t off, bytes; bool deq = false; TensorSlice cut; TensorInfo sh; };
     std::vector<Item> items;
-    size_t total = 0, stage = 0, repacked = 0;
+    size_t total = 0, stage = 0, repacked = 0, shared = 0;
+    const auto & rep = f.repeats();   // a repeated layer's tensors: one copy on the card
+    std::unordered_map<std::string, size_t> first;
+    std::vector<std::pair<std::string, size_t>> again;
     for (auto & t : f.tensors()) {
         if (skip(t)) continue;
         Item it{&t, is_mat(t), {}, 0, 0};
@@ -64,6 +67,18 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         } else {
             it.bytes = (size_t) t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] * 4;
         }
+        }
+        if (!rep.empty() && blk_index(t.name) >= 0) {
+            const auto r = rep.find(t.name);
+            const std::string & root = r == rep.end() ? t.name : r->second;
+            const auto at = first.find(root);
+            if (at == first.end()) first[root] = items.size();
+            else if (const Item & o = items[at->second]; o.mat == it.mat && o.bytes == it.bytes && o.L.r11 == it.L.r11 && o.deq == it.deq) {
+                again.push_back({t.name, at->second});
+                shared += align256(it.bytes) + 256;
+                if (it.L.r11) repacked -= it.bytes;
+                continue;
+            }
         }
         it.off = total;
         total += align256(it.bytes) + 256;   // slack: kernels may read a full superblock past a partial one
@@ -122,6 +137,13 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         else vecs_[t.name] = (const float *) d;
     }
     G9_CK(hipHostFree(host));
+    for (const auto & [name, i] : again) {
+        const Item & it = items[i];
+        uint8_t * d = arena_.as<uint8_t>() + it.off;
+        if (it.mat) mats_[name] = DevMat{it.L, d};
+        else vecs_[name] = (const float *) d;
+    }
+    if (shared) fprintf(stderr, "weights: repeated layers share one copy, %.2f GB less on the device (G9_SHARE_LAYERS=0: a copy each)\n", shared / 1e9);
     if (repacked) fprintf(stderr, "qwen4: G9_R11_PACK=1 active (%zu repacked bytes)\n", repacked);
     if (verbose) {
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

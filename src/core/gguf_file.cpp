@@ -32,6 +32,31 @@ int blk_index(const std::string & n) {
     return (int) v;
 }
 
+const std::unordered_map<std::string, std::string> & GGUFFile::repeats() const {
+    static const std::unordered_map<std::string, std::string> none;
+    const char * e = getenv("G9_SHARE_LAYERS");
+    if ((e && !atoi(e)) || arch_ != "qwen4exp" || get_int(".block_count", 0) <= 41 || replaced() || stacked_adapters ||
+        !low_rank.empty() || !planned_type.empty() || !planned_beside.empty()) return none;
+    std::call_once(repeats_once_, [&] {
+        std::unordered_map<std::string, std::vector<const TensorInfo *>> firsts;   // role, type and shape -> distinct ones so far
+        std::vector<std::pair<int, const TensorInfo *>> order;
+        for (const TensorInfo & t : tensors_) if (const int b = blk_index(t.name); b >= 0 && t.nbytes >= 65536) order.push_back({b, &t});
+        std::stable_sort(order.begin(), order.end(), [](auto & a, auto & b) { return a.first < b.first; });
+        for (auto & [b, t] : order) {
+            std::string key = t->name.substr(t->name.find('.', 4)) + "/" + std::to_string((int) t->type);
+            for (int64_t n : t->ne) key += "/" + std::to_string(n);
+            auto & v = firsts[key];
+            const TensorInfo * same = nullptr;
+            const size_t n = t->nbytes, mid = n / 2;
+            for (const TensorInfo * o : v)   // different layers differ in the first bytes: only a real repeat is read whole
+                if (!memcmp(data(*o) + mid, data(*t) + mid, 4096) && !memcmp(data(*o), data(*t), n)) { same = o; break; }
+            if (same) { repeats_[t->name] = same->name; discard_pages(*t); }
+            else v.push_back(t);
+        }
+    });
+    return repeats_;
+}
+
 GGUFFile::~GGUFFile() {
     if (map_ && size_) munmap((void *) map_, size_);
     if (fd_ >= 0) close(fd_);

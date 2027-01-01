@@ -87,7 +87,7 @@ CacheCharge cache_charge(int n_blocks, int kv_elements_per_block, int indexer_el
 // The repacked weight bytes of each trunk layer, of everything else (the head's card: embeddings, output, a built-in MTP
 // block) and of --mtp-file's block (mtp_file: read it), from one pass over the tensors: a layer split asks for many
 // ranges of layers (split_pick) and does not read the files again for each. beside: a tensor there has a LoRA beside it.
-struct QwenWeights { std::vector<size_t> layer; std::vector<char> layer_beside; size_t head = 0, mtp = 0; bool head_beside = false; };
+struct QwenWeights { std::vector<size_t> layer; std::vector<std::pair<int, std::pair<int, size_t>>> again; std::vector<char> layer_beside; size_t head = 0, mtp = 0; bool head_beside = false; };
 static QwenWeights qwen_weights(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, const std::string & mtp_path, bool mtp_file,
                                 const GGUFFile * opened_head, int ts_rank) {
     const QwenConfig c = ts_rank >= 0 ? ts_config(c0) : c0;
@@ -110,6 +110,7 @@ static QwenWeights qwen_weights(const GGUFFile & f, const QwenConfig & c0, bool 
         if (const auto x = f.planned_beside.find(t.name); x != f.planned_beside.end()) { sum += x->second; if (trunk) w.layer_beside[il] = 1; else w.head_beside = true; }
         if (ts_rank >= 0) if (const TensorSlice s = ts_slice(c0, t); s.dim >= 0) t.ne[s.dim] /= 2;
         sum += mat_bytes(t);
+        if (trunk) if (const auto r = f.repeats().find(t.name); r != f.repeats().end()) w.again.push_back({il, {blk_index(r->second), mat_bytes(t)}});
         if (const auto l = f.low_rank.find(t.name); l != f.low_rank.end())
             for (const auto & m : l->second)
                 sum += f.stacked_adapters ? (size_t) ((m.r + 3) / 4 * 4) * (m.K + m.N) * 2 : m.bytes();
@@ -138,6 +139,8 @@ static FitPlan fit_qwen_est_w(const QwenWeights & w, const QwenConfig & c, bool 
     FitPlan p;
     bool beside = head && w.head_beside;
     for (int il = lo; il < hi; ++il) { p.weights += w.layer[il]; beside = beside || w.layer_beside[il]; }
+    // a repeated layer whose first copy is on the same card (Weights::load shares it)
+    for (const auto & [il, r] : w.again) if (il >= lo && il < hi && r.first >= lo) p.weights -= r.second;
     if (head) p.weights += w.head;
     if (beside) p.weights += 8 * MB;   // A x (Qwen35::lora_load), as adapter_stack_budget
     // KV: the attention layers of the trunk here, plus the MTP block when loaded (from this file or --mtp-file)

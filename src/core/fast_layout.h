@@ -7,8 +7,15 @@
 #include <string>
 
 namespace g9 {
+// The Qwen4-35B-A3B layer that layer i comes from. Agnes 3.1 Flash (48 layers) runs 16 to 19 three times.
+inline int fast_source_layer(int i, int trunk) {
+    if (i == trunk) return 40;   // the draft block
+    if (trunk != 48 || i < 20) return i;
+    return i < 28 ? 16 + i % 4 : i - 8;
+}
+
 template<class Visit>
-bool fast_layout(bool q5, Visit visit) {
+bool fast_layout(bool q5, Visit visit, int trunk = 40) {
     using Dims = std::initializer_list<int>;
     const auto draft = q5 ? GGML_TYPE_Q6_K : GGML_TYPE_Q5_K;
     const auto q8 = GGML_TYPE_Q8_0, fp = GGML_TYPE_F32, bf = GGML_TYPE_BF16;
@@ -18,8 +25,9 @@ bool fast_layout(bool q5, Visit visit) {
         !visit("output_hc_down.weight", q8, Dims{8192,256}) ||
         !visit("output_hc_up.weight", q8, Dims{256,8192}) ||
         !visit("output_hc_norm.weight", fp, Dims{8192})) return false;
-    for (int i = 0; i <= 40; ++i) {
-        const auto prefix = "blk." + std::to_string(i) + ".";
+    for (int il = 0; il <= trunk; ++il) {
+        const int i = fast_source_layer(il, trunk);
+        const auto prefix = "blk." + std::to_string(il) + ".";
         auto check = [&](const char * name, ggml_type type, Dims dims) {
             return visit(prefix + name, type, dims);
         };
@@ -65,7 +73,7 @@ bool fast_layout(bool q5, Visit visit) {
 }
 
 template<class Table>
-bool fast_matches(const Table & f, bool q5) {
+bool fast_matches(const Table & f, bool q5, int trunk = 40) {
     size_t seen = 0;
     return fast_layout(q5, [&](const std::string & name, ggml_type type, std::initializer_list<int> dims) {
         const auto * t = f.find(name);
@@ -74,7 +82,7 @@ bool fast_matches(const Table & f, bool q5) {
         for (int d : dims) if (t->ne[j++] != d) return false;
         ++seen;
         return true;
-    }) && seen == f.tensors().size();
+    }, trunk) && seen == f.tensors().size();
 }
 
 // Five more UD files with the same tensors and shapes in other types, each known by one digest of its types: "type," for every tensor, in fast_layout's order.
@@ -89,7 +97,7 @@ inline constexpr FastFile FAST_FILES[] = {
 };
 // "" when a tensor is missing, extra or of another shape
 template<class Table>
-std::string fast_types(const Table & f) {
+std::string fast_types(const Table & f, int trunk = 40) {
     size_t seen = 0;
     std::string types;
     const bool shapes = fast_layout(false, [&](const std::string & name, ggml_type, std::initializer_list<int> dims) {
@@ -100,13 +108,24 @@ std::string fast_types(const Table & f) {
         types += std::to_string(int(t->type)) + ",";
         ++seen;
         return true;
-    });
+    }, trunk);
     return shapes && seen == f.tensors().size() ? hash_sha256_hex(types.data(), types.size()) : "";
 }
 template<class Table>
 const FastFile * fast_file(const Table & f, int file_type) {
     std::string types;
     for (auto & x : FAST_FILES) if (x.file_type == file_type && (types.empty() ? types = fast_types(f) : types) == x.types) return &x;
+    return nullptr;
+}
+
+// Agnes 3.1 Flash files, the same way: a digest of the types over its 48 layers and the draft block.
+inline constexpr FastFile AGNES_FILES[] = {
+    {"IQ4_XS (Preyazz)", 30, "2c7a5cd98e9534787f7627004e394d66fac3926e1802e16041459dc9e3779471"},
+};
+template<class Table>
+const FastFile * fast_agnes_file(const Table & f, int file_type) {
+    std::string types;
+    for (auto & x : AGNES_FILES) if (x.file_type == file_type && (types.empty() ? types = fast_types(f, 48) : types) == x.types) return &x;
     return nullptr;
 }
 

@@ -1,5 +1,6 @@
 // GGUF file: metadata + tensor table (via vendored gguf.cpp) and a read-only mmap of the data.
 #pragma once
+#include <mutex>
 #include <cstdint>
 #include <cstddef>
 #include <map>
@@ -135,6 +136,10 @@ public:
     const uint8_t * data(const TensorInfo & t) const { return t.own ? t.own : (t.file ? extra_[t.file - 1].map : map_) + t.offset; }
     // Release only full file-backed pages. A later split rank can still need the same tensor.
     void discard_pages(const TensorInfo & t) const;
+    // Qwen4 models that run some layers more than once (Agnes 3.1 Flash: 16 to 19 three times) store a copy per run. Maps a
+    // tensor to the first one of the same role, type, shape and bytes in an earlier layer, so it takes card memory once.
+    // Empty for every other model, with an adapter, and with G9_SHARE_LAYERS=0. Compared byte for byte, once per file.
+    const std::unordered_map<std::string, std::string> & repeats() const;
     // other bytes, in another type if given, for one matrix or array of the same shape (LoRA adapters: adapter.h)
     void replace(const std::string & name, ggml_type type, std::vector<uint8_t> && bytes);
     bool replaced() const { return !own_.empty(); }
@@ -177,6 +182,8 @@ private:
     std::unordered_map<std::string, std::vector<uint8_t>> own_;
     std::vector<std::string> missing_;
     int64_t n_missing_ = 0;
+    mutable std::once_flag repeats_once_;
+    mutable std::unordered_map<std::string, std::string> repeats_;
 };
 
 const char * type_name(ggml_type t);

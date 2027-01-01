@@ -100,6 +100,28 @@ int main(int argc, char ** argv) {
         }
         f.data.erase("per_layer_token_embd.weight"); ok(!fast_matches(f, q5), "missing sibling table");
     }
+    for (bool q5 : {false, true}) {   // Agnes 3.1 Flash: 48 layers, 16 to 19 three times, each with its source layer's types
+        Table f;
+        fast_layout(q5, [&](const std::string & k, ggml_type type, std::initializer_list<int> dims) {
+            return f.data.emplace(k, Table::Tensor{type, int(dims.size()), dims}).second;
+        }, 48);
+        ok(fast_matches(f, q5, 48) && !fast_matches(f, !q5, 48) && !fast_matches(f, q5), "Agnes: its own layer count only");
+        ok(f.data.count("blk.48.nextn.eh_proj.weight") && !f.data.count("blk.40.nextn.eh_proj.weight"), "Agnes: the draft block is 48");
+        for (int i : {20, 23, 24, 27})
+            ok(f.data.at("blk." + std::to_string(i) + ".ffn_down_exps.weight").type == f.data.at("blk." + std::to_string(16 + i % 4) + ".ffn_down_exps.weight").type, "Agnes: a repeat has its first run's type");
+        if (q5) ok(f.data.at("blk.39.ffn_gate_exps.weight").type == GGML_TYPE_Q5_K && f.data.at("blk.40.ffn_gate_exps.weight").type == GGML_TYPE_Q6_K, "Agnes: Q6_K from source layer 32");
+        for (auto & x : AGNES_FILES) ok(!fast_agnes_file(f, x.file_type), "an XL layout is none of the listed files");
+        ok(fast_types(f).empty() && fast_types(f, 48).size() == 64, "a digest per layer count");
+    }
+    {
+        int want[48]; for (int i = 0; i < 48; ++i) want[i] = i < 20 ? i : i < 24 ? i - 4 : i < 28 ? i - 8 : i - 8;
+        bool same = true; for (int i = 0; i < 48; ++i) same &= fast_source_layer(i, 48) == want[i];
+        for (int i = 0; i < 40; ++i) same &= fast_source_layer(i, 40) == i;
+        ok(same && fast_source_layer(48, 48) == 40 && fast_source_layer(40, 40) == 40, "source layers");
+        ok(fast_agnes("qwen4exp", "Agnes-3.1-Flash", 256) && !fast_agnes("qwen4exp", "Qwen4-35B-A3B", 256) && !fast_agnes("qwen4exp", "Agnes-3.1-Flash", 512) &&
+           !fast_identity("qwen4exp", "Agnes-3.1-Flash", 256), "Agnes by name");
+        unsetenv("G9_FAST"); ok(!fast_agnes_on(), "Agnes: off until asked for"); setenv("G9_FAST", "0", 1); ok(!fast_agnes_on(), "Agnes: 0"); setenv("G9_FAST", "1", 1); ok(fast_agnes_on(), "Agnes: 1");
+    }
     {   // the five smaller files: known by one digest of their tensor types
         Table f;
         fast_layout(false, [&](const std::string & k, ggml_type type, std::initializer_list<int> dims) {

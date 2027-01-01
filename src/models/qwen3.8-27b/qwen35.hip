@@ -3200,14 +3200,16 @@ static void q4_fast(const GGUFFile & f, const QwenConfig & c, const QwenOptions 
     if (f.stacked_adapters && f.replaced()) return;
     if (!c.qwen4 || !c.moe || c.gate_up_merged || !fast_on() || !(fast_single(o.replicas) || (fast_split() && fast_layer_split(o.replicas))) ||
         o.share || o.reader || !o.dflash_path.empty() || !o.ple_path.empty() ||
-        getenv("G9_PLE") || c.n_layer != 40 || c.n_nextn != 1 || c.n_embd != 2048 ||
+        getenv("G9_PLE") || (c.n_layer != 40 && c.n_layer != 48) || c.n_nextn != 1 || c.n_embd != 2048 ||
         c.expert_ff != 512 || c.shexp_ff != 512 || c.n_expert_used != 8 ||
         c.n_head != 16 || c.n_head_kv != 2 || c.head_dim != 256) return;
     try {
-        if (!fast_identity(f.arch(), f.get_str("general.name"), c.n_expert)) return;
+        const bool agnes = c.n_layer == 48;
+        if (!(agnes ? fast_agnes : fast_identity)(f.arch(), f.get_str("general.name"), c.n_expert)) return;
         const auto ft = f.get_int("general.file_type", -1);
         const bool q5 = ft == 17;         // the two XL files by the complete tensor table, the other five by the digest of their types
-        if (!((ft == 15 || q5) && fast_matches(f, q5)) && !fast_file(f, int(ft))) return;
+        if (!((ft == 15 || q5) && fast_matches(f, q5, c.n_layer)) && !(agnes ? fast_agnes_file(f, int(ft)) : fast_file(f, int(ft)))) return;
+        if (agnes && !fast_agnes_on()) { fprintf(stderr, "g9: faster Qwen4 kernels off: not tested on Agnes yet (G9_FAST=1 turns them on)\n"); return; }
         const bool head = o.load_mtp && !o.mtp_path.empty();
         const auto off = [](const char * why) { fprintf(stderr, "g9: faster Qwen4 kernels off: %s\n", why); };
         if (head) {
