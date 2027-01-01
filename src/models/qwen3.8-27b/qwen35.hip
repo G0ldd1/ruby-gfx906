@@ -3743,7 +3743,7 @@ void Qwen35::set_img_pos(const void * host, size_t bytes) {
 // the cut between this card and the next one: its own pinned rows and events
 void Qwen35::hop_out(DevBuf & b, size_t bytes) {
     const int s = side_;
-    if (p2p_[s]) { hop_src_[s] = b.p; G9_CK(hipEventRecord(ev_far_[s], st_)); return; }   // the copy runs in hop_in, on the reading card's stream (its order guards the write after the reads)
+    if (p2p_[s]) { hop_src_[s] = b.p; G9_CK(hipEventRecord(ev_far_[s], st_)); return; }   // the copy runs in hop_in, on the reading card's stream; that one holds this stream until it has read the rows
     G9_CK(hipStreamWaitEvent(st_, ev_home_[s], 0));   // the last hop's upload has read xfer_
     G9_CK(hipMemcpyAsync(xfer_[s], b.p, bytes, hipMemcpyDeviceToHost, st_));
     G9_CK(hipEventRecord(ev_far_[s], st_));
@@ -3754,7 +3754,14 @@ void Qwen35::hop_in(DevBuf & b, size_t bytes) {
     if (p2p_[s]) {
         G9_CK(hipStreamWaitEvent(st_, ev_far_[s], 0));
         const hipError_t e = hipMemcpyPeerAsync(b.p, dev_[s + 1], hop_src_[s], dev_[s], bytes, st_);
-        if (e == hipSuccess) { G9_CK(hipEventRecord(ev_home_[s], st_)); return; }
+        if (e == hipSuccess) {
+            G9_CK(hipEventRecord(ev_home_[s], st_));
+            // the rows are read from the sending card's own buffer, and its next pass (the next prefill chunk, the other
+            // group of slots) writes them again: its stream waits for the copy, which may queue behind this card's last pass
+            DevScope ds(dev_[s]);
+            G9_CK(hipStreamWaitEvent(sst(s), ev_home_[s], 0));
+            return;
+        }
         // a copy that stopped working mid-run: the stock pair from this hop on (the sending card's stream and context for
         // the copy out)
         (void) hipGetLastError();
