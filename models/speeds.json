@@ -1,0 +1,148 @@
+{
+  "about": "Every speed and quality figure of the README, models/README.md and docs/faq.md, and of the chart. Change a figure here, then run: python3 scripts/readme.py. How: docs/updating-the-readme.md",
+  "setup": "one MI50 at 150 W",
+  "models": [
+    {
+      "name": "NemoChonk Nano 95B-A7B",
+      "logo": ["Mistral AI", "https://cdn-avatars.huggingface.co/v1/production/uploads/634c17653d11eaedd88b314d/9OgyfKstSZtbmsmuG8MbU.png"],
+      "page": "models/nemochonk/README.md", "takes": "text", "drafter": "MTP", "ruby": "2.2.5",
+      "files": [
+        {"quant": "UD-IQ2_XXS", "main": true, "size": "26.76 GB", "kld": "0.002725",
+         "write": {"ruby": 67.1, "llama": 55.1},
+         "draft": {"ruby": 79.1, "llama": 55.1, "note": "With the separate MTP head file (3.53 GB), average of six tasks of up to 400 tokens."},
+         "read": {"ruby": 616, "llama": 501}}
+      ],
+      "text": "One chat, one 32 GB card. [Setup and limits](models/nemochonk/README.md)",
+      "thanks": "Thanks to [@akashskypatel](https://github.com/akashskypatel) for the engine ([#112](https://github.com/G0ldd1/ruby-gfx906/pull/112))."
+    },
+    {
+      "name": "Clef-2",
+      "logo": ["Cloudflare", "https://cdn-avatars.huggingface.co/v1/production/uploads/650bb539ba3bc336065efadd/kMhNB7BzPxsPBeg0Kc982.png"],
+      "page": "models/clef-2/README.md", "takes": "picks from a list of choices", "experimental": true,
+      "table": [
+        ["Quant", "Size", "Weights on GPU", "Projector", "Context tested", "Labels matched"],
+        ["**Q4_K_M**", "33.01 GB", "20.89 GB", "BF16 · 903 MB", "32,768", "39/39"]
+      ],
+      "text": "Clef scores supplied choices with one inference at a time. The reference check includes a repeated record. The context, image and video checks ran separately. [SystemOne API](models/clef-2/README.md)"
+    },
+    {
+      "name": "Flint 40B",
+      "logo": ["RecursiveSI", "assets/look/flint.png"],
+      "page": "models/flint/README.md", "takes": "text", "experimental": true, "ruby": "2.2.2",
+      "files": [
+        {"quant": "UD-Q4_K_XL", "main": true, "size": "25.05 GB", "kld": "0.252635",
+         "write": {"ruby": 132, "times": 1.6}, "draft": "No head", "read": {"ruby": 1838, "times": 1.4}}
+      ],
+      "text": "Flint missed the quality target and can repeat tool calls. [Setup and limits](models/flint/README.md)"
+    },
+    {
+      "name": "Qwen4-35B-A3B", "pull": "qwen4",
+      "logo": ["Qwen", "https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg"],
+      "page": "models/qwen4-35b-a3b/README.md", "takes": "text, images, video", "drafter": "MTP", "ruby": "2.2.2",
+      "files": [
+        {"quant": "UD-Q5_K_XL", "size": "43.2 GB", "kld": "0.0176 (0.0187)",
+         "write": {"ruby": 119, "times": 1.8}, "draft": {"ruby": 232, "times": 3.4, "with": "2.2.3", "note": "Tasks of up to 400 tokens."}, "read": {"ruby": 1598, "times": 1.5}},
+        {"quant": "UD-Q4_K_XL", "main": true, "size": "36.2 GB", "kld": "0.0164 (0.0176)",
+         "write": {"ruby": 139, "llama": 69.4}, "draft": {"ruby": 257, "llama": 69.4}, "read": {"ruby": 2207, "llama": 1102, "with": "2.2.5"}},
+        {"quant": "UD-Q4_K_M", "size": "35.2 GB", "kld": "0.0166 (0.0183)",
+         "write": {"ruby": 119, "times": 1.7}, "draft": {"ruby": 215, "times": 3.1}, "read": {"ruby": 1757, "times": 1.6}},
+        {"quant": "UD-IQ4_XS", "size": "32.0 GB", "kld": "0.0185 (0.0190)",
+         "write": {"ruby": 85.7, "times": 1.3}, "draft": {"ruby": 165, "times": 2.4}, "read": {"ruby": 1580, "times": 1.5}},
+        {"quant": "UD-Q3_K_XL", "size": "30.9 GB", "kld": "0.0129 (0.0126)",
+         "write": {"ruby": 106, "times": 1.8}, "draft": {"ruby": 203, "times": 3.5}, "read": {"ruby": 1735, "times": 1.7}},
+        {"quant": "UD-IQ3_XXS", "size": "28.7 GB", "kld": "0.0109 (0.0108)",
+         "write": {"ruby": 104, "times": 1.6}, "draft": {"ruby": 197, "times": 3.1}, "read": {"ruby": 1646, "times": 1.6}},
+        {"quant": "UD-IQ2_M", "size": "26.6 GB", "kld": "0.0106 (0.0112)",
+         "write": {"ruby": 79.2, "times": 1.3}, "draft": {"ruby": 162, "times": 2.7}, "read": {"ruby": 1129, "times": 1.2}}
+      ],
+      "text": "MTP is the average of six tasks with the separate [MTP head](docs/mtp-head.md). Prompts got faster in 2.2.4, so the 2.2.2 prefill speeds are on the low side. Sizes are both file parts; the per-layer embeddings part stays in system RAM. Quality in brackets is llama.cpp's own noise (its default batch against batch 1). Context to 1M tokens, logs, and the memory table: [models/qwen4-35b-a3b](models/qwen4-35b-a3b/README.md)."
+    },
+    {
+      "name": "Nemotron-Labs-Cascade-3 30B-A3B",
+      "logo": ["NVIDIA", "https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png"],
+      "page": "models/nemotron-cascade3/README.md", "takes": "text", "ruby": "2.2.5",
+      "files": [
+        {"quant": "IQ4_NL", "main": true, "size": "18.49 GB", "kld": "0.008871",
+         "write": {"ruby": 129, "llama": 111}, "draft": "No head", "read": {"ruby": 1039, "llama": 1075}}
+      ],
+      "text": "One chat, one 32 GB card. A reply that repeats part of the chat, such as an edited file, is written faster. [Setup and limits](models/nemotron-cascade3/README.md)",
+      "thanks": "Thanks to [@akashskypatel](https://github.com/akashskypatel) for the engine ([#111](https://github.com/G0ldd1/ruby-gfx906/pull/111))."
+    },
+    {
+      "name": "Muse Glimmer 1.5 30B",
+      "logo": ["Meta", "https://cdn-avatars.huggingface.co/v1/production/uploads/64c115d1f661ace7c4022432/EbzfQisFJBEcKWDWLyV5O.png"],
+      "page": "docs/muse-glimmer.md", "takes": "text, images", "drafter": "DFlash-2", "ruby": "2.2.5",
+      "files": [
+        {"quant": "Q4_K_M", "main": true, "size": "19.25 GB", "kld": "0.000772",
+         "write": {"ruby": 33.6, "llama": 24.6},
+         "draft": {"ruby": 70.1, "llama": 24.6, "note": "The optional DFlash-2 drafter (1.88 GB), average of six tasks of up to 400 tokens: 165 tok/s rewriting a file, 42.3 on prose."},
+         "read": {"ruby": 412, "llama": 273}}
+      ],
+      "text": "On two cards, set `G9_TSPLIT=0,1`. Still images need the 3.85 GB BF16 projector. [Docker example and limits](docs/muse-glimmer.md)",
+      "thanks": "Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the engine, DFlash-2, ATEM chat and vision contributions (#60–63)."
+    },
+    {
+      "name": "Qwen3.8-27B", "pull": "qwen3.8-27b",
+      "logo": ["Qwen", "https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg"],
+      "page": "models/qwen3.8-27b/README.md", "takes": "text, images, video", "drafter": "MTP", "ruby": "2.2.2",
+      "files": [
+        {"quant": "Huihui abliterated UD-DW-Q4_K_M", "size": "16.6 GB", "kld": "0.00045",
+         "write": {"ruby": 31.7, "times": 1.3}, "draft": {"ruby": 45.4, "times": 1.9}, "read": {"ruby": 280, "times": 1.2}},
+        {"quant": "unsloth UD-IQ3_XXS", "main": true, "size": "10.9 GB", "kld": "0.00052",
+         "write": {"ruby": 36.7, "llama": 18.9}, "draft": {"ruby": 58.8, "llama": 18.9}, "read": {"ruby": 307, "llama": 211}},
+        {"quant": "ISTA-DASLab GSQ-RCO IQ3_XXS", "size": "10.1 GB", "kld": "0.00045",
+         "write": {"ruby": 36.9, "times": 1.9}, "draft": {"ruby": 48.0, "with": "dev", "note": "Older runs on development builds, 30 November to 2 December."}, "read": {"ruby": 302, "times": 1.8}},
+        {"quant": "ISTA-DASLab GSQ-RCO IQ2_S", "size": "9.3 GB", "kld": "0.00033",
+         "write": {"ruby": 36.7, "times": 1.8}, "draft": {"ruby": 47.3, "with": "dev", "note": "Older runs on development builds, 30 November to 2 December."}, "read": {"ruby": 302, "times": 2.0}}
+      ],
+      "text": "The other MTP speeds are averages of six tasks of up to 400 tokens, with the head inside the file. llama.cpp with the gfx906 kernels from [mi50-playground](https://github.com/G0ldd1/mi50-playground) is faster than upstream here: 30.3 tok/s on UD-IQ3_XXS at 190 W, where Ruby ran at 38.9. Details: [models/qwen3.8-27b](models/qwen3.8-27b/README.md); fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md).",
+      "faq": [["llama.cpp-gfx906 (mi50-playground kernels), decode, older run at 190 W", "38.9 tok/s (57.6 with MTP)", "30.3 tok/s"]]
+    },
+    {
+      "name": "Gemma 4 26B-A4B",
+      "logo": ["Google", "https://cdn-avatars.huggingface.co/v1/production/uploads/5dd96eb166059660ed1ee413/WtA3YYitedOr9n02eHfJe.png"],
+      "page": "models/gemma4/README.md", "takes": "text, images", "drafter": "MTP", "ruby": "2.2.5", "by": "slvragon",
+      "files": [
+        {"quant": "unsloth UD-Q4_K_XL", "main": true, "size": "17.0 GB", "kld": "0.317 (0.354)",
+         "write": {"ruby": 119, "llama": 80.8},
+         "draft": {"ruby": 216, "llama": 80.8, "note": "With the separate MTP head file, six prompts in all: 283 tok/s rewriting a text, 156 on prose. llama.cpp can use the head too: 135 tok/s, so Ruby is 1.6× as fast then."},
+         "read": {"ruby": 1543, "llama": 1319}}
+      ],
+      "text": "Quality in brackets is llama.cpp's own noise. One chat, one 32 GB card. Images need the separate projector. [Setup and limits](models/gemma4/README.md)",
+      "thanks": "Thanks to [@slvragon](https://github.com/slvragon) for the engine ([#144](https://github.com/G0ldd1/ruby-gfx906/pull/144)).",
+      "faq": [["upstream llama.cpp, both with the MTP head", "216 tok/s", "135 tok/s"]]
+    },
+    {
+      "name": "Inkling 2 Mini", "pull": "inkling",
+      "logo": ["Thinking Machines", "https://cdn-avatars.huggingface.co/v1/production/uploads/680a76de1b8d08640089fab0/r60-JyW_pv4llgjEyDYj9.png"],
+      "page": "models/inkling-2-mini/README.md", "takes": "text, images", "ruby": "2.2.2", "prompt": "1.5K",
+      "files": [
+        {"quant": "unsloth UD-Q4_K_XL", "main": true, "size": "17.6 GB", "kld": "0.00589",
+         "write": {"ruby": 92.4, "llama": 42.2}, "draft": "No head", "read": {"ruby": 642, "llama": 476}},
+        {"quant": "ISTA-DASLab GSQ-RCO IQ3_S", "size": "11.4 GB", "kld": "0.00532",
+         "write": {"ruby": 80.5, "times": 1.8}, "draft": "No head", "read": {"ruby": 244, "times": 0.5, "note": "Slow prompts on this file are a [known issue](https://github.com/G0ldd1/ruby-gfx906/issues/24)."}}
+      ],
+      "text": "Prefill is a 1.5K-token prompt. Fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md). Details: [models/inkling-2-mini](models/inkling-2-mini/README.md)."
+    },
+    {
+      "name": "Qwen3.5-9B",
+      "logo": ["Qwen", "https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg"],
+      "page": "models/qwen3.5/README.md", "takes": "text, images, video", "drafter": "MTP", "headline": "write", "ruby": "2.2.2",
+      "files": [
+        {"quant": "IQ4_XS", "main": true, "size": "5.17 GB", "kld": "0.000662",
+         "write": {"ruby": 104, "llama": 85.8}, "draft": {"ruby": 141, "times": 1.6, "note": "With a separate MTP head file, which isn't published yet."}, "read": {"ruby": 921, "llama": 844}}
+      ],
+      "text": "Images and video need the separate 922 MB BF16 projector. [Setup](models/qwen3.5/README.md) · [Measurements](bench/2.2.0.md)"
+    },
+    {
+      "name": "Qwen3.5-4B",
+      "logo": ["Qwen", "https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg"],
+      "page": "models/qwen3.5/README.md", "takes": "text, images, video", "drafter": "MTP", "headline": "write", "ruby": "2.2.2",
+      "files": [
+        {"quant": "IQ4_XS", "main": true, "size": "2.48 GB", "kld": "0.001308",
+         "write": {"ruby": 164, "llama": 115}, "draft": {"ruby": 210, "times": 1.8, "note": "With a separate MTP head file, which isn't published yet."}, "read": {"ruby": 1714, "times": 1.1}}
+      ],
+      "text": "Images and video need the separate 676 MB BF16 projector. [Setup](models/qwen3.5/README.md) · [Measurements](bench/2.2.0.md)"
+    }
+  ]
+}

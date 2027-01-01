@@ -56,4 +56,4 @@ Off, or without effect, until you use them.
 
 ## How it works
 
-[How Ruby runs a model](architecture.md) · [Notes on the 27B work](qwen27b-reuse.md) · [Benchmarks](../bench/README.md) · [Changelog](../CHANGELOG.md) · [Contributing](../CONTRIBUTING.md)
+[How Ruby runs a model](architecture.md) · [Notes on the 27B work](qwen27b-reuse.md) · [Benchmarks](../bench/README.md) · [Changelog](../CHANGELOG.md) · [Contributing](../CONTRIBUTING.md) · [Updating the README](updating-the-readme.md)
