@@ -992,9 +992,13 @@ public:
             throw std::runtime_error("NemoChonk forward needs nonempty tokens within the remaining context");
         for (size_t i = 0; i < n; ++i) check_token(ids[i]);
         if (!all_logits && n >= 16 && start_batch()) {
+            const bool trace = getenv("G9_NEMO_TRACE") != nullptr;
             for (size_t i = 0; i < n; i += batch_size) {
                 const int nt = std::min<size_t>(batch_size, n - i);
                 forward_chunk(ids + i, nt, i + nt == n);
+                if (trace && (i == 0 || i + nt == n || i / 65536 != (i + nt) / 65536))
+                    fprintf(stderr, "NemoChonk prompt %zu/%zu rows, %zu MiB free\n",
+                            i + nt, n, device_free_bytes() >> 20);
             }
         } else {
             for (size_t i = 0; i < n; ++i) {
@@ -1109,6 +1113,7 @@ private:
         PinnedBuffer<float> tokens, draft_tokens;
         float * hidden = nullptr;   // with an MTP head: the trunk's output before each token, one row more than a chunk
         DevBuf arena;
+        int index_tile_keys = 0;
         float *work[10]{}, *streams = nullptr, *route_weights = nullptr;
         float *up = nullptr, *down = nullptr, *scores = nullptr, *partials = nullptr;
         int *ids = nullptr, *inverse = nullptr, *src = nullptr, *used = nullptr, *positions = nullptr;
@@ -1500,7 +1505,10 @@ private:
         batch->up_tiles = reinterpret_cast<int2 *>(take(2 * max_padded));
         batch->down_tiles = reinterpret_cast<int2 *>(take(2 * max_padded));
         batch->scores = take(sparse_rows * size_t(context));
+        // Index scoring, selection and attention execute in order on s(). Reuse the
+        // attention partials for the per-head score tile, even on the direct Fold path.
         batch->partials = take(sparse_rows * partials_per_row);
+        batch->index_tile_keys = int(std::min<size_t>(65536, partials_per_row / cfg.index_heads));
         batch->positions = reinterpret_cast<int *>(take(sparse_rows * cfg.index_top));
         if (draft) { batch->hidden = take((size_t(batch_size) + 1) * e); batch->draft_tokens.alloc(size_t(batch_size) * e); }
         auto * qptr = reinterpret_cast<uint8_t *>(next);
@@ -1583,7 +1591,7 @@ private:
                 b.gemm.index_scores(
                     b.work[8] + size_t(off) * index * cfg.index_heads,
                     b.work[7] + size_t(off) * cfg.index_heads,
-                    cache.idx, b.scores, sub, count, base, cfg.index_heads, index);
+                    cache.idx, b.scores, b.partials, b.index_tile_keys, sub, count, base, cfg.index_heads, index);
                 select_keys<<<sub, block, 0, s()>>>(b.scores, b.positions, nullptr, cfg.index_top, base, count, index_nonfinite_dev.as<int>());
                 if (use_fold) {
                     const size_t start=size_t(off)*d*cfg.heads;
@@ -2002,6 +2010,56 @@ void test_recurrent() {
     }
 }
 
+// FP16-exact inputs keep this test independent of the GEMM reduction order.
+void test_index_tiles(int count, int nt, int tile_keys) {
+    constexpr int heads = 4, dim = 128;
+    const int base = count - nt;
+    const size_t tile_floats = size_t(nt) * heads * tile_keys;
+    std::vector<float> q(nt * heads * dim, 0.f), weights(nt * heads);
+    for (int t = 0; t < nt; ++t) {
+        for (int h = 0; h < heads; ++h) {
+            q[(t * heads + h) * dim + h] = float(1 + (t + h) % 3);
+            weights[t * heads + h] = (h & 1 ? -0.25f : 0.5f) * (1 + t % 5);
+        }
+    }
+    // Include the absolute position in the data so stale tiles cannot pass.
+    auto key = [](int p, int h) { return float((p * (h+1) + 7*h) % 101 - 50); };
+    std::vector<__half> keys(size_t(count) * dim, __float2half(0.f));
+    for (int pos = 0; pos < count; ++pos)
+        for (int h = 0; h < heads; ++h) keys[size_t(pos) * dim + h] = __float2half(key(pos,h));
+    auto dq = upload_f32(q), dw = upload_f32(weights);
+    DevBuf dk(keys.size() * sizeof(__half)), output(size_t(nt) * count * sizeof(float));
+    DevBuf scratch((tile_floats + 16) * sizeof(float));
+    G9_CK(hipMemcpy(dk.p, keys.data(), dk.n, hipMemcpyHostToDevice));
+    G9_CK(hipMemset(scratch.p, 0xFF, scratch.n));
+    G9_CK(hipMemset(output.p, 0xFF, output.n));
+    Gemm gemm(nullptr);
+    gemm.index_scores(dq.as<float>(), dw.as<float>(), dk.p, output.as<float>(),
+                      scratch.as<float>(), tile_keys, nt, count, base, heads, dim);
+    G9_CK(hipGetLastError());
+    const auto scores = fetch_f32(output);
+    const float scale = 1.f / std::sqrt(float(dim * heads));
+    for (int t = 0; t < nt; ++t) {
+        for (int pos = 0; pos < count; ++pos) {
+            const float got = scores[size_t(t)*count + pos];
+            if (pos > base+t) {
+                if (!std::isnan(got)) throw std::runtime_error("index tile overwrote masked position");
+                continue;
+            }
+            float sum = 0;
+            for (int h = 0; h < heads; ++h)
+                sum += std::max(0.f, q[(t*heads+h)*dim+h] * key(pos,h)) * weights[t*heads+h];
+            if (!std::isfinite(got) || std::abs(got-sum*scale) > 2e-5f)
+                throw std::runtime_error("index tile score differs at position " + std::to_string(pos));
+        }
+    }
+    float guard[16];
+    G9_CK(hipMemcpy(guard, scratch.as<float>()+tile_floats, sizeof(guard), hipMemcpyDeviceToHost));
+    for (float v : guard) if (!std::isnan(v)) throw std::runtime_error("index tile scratch overflow");
+    printf("PASS index tiles count=%d nt=%d tile=%d scratch=%zu bytes\n",
+           count, nt, tile_keys, tile_floats * sizeof(float));
+}
+
 void test_indexed_attention(int rows, int top) {
     constexpr int d = 128, heads = 4;
     fprintf(stderr, "indexed attention fixture: %d rows, top %d\n", rows, top);
@@ -2116,6 +2174,8 @@ void test_route() {
 
 void test_nemochonk_gpu_math() {
     test_recurrent();
+    test_index_tiles(1033, 17, 257);
+    test_index_tiles(1048576, 64, 65536);
     test_indexed_attention(11, 5);
     test_indexed_attention(8192, 2048);
     test_indexed_attention(16384, 2048);

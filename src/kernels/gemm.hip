@@ -2023,33 +2023,40 @@ void Gemm::attn(const float * q, const void * kc, const void * vc, const float *
 }
 
 __global__ void k_index_reduce(const float * __restrict__ S, const float * __restrict__ weights,
-                               float * __restrict__ scores, int count, int base, int heads, float inv_scale) {
-    const int pos = blockIdx.x * 256 + threadIdx.x;
+                               float * __restrict__ scores, int count, int base, int heads, float inv_scale,
+                               int first, int width) {
+    const int col = blockIdx.x * 256 + threadIdx.x;
+    const int pos = first + col;
     const int q = blockIdx.y;
-    if (pos >= count || pos > base + q) return;
+    if (col >= width || pos > base + q) return;
     const float * w = weights + (int64_t) q * heads;
-    const float * s = S + (int64_t) q * heads * count + pos;
+    const float * s = S + (int64_t) q * heads * width + col;
     float acc = 0.0f;
-    for (int h = 0; h < heads; ++h) acc += fmaxf(0.0f, s[(int64_t) h * count]) * w[h];
+    for (int h = 0; h < heads; ++h) acc += fmaxf(0.0f, s[(int64_t) h * width]) * w[h];
     scores[(int64_t) q * count + pos] = acc * inv_scale;
 }
 
 void Gemm::index_scores(const float * q, const float * weights, const void * keys, float * scores,
+                        float * scratch, int tile_keys,
                         int nt, int count, int base, int heads, int dim) {
+    if (!scratch || tile_keys <= 0) throw std::invalid_argument("invalid index score scratch");
     const int rows = nt * heads;
     grow(aq_, (size_t) rows * dim * sizeof(__half), st_);
-    grow(as_, (size_t) rows * count * sizeof(float), st_);
     f32_to_f16(q, aq_.p, (int64_t) rows * dim, st_);
     const float one = 1.0f, zero = 0.0f;
     rocblas_handle h = (rocblas_handle) h_;
-    // S[r][pos] (column-major C(pos, r)) = K(pos, :) . Q(r, :)
-    G9_RB(rocblas_gemm_ex(h, rocblas_operation_transpose, rocblas_operation_none, count, rows, dim, &one,
-        keys, rocblas_datatype_f16_r, dim, aq_.p, rocblas_datatype_f16_r, dim,
-        &zero, as_.p, rocblas_datatype_f32_r, count, as_.p, rocblas_datatype_f32_r, count, rocblas_datatype_f32_r,
-        rocblas_gemm_algo_standard, 0, 0));
     const float inv_scale = 1.0f / std::sqrt(float(dim * heads));
-    k_index_reduce<<<dim3((unsigned) ((count + 255) / 256), (unsigned) nt), 256, 0, st_>>>(
-        as_.as<float>(), weights, scores, count, base, heads, inv_scale);
+    // Split only the key axis. Every dot product spans dim and every reduction spans heads.
+    for (int first = 0; first < count; first += tile_keys) {
+        const int width = std::min(tile_keys, count - first);
+        const auto * tile = static_cast<const __half *>(keys) + size_t(first) * dim;
+        G9_RB(rocblas_gemm_ex(h, rocblas_operation_transpose, rocblas_operation_none, width, rows, dim, &one,
+            tile, rocblas_datatype_f16_r, dim, aq_.p, rocblas_datatype_f16_r, dim,
+            &zero, scratch, rocblas_datatype_f32_r, width, scratch, rocblas_datatype_f32_r, width,
+            rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
+        k_index_reduce<<<dim3((width + 255) / 256, nt), 256, 0, st_>>>(
+            scratch, weights, scores, count, base, heads, inv_scale, first, width);
+    }
 }
 
 } // namespace g9

@@ -83,7 +83,9 @@ public:
               int n_head, int n_head_kv, int hd, float scale, int kv_type = 0);
     // Lightning indexer scores: scores[nt][count] = rsqrt(dim * heads) * sum_h weights[t][h] * max(0, q[t][h] . keys[pos])
     // q: [nt][heads][dim] fp32; weights: [nt][heads] fp32; keys: [count][dim] fp16; positions > base + t left untouched.
+    // Scratch holds nt * heads * tile_keys floats. Each key tile is reduced before reuse.
     void index_scores(const float * q, const float * weights, const void * keys, float * scores,
+                      float * scratch, int tile_keys,
                       int nt, int count, int base, int heads, int dim);
     double dq_ms = 0, mm_ms = 0;   // G9_GEMM_PROF=1: per-phase times (synchronising; turns the overlap off)
 private:
