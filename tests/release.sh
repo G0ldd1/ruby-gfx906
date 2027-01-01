@@ -43,7 +43,7 @@ if [ -n "${G9_SKIP_BUILD:-}" ] || bash scripts/build.sh $UNIT > "$OUT/A-build.lo
   done
 else res A.build FAIL "build failed (A-build.log)"; fi
 # Host-only fixtures run against this exact tree, without inference devices or outside services.
-for suite in kit_test plan224_test update224_test console224_test console_profiles224_test gate_test audit224_test install224_test playground224_test ops224_router_test api81_management_test api81_smoke_test profile224_test q4s_pack_test readme_test; do
+for suite in kit_test plan224_test update224_test console224_test console_profiles224_test gate_test audit224_test install224_test playground224_test ops224_router_test router_get_body_test api81_management_test api81_smoke_test profile224_test q4s_pack_test readme_test; do
   if timeout 120 python3 -IB "$T/$suite.py" > "$OUT/A-$suite.txt" 2>&1; then
     res "A.$suite" PASS "$(grep '^Ran ' "$OUT/A-$suite.txt" | tail -1)"
   else
@@ -51,6 +51,7 @@ for suite in kit_test plan224_test update224_test console224_test console_profil
   fi
 done
 checks A.harness "$OUT/A-harness.txt" "" timeout 900 python3 -I "$T/harness_unit.py"   # Ruby-Harness against stub servers (no GPU)
+checks A.inkspec "$OUT/A-inkspec.txt" "" timeout 300 python3 -IB "$T/ink_spec_cpu.py"   # Inkling's drafts on a made-up model (no GPU)
 # What the engine reads out of a GGUF, on made-up files (CPU): layer kinds and KV counts, refused hybrid configurations, header checks
 mkdir -p build
 if [ -n "${G9_SKIP_BUILD:-}" ] || bash scripts/build.sh g9-info g9-ggufscan g9-loader-test g9-fit-test > "$OUT/A-build-gguf.log" 2>&1; then

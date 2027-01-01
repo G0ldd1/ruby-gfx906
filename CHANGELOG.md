@@ -10,6 +10,13 @@ Not released yet.
 - **Gemma 4 26B-A4B** writes 259 tok/s instead of 216 with its MTP head, and 129 instead of 119 without. It reads 8,358 tokens at 2,223 tok/s instead of 1,933. Measured by slvragon on one MI50 at 150 W with UD-Q4_K_XL. Replies can be worded differently from 2.2.5's. By slvragon ([#168](https://github.com/G0ldd1/ruby-gfx906/pull/168)).
 - **Qwen4-35B-A3B** in g9-server keeps its launch arguments in VRAM and fetches kernel code ahead. `G9_R23_KARG=0` and `G9_R23_CODE=0` go back. Found by slvragon ([#163](https://github.com/G0ldd1/ruby-gfx906/pull/163)).
 
+- **Inkling 2 Mini** can write with [Inco's DFlash2 drafter](models/inkling-2-mini/README.md#faster-writing-with-a-dflash2-drafter): 110 tok/s instead of 93 on a story and 166 instead of 94 on maths, with the same replies. Measured by slvragon on one MI50 at 150 W with UD-Q4_K_XL. One chat, off unless you give it the file with `--dflash`. Checking drafts also costs less without it. By slvragon ([#176](https://github.com/G0ldd1/ruby-gfx906/pull/176)).
+
+### Closer to the exact result
+
+- **Pictures read on the card** for Qwen4, Gemma 4 and Inkling 2 Mini: the encoder's output is 0.1 to 1.4 % from the CPU's instead of 2 to 21 %. Encoding takes up to 40 % longer. By slvragon ([#173](https://github.com/G0ldd1/ruby-gfx906/pull/173)).
+- **Q4_1 and Q5_1 matrices** no longer lose digits where the numbers are small. It changes two matrices of Cascade-3 IQ4_NL; replies can be worded differently. By slvragon ([#174](https://github.com/G0ldd1/ruby-gfx906/pull/174)).
+
 ### More than one card
 
 - A layer split can use three or four cards: `G9_SPLIT=a,b,c[,d]`. By randomdreft ([#164](https://github.com/G0ldd1/ruby-gfx906/pull/164)).
@@ -19,6 +26,8 @@ Not released yet.
 ### Console
 
 - It works on a phone, and has a button for the light or dark theme ([#154](https://github.com/G0ldd1/ruby-gfx906/pull/154)), French ([#155](https://github.com/G0ldd1/ruby-gfx906/pull/155)) and the thinking level in the Playground ([#156](https://github.com/G0ldd1/ruby-gfx906/pull/156)). By slvragon.
+
+- The speed panel shows the real speed of finished requests. It used to show a spike when a long reply ended. By lailalaod ([#175](https://github.com/G0ldd1/ruby-gfx906/pull/175)).
 
 ### Docs and tests
 
