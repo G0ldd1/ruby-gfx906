@@ -1,7 +1,7 @@
 # Qwen3.8-27B on gfx906
 
 [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF), file `Qwen3.8-27B-UD-IQ3_XXS.gguf`.
-Text and images, MTP speculative decoding (the MTP head is in the file), context up to 262K.
+Text, images and video (with `--mmproj`), MTP speculative decoding (the MTP head is in the file), context up to 262K.
 
 The code is in [src/models/qwen3.8-27b](../../src/models/qwen3.8-27b): `qwen35.hip` holds the Gated DeltaNet layers,
 the full-attention layers (split-K decode attention), the MLP, the MTP head and batched prefill. It uses the shared

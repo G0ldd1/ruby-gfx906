@@ -5,12 +5,12 @@
 Every kernel or numerics change must pass the KLD gate: decode-path KLD against a frozen llama.cpp reference on the
 same GGUF. Report mean KLD before and after in the pull request.
 
-- Build: `scripts/build.sh` (Docker, no ROCm on the host) or the native CMake line in the README.
+- Build: `scripts/build.sh` (Docker, no ROCm on the host) or the native CMake lines in the [quickstart](docs/quickstart.md#2-get-the-image).
 - Reference, once per GGUF, with upstream llama.cpp:
   `llama-perplexity -m MODEL.gguf -f TEXT.txt -c 512 --chunks 4 -ub 1 --kl-divergence-base MODEL.kldbase`.
   Keep it and the text file: every later run compares against the same reference.
-- Gate: `build/bin/g9-kld MODEL.gguf MODEL.kldbase` passes at mean KLD <= 0.01 and same top token >= 95 %. Qwen4-35B-A3B has
-  its own bound, relative to llama.cpp's noise ([its page](models/qwen4-35b-a3b/README.md)).
+- Gate: `build/bin/g9-kld MODEL.gguf MODEL.kldbase` passes at mean KLD <= 0.01 and same top token >= 95 %. Qwen4-35B-A3B and
+  Gemma 4 have their own bounds, relative to llama.cpp's noise ([Qwen4](models/qwen4-35b-a3b/README.md), [Gemma 4](models/gemma4/README.md#quality)).
 
 Speed changes also need token identity: `g9-gen --check-n` (0 columns differ), MTP greedy output identical to
 plain greedy, and a fresh process fed a prompt longer than one prefill chunk (over 1024 tokens) giving the same
@@ -34,15 +34,19 @@ Thank you to everyone whose work is in Ruby.
 
 **Code and docs:** [@aberthondeleo](https://github.com/aberthondeleo),
 Abe Indoria ([@AIndoria](https://github.com/AIndoria)),
+[@akashskypatel](https://github.com/akashskypatel),
+Bram Mittendorff ([@pescheck-bram](https://github.com/pescheck-bram)),
 Bryan Smith ([@brabsmit](https://github.com/brabsmit)),
 [@glock2how](https://github.com/glock2how),
+[@iskyun](https://github.com/iskyun),
 [@randomdreft](https://github.com/randomdreft),
-[@tolylee](https://github.com/tolylee) and
-[@urani-dev](https://github.com/urani-dev).
+[@slvragon](https://github.com/slvragon),
+[@tolylee](https://github.com/tolylee),
+[@urani-dev](https://github.com/urani-dev) and
+[@zk35-de](https://github.com/zk35-de).
 
 **Bug reports, fixes and testing:** [@aCarr0t](https://github.com/aCarr0t),
 [@andyelka-creator](https://github.com/andyelka-creator),
-[@iskyun](https://github.com/iskyun),
 [@kamuiun-source](https://github.com/kamuiun-source),
 [@Nequrim](https://github.com/Nequrim),
 [@TFas](https://github.com/TFas) and

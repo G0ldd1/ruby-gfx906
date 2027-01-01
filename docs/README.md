@@ -9,7 +9,7 @@ New here? Start with the [quickstart](quickstart.md). If something doesn't work,
 |---|---|
 | [Quickstart](quickstart.md) | Your first model with Docker or a native build, and the main settings |
 | [Models](models.md) | `ruby pull`, `list`, `add` and `serve`: download models and serve several from one address |
-| [The `ruby` commands](utilities.md) | `catalog`, `inspect`, `configure`, `doctor`, `client`, `bench`, `top`, `transcript`, `profile`, `library`, `compare`, `update` |
+| [The `ruby` commands](utilities.md) | `catalog`, `inspect`, `plan`, `configure`, `doctor`, `client`, `bench`, `top`, `transcript`, `profile`, `library`, `compare`, `update` |
 | [Web console](console.md) | See and control your models in a browser |
 | [Planning](planning.md) | Check your model files, see what fits before you load it, compare settings |
 | [Queue, switching and recovery](router.md) | What `ruby serve` does when it is busy, switches models or a model crashes |

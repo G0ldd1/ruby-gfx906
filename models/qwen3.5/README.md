@@ -5,7 +5,7 @@
 | 9B | IQ4_XS | 5.17 GB | 104.5 | 930.6 | 0.000662 |
 | 4B | IQ4_XS | 2.48 GB | 162.5 | 1704.3 | 0.001308 |
 
-One 32 GB MI50 at 150 W, tok/s, plain decode. Sizes exclude the vision projector.
+Ruby 2.2.0, one 32 GB MI50 at 150 W, tok/s, plain decode. Sizes exclude the vision projector. The [README](../../README.md#models) has the 2.2.2 figures, also with an MTP head that isn't published yet.
 
 Use the 9B for the stronger tool result or the 4B for faster plain decode. On the same 286 tool requests,
 9B had 4 failures and 4B had 12. The tested IQ4_XS files have no MTP head.

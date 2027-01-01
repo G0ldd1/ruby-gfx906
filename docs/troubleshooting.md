@@ -236,12 +236,12 @@ cache with `G9_KV_HOST=1`.
 ## It is slower than expected
 
 Compare like with like: the published numbers in the [README](../README.md#speed-on-the-mi50) come from an idle, cool
-MI50 32 GB; [bench/results.csv](../bench/results.csv) records the power cap of each run (`power_w`).
+MI50 32 GB at 150 W. [bench/results.csv](../bench/results.csv) has the runs up to 2.1.3, most of them at 190 W (`power_w`).
 
 **MTP is off**
 
 - Native `g9-server` starts with MTP off unless an MTP head file is next to the model; add `--mtp auto` (or `--mtp 1`).
-  Docker turns it on by default (`MTP=auto`: the depth a head file sets, else 2 on Qwen4-35B-A3B, 3 on Qwen3.8-27B and 1 on other models).
+  Docker turns it on by default (`MTP=auto`: the depth a head file sets, else 2 on Qwen4-35B-A3B, 3 on Qwen3.8-27B, up to 5 on Gemma 4 and 1 on other models).
 - Files without an MTP head run without it. The log says `g9-server: no MTP head: --mtp off`. See
   [MTP head files](#mtp-head-files).
 
@@ -257,8 +257,8 @@ MI50 32 GB; [bench/results.csv](../bench/results.csv) records the power cap of e
 **Power cap**
 
 - Long prefill on gfx906 is power-bound, so a lower cap means slower prefill.
-  `cat /sys/class/drm/card*/device/hwmon/hwmon*/power1_cap` shows the cap in microwatts. Compare it with the cap
-  in the `power_w` column of `bench/results.csv`.
+  `cat /sys/class/drm/card*/device/hwmon/hwmon*/power1_cap` shows the cap in microwatts. The README's
+  figures are at 150 W (150000000).
 
 <a id="another-process-on-the-gpu"></a>
 **Another process on the GPU**

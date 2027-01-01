@@ -55,6 +55,7 @@ and says so in its log; `RUBY_BACKEND_KEY=1` gives each model server a private k
 | `GET /v1/models` | OpenAI, Anthropic | the one model, with the fields both SDKs read |
 | `POST /v1/chat/completions` | OpenAI | streamed (SSE) or not |
 | `POST /v1/responses` | OpenAI | the Responses API (Codex, the SDKs' `responses.create` / `responses.stream`), stateless by default, with optional session history and SSE |
+| `POST /v1/responses/compact` | OpenAI | a shorter form of a Responses history, off by default ([compaction](responses-compaction.md)) |
 | `POST /v1/responses/input_tokens` | OpenAI | the prompt's token count for a Responses request |
 | `POST /v1/embeddings` | OpenAI | with `--embed MODEL`. `input` is a string, a list of strings or token ids; `encoding_format` (`float`, `base64`), `dimensions` |
 | `POST /v1/rerank` (also `/rerank`) | Jina, Cohere, TEI | with `--rerank MODEL`. `query`, `documents`, `top_n`, `return_documents` |

@@ -1,7 +1,7 @@
 # Two GPUs
 
 Ruby can split one model across two cards in three ways, or put a whole copy on each ([`--cards`](#the-whole-model-on-each-card---cards-opt-in)).
-[Muse Glimmer](muse-glimmer.md) supports `G9_TSPLIT=0,1`. Its optional drafter stays on the first card. A long prompt can be read as a pipeline of the two cards with
+[Muse Glimmer](muse-glimmer.md) supports `G9_TSPLIT=0,1`. Its optional drafter stays on the first card unless you set `G9_GL_TS_LM=1` and `G9_DFL_TS=1`. A long prompt can be read as a pipeline of the two cards with
 [`G9_GL_PF_PIPE`](muse-glimmer.md#optional-settings), off by default.
 
 The table compares two Qwen splits. The third, the [row split](#row-split-g9_rsplit-opt-in-qwen4), makes a single Qwen4 chat faster.
