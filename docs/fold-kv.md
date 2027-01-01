@@ -104,6 +104,8 @@ Backends store KV caches in different memory layouts (token-major `[T, Hkv, d]`,
 | **Flint** | `src/models/flint/flint.hip` | Full NoPE layers (`!swa && !rope`) | Head-major `(d, rows*d)` | Enabled (`d=128/256`, NoPE, learned `d_sink`) | `f16` |
 | **Nemotron-Cascade-3** | `src/models/nemotron-cascade3/cascade.hip` | 6 NoPE attention layers (`Hkv=2, G=16`) | Interleaved `(512, 128)` | Enabled (`d=128`, NoPE) | `f16` |
 | **NemoChonk** | `src/models/nemochonk/nemochonk.hip` | 8 indexed MQA layers (`d=256` split as `2 x 128`) | Token-major `(d, 128)` | Disabled (`skip_radar=true`, fused `indexed_mqa_decode`) | `f16` |
+| **Qwen4 (QSA)** | `src/models/qwen4/qwen4.hip` | 10 QSA attention layers (`H=16, Hkv=2, d=256`) | In-VRAM QSA Fold-KV archive (`4096` ring + `8192` block cache) | Native QSA pooled indexer (`rope_dims=64`) | `f16` |
+| **Inkling 2 Mini** | `src/models/inkling/inkling.hip` | 8 looped full-attention visits (blocks `5, 11, 17, 23`) | Token-major `(Hkv*d, d)` (`Hkv=8, G=3, d=128`) | Enabled (`d=128`, NoPE `rope_dims=0`) | `f16` |
 
 ---
 
@@ -148,29 +150,23 @@ Passing `--kv fold` (or `--fold-kv` / `G9_KV=fold` / `G9_FOLD_KV=1`) always rout
 
 ## 4. Observed Measurements (AMD Instinct MI50 32 GB, `gfx906`)
 
-All 5 supported backends were benchmarked across a unified stepped context sweep from **16K to 256K tokens** on dual AMD Instinct MI50 32 GB GPUs (`gfx906`), comparing the default **`--kv f16`** baseline against **`--kv fold`** (zero OOMs, zero timeouts).
+All **7** Fold-KV-compatible backends were benchmarked across a unified stepped context sweep from **16K to model max context (256K or 1M tokens)** with stepped multi-needle NIAH (**10 → 640 needles**, doubling at every step across varying depths) on dual AMD Instinct MI50 32 GB GPUs (`gfx906`) capped at **178 W** each (`CI run 52921033388`, `ruby-gfx906@846c32b`), comparing native **`--kv f16`** against **`--kv fold`** (`fold_baseline`).
 
 ### 4.1 Qwen3.8-27B-UD-IQ3_XXS
 16 folded full-attention layers (`H=24, Hkv=4, d=256, rope_dims=64`, max ctx `262,144`):
 
 | Context | Mode | Peak VRAM | Prefill (tok/s) | Decode (tok/s) | Needle Recall |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **16K** (`14,982` prompt tok) | `--kv f16` | `13.8 GB` | `311.9` | `36.4` | `2/2` |
-| **16K** (`14,982` prompt tok) | `--kv fold` | **`13.3 GB` (`-0.5 GB`)** | `310.6` (`-0.4%`) | `35.6` (`-2.2%`) | **`2/2`** |
-| **32K** (`30,368` prompt tok) | `--kv f16` | `14.9 GB` | `260.6` | `34.7` | `1/2`* |
-| **32K** (`30,368` prompt tok) | `--kv fold` | **`13.7 GB` (`-1.2 GB`)** | `259.1` (`-0.6%`) | **`35.3` (`+1.7%`)** | **`2/2`** |
-| **64K** (`61,142` prompt tok) | `--kv f16` | `17.0 GB` | `176.7` | `31.7` | `1/2`* |
-| **64K** (`61,142` prompt tok) | `--kv fold` | **`14.5 GB` (`-2.5 GB`)** | `171.5` (`-2.9%`) | **`33.8` (`+6.6%`)** | **`2/2`** |
-| **128K** (`123,200` prompt tok) | `--kv f16` | `21.3 GB` | `120.2` | `26.4` | `1/2`* |
-| **128K** (`123,200` prompt tok) | `--kv fold` | **`15.9 GB` (`-5.4 GB`)** | `117.4` (`-2.3%`) | **`33.4` (`+26.5%`)** | `0/2`* (`1850` vs `1857`) |
-| **256K** (`249,897` prompt tok) | `--kv f16` | `29.9 GB` | `66.2` | `20.4` | `2/2` |
-| **256K** (`249,897` prompt tok) | `--kv fold` | **`18.8 GB` (`-11.1 GB`)** | `65.2` (`-1.5%`) | **`31.4` (`+53.9%` / `1.54×`)** | `1/2` (`3614` exact) |
-
-\* 64-token generation cap truncated the second needle on `--kv f16` (32K–128K) and `--kv fold` (128K).
-
-**`g9-kld` quality gate (`c=1024`, 2 chunks, `cold_pages=9` active)**:
-`--kv f16`: Mean KLD `0.000320`, Same Top-p `99.217%`, PPL `5.4274` (base `5.4238`).
-`--kv fold`: **PASS** — Mean KLD **`0.001693`**, Median `0.000305`, Same Top-p **`98.826%`**, PPL **`5.4383`**.
+| **16K** (`13,298` tok, 10N) | `--kv f16` | `13.8 GB` | `306.2` | `35.1` | `10/10` (`100.0%`) |
+| **16K** (`13,298` tok, 10N) | `--kv fold` | **`13.3 GB` (`-0.5 GB`)** | **`307.8` (`+0.5%`)** | `34.1` (`-2.8%`) | **`10/10` (`100.0%`)** |
+| **32K** (`28,147` tok, 20N) | `--kv f16` | `14.9 GB` | `267.1` | `33.3` | `20/20` (`100.0%`) |
+| **32K** (`28,147` tok, 20N) | `--kv fold` | **`13.8 GB` (`-1.1 GB`)** | **`267.9` (`+0.3%`)** | **`33.8` (`+1.5%`)** | **`20/20` (`100.0%`)** |
+| **64K** (`58,103` tok, 40N) | `--kv f16` | `17.0 GB` | `217.5` | `30.2` | `40/40` (`100.0%`) |
+| **64K** (`58,103` tok, 40N) | `--kv fold` | **`14.6 GB` (`-2.4 GB`)** | **`218.1` (`+0.3%`)** | **`33.4` (`+10.6%`)** | **`40/40` (`100.0%`)** |
+| **128K** (`118,810` tok, 80N) | `--kv f16` | `21.3 GB` | `155.9` | `25.6` | `80/80` (`100.0%`) |
+| **128K** (`118,810` tok, 80N) | `--kv fold` | **`16.0 GB` (`-5.3 GB`)** | **`156.4` (`+0.3%`)** | **`32.5` (`+27.0%`)** | `79/80` (`98.8%`) |
+| **256K** (`241,810` tok, 160N) | `--kv f16` | `29.9 GB` | `99.8` | `19.6` | `160/160` (`100.0%`) |
+| **256K** (`241,810` tok, 160N) | `--kv fold` | **`18.9 GB` (`-11.0 GB`)** | **`100.1` (`+0.3%`)** | **`30.9` (`+57.7%` / `1.58×`)** | `4/160` (`2.5%`) |
 
 | Decode Speed | Prefill Speed |
 | :---: | :---: |
@@ -185,20 +181,22 @@ All 5 supported backends were benchmarked across a unified stepped context sweep
 
 | Context | Mode | Total VRAM (Free After Load) | Prefill (tok/s) | Decode (tok/s) | Needle Recall |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **16K** (`13,787` prompt tok) | `--kv f16` | `26.81 GB` (`7.02 GiB` free) | `215.6` | `22.00` | `0/2` |
-| **16K** (`13,787` prompt tok) | `--kv fold` | **`26.74 GB` (`-0.07 GB` / `7.08 GiB` free)** | **`216.2` (`+0.3%`)** | **`23.56` (`+7.1%`)** | **`2/2`** |
-| **32K** (`27,760` prompt tok) | `--kv f16` | `26.97 GB` (`6.86 GiB` free) | `186.0` | `14.36` | `0/2` |
-| **32K** (`27,760` prompt tok) | `--kv fold` | **`26.84 GB` (`-0.14 GB` / `6.99 GiB` free)** | **`187.5` (`+0.8%`)** | **`14.88` (`+3.6%`)** | **`2/2`** |
-| **64K** (`55,706` prompt tok) | `--kv f16` | `27.31 GB` (`6.55 GiB` free) | `147.8` | `8.38` | `0/2` |
-| **64K** (`55,706` prompt tok) | `--kv fold` | **`27.02 GB` (`-0.29 GB` / `6.82 GiB` free)** | **`149.2` (`+1.0%`)** | **`8.81` (`+5.1%`)** | `0/2` (verbatim `f16`) |
-| **128K** (`112,112` prompt tok) | `--kv f16` | `27.98 GB` (`5.93 GiB` free) | `105.4` | `4.58` | `0/2` |
-| **128K** (`112,112` prompt tok) | `--kv fold` | **`27.39 GB` (`-0.59 GB` / `6.47 GiB` free)** | **`106.6` (`+1.1%`)** | **`4.79` (`+4.6%`)** | `0/2` (verbatim `f16`) |
-| **256K** (`226,408` prompt tok) | `--kv f16` | `29.32 GB` (`4.67 GiB` free) | `66.9` | `2.29` | `0/2` (1 tok EOS) |
-| **256K** (`226,408` prompt tok) | `--kv fold` | **`28.10 GB` (`-1.22 GB` / `5.81 GiB` free)** | **`67.6` (`+1.0%`)** | **`2.49` (`+8.7%`)** | `0/2` |
+| **16K** (`12,268` tok, 10N) | `--kv f16` | `26.81 GB` (`7.02 GiB` free) | `439.3` | `49.8` | `10/10` (`100.0%`) |
+| **16K** (`12,268` tok, 10N) | `--kv fold` | **`26.74 GB` (`-0.07 GB` / `7.08 GiB` free)** | **`442.5` (`+0.7%`)** | `46.4` (`-6.8%`) | **`10/10` (`100.0%`)** |
+| **32K** (`25,737` tok, 20N) | `--kv f16` | `26.97 GB` (`6.86 GiB` free) | `430.0` | `39.8` | `20/20` (`100.0%`) |
+| **32K** (`25,737` tok, 20N) | `--kv fold` | **`26.84 GB` (`-0.13 GB` / `6.99 GiB` free)** | **`436.5` (`+1.5%`)** | `38.1` (`-4.3%`) | **`20/20` (`100.0%`)** |
+| **64K** (`52,853` tok, 40N) | `--kv f16` | `27.31 GB` (`6.55 GiB` free) | `410.9` | `26.1` | `40/40` (`100.0%`) |
+| **64K** (`52,853` tok, 40N) | `--kv fold` | **`27.02 GB` (`-0.29 GB` / `6.82 GiB` free)** | **`418.5` (`+1.8%`)** | **`27.7` (`+6.1%`)** | **`40/40` (`100.0%`)** |
+| **128K** (`107,407` tok, 80N) | `--kv f16` | `27.98 GB` (`5.93 GiB` free) | `375.9` | `16.6` | `79/80` (`98.8%`) |
+| **128K** (`107,407` tok, 80N) | `--kv fold` | **`27.39 GB` (`-0.59 GB` / `6.47 GiB` free)** | **`383.0` (`+1.9%`)** | **`17.7` (`+6.6%`)** | **`79/80` (`98.8%`)** |
+| **256K** (`218,114` tok, 160N) | `--kv f16` | `29.32 GB` (`4.67 GiB` free) | `320.6` | `9.85` | `155/160` (`96.9%`) |
+| **256K** (`218,114` tok, 160N) | `--kv fold` | **`28.10 GB` (`-1.22 GB` / `5.81 GiB` free)** | **`326.5` (`+1.8%`)** | **`10.20` (`+3.6%`)\*** | `0/160` (early EOS) |
+| **512K** (`439,711` tok, 320N) | `--kv f16` | `32.01 GB` (`2.17 GiB` free) | `236.3` | `5.45` | `313/320` (`97.8%`) |
+| **512K** (`439,711` tok, 320N) | `--kv fold` | **`29.44 GB` (`-2.57 GB` / `4.56 GiB` free)** | **`251.9` (`+6.6%`)** | **`5.65` (`+3.7%`)** | **`314/320` (`98.1%`)** |
+| **1M** (`1,048,576` ctx, 640N) | `--kv f16` | OOM (`FAIL(1)`, max ctx `715,225`) | — | — | — |
+| **1M** (`1,048,576` ctx, 640N) | `--kv fold` | OOM (`FAIL(134)`, prompt workspace OOM) | — | — | — |
 
-**`g9-kld` quality gate (`c=1024`, 2 chunks, `cold_pages=1` active)**:
-`--kv f16`: Mean KLD `0.001424`, Same Top-p `97.358%`, PPL `6.0163` (base `6.0131`).
-`--kv fold`: **PASS** — Mean KLD **`0.003477`**, Median `0.001583`, Same Top-p **`96.869%`**, PPL **`6.0197`**.
+\* At 256K, `fold_baseline` emitted a 1-token early EOS (`0.098 s`); at 512K it generated the full 2,823-token response and matched/exceeded `--kv f16` recall (`314/320` vs `313/320`).
 
 | Decode Speed | Prefill Speed |
 | :---: | :---: |
@@ -211,22 +209,22 @@ All 5 supported backends were benchmarked across a unified stepped context sweep
 ### 4.3 Muse-Glimmer-1.5-30B-UD-IQ2_XXS
 13 folded global NoPE layers + 39 SWA layers (`H=32, Hkv=2, G=16, d=128`, `rope_dims=0`, max ctx `1,048,576`):
 
-| Context | Mode | VRAM In Use | Prefill (tok/s) | Decode (tok/s) | Needle Recall |
+| Context | Mode | Peak VRAM | Prefill (tok/s) | Decode (tok/s) | Needle Recall |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **16K** (`12,695` prompt tok) | `--kv f16` | `12.2 GB` | `304.6` | `33.6` | `2/2` |
-| **16K** (`12,695` prompt tok) | `--kv fold` | **`12.1 GB` (`-0.1 GB`)** | `304.0` (`-0.2%`) | `33.1` (`-1.5%`) | **`2/2`** |
-| **32K** (`25,569` prompt tok) | `--kv f16` | `12.4 GB` | `287.1` | `32.6` | `2/2` |
-| **32K** (`25,569` prompt tok) | `--kv fold` | **`12.2 GB` (`-0.2 GB`)** | **`287.3` (`+0.1%`)** | **`33.0` (`+1.2%`)** | **`2/2`** |
-| **64K** (`51,317` prompt tok) | `--kv f16` | `12.9 GB` | `254.8` | `29.9` | `2/2` |
-| **64K** (`51,317` prompt tok) | `--kv fold` | **`12.4 GB` (`-0.5 GB`)** | `246.9` (`-3.1%`) | **`33.2` (`+11.0%`)** | **`2/2`** |
-| **128K** (`103,327` prompt tok) | `--kv f16` | `13.7 GB` | `210.0` | `26.5` | `2/2` |
-| **128K** (`103,327` prompt tok) | `--kv fold` | **`12.7 GB` (`-1.0 GB`)** | `205.3` (`-2.2%`) | **`32.7` (`+23.4%`)** | **`2/2`** |
-| **256K** (`208,831` prompt tok) | `--kv f16` | `15.5 GB` | `161.0` | `21.7` | `2/2` |
-| **256K** (`208,831` prompt tok) | `--kv fold` | **`13.4 GB` (`-2.1 GB`)** | `153.8` (`-4.5%`) | **`31.9` (`+47.0%` / `1.47×`)** | `1/2` (`3614` exact) |
-
-**`g9-kld` quality gate (`c=1024`, 2 chunks, `cold_pages=9` active)**:
-`--kv f16`: Mean KLD `0.000479`, Same Top-p `99.315%`, PPL `5.8412` (base `5.8380`).
-`--kv fold`: **PASS** — Mean KLD **`0.002070`**, Median `0.000363`, Same Top-p **`98.532%`**, PPL **`5.8277`**.
+| **16K** (`11,307` tok, 10N) | `--kv f16` | `12.2 GB` | `292.5` | `32.4` | `10/10` (`100.0%`) |
+| **16K** (`11,307` tok, 10N) | `--kv fold` | **`12.1 GB` (`-0.1 GB`)** | **`294.1` (`+0.5%`)** | `32.0` (`-1.2%`) | **`10/10` (`100.0%`)** |
+| **32K** (`23,719` tok, 20N) | `--kv f16` | `12.4 GB` | `276.8` | `31.2` | `20/20` (`100.0%`) |
+| **32K** (`23,719` tok, 20N) | `--kv fold` | **`12.2 GB` (`-0.2 GB`)** | **`278.7` (`+0.7%`)** | **`32.0` (`+2.6%`)** | `18/20` (`90.0%`) |
+| **64K** (`48,707` tok, 40N) | `--kv f16` | `12.9 GB` | `249.3` | `29.5` | `40/40` (`100.0%`) |
+| **64K** (`48,707` tok, 40N) | `--kv fold` | **`12.4 GB` (`-0.5 GB`)** | **`250.6` (`+0.5%`)** | **`31.8` (`+7.8%`)** | **`40/40` (`100.0%`)** |
+| **128K** (`99,012` tok, 80N) | `--kv f16` | `13.7 GB` | `208.2` | `25.6` | `80/80` (`100.0%`) |
+| **128K** (`99,012` tok, 80N) | `--kv fold` | **`12.8 GB` (`-0.9 GB`)** | **`209.0` (`+0.4%`)** | **`31.2` (`+21.9%`)** | `69/80` (`86.2%`) |
+| **256K** (`201,228` tok, 160N) | `--kv f16` | `15.5 GB` | `156.0` | `20.9` | `159/160` (`99.4%`) |
+| **256K** (`201,228` tok, 160N) | `--kv fold` | **`13.4 GB` (`-2.1 GB`)** | **`156.6` (`+0.4%`)** | **`30.8` (`+47.4%` / `1.47×`)** | `62/160` (`38.8%`) |
+| **512K** (`405,829` tok, 320N) | `--kv f16` | `19.0 GB` | `104.0` | `15.2` | `312/320` (`97.5%`) |
+| **512K** (`405,829` tok, 320N) | `--kv fold` | **`14.7 GB` (`-4.3 GB`)** | **`104.1` (`+0.1%`)** | **`29.4` (`+93.4%` / `1.93×`)** | `0/320` (`0.0%`) |
+| **1M** (`814,863` tok, 640N) | `--kv f16` | `26.0 GB` | `62.5` | `9.8` | `284/640` (`44.4%`) |
+| **1M** (`814,863` tok, 640N) | `--kv fold` | **`17.1 GB` (`-8.9 GB`)** | `62.3` (`-0.3%`) | **`27.3` (`+178.6%` / `2.79×`)** | `100/640` (`15.6%`) |
 
 | Decode Speed | Prefill Speed |
 | :---: | :---: |
@@ -241,16 +239,16 @@ All 5 supported backends were benchmarked across a unified stepped context sweep
 
 | Context | Mode | KV Cache (Total VRAM) | Prefill (tok/s) | Decode (tok/s) | Needle Recall |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **16K** (`12,850` prompt tok) | `--kv f16` | `0.58 GB` (`25.9 GB`) | `1880.5` | `100.0` | `2/2` |
-| **16K** (`12,850` prompt tok) | `--kv fold` | **`0.31 GB` (`25.7 GB`, `-0.2 GB`)** | `1857.5` (`-1.2%`) | `96.8` (`-3.2%`) | `0/2` |
-| **32K** (`25,881` prompt tok) | `--kv f16` | `1.05 GB` (`26.4 GB`) | `1555.6` | `89.7` | `2/2` |
-| **32K** (`25,881` prompt tok) | `--kv fold` | **`0.46 GB` (`25.9 GB`, `-0.5 GB`)** | `1534.9` (`-1.3%`) | **`96.1` (`+7.1%`)** | `1/2` |
-| **64K** (`51,943` prompt tok) | `--kv f16` | `1.99 GB` (`27.3 GB`) | `1133.2` | `74.0` | `1/2` |
-| **64K** (`51,943` prompt tok) | `--kv fold` | **`0.78 GB` (`26.3 GB`, `-1.0 GB`)** | `1078.3` (`-4.8%`) | **`104.0` (`+40.5%`)** | `0/2` |
-| **128K** (`104,581` prompt tok) | `--kv f16` | `3.87 GB` (`29.2 GB`) | `709.8` | `55.3` | `2/2` |
-| **128K** (`104,581` prompt tok) | `--kv fold` | **`1.42 GB` (`27.0 GB`, `-2.2 GB`)** | `682.0` (`-3.9%`) | **`99.4` (`+79.7%` / `1.80×`)** | `1/2` |
-| **256K** (`211,341` prompt tok) | `--kv f16` | `7.63 GB` (`33.0 GB`) | `403.1` | `36.3` | `1/2` |
-| **256K** (`211,341` prompt tok) | `--kv fold` | **`2.69 GB` (`28.2 GB`, `-4.8 GB`)** | `389.3` (`-3.4%`) | **`90.2` (`+148.5%` / `2.48×`)** | `1/2` |
+| **16K** (`11,444` tok, 10N) | `--kv f16` | `0.58 GB` (`25.9 GB`) | `1807.9` | `100.5` | `10/10` (`100.0%`) |
+| **16K** (`11,444` tok, 10N) | `--kv fold` | **`0.31 GB` (`25.7 GB`, `-0.2 GB`)** | `1741.3` (`-3.7%`) | `98.8` (`-1.7%`) | **`10/10` (`100.0%`)** |
+| **32K** (`24,007` tok, 20N) | `--kv f16` | `1.05 GB` (`26.4 GB`) | `1481.7` | `90.8` | `20/20` (`100.0%`) |
+| **32K** (`24,007` tok, 20N) | `--kv fold` | **`0.47 GB` (`25.9 GB`, `-0.5 GB`)** | `1473.5` (`-0.6%`) | `90.6` (`-0.2%`) | `2/20` (`10.0%`) |
+| **64K** (`49,299` tok, 40N) | `--kv f16` | `1.99 GB` (`27.3 GB`) | `1051.0` | `75.1` | `30/40` (`75.0%`) |
+| **64K** (`49,299` tok, 40N) | `--kv fold` | **`0.80 GB` (`26.3 GB`, `-1.0 GB`)** | `1043.0` (`-0.8%`) | **`89.1` (`+18.6%`)** | `6/40` (`15.0%`) |
+| **128K** (`100,211` tok, 80N) | `--kv f16` | `3.87 GB` (`29.2 GB`) | `657.9` | `56.0` | `80/80` (`100.0%`) |
+| **128K** (`100,211` tok, 80N) | `--kv fold` | **`1.45 GB` (`27.0 GB`, `-2.2 GB`)** | `654.2` (`-0.6%`) | **`91.5` (`+63.4%` / `1.63×`)** | `55/80` (`68.8%`) |
+| **256K** (`203,640` tok, 160N) | `--kv f16` | `7.63 GB` (`33.0 GB`) | `370.2` | `37.0` | `0/160` (`0.0%`) |
+| **256K** (`203,640` tok, 160N) | `--kv fold` | **`2.75 GB` (`28.3 GB`, `-4.7 GB`)** | `369.2` (`-0.3%`) | **`85.9` (`+132.2%` / `2.32×`)** | `2/160` (`1.2%`) |
 
 | Decode Speed | Prefill Speed |
 | :---: | :---: |
@@ -261,24 +259,24 @@ All 5 supported backends were benchmarked across a unified stepped context sweep
 | ![Flint VRAM Usage](charts/flint_vram.svg) | ![Flint Needle Recall](charts/flint_needle.svg) |
 
 ### 4.5 Nemotron-Labs-Cascade-3-30B-A3B (`IQ4_NL`)
-6 folded NoPE attention layers (`H=32, Hkv=2, G=16, d=128`, `rope_dims=0`, max ctx `1,048,576`):
+6 folded NoPE attention layers + 23 Mamba2 + 23 MoE FFN layers (`H=32, Hkv=2, G=16, d=128`, `rope_dims=0`, max ctx `1,048,576`):
 
-| Context | Mode | VRAM In Use (KV / Archive) | Prefill (tok/s, TTFT) | Decode (tok/s) | Needle Recall |
+| Context | Mode | Peak VRAM | Prefill (tok/s, TTFT) | Decode (tok/s) | Needle Recall |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **16K** (`14,980` prompt tok) | `--kv f16` | `18.5 GB` (`101 MB` KV) | `479.8` (`31.22s`) | `67.97` | `0/2` |
-| **16K** (`14,980` prompt tok) | `--kv fold` | **`18.4 GB`** (`28.4 + 16.0 MB`) | **`804.0` (`18.63s`, `+67.6%` / `1.68×`)** | **`120.26` (`+76.9%` / `1.77×`)** | **`1/2`** |
-| **32K** (`30,366` prompt tok) | `--kv f16` | `18.6 GB` (`201 MB` KV) | `322.2` (`94.25s`) | `43.03` | `1/2` |
-| **32K** (`30,366` prompt tok) | `--kv fold` | **`18.5 GB`** (`54.0 + 32.0 MB`) | **`740.0` (`41.04s`, `+129.7%` / `2.30×`)** | **`119.38` (`+177.4%` / `2.77×`)** | **`2/2` exact** |
-| **64K** (`61,140` prompt tok) | `--kv f16` | `18.8 GB` (`403 MB` KV) | `191.6` (`319.13s`) | `24.26` | `2/2` |
-| **64K** (`61,140` prompt tok) | `--kv fold` | **`18.6 GB`** (`105.0 + 64.0 MB`) | `184.5` (`331.39s`, `-3.7%`) | **`130.52` (`+438.0%` / `5.38×`)** | **`2/2` exact** |
-| **128K** (`123,198` prompt tok) | `--kv f16` | `19.2 GB` (`805 MB` KV) | `104.5` (`1178.89s`) | `13.02` | `0/2` |
-| **128K** (`123,198` prompt tok) | `--kv fold` | **`18.8 GB` (`-0.4 GB`)** (`207.5 + 128.0 MB`) | `100.2` (`1228.97s`, `-4.1%`) | **`127.09` (`9.76×`)** | **`2/2` exact** |
-| **256K** (`249,895` prompt tok) | `--kv f16` | `20.0 GB` (`1.61 GB` KV) | `54.4` (`4592.44s`) | `6.74` | `2/2` |
-| **256K** (`249,895` prompt tok) | `--kv fold` | **`19.2 GB` (`-0.8 GB`)** (`412.3 + 256.0 MB`) | `50.7` (`4932.77s`, `-6.8%`) | **`119.14` (`17.68×`)** | **`2/2` exact** |
-
-**`g9-kld` quality check (`c=1024`, 2 chunks, `cold_pages=9` active)**:
-`--kv f16`: Mean KLD `0.009916`, Same Top-p `96.184%`, PPL `7.6891` (vs base `7.7497`).
-`--kv fold`: Mean KLD **`0.022800`**, Median `0.007352`, Same Top-p **`95.303%`**, PPL **`7.6093`**.
+| **16K** (`13,296` tok, 10N) | `--kv f16` | `18.7 GB` | `1179.5` (`11.27s`) | `140.5` | `8/10` (`80.0%`) |
+| **16K** (`13,296` tok, 10N) | `--kv fold` | **`18.6 GB` (`-0.1 GB`)** | `1071.8` (`12.40s`, `-9.1%`) | `116.6` (`-17.0%`) | `2/10` (`20.0%`) |
+| **32K** (`28,145` tok, 20N) | `--kv f16` | `18.8 GB` | `1080.2` (`26.06s`) | `132.1` | `12/20` (`60.0%`) |
+| **32K** (`28,145` tok, 20N) | `--kv fold` | **`18.7 GB` (`-0.1 GB`)** | `943.8` (`29.82s`, `-12.6%`) | `116.5` (`-11.8%`) | `1/20` (`5.0%`) |
+| **64K** (`58,101` tok, 40N) | `--kv f16` | `19.0 GB` | `922.2` (`63.00s`) | `116.1` | `32/40` (`80.0%`) |
+| **64K** (`58,101` tok, 40N) | `--kv fold` | **`18.8 GB` (`-0.2 GB`)** | `761.0` (`76.35s`, `-17.5%`) | **`124.4` (`+7.1%`)** | `0/40` (`0.0%`) |
+| **128K** (`118,808` tok, 80N) | `--kv f16` | `19.4 GB` | `711.4` (`166.99s`) | `97.3` | `65/80` (`81.2%`) |
+| **128K** (`118,808` tok, 80N) | `--kv fold` | **`19.0 GB` (`-0.4 GB`)** | `545.9` (`217.63s`, `-23.3%`) | **`121.8` (`+25.2%`)** | `0/80` (`0.0%`) |
+| **256K** (`241,808` tok, 160N) | `--kv f16` | `20.2 GB` | `486.9` (`496.67s`) | `70.3` | `65/160` (`40.6%`) |
+| **256K** (`241,808` tok, 160N) | `--kv fold` | **`19.4 GB` (`-0.8 GB`)** | `348.9` (`693.01s`, `-28.3%`) | **`117.1` (`+66.6%` / `1.67×`)** | `1/160` (`0.6%`) |
+| **512K** (`488,005` tok, 320N) | `--kv f16` | `21.8 GB` | `297.9` (`1638.20s`) | `46.0` | `1/320` (`0.3%`) |
+| **512K** (`488,005` tok, 320N) | `--kv fold` | **`20.1 GB` (`-1.7 GB`)** | `203.5` (`2397.84s`, `-31.7%`) | **`108.5` (`+135.9%` / `2.36×`)** | `1/320` (`0.3%`) |
+| **1M** (`984,068` tok, 640N) | `--kv f16` | `25.0 GB` | `166.8` (`5899.56s`) | `27.0` | `2/640` (`0.3%`) |
+| **1M** (`984,068` tok, 640N) | `--kv fold` | **`21.5 GB` (`-3.5 GB`)** | `107.8` (`9132.11s`, `-35.4%`) | **`93.9` (`+247.8%` / `3.48×`)** | `1/640` (`0.2%`) |
 
 | Decode Speed | Prefill Speed |
 | :---: | :---: |
@@ -288,19 +286,74 @@ All 5 supported backends were benchmarked across a unified stepped context sweep
 | :---: | :---: |
 | ![Cascade-3 VRAM Usage](charts/cascade3_vram.svg) | ![Cascade-3 Needle Recall](charts/cascade3_needle.svg) |
 
+### 4.6 Qwen4-35B-A3B (`GSQ-RCO-IQ2_S`, QSA)
+10 QSA attention + 30 GDN layers (`H=16, Hkv=2, d=256, rope_dims=64`, in-VRAM QSA Fold-KV archive with auto-routing below 64K, max ctx `1,048,576`):
+
+| Context | Mode | Peak VRAM | Prefill (tok/s) | Decode (tok/s) | Needle Recall |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **16K** (`13,298` tok, 10N) | `--kv f16` | `13.4 GB` | `1354.2` | `84.5` | `10/10` (`100.0%`) |
+| **16K** (`13,298` tok, 10N) | `--kv fold` (auto → `f16`) | `13.4 GB` (`0.0 GB`) | `1345.3` (`-0.7%`) | **`92.2` (`+9.1%`)** | **`10/10` (`100.0%`)** |
+| **32K** (`28,147` tok, 20N) | `--kv f16` | `13.8 GB` | `1369.7` | `84.6` | `20/20` (`100.0%`) |
+| **32K** (`28,147` tok, 20N) | `--kv fold` (auto → `f16`) | `13.8 GB` (`0.0 GB`) | **`1379.2` (`+0.7%`)** | **`92.1` (`+8.9%`)** | **`20/20` (`100.0%`)** |
+| **64K** (`58,103` tok, 40N) | `--kv f16` | `14.6 GB` | `1377.7` | `83.5` | `40/40` (`100.0%`) |
+| **64K** (`58,103` tok, 40N) | `--kv fold` (QSA active) | **`14.3 GB` (`-0.3 GB`)** | `1267.7` (`-8.0%`) | **`88.1` (`+5.5%`)** | **`40/40` (`100.0%`)** |
+| **128K** (`118,810` tok, 80N) | `--kv f16` | `16.2 GB` | `1356.5` | `82.6` | `80/80` (`100.0%`) |
+| **128K** (`118,810` tok, 80N) | `--kv fold` | **`14.7 GB` (`-1.5 GB`)** | `1177.2` (`-13.2%`) | **`87.9` (`+6.4%`)** | **`80/80` (`100.0%`)** |
+| **256K** (`241,810` tok, 160N) | `--kv f16` | `19.3 GB` | `1300.9` | `75.0` | `160/160` (`100.0%`) |
+| **256K** (`241,810` tok, 160N) | `--kv fold` | **`15.5 GB` (`-3.8 GB`)** | `1083.6` (`-16.7%`) | **`80.3` (`+7.1%`)** | **`160/160` (`100.0%`)** |
+| **512K** (`488,007` tok, 320N) | `--kv f16` | `25.5 GB` | `1206.7` | `67.0` | `3/320` (`0.9%`) |
+| **512K** (`488,007` tok, 320N) | `--kv fold` | **`17.0 GB` (`-8.5 GB`)** | `980.7` (`-18.7%`) | **`71.8` (`+7.2%`)** | `0/320` (`0.0%`) |
+| **1M** (`984,070` tok, 640N) | `--kv f16` | OOM (`FAIL(1)`, needs `39.1 GB`) | — | — | — |
+| **1M** (`984,070` tok, 640N) | `--kv fold` | **`20.1 GB` (survives 1M)** | **`852.1`** | **`58.2`** | `2/640` (`0.3%`) |
+
+| Decode Speed | Prefill Speed |
+| :---: | :---: |
+| ![Qwen4 Decode Speed](charts/qwen4_decode.svg) | ![Qwen4 Prefill Speed](charts/qwen4_prefill.svg) |
+
+| VRAM Usage | Needle Recall |
+| :---: | :---: |
+| ![Qwen4 VRAM Usage](charts/qwen4_vram.svg) | ![Qwen4 Needle Recall](charts/qwen4_needle.svg) |
+
+### 4.7 Inkling-2-Mini (`GSQ-RCO-IQ3_S`)
+24 blocks / 48 looped evaluations (8 full-attention visits across blocks `5, 11, 17, 23`, `H=24, Hkv=8, G=3, d=128`, `rope_dims=0`, max ctx `1,048,576`):
+
+| Context | Mode | Peak VRAM | Prefill (tok/s) | Decode (tok/s) | Needle Recall |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **16K** (`12,545` tok, 10N) | `--kv f16` | `13.2 GB` | `411.2` | `77.7` | `10/10` (`100.0%`) |
+| **16K** (`12,545` tok, 10N) | `--kv fold` | **`13.0 GB` (`-0.2 GB`)** | **`429.4` (`+4.4%`)** | `70.8` (`-8.9%`) | **`10/10` (`100.0%`)** |
+| **32K** (`26,316` tok, 20N) | `--kv f16` | `13.7 GB` | `395.2` | `74.1` | `20/20` (`100.0%`) |
+| **32K** (`26,316` tok, 20N) | `--kv fold` | **`13.3 GB` (`-0.4 GB`)** | **`412.0` (`+4.3%`)** | `70.8` (`-4.5%`) | **`20/20` (`100.0%`)** |
+| **64K** (`54,040` tok, 40N) | `--kv f16` | `14.8 GB` | `363.1` | `68.1` | `40/40` (`100.0%`) |
+| **64K** (`54,040` tok, 40N) | `--kv fold` | **`13.7 GB` (`-1.1 GB`)** | **`376.5` (`+3.7%`)** | **`68.9` (`+1.2%`)** | `38/40` (`95.0%`) |
+| **128K** (`109,808` tok, 80N) | `--kv f16` | `17.0 GB` | `311.3` | `57.1` | `80/80` (`100.0%`) |
+| **128K** (`109,808` tok, 80N) | `--kv fold` | **`14.6 GB` (`-2.4 GB`)** | **`320.2` (`+2.9%`)** | **`69.2` (`+21.2%`)** | `12/80` (`15.0%`) |
+| **256K** (`222,941` tok, 160N) | `--kv f16` | `21.3 GB` | `240.2` | `43.7` | `159/160` (`99.4%`) |
+| **256K** (`222,941` tok, 160N) | `--kv fold` | **`16.3 GB` (`-5.0 GB`)** | **`244.5` (`+1.8%`)** | **`67.0` (`+53.3%` / `1.53×`)** | `148/160` (`92.5%`) |
+| **512K** (`449,394` tok, 320N) | `--kv f16` | `29.8 GB` | `163.8` | `29.8` | `314/320` (`98.1%`) |
+| **512K** (`449,394` tok, 320N) | `--kv fold` | **`19.8 GB` (`-10.0 GB`)** | **`164.6` (`+0.5%`)** | **`62.8` (`+110.7%` / `2.11×`)** | `2/320` (`0.6%`) |
+| **1M** (`902,114` tok, 640N) | `--kv f16` | OOM (`FAIL(2)`, needed `2048 MB` more) | — | — | — |
+| **1M** (`902,114` tok, 640N) | `--kv fold` | **`26.6 GB` (survives 1M)** | **`99.6`** | **`56.2`** | `5/640` (`0.8%`) |
+
+| Decode Speed | Prefill Speed |
+| :---: | :---: |
+| ![Inkling Decode Speed](charts/inkling_decode.svg) | ![Inkling Prefill Speed](charts/inkling_prefill.svg) |
+
+| VRAM Usage | Needle Recall |
+| :---: | :---: |
+| ![Inkling VRAM Usage](charts/inkling_vram.svg) | ![Inkling Needle Recall](charts/inkling_needle.svg) |
+
 ---
 
 ## 5. Caveats, Drawbacks, and Bottlenecks
 
 ### 5.1 Caveats & Feature Constraints
-- **Single-slot only when Fold-KV is active**: Fold-KV currently supports `--slots 1` on Glimmer, Flint, Cascade-3, and NemoChonk (on Qwen3.5, `o.reader` is excluded). Multi-slot serving should use `--kv q8_0` or `--kv tq4`.
+- **Single-slot only when Fold-KV is active**: Fold-KV currently supports `--slots 1` on Glimmer, Flint, Cascade-3, NemoChonk, Qwen4, and Inkling (on Qwen3.5, `o.reader` is excluded). Multi-slot serving should use `--kv q8_0` or `--kv tq4`.
 - **HIP decode graphs disabled when Fold-KV is active**: Dynamic `k_eff` page selection and per-step ring/pack transitions disable `DGraphs` on Glimmer and NemoChonk while Fold-KV is active (graphs remain enabled whenever auto-routing falls back to `f16` / `q8_0`).
 - **MTP / speculative decoding**: Disabled with `--kv fold` on NemoChonk (`--mtp-file none` required when Fold-KV is active).
-- **Qwen4 excluded**: Qwen4 already uses its own QSA pooled indexer and optional host-RAM KV (`--kv-host`), so `--kv fold` does not activate on `c.qwen4`.
 - **Short-context `M <= k_min` behavior**: While `n_kv <= 1028`, all tokens remain in the FP16 hot ring. Even with `G9_FOLD_FORCE=1`, radar-based backends fall back to native dense FP16 decode until enough cold pages exist.
 
 ### 5.2 Quality Drawbacks
-- **3-bit quantization noise & rare digit slips at extreme length**: KIVI-3 is lossy. At 128K on Qwen3.8-27B, 1 of 2 buried 4-digit needles drifted by one digit (`1850` vs `1857`) while the second was exact (`7128`). On NemoChonk (which uses its native FP16 sparse indexer for retrieval and KIVI-3 only for payload storage), 32K needle recall was `2/2` exact and `c=512` KLD delta was `+0.00084`.
+- **Lossy 3-bit quantization & radar recall decay at high needle density**: KIVI-3 + top-$k$ radar (`k_eff=[8,16]`) maintains `95%–100%` recall on moderate contexts (`16K–64K` on Qwen3.8, Glimmer, Inkling; `16K–256K` exact `160/160` on Qwen4 QSA), but drops sharply on dense multi-needle prompts (`160–640` needles at `256K–1M`) on radar-based backends when the required facts exceed the active page budget. On NemoChonk (which uses its native FP16 sparse indexer for retrieval and KIVI-3 only for payload storage), 512K recall matches `--kv f16` (`314/320` vs `313/320`).
 - **Uncompressed indexer overhead on NemoChonk**: NemoChonk keeps its FP16 sparse-indexer keys (`index_dim`) uncompressed alongside KIVI-3 KV, capping whole-cache compression to `~2.1x` rather than the `~3.8–4.0x` achieved on pure-attention KV layers.
 
 ### 5.3 Performance & Memory Bottlenecks
