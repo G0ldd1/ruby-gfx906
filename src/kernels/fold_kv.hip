@@ -128,7 +128,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_pack_batch(
     FoldV4Strides st,
     int Hkv, int d, int rope_dims, int S, int start_ci, int hot_ring_mask,
     size_t kv_rs, size_t kv_hs, int skip_radar, int v2bit,
-    int h32_k_start, int use_h32, float inv_n_ir, int src_pos_bias = 0
+    int h32_k_start, int use_h32, float inv_n_ir, float gain, int src_pos_bias = 0
 ) {
     const int ci      = start_ci + blockIdx.x;
     const int h       = blockIdx.y;
@@ -153,7 +153,6 @@ __global__ void __launch_bounds__(256) k_fold_v4_pack_batch(
 
     // Welford online per-page, per-channel pre-RoPE mean & variance (in H32 domain for NoPE dims)
     float samples[FOLD_CHUNK_SIZE];
-    float lab_sum = 0;
     float ch_mean = 0.0f;
     float ch_m2   = 0.0f;
     int   ch_cnt  = 0;
@@ -189,7 +188,6 @@ __global__ void __launch_bounds__(256) k_fold_v4_pack_batch(
             if (t < d) {
                 const float pre_q = (use_h32 && t >= h32_k_start) ? fold_h32(pre, t & 31) : pre;
                 samples[ch_cnt++] = pre_q;
-                lab_sum += val;
                 const float delta = pre_q - ch_mean;
                 ch_mean += delta / (float) ch_cnt;
                 ch_m2   += delta * (pre_q - ch_mean);
@@ -253,12 +251,12 @@ __global__ void __launch_bounds__(256) k_fold_v4_pack_batch(
             }
             const float denom = sq - sum*sum/FOLD_CHUNK_SIZE;
             slope = denom > 1e-5f && ch_std > 1e-7f ? fmaxf(0.f, cross/denom) : 0.f;
-            offset = ch_mean - slope*sum/FOLD_CHUNK_SIZE;
+            // Fit the intercept against the actual stored scale on the final pass.
+            const float effective = it==1 ? gain*__half2float(__float2half(slope)) : slope;
+            offset = ch_mean - effective*sum/FOLD_CHUNK_SIZE;
         }
         const __half h_low = __float2half(offset);
         const __half h_alp = __float2half(slope);
-        if (!skip_radar)
-            d_page_means[(2*(size_t)h+1)*st.k_meta + (size_t)ci*d+t] = __float2half(lab_sum/FOLD_CHUNK_SIZE);
         d_k_low  [(size_t) h * st.k_meta + (size_t) ci * d + t] = h_low;
         d_k_alpha[(size_t) h * st.k_meta + (size_t) ci * d + t] = h_alp;
     }
@@ -271,7 +269,6 @@ __global__ void __launch_bounds__(256) k_fold_v4_pack_batch(
 
     const int total_pack_words   = FOLD_SUBBLOCK_TOK * words;
     const int total_pack_v_words = FOLD_SUBBLOCK_TOK * v_words;
-    float v_page_sum = 0.0f;
 
     // Pass 2: pack mean-centered Gaussian Lloyd-Max 3-bit K & V codes (H32-rotated on V and NoPE K)
     for (int sb = 0; sb < FOLD_SUBBLOCKS; ++sb) {
@@ -302,7 +299,6 @@ __global__ void __launch_bounds__(256) k_fold_v4_pack_batch(
             const int pos  = base_pos + r;
             const int slot = (hot_ring_mask && pos >= S) ? (S + ((pos - S) & hot_ring_mask)) : (pos + src_pos_bias);
             const float val_raw = (t < d) ? __half2float(d_V[(size_t) slot * kv_rs + (size_t) h * kv_hs + t]) : 0.0f;
-            v_page_sum += val_raw;
             const float val   = (use_h32 && t < d) ? fold_h32(val_raw, t & 31) : val_raw;
             const float vmean = fold_sum32(val) * (1.0f / FOLD_V_GROUP_SIZE);
             const float dv    = val - vmean;
@@ -317,7 +313,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_pack_batch(
             if (t < d) {
                 if ((t & 31) == 0) {
                     const int vg = t >> 5;
-                    v_low_base[(size_t) (tok_off + r) * n_vg + vg] = __float2half(vmean - valp*qbar);
+                    v_low_base[(size_t) (tok_off + r) * n_vg + vg] = __float2half(vmean - __half2float(__float2half(valp))*qbar);
                     v_alp_base[(size_t) (tok_off + r) * n_vg + vg] = __float2half(valp);
                 }
                 s_q3[r][t] = (uint8_t) q;
@@ -354,7 +350,23 @@ __global__ void __launch_bounds__(256) k_fold_v4_pack_batch(
     }
 
     if (!skip_radar && d_page_means && t < d) {
-        d_page_means[2*(size_t) h * st.k_meta + (size_t) ci * d + t] = __float2half(v_page_sum * (1.0f / FOLD_CHUNK_SIZE));
+        // Reuse the tile decoder so residuals represent the packed archive,
+        // including rounded metadata, rotary phase, gain and inverse H32.
+        const int first = S + ci*FOLD_CHUNK_SIZE;
+        FoldTileView tile{nullptr,nullptr,d_k_low,d_k_alpha,d_v_low,d_v_alpha,
+                          d_k_codes,d_v_codes,d_rope_freq,0,0,st.k_codes,st.v_codes,st.k_meta,st.v_meta,
+                          S,first+FOLD_CHUNK_SIZE,d,rope_dims,h32_k_start,bool(use_h32),bool(v2bit),gain};
+        float sum_k=0, sum_v=0;
+#pragma unroll 1
+        for (int r=0; r<FOLD_CHUNK_SIZE; ++r) {
+            float x,y;
+            tile.load(first+r,h,t,x,y);
+            sum_k+=x;
+            sum_v+=y;
+        }
+        const size_t off=2*(size_t)h*st.k_meta+(size_t)ci*d+t;
+        d_page_means[off]=__float2half(sum_v/FOLD_CHUNK_SIZE);
+        d_page_means[off+st.k_meta]=__float2half(sum_k/FOLD_CHUNK_SIZE);
     }
 }
 
@@ -728,7 +740,6 @@ __global__ void __launch_bounds__(256) k_fold_v4_prep_q(
     const float * __restrict__ d_q,          // [n_head, d] post-RoPE FP32
     const float * __restrict__ d_ir_mask,    // [d]
     float       * __restrict__ d_q_scaled,   // [Hkv, G, d]
-    float       * __restrict__ d_q_lab_ir,   // [Hkv, G, d] scaled lab-frame masked query for refinement
     int8_t      * __restrict__ d_q_ir_i8,    // [Hkv, G, d]
     float       * __restrict__ d_q_ir_scale, // [Hkv, G]
     float       * __restrict__ d_q_ir_nrm2,  // [Hkv, G] ||q_ir||^2 for log-normal spread bonus
@@ -752,7 +763,6 @@ __global__ void __launch_bounds__(256) k_fold_v4_prep_q(
     const float q_sc      = fmaxf(q_amax, 1e-6f) / 127.0f;
 
     if (t < d) {
-        d_q_lab_ir[(size_t) qh * d + t] = q_ir * attn_scale;
         int qv = __float2int_rn(q_ir / q_sc);
         qv = max(-127, min(127, qv));
         d_q_ir_i8[(size_t) qh * d + t] = (int8_t) qv;
@@ -865,8 +875,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_score_pages(
 
 template <int G>
 __global__ void __launch_bounds__(256) k_fold_v4_refine_s15(
-    const float    * __restrict__ d_q_lab_ir,   // [Hkv, G, d] scaled lab-frame masked query
-    const float    * __restrict__ d_mu,         // [Hkv, d] pre-RoPE bath mean
+    const float    * __restrict__ d_q_scaled, // full post-RoPE query
     const uint32_t * __restrict__ d_k_codes,
     const __half   * __restrict__ d_k_low,
     const __half   * __restrict__ d_k_alpha,
@@ -890,7 +899,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_refine_s15(
     __shared__ float    s_k_alpha[FOLD_MAX_D];
     __shared__ uint32_t s_codes[32][FOLD_MAX_WORDS];
 
-    const float * q_base = d_q_lab_ir + (size_t) h * G * d;
+    const float * q_base = d_q_scaled + (size_t) h * G * d;
     for (int g = 0; g < G; ++g) {
         if (tid < d) {
             float qv = q_base[(size_t) g * d + tid];
@@ -899,9 +908,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_refine_s15(
         }
     }
     if (tid < d) {
-        float mu = d_mu[(size_t) h * d + tid];
-        if (use_h32 && tid >= h32_k_start) mu = fold_h32(mu, tid & 31);
-        s_k_low[tid]   = __half2float(d_k_low  [(size_t) h * st.k_meta + (size_t) ci * d + tid]) - mu;
+        s_k_low[tid]   = __half2float(d_k_low  [(size_t) h * st.k_meta + (size_t) ci * d + tid]);
         s_k_alpha[tid] = cold_k_gain * __half2float(d_k_alpha[(size_t) h * st.k_meta + (size_t) ci * d + tid]);
     }
     __syncthreads();
@@ -1623,6 +1630,7 @@ struct FoldKvCache::Impl {
     int    sel_stride      = 1;
     int    sel_stride_step = 0;
     int    sel_valid_M     = -1;
+    int    last_decode = -1;
     int    h32_k_start     = 0;
     int *d_ranks = nullptr;
     float  inv_n_ir        = 0.0f;
@@ -1662,7 +1670,6 @@ struct FoldKvCache::Impl {
 
     // Per-decode-step routing & split-K scratch
     float   * d_q_scaled    = nullptr; // [Hkv, G, d]
-    float   * d_q_lab_ir    = nullptr; // [Hkv, G, d]
     int8_t  * d_q_ir_i8     = nullptr; // [Hkv, G, d]
     float   * d_q_ir_scale  = nullptr; // [Hkv, G]
     float   * d_q_ir_nrm2   = nullptr; // [Hkv, G]
@@ -1687,7 +1694,7 @@ struct FoldKvCache::Impl {
         ff(d_k_codes); ff(d_k_low); ff(d_k_alpha);
         ff(d_v_codes); ff(d_v_low); ff(d_v_alpha); ff(d_page_means);
         ff(d_c_cent_i8); ff(d_c_scale); ff(d_c_spread);
-        ff(d_q_scaled); ff(d_q_lab_ir); ff(d_q_ir_i8); ff(d_q_ir_scale); ff(d_q_ir_nrm2);
+        ff(d_q_scaled); ff(d_q_ir_i8); ff(d_q_ir_scale); ff(d_q_ir_nrm2);
         ff(d_page_scores); ff(d_sel_pages); ff(d_k_eff);
         ff(d_part_acc); ff(d_part_ml);
         ff(d_candidates); ff(d_s15_scores);
@@ -1921,7 +1928,6 @@ bool FoldKvCache::init(int n_head, int n_head_kv, int head_dim, int max_ctx,
             !alloc(impl_->d_c_scale,     Hkv * st.c_scale   * sizeof(float)) ||
             (impl_->use_spread && !alloc(impl_->d_c_spread, Hkv * st.c_scale * sizeof(float))) ||
             !alloc(impl_->d_q_scaled,    Hkv * G * head_dim * sizeof(float)) ||
-            !alloc(impl_->d_q_lab_ir,    Hkv * G * head_dim * sizeof(float)) ||
             !alloc(impl_->d_q_ir_i8,     Hkv * G * head_dim * sizeof(int8_t)) ||
             !alloc(impl_->d_q_ir_scale,  Hkv * G * sizeof(float)) ||
             !alloc(impl_->d_q_ir_nrm2,   Hkv * G * sizeof(float)) ||
@@ -2011,7 +2017,7 @@ void FoldKvCache::ingest(const __half * d_K, const __half * d_V, int n_kv, hipSt
     const int num_new  = target_chunks - start_ci;
 
     if (!impl_->skip_radar && !impl_->mu_ready) {
-        const int n_calib = std::min(target_chunks, 64);
+        const int n_calib = 1; // First complete page is invariant to chunking and suffix rewinds.
         hipLaunchKernelGGL(
             k_fold_v4_init_mu, dim3(Hkv), dim3(256), 0, stream,
             d_K, impl_->d_rope_freq, impl_->d_ir_mask, impl_->d_mu,
@@ -2028,7 +2034,7 @@ void FoldKvCache::ingest(const __half * d_K, const __half * d_V, int n_kv, hipSt
         impl_->d_c_cent_i8, impl_->d_c_scale, impl_->d_c_spread, impl_->st,
         Hkv, d, cfg.rope_dims, s, start_ci, ring_mask,
         kv_rs, kv_hs, impl_->skip_radar ? 1 : 0, impl_->v2bit ? 1 : 0,
-        impl_->h32_k_start, impl_->use_h32 ? 1 : 0, impl_->inv_n_ir, 0
+        impl_->h32_k_start, impl_->use_h32 ? 1 : 0, impl_->inv_n_ir, impl_->cold_k_gain, 0
     );
 
     impl_->packed_chunks = target_chunks;
@@ -2080,6 +2086,10 @@ void FoldKvCache::prepare_ring(__half *hk, __half *hv, int past, hipStream_t str
     auto &a=*impl_;
     const int S=a.cfg.S, C=a.cfg.C;
     const int target=std::max(0,(past-S+C-1)/C-a.cfg.W);
+    if (past!=a.last_decode) {
+        a.sel_valid_M=-1;
+        a.sel_stride_step=0;
+    }
     if (target>=a.packed_chunks) return;
     const int start=target<=8 ? 0 : target; // short-context dense decode reads every row
     const int end=std::min(a.packed_chunks,std::max(0,(past-S+C-1)/C));
@@ -2128,6 +2138,8 @@ void FoldKvCache::ingest_prefill(const __half * d_K_lin, const __half * d_V_lin,
     const FoldKvConfig & cfg = impl_->cfg;
     const int d    = impl_->head_dim;
     const int Hkv  = impl_->n_head_kv;
+    impl_->sel_valid_M=-1;
+    impl_->sel_stride_step=0;
     const int n_kv = pbase + nt;
     size_t lin_rs, lin_hs, hot_rs, hot_hs;
     resolve_layout(lin_layout, Hkv, d, lin_rs, lin_hs);
@@ -2157,7 +2169,7 @@ void FoldKvCache::ingest_prefill(const __half * d_K_lin, const __half * d_V_lin,
         const int num_new  = target_chunks - start_ci;
         const int src_pos_bias = sparse_prefix < 0 ? 0 : sparse_prefix-pbase;
         if (!impl_->skip_radar && !impl_->mu_ready) {
-            const int n_calib = std::min(target_chunks, 64);
+            const int n_calib = 1; // First complete page is invariant to chunking and suffix rewinds.
             hipLaunchKernelGGL(
                 k_fold_v4_init_mu, dim3(Hkv), dim3(256), 0, work_stream,
                 d_K_lin, impl_->d_rope_freq, impl_->d_ir_mask, impl_->d_mu,
@@ -2173,7 +2185,7 @@ void FoldKvCache::ingest_prefill(const __half * d_K_lin, const __half * d_V_lin,
             impl_->d_c_cent_i8, impl_->d_c_scale, impl_->d_c_spread, impl_->st,
             Hkv, d, cfg.rope_dims, s, start_ci, 0,
             lin_rs, lin_hs, impl_->skip_radar ? 1 : 0, impl_->v2bit ? 1 : 0,
-            impl_->h32_k_start, impl_->use_h32 ? 1 : 0, impl_->inv_n_ir, src_pos_bias
+            impl_->h32_k_start, impl_->use_h32 ? 1 : 0, impl_->inv_n_ir, impl_->cold_k_gain, src_pos_bias
         );
         impl_->packed_chunks = target_chunks;
     }
@@ -2296,7 +2308,7 @@ void FoldKvCache::pack_pages_range(const __half * d_K_ring, const __half * d_V_r
         impl_->d_c_cent_i8, impl_->d_c_scale, impl_->d_c_spread, impl_->st,
         Hkv, d, cfg.rope_dims, 0, start_ci, 0,
         kv_rs, kv_hs, 1, impl_->v2bit ? 1 : 0,
-        impl_->h32_k_start, impl_->use_h32 ? 1 : 0, impl_->inv_n_ir,
+        impl_->h32_k_start, impl_->use_h32 ? 1 : 0, impl_->inv_n_ir, impl_->cold_k_gain,
         ring_offset - start_pos
     );
     impl_->packed_chunks = std::max(impl_->packed_chunks, start_ci + num_new);
@@ -2447,7 +2459,7 @@ bool FoldKvCache::decode_attn(
     hipLaunchKernelGGL(
         k_fold_v4_prep_q, dim3(G, Hkv), dim3(256), 0, stream,
         d_q, impl_->d_ir_mask,
-        impl_->d_q_scaled, impl_->d_q_lab_ir, impl_->d_q_ir_i8, impl_->d_q_ir_scale, impl_->d_q_ir_nrm2,
+        impl_->d_q_scaled, impl_->d_q_ir_i8, impl_->d_q_ir_scale, impl_->d_q_ir_nrm2,
         G, d, attn_scale
     );
 
@@ -2456,6 +2468,8 @@ bool FoldKvCache::decode_attn(
     // 3 & 4. Flat hardware sdot4 radar (+ log-normal spread bonus) + optional Stage-1.5 exact cold-K
     //        + coherent-pair refinement + per-head quotas
     //        (optionally amortized across G9_FOLD_STRIDE decode steps when M is unchanged)
+    if (n_kv!=impl_->last_decode+1) impl_->sel_stride_step=0;
+    impl_->last_decode=n_kv;
     const bool reuse_sel = (impl_->sel_stride > 1) &&
                            (impl_->sel_valid_M == M) &&
                            ((impl_->sel_stride_step % impl_->sel_stride) != 0);
@@ -2484,7 +2498,7 @@ bool FoldKvCache::decode_attn(
 #define FOLD_V4_S15(GG)                                                                         \
     hipLaunchKernelGGL(                                                                         \
         k_fold_v4_refine_s15<GG>, gr_s15, dim3(256), 0, stream,                                 \
-        impl_->d_q_lab_ir, impl_->d_mu,                                                         \
+        impl_->d_q_scaled,                                                         \
         impl_->d_k_codes, impl_->d_k_low, impl_->d_k_alpha,                                     \
         impl_->d_candidates, impl_->d_s15_scores,                                             \
         impl_->st, d, impl_->h32_k_start, h32_flag, inv_attn, impl_->s15_pair_blend, cfg.rope_dims, impl_->d_rope_freq, s, impl_->cold_k_gain)

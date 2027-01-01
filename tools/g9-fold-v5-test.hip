@@ -21,7 +21,7 @@ template<class T> struct Buffer {
     }
 };
 
-static void selection(int M,int G,int k) {
+static void selection(int M,int G,int k,bool mapped=false) {
     constexpr int N=FOLD_MAX_PF_K;
     std::vector<float> scores((G+1)*M);
     for (int g=0;g<G;++g)
@@ -29,10 +29,14 @@ static void selection(int M,int G,int k) {
             scores[g*M+i]=g==0 ? 1.f : ((i*17+g*123)%997)*float(g*g)+float(i%3)*0.125f;
     Buffer<float> planes(scores.size());
     Buffer<int> ranks((G+1)*N), out(N);
+    Buffer<int> map(M);
+    std::vector<int> ids(M);
+    for (int i=0;i<M;++i) ids[i]=mapped ? (M-i)*7 : i;
+    map.put(ids);
     planes.put(scores);
     fold_standardize<<<dim3(G,1),256>>>(planes.p,M,G,M);
     fold_pool<<<(M+255)/256,256>>>(planes.p,M,G,M);
-    fold_rank_heads<<<G+1,256>>>(planes.p,M,M,k,nullptr,ranks.p);
+    fold_rank_heads<<<G+1,256>>>(planes.p,M,M,k,mapped ? map.p : nullptr,ranks.p);
     fold_quota<<<1,256>>>(ranks.p,G,k,out.p,N,nullptr);
     HIP(hipDeviceSynchronize());
     auto result=out.get(k), lists=ranks.get((G+1)*N);
@@ -40,8 +44,8 @@ static void selection(int M,int G,int k) {
     std::vector<int> order(M);
     for (int g=0;g<=G;++g) {
         std::iota(order.begin(),order.end(),0);
-        std::stable_sort(order.begin(),order.end(),[&](int a,int b){return z[g*M+a]>z[g*M+b];});
-        CHECK(std::equal(order.begin(),order.begin()+k,lists.begin()+g*N));
+        std::stable_sort(order.begin(),order.end(),[&](int a,int b){return z[g*M+a]==z[g*M+b] ? ids[a]<ids[b] : z[g*M+a]>z[g*M+b];});
+        for (int i=0;i<k;++i) CHECK(ids[order[i]]==lists[g*N+i]);
         if (g==G) break;
         double mu=0,ms=0;
         for (int i=0;i<M;++i) { mu+=z[g*M+i]; ms+=z[g*M+i]*z[g*M+i]; }
@@ -199,10 +203,179 @@ static void qsa() {
     puts("QSA gather, side-stream fences and rewind passed");
 }
 
+namespace g9 {
+struct FoldRegression {
+    static auto &state(FoldKvCache &cache) { return *cache.impl_; }
+};
+}
+
+template<class T> static std::vector<T> read_gpu(T *p,size_t count) {
+    std::vector<T> data(count);
+    HIP(hipMemcpy(data.data(),p,count*sizeof(T),hipMemcpyDeviceToHost));
+    return data;
+}
+
+static void midpoint_radar() {
+    constexpr int D=128,n=1024;
+    FoldKvCache c;
+    CHECK(c.init(1,1,D,n,64,1e7f));
+    auto &a=FoldRegression::state(c);
+    Buffer<__half> k(n*D),v(n*D);
+    std::vector<__half> data(n*D,__float2half(0.f));
+    // Page zero calibrates to zero. Rotate the same content vector at each row.
+    const double freq=pow(1e7,-5./32);
+    for (int r=68;r<n;++r) {
+        data[r*D+5]=__float2half(cos(freq*r));
+        data[r*D+37]=__float2half(sin(freq*r));
+        data[r*D+2]=__float2half(100.f); // must be masked
+    }
+    k.put(data); v.put(data);
+    c.ingest(k.p,v.p,n,nullptr);
+    const int blocks=c.packed_chunks()*4;
+    auto code=read_gpu(a.d_c_cent_i8,blocks*D);
+    auto scale=read_gpu(a.d_c_scale,blocks);
+    for (int b=4;b<blocks;++b) {
+        double angle=(4+b*16+7.5)*freq;
+        CHECK(code[b*D+2]==0 && code[b*D+34]==0);
+        CHECK(std::abs(code[b*D+5]*scale[b]-cos(angle))<0.005);
+        CHECK(std::abs(code[b*D+37]*scale[b]-sin(angle))<0.005);
+    }
+}
+
+static void causal_archive() {
+    constexpr int D=128, rows=4096, keep=1024;
+    Buffer<__half> k(rows*D),v(rows*D),hk(1028*D),hv(1028*D);
+    Buffer<float> q(D),out(D);
+    q.put(std::vector<float>(D,0.02f));
+    std::vector<int8_t> radar;
+    std::vector<int> chosen;
+    std::vector<float> output;
+    for (int mode=0;mode<3;++mode) {
+        FoldKvCache c;
+        CHECK(c.init(1,1,D,rows,64,1e7f));
+        auto &a=FoldRegression::state(c);
+        a.sel_stride=8;
+        std::vector<__half> x(rows*D),y(rows*D);
+        for (int i=0;i<rows*D;++i) {
+            x[i]=__float2half(sinf(i*0.007f)+(i>=keep*D && mode==1 ? 5.f : 0.f));
+            y[i]=__float2half(cosf(i*0.011f));
+        }
+        k.put(x); v.put(y);
+        if (mode==2) {
+            for (int n=1;n<=keep;++n) c.ingest(k.p,v.p,n,nullptr);
+        } else {
+            c.ingest_prefill(k.p,v.p,hk.p,hv.p,0,rows,nullptr);
+            c.prepare_ring(hk.p,hv.p,keep,nullptr);
+        }
+        CHECK(c.packed_chunks()==12);
+        auto bytes=read_gpu(a.d_c_cent_i8,12*4*D);
+        if (!mode) radar=bytes;
+        CHECK(bytes==radar);
+        auto mask=read_gpu(a.d_ir_mask,D);
+        for (int j=0;j<64;++j)
+            CHECK(mask[j]==float(15*pow(1e7,-double(j%32)/32)<M_PI/2));
+        // Supply identical original hot rows to isolate retained archive state.
+        CHECK(c.decode_attn(q.p,k.p,v.p,nullptr,out.p,keep,0.1f,nullptr));
+        auto ids=read_gpu(a.d_sel_pages,12);
+        auto now=out.get(D);
+        if (!mode) { chosen=ids; output=now; }
+        CHECK(ids==chosen && now==output);
+        c.prepare_ring(hk.p,hv.p,keep-2,nullptr);
+        CHECK(a.sel_valid_M==-1 && a.sel_stride_step==0);
+        CHECK(!c.decode_attn(q.p,k.p,v.p,nullptr,out.p,512,0.1f,nullptr));
+    }
+    puts("prefix calibration, mask, stride invalidation and short bypass passed");
+}
+
+// Compute the sparse result independently from dense reconstructed rows,
+// including the exact selected set and a learned sink of value zero.
+static void residual_reference() {
+    constexpr int D=128, M=261, n=M*64+260;
+    FoldKvCache c;
+    CHECK(c.init(1,1,D,n,64,1e7f));
+    auto &a=FoldRegression::state(c);
+    Buffer<__half> k(n*D),v(n*D),hk(1028*D),hv(1028*D);
+    std::vector<__half> keys(n*D),values(n*D);
+    for (int i=0;i<n*D;++i) {
+        keys[i]=__float2half(0.4f*sinf(i*0.002f)+0.1f*cosf(i*0.07f));
+        values[i]=__float2half(0.5f*cosf(i*0.001f)+0.3f*sinf(i*0.091f));
+    }
+    k.put(keys); v.put(values);
+    c.ingest_prefill(k.p,v.p,hk.p,hv.p,0,n,nullptr);
+    FoldKvCache::wait_prefill_ingest(nullptr);
+    c.materialize_prefill(k.p,v.p,hk.p,hv.p,n,nullptr);
+    keys=k.get(n*D); values=v.get(n*D);
+    Buffer<float> q(D),out(D),sink(1);
+    std::vector<float> query(D);
+    for (int j=0;j<D;++j) query[j]=cosf(j*0.011f);
+    q.put(query); sink.put({8.f});
+    CHECK(c.decode_attn(q.p,hk.p,hv.p,nullptr,out.p,n,0.1f,nullptr,true,{},sink.p));
+    auto result=out.get(D);
+    // Independent all-page oracle through direct prefill, beyond the 192-page decode cap.
+    Buffer<__half> tail_k(1028*D),tail_v(1028*D);
+    auto view=c.begin_prefill(tail_k.p,tail_v.p,hk.p,hv.p,n,nullptr);
+    Buffer<float> full(D);
+    view.attend(q.p,full.p,1,1,1,D,0.1f,nullptr,nullptr,sink.p,nullptr,0,0,nullptr,0,-1);
+    auto dense=full.get(D);
+    double full_mass=exp(8.), full_acc[D]={};
+    for (int r=0;r<n;++r) {
+        double dot=0;
+        for (int j=0;j<D;++j) dot+=query[j]*__half2float(keys[r*D+j]);
+        double w=exp(dot*0.1);
+        full_mass+=w;
+        for (int j=0;j<D;++j) full_acc[j]+=w*__half2float(values[r*D+j]);
+    }
+    for (int j=0;j<D;++j) CHECK(std::abs(dense[j]-full_acc[j]/full_mass)<0.0002);
+    auto selected=read_gpu(a.d_sel_pages,read_gpu(a.d_k_eff,1)[0]);
+    CHECK(std::is_sorted(selected.begin(),selected.end()));
+    std::vector<int> visits(n);
+    std::vector<double> acc(D);
+    double mass=exp(8.);
+    auto bin=[&](int lo,int hi,bool residual) {
+        double x[D]={},y[D]={};
+        int count=0;
+        for (int p=lo;p<hi;++p) {
+            if (residual && std::binary_search(selected.begin(),selected.end(),(p-4)/64)) continue;
+            CHECK(++visits[p]==1);
+            ++count;
+            for (int j=0;j<D;++j) {
+                x[j]+=__half2float(keys[p*D+j]);
+                y[j]+=__half2float(values[p*D+j]);
+            }
+        }
+        if (!count) return;
+        double dot=0;
+        for (int j=0;j<D;++j) dot+=query[j]*x[j];
+        double w=exp(0.1*dot/count);
+        mass+=w*count;
+        for (int j=0;j<D;++j) acc[j]+=w*y[j];
+    };
+    for (int i=0;i<4;++i) bin(i,i+1,false);
+    for (int i=4+M*64;i<n;++i) bin(i,i+1,false);
+    for (int page:selected) for (int r=0;r<64;++r) bin(4+64*page+r,5+64*page+r,false);
+    for (int age=1;age<=M;age*=2) {
+        int begin=std::max(0,M-2*age+1), len=M-age+1-begin;
+        for (int w=0;w<16;++w)
+            bin(4+64*(begin+len*w/16),4+64*(begin+len*(w+1)/16),true);
+    }
+    for (int count:visits) CHECK(count==1);
+    double worst=0;
+    for (int j=0;j<D;++j) {
+        CHECK(std::isfinite(result[j]));
+        worst=std::max(worst,std::abs(acc[j]/mass-result[j]));
+    }
+    printf("nonuniform residual CPU max error %.8g\n",worst);
+    CHECK(worst<0.0002);
+}
+
 int main(int argc,char **) {
+    midpoint_radar();
+    causal_archive();
+    residual_reference();
     qsa();
     mass(17019);
     if (argc>1) mass(1048576);
+    for (int k : {0,1,32,33,192,256}) selection(256,6,k,true);
     selection(60,6,24);
     selection(257,3,192);
     selection(16384,16,256);

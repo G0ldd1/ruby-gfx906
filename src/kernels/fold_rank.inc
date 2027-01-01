@@ -36,6 +36,7 @@ __device__ inline FoldRank fold_rank(float v, unsigned page) {
 // compacts the unique winners and sorts them in LDS for quota merging.
 __global__ void fold_rank_heads(const float *scores, size_t stride, int count, int k,
                                 const int *map, int *ranks) {
+    if (k<=0) return;
     constexpr int N = FOLD_MAX_PF_K;
     static_assert(N == 256 && FOLD_MAX_K <= N);
     const int t = threadIdx.x, row = blockIdx.y*gridDim.x+blockIdx.x;

@@ -350,6 +350,7 @@ public:
     );
 
 private:
+    friend struct FoldRegression;
     struct Impl;
     Impl * impl_ = nullptr;
 };
