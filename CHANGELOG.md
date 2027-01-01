@@ -1,5 +1,29 @@
 # Changelog
 
+## 2.2.6
+
+Not released yet.
+
+### Faster models
+
+- **Nemotron Cascade-3** writes 223 tok/s instead of 153 over six tasks, with the same replies. Measured by slvragon on one MI50 at 150 W with IQ4_NL. `G9_CASCADE_ONE=0` goes back. By slvragon ([#162](https://github.com/G0ldd1/ruby-gfx906/pull/162)).
+- **Gemma 4 26B-A4B** writes 259 tok/s instead of 216 with its MTP head, and 129 instead of 119 without. It reads 8,358 tokens at 2,223 tok/s instead of 1,933. Measured by slvragon on one MI50 at 150 W with UD-Q4_K_XL. Replies can be worded differently from 2.2.5's. By slvragon ([#168](https://github.com/G0ldd1/ruby-gfx906/pull/168)).
+- **Qwen4-35B-A3B** in g9-server keeps its launch arguments in VRAM and fetches kernel code ahead. `G9_R23_KARG=0` and `G9_R23_CODE=0` go back. Found by slvragon ([#163](https://github.com/G0ldd1/ruby-gfx906/pull/163)).
+
+### More than one card
+
+- A layer split can use three or four cards: `G9_SPLIT=a,b,c[,d]`. By randomdreft ([#164](https://github.com/G0ldd1/ruby-gfx906/pull/164)).
+- NemoChonk can run on two cards with `G9_RSPLIT=0,1`, so larger files fit, such as UD-Q4_K_XL. By brabsmit ([#172](https://github.com/G0ldd1/ruby-gfx906/pull/172)).
+- **Fixed:** on a layer split with MTP, a waiting request could stop every chat that was writing ([#166](https://github.com/G0ldd1/ruby-gfx906/issues/166)). Found and fixed by lailalaod ([#167](https://github.com/G0ldd1/ruby-gfx906/pull/167)), with slvragon's rule for when a round may end early.
+
+### Console
+
+- It works on a phone, and has a button for the light or dark theme ([#154](https://github.com/G0ldd1/ruby-gfx906/pull/154)), French ([#155](https://github.com/G0ldd1/ruby-gfx906/pull/155)) and the thinking level in the Playground ([#156](https://github.com/G0ldd1/ruby-gfx906/pull/156)). By slvragon.
+
+### Docs and tests
+
+- The pages catch up with 2.2.1 to 2.2.5 ([#169](https://github.com/G0ldd1/ruby-gfx906/pull/169)), the README's speeds come from one file, `models/speeds.json` ([#170](https://github.com/G0ldd1/ruby-gfx906/pull/170)), and `g9-cascade3-test` no longer counts a near tie as a wrong token ([#171](https://github.com/G0ldd1/ruby-gfx906/pull/171)). By slvragon.
+
 ## 2.2.5
 
 [Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.5) · [All the docs](docs/README.md)
