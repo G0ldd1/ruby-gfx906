@@ -1424,16 +1424,28 @@ __global__ void __launch_bounds__(256) k_q4s(const uint8_t * __restrict__ mat, i
         ((uint32_t *) (o + 4096))[ol] = h == 3 ? l << 16 | rb >> 16 : h == 2 ? l | rb << 16 : l;
     }
 }
-// q4s activations: k_qx with a scale per 64 k; xs [T][K/32 + X]: xd * sum32 q, then the X outlier columns as they are, which are
+// q4s activations: SwiGLU for k_qx64<true>, and k_glu, the same as a pass of its own for the paths without q4s
+__device__ __forceinline__ static float glu_silu(float g) { return g / (1.0f + expf(-g)); }
+__global__ void k_glu(float * __restrict__ x, const float * __restrict__ u, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i < n) x[i] = glu_silu(x[i]) * u[i];
+}
+// k_qx64: k_qx with a scale per 64 k; xs [T][K/32 + X]: xd * sum32 q, then the X outlier columns as they are, which are
 // 0 in the int8 rows. xq, xd: in tiles of 32 tokens, a tile's [K/64][32][64] and [K/64][32], as k_mmq_sg<true> reads them; a last
 // tile that is not full has room for all 32 (qx_for). Four floats a lane and 64 k every 16 lanes, so a wave reads 1 KB in one
 // piece: with 32 floats a thread every lane read a line of its own, and the kernel took 3 to 4 times as long (the same bits).
-__global__ void __launch_bounds__(256) k_qx64(const float * __restrict__ x, int64_t ldx, int K, int nt, int8_t * __restrict__ xq,
+// GLU: the rows are silu(x) u (k_gl_silu_mul's numbers), multiplied here instead of in a pass of its own over memory.
+template <bool GLU>
+__global__ void __launch_bounds__(256) k_qx64(const float * __restrict__ x, const float * __restrict__ u, int64_t ldx, int K, int nt, int8_t * __restrict__ xq,
                                               float * __restrict__ xd, float * __restrict__ xs, int X, const int * __restrict__ idx, const uint32_t * __restrict__ mask) {
     const int e = threadIdx.x % 16, i = (int) blockIdx.x * 16 + threadIdx.x / 16, S = K / 64, t = i / S, b = i % S;   // token t, 64-k block b
     if (t >= nt) return;
     const float4 f = *(const float4 *) (x + (int64_t) t * ldx + b * 64 + 4 * e);
     float v[4] = {f.x, f.y, f.z, f.w};
+    if constexpr (GLU) {
+        const float4 h = *(const float4 *) (u + (int64_t) t * ldx + b * 64 + 4 * e);
+        v[0] = glu_silu(v[0]) * h.x; v[1] = glu_silu(v[1]) * h.y; v[2] = glu_silu(v[2]) * h.z; v[3] = glu_silu(v[3]) * h.w;
+    }
     if (X) {
         const uint32_t out = mask[2 * b + e / 8] >> 4 * (e % 8);
 #pragma unroll
@@ -1458,7 +1470,10 @@ __global__ void __launch_bounds__(256) k_qx64(const float * __restrict__ x, int6
         const int c = 2 * b + e / 8;
         float * xr = xs + (int64_t) t * (2 * S + X);
         xr[c] = d * (float) s;
-        if (c < X) xr[2 * S + c] = x[(int64_t) t * ldx + idx[c]];   // X <= K / 32
+        if (c < X) {   // X <= K / 32
+            const int64_t at = (int64_t) t * ldx + idx[c];
+            xr[2 * S + c] = GLU ? glu_silu(x[at]) * u[at] : x[at];
+        }
     }
 }
 // q4s: the sums xs [T][Q] for k_mmq_sg<true>'s second loop: fp16, [tile of 32 tokens][Qp / 32][32 tokens][32], columns past Q 0.
@@ -1625,6 +1640,7 @@ void Gemm::prefetch(int i) {
     const int s = i & 1;
     const Grp & g = sched_[i];
     if (g.q8v) return;   // read in place: nothing to dequantise; run_i8 prefetches i + 1 when it runs
+    if (g.q4s) return;   // packed in turn by run_i8: beside the prompt's kernels k_q4s slowed them by more than it takes alone
     const size_t bytes = g.bytes();
     if (slot_[s].n < bytes) {   // grow: both streams idle first
         G9_CK(hipStreamSynchronize(st_)); G9_CK(hipStreamSynchronize(sdq_));
@@ -1662,6 +1678,13 @@ void Gemm::run(const DevMat & W, const float * x, int64_t ldx, float * out, int6
     if (ldo != W.L.N) throw std::runtime_error("gemm: ldo != N");
     const DevMat * w1 = &W;
     run_multi(&w1, 1, x, ldx, &out, nt);
+}
+
+void Gemm::run_glu(const DevMat & W, float * g, const float * u, float * out, int nt) {
+    glu_u_ = u;
+    const DevMat * w1 = &W;
+    run_multi(&w1, 1, g, W.L.K, &out, nt);
+    glu_u_ = nullptr;
 }
 
 void Gemm::run_f32(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt) {
@@ -1733,6 +1756,10 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
         g.q4s = true;
         for (int j = 0; j < nw; ++j) g.q4s = g.q4s && q4s_type(W[j]->L);
         g.q4v = !g.q4s;
+    }
+    if (glu_u_ && !g.q4s) {   // the other paths read the product
+        k_glu<<<(unsigned) (((int64_t) nt * K + 255) / 256), 256, 0, st_>>>(const_cast<float *>(x), glu_u_, (int64_t) nt * K);
+        glu_u_ = nullptr;
     }
     if (g.i8 && K % 256 == 0 && K / 32 >= XC && !xjoin) {   // outlier columns: of the same matrices, whatever nt is
         const auto it = xcol_.find(W[0]);
@@ -1998,8 +2025,8 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         xjoin(hd, xd, xj_kd / 32, nr);
         if (g.mn) xjoin(hs, xs, xj_kd / 16, nr);
     } else if (g.q4s)
-    k_qx64<<<(unsigned) ((nb / 2 + 15) / 16), 256, 0, st_>>>(x, ldx, (int) K, nt, xq, xd, xs, g.xc ? XC : 0, g.xc ? g.xc->idx.as<int>() : nullptr,
-                                                             g.xc ? g.xc->mask.as<uint32_t>() : nullptr);
+    (glu_u_ ? k_qx64<true> : k_qx64<false>)<<<(unsigned) ((nb / 2 + 15) / 16), 256, 0, st_>>>(x, glu_u_, ldx, (int) K, nt, xq, xd, xs, g.xc ? XC : 0,
+        g.xc ? g.xc->idx.as<int>() : nullptr, g.xc ? g.xc->mask.as<uint32_t>() : nullptr);
     else if (!pre)
     (even_ ? launch_qx<true> : launch_qx<false>)(x, ldx, K, nb, xq, xd, g.mn ? xs : nullptr, st_);
     const int i = pos_++;
@@ -2008,6 +2035,14 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
     int slot = -1;
     if (g.q8v) {   // no slot: matmul i + 1's weights may go into slot (i + 1) & 1 now (its last reader, i - 1, is queued)
         if (pipe_ && !off_ && i < (int) sched_.size() && sched_[i] == g) prefetch(i + 1);
+    } else if (g.q4s && !off_) {   // in matmul i's own slot: a prefetch for i + 1 fills the other
+        slot = i & 1;
+        if (slot_pos_[slot] >= 0) G9_CK(hipStreamWaitEvent(st_, ev_dq_[slot], 0));   // another group was prefetched into it
+        slot_pos_[slot] = -1;
+        grow(slot_[slot], g.bytes(), st_);
+        dq_group(g, slot_[slot].p, true, st_);
+        wp = slot_[slot].p;
+        if (pipe_ && i < (int) sched_.size() && sched_[i] == g) prefetch(i + 1);
     } else if (pipe_ && !off_ && slot_pos_[i & 1] == i && slot_mat_[i & 1] == g) {   // prefetched
         slot = i & 1;
         G9_CK(hipStreamWaitEvent(st_, ev_dq_[slot], 0));

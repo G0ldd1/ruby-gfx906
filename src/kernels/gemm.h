@@ -50,7 +50,9 @@ public:
     ~Gemm();
     // out[nt][N] (fp32, ldo floats between tokens) = x[nt][K] (fp32, ldx) . W^T
     void run(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt);
-    // the same for F32, F16 and BF16 weights with everything in fp32: run() rounds the weights and x to fp16. Other types: run()
+    // out[nt][N] = (silu(g) u)[nt][K] . W^T, all packed; g may be overwritten with the product
+    void run_glu(const DevMat & W, float * g, const float * u, float * out, int nt);
+    // the same as run() for F32, F16 and BF16 weights with everything in fp32: run() rounds the weights and x to fp16. Other types: run()
     void run_f32(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt);
     // nw (<= 4) matrices of the same K on the same x: one GEMM over the concatenated weights; out[j] gets W[j]'s
     // [nt][N_j] (ld N_j). All types must be dq_supported.
@@ -125,6 +127,7 @@ private:
     std::map<const DevMat *, std::unique_ptr<XCol>> xcol_;   // by the group's first matrix
     bool calib_ = false, calib_done_ = false, q4v_def_ = false;
     int64_t calib_k_ = 0;
+    const float * glu_u_ = nullptr;   // during run_glu: the input is silu(x) times this
     void run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt);
     void dq_group(const Grp & g, void * dst, bool trans, hipStream_t s);
     hipStream_t st_, sdq_ = nullptr;
