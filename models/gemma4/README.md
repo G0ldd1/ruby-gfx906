@@ -1,21 +1,21 @@
 # <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/5dd96eb166059660ed1ee413/WtA3YYitedOr9n02eHfJe.png" alt="Google" width="20" height="20" align="absmiddle"> Gemma 4 26B-A4B
 
-One MI50 at 150 W, unsloth's UD-Q4_K_XL, all measured on the same evening. tok/s:
+One MI50 at 150 W, unsloth's UD-Q4_K_XL. Ruby's figures are of 1 January 2027, the other two of 30 December. tok/s:
 
 | | Ruby | llama.cpp | llama.cpp for MI50 (furnace) |
 |---|---|---|---|
-| **Writing, MTP head** (six prompts, total) | **216.4** | 135.0 | 117.6 |
-| prose | 156.1 | 101.4 | 88.5 |
-| code | 191.5 | 128.9 | 109.5 |
-| rewriting a text | 282.8 | 148.9 | 129.8 |
-| maths | 229.9 | 148.0 | 128.3 |
-| tool call | 156.0 | 111.5 | 99.1 |
-| JSON | 213.5 | 130.3 | 116.4 |
-| **Writing, no head** (six prompts, total) | **118.9** | 80.8 | 79.7 |
-| **Reading** about 512 tokens | **1,543** | 1,319 | 1,398 |
-| **Reading** about 8,192 tokens | **1,933** | 1,153 | 1,206 |
-| **Reading** 102,800 tokens | **886** | | 582 |
-| **Reading** 255,112 tokens | **471** | | 311 |
+| **Writing, MTP head** (six prompts, total) | **259.2** | 135.0 | 117.6 |
+| prose | 184.5 | 101.4 | 88.5 |
+| code | 231.3 | 128.9 | 109.5 |
+| rewriting a text | 365.7 | 148.9 | 129.8 |
+| maths | 274.1 | 148.0 | 128.3 |
+| tool call | 179.6 | 111.5 | 99.1 |
+| JSON | 251.9 | 130.3 | 116.4 |
+| **Writing, no head** (six prompts, total) | **128.7** | 80.8 | 79.7 |
+| **Reading** about 512 tokens | **1,735** | 1,319 | 1,398 |
+| **Reading** about 8,192 tokens | **2,223** | 1,153 | 1,206 |
+| **Reading** 102,800 tokens | **922** | | 582 |
+| **Reading** 255,112 tokens (2.2.5) | **471** | | 311 |
 
 Reading 512 and 8,192 tokens: Ruby's is five requests to a warm server (518 and 8,358 tokens), the other two are `llama-bench` pp512 and pp8192
 with `-ub 512`, five runs. Both long prompts hide three codes, and Ruby and furnace find all three.
@@ -46,7 +46,7 @@ about 25 GB with the head.
 | UD-Q4_K_XL | 17.0 GB | 262,144 | 22.9 GiB | 125 tok/s | 144 and 231 |
 | UD-Q6_K_XL | 23.3 GB | 262,144 | 28.8 GiB | 92 tok/s | 105 and 148 |
 
-`g9-gen`, 300 tokens, greedy, one MI50 at 150 W. The 6-bit file reads 40 % more bytes a token and writes 26 to 36 % slower, so the 4-bit one
+`g9-gen`, 300 tokens, greedy, one MI50 at 150 W, measured with 2.2.5. The 6-bit file reads 40 % more bytes a token and writes 26 to 36 % slower, so the 4-bit one
 is the one measured everywhere else on this page. Q8_0 (26.9 GB) was not tried: it leaves no room for the whole context.
 
 ## What works
@@ -69,7 +69,7 @@ is the one measured everywhere else on this page. Q8_0 (26.9 GB) was not tried: 
 - The 26B-A4B only. E2B and E4B (per-layer embeddings) and the dense 12B and 31B are refused when the file is opened.
 - A reply can be worded differently when the chat goes on from the kept state than when the whole chat is read again: large and small prompt
   batches round differently.
-- Short prompts are read slower: 343 tok/s at 26 tokens, 485 at 39, 947 at 100 (75, 81 and 106 ms), as a batched pass has a fixed cost.
+- Short prompts are read slower: 343 tok/s at 26 tokens, 485 at 39, 947 at 100 (75, 81 and 106 ms, with 2.2.5), as a batched pass has a fixed cost.
 
 ## How it works
 
@@ -83,11 +83,18 @@ is the one measured everywhere else on this page. Q8_0 (26.9 GB) was not tried: 
   2 us. So the row kernels take a block a slice of 256 values: each block works out the row's sums and packs only its slice (writing
   without the head went from 110 to 119 tok/s). A prompt pass keeps a block a row: its rows fill the card anyway. Lanes trade values by DPP inside 16 lanes and by `v_readlane` beyond: `__shfl_xor` waits 45 ns for the block's LDS unit. Loads
   that follow each other wait about a microsecond each, so the router's eight scales come in one.
-- **Decode attention** reads each key once for the 2 or 8 q heads that share it, 64 keys at a time: a lane a key for the scores, then a lane two
-  values of every 128 for the sums. Pieces are cut by the position alone, so a check of several tokens has decode's bits in every column.
-- **Prompt passes** are 1,024 tokens. Attention is two batched fp16 GEMMs a layer, a kv head a batch; sliding layers go in bands of 256 tokens, each with
-  the keys it can see. Experts are sorted and go through the MMQ items. `ffn_down_exps` is Q5_1 in unsloth's file, for which there was no such
-  kernel: `k_g4_q51_items` is one.
+- **The memory is kept busy.** A token reads 3.5 GB of weights, 4.5 ms at the card's rate. Where a launch has few waves, blocks past its own
+  read the first 2 MB of the next matrix into the card's cache.
+- **Decode attention** cuts the keys in pieces of 64 at multiples of 64 in the text, so the rows of a check, whose windows begin a token apart,
+  read each key once for all of them. A lane takes a key for the scores, then two values of every 128 for the sums. Pieces and their order follow
+  from the position alone, so a check of several tokens has decode's bits in every column.
+- **The experts of a step** (`gemma4_mv.hip`) keep the activations in scalar registers. An expert that several rows of a check picked is read once
+  for all of them.
+- **Prompt passes** are 1,024 tokens, and at 150 W they are power-bound: the card runs them near 925 MHz, so fewer instructions is what helps.
+  Their inner loops are generated assembly (`gemma4_asm.py`), 64 rows a wave with the other side in scalar registers.
+  - The experts (`k_g4_mmq`) are sorted and go 32 rows at a time.
+  - Attention (`gemma4_wide.hip`) sums fp16 pairs in fp32 (`v_dot2_f32_f16`). rocBLAS, used before, adds in fp16: against an exact sum on the CPU its result
+    was about 1 % off, and is now 0.03 to 0.07 %.
 - **The MTP head** (`gemma4-assistant`, four layers) has no cache of its own. It reads the K and V of the model's last sliding and last global
   layer, from the same position for every draft of a chain.
 
@@ -105,8 +112,8 @@ is the one measured everywhere else on this page. Q8_0 (26.9 GB) was not tried: 
 | | Mean KLD | Same top token |
 |---|---|---|
 | llama.cpp with `-ub 512` | 0.354 ± 0.025 | 85.3 % |
-| Ruby, decode | 0.317 ± 0.021 | 85.9 % |
-| Ruby, prompt passes | 0.373 ± 0.025 | 85.2 % |
+| Ruby, decode | 0.334 ± 0.023 | 85.3 % |
+| Ruby, prompt passes | 0.331 ± 0.020 | 85.6 % |
 
 The usual gate (0.01) does not fit this model: on this text llama.cpp is that far from itself when only the batch size changes. Ruby stays at that
 noise.

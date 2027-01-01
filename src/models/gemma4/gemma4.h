@@ -25,7 +25,8 @@ class Gemma4 {
     void forward(const int32_t * tokens, int n, int logits, const float * rows = nullptr);
     void draft_step(int32_t token, int from);
     void reserve_wide();
-    void attention_wide(const float * q, const void * k, const void * v, float * out, int nt, int hd, int kv_heads, int ldk, int first, int keys, int window, bool whole = false);
+    uint32_t capped = 0;                  // the rows of the last pass's logits that went through the soft cap on the card
+    void cap(float * v, int rows, int n) const;
     friend struct Gemma4Fixture;
 
 public:
@@ -84,7 +85,7 @@ class Gemma4Drafts {
     int need = 10;
     float held[Gemma4::few] = {0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f};
     long cycles = 0;
-    const float worth = getenv("G9_GEMMA_DRAFT_WORTH") ? (float) atof(getenv("G9_GEMMA_DRAFT_WORTH")) : 0.6f;   // 0: always the whole depth
+    const float worth = getenv("G9_GEMMA_DRAFT_WORTH") ? (float) atof(getenv("G9_GEMMA_DRAFT_WORTH")) : 0.5f;   // 0: always the whole depth
     int far(int depth) {
         if (worth <= 0) return depth;
         float p = 1;
