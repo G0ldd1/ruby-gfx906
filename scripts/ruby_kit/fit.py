@@ -415,8 +415,39 @@ def _cascade_plan(m, c):
     return p
 
 
-def _chonk_part(m, c):
+def _chonk_cut(c, t):
+    """nemochonk_config.cpp: which dimension of a tensor G9_RSPLIT halves on two cards, or None if mirrored."""
+    if t.name == "output.weight":
+        return 1
+    il = block(t.name)
+    if il < 0:
+        return None
+    n = t.name.split(".", 2)[2]
+    if n in ("attn_q.weight", "attn_gate.weight", "ssm_alpha.weight", "ssm_beta.weight", "ssm_conv1d.weight",
+             "ffn_up.weight", "ffn_up_exps.weight", "ffn_up_shexp.weight"):
+        return 1
+    if n in ("attn_output.weight", "ffn_down.weight", "ffn_down_exps.weight", "ffn_down_shexp.weight",
+             "ssm_a.weight", "ssm_dt.bias", "ssm_norm.weight"):
+        return 0
+    if n in ("attn_k.weight", "attn_v.weight") and il < len(c.kv_heads) and not c.kv_heads[il]:
+        return 1
+    return None
+
+
+def _chonk_split_cfg(c):
+    if c.H % 2 or c.G % 2 or c.n_vocab % 2 or c.ff % 2:
+        raise Unsupported("two-card NemoChonk split requires even head counts, vocabulary and FFN widths")
+    r = copy(c)
+    r.H //= 2
+    r.G //= 2
+    r.n_vocab //= 2
+    r.ff //= 2
+    return r
+
+
+def _chonk_part(m, c, n_cards=1):
     """fit_nemochonk: (weights, state, scratch, cache a token)."""
+    cl = _chonk_split_cfg(c) if n_cards == 2 else c
     w = 0
     for t in m.tensors:
         if t.name == "token_embd.weight":
@@ -424,41 +455,48 @@ def _chonk_part(m, c):
         mat = t.name == "output.weight" or t.name.endswith(".weight") and any(s in t.name for s in (
             ".attn_q.", ".attn_k.", ".attn_v.", ".attn_gate.", ".attn_output.", ".attn_q_b.", "indexer.proj.", "eh_proj", "ssm_alpha", "ssm_beta", "ffn_up", "ffn_down",
             "ffn_gate_inp", "ffn_latent"))
-        n_mat = t.ne[2] * t.ne[3]
+        k, n, n_mat = t.ne[0], t.ne[1], t.ne[2] * t.ne[3]
+        if n_cards == 2:
+            side = _chonk_cut(c, t)
+            if side == 0:
+                k //= 2
+            elif side == 1:
+                n //= 2
         name = gguf.TYPES[t.type][0]   # Q8_0 has no row kernel here, not even for the few rows of ssm_alpha
-        b = (_v4_bytes if name == "Q8_0" else layout_bytes)(name, t.ne[0], t.ne[1], n_mat) if mat else t.ne[0] * t.ne[1] * n_mat * 4
+        b = (_v4_bytes if name == "Q8_0" else layout_bytes)(name, k, n, n_mat) if mat else k * n * n_mat * 4
         w += (b + 255) // 256 * 256
-    n_att = 1 if c.draft_only else sum(1 for x in c.kv_heads[:c.n_layer] if x == 1) + c.nextn
-    gdp = 0 if c.draft_only else c.n_layer - sum(1 for x in c.kv_heads[:c.n_layer] if x == 1)
-    conv, n, top = c.G * (4 * 128 + 3 * 64), _chonk_width(c), c.n_expert_used
-    scratch = 4 * (8 * n + 3 * c.E + c.n_vocab + top * (c.ff + c.latent + 2) + c.IT) + top * 36 * ((n + 31) // 32) + \
-        4 * c.H * ((c.IT + 31) // 32) * (c.D + 2)
-    return w, gdp * (c.G * 128 * 64 + 3 * conv) * 4, scratch, n_att * (2 * c.D + c.ID) * 2 + 4
+    n_att = 1 if cl.draft_only else sum(1 for x in cl.kv_heads[:cl.n_layer] if x == 1) + cl.nextn
+    gdp = 0 if cl.draft_only else cl.n_layer - sum(1 for x in cl.kv_heads[:cl.n_layer] if x == 1)
+    conv, n, top = cl.G * (4 * 128 + 3 * 64), _chonk_width(cl), cl.n_expert_used
+    scratch = 4 * (8 * n + 3 * cl.E + cl.n_vocab + top * (cl.ff + cl.latent + 2) + cl.IT) + top * 36 * ((n + 31) // 32) + \
+        4 * cl.H * ((cl.IT + 31) // 32) * (cl.D + 2)
+    return w, gdp * (cl.G * 128 * 64 + 3 * conv) * 4, scratch, n_att * (2 * cl.D + cl.ID) * 2 + 4
 
 
 def _chonk_width(c):
     return max(c.E, c.latent, c.n_expert, c.ff, 2 * c.D + c.ID, c.H * c.D, c.G * (4 * 128 + 3 * 64), c.IH * c.ID)
 
 
-def _chonk_plan(m, c, head):
+def _chonk_plan(m, c, head, n_cards=1):
     """NemoChonk::fit: the trunk, the batched prompt pass (Impl::batch_bytes) and, with a head, its buffers and the pair pass."""
-    p, B, S, n, top = Plan(), 64, 64, _chonk_width(c), c.n_expert_used   # Impl::small_chunk, Impl::sparse_rows
+    cl = _chonk_split_cfg(c) if n_cards == 2 else c
+    p, B, S, n, top = Plan(), 64, 64, _chonk_width(cl), cl.n_expert_used   # Impl::small_chunk, Impl::sparse_rows
     q8 = lambda v: (v + 31) // 32 * 36
-    p.weights, p.per_slot, scratch, cache = _chonk_part(m, c)
+    p.weights, p.per_slot, scratch, cache = _chonk_part(m, c, n_cards)
     p.per_token = cache + S * 4
-    rows, d = B * top + (7 * c.n_expert if B > S else 0), head is not None
-    q = c.H * c.D   # Impl::batch_widths
+    rows, d = B * top + (7 * cl.n_expert if B > S else 0), head is not None
+    q = cl.H * cl.D   # Impl::batch_widths
     work = sum((w + 63) // 64 * 64 for w in (
-        c.E, c.E, max(c.E, c.G * 128, q, c.ff), max(c.E, 3 * c.G * 128, c.D, c.n_expert), max(2 * c.E, 3 * c.G * 64, c.D, c.latent),
-        max(c.E, c.G, c.ID), max(3 * c.G, q, c.D), max(c.G * 64, c.IH, c.D), max(c.G * (4 * 128 + 3 * 64), c.IH * c.ID, c.ID), c.G * 64))
-    floats = ((B + 1) * c.E if d else 0) + B * (work + 3 * c.E + top) + S * c.H * ((c.IT + 31) // 32) * (c.D + 2) + S * top * c.latent + rows * (c.latent + c.ff)
-    ints = 3 * B * top + 3 * c.n_expert + 1 + 5 * rows + S * c.IT
-    p.fixed = scratch + (floats + ints) * 4 + rows * q8((max(c.latent, c.ff) + 31) // 32 * 32) + 2 * SPARE
+        cl.E, cl.E, max(cl.E, cl.G * 128, q, cl.ff), max(cl.E, 3 * cl.G * 128, cl.D, cl.n_expert), max(2 * cl.E, 3 * cl.G * 64, cl.D, cl.latent),
+        max(cl.E, cl.G, cl.ID), max(3 * cl.G, q, cl.D), max(cl.G * 64, cl.IH, cl.D), max(cl.G * (4 * 128 + 3 * 64), cl.IH * cl.ID, cl.ID), cl.G * 64))
+    floats = ((B + 1) * cl.E if d else 0) + B * (work + 3 * cl.E + top) + S * cl.H * ((cl.IT + 31) // 32) * (cl.D + 2) + S * top * cl.latent + rows * (cl.latent + cl.ff)
+    ints = 3 * B * top + 3 * cl.n_expert + 1 + 5 * rows + S * cl.IT
+    p.fixed = scratch + (floats + ints) * 4 + rows * q8((max(cl.latent, cl.ff) + 31) // 32 * 32) + 2 * SPARE
     if d:
-        hw, hs, hx, hc = _chonk_part(head, config(head))
+        hw, hs, hx, hc = _chonk_part(head, config(head), n_cards)
         p.weights += hw
         p.per_token += hc
-        p.fixed += hs + hx + p.per_slot + 8 * (10 * n + 3 * c.E + c.n_vocab + top * (c.ff + c.latent + 2)) + 2 * top * q8((n + 31) // 32 * 32)
+        p.fixed += hs + hx + p.per_slot + 8 * (10 * n + 3 * cl.E + cl.n_vocab + top * (cl.ff + cl.latent + 2)) + 2 * top * q8((n + 31) // 32 * 32)
     return p
 
 
@@ -590,7 +628,9 @@ def split_plan(m, c, free_far, free_home, kv="f16", slots=1, mtp=True, head=None
 
 
 def row_plan(m, c, kv, slots, mtp, head):
-    """Qwen4's conservative per-rank allocation from fit_qwen_ctx."""
+    """Per-rank allocation for G9_RSPLIT (Qwen4 or NemoChonk)."""
+    if c.family == "chonk":
+        return _chonk_plan(m, c, head if mtp else None, n_cards=2)
     rank = copy(c)
     for key in ("H", "HK", "kh", "vh", "inner"):
         count = getattr(c, key)
