@@ -1422,41 +1422,42 @@ __global__ void __launch_bounds__(256) k_q4s(const uint8_t * __restrict__ mat, i
         ((uint32_t *) (o + 4096))[ol] = h == 3 ? l << 16 | rb >> 16 : h == 2 ? l | rb << 16 : l;
     }
 }
-// q4s activations: k_qx with a scale per 64 k (the two threads of a 64-block share their maxima); xs [T][K/32 + X]: xd * sum32 q,
-// then the X outlier columns as they are, which are 0 in the int8 rows. xq, xd: in tiles of 32 tokens, a tile's [K/64][32][64]
-// and [K/64][32], as k_mmq_sg<true> reads them; a last tile that is not full has room for all 32 (qx_for)
-__global__ void __launch_bounds__(256) k_qx64(const float * __restrict__ x, int64_t ldx, int64_t K, int64_t n, int8_t * __restrict__ xq,
+// q4s activations: k_qx with a scale per 64 k; xs [T][K/32 + X]: xd * sum32 q, then the X outlier columns as they are, which are
+// 0 in the int8 rows. xq, xd: in tiles of 32 tokens, a tile's [K/64][32][64] and [K/64][32], as k_mmq_sg<true> reads them; a last
+// tile that is not full has room for all 32 (qx_for). Four floats a lane and 64 k every 16 lanes, so a wave reads 1 KB in one
+// piece: with 32 floats a thread every lane read a line of its own, and the kernel took 3 to 4 times as long (the same bits).
+__global__ void __launch_bounds__(256) k_qx64(const float * __restrict__ x, int64_t ldx, int K, int nt, int8_t * __restrict__ xq,
                                               float * __restrict__ xd, float * __restrict__ xs, int X, const int * __restrict__ idx, const uint32_t * __restrict__ mask) {
-    __shared__ float am[256];
-    const int tid = threadIdx.x;
-    const int64_t i = (int64_t) blockIdx.x * 256 + tid;   // (t, 32-block)
-    const int64_t ns = K / 32, t = i / ns, b = i % ns;
-    float v[32], amax = 0.0f;
-    if (i < n) {
-        const float * xr = x + t * ldx + b * 32;
-        const uint32_t out = X ? mask[b] : 0;
+    const int e = threadIdx.x % 16, i = (int) blockIdx.x * 16 + threadIdx.x / 16, S = K / 64, t = i / S, b = i % S;   // token t, 64-k block b
+    if (t >= nt) return;
+    const float4 f = *(const float4 *) (x + (int64_t) t * ldx + b * 64 + 4 * e);
+    float v[4] = {f.x, f.y, f.z, f.w};
+    if (X) {
+        const uint32_t out = mask[2 * b + e / 8] >> 4 * (e % 8);
 #pragma unroll
-        for (int j = 0; j < 32; ++j) { v[j] = out >> j & 1 ? 0.0f : xr[j]; amax = fmaxf(amax, fabsf(v[j])); }
+        for (int j = 0; j < 4; ++j) if (out >> j & 1) v[j] = 0.0f;
     }
-    am[tid] = amax;
-    __syncthreads();
-    if (i >= n) return;
-    amax = fmaxf(amax, am[tid ^ 1]);
+    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 64));
     const float d = amax / 127.0f;
-    int s = 0, pk[8];
+    int s = 0, pk = 0;
 #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        int q[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) { q[j] = amax == 0.0f ? 0 : (int) roundf(v[4 * k + j] / d); s += q[j]; }
-        pk[k] = (q[0] & 0xFF) | (q[1] & 0xFF) << 8 | (q[2] & 0xFF) << 16 | (q[3] & 0xFF) << 24;
+    for (int j = 0; j < 4; ++j) {
+        const int q = amax == 0.0f ? 0 : (int) roundf(v[j] / d);
+        s += q; pk |= (q & 0xFF) << 8 * j;
     }
-    const int64_t line = t / 32 * 32 * (K / 64) + b / 2 * 32 + t % 32;   // the 64 k's place
-    int4 * o = (int4 *) (xq + line * 64 + (b & 1) * 32);
-    o[0] = make_int4(pk[0], pk[1], pk[2], pk[3]); o[1] = make_int4(pk[4], pk[5], pk[6], pk[7]);
-    if (!(tid & 1)) xd[line] = d;
-    xs[t * (ns + X) + b] = d * (float) s;
-    if (b < X) xs[t * (ns + X) + ns + b] = x[t * ldx + idx[b]];   // X <= K / 32
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);   // over the 32 k
+    const int64_t line = (int64_t) (t / 32 * 32) * S + b * 32 + t % 32;   // the 64 k's place
+    ((int *) (xq + line * 64))[e] = pk;
+    if (e == 0) xd[line] = d;
+    if (e % 8 == 0) {
+        const int c = 2 * b + e / 8;
+        float * xr = xs + (int64_t) t * (2 * S + X);
+        xr[c] = d * (float) s;
+        if (c < X) xr[2 * S + c] = x[(int64_t) t * ldx + idx[c]];   // X <= K / 32
+    }
 }
 // columns idx[0 .. X) of a Q4_K / Q5_K v4 matrix in fp32: w[c + n][X] (k_q4s's layout of the source)
 template <ggml_type T>
@@ -1976,7 +1977,7 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         xjoin(hd, xd, xj_kd / 32, nr);
         if (g.mn) xjoin(hs, xs, xj_kd / 16, nr);
     } else if (g.q4s)
-    k_qx64<<<(unsigned) ((nb + 255) / 256), 256, 0, st_>>>(x, ldx, K, nb, xq, xd, xs, g.xc ? XC : 0, g.xc ? g.xc->idx.as<int>() : nullptr,
+    k_qx64<<<(unsigned) ((nb / 2 + 15) / 16), 256, 0, st_>>>(x, ldx, (int) K, nt, xq, xd, xs, g.xc ? XC : 0, g.xc ? g.xc->idx.as<int>() : nullptr,
                                                              g.xc ? g.xc->mask.as<uint32_t>() : nullptr);
     else if (!pre)
     (even_ ? launch_qx<true> : launch_qx<false>)(x, ldx, K, nb, xq, xd, g.mn ? xs : nullptr, st_);
