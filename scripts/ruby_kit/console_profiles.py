@@ -76,7 +76,7 @@ def prepare(router, original, plan):
         env["G9_SPLIT"] = fit.split
     env.update(G9_KV=s["kv"], G9_KV_HOST="0")
     if mm:
-        env["G9_VISION_GPU"] = "0"
+        env["G9_VISION_GPU"] = "auto"
     updated["env"] = env
     updated = configure.saved_launch(updated, model, auto_head)
     paths = [f.path for f in model.m.files]

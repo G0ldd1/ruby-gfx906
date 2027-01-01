@@ -90,7 +90,7 @@ def run(a, rb):
             i, p.need(ctx, f.slots) / GB, f.free[i] / GB, p.weights / GB, p.buffers(f.slots) / GB,
             (p.need(ctx, f.slots) - p.weights - p.buffers(f.slots)) / GB))
     if mm:
-        print("  vision: %s (runs on the CPU; no VRAM)" % os.path.basename(mm))
+        print("  vision: %s (on the card when it has room left, else on the CPU)" % os.path.basename(mm))
     if L.head_note:
         notes.append(clean(L.head_note))
     ram = rb.mem_total_gb()
@@ -153,8 +153,8 @@ def saved_environment(entry, loaded):
         env.pop("G9_KV", None)  # the non-default KV types are already explicit server arguments
     if env.get("G9_KV_HOST") == "0" and os.environ.get("G9_KV_HOST", "") in ("", "0"):
         del env["G9_KV_HOST"]
-    if (env.get("G9_VISION_GPU") == "0" and loaded.c.family == "qwen"
-            and os.environ.get("G9_VISION_GPU", "") in ("", "0")):
+    if (env.get("G9_VISION_GPU") == "auto"
+            and os.environ.get("G9_VISION_GPU", "") in ("", "auto")):
         del env["G9_VISION_GPU"]
     if entry.get("split") and env.get("G9_SPLIT") == "1,0":
         del env["G9_SPLIT"]  # ruby serve supplies this order for layer splits
@@ -566,7 +566,7 @@ def run_settings(a, rb):
     if a.adapter:
         cli_env["G9_ADAPTER"] = os.path.abspath(a.adapter)
     if mm:
-        cli_env["G9_VISION_GPU"] = "0"  # the explicit plan budgets CPU vision
+        cli_env["G9_VISION_GPU"] = "auto"  # the plan budgets no VRAM for it: the card only when some is left
     name = a.save or a.name or known(path, rb)[0] or "ruby"
 
     def entry_in(directory, docker=False):

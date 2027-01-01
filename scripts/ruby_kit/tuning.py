@@ -103,7 +103,7 @@ def validate_tq4(loaded):
 
 def tq4_overrides(env):
     paths_and_layout = [key for key in TQ4_LAYOUT_OVERRIDES if env.get(key)]
-    memory_modes = [key for key in ("G9_KV_HOST", "G9_VISION_GPU") if env.get(key) not in (None, "", "0")]
+    memory_modes = [key for key in ("G9_KV_HOST", "G9_VISION_GPU") if env.get(key) not in (None, "", "0", "auto")]
     return paths_and_layout + memory_modes
 
 
