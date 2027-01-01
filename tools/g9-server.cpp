@@ -3708,6 +3708,7 @@ static int ink_card(const std::string & cards_arg) {
     return c[0];
 }
 
+namespace g9 { void launch_vram_default(); }   // launch_vram.cpp
 int clef_main(int argc, char ** argv);
 // What a kept base prompt depends on besides its tokens: the model files, this program, the KV type and every G9_ setting (those
 // of the base prompts themselves aside). Anything else: its files are not used.
@@ -3882,6 +3883,11 @@ static int run(int argc, char ** argv) {
     } catch (const std::exception & e) { fprintf(stderr, "%s\n", e.what()); return 1; }
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
     // embedding / reranker models first: the chat model's fit check then sees the VRAM they hold
+    try {   // Qwen4 writes about 6 % faster with its launch arguments in VRAM and kernel code fetched ahead; Cascade-3 slows down. Before the first HIP call
+        GGUFFile ff;
+        ff.open(argv[1]);
+        if (ff.arch() == "qwen4exp") g9::launch_vram_default();
+    } catch (const std::exception &) {}   // said below, with the rest of the checks
     try { rag.load(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     bool cascade = false;
     bool small_schema_room = false, tool_checkpoint = false, tool_grid = false;
@@ -4105,8 +4111,8 @@ static int run(int argc, char ** argv) {
         }
         try { gvis = std::make_unique<GlimmerImages>(mmproj); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     } else if (!mmproj.empty()) {
-        // Gemma 4: the encoder on the card when there is room (an image takes 0.3 s there, about a minute on the CPU); G9_VISION_GPU says otherwise
-        if (arch == Arch::GEMMA4) setenv("G9_VISION_GPU", "auto", 0);
+        // The encoder on the card when there is room (an image takes 0.3 to 4 s there, up to a minute on the CPU); G9_VISION_GPU says otherwise
+        setenv("G9_VISION_GPU", "auto", 0);
         vis = std::make_unique<Vision>(mmproj, tx);
     }
     // Muse Glimmer's system prompt has "Current date: D.": fixed at start (G9_GL_DATE: another date, "" none), so a cached
