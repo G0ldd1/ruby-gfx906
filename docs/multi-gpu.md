@@ -4,7 +4,7 @@ Ruby can split one model across two cards in three ways, or put a whole copy on 
 [Muse Glimmer](muse-glimmer.md) supports `G9_TSPLIT=0,1`. Its optional drafter stays on the first card unless you set `G9_GL_TS_LM=1` and `G9_DFL_TS=1`. A long prompt can be read as a pipeline of the two cards with
 [`G9_GL_PF_PIPE`](muse-glimmer.md#optional-settings), off by default.
 
-The table compares two Qwen splits. The third, the [row split](#row-split-g9_rsplit-opt-in-qwen4), makes a single Qwen4 chat faster.
+The table compares two Qwen splits. The third, the [row split](#row-split-g9_rsplit-opt-in-qwen4-and-nemochonk), makes a single Qwen4 chat faster.
 All are switched on with an environment variable; with Docker, pass it with `-e` (the container sees every card by default).
 
 | | Layer split (`G9_SPLIT`) | Tensor split (`G9_TSPLIT`), opt-in |
