@@ -29,7 +29,11 @@ const TensorInfo *GGUFFile::find(const std::string &s) const {
     for (auto &t : tensors()) if (t.name==s) return &t;
     return nullptr;
 }
-static size_t mat_bytes(const TensorInfo &t) { return t.nbytes; }
+// nbytes is the whole matrix; a cut one has fewer elements in ne
+static size_t mat_bytes(const TensorInfo &t) {
+    const int64_t whole = 512 * 2048 * (t.n_dims == 3 ? 256 : 1), n = t.ne[0] * t.ne[1] * (t.n_dims == 3 ? t.ne[2] : 1);
+    return t.n_dims ? (size_t) ((double) t.nbytes * n / whole) : t.nbytes;
+}
 static bool kernels_match_device(int, std::string &) { return true; }
 static size_t q8_bytes(int64_t k) { return k/32*36; }
 static int dev=0;
@@ -56,8 +60,8 @@ int main() {
     for(int i=0;i<41;++i) c.role.push_back(i<40 && i%4!=3 ? LayerRole::Recurrent : LayerRole::Attention);
     GGUFFile f;
     auto &ts=const_cast<std::vector<TensorInfo>&>(f.tensors());
-    TensorInfo t{}; t.name="blk.0.ffn_down_exps.weight"; t.nbytes=24000000000ULL; ts.push_back(t);
-    t.name="blk.0.ffn_down_shexp.weight"; t.nbytes=1600000000; ts.push_back(t);
+    TensorInfo t{}; t.name="blk.0.ffn_down_exps.weight"; t.nbytes=24000000000ULL; t.n_dims=3; t.ne[0]=512; t.ne[1]=2048; t.ne[2]=256; ts.push_back(t);
+    t.name="blk.0.ffn_down_shexp.weight"; t.nbytes=1600000000; t.n_dims=2; t.ne[2]=1; ts.push_back(t);
     int fail=0;
     auto check=[&](const char *name,bool ok){ printf("%s %s\n",ok?"PASS":"FAIL",name); fail+=!ok; };
     auto run=[&](int slots,int ctx,bool explicit_ctx=true,bool mtp=true,bool q8=true){
@@ -131,13 +135,13 @@ int main() {
     check("16 GiB excessive context",run(4,65536)==-1);
     avail[0]=big;
     check("peer OOM",run(4,65536)==-1);
-    check("implicit clamp",run(4,65536,false)==35840);
+    check("implicit clamp",run(4,65536,false)==39936);
     setenv("G9_RSPLIT","1,0",1);
     check("reversed peer OOM",run(4,65536)==-1 && dev==0);
     avail[1]=30000000000ULL;
     check("replicated QSA protects 30 GB",run(6,262144)==-1);
     avail[1]=big;
-    check("rank state and QSA slope",run(6,524288,false)==316416);
+    check("rank state and QSA slope",run(6,524288,false)==319488);
     c.n_head_kv=1;
     check("odd KV refused",run(1,4096)==-1);
     c.n_head_kv=2;
