@@ -60,7 +60,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | Unset or `1` | On when the file and the setup below match |
 | `0` or anything else | Off: the kernels 2.2.1 uses by default |
 
-Agnes 3.1 Flash has the same layers, 48 of them, and can use the same kernels for IQ4_XS and for files with the Q4_K_XL or Q5_K_XL types. They have not been tested on it yet, so there only `G9_FAST=1` turns them on.
+Agnes 3.1 Flash has the same layers, 48 of them, and can use the same kernels for Preyazz's IQ4_XS and Q4_K_M and for files with the Q4_K_XL or Q5_K_XL types. They have not been tested on it yet, so there only `G9_FAST=1` turns them on.
 
 It stays off:
 

@@ -120,6 +120,7 @@ const FastFile * fast_file(const Table & f, int file_type) {
 
 // Agnes 3.1 Flash files, the same way: a digest of the types over its 48 layers and the draft block.
 inline constexpr FastFile AGNES_FILES[] = {
+    {"Q4_K_M (Preyazz)", 15, "f8ec8a00fc1dd432ff8517f912c390c5da09344bc57ae92d9fd5d994baf364a0"},
     {"IQ4_XS (Preyazz)", 30, "2c7a5cd98e9534787f7627004e394d66fac3926e1802e16041459dc9e3779471"},
 };
 template<class Table>
