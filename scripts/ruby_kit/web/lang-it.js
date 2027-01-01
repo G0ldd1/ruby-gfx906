@@ -47,7 +47,7 @@ words:{
 "ok":"ok",
 "warning":"avviso",
 "error":"errore",
-"Speed now":"Velocità attuale",
+"Speed of finished requests":"Velocità delle richieste completate",
 "Generation":"Generazione",
 "Prompt reading":"Lettura prompt",
 "tok/s":"token/s",

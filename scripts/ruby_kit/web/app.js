@@ -155,8 +155,8 @@ function hardware(){
  }).join('')||empty('No hardware data.'))+'</div>';
 }
 function speed(m){
- return panel('Completed requests · execution rate','<div class="speeds"><div class="main">'+metric('Generation',fmt(m.decode_tps,1),'tok/s')+graph(m.history,1,'decode')+'</div>'+
-  '<div>'+metric('Prompt processing',fmt(m.prefill_tps,1),'tok/s')+graph(m.history,2,'prefill')+'</div></div>',
+ return panel('Speed of finished requests','<div class="speeds"><div class="main">'+metric('Generation',fmt(m.decode_tps,1),'tok/s')+graph(m.history,1,'decode')+'</div>'+
+  '<div>'+metric('Prompt reading',fmt(m.prefill_tps,1),'tok/s')+graph(m.history,2,'prefill')+'</div></div>',
   '<div class="actions"><small>'+fmt(m.inflight)+' in progress</small><select id="model" aria-label="Model shown">'+modelOpts(m.id)+'</select></div>');
 }
 function modelTable(full){

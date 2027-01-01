@@ -47,7 +47,7 @@ words:{
 "ok":"ΟΚ",
 "warning":"προσοχή",
 "error":"σφάλμα",
-"Speed now":"Τρέχουσα ταχύτητα",
+"Speed of finished requests":"Ταχύτητα ολοκληρωμένων αιτημάτων",
 "Generation":"Παραγωγή",
 "Prompt reading":"Ανάγνωση prompt",
 "tok/s":"tok/s",
