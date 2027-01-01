@@ -681,7 +681,7 @@ Flint::Flint(const GGUFFile & f, const FlintConfig & c, const FlintOptions & o) 
     G9_CK(hipHostGetDevicePointer((void **) &pind_, pin_, 0));
     stg_.alloc((size_t) (E + 16) * 4);
     fprintf(stderr, "flint: weights %.2f GB, KV cache %.2f GB (%s, %d tokens, %d full + %d window layers)\n", w_.bytes() / 1e9, kvb / 1e9,
-            kv_fold_ ? "fold-kv v5" : "f16", o.n_ctx, c.n_full(), c.n_layer - c.n_full());
+            kv_fold_ ? "fold-kv" : "f16", o.n_ctx, c.n_full(), c.n_layer - c.n_full());
 }
 
 void Flint::reset() {
@@ -935,7 +935,7 @@ void Flint::layer(int il) {
         k_qkv<<<dim3(H+2*HK,T),128,0,st_>>>(q_.as<float>(),k_.as<float>(),v_.as<float>(),
             V(p+"attn_q_norm.weight"),V(p+"attn_k_norm.weight"),H,HK,c.eps,0,ts,k,v,tile.prefix,0,rows,nullptr);
         tile.attend(q_.p,at_.p,T,H,HK,D,scale,st_,nullptr,sink);
-        fold_kv_[il]->ingest_prefill(k,v,ly.k.as<__half>(),ly.v.as<__half>(),n_past_,T,st_,pf_lay,hot_lay,tile.prefix);
+        fold_kv_[il]->ingest_prefill(k,v,ly.k.as<__half>(),ly.v.as<__half>(),n_past_,T,st_,pf_lay,hot_lay);
         quantize_q8_1(at_.as<float>(),oq_.p,(int64_t)H*D,T,st_);
     } else {
         __half *k_dst=ly.k.as<__half>(), *v_dst=ly.v.as<__half>();

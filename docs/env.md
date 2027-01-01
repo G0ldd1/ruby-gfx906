@@ -221,7 +221,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 |---|---|---|---|---|
 | `G9_CASCADE_GEMM` | 1 | Cascade-3: prompt passes of 16 tokens or more through the GEMMs. `0`: the decode kernels for every pass, which replay byte for byte and read about half as fast. | Checks. | default |
 | `G9_CASCADE_KEYS` | 1 | Cascade-3: the attention that takes a lane a key. `0`: the attention of 2.2.4, a lane a value, which slows down as the context grows. | A/B. | default |
-| `G9_CASCADE_PF2` | 1 | Cascade-3: query-tiled GQA `fdot2` FlashPrefill for passes of 16 tokens or more (both FP16 and Fold-KV). `0`: falls back to `attention_keys` / `attention`. | A/B. | default |
+| `G9_CASCADE_PF2` | 1 | Cascade-3 uses query-tiled PF2 for Fold batches and wide FP16 batches. With 0, Fold uses the general tiled prefill kernel and FP16 uses the standard attention kernels. | A/B. | default |
 | `G9_CASCADE_SSM_OUT_F32` | 1 | Cascade-3: full FP32 `rocblas_sgemm` for non-quantized (BF16/F16) dense projections like `ssm_out` during prefill, avoiding triple-FP16 truncation. `0`: FP16 `rocblas_gemm_ex`. | A/B, KLD. | default |
 | `G9_CASCADE_PROF` | 0 | Cascade-3: `1` times each section of the prompt passes and prints the totals after every pass. Syncs after every section, so the whole is slower. | Profiling. | debug |
 | `G9_NEMO_KEYS` | 1 | NemoChonk: lane-per-key, Q-head-shared MQA attention (`attention_keys`/`attention_sum`) for sparse prefill and decode. `0`: falls back to `attention_tiles`/`merge_attention`. | A/B. | default |

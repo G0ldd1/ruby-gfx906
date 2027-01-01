@@ -3439,7 +3439,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         }
     }
     const int hd = c.head_dim;
-    const bool fold_req = (o.kv_fold || fold_kv_enabled(o.kv_type)) && !o.reader && (!c.qwen4 || qsa_active(c, o.n_ctx));
+    const bool fold_req = fold_kv_enabled(o.kv_type) && !o.reader && (!c.qwen4 || qsa_active(c, o.n_ctx));
     if (fold_req) {
         int n_folded = 0;
         for (int il = 0; il < c.n_layer; ++il) if (!c.is_recr(il)) ++n_folded;
@@ -3482,7 +3482,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     kv_k_.resize(nl); kv_v_.resize(nl); ssm_.resize(nl); conv_.resize(nl);
     if (kv_fold_ && !c.qwen4) {
         fold_kv_.resize(nl);
-        fprintf(stderr, "qwen35: Fold-KV v5 ring-hot enabled (opt-in, max_ctx=%d, hot_ring=%d, hd=%d, gqa=%d, rope_dims=%d)\n",
+        fprintf(stderr, "qwen35: Fold-KV ring-hot enabled (opt-in, max_ctx=%d, hot_ring=%d, hd=%d, gqa=%d, rope_dims=%d)\n",
                 o.n_ctx, FOLD_HOT_RING_CAP, hd, c.n_head / c.n_head_kv, c.rope_dims);
     }
     if (drafter) {   // only blk.<n_layer> (the nextn block); embedding and LM head come from the trunk
@@ -4171,7 +4171,7 @@ static bool attn2_on() {
     return on;
 }
 
-void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase, bool strict_causal) {
+void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, hd = c.head_dim;
     const bool r8 = c.qwen4 && q4_r8_on() && nt >= 1 && nt <= 5 && nt <= mv_cols_ && !attn_old_ &&
@@ -4243,18 +4243,17 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase, bool stric
             c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kv_type_, img_pos_);
     }
     if (mtp_fill_) return;
-    int pf_base = pbase;
     if (fold_prefill) {
         tile.attend(q_.p,ao_.p,nt,c.n_head,c.n_head_kv,hd,c.attn_scale,st_,gate_.p);
         fold_kv_[il]->ingest_prefill(tile.k,tile.v,kv_k_[il].as<__half>(),kv_v_[il].as<__half>(),
-                                     pbase,nt,st_,{},{},tile.prefix);
+                                     pbase,nt,st_,{},{});
         out_attn(il,nt);
         return;
     }
     auto chf = [](int n) { return 32 * (((n + 31) / 32 + attn_nch() - 1) / attn_nch()); };   // decode()'s chunk size for n keys
     const bool a2 = attn2_on() && c.n_head / c.n_head_kv == 6;   // k_attn_split2 (decode, multi-query, prefill groups)
-    void * Kp_raw = fold_prefill ? fold_pf_k_[fold_dev].p : kv_k_[il].p;
-    void * Vp_raw = fold_prefill ? fold_pf_v_[fold_dev].p : kv_v_[il].p;
+    void * Kp_raw = kv_k_[il].p;
+    void * Vp_raw = kv_v_[il].p;
     const uint8_t * Kp = (const uint8_t *) Kp_raw, * Vp = (const uint8_t *) Vp_raw;
     const __half * Khp = (const __half *) Kp_raw, * Vhp = (const __half *) Vp_raw;
     static const bool pertok = getenv("G9_ATTN_PERTOK") != nullptr;
@@ -4276,7 +4275,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase, bool stric
     static const bool apf_old = getenv("G9_ATTN_PF_OLD") != nullptr;
     static const bool apf_q8 = getenv("G9_ATTN_PF_Q8") && !strcmp(getenv("G9_ATTN_PF_Q8"), "1");
     if (nt > NMAX && gemm_ && (kv_type_ == KV_F16 || (apf_q8 && pbase + nt <= 4096)) && !attn_old_ && !apf_old) {   // prefill chunk: attention as GEMMs
-        gemm_->attn(q_.as<float>(), Kp_raw, Vp_raw, kv_type_ == KV_TQ4 ? nullptr : gate_.as<float>(), ao_.as<float>(), nt, pf_base, c.n_head, c.n_head_kv, hd,
+        gemm_->attn(q_.as<float>(), Kp_raw, Vp_raw, kv_type_ == KV_TQ4 ? nullptr : gate_.as<float>(), ao_.as<float>(), nt, pbase, c.n_head, c.n_head_kv, hd,
                     c.attn_scale, kv_type_);
         if (kv_type_ == KV_TQ4) k_tq4_inv_gate<<<nt * c.n_head, 256, 0, st_>>>(ao_.as<float>(), gate_.as<float>(), nt * c.n_head);
         out_attn(il, nt);
@@ -4969,7 +4968,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
             const int p_il = slim_on ? slim_past_[il] : n_past_;
             int pos4[4] = {p_il + pos_off_, p_il + pos_off_, p_il + pos_off_, p_il + pos_off_};
             norm_q8(pend, Vv(L(il, "attn_norm.weight")), P_cur);
-            if (c.is_recr(il)) layer_gdn_pf(il, P_cur); else layer_attn(il, pos4, P_cur, p_il, all_logits != nullptr);
+            if (c.is_recr(il)) layer_gdn_pf(il, P_cur); else layer_attn(il, pos4, P_cur, p_il);
             ts_sum(t_.as<float>(), (size_t) P_cur * E);
             norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), P_cur);
             layer_ffn(il, P_cur);

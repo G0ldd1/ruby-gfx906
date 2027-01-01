@@ -37,7 +37,7 @@ __device__ inline FoldRank fold_rank(float v, unsigned page) {
 __global__ void fold_rank_heads(const float *scores, size_t stride, int count, int k,
                                 const int *map, int *ranks) {
     if (k<=0) return;
-    constexpr int N = FOLD_MAX_PF_K;
+    constexpr int N = FOLD_MAX_CANDIDATES;
     static_assert(N == 256 && FOLD_MAX_K <= N);
     const int t = threadIdx.x, row = blockIdx.y*gridDim.x+blockIdx.x;
     scores += row*stride;
@@ -91,7 +91,7 @@ __global__ void fold_rank_heads(const float *scores, size_t stride, int count, i
 // therefore has an unused candidate until the last slot is filled.
 __global__ void fold_quota(const int *ranks, int G, int k, int *out, int pitch,
                            int *effective) {
-    constexpr int N = FOLD_MAX_PF_K;
+    constexpr int N = FOLD_MAX_CANDIDATES;
     const int h=blockIdx.x, t=threadIdx.x;
     ranks += h*(G+1)*N;
     __shared__ int chosen[N];

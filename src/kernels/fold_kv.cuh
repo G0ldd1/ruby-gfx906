@@ -1,4 +1,4 @@
-// Fold-KV v5 device primitives for AMD Instinct MI50 (gfx906 / Wave64).
+// Fold-KV device primitives for AMD Instinct MI50 (gfx906 / Wave64).
 //
 // Paradigm (llama.cpp-fold adapted to gfx906):
 //   - Pre-RoPE KIVI-3 cold archive (10 x 3-bit codes per uint32_t word for single-cycle v_bfe_u32).
@@ -21,7 +21,7 @@ static constexpr int FOLD_V_GROUP_SIZE = 32;   // KIVI per-token V quantization 
 static constexpr int FOLD_MAX_D        = 256;  // max supported head_dim
 static constexpr int FOLD_MAX_G        = 16;   // max GQA query heads per KV head in split-K decode
 static constexpr int FOLD_MAX_K        = 192;   // max adaptive unfolded cold pages per KV head (decode)
-static constexpr int FOLD_MAX_PF_K     = 256;  // max radar candidates for refinement
+static constexpr int FOLD_MAX_CANDIDATES     = 256;  // max radar candidates for refinement
 static constexpr int FOLD_RES_SPLITS   = 4;    // parallel zero-drop residual splits per KV head
 static constexpr int FOLD_HOT_SINK_CAP = 4;    // sink tokens [0..S-1]
 static constexpr int FOLD_HOT_RING_LEN = 1024; // power-of-2 hot ring length (>> W*64 + 64)
@@ -36,8 +36,8 @@ static __host__ __device__ __forceinline__ int fold_kivi3_words(int d) {
     return (d + 9) / 10;
 }
 
-// 16 x 2-bit codes per uint32_t word (bits [2*k .. 2*k+1], k=0..15) for asymmetric K3/V2 mode.
-static __host__ __device__ __forceinline__ int fold_v2_words(int d) {
+// 16 x 2-bit codes per uint32_t word (bits [2*k .. 2*k+1], k=0..15) for asymmetric 3-bit K / 2-bit V mode.
+static __host__ __device__ __forceinline__ int fold_two_bit_words(int d) {
     return (d + 15) >> 4;
 }
 
@@ -233,28 +233,6 @@ static __device__ __forceinline__ float fold_h32(float v, int lane32) {
         v = ((lane32 & step) == 0) ? (v + o) : (o - v);
     }
     return v * 0.17677669529663688f; // 1 / sqrt(32)
-}
-
-// Deterministic Philox4x32-10 single-word uniform float in [0, 1) for systematic PPS tail sampling.
-static __device__ __forceinline__ float fold_philox_u01(uint32_t c0, uint32_t c1, uint32_t k0, uint32_t k1) {
-    uint32_t x0 = c0, x1 = c1, x2 = 0u, x3 = 0u;
-    uint32_t rk0 = k0, rk1 = k1;
-#pragma unroll
-    for (int r = 0; r < 10; ++r) {
-        const uint64_t p0 = (uint64_t) 0xD2511F53u * (uint64_t) x0;
-        const uint64_t p1 = (uint64_t) 0xCD9E8D57u * (uint64_t) x2;
-        const uint32_t hi0 = (uint32_t) (p0 >> 32);
-        const uint32_t lo0 = (uint32_t) p0;
-        const uint32_t hi1 = (uint32_t) (p1 >> 32);
-        const uint32_t lo1 = (uint32_t) p1;
-        x0 = hi1 ^ x1 ^ rk0;
-        x1 = lo1;
-        x2 = hi0 ^ x3 ^ rk1;
-        x3 = lo0;
-        rk0 += 0x9E3779B9u;
-        rk1 += 0xBB67AE85u;
-    }
-    return (float) (x0 >> 8) * (1.0f / 16777216.0f);
 }
 
 #endif // defined(__HIPCC__)

@@ -1690,7 +1690,7 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
         if (fold_kv_should_enable("inkling", n_full, c.n_head[0], HK, D, o.n_ctx, false, fb, true)) {
             kv_fold_ = true;
             kvq_ = 0;
-            fprintf(stderr, "inkling: KV cache fold (Fold-KV v5, %d full visits, hot_ring=%d, ctx=%d)\n",
+            fprintf(stderr, "inkling: KV cache fold (Fold-KV, %d full visits, hot_ring=%d, ctx=%d)\n",
                     n_full, FOLD_HOT_RING_CAP, o.n_ctx);
         } else if (fb == FOLD_FALLBACK_Q8_0) {
             const char * kd = getenv("G9_INK_KV_DOT");
@@ -2363,9 +2363,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
     // full ones at 6K. Changes the sums (q rounded to f16): KLD-gated. G9_INK_PFA=0: k_attn.
     static const bool pfa = !getenv("G9_INK_PFA") || atoi(getenv("G9_INK_PFA")) != 0;
     bool fold_dec_done = false;
-    int pf_pos0 = pos0;
     if (use_fold && T > 1) {
-        pf_pos0=tile.prefix;
         tile.attend(q,att_.p,T,H,HK,D,1.f/sqrtf(float(D)),st_,gate_.p,sink_.as<float>(),tbl_.as<float>(),ext);
         fold_dec_done=true;
         aq=false;
@@ -2375,12 +2373,12 @@ void Inkling::layer(int vi, const float * const * msgs) {
             1.0f / sqrtf((float) D), st_, true, hot_lay, sink_.as<float>(), tbl_.as<float>(), ext);
         if (fold_dec_done) aq = false;
     }
-    __half * akc = (use_fold && T > 1) ? pf_k_.as<__half>() : kcache;
-    __half * avc = (use_fold && T > 1) ? pf_v_.as<__half>() : vcache;
-    const int ak_rows = (use_fold && T > 1) ? o_.n_ctx : vs.kv_rows;
-    const int ak_pos0 = (use_fold && T > 1) ? pf_pos0 : pos0;
+    __half * akc = kcache;
+    __half * avc = vcache;
+    const int ak_rows = vs.kv_rows;
+    const int ak_pos0 = pos0;
     if (fold_dec_done) {
-        // Fold-KV v5 decode wrote att_ directly with gate, sink, and relative bias applied
+        // Fold-KV decode wrote att_ directly with gate, sink, and relative bias applied
     } else if (T > 1 && !bat_ && pfa && kvq_ == 0 && !aq && H == 3 * HK) {
         k_attn_pf<8, 32><<<dim3(HK, (T + 7) / 8), 256, 0, st_>>>(q, akc, avc, H, T, ak_pos0, vs.swa ? c.n_swa : 0, ring,
                                                          ak_rows, tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D),
@@ -2420,7 +2418,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
     }
     if (use_fold && T > 1) {
         vs.fold_kv->ingest_prefill(pf_k_.as<__half>(), pf_v_.as<__half>(), kcache, vcache,
-                                   pos0, T, st_, lin_lay, hot_lay, pf_pos0);
+                                   pos0, T, st_, lin_lay, hot_lay);
     }
     if (aq) mv_q8(Wo, 0, q8_.p, Wo.L.K / QK8, ao_.as<float>(), Wo.L.N, 1, st_);
     else mvx(Wo, att_.as<float>(), ao_.as<float>());

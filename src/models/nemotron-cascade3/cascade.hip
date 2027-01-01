@@ -962,7 +962,7 @@ Cascade::Cascade(const GGUFFile &f, int ctx, bool kv_fold) : capacity(ctx), kv_f
                 throw std::runtime_error("cascade: Fold-KV allocation or configuration failed");
             fold_bytes += fold_kv[ai]->bytes();
         }
-        fprintf(stderr, "cascade: Fold-KV v5 active on 6 NoPE attention layers (Hkv=2, G=16, ctx=%d, ring_hot=%d, archive=%.1f MB + pf_scratch=%.1f MB)\n",
+        fprintf(stderr, "cascade: Fold-KV active on 6 NoPE attention layers (Hkv=2, G=16, ctx=%d, ring_hot=%d, archive=%.1f MB + pf_scratch=%.1f MB)\n",
                 ctx, kv_rows_per_layer, fold_bytes / 1048576.0, fold_pf.n / 1048576.0);
     } else {
         kv_rows_per_layer = ctx;
@@ -1208,7 +1208,7 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                         else
                             tile.attend(a,c,nt_cur,32,2,128,0.08838834765f,stream);
                         fold_kv[ai]->ingest_prefill(pf,pf+256,cache,cache+256,pos_l,nt_cur,stream,
-                                                    cascade_lay,cascade_lay,tile.prefix);
+                                                    cascade_lay,cascade_lay);
                     }
                     lap("A attention");
                     dense(l.out, z, c, nt_cur);

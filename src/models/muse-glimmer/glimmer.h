@@ -79,7 +79,7 @@ enum class GlimmerKvMode { F16 = 0, F16_Q8 = 1, Q8_0 = 2, FOLD = 3 };
 GlimmerKvMode parse_glimmer_kv(const std::string & s);
 const char * glimmer_kv_name(GlimmerKvMode m);
 GlimmerKvMode glimmer_kv_of(int kv_type);    // the programs' --kv number: 0 f16, 1 q8_0, 3 f16-q8_0, 4 fold (2, tq4, is Qwen's: refused)
-GlimmerKvMode glimmer_kv_env(int kv_type);   // the same, with G9_KV / G9_FOLD_KV when it says f16: what the model runs with
+GlimmerKvMode glimmer_kv_env(int kv_type);   // the same, with G9_KV when it says f16: what the model runs with
 
 struct GlimmerOptions {
     int n_ctx = 4096;
@@ -230,7 +230,7 @@ private:
     const float * pass_head(int nt, int lm, float * host);
     const float * prefill_any(const int32_t * toks, const float * rows, int n, float * all_logits);
     void upload_rows(const float * rows, int nt);
-    void layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool strict_causal = false);   // gemm: the matmuls through gemm_ (pf_f16: fused fp16 prefill path)
+    void layer(int il, int nt, int p0, bool gemm, bool pf_f16);   // gemm: the matmuls through gemm_ (pf_f16: fused fp16 prefill path)
     void attn_dec(int il, int nt, int p0);    // nt <= nb_: split-K attention (decode / verify / a matvec pass)
     void attn_pf(int il, int nt, int p0);     // prefill chunk: K-tiled online-softmax rocBLAS
     void attn_pf_h(int il, int nt, int p0, const void * q_scaled, const void * fg_gate, int64_t fg_stride, int64_t gate_off, void * ao_h);

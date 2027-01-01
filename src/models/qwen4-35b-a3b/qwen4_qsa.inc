@@ -1056,7 +1056,7 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!o.reader) {
         if (kvh_fold_)
-            fprintf(stderr, "qwen4: Fold-KV v5 QSA in-VRAM archive: %.1f MB cold archive a slot (%d ctx, 0 B host RAM), VRAM ring %d rows + %d cached blocks a layer (%.2f s)\n",
+            fprintf(stderr, "qwen4: Fold-KV QSA in-VRAM archive: %.1f MB cold archive a slot (%d ctx, 0 B host RAM), VRAM ring %d rows + %d cached blocks a layer (%.2f s)\n",
                     backing / 1048576.0, o.n_ctx, qsa_W_, qsa_S_, s);
         else
             fprintf(stderr, "qwen4: host KV: %.1f GB host RAM a slot (%d ctx), VRAM ring %d rows + %d cached blocks a layer (%.2f s)\n",

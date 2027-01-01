@@ -421,7 +421,7 @@ public:
         mc_ = load_config(f_);
         if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: only qwen35 so far");
         if (n_slots < 1) n_slots = 1;
-        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_type == 1; o.kv_type = kv_type; o.kv_fold = fold_kv_enabled(kv_type); o.n_slots = n_slots; o.dflash_path = dflash_path;
+        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_type == 1; o.kv_type = kv_type; o.n_slots = n_slots; o.dflash_path = dflash_path;
         o.fit_draft_vocab = draft_vocab;
         o.replicas = replicas;
         o.fit_checkpoints = std::max(1, 4 / n_slots);
@@ -3636,10 +3636,9 @@ static int run(int argc, char ** argv) {
             else if (v == "q8_0") kv_type = 1;
             else if (v == "tq4") kv_type = 2;
             else if (v == "f16-q8_0") kv_type = 3;   // Muse Glimmer: only V in q8_0
-            else if (v == "fold") kv_type = 4;       // Qwen: optional Fold-KV v3.1 decode path
+            else if (v == "fold") kv_type = 4;       // Qwen: optional Fold-KV decode path
             else { fprintf(stderr, "g9-server: unknown --kv %s (expected f16, q8_0, tq4, or f16-q8_0 for Muse Glimmer)\n", v.c_str()); return 1; }
         }
-        else if (a == "--fold-kv") kv_type = 4;
         else if (a == "--fallback-kv") {
             const std::string v = next();
             if (fold_kv_parse_fallback(v.c_str()) < 0) {

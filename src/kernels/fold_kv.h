@@ -1,7 +1,7 @@
 #pragma once
-// Fold-KV v5 HIP runtime for AMD Instinct MI50 (gfx906).
+// Fold-KV HIP runtime for AMD Instinct MI50 (gfx906).
 //
-// Fully replaces the legacy dyadic AABB / FP64 summary tree with:
+// Fold-KV uses the following operations.
 //   1. Pre-RoPE KIVI-3 cold archive (exact inverse-RoPE on ingest, forward-RoPE on decode).
 //   2. Midpoint lab-frame 16-token sub-block centered INT8 radar (v_dot4_i32_i8).
 //   3. Per-head standardized scores and square-root page budget k_eff in [k_min, k_max].
@@ -29,11 +29,10 @@ inline bool fold_kv_force() {
 }
 
 inline int fold_kv_parse_fallback(const char * s) {
-    if (!s || !*s || !std::strcmp(s, "f16") || !std::strcmp(s, "fp16")) return FOLD_FALLBACK_F16;
-    if (!std::strcmp(s, "q8_0") || !std::strcmp(s, "q8")) return FOLD_FALLBACK_Q8_0;
+    if (!s || !*s || !std::strcmp(s, "f16")) return FOLD_FALLBACK_F16;
+    if (!std::strcmp(s, "q8_0")) return FOLD_FALLBACK_Q8_0;
     if (!std::strcmp(s, "tq4")) return FOLD_FALLBACK_TQ4;
-    if (!std::strcmp(s, "f16-q8_0") || !std::strcmp(s, "f16:q8_0") ||
-        !std::strcmp(s, "f16+q8_0") || !std::strcmp(s, "f16_q8_0")) return FOLD_FALLBACK_F16_Q8_0;
+    if (!std::strcmp(s, "f16-q8_0")) return FOLD_FALLBACK_F16_Q8_0;
     return -1;
 }
 
@@ -80,7 +79,7 @@ inline size_t fold_kv_fallback_bytes_per_tok(int n_head_kv, int head_dim, int fb
     }
 }
 
-// Exact VRAM estimate for Fold-KV v5.1 across n_folded attention layers at max_ctx:
+// VRAM estimate for Fold-KV across n_folded attention layers at max_ctx:
 // per-layer FP16 hot ring + 1 shared linear FP16 prefill scratch + per-layer KIVI-3 archive (+ radar).
 inline size_t fold_kv_estimate_bytes(int n_folded, int n_head, int n_head_kv, int head_dim,
                                      int max_ctx, bool skip_radar = false) {
@@ -97,8 +96,8 @@ inline size_t fold_kv_estimate_bytes(int n_folded, int n_head, int n_head_kv, in
 
     const size_t max_chunks = (size_t) std::max(16, (max_ctx + FOLD_CHUNK_SIZE - 1) / FOLD_CHUNK_SIZE + 2);
     const size_t k_words    = (size_t) fold_kivi3_words(head_dim);
-    const bool   v2bit      = (std::getenv("G9_FOLD_V2") && std::atoi(std::getenv("G9_FOLD_V2")) != 0);
-    const size_t v_words    = v2bit ? (size_t) fold_v2_words(head_dim) : k_words;
+    const bool   two_bit_values      = (std::getenv("G9_FOLD_VALUE_BITS") && std::atoi(std::getenv("G9_FOLD_VALUE_BITS")) == 2);
+    const size_t v_words    = two_bit_values ? (size_t) fold_two_bit_words(head_dim) : k_words;
     const size_t n_vg       = D / FOLD_V_GROUP_SIZE;
 
     const size_t k_codes = max_chunks * FOLD_CHUNK_SIZE * k_words * sizeof(uint32_t);
@@ -122,10 +121,10 @@ inline size_t fold_kv_estimate_bytes(int n_folded, int n_head, int n_head_kv, in
                 2*k_meta +                                              // lab K/V means (__half)
                 max_chunks * FOLD_SUBBLOCKS * D * sizeof(int8_t) +
                 max_chunks * FOLD_SUBBLOCKS * 2 * sizeof(float) +     // d_c_scale + d_c_spread
-                G * D * (2 * sizeof(float) + sizeof(int8_t)) +        // d_q_scaled + d_q_pre_ir + d_q_ir_i8
+                G * D * (sizeof(float) + sizeof(int8_t)) +        // d_q_scaled + d_q_ir_i8
                 G * 2 * sizeof(float) +                               // d_q_ir_scale + d_q_ir_nrm2
-                (G+1)*(max_chunks+2*FOLD_MAX_PF_K)*sizeof(float) +
-                (FOLD_MAX_K + FOLD_MAX_PF_K) * sizeof(int32_t) +      // selected and candidate IDs
+                (G+1)*(max_chunks+2*FOLD_MAX_CANDIDATES)*sizeof(float) +
+                (FOLD_MAX_K + FOLD_MAX_CANDIDATES) * sizeof(int32_t) +      // selected and candidate IDs
                 sizeof(int32_t) +
                 max_splits * G * (D + 2) * sizeof(float)
             );
@@ -186,7 +185,7 @@ struct FoldTileView {
     const float *freq;
     size_t rs, hs, k_codes, v_codes, k_meta, v_meta;
     int prefix, past, d, rope, h32_start;
-    bool h32, v2;
+    bool h32, two_bit_values;
     float gain;
 
 #if defined(__HIPCC__)
@@ -205,7 +204,11 @@ struct FoldTileView {
             y=__half2float(v[off]);
             return;
         }
-        const int r=pos-FOLD_HOT_SINK_CAP;
+        load_cold(pos,pos-FOLD_HOT_SINK_CAP,h,j,x,y);
+    }
+
+    // The archive row excludes sinks. RoPE always uses the absolute position.
+    __device__ void load_cold(int pos, int r, int h, int j, float &x, float &y) const {
         x=key(h,r,j);
         if (j<rope) {
             const int half=rope/2, i=j<half ? j : j-half;
@@ -215,9 +218,9 @@ struct FoldTileView {
             x=x*cs+(j<half ? -partner : partner)*sn;
         } else if (h32 && j>=h32_start) x=fold_h32(x,j&31);
         const size_t m=h*v_meta+size_t(r)*(d/32)+j/32;
-        const int words=v2 ? fold_v2_words(d) : fold_kivi3_words(d);
-        const uint32_t w=vc[h*v_codes+size_t(r)*words+(v2 ? j/16 : j/10)];
-        float code=v2 ? fold_lm2_dequant((w>>(2*(j%16)))&3) : fold_lm3_dequant(fold_ubfe3(w,3*(j%10)));
+        const int words=two_bit_values ? fold_two_bit_words(d) : fold_kivi3_words(d);
+        const uint32_t w=vc[h*v_codes+size_t(r)*words+(two_bit_values ? j/16 : j/10)];
+        float code=two_bit_values ? fold_lm2_dequant((w>>(2*(j%16)))&3) : fold_lm3_dequant(fold_ubfe3(w,3*(j%10)));
         y=__half2float(vl[m])+__half2float(va[m])*code;
         if (h32) y=fold_h32(y,j&31);
     }
@@ -231,7 +234,7 @@ struct FoldTileView {
                 const int *positions=nullptr, int top=0, int offset=0) const;
 };
 
-// Stateful per-attention-layer Fold-KV v5 runtime for g9core integration (--kv fold / G9_FOLD_KV=1).
+// Stateful per-attention-layer Fold-KV runtime for g9core integration (--kv fold / G9_KV=fold).
 // Operates on post-RoPE FP16 KV slabs (token-major, head-major, or interleaved via FoldKvLayout),
 // or on a compact FP16 hot ring buffer [FOLD_HOT_RING_CAP] paired with a single shared 1-layer
 // FP16 prefill scratch buffer (eliminating per-layer FP16 cold storage).
@@ -257,32 +260,22 @@ public:
     void ingest(const __half * d_K, const __half * d_V, int n_kv, hipStream_t stream,
                 bool is_ring = false, FoldKvLayout layout = {});
 
-    // Prefill helper (ring mode): reconstruct d_K_lin[0..pbase-1] / d_V_lin[0..pbase-1] from
-    // KIVI-3 cold archive + FP16 hot ring buffer so prefill attention runs at full FP16 speed.
-    void materialize_prefill(__half * d_K_lin, __half * d_V_lin,
-                             const __half * d_K_hot, const __half * d_V_hot,
-                             int pbase, hipStream_t stream,
-                             FoldKvLayout lin_layout = {}, FoldKvLayout hot_layout = {});
-
     // Restore any archived rows needed for a shorter prefix before a single-token write.
     void prepare_ring(__half *hot_k, __half *hot_v, int past, hipStream_t stream, FoldKvLayout hot={});
 
     // Copy only sinks and the uncompressed tail. Append current rows at view.prefix,
-    // then use the same prefix in ingest_prefill after attention.
+    // then call ingest_prefill after attention.
     FoldTileView begin_prefill(__half *k, __half *v, __half *hot_k, __half *hot_v,
                                int past, hipStream_t stream, FoldKvLayout linear={}, FoldKvLayout hot={});
 
     // Prefill helper (ring mode): pack newly aged-out cold pages from linear d_K_lin/d_V_lin
     // into KIVI-3 and update the compact FP16 hot ring buffer d_K_hot/d_V_hot.
-    // When sparse_prefix >= 0 and sparse_prefix < pbase (from begin_prefill),
-    // reads newly aged-out cold pages from the compacted tail slice in d_K_lin/d_V_lin.
     // Runs asynchronously on a per-device side HIP stream when G9_FOLD_ASYNC_INGEST != 0;
     // callers must invoke wait_prefill_ingest(stream) before overwriting shared prefill scratch.
     void ingest_prefill(const __half * d_K_lin, const __half * d_V_lin,
                         __half * d_K_hot, __half * d_V_hot,
                         int pbase, int nt, hipStream_t stream,
-                        FoldKvLayout lin_layout = {}, FoldKvLayout hot_layout = {},
-                        int sparse_prefix = -1);
+                        FoldKvLayout lin_layout = {}, FoldKvLayout hot_layout = {});
 
     // GPU-side stream wait ensuring any pending async ingest_prefill on the current device
     // has finished reading shared prefill scratch and writing per-layer hot/cold KV buffers.
@@ -329,7 +322,7 @@ public:
                             int limit, int n_kv, hipStream_t stream,
                             bool is_ring = true, FoldKvLayout hot_layout = {});
 
-    // Run Fold-KV v5 decode for a single token (n_kv keys in K/V). Returns false when n_kv is still
+    // Run Fold-KV decode for a single token (n_kv keys in K/V). Returns false when n_kv is still
     // within the hot-window / short-context threshold (caller falls back to dense FP16 FlashDecode).
     // When is_ring=true, d_K/d_V are indexed via fold_hot_slot(pos, S).
     // Optional d_sink ([n_head]) adds a learned per-head attention sink logit (value 0).

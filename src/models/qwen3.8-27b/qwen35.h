@@ -37,8 +37,7 @@ struct QwenOptions {
     std::string mtp_path;   // a GGUF holding blk.<n_layer> (nextn), for files without one
     std::string dflash_path;   // Qwen4 on one card or the row split: a DFlash2 drafter GGUF (dflash2.h)
     bool kv_q8 = false;     // q8_0 KV cache (272-byte rows; G9_KV=q8_0 also turns it on)
-    int kv_type = 0;        // 0: f16, 1: q8_0, 2: tq4, 4: fold (G9_KV=tq4|fold or G9_FOLD_KV=1)
-    bool kv_fold = false;   // MonoidFoldCache (Fold-KV v3.1) optional decode attention kernel (off by default)
+    int kv_type = 0;        // 0: f16, 1: q8_0, 2: tq4, 4: fold (G9_KV=fold)
     bool kv_host = false;   // qwen4exp: K / V in pinned host RAM, a VRAM cache of the selected blocks (G9_KV_HOST=1 also)
     int prefill_chunk = 1024;  // batched GEMM prefill: tokens a chunk, halved until it fits in memory (0: off; G9_PCHUNK sets it exactly)
     int n_slots = 1;        // independent sequences, each with its own KV cache, GDN / conv state and MTP h (use_slot)
@@ -302,7 +301,7 @@ private:
     void layer_gdn(int il);
     void layer_gdn_n(int il, int nt, const int * slots = nullptr, int C = 0, const float *projected = nullptr);   // slots: nt / C of them, C columns each              // forward_n: no state write, saves k / v / gates for commit
     void layer_gdn_pf(int il, int nt);             // prefill: the chunk's tokens, state committed
-    void layer_attn(int il, const int pos4[4], int nt, int pbase, bool strict_causal = false);
+    void layer_attn(int il, const int pos4[4], int nt, int pbase);
     void layer_ffn(int il, int nt = 1);
     // SwiGLU on xn_ (nt rows) into out: the dense FFN (ffn_gate / up / down) or qwen35moe's shared expert (*_shexp)
     void ffn_dense(int il, int nt, const char * gate, const char * up, const char * down, float * out);
@@ -382,7 +381,7 @@ private:
     bool attn_old_ = false;                // G9_ATTN_OLD=1: the one-block-a-head kernel
     bool kvq8_ = false;                    // q8_0 KV rows (QwenOptions::kv_q8)
     int kv_type_ = 0;                      // 0: f16, 1: q8_0, 2: tq4
-    bool kv_fold_ = false;                 // optional Fold-KV v4 decode path (G9_FOLD_KV=1 / --kv fold)
+    bool kv_fold_ = false;                 // optional Fold-KV decode path (G9_KV=fold / --kv fold)
     std::vector<std::unique_ptr<FoldKvCache>> fold_kv_;
     std::vector<int> slim_past_;
     DevBuf fold_pf_k_[2], fold_pf_v_[2];   // shared 1-layer FP16 prefill scratch for Fold-KV (per GPU on split_)

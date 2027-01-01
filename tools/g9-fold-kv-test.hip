@@ -1,4 +1,4 @@
-// Standalone GPU correctness & latency test for Fold-KV v5 on MI50 (gfx906).
+// Standalone GPU correctness & latency test for Fold-KV on MI50 (gfx906).
 // Build: cmake --build build --target g9-fold-kv-test
 #include "fold_kv.h"
 #include <hip/hip_runtime.h>
@@ -148,7 +148,7 @@ int main(int argc, char ** argv) {
     float ms = 0.0f;
     FOLD_CK(hipEventElapsedTime(&ms, ev0, ev1));
 
-    printf("Fold-KV v5 (n_kv=%d, H=%d/%d, d=%d, G=%d): rel_l2=%.5f, latency=%.3f ms/layer\n",
+    printf("Fold-KV (n_kv=%d, H=%d/%d, d=%d, G=%d): rel_l2=%.5f, latency=%.3f ms/layer\n",
            n_kv, n_head, n_head_kv, d, G, rel_l2, ms / iters);
 
     FOLD_CK(hipEventDestroy(ev0));

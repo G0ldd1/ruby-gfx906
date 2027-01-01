@@ -43,8 +43,6 @@ int FitPlan::max_ctx(int n_slots) const {
 
 bool fold_kv_enabled(int kv_type) {
     if (kv_type == 4) return true;
-    const char * f = getenv("G9_FOLD_KV");
-    if (f && *f && atoi(f) != 0) return true;
     const char * e = getenv("G9_KV");
     return e && !strcmp(e, "fold");
 }
@@ -164,7 +162,7 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, i
     const size_t rb = kv_type == 2 ? (size_t) (8 + c.head_dim / 2) : (kv_type == 1 ? (size_t) (16 + c.head_dim) : (size_t) (2 * c.head_dim));
     size_t fold_hot_slot = 0;
     if (use_fold && !c.qwen4) {
-        // Fold-KV v5: ~128 B/tok per 128-dim KV slice (= head_dim B/tok per KV head) + batch scratch
+        // Fold-KV: ~128 B/tok per 128-dim KV slice (= head_dim B/tok per KV head) + batch scratch
         const size_t fold_per_head = (size_t) c.head_dim + 16;
         p.per_token = (size_t) c.kv_heads_total(lo, hi) * fold_per_head
                     + (size_t) (n_attn - n_trunk) * c.n_head_kv * 2 * rb;
@@ -365,7 +363,7 @@ FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int c
         use_fold = fold_kv_should_enable("flint", n_fold_cand, H, HK, D, n_ctx, false, FOLD_FALLBACK_F16, false);
     }
     if (use_fold) {
-        // Fold-KV v5: ~128 B/tok per 128-dim KV slice + batch scratch; ring-hot per full layer
+        // Fold-KV: ~128 B/tok per 128-dim KV slice + batch scratch; ring-hot per full layer
         p.per_token = (size_t) nf * (size_t) HK * (size_t) (D + 16);
     } else {
         p.per_token = (size_t) nf * row;
@@ -420,7 +418,7 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
     }
     const size_t row = kv_q8 ? (size_t) 2 * HK * (D + D / 32 * 2) : (size_t) 2 * HK * D * 2;   // K and V: f16, or q8_0 (int8 + f16 scale a 32)
     if (kv_fold && n_full > 1) {
-        // Fold-KV v5: KIVI-3 + M_IR radar (~head_dim + 16 B/tok/head) + batch scratch + per-layer hot ring
+        // Fold-KV: KIVI-3 + M_IR radar (~head_dim + 16 B/tok/head) + batch scratch + per-layer hot ring
         p.per_token = (size_t) n_full * (size_t) HK * (size_t) (D + 16);
     } else {
         p.per_token = (size_t) n_full * row;

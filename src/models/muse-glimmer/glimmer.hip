@@ -38,7 +38,7 @@ GlimmerKvMode parse_glimmer_kv(const std::string & s) {
     if (s.empty() || s == "f16" || s == "fp16") return GlimmerKvMode::F16;
     if (s == "q8_0" || s == "q8") return GlimmerKvMode::Q8_0;
     if (s == "f16-q8_0" || s == "f16:q8_0" || s == "f16+q8_0" || s == "f16_q8_0") return GlimmerKvMode::F16_Q8;
-    if (s == "fold" || s == "fold-kv" || s == "fold_kv") return GlimmerKvMode::FOLD;
+    if (s == "fold") return GlimmerKvMode::FOLD;
     throw std::runtime_error("glimmer: unknown KV cache format '" + s + "' (expected f16, f16-q8_0, q8_0, or fold)");
 }
 
@@ -1188,7 +1188,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         fold_pf_k_.alloc((size_t) FOLD_HOT_RING_CAP * k_rb_);
         fold_pf_v_.alloc((size_t) FOLD_HOT_RING_CAP * v_rb_);
         if (rank_ == 0 && !part_ly_) {
-            fprintf(stderr, "g9: glimmer: Fold-KV v5 active on %d global NoPE layers (Hkv=%d, G=%d, ctx=%d, ring_hot=%d, archive=%.1f MB + pf_scratch=%.1f MB)\n",
+            fprintf(stderr, "g9: glimmer: Fold-KV active on %d global NoPE layers (Hkv=%d, G=%d, ctx=%d, ring_hot=%d, archive=%.1f MB + pf_scratch=%.1f MB)\n",
                     n_folded, Hkv, Hq / Hkv, o_.n_ctx, std::min(o_.n_ctx, FOLD_HOT_RING_CAP),
                     fold_bytes / 1048576.0, (fold_pf_k_.n + fold_pf_v_.n) / 1048576.0);
         }
@@ -1584,8 +1584,8 @@ void Glimmer::attn_dec(int il, int nt, int p0) {
     const GlCol * cols = cols_.as<GlCol>();
     const GlKv * kvt = kvt_.as<GlKv>() + (size_t) il * seqs_.size();
     const dim3 grid(nt, nch, c.n_head_kv);
-    const void * K = (use_fold && nt > 1) ? fold_pf_k_.p : kc_[il].p;
-    const void * Vv = (use_fold && nt > 1) ? fold_pf_v_.p : vc_[il].p;
+    const void * K = kc_[il].p;
+    const void * Vv = vc_[il].p;
     float * part = part_.as<float>();
     auto launch_dec = [&](auto f16_tag, auto kq8_tag, auto vq8_tag) {
         constexpr bool F16 = decltype(f16_tag)::value, KQ8 = decltype(kq8_tag)::value, VQ8 = decltype(vq8_tag)::value;
@@ -1678,9 +1678,8 @@ void Glimmer::attn_pf_h(int il, int nt, int p0, const void * q_scaled, const voi
             if (tk_lo >= tk_hi) continue;
             const int r_lo = G * tk_lo, nrows = G * (tk_hi - tk_lo);
             const int kr = gl_row(k0, base, W_);   // a tile's rows follow each other (wrap above)
-            const bool use_fold = kv_fold_ && !c.is_swa[il] && !multi_ && il < (int) fold_kv_.size() && fold_kv_[il];
-            const __half * k_src = use_fold ? fold_pf_k_.as<__half>() : kc_[il].as<__half>();
-            const __half * v_src = use_fold ? fold_pf_v_.as<__half>() : vc_[il].as<__half>();
+            const __half * k_src = kc_[il].as<__half>();
+            const __half * v_src = vc_[il].as<__half>();
             const __half * kp = k_q8_ ? kv_deq_k_.as<__half>() : k_src + (int64_t) kr * kvrow_ + (int64_t) g * HD;
             const __half * vp = v_q8_ ? kv_deq_v_.as<__half>() : v_src + (int64_t) kr * kvrow_ + (int64_t) g * HD;
             const rocblas_int ldk = k_q8_ ? HD : (rocblas_int) kvrow_, ldv = v_q8_ ? HD : (rocblas_int) kvrow_;
@@ -1732,7 +1731,7 @@ void Glimmer::attn_pf(int il, int nt, int p0) {
     attn_pf_h(il, nt, p0, nullptr, nullptr, 0, 0, nullptr);
 }
 
-void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool strict_causal) {
+void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16) {
     const GlimmerConfig & c = c_;
     auto kv_tags = [&](auto && launch) {   // the KV format as template arguments
         const std::true_type on; const std::false_type no;
@@ -1757,7 +1756,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool strict_
     }
     auto commit_fold = [&]() {
         fold_kv_[il]->ingest_prefill(tile.k,tile.v,kc_[il].as<__half>(),vc_[il].as<__half>(),
-                                     p0,nt,st_,{},{},tile.prefix);
+                                     p0,nt,st_,{},{});
     };
     if (pf_f16) {
         // ---- fused fp16 prefill path: zero k_f2h4 / k_h2f4, zero wasted q8_, fp16 P2P all-reduce
@@ -2003,7 +2002,7 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host, bo
             int dummy_sb = sbase_;
             ring_ = swa_ring_of(p0_il, nt_cur, dummy_sb);
         }
-        layer(il, nt_cur, p0_il, gemm, pf_f16, lm == 2);
+        layer(il, nt_cur, p0_il, gemm, pf_f16);
         ring_ = saved_ring;
         if (slim_on) slim_past_[il] += nt_cur;
     }

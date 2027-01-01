@@ -279,7 +279,7 @@ add_executable(g9-tq4-test EXCLUDE_FROM_ALL tools/g9-tq4-test.hip)
 target_link_libraries(g9-tq4-test PRIVATE hip::host)
 target_include_directories(g9-tq4-test PRIVATE src/kernels src/models/qwen4-35b-a3b)
 set_target_properties(g9-tq4-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-# Experimental GPU unit & latency test for MonoidFoldCache (Fold-KV v3.1, Wave64 KIVI-3 + dyadic AABB + EM cert)
+# Fold-KV GPU accuracy and latency test
 add_executable(g9-fold-kv-test EXCLUDE_FROM_ALL tools/g9-fold-kv-test.hip src/kernels/fold_kv.hip)
 target_link_libraries(g9-fold-kv-test PRIVATE hip::host)
 target_include_directories(g9-fold-kv-test PRIVATE src/kernels)
@@ -287,11 +287,11 @@ target_compile_options(g9-fold-kv-test PRIVATE -O3 -ffp-contract=off -Wno-unused
 set_target_properties(g9-fold-kv-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 # Includes the HIP implementation to check internal radix and quota kernels.
-add_executable(g9-fold-v5-test EXCLUDE_FROM_ALL tools/g9-fold-v5-test.hip)
-target_link_libraries(g9-fold-v5-test PRIVATE hip::host)
-target_include_directories(g9-fold-v5-test PRIVATE src/kernels)
-target_compile_options(g9-fold-v5-test PRIVATE -O3 -ffp-contract=off)
-set_target_properties(g9-fold-v5-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_executable(g9-fold-kv-regression EXCLUDE_FROM_ALL tools/g9-fold-kv-regression.hip)
+target_link_libraries(g9-fold-kv-regression PRIVATE hip::host)
+target_include_directories(g9-fold-kv-regression PRIVATE src/kernels)
+target_compile_options(g9-fold-kv-regression PRIVATE -O3 -ffp-contract=off)
+set_target_properties(g9-fold-kv-regression PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 # Muse Glimmer 1.5 unit tests (optional: G9_GLIMMER_TESTS, default ON)
 option(G9_GLIMMER_TESTS "build the Muse Glimmer unit tests" ON)

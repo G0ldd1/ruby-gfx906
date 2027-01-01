@@ -22,7 +22,7 @@ template<class T> struct Buffer {
 };
 
 static void selection(int M,int G,int k,bool mapped=false) {
-    constexpr int N=FOLD_MAX_PF_K;
+    constexpr int N=FOLD_MAX_CANDIDATES;
     std::vector<float> scores((G+1)*M);
     for (int g=0;g<G;++g)
         for (int i=0;i<M;++i)
@@ -78,12 +78,12 @@ static void prefill(int D, int rope, bool indexed) {
         }
         k.put(x,view.prefix*width);
         v.put(y,view.prefix*width);
-        cache.ingest_prefill(k.p,v.p,hk.p,hv.p,past,n,nullptr,{},{},view.prefix);
+        cache.ingest_prefill(k.p,v.p,hk.p,hv.p,past,n,nullptr);
         past+=n;
     }
     auto tile=cache.begin_prefill(k.p,v.p,hk.p,hv.p,past,nullptr);
     CHECK(tile.prefix<=260);
-    cache.materialize_prefill(allk.p,allv.p,hk.p,hv.p,past,nullptr);
+    cache.gather_kv(nullptr,past,hk.p,hv.p,allk.p,allv.p,past,nullptr);
     auto keys=allk.get(past*width), values=allv.get(past*width);
     std::vector<__half> x(T*width),y(T*width);
     for (int i=0;i<T*width;++i) {
@@ -166,7 +166,7 @@ static void mass(int total) {
             std::fill_n(y.begin()+i*D,D,__float2half(value));
         }
         k.put(x,view.prefix*D); v.put(y,view.prefix*D);
-        cache.ingest_prefill(k.p,v.p,hk.p,hv.p,past,n,nullptr,{},{},view.prefix);
+        cache.ingest_prefill(k.p,v.p,hk.p,hv.p,past,n,nullptr);
     }
     CHECK(cache.decode_attn(q.p,hk.p,hv.p,nullptr,o.p,total,1.f,nullptr,true));
     HIP(hipDeviceSynchronize());
@@ -303,7 +303,7 @@ static void residual_reference() {
     k.put(keys); v.put(values);
     c.ingest_prefill(k.p,v.p,hk.p,hv.p,0,n,nullptr);
     FoldKvCache::wait_prefill_ingest(nullptr);
-    c.materialize_prefill(k.p,v.p,hk.p,hv.p,n,nullptr);
+    c.gather_kv(nullptr,n,hk.p,hv.p,k.p,v.p,n,nullptr);
     keys=k.get(n*D); values=v.get(n*D);
     Buffer<float> q(D),out(D),sink(1);
     std::vector<float> query(D);

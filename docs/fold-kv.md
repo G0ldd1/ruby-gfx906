@@ -1,102 +1,210 @@
-# Fold-KV v4.4 (`--kv fold`)
+# Fold-KV on MI50
 
-Fold-KV v4.4 is an opt-in, reversible hot/cold KV cache compression runtime for AMD Instinct MI50 (`gfx906` / Wave64). It keeps recent tokens and attention sinks in a compact FP16 ring buffer, compresses aged-out cold pages into a pre-RoPE 3-bit KIVI archive on GPU, and retrieves only the most relevant cold pages per decode step (or feeds an existing model-native sparse indexer).
+Use `--kv fold` or `G9_KV=fold` to request Fold. The memory planner can select a fallback at short context. Use `G9_FOLD_FORCE=1` in a controlled test to exercise Fold. Check the model log to confirm which path ran. Qwen4 uses its dense path below the native indexer threshold.
 
-Default behavior (`--kv f16`) is completely unchanged. When `--kv fold` is passed, Ruby automatically chooses whichever representation uses less VRAM for the requested context length—Fold-KV v4.4 above the memory crossover point, or a configurable fallback KV format (`f16` by default, or `--fallback-kv`) below it.
+## 1. Mathematical formulation
 
----
+### 1.1 Hot and cold positions
 
-## 1. Mathematical Formulation
+Let $n$ be the total number of visible KV rows, including the current row at decode. Let $B=64$ be the page size, $S=4$ the default number of pinned sinks, and $W=4$ the default hot window in pages. The archive contains
 
-### 1.1 Hot / Cold Partitioning
-Each folded attention layer splits sequence positions $t \in [0, n_{\text{kv}})$ into:
-- **Attention sinks**: $t \in [0, S)$, with $S = 4$, pinned permanently in FP16.
-- **Cold pages**: contiguous 64-token pages ($B = 64$, matching one Wave64) indexed by $c \in [0, M)$, covering positions $[S + cB,\; S + (c+1)B)$. A page is packed once at least $W = 4$ hot pages ($W \cdot B = 256$ tokens) follow it, so the number of packed cold pages is:
-  $$M = \max\!\left(0,\; \left\lceil \frac{n_{\text{kv}} - S}{B} \right\rceil - W\right)$$
-  (first cold page packed at $n_{\text{kv}} = S + W B + 1 = 261$; steady-state hot tail holds between $193$ and $256$ tokens).
-- **Hot tail**: the remaining recent tokens $[S + MB,\; n_{\text{kv}})$, kept directly in the FP16 ring buffer (`FOLD_HOT_RING_CAP = S + 1024 = 1028` rows, indexed via `pos < S ? pos : S + ((pos - S) & 1023)`).
+$$
+M=\max\left(0,\left\lceil\frac{n-\min(n,S)}{B}\right\rceil-W\right)
+$$
 
-### 1.2 Pre-RoPE Inverse Rotation & KIVI-3 Cold Archive
-Standard post-RoPE keys rotate with position $t$, which inflates per-channel dynamic range across a 64-token page. Before packing page $c$, `k_fold_v4_pack_batch` applies the exact inverse RoPE rotation on the rotated subspace $[0, d_r)$:
-$$\begin{pmatrix} k^{\text{pre}}_{t, i} \\ k^{\text{pre}}_{t, i + d_r/2} \end{pmatrix} = \begin{pmatrix} \cos(t\theta_i) & \sin(t\theta_i) \\ -\sin(t\theta_i) & \cos(t\theta_i) \end{pmatrix} \begin{pmatrix} k^{\text{post}}_{t, i} \\ k^{\text{post}}_{t, i + d_r/2} \end{pmatrix}, \qquad \theta_i = \text{base}^{-2i / d_r}$$
-Channels $j \ge d_r$ (including all channels on NoPE layers where $d_r = 0$) pass through unchanged.
+complete pages. Page $c$ contains absolute positions $[S+cB,S+(c+1)B)$. The FP16 ring supplies the sinks $[0,\min(S,n))$ and the tail $[S+MB,n)$. Its address is $p$ for a sink and $S+((p-S)\bmod 1024)$ otherwise. With the defaults, page zero first becomes cold at $n=261$. The steady-state tail contains 193–256 rows. The ring has 1,028 slots. Its physical capacity differs from the number of active hot rows.
 
-Mean-centered 8-level optimal Gaussian Lloyd-Max 3-bit quantization (levels $q \in \{0,\dots,7\}$ mapped to $\mathcal{N}(0, 1)$ centroids $c_q \in \{\pm 0.2451, \pm 0.7560, \pm 1.3439, \pm 2.1520\}$, 10 codes packed per `uint32_t` for single-cycle `v_bfe_u32` extraction on `gfx906`):
-- **Keys (per-channel over the 64-token page)**: for each channel $j \in [0, d)$, Welford's online pass computes the exact per-page pre-RoPE mean $\mu_{c,j}$ and standard deviation $\sigma_{c,j}$ (removing static pre-RoPE carrier DC bias without catastrophic cancellation):
-  $$q^{(K)}_{t,j} = \operatorname{LM3}\!\left(\frac{k^{\text{pre}}_{t,j} - \mu_{c,j}}{\sigma_{c,j}}\right), \qquad \hat{k}^{\text{pre}}_{t,j} = \mu_{c,j} + c_{q^{(K)}_{t,j}} \, \sigma_{c,j}$$
-  Metadata $\mu_{c,j}, \sigma_{c,j}$ are stored in FP16 (`2 * d * 2` bytes per page per KV head). On decode or materialization, keys are dequantized and rotated forward by $+t\theta_i$ on the fly; during decode (`k_fold_v4_decode_split` and `k_fold_v4_indexed_mqa_tiles`), cold dequantized keys also receive **Cold-K Variance Equalization** (`G9_FOLD_COLD_K_GAIN=1.0172`, matching the variance-restoring factor $1 / \sqrt{1 - D_3} \approx 1.0177$ for 3-bit Gaussian Lloyd-Max distortion $D_3 \approx 0.03454$, where $\operatorname{Var}(\hat{x}) = (1 - D_3)\operatorname{Var}(x)$) to compensate for quantization variance shrinkage against exact FP16 hot keys.
-- **Values (per-token over 32-element dimension groups)**: for each token $t$ and group $g \in [0, d/32)$, each 32-channel group is mean-centered ($\mu^{(V)}_{t,g}, \sigma^{(V)}_{t,g}$), quantized onto $\operatorname{LM3}$, and given a 1-step closed-form LSQ optimal scale $\alpha^{(V)}_{t,g}$:
-  $$q^{(V)}_{t,j} = \operatorname{LM3}\!\left(\frac{v_{t,j} - \mu^{(V)}_{t,g}}{\sigma^{(V)}_{t,g}}\right), \qquad \alpha^{(V)}_{t,g} = \frac{\sum_{j \in g} (v_{t,j} - \mu^{(V)}_{t,g})\, c_{q^{(V)}_{t,j}}}{\sum_{j \in g} c_{q^{(V)}_{t,j}}^2}, \qquad \hat{v}_{t,j} = \mu^{(V)}_{t,g} + c_{q^{(V)}_{t,j}} \, \alpha^{(V)}_{t,g}$$
-  Metadata $\mu^{(V)}_{t,g}, \alpha^{(V)}_{t,g}$ are stored in FP16 (`4` bytes per 32-element group per token).
+### 1.2 Pre-RoPE archive, H32 and Lloyd–Max fitting
 
-### 1.3 RoPE-Invariant Subspace ($M_{\text{IR}}$) Centered INT8 Radar
-For models without a native sparse indexer (`skip_radar = false`), each cold page is indexed by 4 sub-block centroids ($16$ tokens per sub-block) restricted to the **RoPE-invariant (low-frequency / infrared) subspace** $M_{\text{IR}}$:
-$$I = \left\{\, i < \frac{d_r}{2} \;\middle|\; \theta_i (B - 1) < \frac{\pi}{2} \,\right\}, \qquad M_{\text{IR}} = I \cup \left(I + \frac{d_r}{2}\right) \cup [d_r, d)$$
-High-frequency (UV) rotary channels whose phase wraps by $\ge \pi/2$ within a single 64-token page are masked to zero so sub-block averaging does not suffer destructive phase cancellation.
+For one KV head of width $d$, let $d_r$ be the rotary width. $R(p)$ rotates split-half pairs $(i,i+d_r/2)$ through angle $p\theta_i$, with $\theta_i=\mathrm{base}^{-2i/d_r}$ for the standard schedule. It acts as the identity on the other channels and on NoPE heads. The encoder undoes the rotation before fitting a page.
 
-For each 16-token sub-block $s \in \{0,1,2,3\}$ of page $c$, the masked pre-RoPE keys $x_t = k^{\text{pre}}_t \odot \mathbf{1}_{M_{\text{IR}}}$ are summarized by a direction-mean times norm-mean centroid, centered against a running per-head baseline $\mu_h$ (initialized from the first cold page by `k_fold_v4_init_mu`), and symmetrically quantized to `int8`:
-$$c^{\text{raw}}_{c,s} = \left(\frac{1}{16}\sum_{r=0}^{15} \frac{x_r}{\|x_r\|_2}\right) \cdot \left(\frac{1}{16}\sum_{r=0}^{15} \|x_r\|_2\right), \qquad \tilde{c}_{c,s} = (c^{\text{raw}}_{c,s} - \mu_h) \odot \mathbf{1}_{M_{\text{IR}}}$$
-$$q^{(C)}_{c,s} = \text{clamp}\!\left(\left\lfloor \frac{\tilde{c}_{c,s}}{s_{c,s}} \right\rceil, -127, 127\right), \qquad s_{c,s} = \frac{\max(\|\tilde{c}_{c,s}\|_\infty,\; 10^{-6})}{127}$$
+$$
+k_p^0=R(-p)k_p^{\rm post},\qquad
+\begin{pmatrix}k^0_{p,i}\\ k^0_{p,i+d_r/2}\end{pmatrix}=
+\begin{pmatrix}\cos(p\theta_i)&\sin(p\theta_i)\\-\sin(p\theta_i)&\cos(p\theta_i)\end{pmatrix}
+\begin{pmatrix}k^{\rm post}_{p,i}\\ k^{\rm post}_{p,i+d_r/2}\end{pmatrix}.
+$$
 
-At decode time (`k_fold_v4_prep_q` + `k_fold_v4_score_pages`), the current query is inverse-rotated to pre-RoPE space, masked by $\mathbf{1}_{M_{\text{IR}}}$, quantized to `int8`, and scored against all $4M$ sub-blocks using `gfx906` 4-way INT8 dot-product instructions (`v_dot4_i32_i8`). Each page's score for KV head $h$ is the maximum across its $G = H_q / H_{\text{kv}}$ GQA query heads and 4 sub-blocks:
-$$S_{h,c} = \max_{g \in [0, G)} \max_{s \in \{0,1,2,3\}} \left( s^{(q)}_{h,g} \, s_{c,s} \sum_{j=0}^{d-1} q^{(Q,\text{IR})}_{h,g,j} \, q^{(C)}_{h,c,s,j} \right)$$
+For a normalized 32-channel Hadamard transform, $H_{32}=2^{-5/2}H_2^{\otimes5}$ and $H_{32}^{-1}=H_{32}$. Let $U_K$ apply this transform to complete groups starting at channel $32\lceil d_r/32\rceil$ and $U_V$ apply it to all value groups. Both are identities when H32 is disabled. The fitted samples are $U_K k_p^0$ and $U_V v_p$.
 
-### 1.4 Stage-1.5 Refinement & Z-Scored Participation-Ratio Adaptive Page Selection
-When $M > k_{\max}$ and `G9_FOLD_S15_K > 0` (default `24`), `k_fold_v4_refine_s15` reranks the top $\min(M, \text{s15\_k})$ Stage-1 radar candidates before selection by scanning their exact dequantized 3-bit pre-RoPE $M_{\text{IR}}$ keys across all 64 tokens per page and taking $\max_{t}\!\left(\max(s_t,\; w_{\text{pair}} (s_t + s_{t+1}))\right)$ (with coherent-pair weight `G9_FOLD_S15_PAIR=0.50` by default). This prevents multi-token needles from being diluted by surrounding filler tokens in the 16-token sub-block mean.
+**Key fit.** For one channel over 64 positions, start with the Welford mean $m_0=\bar x$ and population standard deviation $s_0$. Let $Q_3$ return the nearest Gaussian Lloyd–Max centroid from $\{\pm0.2450942,\pm0.7560052,\pm1.3439092,\pm2.1519927\}$. For $j=1,2$, assign codes and refit the slope.
 
-`k_fold_v4_select_pages` then computes the mean $\bar{S}_h$ and standard deviation $\sigma_h$ of $\{S_{h,c}\}_{c=0}^{M-1}$, selects the exact top-$K$ pages ($K = \min(M, k_{\max})$, default $k_{\min}=8, k_{\max}=16$), and converts them to z-scores $z_r = (S_{h, c_r} - \bar{S}_h) / \max(\sigma_h, 10^{-6})$.
+$$
+u_i^{(j)}=Q_3\left(\frac{x_i-m_{j-1}}{s_{j-1}}\right),\qquad
+s_j=\max\left(0,\frac{\sum_i(x_i-\bar x)(u_i^{(j)}-\bar u^{(j)})}
+{\sum_i(u_i^{(j)}-\bar u^{(j)})^2}\right).
+$$
 
-From the temperature-scaled softmax distribution over the top-$K$ z-scores ($\tau = 0.7$, $\gamma = 1.5$):
-$$p_r = \frac{\exp((z_r - z_0)/\tau)}{\sum_{j=0}^{K-1} \exp((z_j - z_0)/\tau)}, \qquad \text{PR} = \frac{1}{\sum_{r=0}^{K-1} p_r^2}, \qquad k_{\text{eff}} = \text{clamp}\!\left(\lceil \gamma \cdot \text{PR} \rceil,\; \min(k_{\min}, K),\; K\right)$$
-Sharp, needle-like retrieval produces low $\text{PR}$ (selecting closer to $k_{\min}$ pages); diffuse multi-fact attention produces higher $\text{PR}$ (expanding up to $k_{\max}$ pages). The selected $k_{\text{eff}}$ page indices are sorted ascending for L2 cache locality.
+The kernel uses zero inverse scale for $s_{j-1}\le10^{-7}$. It sets the key slope to zero if $s_0\le10^{-7}$ or the centered code sum of squares is at most $10^{-5}$. The value fit uses $10^{-7}$ for both guards. The first intercept is $m_1=\bar x-s_1\bar u^{(1)}$. Write $F$ for FP16 rounding and $\gamma=1.0177$ for the default cold-key gain. The encoder keeps the second assignment and fits its stored intercept against the effective scale.
 
-### 1.5 GQA-Shared Split-K Wave64 FlashDecode & Zero-Drop Value Moment Residual
-`k_fold_v4_decode_split` processes all hot splits (sinks + hot tail, reading directly from FP16 ring buffers) and all $k_{\text{eff}}$ selected cold pages (dequantizing Lloyd-Max K/V + forward-RoPE in registers) in parallel across splits, sharing KV loads across all $G$ query heads in the GQA group.
+$$
+s_K=F(s_2),\qquad m_K=F(\bar x-\gamma s_K\bar u^{(2)}),\qquad
+\hat x_i=m_K+\gamma s_K u_i^{(2)}.
+$$
 
-To avoid dropping the $M - k_{\text{eff}}$ unretrieved cold pages to zero on diffuse/dense contexts, `k_fold_v4_residual_split` (4 parallel splits per KV head, opt-in via `G9_FOLD_RESIDUAL=1`) collapses all pruned pages $c \notin \text{Top-}k_{\text{eff}}$ into online log-sum-exp residual splits using each page's stored pre-RoPE key mean $\mu_c$, diagonal key std $\sigma_c$, and FP16 page value mean $\bar{v}_c$ over the RoPE-invariant subspace $M_{\text{IR}}$:
-$$\ell_{g, c} = \log(64) + (q^{\text{pre,scaled}}_{g, \text{IR}})^\top \mu_c + \min\!\left(\frac{\lambda_{\text{var}}}{2} \sum_{j \in M_{\text{IR}}} \left(q^{\text{pre,scaled}}_{g, j} \, \sigma_{c, j}\right)^2,\; 2.0\right)$$
-where $\lambda_{\text{var}} = 0.0$ by default (`G9_FOLD_RES_VAR`, pure first-order Jensen lower bound; set `0.5` for second-order diagonal key variance). `k_fold_v4_combine` merges hot splits, selected cold splits, and residual splits via online log-sum-exp, optionally adding learned per-head attention sink logits (`d_sink`, used by Flint) and applying the post-attention sigmoid gate (`d_gate`, used by Qwen3.5).
+Only the code term receives gain. The mean reconstruction bias in the transformed channel is $m_K+\gamma s_K\bar u^{(2)}-\bar x$. The rounded intercept leaves a small mean error. The gain approximates $1/\sqrt{1-D_3}$ for Gaussian distortion $D_3\approx0.03454$.
 
-Optional asymmetric `K3 / V2` compression (`G9_FOLD_V2=1`) keeps keys at 8-level Lloyd-Max 3-bit while packing values onto 4-level optimal Gaussian Lloyd-Max 2-bit ($\{\pm 0.4528, \pm 1.5104\}$, 16 codes per `uint32_t`, with 1-step LSQ scale), reducing cold value code memory and HBM traffic by `38.5%`.
+**Value fit.** Each token and 32-channel group uses one assignment and one slope fit. The same centered regression uses $Q_3$ by default, or $Q_2$ with levels $\{\pm0.4527800,\pm1.5104176\}$. With gain one, $s_V=F(s_1)$, $m_V=F(\bar x-s_V\bar u^{(1)})$ and $\hat x_i=m_V+s_Vu_i^{(1)}$. A 32-bit word stores ten three-bit codes or sixteen two-bit codes. At $d=128$, two-bit values reduce value code bytes from 52 to 32 per row, a 38.5% saving before metadata.
 
-### 1.6 Memory Footprint & Exact Crossover Formula
-Per 128-dim KV head slice (`words = ceil(128/10) = 13` `uint32_t` words per token for K and V):
-- **FP16 baseline**: $2 \times 128 \times 2 = 512\text{ B/tok}$.
-- **KIVI-3 archive (`skip_radar = true`)**: $2 \times 13 \times 4 = 104\text{ B/tok}$ codes $+ 2 \times 128 \times 2 / 64 = 8\text{ B/tok}$ K meta $+ 2 \times 4 \times 2 = 16\text{ B/tok}$ V meta $= \mathbf{128\text{ B/tok}}$ ($4.0\times$ asymptotic compression per layer; $r \approx 0.250$).
-- **KIVI-3 + $M_{\text{IR}}$ INT8 radar (`skip_radar = false`)**: $+ (4 \times 128 + 4 \times 4 + 4)/64 = 8.3\text{ B/tok} \Rightarrow \mathbf{136.3\text{ B/tok}}$ ($r \approx 0.266$).
+For decoded vectors $\hat x_p^K,\hat x_p^V$, the reconstructed rows in the attention frame are
 
-Across $L$ folded attention layers at context length $C$, Fold-KV allocates:
-$$\text{VRAM}_{\text{fold}}(C) \approx L \cdot \min(C, 1028) \cdot b_{\text{f16}} + C \cdot b_{\text{f16}} + L \cdot C \cdot r \cdot b_{\text{f16}} + \text{fixed\_scratch}$$
-where the first term is the per-layer FP16 hot ring (`1028` rows), the second term is the single shared linear FP16 prefill/gather scratch layer, and the third term is the compressed archive. Compared against a fallback format costing $b_{\text{fb}} = f \cdot b_{\text{f16}}$ per token per layer ($f=1.0$ for `f16`, $f \approx 0.53$ for `q8_0`, $f \approx 0.27$ for `tq4`), Fold-KV uses less VRAM once:
-$$C > C^* \approx \frac{1028\, L}{L(f - r) - 1}$$
-For `f16` fallback ($f=1.0$), $C^*$ is roughly **1,800 tokens** on Qwen3.8-27B ($L=16$), **1,850 tokens** on NemoChonk ($L=8$, `skip_radar=true`), **2,100 tokens** on Glimmer/Flint, and **2,200 tokens** on Cascade-3 ($L=6$). Against `q8_0` fallback ($f \approx 0.53$), $C^*$ rises to ~5,000–6,000 tokens.
+$$
+\hat k_p=R(p)U_K^\top\hat x_p^K,\qquad \hat v_p=U_V^\top\hat x_p^V.
+$$
 
----
+The attention frame, also called the lab frame, retains the absolute rotation. A kernel may equivalently transform the nonrotary query or inverse-transform a weighted value sum because H32 is linear.
 
-## 2. Code Implementation Architecture
+### 1.3 Midpoint INT8 radar
 
-### 2.1 Core Files
+The equations below suppress the KV head index $h$ except on the calibration mean. They apply to shared page selection. An external token or block indexer uses the same payload but supplies its own selected positions.
+
+The shared selector divides each page into four sub-blocks of $b=16$ tokens. The mask $P$ keeps both members of a pair when its phase changes by less than a quarter turn across the sub-block. It also keeps every nonrotary channel.
+
+$$
+I=\{i<d_r/2:(b-1)\theta_i<\pi/2\},\qquad
+M_{\rm IR}=I\cup(I+d_r/2)\cup[d_r,d),\qquad P=\operatorname{diag}(\mathbf1_{M_{\rm IR}}).
+$$
+
+For $d_r=64$ and base $10^7$, pairs 5–31 survive, giving 54 rotary channels. An empty mask falls back to all channels. Let $x_p=P k_p^0$. Calibration uses the first complete cold page, independently of the size of the first ingest batch. For sub-block $s$ starting at $p_0=S+cB+bs$,
+
+$$
+\mu_h=\frac1B\sum_{p=S}^{S+B-1}x_p,\qquad
+\bar x_{cs}=\frac1b\sum_{p=p_0}^{p_0+b-1}x_p,\qquad
+C_{cs}=R(p_0+7.5)(\bar x_{cs}-\mu_h).
+$$
+
+This is an approximation to the position-dependent scores of the individual keys. The query stays in its post-RoPE frame. For $y=C_{cs}$ or $y=Pq_g$, use $a_y=\max(\|y\|_\infty,10^{-6})/127$ and $Q(y)=\operatorname{clip}(\operatorname{round}(y/a_y),-127,127)$.
+
+For attention scale $\alpha>0$, the page score below is in logit units. For $\alpha>10^{-7}$ the kernel ranks $D_{gc}=S_{gc}/\alpha$. The optional spread term uses $\nu_{cs}=\max(0,\overline{\|x_p\|^2}-\|\bar x_{cs}\|^2)/|M_{\rm IR}|$.
+
+$$
+S_{gc}=\max_s\left[
+\alpha a_{Pq_g}a_{C_{cs}}\,Q(Pq_g)^\top Q(C_{cs})
++\min\left(\tfrac12\alpha^2\|Pq_g\|^2\nu_{cs},4\right)\right].
+$$
+
+The spread bonus affects only ranking. Disabling it removes the second term.
+
+### 1.4 Per-head ranking, budget and refinement
+
+For $G=H_q/H_{\rm kv}$ query heads sharing a KV head, the default decode budget and automatic candidate count are
+
+$$
+k=\min\left(M,\operatorname{clamp}\left(\left\lfloor\sqrt{MG/4}+0.5\right\rfloor,24,192\right)\right),\qquad
+M_c=\min(M,2k,256).
+$$
+
+Each ranking pass standardizes the scores of each query head across its own candidate set $A$. The first pass considers all cold pages.
+
+$$
+\bar D_g=\frac1{|A|}\sum_{c\in A}D_{gc},\quad
+z_{gc}=\frac{D_{gc}-\bar D_g}{\sqrt{|A|^{-1}\sum_{c\in A}(D_{gc}-\bar D_g)^2}+10^{-6}},
+\quad z_c^{\rm shared}=\max_g z_{gc}.
+$$
+
+For a quota of $K$ pages, the first $\lceil K/2\rceil$ slots use the shared ranking. The other slots cycle through the heads from head zero, skipping duplicates. Radix selection and bitonic sorting use the full floating-point score. Only equal scores use ascending absolute page ID. The final page list is chronological. Exact ranking of these scores does not imply exact attention retrieval.
+
+If $M_c>k$, the first quota is $M_c$. Refinement scores the full uncentered reconstructed keys at their own positions. With $r_{gp}=q_g^\top\hat k_p$ and default $w=0.5$,
+
+$$
+S'_{gc}=(1-w)\max_{p\in c} r_{gp}
++w\max_{p,p+1\in c}\frac{r_{gp}+r_{g,p+1}}2.
+$$
+
+The two maxima can occur at different positions. The second pass sets $D_{gc}=S'_{gc}$ and standardizes over the shortlist, applies the quota $k$, and maps the winners to absolute page IDs. With refinement disabled or $M_c\le k$, the first pass directly selects $k$ pages.
+
+### 1.5 Split-K attention and dyadic residuals
+
+The explicit rows $E$ contain sinks, the hot tail and every row of the selected pages. For query head $g$, an explicit logit is $\ell_{gp}=\alpha q_g^\top k_p+b_{gp}$, using reconstructed keys and values for cold rows. The optional relative bias $b_{gp}$ applies within the model’s supported distance range.
+
+The default residual accounts for unselected pages. The encoder stores FP16 page means of **reconstructed** lab-frame keys and values, including the fitted gain, H32 reversal and absolute rotation. Each page has age $M-c$. Ages in $[2^j,2^{j+1})$ form a band. Four splits with four waves each divide the band into contiguous segments. Each segment excludes selected pages and skips empty groups.
+
+For a nonempty segment $A$ of remaining pages, average the stored page means to obtain $\bar k_A=|A|^{-1}\sum_{c\in A}F(B^{-1}\sum_{p\in c}\hat k_p)$ and analogously $\bar v_A$. Its token count and logit are
+
+$$
+m_A=B|A|,\qquad \ell_{gA}=\log m_A+\alpha q_g^\top\bar k_A.
+$$
+
+There is no variance bonus in this logit. For equal logits, the count factor preserves the segment’s softmax mass. With exact means and no relative bias, Jensen’s inequality gives $m_A\exp(\alpha q_g^\top\bar k_A)\le\sum_{p\in A}\exp(\alpha q_g^\top\hat k_p)$, where the sum ranges over the represented tokens. Quantization and FP16 rounding limit comparisons against original FP16 attention.
+
+Let $J$ contain the explicit rows and residual segments. The numerator uses each row value or segment mean. A learned sink with logit $\lambda_g$ contributes only to the denominator and differs from the pinned initial tokens.
+
+$$
+o_g=\frac{\sum_{j\in J}e^{\ell_{gj}}v_j}{e^{\lambda_g}+\sum_{j\in J}e^{\ell_{gj}}}.
+$$
+
+Omit the learned sink term when absent. For each split, online softmax stores its maximum $m$, shifted weight sum $l$ and shifted weighted vector $u$. The merge rescales each split by $e^{m-m_{\max}}$ before summation. A supplied output gate multiplies $o_g$ elementwise by its sigmoid.
+
+### 1.6 Causal tiled prefill
+
+For a batch beginning after $n_0$ rows, let $M_0$ be the number of pages already packed. The new batch starts at compact scratch offset $u=n_0-M_0B$. For a query at batch offset $i$, only positions $0\le p\le n_0+i$ are visible. The address rule is
+
+$$
+\operatorname{source}(p)=
+\begin{cases}
+\operatorname{scratch}[p] & p<S,\\
+\operatorname{archive}[p-S] & S\le p<S+M_0B,\\
+\operatorname{scratch}[p-M_0B] & p\ge S+M_0B.
+\end{cases}
+$$
+
+The kernel evaluates attention over all visible rows for dense prefill, or the caller’s causal position list for indexed prefill. It decodes keys and values into shared memory one tile at a time. Original positions determine RoPE and bias even when storage offsets change. With tile logits $x_i$, values $v_i$ and a running state $(m,l,u_v)$, the online update is
+
+$$
+m'=\max(m,\max_i x_i),\quad
+l'=e^{m-m'}l+\sum_i e^{x_i-m'},\qquad
+u_v'=e^{m-m'}u_v+\sum_i e^{x_i-m'}v_i.
+$$
+
+The final output before gating is $u_v/l$. A learned sink initializes the state with its logit, weight one and zero value. Otherwise the initial maximum is negative infinity and both accumulators start at zero. The GPU uses FP16 operands for paired dot products and FP32 accumulators, so small numerical differences from a dense FP32 reference are expected.
+
+### 1.7 Memory footprint and crossover
+
+For a KV head of width $d$, set $w_K=\lceil d/10\rceil$ and $w_V=\lceil d/10\rceil$ or $\lceil d/16\rceil$ for two-bit values. The archive cost per full-page token and head is
+
+$$
+a=4(w_K+w_V)+4d/B+4d/32\quad\text{bytes}.
+$$
+
+At $d=128$ the default costs 104 bytes for codes, 8 for key metadata and 16 for value metadata. That totals 128 bytes against 512 bytes for FP16. With shared selection, each page also stores $4d$ bytes of INT8 centroids, 16 bytes of scales, optionally 16 bytes of spread, $4d$ bytes of K/V means and $4(G+1)$ bytes of score scratch. At $G=16$ with spread this raises the per-row estimate to $128+1124/64\approx145.56$ bytes before fixed scratch.
+
+For context capacity $C$, $L$ layers, $H$ KV heads and $N_p=\max(16,\lceil C/B\rceil+2)$ allocated pages, let $a'$ include the per-row selection overhead when enabled. Let $b_{16}=4Hd$, $T$ be shared scratch rows and $F$ the total fixed scratch in bytes. A common geometry has approximate cost
+
+$$
+V_{\rm fold}\approx L\min(C,S+1024)b_{16}+Tb_{16}+LN_pBH a'+F.
+$$
+
+With $C$ above ring capacity and negligible page padding, the crossover against $b_f$ fallback bytes per row per layer is approximately
+
+$$
+C^*\approx\frac{[L(S+1024)+T]b_{16}+F}{L(b_f-Ha')},\qquad b_f>Ha'.
+$$
+
+Tiled scratch scales with the submitted batch and ring allowance. Native indexers and QSA caches need additional storage. Use the model’s fit calculation for an actual allocation decision.
+
+## 2. Implementation and lifecycle
+
+### 2.1 Source files
+
 | File | Responsibility |
-| :--- | :--- |
-| `src/kernels/fold_kv.cuh` | Constants (`FOLD_CHUNK_SIZE=64`, `FOLD_HOT_RING_CAP=1028`, `FOLD_MAX_D=256`, `FOLD_MAX_G=16`, `FOLD_MAX_K=32`), `fold_hot_slot`, `fold_kivi3_words`, `gfx906` intrinsics (`v_bfe_u32`, `v_dot4_i32_i8`, Wave64 DPP/swizzle reductions). |
-| `src/kernels/fold_kv.h` | `FoldKvCache` host class (`init`, `reset`, `ingest`, `materialize_prefill`, `materialize_sparse_prefill`, `ingest_prefill`, `wait_prefill_ingest`, `gather_kv`, `indexed_mqa_decode`, `decode_attn`), `FoldKvLayout` strided layout descriptor, and pure-host auto-routing estimators (`fold_kv_estimate_bytes`, `fold_kv_should_enable`, `fold_kv_resolve_fallback`). |
-| `src/kernels/fold_kv.hip` | All HIP kernels (`k_fold_v4_init_mu`, `k_fold_v4_pack_batch`, `k_fold_v4_unpack_cold`, `k_fold_v4_copy_hot_to_lin`, `k_fold_v4_copy_lin_to_lin`, `k_fold_v4_copy_lin_to_hot`, `k_fold_v4_gather_kv`, `k_fold_v4_indexed_mqa_tiles`, `k_fold_v4_prep_q`, `k_fold_v4_score_pages`, `k_fold_v4_refine_s15`, `k_fold_v4_select_pages`, `k_fold_v4_prep_q_prefill`, `k_fold_v4_score_pages_prefill`, `k_fold_v4_select_pages_prefill`, `k_fold_v4_decode_split`, `k_fold_v4_residual_split`, `k_fold_v4_combine`). |
-| `src/core/fit.h`, `src/core/fit.cpp` | `fold_kv_enabled(kv_type)` flag detection and Fold-KV-aware VRAM fit plans (`fit_qwen_est`, `fit_flint`, `fit_glimmer_est`). |
-| `tools/g9-gen.cpp`, `tools/g9-kld.cpp`, `tools/g9-server.cpp` | `--kv fold`, `--fold-kv`, and `--fallback-kv <mode>` CLI parsing. |
+| --- | --- |
+| `src/kernels/fold_kv.cuh` | Page geometry, Lloyd–Max codebooks, H32 and Wave64 reductions |
+| `src/kernels/fold_kv.h` | Cache interface, layout descriptors, tile reader and allocation estimates |
+| `src/kernels/fold_kv.hip` | Packing, calibration, scoring, refinement, residuals, split attention, QSA and rewind |
+| `src/kernels/fold_rank.inc` | Standardization, exact ranking and per-head quotas |
+| `src/kernels/fold_prefill.inc` | Causal and indexed tile loops |
+| `src/core/fit.cpp` | Model memory estimates and cache routing |
 
-### 2.2 Strided Layout & Prefill / Decode Lifecycle
-Backends store KV caches in different memory layouts (token-major `[T, Hkv, d]`, head-major `[Hkv, T, d]`, or interleaved `[T, 2, Hkv, d]`). `FoldKvLayout{row_stride, head_stride}` decouples all kernels from backend buffer layout without extra transposes:
-1. **Prefill (`nt > 1`)**:
-   - `wait_prefill_ingest` synchronizes the compute stream against any in-flight side-stream packing from the previous layer before writing the new chunk to the shared 1-layer FP16 scratch buffer (`fold_pf_k_`, `fold_pf_v_`).
-   - If `pbase > 0`, `materialize_sparse_prefill` (enabled by default; set `G9_FOLD_PF_SPARSE=0` for dense `materialize_prefill`) extracts up to 16 XAttention unaveraged strided query probes with Prism spectral RMS energy calibration, scores all cold pages via bath-centered `sdot4` + variance protection, selects the top-`G9_FOLD_PF_K` pages in $O(M)$ via a 64-bin histogram with edge pinning, unpacks those exact pages, and appends a FlashPrefill V2 zero-order mean-correction summary page (up to 64 temporal-bucket mean K/V tokens) covering all unselected cold pages before the hot tail and new chunk.
-   - `ingest_prefill` dispatches KIVI-3/H32 packing + radar indexing + hot-ring updates asynchronously on a refcounted per-device non-blocking side HIP stream (`G9_FOLD_ASYNC_INGEST=1`, default on), overlapping KV archival with the backend's native FP16 prefill attention kernel (`attention_pf2` / `k_attn_pf2`, with SpargeAttn Stage-2 wave-uniform online softmax $PV$ tile skip).
-2. **Decode (`nt == 1`)**:
-   - Backend writes the new token directly to `slot = fold_hot_slot(n_past, FOLD_HOT_SINK_CAP)` in its per-layer FP16 hot ring.
-   - `ingest` packs any page that just crossed the hot window boundary.
-   - **Radar path** (Qwen3.5, Glimmer, Flint, Cascade-3): `decode_attn` runs `prep_q -> score_pages -> refine_s15 -> select_pages -> decode_split (+ residual_split) -> combine` (with optional `G9_FOLD_STRIDE > 1` periodic page-selection reuse when `M` is unchanged). When `M == 0` or `M <= k_min` (short context where all history still fits inside the 1,028-row hot ring), `decode_attn` returns `false` and the backend runs its native dense FP16 FlashDecode directly on the hot ring.
-   - **Native-indexer path** (NemoChonk, `skip_radar = true`): NemoChonk's own sparse indexer selects top-$k$ token positions, and `indexed_mqa_decode` (`k_fold_v4_indexed_mqa_tiles`) fuses hot-ring FP16 reads and cold-archive Lloyd-Max K/V dequantization directly into NemoChonk's `attention_partials` tiles (`[heads, tiles, d+2]`) consumed by `merge_attention`, eliminating the per-layer `gather_kv -> FP16 scratch` round-trip during decode.
+### 2.2 Strided layout, prefill and decode
 
-### 2.3 Backend Integration Matrix
+`FoldKvLayout` records row and head strides in FP16 elements. The offset for channel $j$ of head $h$ at physical row $r$ is $r\,s_{row}+h\,s_{head}+j$. At decode, write the new KV pair to `fold_hot_slot` after preparing the ring. Shared attention uses the per-head page selection in section 1. Native indexers supply their own positions.
+
+`begin_prefill` copies sinks and the hot tail into batch scratch. Append current rows at `tile.prefix`. The tile reader uses absolute positions for causality and maps historical rows to either the packed archive or the compact FP16 slice. Call `ingest_prefill` after attention. Wait before reusing shared buffers. Before a single-token write, call `prepare_ring` to restore archived rows if the conversation was shortened. Scratch grows with the largest submitted batch plus the ring allowance. Rewind recovers previously quantized rows. A partial archived page can retain quantization error from its original page fit. Replay from an earlier complete page when the application requires a fresh prefix fit.
+
+The generic kernel shares a 32-key tile among 64 queries. Cascade uses its own PF2 layout. NemoChonk retains native indexed positions and reads two 128-channel slices for a 256-channel key. Qwen4 retains its block cache. A per-layer HIP event protects QSA writes and reads. The next group's index scores can run during unpack because they use separate storage from the selected block IDs.
+
+### 2.3 Backend integration matrix
+
 | Backend | Source Files | Folded Layers | Layout (`row_stride`, `head_stride`) | Radar | Native Fallback Modes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Qwen3.5 / Qwen3.8** | `src/models/qwen3.8-27b/qwen35.hip` | Full attention layers (`!is_recr`, trunk) | Token-major `(Hkv*d, d)` | Enabled (`d=256`, partial RoPE `rope_dims=64`) | `f16`, `q8_0`, `tq4` (`hd=256, gqa<=8`) |
@@ -104,51 +212,32 @@ Backends store KV caches in different memory layouts (token-major `[T, Hkv, d]`,
 | **Flint** | `src/models/flint/flint.hip` | Full NoPE layers (`!swa && !rope`) | Head-major `(d, rows*d)` | Enabled (`d=128/256`, NoPE, learned `d_sink`) | `f16` |
 | **Nemotron-Cascade-3** | `src/models/nemotron-cascade3/cascade.hip` | 6 NoPE attention layers (`Hkv=2, G=16`) | Interleaved `(512, 128)` | Enabled (`d=128`, NoPE) | `f16` |
 | **NemoChonk** | `src/models/nemochonk/nemochonk.hip` | 8 indexed MQA layers (`d=256` split as `2 x 128`) | Token-major `(d, 128)` | Disabled (`skip_radar=true`, fused `indexed_mqa_decode`) | `f16` |
-| **Qwen4 (QSA)** | `src/models/qwen4/qwen4.hip` | 10 QSA attention layers (`H=16, Hkv=2, d=256`) | In-VRAM QSA Fold-KV archive (`4096` ring + `8192` block cache) | Native QSA pooled indexer (`rope_dims=64`) | `f16` |
-| **Inkling 2 Mini** | `src/models/inkling/inkling.hip` | 8 looped full-attention visits (blocks `5, 11, 17, 23`) | Token-major `(Hkv*d, d)` (`Hkv=8, G=3, d=128`) | Enabled (`d=128`, NoPE `rope_dims=0`) | `f16` |
+| **Qwen4 (QSA)** | `src/models/qwen4-35b-a3b/qwen4_qsa.inc` | 10 QSA attention layers (`H=16, Hkv=2, d=256`) | In-VRAM QSA Fold-KV archive (`4096` ring + `8192` block cache) | Native QSA pooled indexer (`rope_dims=64`) | `f16`, `q8_0`, `tq4` for supported geometry |
+| **Inkling 2 Mini** | `src/models/inkling-2-mini/inkling.hip` | 8 looped full-attention visits (blocks `5, 11, 17, 23`) | Head-major `(d, rows*d)` (`Hkv=8, G=3, d=128`) | Enabled (`d=128`, NoPE `rope_dims=0`) | `f16`, `q8_0` |
 
----
+## 3. Routing and controls
 
-## 3. Auto-Routing & Fallback Approach
+Ruby compares Fold storage with the backend’s supported fallback. Choose a fallback with `--fallback-kv` or `G9_FOLD_FALLBACK_KV`. The available formats are `f16`, `q8_0`, `tq4` and `f16-q8_0`, subject to the backend. Unsupported choices resolve to FP16. The shared routing check requires more than one eligible layer, a context larger than the hot ring and lower estimated memory use. Qwen4 uses its own QSA estimate. The KLD runner sets `G9_FOLD_FORCE=1` for Fold unless explicitly overridden.
 
-Passing `--kv fold` (or `--fold-kv` / `G9_KV=fold` / `G9_FOLD_KV=1`) always routes to the **most memory-conservative KV representation** for the target context length:
-
-1. **Default fallback is `f16`**.
-2. **Optional user override**: `--fallback-kv <f16|q8_0|tq4|f16-q8_0>` (or `G9_FOLD_FALLBACK_KV=<mode>`) lets the user choose a different fallback format when supported by the loaded model. If the requested fallback is unsupported by that backend (for example `--fallback-kv q8_0` on NemoChonk, Cascade-3, or Flint, or `--fallback-kv tq4` on Glimmer), Ruby logs a warning and clamps to `f16`.
-3. **Exact VRAM comparison**: Each backend calls `fold_kv_should_enable(...)`, comparing `fold_kv_estimate_bytes(...)` against `n_folded * max_ctx * fold_kv_fallback_bytes_per_tok(...)`.
-   - If `max_ctx <= 1028` or `fold_bytes >= fallback_bytes`, the backend routes transparently to the fallback mode (restoring full native behavior including HIP decode graphs and multi-slot support where available) and prints:
-     ```text
-     <backend>: --kv fold auto-routed to <fb> at ctx=<C> (fold <X> MB >= <fb> <Y> MB; set G9_FOLD_FORCE=1 to force)
-     ```
-   - If `fold_bytes < fallback_bytes`, Fold-KV v4.4 activates.
-4. **Forced override**: Setting `G9_FOLD_FORCE=1` bypasses the crossover gate and forces Fold-KV even at short context. `g9-kld` automatically sets `G9_FOLD_FORCE=1` (without overwriting an explicit `G9_FOLD_FORCE=0`) when `--kv fold` is passed so short-chunk (`c=512` / `c=1024`) KLD tests still exercise the Fold-KV kernels.
-
-### Environment & CLI Knobs
-| Flag / Env Var | Default | Effect |
-| :--- | :--- | :--- |
-| `--kv fold` / `--fold-kv` / `G9_FOLD_KV=1` | off | Enable memory-conservative Fold-KV routing. |
-| `--fallback-kv <mode>` / `G9_FOLD_FALLBACK_KV` | `f16` | Fallback KV mode when Fold-KV is not smaller (`f16`, `q8_0`, `tq4`, `f16-q8_0`). |
-| `G9_FOLD_FORCE=1` | `0` (`1` in `g9-kld`) | Force Fold-KV even below the VRAM crossover point. |
-| `G9_FOLD_KMIN` / `G9_FOLD_KMAX` | `8` / `16` | Adaptive unfolded cold-page bounds per KV head (max `32`). |
-| `G9_FOLD_PR_TAU` | `0.7` | Softmax temperature on top-$K$ z-scores for Participation Ratio. |
-| `G9_FOLD_RESIDUAL` | `0` | Opt-in zero-drop value moment residual over pruned cold pages (`1` to enable for diffuse/summarization workloads). |
-| `G9_FOLD_RES_VAR` | `0.0` | Optional second-order diagonal key variance weight $\lambda_{\text{var}} \in [0, 1]$ in residual logits (`0.0` default = first-order Jensen lower bound). |
-| `G9_FOLD_V2` | `0` | Asymmetric `K3 / V2` mode: 4-level Gaussian Lloyd-Max 2-bit values (`16` codes/`uint32_t`). |
-| `G9_FOLD_H32` | `1` | Normalized order-32 Sylvester–Hadamard (`H32`) block rotation before 3-bit Lloyd-Max quantization on all `V` dims and NoPE `K` dims (`[align32(rope_dims), d)`). |
-| `G9_FOLD_SPREAD` | `1` | Log-normal within-sub-block variance spread bonus ($+\sigma_{hj}^2/2$, capped at `4.0` logits) in `score_pages` to surface diluted needle sub-blocks. |
-| `G9_FOLD_COLD_K_GAIN` | `1.0172` | MMSE Cold-K Temperature Equalization multiplier ($1/(1 - D_3)$) applied to cold dequantized keys in `decode_split` and `indexed_mqa_decode` (`1.0` to disable). |
-| `G9_FOLD_S15_K` | `24` | Stage-1.5 exact cold-token pre-RoPE refinement candidate count (`0` to disable, max `128`). |
-| `G9_FOLD_S15_PAIR` | `0.50` | Coherent adjacent-token pair weight $w_{\text{pair}}$ in Stage-1.5 refinement ($\max(s_t, w_{\text{pair}}(s_t + s_{t+1}))$, `0.0` for single-token max only). |
-| `G9_FOLD_HT_TAIL` | `0` | Opt-in exact systematic PPS Horvitz–Thompson tail survey (`0..8` extra cold pages per step with logit shift $\delta_j = -\log \pi_j$, Philox4x32-10). |
-| `G9_FOLD_STRIDE` | `1` | Periodic cold-page radar stride (`1..16`); when `> 1` and `M` is unchanged, reuses `d_sel_pages` across steps to amortize scoring/selection. |
-| `G9_FOLD_ASYNC_INGEST` | `1` | Overlap `ingest_prefill` (KIVI-3/H32 packing + hot-ring copy) on a per-device non-blocking side HIP stream concurrent with prefill attention. |
-| `G9_FOLD_PF_SPARSE` | `1` | Default-on block-sparse prefill compaction (`materialize_sparse_prefill`: XAttention strided probes + Prism RMS calibration + FlashPrefill V2 histogram top-$k$ & zero-order mean summary page; set `0` for dense). |
-| `G9_FOLD_PF_K` | `48` | Top-$k$ cold pages materialized per KV head when `G9_FOLD_PF_SPARSE=1` (range `8..128`). |
-| `G9_CASCADE_PF2` | `1` | Tiled GQA-shared FP16 FlashPrefill (`attention_pf2`) on Cascade-3 (`0` to fall back to the 1-query/block kernel). |
-
----
+| Control | Default | Effect |
+| --- | --- | --- |
+| `G9_FOLD_FORCE` | 0 | Set 1 to override the memory crossover check. |
+| `G9_FOLD_FALLBACK_KV` | f16 | Choose an engine-supported cache format when Fold uses more memory. |
+| `G9_FOLD_H32` | 1 | Apply the order-32 Hadamard transform. |
+| `G9_FOLD_SPREAD` | 1 | Account for variation inside each radar sub-block. |
+| `G9_FOLD_STRIDE` | 1 | Reuse selections across consecutive steps with unchanged page count. |
+| `G9_FOLD_KMIN`, `G9_FOLD_KMAX` | 24, 192 | Set lower and upper limits. An explicit smaller upper limit also lowers the minimum. |
+| `G9_FOLD_VALUE_BITS` | 3 | Set 2 to use two-bit values. Keys use three bits. |
+| `G9_FOLD_REFINE_PAIR` | 0.5 | Set the weight of adjacent-token scoring during refinement. |
+| `G9_FOLD_REFINE_K` | automatic | Use -1 for automatic selection or a positive count up to 256. Zero disables refinement. |
+| `G9_FOLD_RESIDUAL` | 1 | Zero omits residual bins for comparison. |
+| `G9_FOLD_COLD_K_GAIN` | 1.0177 | Adjust K residual scaling. |
+| `G9_FOLD_ASYNC_INGEST` | 1 | Zero keeps ingest and QSA transfers on the caller stream. |
+| `G9_CASCADE_PF2` | 1 | Zero uses the general tiled Fold path for Cascade. |
 
 ## 4. Observed Measurements (AMD Instinct MI50 32 GB, `gfx906`)
+
+> **Scope of the measurements.** The tables, charts and failure analysis in sections 4.1–4.10 describe the recorded CI run. Its page budgets, timings, failure modes and causal interpretations belong to that experiment. Sections 1–3 describe the implementation in this checkout.
 
 All **7** Fold-KV-compatible backends were benchmarked across a unified stepped context sweep from **16K to model max context (256K or 1M tokens)** with stepped multi-needle NIAH (**10 → 640 needles**, doubling at every step across varying depths) on dual AMD Instinct MI50 32 GB GPUs (`gfx906`) capped at **178 W** each (`CI run 52921033388`, `ruby-gfx906@846c32b`), comparing native **`--kv f16`** against **`--kv fold`** (`fold_baseline`).
 
@@ -175,6 +264,8 @@ All **7** Fold-KV-compatible backends were benchmarked across a unified stepped 
 | VRAM Usage | Needle Recall |
 | :---: | :---: |
 | ![Qwen3.8-27B VRAM Usage](charts/qwen38_vram.svg) | ![Qwen3.8-27B Needle Recall](charts/qwen38_needle.svg) |
+
+**Fold-KV Sensitivity Assessment (Cliff at 256K / 160 Needles):** Qwen3.8-27B is near-lossless under Fold-KV through `128K` (`0.0 pp` delta at `16K/32K/64K`; `-1.2 pp` at `128K`, `79/80` vs `80/80`) while cutting peak VRAM by `5.3 GB` and accelerating decode by `+27.0%`. Sensitivity appears abruptly at `256K` (`160` needles across `3,775` cold pages), where recall drops `-97.5 pp` (`2.5%` vs `100.0%`). Because `k_eff=[8,16]` exposes at most `1,024` cold tokens per KV head per step, spreading `160` independent needles across `241,810` tokens exceeds the active page budget even though partial RoPE (`rope_dims=64` of `d=256`, `G=6`) keeps radar scoring accurate up to `80` needles.
 
 ### 4.2 NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS
 8 folded indexed MQA layers (`d=256` packed as `2 x 128`, `skip_radar=true`, fused `indexed_mqa_decode`, max ctx `1,048,576`):
@@ -234,6 +325,8 @@ All **7** Fold-KV-compatible backends were benchmarked across a unified stepped 
 | :---: | :---: |
 | ![Muse-Glimmer VRAM Usage](charts/glimmer_vram.svg) | ![Muse-Glimmer Needle Recall](charts/glimmer_needle.svg) |
 
+**Fold-KV Sensitivity Assessment (High-Context Decay from 128K+):** Glimmer holds `100.0%` at `16K` and `64K` (`-10.0 pp` at `32K`, `18/20`), then degrades steadily once needle density rises past `64K`: `-13.8 pp` at `128K` (`86.2%` vs `100.0%`), `-60.6 pp` at `256K` (`38.8%` vs `99.4%`), `-97.5 pp` at `512K` (`0.0%` vs `97.5%`), and `-28.8 pp` at `1M` (`15.6%` vs `44.4%`). Its `13` folded global NoPE layers (`rope_dims=0`) have extreme `G=16` GQA fan-out across only `Hkv=2` KV heads (`d=128`), so every missed cold page simultaneously starves `16` query heads, and `k_eff=[8,16]` cannot span `160–640` distributed needles across `3,141–12,729` cold pages.
+
 ### 4.4 Flint v1.1 (`flint-v1.1-UD-Q4_K_XL`)
 14 folded full NoPE layers + 35 SWA layers (`H=32, Hkv=4, G=8, d=128`, `rope_dims=0`, learned `d_sink`, max ctx `262,144`):
 
@@ -257,6 +350,8 @@ All **7** Fold-KV-compatible backends were benchmarked across a unified stepped 
 | VRAM Usage | Needle Recall |
 | :---: | :---: |
 | ![Flint VRAM Usage](charts/flint_vram.svg) | ![Flint Needle Recall](charts/flint_needle.svg) |
+
+**Fold-KV Sensitivity Assessment (Severe Early Sensitivity from 32K):** Flint v1.1 matches `f16` at `16K` (`10/10`, `0.0 pp`), then drops `-90.0 pp` at `32K` (`10.0%` vs `100.0%`, `2/20`) and `-60.0 pp` at `64K` (`15.0%` vs `75.0%`, `6/40`), with a partial recovery at `128K` (`68.8%` vs `100.0%`, `-31.2 pp`, `55/80`) before both modes collapse at `256K` (`1.2%` vs `0.0%`). Flint combines `14` full NoPE layers (`rope_dims=0`, `Hkv=4, G=8, d=128`) with learned per-head attention sink logits (`d_sink`), making softmax mass allocation between `d_sink` and pruned KIVI-3 cold pages acutely sensitive to cold-key quantization variance and page-selection misses.
 
 ### 4.5 Nemotron-Labs-Cascade-3-30B-A3B (`IQ4_NL`)
 6 folded NoPE attention layers + 23 Mamba2 + 23 MoE FFN layers (`H=32, Hkv=2, G=16, d=128`, `rope_dims=0`, max ctx `1,048,576`):
@@ -285,6 +380,8 @@ All **7** Fold-KV-compatible backends were benchmarked across a unified stepped 
 | VRAM Usage | Needle Recall |
 | :---: | :---: |
 | ![Cascade-3 VRAM Usage](charts/cascade3_vram.svg) | ![Cascade-3 Needle Recall](charts/cascade3_needle.svg) |
+
+**Fold-KV Sensitivity Assessment (Most Sensitive — Immediate Collapse at 16K):** Cascade-3 exhibits the steepest Fold-KV recall degradation of all 7 backends: `-60.0 pp` already at `16K` (`20.0%` vs `80.0%`), `-55.0 pp` at `32K` (`5.0%` vs `60.0%`), `-80.0 pp` at `64K` (`0.0%` vs `80.0%`), `-81.2 pp` at `128K` (`0.0%` vs `81.2%`), and `-40.0 pp` at `256K` (`0.6%` vs `40.6%`), while both modes saturate near `0%` at `512K–1M`. Two architectural factors compound here: only `6` NoPE attention layers (`rope_dims=0`) carry all exact long-range retrieval across a 52-layer Mamba2/MoE hybrid, and each layer has `G=16` GQA fan-out over just `Hkv=2` KV heads (`d=128`), leaving zero layer-level redundancy when radar pruning or 3-bit quantization perturbs attention logits. Under `fold_baseline` (`G9_CASCADE_PF2=0`), prefill also regresses `-9.1%` to `-35.4%` (`+53.9 min` at `1M`), which is the primary target of the `feat/kv-fold-prefill` optimizations.
 
 ### 4.6 Qwen4-35B-A3B (`GSQ-RCO-IQ2_S`, QSA)
 10 QSA attention + 30 GDN layers (`H=16, Hkv=2, d=256, rope_dims=64`, in-VRAM QSA Fold-KV archive with auto-routing below 64K, max ctx `1,048,576`):
@@ -342,62 +439,201 @@ All **7** Fold-KV-compatible backends were benchmarked across a unified stepped 
 | :---: | :---: |
 | ![Inkling VRAM Usage](charts/inkling_vram.svg) | ![Inkling Needle Recall](charts/inkling_needle.svg) |
 
+**Fold-KV Sensitivity Assessment (Non-Monotonic Looped-Attention Sensitivity):** Inkling holds near-parity through `64K` (`100.0%` at `16K/32K`; `-5.0 pp` at `64K`, `38/40`), suffers an isolated dip at `128K` (`-85.0 pp`, `15.0%` vs `100.0%`, `12/80`), rebounds strongly at `256K` (`-6.9 pp`, `92.5%` vs `99.4%`, `148/160`), and collapses at `512K` (`-97.5 pp`, `0.6%` vs `98.1%`) and `1M` (`0.8%`, where `f16` OOMs). Because Inkling loops `4` weight-shared full NoPE attention blocks twice (`8` visits, `Hkv=8, G=3, d=128, rope_dims=0`), radar pruning and 3-bit KIVI quantization errors feed back across recurrent loop iterations, causing sharp regime transitions when page selection misses a subset of needle blocks.
+
+### 4.8 Cross-Model Fold-KV Sensitivity Summary
+Ranked from most sensitive to least sensitive based on NIAH recall delta (`fold_baseline` vs `f16`) across the `16K`–`1M` stepped sweep:
+
+| Model | Sensitivity Tier | Folded Arch (`L`, `Hkv`, `G`, `rope_dims`) | First Recall Drop (`>5 pp`) | Peak Recall Delta vs `f16` | Primary Mechanism |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **Cascade-3** | **Severe (Immediate)** | `6` NoPE, `Hkv=2, G=16, r=0` | `16K` (`-60.0 pp`) | `-81.2 pp` (`128K`) | Only 6 attention layers + `G=16` fan-out; zero layer redundancy |
+| **Flint v1.1** | **High (Early)** | `14` NoPE, `Hkv=4, G=8, r=0` + `d_sink` | `32K` (`-90.0 pp`) | `-90.0 pp` (`32K`) | Learned `d_sink` logit competition against quantized/pruned cold pages |
+| **Inkling-2-Mini** | **Moderate–High (Non-Monotonic)** | `8` looped NoPE, `Hkv=8, G=3, r=0` | `128K` (`-85.0 pp`) | `-97.5 pp` (`512K`) | Error compounding across looped weight-shared attention visits |
+| **Muse-Glimmer** | **Moderate–High (Long-Ctx)** | `13` NoPE, `Hkv=2, G=16, r=0` | `32K` (`-10.0 pp`) | `-97.5 pp` (`512K`) | `G=16` fan-out on `Hkv=2`; `160–640` needles exceed `k_eff=[8,16]` |
+| **Qwen3.8-27B** | **Low–Moderate (256K Cliff)** | `16` partial-RoPE, `Hkv=4, G=6, r=64` | `256K` (`-97.5 pp`) | `-97.5 pp` (`256K`) | Near-lossless to `128K` (`-1.2 pp`); `160` needles exceed `k_eff<=16` |
+| **NemoChonk** | **Minimal (Native Indexer)** | `8` indexed MQA, `skip_radar=true` | `256K` (1-tok EOS) | `+0.3 pp` (`512K`) | Native FP16 sparse indexer handles retrieval; KIVI-3 payload only |
+| **Qwen4 (QSA)** | **Minimal (Native QSA)** | `10` QSA, `Hkv=2, G=8, r=64` | None (`0.0 pp` to `256K`) | `0.0 pp` (`16K–256K`) | Native QSA pooled indexer; `fold` survives `1M` where `f16` OOMs |
+
+### 4.9 CI Sweep Wall-Clock & Time-Sink Analysis (`CI run 52921033388`)
+Full wall-clock accounting for the 7-model stepped sweep (`gpu-fold-kv-max-ctx-sweep.yml`, job `163840931271`, `2026-12-31T07:08:17Z` → `2027-01-01T00:25:52Z`, **17.29 h / 62,255 s** on dual 178 W MI50s):
+
+- **Critical-path compute (`sum max(t_f16, t_fold)`)**: **16.37 h (58,922 s) — 94.6%** of total wall time
+  - **Prefill**: **15.11 h (54,406 s) — 87.4%** of total wall time (`92.3%` of compute)
+  - **Decode**: **1.25 h (4,516 s) — 7.3%** of total wall time (`7.7%` of compute)
+- **Non-compute overhead** (CMake/Ninja/ccache build, `kv-fold-gfx906` ctest, 86 NVMe model loads, prompt generation, NIAH scoring, OOM exits, artifact upload): **55.5 min (3,333 s) — 5.4%** (~38–40 s per step pair; CMake+ccache build takes only seconds)
+- **Single-GPU idle / straggler waste (`sum |t_f16 - t_fold|`)**: **4.40 h (15,838 s)** where one MI50 sat completely idle waiting at the per-step `wait` barrier
+
+#### By Model (Critical-Path Time)
+| Model | Critical-Path Time | Share of Job | Prefill / Decode | Idle GPU Wait |
+| :--- | :---: | :---: | :---: | :---: |
+| `glimmer` | **5.65 h** | `32.7%` | `5.29 h` (`93.8%`) / `21.1 m` (`6.2%`) | `6.7 m` |
+| `inkling` | **3.97 h** | `23.0%` | `3.70 h` (`93.2%`) / `16.2 m` (`6.8%`) | **`162.0 m` (`2.70 h`)** |
+| `cascade3` | **3.60 h** | `20.8%` | `3.49 h` (`96.9%`) / `6.7 m` (`3.1%`) | **`59.7 m` (`1.00 h`)** |
+| `qwen38` | `1.09 h` | `6.3%` | `1.00 h` (`91.4%`) / `5.6 m` (`8.6%`) | `2.7 m` |
+| `nemochonk` | `1.04 h` | `6.0%` | `0.85 h` (`81.0%`) / `11.9 m` (`19.0%`) | `4.9 m` |
+| `qwen4` | `0.75 h` | `4.4%` | `0.57 h` (`75.7%`) / `11.0 m` (`24.3%`) | **`27.4 m`** |
+| `flint` | `0.26 h` | `1.5%` | `0.21 h` (`82.4%`) / `2.8 m` (`17.6%`) | `0.6 m` |
+
+*(Top 3 models — `glimmer`, `inkling`, `cascade3` — account for **13.22 h / 76.5%** of the entire run.)*
+
+#### By Context Length (Critical-Path Time)
+| Context | `16K` | `32K` | `64K` | `128K` | `256K` | `512K` | `1M` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Time** | `0.07 h` | `0.14 h` | `0.31 h` | `0.75 h` | **`2.08 h`** | **`3.53 h`** | **`9.48 h`** |
+| **Share** | `0.4%` | `0.8%` | `1.8%` | `4.3%` | `12.0%` | `20.4%` | **`54.8%`** |
+
+*(`512K` + `1M` account for **13.01 h / 75.2%** of the run; `16K`–`128K` combined take **1.27 h / 7.3%**.)*
+
+#### Top Single-Step Time Sinks & Structural Causes
+1. **`glimmer @ 1M` (`3.85 h`, `22.2%`)**: `f16` `227.1 m` (`13,041.5 s` pf / `582.9 s` dec) vs `fold` `230.7 m` (`13,073.9 s` pf / `768.3 s` dec; hit `20,992`-token cap).
+2. **`inkling @ 1M` (`2.62 h`, `15.1%`)**: `f16` OOMed immediately (`exit=2`), stranding GPU 0 idle for **`2.62 h`** while `fold` ran solo (`9,054.7 s` pf / `373.3 s` dec).
+3. **`cascade3 @ 1M` (`2.60 h`, `15.0%`)**: `f16` `111.3 m` (`5,899.6 s` pf / `778.0 s` dec) vs `fold_baseline` `155.9 m` (`9,132.1 s` pf / `223.5 s` dec), stranding GPU 0 idle for **`44.6 m`** due to `G9_CASCADE_PF2=0` (`+53.9 m` prefill overhead; `+12.7 m` at `512K`).
+4. **Lockstep dual-GPU barrier**: Synchronous per-step `wait PID_F16; wait PID_FOLD` wasted **4.40 h** of single-GPU compute across OOM mismatches (`inkling @ 1M`, `qwen4 @ 1M`: `25.3 m` idle) and prefill asymmetry (`cascade3 @ 1M/512K`). Switching CI workflows to a dynamic 2-GPU work queue eliminates this idle time (~`2.2 h` wall-time savings).
+5. **Runaway decode cap (`N_NEEDLES * 32 + 512`)**: At `1M` (`640` needles), `20,992` max generated tokens caused non-EOS runs (`glimmer @ 1M fold`, `cascade3 @ 1M f16`, `inkling @ 1M fold`, `qwen4 @ 1M fold`) to burn `6–13 min` per run in decode. Tightening the budget to `N_NEEDLES * 18 + 512` (`12,032` tokens at `1M`, well above the highest observed valid `13.4` tok/needle recall) cuts worst-case runaway decode by `~43%`.
+
+### 4.10 Grouped Zone Retrieval Failure Analysis (`CI run 52921033388`)
+Mapping every model's printed `Zone <N>: <value>` lines back to their exact prompt-depth quintiles (needles are placed uniformly across `5%–95%` of the prompt) isolates **three distinct failure mechanisms** behind the aggregate NIAH scores:
+
+| Grouped Zone Recall by Prompt Position | Fold-KV Miss Concentration |
+| :---: | :---: |
+| ![Grouped Zone Recall by Prompt Position](charts/fold_kv_zone_retrieval_aggregate.svg) | ![Fold-KV Miss Concentration](charts/fold_kv_zone_miss_distribution.svg) |
+| **Per-Run Positional Recall (Fold-KV)** | **Positional Signature Contrast (KV Decay vs. CoT Cutoff)** |
+| ![Per-Run Fold-KV Recall Across Quintiles](charts/fold_kv_zone_retrieval_per_run.svg) | ![Opposite Positional Profiles](charts/fold_kv_failure_modes_contrast.svg) |
+
+#### 1. True Positional Retrieval Decay (Early-to-Mid Prompt Misses)
+Across the five clean partial-recall runs where models retrieved from context without hitting an arithmetic cliff or decode-cap cutoff (`qwen38 @ 131K`, `glimmer @ 32K`, `glimmer @ 131K`, `inkling @ 64K`, `inkling @ 262K` — `380` needles total, `76` per quintile), **26 of 28 Fold-KV misses (`92.9%`) occur in the first 60% of the prompt**, while the last 40% retains `97.4%–100.0%` recall:
+
+| Position in Prompt | Native `f16` | Fold-KV | Fold-KV Misses | Share of Misses |
+| :--- | :---: | :---: | :---: | :---: |
+| **First 20%** (`5%–23%`) | `76/76` (`100.0%`) | `65/76` (`85.5%`) | `11` | `39.3%` |
+| **20–40%** (`23%–41%`) | `76/76` (`100.0%`) | `67/76` (`88.2%`) | `9` | `32.1%` |
+| **40–60%** (`41%–59%`) | `76/76` (`100.0%`) | `70/76` (`92.1%`) | `6` | `21.4%` |
+| **60–80%** (`59%–77%`) | `76/76` (`100.0%`) | `76/76` (`100.0%`) | `0` | `0.0%` |
+| **Last 20%** (`77%–95%`) | `75/76` (`98.7%`) | `74/76` (`97.4%`) | `2` | `7.1%` |
+
+Representative per-run quintile breakdowns:
+
+| Position in Prompt | `glimmer @ 131K` (`f16` / `fold`) | `glimmer @ 131K` Missed Zones (`fold`) | `inkling @ 262K` (`f16` / `fold`) | `inkling @ 262K` Missed Zones (`fold`) |
+| :--- | :---: | :--- | :---: | :--- |
+| **First 20%** | `16/16` / `11/16` | `143, 156, 211, 238, 252` | `32/32` / `29/32` | `162, 176, 231` |
+| **20–40%** | `16/16` / `12/16` | `279, 293, 307, 334` | `32/32` / `28/32` | `681, 708, 913, 927` |
+| **40–60%** | `16/16` / `14/16` | `498, 634` | `32/32` / `28/32` | `1022, 1186, 1213, 1282` |
+| **60–80%** | `16/16` / `16/16` | — | `32/32` / `32/32` | — |
+| **Last 20%** | `16/16` / `16/16` | — | `31/32` / `31/32` | `2223` (`f16` missed `2182`) |
+
+- `qwen38 @ 131K` (`79/80` Fold-KV): single miss (`Zone 75`) falls in the **First 20%**.
+- `inkling @ 64K` (`38/40` Fold-KV): both misses (`Zones 44, 126`) fall in the **First 20%** (`6/8`), with `32/32` across `20%–100%`.
+- `cascade3` (`16K–131K` native `f16`): even native `f16` degrades predominantly in the **First 20%** (`131K` garbles `Zones 61–156`, then recovers to near-`100%` across `20%–100%`).
+- **Root cause**: Cold-page top-$k$ radar routing (`k_eff=[8,16]`) under-selects the earliest archived pages when competing against hundreds of cold pages, whereas later zones benefit from proximity to the FP16 hot ring and stronger radar scores.
+
+#### 2. Linear-Extrapolation Drift (Explains `0%–15%` Cliff Runs)
+Because `make_niah_prompt` generates coefficients linearly (`coeff(z) = 1000 + 17 * z`), models explicitly spot the formula (e.g., `glimmer @ 32K f16` verifies `value = 1000 + 17 * zone` in its CoT) and extrapolate sequentially rather than attending back to every cold page. Once Fold-KV perturbs one initial anchor or step delta, **every subsequent line drifts off regardless of prompt position**:
+- **`qwen38 @ 262K` Fold-KV (`4/160`)**: nails `Zone 122: 3074`, then steps `+126` per line (`3200, 3326, 3452...`) through `Zone 5556`.
+- **`glimmer @ 262K` Fold-KV (`62/160`)**: drifts by `±17/34` between round zone numbers and re-anchors at `1500, 1650, 1800, 1950`, artificially inflating misses in the last 40%.
+- **`glimmer @ 524K` Fold-KV (`0/320`)**: starts at wrong anchor `Zone 243: 8395` and steps `+17` per line for the remainder of the output.
+- **`glimmer @ 1M` (`f16` `284/640`, Fold-KV `100/640`)**: `f16` recalls nearly `100%` of the first `~45%` (`Zones 486–4540`) before drifting by `+17` from `Zone 4554` onward (`0%` in the last 40%); Fold-KV gets scattered hits in the first `35%`, then loops at `Zone 8540`.
+- **`inkling @ 131K/524K/1M` Fold-KV (`12/80`, `2/320`, `5/640`)** and **`cascade3` Fold-KV (`16K–262K`)**: anchor on 1–2 early zones, then hallucinate a constant wrong delta (`+71/+102`, `+170`, `+125/+290`).
+
+#### 3. CoT Decode-Budget Exhaustion (False Tail Failure on `flint`)
+`flint` derives `1000 + 17 * z` inside `<think>` tokens and computes each zone in ascending order. When it exhausts `run_gen`, the positional profile is the **exact inverse** of KV retrieval decay (`100%` early → `0%` late):
+
+| Position in Prompt | `flint @ 64K` (`f16`, `30/40`) | `flint @ 131K` (`fold_baseline`, `55/80`) |
+| :--- | :---: | :---: |
+| **First 20%** | `8/8` (`100%`) | `16/16` (`100%`) |
+| **20–40%** | `8/8` (`100%`) | `16/16` (`100%`) |
+| **40–60%** | `8/8` (`100%`) | `16/16` (`100%`) |
+| **60–80%** | `6/8` (`75%`, cut off at `Zone 440`) | `7/16` (`44%`, cut off at `Zone 812`) |
+| **Last 20%** | `0/8` (`0%`) | `0/16` (`0%`) |
+
+At `32K` (`2/20`), `64K` (`6/40`), and `262K` (`2/160`) Fold-KV, `flint` exhausts its decode budget enumerating sections or looping inside `<think>` before emitting the answer list.
+
+#### Benchmark Design Takeaway
+Replacing `coeff = 1000 + i * 17` in `make_niah_prompt` with a deterministic pseudo-random per-zone value (e.g., `10000 + ((i * 7919 + 104729) % 89999)`) eliminates both arithmetic shortcutting and cascading drift, ensuring future sweeps measure pure positional KV retrieval across all 5 quintiles.
+
 ---
 
-## 5. Caveats, Drawbacks, and Bottlenecks
+### 4.11 Additional recorded measurements
 
-### 5.1 Caveats & Feature Constraints
-- **Single-slot only when Fold-KV is active**: Fold-KV currently supports `--slots 1` on Glimmer, Flint, Cascade-3, NemoChonk, Qwen4, and Inkling (on Qwen3.5, `o.reader` is excluded). Multi-slot serving should use `--kv q8_0` or `--kv tq4`.
-- **HIP decode graphs disabled when Fold-KV is active**: Dynamic `k_eff` page selection and per-step ring/pack transitions disable `DGraphs` on Glimmer and NemoChonk while Fold-KV is active (graphs remain enabled whenever auto-routing falls back to `f16` / `q8_0`).
-- **MTP / speculative decoding**: Disabled with `--kv fold` on NemoChonk (`--mtp-file none` required when Fold-KV is active).
-- **Short-context `M <= k_min` behavior**: While `n_kv <= 1028`, all tokens remain in the FP16 hot ring. Even with `G9_FOLD_FORCE=1`, radar-based backends fall back to native dense FP16 decode until enough cold pages exist.
+On one 32 GiB MI50 with host HIP 7.1, the 262,144-row synthetic test passed at all five depths. The maximum relative L2 error was 0.00460 against a 0.15 threshold. This measures the output vector of one query head with a strong, repeated needle. It does not measure text recall.
 
-### 5.2 Quality Drawbacks
-- **Lossy 3-bit quantization & radar recall decay at high needle density**: KIVI-3 + top-$k$ radar (`k_eff=[8,16]`) maintains `95%–100%` recall on moderate contexts (`16K–64K` on Qwen3.8, Glimmer, Inkling; `16K–256K` exact `160/160` on Qwen4 QSA), but drops sharply on dense multi-needle prompts (`160–640` needles at `256K–1M`) on radar-based backends when the required facts exceed the active page budget. On NemoChonk (which uses its native FP16 sparse indexer for retrieval and KIVI-3 only for payload storage), 512K recall matches `--kv f16` (`314/320` vs `313/320`).
-- **Uncompressed indexer overhead on NemoChonk**: NemoChonk keeps its FP16 sparse-indexer keys (`index_dim`) uncompressed alongside KIVI-3 KV, capping whole-cache compression to `~2.1x` rather than the `~3.8–4.0x` achieved on pure-attention KV layers.
+NemoChonk UD-IQ2_XXS allocated 1,048,576 context rows, eight Fold archives and a 1,980,733,448-byte prompt workspace. A 5,117-token prompt completed with 1,024-token batches. A full million-token prompt and a multi-needle sweep remain separate tests.
 
-### 5.3 Performance & Memory Bottlenecks
-- **Shared 1-layer FP16 prefill scratch**: Multi-token prefill materializes the full `[0..pbase-1]` history into one linear FP16 scratch buffer (`fold_pf_k_`, `fold_pf_v_`) per layer pass. This keeps prefill attention at full FP16 speed, but:
-  1. Adds $1 \times C \cdot b_{\text{f16}}$ VRAM overhead (creating the short-context crossover $C^*$, which auto-routing mitigates).
-  2. Adds an unpack + re-pack pass during multi-chunk prefill; with async side-stream `ingest_prefill` overlap enabled by default (`G9_FOLD_ASYNC_INGEST=1`), prefill throughput stays within `0.1%–1.3%` of `--kv f16` at 16K–32K on Qwen3.8-27B, Muse-Glimmer, and Flint, and reaches `1.68×–2.30×` faster than `--kv f16` on Cascade-3 via tiled `attention_pf2` + MoE host-sync removal.
-- **Linear $O(M)$ radar scan on decode**: `k_fold_v4_score_pages` scans all $4M$ `int8` sub-block centroids per decode step. With `v_dot4_i32_i8` this is negligible through 128K (`M = 2048` pages), where reduced HBM KV bandwidth yields `+15%` to `+22%` faster decode than FP16, but at extreme contexts ($\ge 512\text{K}$) a hierarchical or IVF index would be needed to keep scoring sub-linear.
-- **Per-head `d <= 256` kernel limit**: `FOLD_MAX_D = 256` is fixed by shared-memory staging (`s_row`, `s_q3`). Models with wider heads (like NemoChonk's `d = 512`) work around this by slicing each head into `d / 128` virtual 128-dim heads with `skip_radar = true`.
+The earlier guide also reported a 0.1%–1.3% prefill difference from FP16 at 16K–32K on Qwen3.8, Glimmer and Flint, a 1.68×–2.30× Cascade-3 prefill speedup, and 15%–22% faster decode through 128K. These figures came from separate observations. They are not guarantees for the tiled kernels.
 
----
+## 5. Limits and trade-offs
+
+### 5.1 Backend limits
+
+- Use a single slot for the measured setup. Glimmer requires one slot and disables graph capture and pipeline mode with Fold. Inkling enables Fold only with one slot and more than one full visit. Qwen excludes the reader path. Check the actual selected cache in the log before comparing serving configurations.
+- Flint, Inkling, Cascade and NemoChonk exclude Fold from their normal decode graph paths. NemoChonk requires `--mtp-file none` when Fold is active.
+- Ruby’s shared decoder returns control to dense attention for $M\le8$. With the default geometry, shared sparse decode starts at 773 rows. The first packed page at 261 rows does not imply sparse decode is active.
+- The archive supports widths divisible by 64 through 256. Ruby’s generic tiled prefill supports 128 and 256 channels. The shared decoder instantiates $G\in\{1,2,3,4,5,6,7,8,12,16\}$. NemoChonk splits a 256-channel indexed key into two 128-channel archive slices.
+
+### 5.2 Quality limits
+
+Three-bit quantization is lossy. A selected page still uses reconstructed keys and values. A finite shortlist can miss important tokens, especially when several heads compete for different pages. Residual bins retain counts, but within-bin correlations and individual relative biases are lost. The optional retrieval stride reuses a selection across consecutive positions and can miss a changing query. Rewinding into a packed page cannot recover its original FP16 values.
+
+The measured sweep reached 95%–100% recall in several moderate-context cases. Dense multi-needle prompts exposed large differences between backends. At 512K, NemoChonk scored 314/320 with Fold and 313/320 with FP16. See section 4 for early stops and output limits that can also affect recall.
+
+### 5.3 Performance and memory limits
+
+- The radar scans $4M$ sub-blocks per KV head. The default residual also reads unselected page means. A sublinear unfolded budget still requires linear scans.
+- Tiling bounds temporary KV storage. Full causal prefill still performs quadratic attention work across a prompt. Allocator overhead, repeated tile reads and indexer work affect observed throughput.
+- NemoChonk keeps FP16 indexer keys. The recorded whole-cache compression was about 2.1× even though a three-bit archive slice alone approaches 4×. QSA also reserves a ring, cache slots and index storage.
+- An allocated context, a synthetic uniform-logit test and a real multi-needle prompt answer different questions. Record actual prompt length, decode cap, model, cache choice and hardware with each result.
 
 ## 6. Attributions
 
-Only mathematical formulations and architectural concepts actually used in this implementation are attributed below:
+The following sources informed the design and the measured experiments. The implementation details in section 1 specify the equations in use.
 
-- **Coherence LLM v1.4 (`project-89/coherence-llm`) & Coherence Lattice (`project-89/coherence-lattice`)** — [github.com/project-89/coherence-llm](https://github.com/project-89/coherence-llm), [github.com/project-89/coherence-lattice](https://github.com/project-89/coherence-lattice):
-  - Reversible hot/cold virtual-memory KV cache split (flat on-accelerator FP16 hot window paired with a 3-bit KIVI cold archive that unfolds top-$k$ pages on demand).
-  - Pre-RoPE RoPE-invariant subspace ($M_{\text{IR}}$) frequency cutoff ($\theta_i (B - 1) < \pi/2$), centered pre-RoPE $M_{\text{IR}}$ centroid radar, and Stage-1.5 exact cold-token + coherent-pair pre-RoPE refinement (`k_fold_v4_refine_s15`).
-  - Participation Ratio ($\text{PR} = 1 / \sum_r p_r^2$) applied to top-$K$ page scores to determine the adaptive unfolded page budget $k_{\text{eff}}$.
-- **Flat Inference v7.1** — S. Fourdrinier, *"Flat Inference: Breaking Out of the Box"* ([github.com/sfourdrinier/flat-inference](https://github.com/sfourdrinier/flat-inference), Dec 2026):
-  - Order-32 normalized Sylvester–Hadamard (`H32`) block rotation prior to low-bit KV quantization (rotating `q` once per head and inverse-rotating the accumulated value output once), log-normal within-page spread bonus ($m_{hj} + \sigma_{hj}^2 / 2$) in radar page scoring, and systematic PPS Horvitz–Thompson tail sampling with logit shift $\delta_j = -\log \pi_j$ via Philox4x32-10.
-- **HorizonKV** — A. Hart, *"HorizonKV Technical Report"* ([github.com/ashhart/HKV](https://github.com/ashhart/HKV)):
-  - Zero-Drop Value Moment Residual collapsing pruned cold blocks into virtual log-sum-exp residual splits merged in Split-K combine, anchored on the RoPE-invariant content subspace.
-- **RetrievalAttention / RetroInferV2** — Microsoft Research ([github.com/microsoft/RetrievalAttention](https://github.com/microsoft/RetrievalAttention)):
-  - Second-order diagonal key variance correction ($\frac{1}{2} q^\top \operatorname{diag}(\sigma_c^2) q$) for pruned cluster/page attention estimation, and fused sparse-attention dequantization without intermediate KV gather buffers.
-- **StrideKV** — iPPLab ([github.com/iPPLab/StrideKV](https://github.com/iPPLab/StrideKV)):
-  - Periodic retrieval-stride reuse (`G9_FOLD_STRIDE`), amortizing cold-page scoring and selection across consecutive decode steps while the cold page count $M$ is unchanged.
-- **PhaseAttn v3.0 / v6–v7** — J. Jackson, *"PhaseAttn: Co-Rotating Pre-RoPE Gauge Framing & Spherical Lattice KV Compression for Native 1M-Context LLMs"* ([github.com/jacksonjp0311-gif/phase-attn](https://github.com/jacksonjp0311-gif/phase-attn)):
-  - Pre-RoPE carrier mean subtraction prior to quantization, zero-shared-memory 8-level (`phase_q3`) / 4-level (`phase_q2`) optimal Gaussian Lloyd-Max quantization with LSQ scale refinement, asymmetric key-dominant rate allocation ($R_K > R_V$), and MMSE Cold-K Temperature Equalization ($1/(1 - D_3) \approx 1.0172$).
-- **Lloyd-Max Scalar Quantization** — J. Max, *"Quantizing for Minimum Distortion"* (IRE Trans. Inf. Theory, 1960); S. Lloyd (1982):
-  - Optimal 8-level $\mathcal{N}(0, 1)$ scalar quantizer centroids and decision thresholds.
-- **KIVI** — Z. Liu et al., *"KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache"* (ICML 2024):
-  - Per-channel key quantization across tokens and per-token value quantization across dimension groups, adapted here to 3-bit (`10 x 3-bit` codes per `uint32_t`).
-- **StreamingLLM / Attention Sinks** — G. Xiao et al., *"Efficient Streaming Language Models with Attention Sinks"* (ICLR 2024):
-  - Permanently retaining the initial $S = 4$ sink tokens in the FP16 hot ring buffer.
-- **FlashPrefill V2** ([arXiv:2608.19758](https://arxiv.org/abs/2608.19758), Aug 2026):
-  - $O(M)$ dynamic threshold/64-bin histogram block selection with edge pinning (`k_fold_v4_select_pages_prefill`) and zero-order mean-correction summary page over pruned cold blocks (`k_fold_v4_pack_pf_mean_summary`).
-- **XAttention** — R. Xu et al., *"XAttention: Block Sparse Attention with Antidiagonal Scoring"* (ICML 2025, [arXiv:2503.16428](https://arxiv.org/abs/2503.16428)):
-  - Exact unaveraged strided query probing across prefill chunks (`k_fold_v4_prep_q_prefill`, `FOLD_PF_QGROUPS = 16`), eliminating query-averaging dilution.
-- **Prism** (ICML 2026, [arXiv:2602.08426](https://arxiv.org/abs/2602.08426)):
-  - Spectral RMS energy calibration ($\alpha_{\text{prism}} = \operatorname{clamp}(\sqrt{\|q\|^2 / \|q_{\text{IR}}\|^2}, 1.0, 2.5)$) compensating for high-frequency RoPE dimensions masked out by $M_{\text{IR}}$.
-- **SpargeAttn** — J. Zhang et al., *"SpargeAttn: Accurate Sparse Attention Accelerating Any Model Inference"* (ICML 2025, [arXiv:2502.18137](https://arxiv.org/abs/2502.18137)):
-  - Stage-1 intra-block variance protection in sparse prefill radar scoring and Stage-2 wave-uniform online softmax $PV$ tile skip ($e^{-11}$ cutoff in Flint `k_attn_pf2` and Cascade-3 `attention_pf2`).
-- **SageAttention / SageAttention2** — J. Zhang et al. (ICLR/ICML 2025, [arXiv:2410.02367](https://arxiv.org/abs/2410.02367), [arXiv:2411.10958](https://arxiv.org/abs/2411.10958)):
-  - Channel-wise key smoothing (mean-centered INT8 key centroids) enabling accurate `v_dot4_i32_i8` dot-product scoring.
-- **FlashDecoding** — T. Dao et al., *"Flash-Decoding for Long-Context Inference"* (2023):
-  - Split-K parallel attention over KV blocks with online softmax (`m, l, o`) and final log-sum-exp combine reduction.
+- **Coherence LLM v1.4 (`project-89/coherence-llm`) & Coherence Lattice (`project-89/coherence-lattice`)** — [github.com/project-89/coherence-llm](https://github.com/project-89/coherence-llm), [github.com/project-89/coherence-lattice](https://github.com/project-89/coherence-lattice)
+  - Hot/cold partitioning, low-frequency retrieval and adjacent-token scoring.
+- **Flat Inference v7.1** — S. Fourdrinier, *"Flat Inference: Breaking Out of the Box"* ([github.com/sfourdrinier/flat-inference](https://github.com/sfourdrinier/flat-inference), Dec 2026)
+  - Normalized Hadamard rotation and the spread term in radar scoring.
+- **HorizonKV** — A. Hart, *"HorizonKV Technical Report"* ([github.com/ashhart/HKV](https://github.com/ashhart/HKV))
+  - Value moments for omitted attention blocks, adapted to dyadic bins of reconstructed rows.
+- **RetrievalAttention / RetroInferV2** — Microsoft Research ([github.com/microsoft/RetrievalAttention](https://github.com/microsoft/RetrievalAttention))
+  - Indexed retrieval and fused attention over selected compressed keys.
+- **StrideKV** — iPPLab ([github.com/iPPLab/StrideKV](https://github.com/iPPLab/StrideKV))
+  - Reuse of page rankings across consecutive decode steps.
+- **PhaseAttn v3.0 / v6–v7** — J. Jackson, *"PhaseAttn: Co-Rotating Pre-RoPE Gauge Framing & Spherical Lattice KV Compression for Native 1M-Context LLMs"* ([github.com/jacksonjp0311-gif/phase-attn](https://github.com/jacksonjp0311-gif/phase-attn))
+  - Pre-RoPE key encoding, carrier removal, Gaussian codebooks and asymmetric key/value precision.
+- **Lloyd-Max Scalar Quantization** — J. Max, *"Quantizing for Minimum Distortion"* (IRE Trans. Inf. Theory, 1960); S. Lloyd (1982)
+  - Gaussian scalar quantizer levels and decision thresholds.
+- **KIVI** — Z. Liu et al., *"KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache"* (ICML 2024)
+  - Per-channel keys and grouped per-token values.
+- **StreamingLLM / Attention Sinks** — G. Xiao et al., *"Efficient Streaming Language Models with Attention Sinks"* (ICLR 2024)
+  - Pinned sink rows and a recent hot window.
+- **FlashPrefill V2** ([arXiv:2608.19758](https://arxiv.org/abs/2608.19758), Aug 2026)
+  - Block selection and summaries studied in the prefill experiments.
+- **XAttention** — R. Xu et al., *"XAttention: Block Sparse Attention with Antidiagonal Scoring"* (ICML 2025, [arXiv:2503.16428](https://arxiv.org/abs/2503.16428))
+  - Strided query probes in the recorded prefill experiments.
+- **Prism** (ICML 2026, [arXiv:2602.08426](https://arxiv.org/abs/2602.08426))
+  - Spectral energy calibration in the recorded prefill experiments.
+- **SpargeAttn** — J. Zhang et al., *"SpargeAttn: Accurate Sparse Attention Accelerating Any Model Inference"* (ICML 2025, [arXiv:2502.18137](https://arxiv.org/abs/2502.18137))
+  - Sub-block variation and attention tile scheduling.
+- **SageAttention / SageAttention2** — J. Zhang et al. (ICLR/ICML 2025, [arXiv:2410.02367](https://arxiv.org/abs/2410.02367), [arXiv:2411.10958](https://arxiv.org/abs/2411.10958))
+  - Channel centering for INT8 dot products.
+- **FlashDecoding** — T. Dao et al., *"Flash-Decoding for Long-Context Inference"* (2023)
+  - Parallel attention splits and online log-sum-exp reduction.
+- **SlimInfer** ([arXiv:2508.06447](https://arxiv.org/abs/2508.06447))
+  - Optional activation-energy pruning of 64-token hidden-state blocks.
+
+## 7. Reproduce the checks
+
+Run on a configured gfx906 build with one idle MI50.
+
+```sh
+cmake --build build --target g9-fold-kv-test g9-fold-kv-regression g9-kld
+build/bin/g9-fold-kv-regression --long
+G9_FOLD_VALUE_BITS=2 build/bin/g9-fold-kv-regression
+build/bin/g9-fold-kv-test 4096
+build/bin/g9-fold-kv-test 32768
+G9_FOLD_KMIN=192 build/bin/g9-fold-kv-test 32768
+for percent in 10 30 50 70 90; do
+    build/bin/g9-fold-kv-test 262144 "$percent"
+done
+build/bin/g9-kld MODEL.gguf BASE.kldbase --kv fold --prefill --chunks 1
+```
+
+The long synthetic case checks residual mass with uniform logits over 1,048,576 rows. The direct prefill tests compare against attention on the decoded archive, including gates, sink logits and relative bias. The percentile argument places an eight-row synthetic needle at that depth and checks the first query head against a dense FP16 reference. The KLD runner compares a model with a reference score file. Measure long-prompt retrieval and end-to-end throughput separately.

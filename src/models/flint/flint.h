@@ -24,7 +24,7 @@ struct FlintOptions {
     bool all_logits = false;   // forward(all) of more than one token (g9-kld): a logits row a chunk token
     int spec_rows = 0;         // forward(all) of up to spec_rows (<= 8) tokens without all_logits: a speculative verify
     int swa_keep = 0;          // extra sliding-window ring rows: set_n_past back by up to n_ubatch + swa_keep tokens needs no checkpoint
-    bool kv_fold = false;      // Fold-KV v4.1 on full-attention NoPE layers (--kv fold / G9_FOLD_KV=1)
+    bool kv_fold = false;      // Fold-KV on full-attention NoPE layers (--kv fold / G9_KV=fold)
 };
 
 class Flint {

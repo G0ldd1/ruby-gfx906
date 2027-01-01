@@ -845,7 +845,7 @@ public:
         const size_t payload = plan.bytes(ctx);
         fprintf(stderr, "NemoChonk fit (%s): weights=%zu state=%zu scratch=%zu cache_per_token=%zu context=%d"
                         " payload=%zu reserve=%zu free=%zu total=%zu\n",
-                kv_fold_ ? "fold-kv v5" : "f16",
+                kv_fold_ ? "fold-kv" : "f16",
                 plan.weights, plan.state, plan.scratch, plan.cache_per_token, ctx,
                 payload, plan.reserve, free, device_total_bytes());
         if (ctx > plan.max_ctx(free, cfg.max_ctx))
@@ -875,7 +875,7 @@ public:
                 fold_bytes += fold_kv[i]->bytes();
                 ++n_folded;
             }
-            fprintf(stderr, "NemoChonk: Fold-KV v5 KIVI-3 archive active on %d attention layers (d=%d, hkv_fold=%d, ctx=%d, ring_hot=%d, archive=%.1f MB + scratch=%.1f MB)\n",
+            fprintf(stderr, "NemoChonk: Fold-KV KIVI-3 archive active on %d attention layers (d=%d, hkv_fold=%d, ctx=%d, ring_hot=%d, archive=%.1f MB + scratch=%.1f MB)\n",
                     n_folded, cfg.head_dim, hkv_fold, ctx, kv_hot_rows,
                     fold_bytes / 1048576.0, (fold_k_buf.n + fold_v_buf.n) / 1048576.0);
         }
@@ -1594,7 +1594,7 @@ private:
             }
         }
         if (use_fold)
-            fold_kv[layer_idx]->ingest_prefill(k_lin,v_lin,cache.k,cache.v,p0,nt,s(),fold_lay,fold_lay,tile.prefix);
+            fold_kv[layer_idx]->ingest_prefill(k_lin,v_lin,cache.k,cache.v,p0,nt,s(),fold_lay,fold_lay);
         batch_mv(w.attn_output, b.work[6], x, nt);
     }
 
