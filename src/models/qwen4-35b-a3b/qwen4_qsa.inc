@@ -1056,7 +1056,7 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!o.reader) {
         if (kvh_fold_)
-            fprintf(stderr, "qwen4: Fold-KV v4.4 QSA in-VRAM archive: %.1f MB cold archive a slot (%d ctx, 0 B host RAM), VRAM ring %d rows + %d cached blocks a layer (%.2f s)\n",
+            fprintf(stderr, "qwen4: Fold-KV v5 QSA in-VRAM archive: %.1f MB cold archive a slot (%d ctx, 0 B host RAM), VRAM ring %d rows + %d cached blocks a layer (%.2f s)\n",
                     backing / 1048576.0, o.n_ctx, qsa_W_, qsa_S_, s);
         else
             fprintf(stderr, "qwen4: host KV: %.1f GB host RAM a slot (%d ctx), VRAM ring %d rows + %d cached blocks a layer (%.2f s)\n",
@@ -1212,6 +1212,7 @@ void Qwen35::kvh_reset() {
     for (size_t il = 0; il < kmap_.size(); ++il) {
         if (!kmap_[il].p) continue;
         hipStream_t s = lst((int) il);
+        if (kvh_fold_ && fold_kv_[il]) fold_kv_[il]->qsa_wait(s);
         G9_CK(hipMemsetAsync(kmap_[il].p, 0xff, kmap_[il].n, s));
         G9_CK(hipMemsetAsync(krev_[il].p, 0xff, krev_[il].n, s));
         G9_CK(hipMemsetAsync(kstamp_[il].p, 0xff, kstamp_[il].n, s));
@@ -1235,7 +1236,9 @@ void Qwen35::kvh_flush() {
             if (kvh_fold_) {
                 if (il >= fold_kv_.size() || !fold_kv_[il]) continue;
                 DevScope ds(split_ ? owner((int) il) : -1);
-                fold_kv_[il]->pack_pages_range(kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), hc_, qsa_H_, (int) r, s);
+                auto work=fold_kv_[il]->qsa_start(s);
+                fold_kv_[il]->pack_pages_range(kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), hc_, qsa_H_, (int) r, work);
+                fold_kv_[il]->qsa_finish(work);
             } else {
                 if (!hk_[il]) continue;
                 G9_CK(hipMemcpyAsync(hk_[il] + (size_t) hc_ * rowb, (uint8_t *) kv_k_[il].p + r * rowb, (size_t) qsa_H_ * rowb, hipMemcpyDeviceToHost, s));
@@ -1264,6 +1267,7 @@ void Qwen35::kvh_rewind(int n) {
         for (int r0 = hn; r0 < std::min(hc_, hn + qsa_W_); r0 += qsa_H_) {
             const size_t r = (size_t) (r0 % qsa_W_);
             if (kvh_fold_) {
+                fold_kv_[il]->qsa_wait(s);
                 fold_kv_[il]->unpack_pages_range(kv_k_[il].as<__half>() + r * row_elems, kv_v_[il].as<__half>() + r * row_elems, r0, qsa_H_, s);
             } else {
                 G9_CK(hipMemcpyAsync((uint8_t *) kv_k_[il].p + r * rowb, hk_[il] + (size_t) r0 * rowb, (size_t) qsa_H_ * rowb, hipMemcpyHostToDevice, s));
@@ -1310,7 +1314,7 @@ void Qwen35::qsa_bench_depth(int n) {
 
 // host KV / Fold-KV QSA: the selected blocks of queries [a, a + n) of the current group into the cache. False: more distinct blocks
 // than slots (nothing changed; the caller splits the queries). Checked on the host only when it can happen.
-bool Qwen35::kvh_get(int il, int a, int n) {
+bool Qwen35::kvh_get(int il, int a, int n, bool pipeline) {
     const int KB = qsa_kb_, MM = qsa_group() * KB;
     const int * sel = qsel_.as<int>() + (size_t) a * qsa_ldsel_;
     ++kstep_;
@@ -1322,8 +1326,10 @@ bool Qwen35::kvh_get(int il, int a, int n) {
         if (kflag_[3]) return false;
     }
     if (kvh_fold_) {
+        auto work=pipeline ? fold_kv_[il]->qsa_start(st_) : st_;
         fold_kv_[il]->unpack_qsa_blocks(kv_k_[il].as<__half>(), kv_v_[il].as<__half>(),
-                                        kst_.as<int>(), kmiss_.as<int>(), MM, qsa_W_ / c_.idx_pool, c_.idx_pool, n * KB, st_);
+                                        kst_.as<int>(), kmiss_.as<int>(), MM, qsa_W_ / c_.idx_pool, c_.idx_pool, n * KB, work);
+        if (pipeline) fold_kv_[il]->qsa_finish(work);
     } else {
         const int BB = c_.idx_pool * c_.n_head_kv * kv_rb_;
         k_kvh_fill<<<std::min(n * KB, 240), 256, 0, st_>>>(hkd_[il], hvd_[il], (uint8_t *) kv_k_[il].p, (uint8_t *) kv_v_[il].p, kst_.as<int>(),
@@ -1334,9 +1340,9 @@ bool Qwen35::kvh_get(int il, int a, int n) {
 
 // attention of queries [a, a + n) of the group whose lists are in qsel_ (rows q_ / gate_ / ao_ from token qt0 + a)
 static bool attn_h() { static const bool on = !getenv("G9_ATTN_H") || atoi(getenv("G9_ATTN_H")) != 0; return on; }
-void Qwen35::qsa_attn_q(int il, int qt0, int a, int n, bool r8) {
+void Qwen35::qsa_attn_q(int il, int qt0, int a, int n, bool r8, bool prepared) {
     const QwenConfig & c = c_;
-    if (kvh_ && !kvh_get(il, a, n)) {
+    if (kvh_ && !prepared && !kvh_get(il, a, n)) {
         qsa_attn_q(il, qt0, a, n / 2);
         qsa_attn_q(il, qt0, a + n / 2, n - n / 2);
         return;
@@ -1453,23 +1459,29 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
     k_idx_q<<<dim3(NHI, nq), DI, 0, st_>>>(qir_.as<float>(), Vv(L(il, "indexer.q_norm.weight")), qiq_.as<float>(), NHI, c.eps, rp, pos4[0] + s0, img_pos_ ? img_pos_ + 4 * s0 : nullptr, gpos_dev_);
     const int QG = qsa_group(), AG = std::max(QG, qsa_read_group());
     const float scale = 1.0f / sqrtf((float) DI);
+    bool prefetched=false;
     for (int a0 = 0; a0 < nq; a0 += AG) {
+    bool prepared=false;
     const int na = std::min(AG, nq - a0);
     for (int g0 = a0; g0 < a0 + na; g0 += QG) {
         const int ng = std::min(QG, a0 + na - g0), t0 = pbase + s0 + g0, nbm = gpos_dev_ ? gpos_nbm_ : ((t0 + ng) / P);
         static const bool sg = !getenv("G9_QSA_SC") || atoi(getenv("G9_QSA_SC")) != 0;   // 0: k_qsa_score for prompts too
         static const bool sgc = getenv("G9_QSA_SC_C") && !strcmp(getenv("G9_QSA_SC_C"), "1");   // 0: legacy k_qsa_score for decode
-        if (sg && ng >= 8)
-            k_qs_score<4, 4, 1><<<dim3((nbm + 63) / 64, (ng + 3) / 4), 64, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
+        auto score_group = [&](int g0, int ng, int t0, int nbm) {
+            if (sg && ng >= 8)
+                k_qs_score<4, 4, 1><<<dim3((nbm + 63) / 64, (ng + 3) / 4), 64, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
+                    ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
+            else if ((gpos_dev_ || (sgc && nbm >= 256)) && ng >= 1 && ng <= 5)
+                k_qsa_score_c<4, 5><<<dim3((nbm + 15) / 16, 1), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
+                    ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale, gpos_dev_);
+            else if (sg && qsa_fast())
+                qsa_score_small(st_, qiq_.as<float>() + (size_t) g0 * NHI * DI, ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
+            else
+                k_qsa_score<4><<<dim3((nbm + 255) / 256, (ng + QSA_QT - 1) / QSA_QT), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
                 ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
-        else if ((gpos_dev_ || (sgc && nbm >= 256)) && ng >= 1 && ng <= 5)
-            k_qsa_score_c<4, 5><<<dim3((nbm + 15) / 16, 1), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
-                ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale, gpos_dev_);
-        else if (sg && qsa_fast())
-            qsa_score_small(st_, qiq_.as<float>() + (size_t) g0 * NHI * DI, ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
-        else
-            k_qsa_score<4><<<dim3((nbm + 255) / 256, (ng + QSA_QT - 1) / QSA_QT), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
-            ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
+        };
+        if (!prefetched) score_group(g0,ng,t0,nbm);
+        prefetched=false;
         if (gpos_dev_) k_qsa_topk<<<ng, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, qsa_ldsel_, gpos_dev_);
         else qsa_topk_launch(st_, qsc_.as<float>(), qsa_ldsc_, t0, ng, P, qsa_kb_, qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, qsa_ldsel_);
         if (qsa_audit() && qsa_fast() && !gpos_dev_ && (int64_t) ng * qsa_ldsc_ <= (int64_t) 64 * 70000 && ng * qsa_ldsel_ <= 64 * 4096) {
@@ -1481,8 +1493,19 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
             k_qsa_cmp_sel<<<ng, 256, 0, st_>>>(qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, A.sel, qsa_ldsel_, t0, P, qsa_kb_, A.cnt + 1);
             A.step(st_);
         }
+        // Once top-k owns qsel_, qsc_ is free for the next group.
+        // Leave qsel_, the miss list and cache map intact until attention finishes.
+        if (kvh_fold_ && AG==QG && a0+AG<nq && !gpos_dev_ && !qsa_audit()) {
+            prepared=kvh_get(il,0,na,true);
+            if (prepared) {
+                const int next=a0+AG, nnext=std::min(QG,nq-next), tnext=pbase+s0+next;
+                score_group(next,nnext,tnext,(tnext+nnext)/P);
+                prefetched=true;
+                fold_kv_[il]->qsa_wait(st_);
+            }
+        }
     }
-    qsa_attn_q(il, s0 + a0, 0, na, r8 && na == nt);
+    qsa_attn_q(il, s0 + a0, 0, na, r8 && na == nt, prepared);
     }
     out_attn(il, nt);
     return true;

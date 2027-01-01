@@ -244,6 +244,14 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B, const int *offsets) {
     mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
         xn_.as<float>(), E, B);
     RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
+    if (kvh_fold_) {
+        const int saved=slot_;
+        for (int b=0;b<B;++b) {
+            use_slot(slots[b]);
+            if (fold_kv_[il]) fold_kv_[il]->qsa_wait(st_);
+        }
+        use_slot(saved);
+    }
     const int keep = slot_;
     // all columns in the dense range: their attention runs as one launch a step (G9_ATTN_B=0: off)
     static const bool ab = !getenv("G9_ATTN_B") || atoi(getenv("G9_ATTN_B")) != 0;

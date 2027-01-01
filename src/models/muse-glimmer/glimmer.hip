@@ -1180,14 +1180,15 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         for (int il = 0; il < c.n_layer; ++il) {
             if (!has_layer(il) || c.is_swa[il]) continue;
             fold_kv_[il] = std::make_unique<FoldKvCache>();
-            fold_kv_[il]->init(Hq, Hkv, HD, o_.n_ctx);
+            if (!fold_kv_[il]->init(Hq, Hkv, HD, o_.n_ctx))
+                throw std::runtime_error("glimmer: Fold-KV allocation or configuration failed");
             fold_bytes += fold_kv_[il]->bytes();
             ++n_folded;
         }
-        fold_pf_k_.alloc((size_t) o_.n_ctx * k_rb_);
-        fold_pf_v_.alloc((size_t) o_.n_ctx * v_rb_);
+        fold_pf_k_.alloc((size_t) FOLD_HOT_RING_CAP * k_rb_);
+        fold_pf_v_.alloc((size_t) FOLD_HOT_RING_CAP * v_rb_);
         if (rank_ == 0 && !part_ly_) {
-            fprintf(stderr, "g9: glimmer: Fold-KV v4.1 active on %d global NoPE layers (Hkv=%d, G=%d, ctx=%d, ring_hot=%d, archive=%.1f MB + pf_scratch=%.1f MB)\n",
+            fprintf(stderr, "g9: glimmer: Fold-KV v5 active on %d global NoPE layers (Hkv=%d, G=%d, ctx=%d, ring_hot=%d, archive=%.1f MB + pf_scratch=%.1f MB)\n",
                     n_folded, Hkv, Hq / Hkv, o_.n_ctx, std::min(o_.n_ctx, FOLD_HOT_RING_CAP),
                     fold_bytes / 1048576.0, (fold_pf_k_.n + fold_pf_v_.n) / 1048576.0);
         }
@@ -1747,6 +1748,17 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool strict_
     const DevMat & Wo = M(il, "attn_output.weight");
     const DevMat & Wfg = M(il, "ffn_gate.weight"), & Wfu = M(il, "ffn_up.weight"), & Wfd = M(il, "ffn_down.weight");
 
+    FoldTileView tile{};
+    if (use_fold && (pf_f16 || nt>1)) {
+        fold_reserve(fold_pf_k_,size_t(nt+FOLD_HOT_RING_CAP)*k_rb_);
+        fold_reserve(fold_pf_v_,size_t(nt+FOLD_HOT_RING_CAP)*v_rb_);
+        tile=fold_kv_[il]->begin_prefill(fold_pf_k_.as<__half>(),fold_pf_v_.as<__half>(),
+                                         kc_[il].as<__half>(),vc_[il].as<__half>(),p0,st_);
+    }
+    auto commit_fold = [&]() {
+        fold_kv_[il]->ingest_prefill(tile.k,tile.v,kc_[il].as<__half>(),vc_[il].as<__half>(),
+                                     p0,nt,st_,{},{},tile.prefix);
+    };
     if (pf_f16) {
         // ---- fused fp16 prefill path: zero k_f2h4 / k_h2f4, zero wasted q8_, fp16 P2P all-reduce
         const DevMat * W4[4] = {&Wq, &Wk, &Wv, &Wg};
@@ -1756,22 +1768,12 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool strict_
         kv_tags([&](auto kq, auto vq) {
             k_gl_qk_h<decltype(kq)::value, decltype(vq)::value><<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(fg_.as<__half>(), ntot, V(il, "attn_q_norm.weight"),
                 V(il, "attn_k_norm.weight"), q_.as<__half>(), use_fold ? fold_pf_k_.p : kc_[il].p, use_fold ? fold_pf_v_.p : vc_[il].p,
-                nt, Hq, Hkv, c.eps, p0, swa ? ring_ : 0, W_, swa ? 1 : 0, ts, c.attn_scale, k_rb_, v_rb_);
+                nt, Hq, Hkv, c.eps, use_fold ? tile.prefix : p0, swa ? ring_ : 0, W_, swa ? 1 : 0, ts, c.attn_scale, k_rb_, v_rb_);
         });
-        int pf_p0 = p0;
-        if (use_fold && p0 > 0) {
-            // q_ is already scaled by c.attn_scale in k_gl_qk_h, so pass attn_scale = 1.0f
-            pf_p0 = fold_kv_[il]->materialize_sparse_prefill(
-                q_.p, true, fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
-                kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, 1.0f, st_,
-                {}, {}, (size_t) (Hq / Hkv) * HD, (size_t) nt * (Hq / Hkv) * HD, strict_causal);
-        }
         if (use_fold) {
-            fold_kv_[il]->ingest_prefill(fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
-                                         kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, st_,
-                                         {}, {}, (pf_p0 < p0) ? pf_p0 : -1);
-        }
-        attn_pf_h(il, nt, pf_p0, q_.p, fg_.p, ntot, nq + 2 * nk, ao_.p);
+            tile.attend(q_.p,ao_.p,nt,Hq,Hkv,HD,1.f,st_,fg_.as<__half>()+nq+2*nk,nullptr,nullptr,0,ntot);
+            commit_fold();
+        } else attn_pf_h(il,nt,p0,q_.p,fg_.p,ntot,nq+2*nk,ao_.p);
         gemm_->run_h(Wo, ao_.p, fg_.p, nt);
         if (comm_) {
             ts_sum_h(fg_.p, t_.as<float>(), (size_t) nt * E);
@@ -1827,7 +1829,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool strict_
         mv(Wk, nullptr, q8_.p, k_.as<float>(), nt);
         mv(Wv, nullptr, q8_.p, v_.as<float>(), nt);
     }
-    if (use_fold) FoldKvCache::wait_prefill_ingest(st_);
+    if (use_fold && nt==1) fold_kv_[il]->prepare_ring(kc_[il].as<__half>(),vc_[il].as<__half>(),p0,st_);
     kv_tags([&](auto kq, auto vq) {
     constexpr bool KQ8 = decltype(kq)::value, VQ8 = decltype(vq)::value;
     if (multi_)
@@ -1835,7 +1837,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool strict_
             V(il, "attn_k_norm.weight"), nullptr, nullptr, Hq, Hkv, c.eps, 0, 0, W_, swa ? 1 : 0, ts, k_rb_, v_rb_,
             cols_.as<GlCol>(), kvt_.as<GlKv>() + (size_t) il * seqs_.size());
     else {
-        const int p_wr = (use_fold && nt == 1) ? fold_hot_slot(p0, FOLD_HOT_SINK_CAP) : p0;
+        const int p_wr = use_fold ? (nt==1 ? fold_hot_slot(p0,FOLD_HOT_SINK_CAP) : tile.prefix) : p0;
         void * k_wr = (use_fold && nt > 1) ? fold_pf_k_.p : kc_[il].p;
         void * v_wr = (use_fold && nt > 1) ? fold_pf_v_.p : vc_[il].p;
         k_gl_qk<false, KQ8, VQ8><<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"),
@@ -1847,23 +1849,11 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool strict_
         fold_kv_[il]->ingest(kc_[il].as<__half>(), vc_[il].as<__half>(), p0, st_, true);
     }
     const bool pf = gemm && nt > NMAX;
-    int pf_p0 = p0;
-    if (use_fold && nt > 1 && p0 > 0) {
-        if (pf)
-            pf_p0 = fold_kv_[il]->materialize_sparse_prefill(
-                q_.as<float>(), false, fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
-                kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, c.attn_scale, st_,
-                {}, {}, 0, 0, strict_causal);
-        else
-            fold_kv_[il]->materialize_prefill(fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
-                                              kc_[il].as<__half>(), vc_[il].as<__half>(), p0, st_);
-    }
-    if (use_fold && nt > 1) {
-        fold_kv_[il]->ingest_prefill(fold_pf_k_.as<__half>(), fold_pf_v_.as<__half>(),
-                                     kc_[il].as<__half>(), vc_[il].as<__half>(), p0, nt, st_,
-                                     {}, {}, (pf_p0 < p0) ? pf_p0 : -1);
-    }
-    if (pf) attn_pf(il, nt, pf_p0);
+    if (use_fold && nt>1) {
+        tile.attend(q_.p,ao_.p,nt,Hq,Hkv,HD,c.attn_scale,st_,g_.p);
+        commit_fold();
+        if (!gemm && Wo.quant()) quantize_q8_1(ao_.as<float>(),q8_.p,int64_t(Hq)*HD,nt,st_);
+    } else if (pf) attn_pf(il, nt, p0);
     else attn_dec(il, nt, p0);   // also the q8_1 of ao_ into q8_
     if (gemm) gemm_->run(Wo, ao_.as<float>(), (int64_t) Hq * HD, t_.as<float>(), E, nt);
     else mv(Wo, ao_.as<float>(), Wo.quant() ? q8_.p : nullptr, t_.as<float>(), nt);

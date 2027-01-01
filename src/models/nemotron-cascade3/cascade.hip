@@ -551,9 +551,10 @@ __device__ __forceinline__ pf2_h2 pf2_pair(pf2_h8 x, int i) {
     return pf2_h2{x[2 * i], x[2 * i + 1]};
 }
 
+template<bool Fold=false>
 __global__ void __launch_bounds__(PF2_THREADS, 1) attention_pf2(
         float * __restrict__ out, const float * __restrict__ q, const __half * __restrict__ cache,
-        int pos0, int T) {
+        int pos0, int T, FoldTileView tile={}) {
     constexpr int H = 32, G = 16, D = 128, KT = 64, N = PF2_THREADS / 16;
     constexpr float scale = 0.08838834765f;
     static_assert(N * 4 == PF2_TQ * G && N * 2 == KT && sizeof(pf2_h8) == 16, "Cascade PF2 tile");
@@ -599,19 +600,37 @@ __global__ void __launch_bounds__(PF2_THREADS, 1) attention_pf2(
         return make_int2(kp_idx, kp_idx + (kp_idx < last));
     };
     int2 rows = row_pair(0);
-    pf2_h8 k0 = keys[(int64_t) rows.x * 64 + lane];
-    pf2_h8 k1 = keys[(int64_t) rows.y * 64 + lane];
+    pf2_h8 k0={}, k1={};
+    if constexpr (!Fold) {
+        k0=keys[(int64_t)rows.x*64+lane];
+        k1=keys[(int64_t)rows.y*64+lane];
+    }
 
 #pragma unroll 1
     for (int kb = 0; ; kb += KT) {
         const bool more = last - kb >= KT;
         __syncthreads();
-        kp[kw] = k0;
-        kp[kw + 16] = k1;
+        pf2_h8 v0={}, v1={};
+        if constexpr (Fold) {
+            // Four full 128-channel rows per iteration. Preserve the PF2
+            // swizzles for K and interleaved even/odd V pairs in LDS.
+            const int col=tid%128, packet=col/8;
+#pragma unroll 1
+            for (int r=tid/128;r<KT;r+=4) {
+                float x,y;
+                tile.load(min(kb+r,last),hk,col,x,y);
+                const int ki=r*16+(packet^((r>>2)&7));
+                const int vi=(r/2)*32+packet+((col&4) ? 16 : 0);
+                reinterpret_cast<_Float16*>(kp)[ki*8+col%8]=(_Float16)x;
+                reinterpret_cast<_Float16*>(vs)[vi*8+2*(col%4)+r%2]=(_Float16)y;
+            }
+        } else {
+            kp[kw] = k0;
+            kp[kw + 16] = k1;
+            v0=vals[(int64_t)rows.x*64+lane];
+            v1=vals[(int64_t)rows.y*64+lane];
+        }
         __syncthreads();
-
-        const pf2_h8 v0 = vals[(int64_t) rows.x * 64 + lane];
-        const pf2_h8 v1 = vals[(int64_t) rows.y * 64 + lane];
         float s[4][4] = {};
 #pragma unroll 1
         for (int c = 0; c < 16; ++c) {
@@ -633,8 +652,8 @@ __global__ void __launch_bounds__(PF2_THREADS, 1) attention_pf2(
             }
         }
 
-        vs[group * 32 + lane] = __builtin_shufflevector(v0, v1, 0, 8, 1, 9, 2, 10, 3, 11);
-        vs[group * 32 + lane + 16] = __builtin_shufflevector(v0, v1, 4, 12, 5, 13, 6, 14, 7, 15);
+        if constexpr (!Fold) vs[group * 32 + lane] = __builtin_shufflevector(v0, v1, 0, 8, 1, 9, 2, 10, 3, 11);
+        if constexpr (!Fold) vs[group * 32 + lane + 16] = __builtin_shufflevector(v0, v1, 4, 12, 5, 13, 6, 14, 7, 15);
         __syncthreads();
 
 #pragma unroll
@@ -676,13 +695,13 @@ __global__ void __launch_bounds__(PF2_THREADS, 1) attention_pf2(
         kp[pw + 16] = p1;
         __syncthreads();
 
-        if (more) {
+        if (!Fold && more) {
             rows = row_pair(kb + KT);
             k0 = keys[(int64_t) rows.x * 64 + lane];
             k1 = keys[(int64_t) rows.y * 64 + lane];
         }
         // SpargeAttn Stage-2 wave-uniform online softmax PV tile skip (e^-11 ~= 1.67e-5).
-        if (__any(group_active)) {
+        if (Fold || __any(group_active)) {
 #pragma unroll 1
             for (int i = 0; i < 16; ++i) {
 #pragma unroll
@@ -718,7 +737,7 @@ __global__ void __launch_bounds__(PF2_THREADS, 1) attention_pf2(
     }
 }
 __global__ void save(__half *dst, const float *src, int batch, const int *pos) {
-    dst += size_t(*pos) * 512;
+    if (pos) dst += size_t(*pos) * 512;
     int i = blockIdx.x * 64 + threadIdx.x;
     dst[blockIdx.y * 512 + i] = __half(src[(i / 256 * batch + blockIdx.y) * 256 + i % 256]);
 }
@@ -934,15 +953,16 @@ Cascade::Cascade(const GGUFFile &f, int ctx, bool kv_fold) : capacity(ctx), kv_f
     if (kv_fold_) {
         kv_rows_per_layer = std::min(ctx, FOLD_HOT_RING_CAP);
         kv.alloc(size_t(6) * size_t(kv_rows_per_layer) * 512 * 2);
-        fold_pf.alloc(size_t(ctx) * 512 * 2);
+        fold_pf.alloc(size_t(FOLD_HOT_RING_CAP) * 512 * 2);
         fold_kv.resize(6);
         size_t fold_bytes = 0;
         for (int ai = 0; ai < 6; ++ai) {
             fold_kv[ai] = std::make_unique<FoldKvCache>();
-            fold_kv[ai]->init(32, 2, 128, ctx);
+            if (!fold_kv[ai]->init(32, 2, 128, ctx))
+                throw std::runtime_error("cascade: Fold-KV allocation or configuration failed");
             fold_bytes += fold_kv[ai]->bytes();
         }
-        fprintf(stderr, "cascade: Fold-KV v4.1 active on 6 NoPE attention layers (Hkv=2, G=16, ctx=%d, ring_hot=%d, archive=%.1f MB + pf_scratch=%.1f MB)\n",
+        fprintf(stderr, "cascade: Fold-KV v5 active on 6 NoPE attention layers (Hkv=2, G=16, ctx=%d, ring_hot=%d, archive=%.1f MB + pf_scratch=%.1f MB)\n",
                 ctx, kv_rows_per_layer, fold_bytes / 1048576.0, fold_pf.n / 1048576.0);
     } else {
         kv_rows_per_layer = ctx;
@@ -972,9 +992,10 @@ FitPlan Cascade::fit(const GGUFFile &f, const ModelConfig &mc, bool card, bool k
     const auto plan = plan_memory(mc, p.weights, ~size_t(0) / 4, 1024, 1, KvType::F16, 0);
     const bool use_fold = kv_fold || fold_kv_enabled(0);
     if (use_fold) {
-        // 6 layers * ~215 B/tok Fold-KV archive + 1-layer shared 1024 B/tok FP16 prefill scratch
-        p.per_token = 6 * 224 + 1024;
-        p.per_slot = plan.state_per_slot + size_t(6) * FOLD_HOT_RING_CAP * 1024;
+        // Two 128-channel slices per layer. Scratch scales with the batch.
+        p.per_token = 6 * 2 * 144;
+        p.per_slot = plan.state_per_slot + (size_t(7)*FOLD_HOT_RING_CAP+4096)*1024
+                   + 6*32*(FOLD_MAX_K+12)*130*sizeof(float);
     } else {
         p.per_token = plan.kv_per_token;
         p.per_slot = plan.state_per_slot;
@@ -1164,7 +1185,7 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                 static const bool use_pf2 = !getenv("G9_CASCADE_PF2") || atoi(getenv("G9_CASCADE_PF2")) != 0;
                 const bool pf2_now = nt_cur >= 16 && e.wide && use_pf2;
                 if (kv_fold_) {
-                    FoldKvCache::wait_prefill_ingest(stream);
+                    if (nt_cur==1) fold_kv[ai]->prepare_ring(cache,cache+256,pos_l,stream,cascade_lay);
                     if (pos_l != pos) e.step.set(stream, 0, tokens[0], pos_l);
                     if (nt_cur == 1) {
                         int slot = fold_hot_slot(pos_l, FOLD_HOT_SINK_CAP);
@@ -1177,25 +1198,17 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                                 attention<<<dim3(32, 1), 512, 0, stream>>>(c, a, cache, base);
                         }
                     } else {
-                        __half *pf = fold_pf.as<__half>();
-                        save<<<dim3(8, nt_cur), 64, 0, stream>>>(pf, b, nt_cur, base);
-                        int pf_pos = pos_l;
-                        if (pos_l > 0) {
-                            if (pf2_now)
-                                pf_pos = fold_kv[ai]->materialize_sparse_prefill(
-                                    a, false, pf, pf + 256, cache, cache + 256,
-                                    pos_l, nt_cur, 0.08838834765f, stream, cascade_lay, cascade_lay);
-                            else
-                                fold_kv[ai]->materialize_prefill(pf, pf + 256, cache, cache + 256, pos_l, stream, cascade_lay, cascade_lay);
-                        }
-                        fold_kv[ai]->ingest_prefill(pf, pf + 256, cache, cache + 256, pos_l, nt_cur, stream, cascade_lay, cascade_lay,
-                                                    (pf_pos < pos_l) ? pf_pos : -1);
-                        if (pf2_now)
-                            attention_pf2<<<dim3(2, (nt_cur + PF2_TQ - 1) / PF2_TQ), PF2_THREADS, 0, stream>>>(c, a, pf, pf_pos, nt_cur);
-                        else if (e.keys)
-                            run_attn_keys(pf, nt_cur);
+                        fold_reserve(fold_pf,size_t(nt_cur+FOLD_HOT_RING_CAP)*512*2);
+                        auto *pf=fold_pf.as<__half>();
+                        auto tile=fold_kv[ai]->begin_prefill(pf,pf+256,cache,cache+256,pos_l,stream,cascade_lay,cascade_lay);
+                        save<<<dim3(8,nt_cur),64,0,stream>>>(pf+size_t(tile.prefix)*512,b,nt_cur,nullptr);
+                        if (use_pf2)
+                            attention_pf2<true><<<dim3(2,(nt_cur+PF2_TQ-1)/PF2_TQ),PF2_THREADS,0,stream>>>(
+                                c,a,pf,pos_l,nt_cur,tile);
                         else
-                            attention<<<dim3(32, nt_cur), 512, 0, stream>>>(c, a, pf, base);
+                            tile.attend(a,c,nt_cur,32,2,128,0.08838834765f,stream);
+                        fold_kv[ai]->ingest_prefill(pf,pf+256,cache,cache+256,pos_l,nt_cur,stream,
+                                                    cascade_lay,cascade_lay,tile.prefix);
                     }
                     lap("A attention");
                     dense(l.out, z, c, nt_cur);
@@ -1205,7 +1218,7 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                 } else {
                     save<<<dim3(8, nt_cur), 64, 0, stream>>>(cache, b, nt_cur, base);
                     if (pf2_now)
-                        attention_pf2<<<dim3(2, (nt_cur + PF2_TQ - 1) / PF2_TQ), PF2_THREADS, 0, stream>>>(c, a, cache, pos_l, nt_cur);
+                        attention_pf2<false><<<dim3(2, (nt_cur + PF2_TQ - 1) / PF2_TQ), PF2_THREADS, 0, stream>>>(c, a, cache, pos_l, nt_cur);
                     else if (e.keys)
                         run_attn_keys(cache, nt_cur);
                     else

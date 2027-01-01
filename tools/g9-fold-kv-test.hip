@@ -1,4 +1,4 @@
-// Standalone GPU correctness & latency test for Fold-KV v4 on MI50 (gfx906).
+// Standalone GPU correctness & latency test for Fold-KV v5 on MI50 (gfx906).
 // Build: cmake --build build --target g9-fold-kv-test
 #include "fold_kv.h"
 #include <hip/hip_runtime.h>
@@ -30,6 +30,11 @@ static void apply_rope_host(std::vector<float> & v, int pos, int rope_dims, floa
 
 int main(int argc, char ** argv) {
     const int n_kv      = (argc > 1) ? std::atoi(argv[1]) : 4096;
+    // Optional second argument selects a prompt-depth percentile for a zone sweep.
+    const int percent = argc > 2 ? std::atoi(argv[2]) : -1;
+    if (n_kv < 773 || percent < -1 || percent > 99) return 2;
+    const int needle_pos = percent < 0 ? n_kv/3 : int(int64_t(n_kv)*percent/100);
+    printf("needle position %d of %d\n",needle_pos,n_kv);
     const int n_head    = 24;
     const int n_head_kv = 4;
     const int G         = n_head / n_head_kv;
@@ -45,8 +50,6 @@ int main(int argc, char ** argv) {
     std::vector<__half> h_V((size_t) n_kv * n_head_kv * d);
     std::vector<float>  h_q((size_t) n_head * d);
 
-    // Plant a strong synthetic needle at position n_kv / 3
-    const int needle_pos = n_kv / 3;
     std::vector<float> needle_k_pre(d), needle_v(d);
     for (int i = 0; i < d; ++i) {
         needle_k_pre[i] = nd(rng) * 3.0f;
@@ -145,7 +148,7 @@ int main(int argc, char ** argv) {
     float ms = 0.0f;
     FOLD_CK(hipEventElapsedTime(&ms, ev0, ev1));
 
-    printf("Fold-KV v4 (n_kv=%d, H=%d/%d, d=%d, G=%d): rel_l2=%.5f, latency=%.3f ms/layer\n",
+    printf("Fold-KV v5 (n_kv=%d, H=%d/%d, d=%d, G=%d): rel_l2=%.5f, latency=%.3f ms/layer\n",
            n_kv, n_head, n_head_kv, d, G, rel_l2, ms / iters);
 
     FOLD_CK(hipEventDestroy(ev0));

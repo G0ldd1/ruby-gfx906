@@ -3482,7 +3482,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     kv_k_.resize(nl); kv_v_.resize(nl); ssm_.resize(nl); conv_.resize(nl);
     if (kv_fold_ && !c.qwen4) {
         fold_kv_.resize(nl);
-        fprintf(stderr, "qwen35: Fold-KV v4.4 ring-hot enabled (opt-in, max_ctx=%d, hot_ring=%d, hd=%d, gqa=%d, rope_dims=%d)\n",
+        fprintf(stderr, "qwen35: Fold-KV v5 ring-hot enabled (opt-in, max_ctx=%d, hot_ring=%d, hd=%d, gqa=%d, rope_dims=%d)\n",
                 o.n_ctx, FOLD_HOT_RING_CAP, hd, c.n_head / c.n_head_kv, c.rope_dims);
     }
     if (drafter) {   // only blk.<n_layer> (the nextn block); embedding and LM head come from the trunk
@@ -3507,11 +3507,6 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             // Fold-KV allocates compact hot ring + shared prefill scratch; dense allocates full kvr
             // (see branch below)
             if (kv_fold_ && !c.qwen4 && il < c.n_layer) {
-                const int fdev = split_ ? owner(il) : 0;
-                if (!fold_pf_k_[fdev].p) {
-                    fold_pf_k_[fdev].alloc(kvr * c.n_head_kv * kv_rb_);
-                    fold_pf_v_[fdev].alloc(kvr * c.n_head_kv * kv_rb_);
-                }
                 fold_kv_[il] = std::make_unique<FoldKvCache>();
                 if (fold_kv_[il]->init(c.n_head, c.n_head_kv, hd, o.n_ctx, c.rope_dims, c.rope_base)) {
                     const size_t hrows = std::min<size_t>(kvr, (size_t) FOLD_HOT_RING_CAP);
@@ -4206,15 +4201,24 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase, bool stric
                 xn_.as<float>(), E, nt);
     }
     if (pbase + nt > o_.n_ctx) throw std::runtime_error("qwen35: context full");
+    if (kvh_fold_ && il < (int)fold_kv_.size() && fold_kv_[il]) fold_kv_[il]->qsa_wait(st_);
     if (c.qwen4 && !r8 && q4_attn(il, pos4, nt, pbase, false)) return;   // QSA past the dense-exact range (qwen4_qsa.inc)
     const bool use_fold = kv_fold_ && !c.qwen4 && !gpos_dev_ && il < (int) fold_kv_.size() && fold_kv_[il];
     const int fold_dev = split_ ? owner(il) : 0;
     const bool fold_prefill = use_fold && nt > 1;
-    if (use_fold) FoldKvCache::wait_prefill_ingest(st_);
-    uint8_t * kc = fold_prefill ? ((uint8_t *) fold_pf_k_[fold_dev].p + (size_t) pbase * c.n_head_kv * kv_rb_)
+    if (use_fold && nt==1) fold_kv_[il]->prepare_ring(kv_k_[il].as<__half>(),kv_v_[il].as<__half>(),pbase,st_);
+    FoldTileView tile{};
+    if (fold_prefill) {
+        const size_t bytes = size_t(nt+FOLD_HOT_RING_CAP)*c.n_head_kv*kv_rb_;
+        fold_reserve(fold_pf_k_[fold_dev],bytes);
+        fold_reserve(fold_pf_v_[fold_dev],bytes);
+        tile=fold_kv_[il]->begin_prefill(fold_pf_k_[fold_dev].as<__half>(),fold_pf_v_[fold_dev].as<__half>(),
+                                         kv_k_[il].as<__half>(),kv_v_[il].as<__half>(),pbase,st_);
+    }
+    uint8_t * kc = fold_prefill ? ((uint8_t *) fold_pf_k_[fold_dev].p + (size_t) tile.prefix * c.n_head_kv * kv_rb_)
                  : use_fold     ? ((uint8_t *) kv_k_[il].p + (size_t) fold_hot_slot(pbase, FOLD_HOT_SINK_CAP) * c.n_head_kv * kv_rb_)
                                 : ((uint8_t *) kv_k_[il].p + (gpos_dev_ ? 0 : (size_t) pbase * c.n_head_kv * kv_rb_));
-    uint8_t * vc = fold_prefill ? ((uint8_t *) fold_pf_v_[fold_dev].p + (size_t) pbase * c.n_head_kv * kv_rb_)
+    uint8_t * vc = fold_prefill ? ((uint8_t *) fold_pf_v_[fold_dev].p + (size_t) tile.prefix * c.n_head_kv * kv_rb_)
                  : use_fold     ? ((uint8_t *) kv_v_[il].p + (size_t) fold_hot_slot(pbase, FOLD_HOT_SINK_CAP) * c.n_head_kv * kv_rb_)
                                 : ((uint8_t *) kv_v_[il].p + (gpos_dev_ ? 0 : (size_t) pbase * c.n_head_kv * kv_rb_));
     RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
@@ -4240,21 +4244,12 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase, bool stric
     }
     if (mtp_fill_) return;
     int pf_base = pbase;
-    static const bool apf_old_pf = getenv("G9_ATTN_PF_OLD") != nullptr;
     if (fold_prefill) {
-        __half * pfk = fold_pf_k_[fold_dev].as<__half>();
-        __half * pfv = fold_pf_v_[fold_dev].as<__half>();
-        const bool use_sparse_pf = (nt > NMAX && gemm_ && kv_type_ == KV_F16 && !attn_old_ && !apf_old_pf);
-        if (pbase > 0) {
-            if (use_sparse_pf)
-                pf_base = fold_kv_[il]->materialize_sparse_prefill(
-                    q_.as<float>(), false, pfk, pfv, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(),
-                    pbase, nt, c.attn_scale, st_, {}, {}, 0, 0, strict_causal);
-            else
-                fold_kv_[il]->materialize_prefill(pfk, pfv, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), pbase, st_);
-        }
-        fold_kv_[il]->ingest_prefill(pfk, pfv, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), pbase, nt, st_,
-                                     {}, {}, (pf_base < pbase) ? pf_base : -1);
+        tile.attend(q_.p,ao_.p,nt,c.n_head,c.n_head_kv,hd,c.attn_scale,st_,gate_.p);
+        fold_kv_[il]->ingest_prefill(tile.k,tile.v,kv_k_[il].as<__half>(),kv_v_[il].as<__half>(),
+                                     pbase,nt,st_,{},{},tile.prefix);
+        out_attn(il,nt);
+        return;
     }
     auto chf = [](int n) { return 32 * (((n + 31) / 32 + attn_nch() - 1) / attn_nch()); };   // decode()'s chunk size for n keys
     const bool a2 = attn2_on() && c.n_head / c.n_head_kv == 6;   // k_attn_split2 (decode, multi-query, prefill groups)

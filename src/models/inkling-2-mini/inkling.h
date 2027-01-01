@@ -156,7 +156,7 @@ private:
     // G9_INK_KV_DOT=int8 (q quantized too, sdot4). k_attn's KQ.
     int kvq_ = 0;
     bool kv_fold_ = false;
-    DevBuf pf_k_, pf_v_;             // Fold-KV shared 1-layer head-major FP16 prefill scratch [HK][n_ctx][D]
+    DevBuf pf_k_, pf_v_;             // Fold-KV shared 1-layer head-major FP16 prefill scratch [HK][batch + ring][D]
     DevBuf yg_, rows_;               // prefill MoE: inputs gathered by expert; row -> token, row -> expert, slot -> row
     std::vector<int> hids_, hrow_tok_;
     int pool_n_ = 0, pool_rows_ = 0, rows_max_ = 0;

@@ -845,7 +845,7 @@ public:
         const size_t payload = plan.bytes(ctx);
         fprintf(stderr, "NemoChonk fit (%s): weights=%zu state=%zu scratch=%zu cache_per_token=%zu context=%d"
                         " payload=%zu reserve=%zu free=%zu total=%zu\n",
-                kv_fold_ ? "fold-kv v4.1" : "f16",
+                kv_fold_ ? "fold-kv v5" : "f16",
                 plan.weights, plan.state, plan.scratch, plan.cache_per_token, ctx,
                 payload, plan.reserve, free, device_total_bytes());
         if (ctx > plan.max_ctx(free, cfg.max_ctx))
@@ -861,8 +861,8 @@ public:
         memory.alloc(base_plan.state + base_plan.scratch + kv_mem_bytes);
         assign_memory();
         if (kv_fold_) {
-            fold_k_buf.alloc(size_t(ctx) * cfg.head_dim * sizeof(__half));
-            fold_v_buf.alloc(size_t(ctx) * cfg.head_dim * sizeof(__half));
+            fold_k_buf.alloc(size_t(std::max(cfg.index_top,NemoChonk::max_chunk+FOLD_HOT_RING_CAP)) * cfg.head_dim * sizeof(__half));
+            fold_v_buf.alloc(size_t(std::max(cfg.index_top,NemoChonk::max_chunk+FOLD_HOT_RING_CAP)) * cfg.head_dim * sizeof(__half));
             fold_kv.resize(layers.size());
             size_t fold_bytes = 0;
             int n_folded = 0;
@@ -870,11 +870,12 @@ public:
             for (int i = cfg.draft_only ? cfg.layers : 0; i < int(layers.size()); ++i) {
                 if (!cfg.kv_heads[i]) continue;
                 fold_kv[i] = std::make_unique<FoldKvCache>();
-                fold_kv[i]->init(hkv_fold, hkv_fold, 128, ctx, 0, 10000.0f, /*skip_radar=*/true);
+                if (!fold_kv[i]->init(hkv_fold, hkv_fold, 128, ctx, 0, 10000.0f, /*skip_radar=*/true))
+                    throw std::runtime_error("nemochonk: Fold-KV allocation or configuration failed");
                 fold_bytes += fold_kv[i]->bytes();
                 ++n_folded;
             }
-            fprintf(stderr, "NemoChonk: Fold-KV v4.1 KIVI-3 archive active on %d attention layers (d=%d, hkv_fold=%d, ctx=%d, ring_hot=%d, archive=%.1f MB + scratch=%.1f MB)\n",
+            fprintf(stderr, "NemoChonk: Fold-KV v5 KIVI-3 archive active on %d attention layers (d=%d, hkv_fold=%d, ctx=%d, ring_hot=%d, archive=%.1f MB + scratch=%.1f MB)\n",
                     n_folded, cfg.head_dim, hkv_fold, ctx, kv_hot_rows,
                     fold_bytes / 1048576.0, (fold_k_buf.n + fold_v_buf.n) / 1048576.0);
         }
@@ -1354,7 +1355,7 @@ private:
             project(x, {{w.attn_q, q}, {w.attn_k, tmp}, {w.attn_v, tmp + d}, {w.indexer_attn_k, tmp + 2*d}});
         const FoldKvLayout fold_lay{size_t(d), size_t(128)};
         if (use_fold) {
-            FoldKvCache::wait_prefill_ingest(s());
+            fold_kv[layer_idx]->prepare_ring(cache.k,cache.v,p_l,s(),fold_lay);
             const int slot = fold_hot_slot(p_l, FOLD_HOT_SINK_CAP);
             put_half<<<grid(d), block, 0, s()>>>(tmp, cache.k + size_t(slot) * d, d);
             put_half<<<grid(d), block, 0, s()>>>(tmp + d, cache.v + size_t(slot) * d, d);
@@ -1550,23 +1551,27 @@ private:
         auto * x = b.work[0];
         const bool use_fold = kv_fold_ && layer_idx >= 0 && layer_idx < int(fold_kv.size()) && fold_kv[layer_idx];
         const FoldKvLayout fold_lay{size_t(d), size_t(128)};
-        __half * k_lin = use_fold ? fold_k_buf.as<__half>() : cache.k;
-        __half * v_lin = use_fold ? fold_v_buf.as<__half>() : cache.v;
-        if (use_fold) FoldKvCache::wait_prefill_ingest(s());
-        if (use_fold && p0 > 0) {
-            fold_kv[layer_idx]->materialize_prefill(k_lin, v_lin, cache.k, cache.v, p0, s(), fold_lay, fold_lay);
+        FoldTileView tile{};
+        if (use_fold) {
+            const size_t bytes=size_t(nt+FOLD_HOT_RING_CAP)*d*sizeof(__half);
+            fold_reserve(fold_k_buf,bytes);
+            fold_reserve(fold_v_buf,bytes);
+            tile=fold_kv[layer_idx]->begin_prefill(fold_k_buf.as<__half>(),fold_v_buf.as<__half>(),
+                                                   cache.k,cache.v,p0,s(),fold_lay,fold_lay);
         }
+        __half *k_lin=use_fold ? fold_k_buf.as<__half>() : cache.k;
+        __half *v_lin=use_fold ? fold_v_buf.as<__half>() : cache.v;
+        const int dst=use_fold ? tile.prefix : p0;
         batch_project(x, {{w.attn_q, b.work[2]}, {w.attn_k, b.work[3]}, {w.attn_v, b.work[4]},
                           {w.indexer_attn_k, b.work[5]}}, nt);
         norm<<<nt, block, 0, s()>>>(b.work[5], w.indexer_k_norm, w.indexer_k_norm_bias, cfg.index_eps, index);
-        put_half<<<grid(size_t(nt)*d), block, 0, s()>>>(b.work[3], k_lin + size_t(p0)*d, nt*d);
-        put_half<<<grid(size_t(nt)*d), block, 0, s()>>>(b.work[4], v_lin + size_t(p0)*d, nt*d);
+        put_half<<<grid(size_t(nt)*d), block, 0, s()>>>(b.work[3], k_lin + size_t(dst)*d, nt*d);
+        put_half<<<grid(size_t(nt)*d), block, 0, s()>>>(b.work[4], v_lin + size_t(dst)*d, nt*d);
         put_half<<<grid(size_t(nt)*index), block, 0, s()>>>(b.work[5], cache.idx + size_t(p0)*index, nt*index);
-        if (use_fold) {
-            fold_kv[layer_idx]->ingest_prefill(k_lin, v_lin, cache.k, cache.v, p0, nt, s(), fold_lay, fold_lay);
-        }
         const int dense = std::clamp(cfg.index_top - p0, 0, nt);
-        if (dense) b.gemm.attn(b.work[2], k_lin, v_lin, nullptr, b.work[6], dense, p0,
+        if (dense && use_fold)
+            tile.attend(b.work[2],b.work[6],dense,cfg.heads,1,d,1.f/std::sqrt(float(d)),s());
+        else if (dense) b.gemm.attn(b.work[2], k_lin, v_lin, nullptr, b.work[6], dense, p0,
                                cfg.heads, 1, d, 1.0f / std::sqrt(float(d)));
         if (dense < nt) {
             batch_mv(w.indexer_proj, x, b.work[7], nt);
@@ -1580,10 +1585,16 @@ private:
                     b.work[7] + size_t(off) * cfg.index_heads,
                     cache.idx, b.scores, sub, count, base, cfg.index_heads, index);
                 select_keys<<<sub, block, 0, s()>>>(b.scores, b.positions, nullptr, cfg.index_top, base, count, index_nonfinite_dev.as<int>());
-                launch_nemo_attention(b.work[2] + size_t(off) * d * cfg.heads, k_lin, v_lin, b.positions,
+                if (use_fold) {
+                    const size_t start=size_t(off)*d*cfg.heads;
+                    tile.attend(b.work[2]+start,b.work[6]+start,sub,cfg.heads,1,d,1.f/std::sqrt(float(d)),s(),
+                                nullptr,nullptr,nullptr,0,0,b.positions,cfg.index_top,off);
+                } else launch_nemo_attention(b.work[2] + size_t(off) * d * cfg.heads, k_lin, v_lin, b.positions,
                     b.partials, b.work[6] + size_t(off) * d * cfg.heads, cfg.heads, d, cfg.index_top, nullptr, base, sub, s());
             }
         }
+        if (use_fold)
+            fold_kv[layer_idx]->ingest_prefill(k_lin,v_lin,cache.k,cache.v,p0,nt,s(),fold_lay,fold_lay,tile.prefix);
         batch_mv(w.attn_output, b.work[6], x, nt);
     }
 

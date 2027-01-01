@@ -611,9 +611,9 @@ private:
     bool q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8);  // false for a fully dense pass
     void qsa_init(const QwenOptions & o, size_t NB);
     void qsa_free();
-    void qsa_attn_q(int il, int qt0, int a, int n, bool r8 = false);
+    void qsa_attn_q(int il, int qt0, int a, int n, bool r8 = false, bool prepared = false);
     void qsa_bench_depth(int n);
-    bool kvh_get(int il, int a, int n);
+    bool kvh_get(int il, int a, int n, bool pipeline = false);
     void kvh_reset();
     size_t kvh_alloc(int n_ctx);           // host rows + cache tables of one slot into hk_ .. kstamp_; returns host bytes
     void kvh_swap(SlotState & S);

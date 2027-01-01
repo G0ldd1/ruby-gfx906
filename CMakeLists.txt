@@ -286,6 +286,13 @@ target_include_directories(g9-fold-kv-test PRIVATE src/kernels)
 target_compile_options(g9-fold-kv-test PRIVATE -O3 -ffp-contract=off -Wno-unused-result -Wno-unused-function)
 set_target_properties(g9-fold-kv-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
+# Includes the HIP implementation to check internal radix and quota kernels.
+add_executable(g9-fold-v5-test EXCLUDE_FROM_ALL tools/g9-fold-v5-test.hip)
+target_link_libraries(g9-fold-v5-test PRIVATE hip::host)
+target_include_directories(g9-fold-v5-test PRIVATE src/kernels)
+target_compile_options(g9-fold-v5-test PRIVATE -O3 -ffp-contract=off)
+set_target_properties(g9-fold-v5-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
 # Muse Glimmer 1.5 unit tests (optional: G9_GLIMMER_TESTS, default ON)
 option(G9_GLIMMER_TESTS "build the Muse Glimmer unit tests" ON)
 if (G9_GLIMMER_TESTS)

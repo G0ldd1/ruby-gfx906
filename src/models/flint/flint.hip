@@ -635,7 +635,8 @@ Flint::Flint(const GGUFFile & f, const FlintConfig & c, const FlintOptions & o) 
         kvb += 2 * b;
         if (fold_ly) {
             fold_kv_[i] = std::make_unique<FoldKvCache>();
-            fold_kv_[i]->init(H, HK, D, o.n_ctx);
+            if (!fold_kv_[i]->init(H, HK, D, o.n_ctx))
+                throw std::runtime_error("flint: Fold-KV allocation or configuration failed");
             fold_bytes += fold_kv_[i]->bytes();
             ++n_folded;
         }
@@ -646,7 +647,7 @@ Flint::Flint(const GGUFFile & f, const FlintConfig & c, const FlintOptions & o) 
         }
     }
     if (kv_fold_ && n_folded > 0) {
-        const size_t pfb = (size_t) o.n_ctx * HK * D * 2;
+        const size_t pfb = (size_t) FOLD_HOT_RING_CAP * HK * D * 2;
         fold_pf_k_.alloc(pfb);
         fold_pf_v_.alloc(pfb);
         kvb += fold_bytes + 2 * pfb;
@@ -680,7 +681,7 @@ Flint::Flint(const GGUFFile & f, const FlintConfig & c, const FlintOptions & o) 
     G9_CK(hipHostGetDevicePointer((void **) &pind_, pin_, 0));
     stg_.alloc((size_t) (E + 16) * 4);
     fprintf(stderr, "flint: weights %.2f GB, KV cache %.2f GB (%s, %d tokens, %d full + %d window layers)\n", w_.bytes() / 1e9, kvb / 1e9,
-            kv_fold_ ? "fold-kv v4.1" : "f16", o.n_ctx, c.n_full(), c.n_layer - c.n_full());
+            kv_fold_ ? "fold-kv v5" : "f16", o.n_ctx, c.n_full(), c.n_layer - c.n_full());
 }
 
 void Flint::reset() {
@@ -908,12 +909,13 @@ void Flint::layer(int il) {
     const float ts = powf(c.rope_base, -2.0f / D);
     const bool use_fold = kv_fold_ && !ly.swa && !ly.rope && il < (int) fold_kv_.size() && fold_kv_[il];
     const FoldKvLayout hot_lay{(size_t) D, (size_t) ly.rows * (size_t) D};
-    const FoldKvLayout pf_lay{(size_t) D, (size_t) o_.n_ctx * (size_t) D};
+    const int rows = FOLD_HOT_RING_CAP+T;
+    const FoldKvLayout pf_lay{size_t(D),size_t(rows)*D};
     const float scale = 1.0f / sqrtf((float) D);
     const float * sink = V(p + "attn_sinks.weight");
 
     if (use_fold && T == 1 && !dpos_) {
-        FoldKvCache::wait_prefill_ingest(st_);
+        fold_kv_[il]->prepare_ring(ly.k.as<__half>(),ly.v.as<__half>(),n_past_,st_,hot_lay);
         const int slot = fold_hot_slot(n_past_, FOLD_HOT_SINK_CAP);
         k_qkv<<<dim3(H + 2 * HK, 1), 128, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(p + "attn_q_norm.weight"), V(p + "attn_k_norm.weight"),
                                                     H, HK, c.eps, 0, ts, (__half *) ly.k.p, (__half *) ly.v.p, slot, 0, ly.rows, nullptr);
@@ -925,31 +927,23 @@ void Flint::layer(int il) {
             k_attn<false><<<dim3(H, 1, 1), 256, 0, st_>>>(q_.as<float>(), (const __half *) ly.k.p, (const __half *) ly.v.p, H / HK, n_past_, 0,
                 0, ly.rows, sink, scale, at_.as<float>(), (Q8B *) oq_.p, nullptr, att_smin_, nullptr, nullptr);
         }
+    } else if (use_fold) {
+        fold_reserve(fold_pf_k_,size_t(rows)*HK*D*2);
+        fold_reserve(fold_pf_v_,size_t(rows)*HK*D*2);
+        auto *k=fold_pf_k_.as<__half>(), *v=fold_pf_v_.as<__half>();
+        auto tile=fold_kv_[il]->begin_prefill(k,v,ly.k.as<__half>(),ly.v.as<__half>(),n_past_,st_,pf_lay,hot_lay);
+        k_qkv<<<dim3(H+2*HK,T),128,0,st_>>>(q_.as<float>(),k_.as<float>(),v_.as<float>(),
+            V(p+"attn_q_norm.weight"),V(p+"attn_k_norm.weight"),H,HK,c.eps,0,ts,k,v,tile.prefix,0,rows,nullptr);
+        tile.attend(q_.p,at_.p,T,H,HK,D,scale,st_,nullptr,sink);
+        fold_kv_[il]->ingest_prefill(k,v,ly.k.as<__half>(),ly.v.as<__half>(),n_past_,T,st_,pf_lay,hot_lay,tile.prefix);
+        quantize_q8_1(at_.as<float>(),oq_.p,(int64_t)H*D,T,st_);
     } else {
-        __half * k_dst = use_fold ? (__half *) fold_pf_k_.p : (__half *) ly.k.p;
-        __half * v_dst = use_fold ? (__half *) fold_pf_v_.p : (__half *) ly.v.p;
-        const int kv_rows = use_fold ? o_.n_ctx : ly.rows;
-        if (use_fold) FoldKvCache::wait_prefill_ingest(st_);
-        k_qkv<<<dim3(H + 2 * HK, T), 128, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(p + "attn_q_norm.weight"), V(p + "attn_k_norm.weight"),
-                                                    H, HK, c.eps, ly.rope ? 1 : 0, ts, k_dst, v_dst, n_past_, ly.ring, kv_rows, dpos_);
+        __half *k_dst=ly.k.as<__half>(), *v_dst=ly.v.as<__half>();
+        const int kv_rows=ly.rows, pf_past=n_past_;
+        k_qkv<<<dim3(H+2*HK,T),128,0,st_>>>(q_.as<float>(),k_.as<float>(),v_.as<float>(),
+            V(p+"attn_q_norm.weight"),V(p+"attn_k_norm.weight"),H,HK,c.eps,ly.rope ? 1 : 0,ts,k_dst,v_dst,n_past_,ly.ring,kv_rows,dpos_);
         const int nswa = ly.swa ? c.n_swa : 0;
         static const int pf_attn = getenv("G9_FLINT_PFA") ? atoi(getenv("G9_FLINT_PFA")) : 1;
-        int pf_past = n_past_;
-        if (use_fold && n_past_ > 0) {
-            if (T > 1 && !vb_ && pf_attn) {
-                pf_past = fold_kv_[il]->materialize_sparse_prefill(
-                    q_.as<float>(), false, k_dst, v_dst, (const __half *) ly.k.p, (const __half *) ly.v.p,
-                    n_past_, T, scale, st_, pf_lay, hot_lay, 0, 0, all_);
-            } else {
-                fold_kv_[il]->materialize_prefill(k_dst, v_dst, (const __half *) ly.k.p, (const __half *) ly.v.p,
-                                                  n_past_, st_, pf_lay, hot_lay);
-            }
-        }
-        if (use_fold) {
-            fold_kv_[il]->ingest_prefill(k_dst, v_dst, (__half *) ly.k.p, (__half *) ly.v.p,
-                                         n_past_, T, st_, pf_lay, hot_lay,
-                                         (pf_past < n_past_) ? pf_past : -1);
-        }
         // decode past G9_FLINT_DA_MIN keys (default 3000; MI50 UD-Q4 tg at depth 2048 / 8192: off 115.6 / 103.8, 3000 115.5 / 107.7 tok/s; depth 32768: 70.5 -> 91.5): k_attn_gq (each K / V row read once for the 8 q heads of its kv
         // head); its grid has the most splits the layer can use (the blocks past the position's split count return)
         const int da_min = flint_da_min();

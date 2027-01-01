@@ -1690,7 +1690,7 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
         if (fold_kv_should_enable("inkling", n_full, c.n_head[0], HK, D, o.n_ctx, false, fb, true)) {
             kv_fold_ = true;
             kvq_ = 0;
-            fprintf(stderr, "inkling: KV cache fold (Fold-KV v4, %d full visits, hot_ring=%d, ctx=%d)\n",
+            fprintf(stderr, "inkling: KV cache fold (Fold-KV v5, %d full visits, hot_ring=%d, ctx=%d)\n",
                     n_full, FOLD_HOT_RING_CAP, o.n_ctx);
         } else if (fb == FOLD_FALLBACK_Q8_0) {
             const char * kd = getenv("G9_INK_KV_DOT");
@@ -1730,8 +1730,8 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
         G9_CK(hipMemset(v.conv.p, 0, v.conv.n));
     }
     if (kv_fold_) {
-        pf_k_.alloc((size_t) o.n_ctx * CK * 2);
-        pf_v_.alloc((size_t) o.n_ctx * CK * 2);
+        pf_k_.alloc((size_t) FOLD_HOT_RING_CAP * CK * 2);
+        pf_v_.alloc((size_t) FOLD_HOT_RING_CAP * CK * 2);
     }
     const int H = c.n_head[0], CQ = H * D, F = c.expert_ff, KU = c.n_expert_used, T = T_;
     const size_t mx = (size_t) std::max({CQ, 2 * E, 2 * F, E});
@@ -2299,7 +2299,9 @@ void Inkling::layer(int vi, const float * const * msgs) {
     const int ext = vs.swa ? c.n_swa : c.rel_extent;
     const bool use_fold = kv_fold_ && !vs.swa && !bat_ && vs.fold_kv;
     const FoldKvLayout hot_lay{(size_t) D, (size_t) vs.kv_rows * (size_t) D};
-    const FoldKvLayout lin_lay{(size_t) D, (size_t) o_.n_ctx * (size_t) D};
+    const int pf_rows=FOLD_HOT_RING_CAP+T;
+    FoldTileView tile{};
+    const FoldKvLayout lin_lay{size_t(D),size_t(pf_rows)*D};
     if (!bat_ && !vs.swa && pos0 + T > (use_fold ? o_.n_ctx : vs.kv_rows)) throw std::runtime_error("inkling: context full");
     // K / V: conv (+ dynamic taps), K clip / V rms norm, into the f16 (or q8_0) cache; q clip (x tau); r clip (x tau) + the table
     const float cscale = 1.0f / sqrtf((dk ? 2.0f : 1.0f) * c.l_cache + 1.0f);
@@ -2317,13 +2319,17 @@ void Inkling::layer(int vi, const float * const * msgs) {
                                               dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, nullptr, bs,
                                               (int64_t) convn_, kvs);
     } else if (T > 1) {   // prefill: the tokens in parallel, then the state shifts
-        if (use_fold) FoldKvCache::wait_prefill_ingest(st_);
+        if (use_fold) {
+            fold_reserve(pf_k_,size_t(pf_rows)*CK*2);
+            fold_reserve(pf_v_,size_t(pf_rows)*CK*2);
+            tile=vs.fold_kv->begin_prefill(pf_k_.as<__half>(),pf_v_.as<__half>(),kcache,vcache,pos0,st_,lin_lay,hot_lay);
+        }
         __half * kdst = use_fold ? pf_k_.as<__half>() : kcache;
         __half * vdst = use_fold ? pf_v_.as<__half>() : vcache;
-        const int dst_rows = use_fold ? o_.n_ctx : vs.kv_rows;
+        const int dst_rows = use_fold ? pf_rows : vs.kv_rows;
         auto * kkv = kvq_ ? k_kv_n<true> : k_kv_n<false>;
         kkv<<<dim3(2 * HK, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
-                                              dk, dv, cscale, c.qk_clip, c.eps, kdst, vdst, pos0, ring, dst_rows);
+                                              dk, dv, cscale, c.qk_clip, c.eps, kdst, vdst, use_fold ? tile.prefix : pos0, ring, dst_rows);
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(kc_.as<float>(), T, sk, CK);
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(vc_.as<float>(), T, sv, CK);
     } else if (fz_kv) {
@@ -2333,6 +2339,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
             V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext,
             tbl_.as<float>(), H, nullptr, 0, 0);
     } else {
+        if (use_fold) vs.fold_kv->prepare_ring(kcache,vcache,pos0,st_,hot_lay);
         if (use_fold) vs.fold_kv->ingest(kcache, vcache, pos0, st_, true, hot_lay);
         const int kv_pos = use_fold ? fold_hot_slot(pos0, FOLD_HOT_SINK_CAP) : pos0;
         auto * kkv = kvq_ ? k_kv<true> : k_kv<false>;
@@ -2357,16 +2364,11 @@ void Inkling::layer(int vi, const float * const * msgs) {
     static const bool pfa = !getenv("G9_INK_PFA") || atoi(getenv("G9_INK_PFA")) != 0;
     bool fold_dec_done = false;
     int pf_pos0 = pos0;
-    if (use_fold && T > 1 && pos0 > 0) {
-        if (c.rel_extent <= FOLD_CHUNK_SIZE * 4) {
-            pf_pos0 = vs.fold_kv->materialize_sparse_prefill(
-                q, false, pf_k_.as<__half>(), pf_v_.as<__half>(), kcache, vcache,
-                pos0, T, 1.0f / sqrtf((float) D), st_, lin_lay, hot_lay, 0, 0, all_);
-        } else {
-            vs.fold_kv->materialize_prefill(
-                pf_k_.as<__half>(), pf_v_.as<__half>(), kcache, vcache,
-                pos0, st_, lin_lay, hot_lay);
-        }
+    if (use_fold && T > 1) {
+        pf_pos0=tile.prefix;
+        tile.attend(q,att_.p,T,H,HK,D,1.f/sqrtf(float(D)),st_,gate_.p,sink_.as<float>(),tbl_.as<float>(),ext);
+        fold_dec_done=true;
+        aq=false;
     } else if (use_fold && T == 1) {
         fold_dec_done = vs.fold_kv->decode_attn(
             q, kcache, vcache, gate_.as<float>(), att_.as<float>(), pos0 + 1,
@@ -2378,7 +2380,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
     const int ak_rows = (use_fold && T > 1) ? o_.n_ctx : vs.kv_rows;
     const int ak_pos0 = (use_fold && T > 1) ? pf_pos0 : pos0;
     if (fold_dec_done) {
-        // Fold-KV v4 decode wrote att_ directly with gate, sink, and relative bias applied
+        // Fold-KV v5 decode wrote att_ directly with gate, sink, and relative bias applied
     } else if (T > 1 && !bat_ && pfa && kvq_ == 0 && !aq && H == 3 * HK) {
         k_attn_pf<8, 32><<<dim3(HK, (T + 7) / 8), 256, 0, st_>>>(q, akc, avc, H, T, ak_pos0, vs.swa ? c.n_swa : 0, ring,
                                                          ak_rows, tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D),

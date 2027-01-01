@@ -268,10 +268,9 @@ NemoChonkFit fit_nemochonk(const GGUFFile & f, const NemoChonkConfig & c, bool k
     const bool use_fold = kv_fold && !c.draft_only && (c.head_dim % 128 == 0);
     if (use_fold) {
         const size_t hkv_fold = size_t(c.head_dim / 128);
-        // Per attention layer: KIVI-3 cold archive (~112 B/tok per 128-dim slice, skip_radar=true) + FP16 indexer K.
-        // Plus 1 shared linear FP16 scratch layer (2 * head_dim * 2 B/tok) for prefill/gather.
-        fit.cache_per_token = size_t(attention) * (hkv_fold * 112 + size_t(c.index_dim) * sizeof(uint16_t))
-                            + 2 * size_t(c.head_dim) * sizeof(uint16_t);
+        // Per 128-channel slice, 104 bytes of codes, 16 of V metadata,
+        // and 8 of K metadata per row. Reserve two padding pages per layer.
+        fit.cache_per_token = size_t(attention) * (hkv_fold * 128 + size_t(c.index_dim) * sizeof(uint16_t));
     } else {
         fit.cache_per_token = size_t(attention) * (2 * c.head_dim + c.index_dim) * sizeof(uint16_t);
     }
@@ -284,7 +283,8 @@ NemoChonkFit fit_nemochonk(const GGUFFile & f, const NemoChonkConfig & c, bool k
                 + active * 36 * ((n + 31) / 32);
     if (use_fold) {
         // Fixed per-layer ring-hot FP16 buffer (FOLD_HOT_RING_CAP = 1028 rows).
-        fit.scratch += size_t(attention) * size_t(1028) * 2 * size_t(c.head_dim) * sizeof(uint16_t);
+        fit.scratch += (size_t(attention)*1028 + std::max<size_t>(c.index_top,1028+1024))*4*c.head_dim;
+        fit.scratch += size_t(attention)*3*64*c.head_dim;
     }
     // One FP32 score per cache position, shared between indexer and MQA.
     fit.cache_per_token += sizeof(float);

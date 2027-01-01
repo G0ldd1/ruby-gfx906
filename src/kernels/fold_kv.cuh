@@ -1,9 +1,9 @@
-// Fold-KV v4 device primitives for AMD Instinct MI50 (gfx906 / Wave64).
+// Fold-KV v5 device primitives for AMD Instinct MI50 (gfx906 / Wave64).
 //
 // Paradigm (llama.cpp-fold adapted to gfx906):
 //   - Pre-RoPE KIVI-3 cold archive (10 x 3-bit codes per uint32_t word for single-cycle v_bfe_u32).
-//   - Pre-RoPE RoPE-invariant subspace (M_IR) 16-token sub-block centered INT8 radar (v_dot4_i32_i8).
-//   - Z-scored Participation-Ratio adaptive page selection k_eff in [k_min, k_max].
+//   - Midpoint lab-frame 16-token sub-block centered INT8 radar (v_dot4_i32_i8).
+//   - Per-head z-scores and square-root page budget k_eff in [k_min, k_max].
 //   - GQA-shared Split-K Wave64 FlashDecode (in-place FP16 hot + on-the-fly RoPE KIVI-3 cold pages).
 #pragma once
 
@@ -20,9 +20,8 @@ static constexpr int FOLD_SUBBLOCK_TOK = FOLD_CHUNK_SIZE / FOLD_SUBBLOCKS; // 16
 static constexpr int FOLD_V_GROUP_SIZE = 32;   // KIVI per-token V quantization group size
 static constexpr int FOLD_MAX_D        = 256;  // max supported head_dim
 static constexpr int FOLD_MAX_G        = 16;   // max GQA query heads per KV head in split-K decode
-static constexpr int FOLD_MAX_K        = 32;   // max adaptive unfolded cold pages per KV head (decode)
-static constexpr int FOLD_PF_QGROUPS   = 16;   // max XAttention strided + tail-dense query probes per chunk for block-sparse prefill radar
-static constexpr int FOLD_MAX_PF_K     = 256;  // max selected cold pages per KV head during block-sparse prefill
+static constexpr int FOLD_MAX_K        = 192;   // max adaptive unfolded cold pages per KV head (decode)
+static constexpr int FOLD_MAX_PF_K     = 256;  // max radar candidates for refinement
 static constexpr int FOLD_RES_SPLITS   = 4;    // parallel zero-drop residual splits per KV head
 static constexpr int FOLD_HOT_SINK_CAP = 4;    // sink tokens [0..S-1]
 static constexpr int FOLD_HOT_RING_LEN = 1024; // power-of-2 hot ring length (>> W*64 + 64)
