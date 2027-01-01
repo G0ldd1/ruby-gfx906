@@ -578,7 +578,9 @@ Replacing `coeff = 1000 + i * 17` in `make_niah_prompt` with a deterministic pse
 
 On one 32 GiB MI50 with host HIP 7.1, the 262,144-row synthetic test passed at all five depths. The maximum relative L2 error was 0.00460 against a 0.15 threshold. This measures the output vector of one query head with a strong, repeated needle. It does not measure text recall.
 
-NemoChonk UD-IQ2_XXS allocated 1,048,576 context rows, eight Fold archives and a 1,980,733,448-byte prompt workspace. A 5,117-token prompt completed with 1,024-token batches. A full million-token prompt and a multi-needle sweep remain separate tests.
+NemoChonk UD-IQ2_XXS allocated 1,048,576 context rows, eight Fold archives and a 1,980,733,448-byte prompt workspace. A 5,117-token prompt completed with 1,024-token batches.
+
+With the indexer scratch capped at 64 MiB in `da53a86`, the same pack processed **1,048,436 real prompt tokens** at the 1,048,576 limit in 8,338.362 s on one MI50. Peak device use was 33,495,642,112 bytes. The greedy 24-token continuation took 13.136 s and began with the correct key `ORANGE`, then repeated the question and answer. This single-key check is separate from the multi-needle results in section 4.2. The earlier unbounded run failed when an 860 MiB allocation exceeded 820 MiB free.
 
 The earlier guide also reported a 0.1%–1.3% prefill difference from FP16 at 16K–32K on Qwen3.8, Glimmer and Flint, a 1.68×–2.30× Cascade-3 prefill speedup, and 15%–22% faster decode through 128K. These figures came from separate observations. They are not guarantees for the tiled kernels.
 
