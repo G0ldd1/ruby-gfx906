@@ -177,6 +177,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_MMQ_SG` | 1 | Q8_0 v4 prompt GEMMs with N >= 2048 and no split-K (with `G9_PF_MMQ` and `G9_PF_ASM`): k_mmq_sg, lane = row and the activations in SGPRs, no LDS (`src/kernels/mmq_sg_asm.py`). k_mmq_pf's arithmetic per output, same bits; less energy per output, so faster at a power cap. `0`: k_mmq_pf. | A/B. | default |
 | `G9_MMQ_Q4V` | Muse Glimmer: 1, others: 0 | Prompt GEMMs whose matrices are all Q4_K or Q5_K: the weights are packed in the prefill slot to the Q8_0 v4 layout, for `k_mmq_sg` / `k_mmq_pf`. The scales are rounded to fp16, so a reply can differ from `0`'s. `0`: `k_mmq`, as before, and a little less VRAM. | Tight VRAM; `1`: faster prompts on another Q4_K / Q5_K model. | default |
 | `G9_MMQ_Q4S` | 1 | Muse Glimmer on one card, Q4_K / Q5_K prompt GEMMs with N >= 2048: `k_mmq_sg<true>`, integer sub-scales and one activation scale per 64 k. The 16 input columns that coarsen those scales most are found by a read of fixed tokens at the start and added with the mins (fp16 values, fp32 sums). `0`: `G9_MMQ_Q4V`'s path. | A/B, a faster start. | default |
+| `G9_GL_ATTN_PF2` | 1 | Muse Glimmer on one card, fp16 KV: prompts' attention in one kernel (`src/models/muse-glimmer/k_gl_attn_pf2.inc`), scores and softmax in LDS. `0`: the tiles of `G9_GL_ATTN_BK`. | A/B. | default |
 
 ## Inkling 2 Mini
 
