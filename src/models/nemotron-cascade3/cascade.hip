@@ -1505,12 +1505,12 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all) {
                 } else
                     conv<<<96, 64, 0, stream>>>(b, st, a + 4096, l.conv, l.bias, batch);
                 lap("S conv");
-                if (batch >= 16 || (all && batch > 1 && e.check_scan && !e.one)) {   // the same sums as scan's, bit for bit
+                if (batch > 1 && batch < 16 && e.one)
+                    scan_few<8><<<512, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt, batch);
+                else if (batch >= 16 || (all && batch > 1 && e.check_scan)) {   // the same sums as scan's, bit for bit
                     scan_order<<<dim3(8, batch), 64, 0, stream>>>(y, b);
                     scan_rows<<<64, 256, 0, stream>>>(c, st + 6144 * 3, a, b, y, l.a, l.d, l.dt, batch);
-                } else if (batch > 1 && e.one)
-                    scan_few<8><<<512, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt, batch);
-                else if (batch == 1 && e.one)
+                } else if (batch == 1 && e.one)
                     scan_one<8><<<512, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt);
                 else
                     scan<<<4096, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt, batch);
