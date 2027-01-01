@@ -1,4 +1,4 @@
-# Gemma 4 26B-A4B
+# <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/5dd96eb166059660ed1ee413/WtA3YYitedOr9n02eHfJe.png" alt="Google" width="20" height="20" align="absmiddle"> Gemma 4 26B-A4B
 
 One MI50 at 150 W, unsloth's UD-Q4_K_XL, all measured on the same evening. tok/s:
 

@@ -16,9 +16,9 @@ Text and pictures, one chat, on one 32 GB card. By slvragon ([#144](https://gith
 
 ### Faster prompts
 
-- **NemoChonk** reads a prompt of 5,115 tokens in 9.4 s, down from 20.1 s. Replies can be worded slightly differently from 2.2.4's. `G9_NEMO_UB=64` goes back.
-- **Nemotron Cascade-3** reads prompts more than twice as fast, and no longer slows down in long chats. In slvragon's test on 2.2.4, reading 29,481 tokens went from 114 s to 30 s, and writing after them from 43.5 to 115 tok/s. Replies can be worded differently from 2.2.4's. `G9_CASCADE_GEMM=0` and `G9_CASCADE_KEYS=0` go back. By slvragon ([#147](https://github.com/G0ldd1/ruby-gfx906/pull/147)).
-- **Nemotron Cascade-3** writes faster where a reply repeats part of the chat, such as a file being edited: 306 tok/s instead of 128 on slvragon's rewrite test. New text is as fast as before. `G9_CASCADE_LOOKUP=0` goes back. By slvragon ([#148](https://github.com/G0ldd1/ruby-gfx906/pull/148)).
+- **NemoChonk** reads a prompt of 5,115 tokens in 9.4 s, down from 20.1 s, and one of 512 at 616 tok/s instead of 289. Without the MTP head, new text is written about 3 % slower than in 2.2.4 (68.7 instead of 70.8 tok/s). Replies can be worded slightly differently from 2.2.4's. `G9_NEMO_UB=64` goes back.
+- **Nemotron Cascade-3** reads a prompt of 512 tokens at 1,039 tok/s instead of 612, and no longer slows down in long chats. In slvragon's test on 2.2.4, reading 29,481 tokens went from 114 s to 30 s, and writing after them from 43.5 to 115 tok/s. Replies can be worded differently from 2.2.4's. `G9_CASCADE_GEMM=0` and `G9_CASCADE_KEYS=0` go back. By slvragon ([#147](https://github.com/G0ldd1/ruby-gfx906/pull/147)).
+- **Nemotron Cascade-3** writes faster where a reply repeats part of the chat, such as a file being edited: 306 tok/s instead of 128 on slvragon's rewrite test. New text is about 1 % slower. `G9_CASCADE_LOOKUP=0` goes back. By slvragon ([#148](https://github.com/G0ldd1/ruby-gfx906/pull/148)).
 - **Nemotron Cascade-3** reads prompts closer to how it writes: `ssm_out` stays in full precision and rounding matches. In akashskypatel's test the top token agreed 95.98 % of the time, up from 95.49 %. It uses 42 MB more VRAM. `G9_CASCADE_SSM_OUT_F32=0` goes back to half precision. By akashskypatel ([#147](https://github.com/G0ldd1/ruby-gfx906/pull/147#issuecomment-8244325029)).
 - The kernels for IQ2 and IQ3 experts behind both are by glock2how.
 - **NemoChonk in long chats:** past 2,048 tokens it chooses the earlier tokens to look at 4 to 6 times faster, for prompts and for every reply token, with the same choice. Prompts score them in one matrix product (`G9_NEMO_SCORES`). Both by akashskypatel ([#126](https://github.com/G0ldd1/ruby-gfx906/pull/126)).
@@ -27,7 +27,7 @@ Text and pictures, one chat, on one 32 GB card. By slvragon ([#144](https://gith
 
 ### Faster Muse Glimmer on one card
 
-By zk35-de, with the figures from their MI50 at 150 W.
+On my MI50 at 150 W, Q4_K_M writes 70.1 tok/s with the DFlash-2 drafter instead of 58.9 (2.2.3) and reads 512 tokens at 412 tok/s instead of 309 (2.2.2). By zk35-de, with the figures below from their MI50 at 150 W.
 
 - With the DFlash-2 drafter it writes 6 to 14 % faster ([#132](https://github.com/G0ldd1/ruby-gfx906/pull/132)), and another 4 to 8 % on top ([#134](https://github.com/G0ldd1/ruby-gfx906/pull/134)). The replies stay the same.
 - The drafter works out only as many drafts as the text takes, and pauses only when drafting clearly doesn't pay. Over seven requests that wrote 14 % faster on Q4_K_M and 17 % on UD-Q4_K_XL, with the same replies. `G9_GL_DRAFT_LEN=0` always works out all of them ([#139](https://github.com/G0ldd1/ruby-gfx906/pull/139)).
