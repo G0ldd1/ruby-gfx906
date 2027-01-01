@@ -20,10 +20,21 @@ struct NemoChonkConfig {
     std::string summary() const;
 };
 
+enum class NemoSlice {
+    NONE,
+    DIM0,          // K-split: [rank * K/2, (rank+1) * K/2) of each row in every matrix
+    DIM1,          // N-split: [rank * N/2, (rank+1) * N/2) of every matrix
+    SCALAR_HALF,   // 1D vector [K]: [rank * K/2, (rank+1) * K/2)
+    GDP_STEP_DIM1, // [K, 3 * G]: 3 contiguous GDP steps, each split in half along dim 1
+    GDP_CONV1D     // [4, h*(4*128 + 3*64)]: 7 contiguous Q/K0..2/V0..2 sections, each split in half
+};
+
 struct NemoChonkWeight {
     const TensorInfo * tensor = nullptr;
     V4Layout layout;   // layout.type == GGML_TYPE_COUNT for direct F32 element reads
     size_t offset = 0, bytes = 0;
+    NemoSlice slice = NemoSlice::NONE;
+    int full_k = 0, full_n = 0;
 };
 
 struct NemoChonkFit {
@@ -33,8 +44,18 @@ struct NemoChonkFit {
     int max_ctx(size_t free, int trained_ctx) const;
 };
 
+struct NemoArgmax {
+    float value = 0.0f;
+    int32_t index = -1;
+};
+
 NemoChonkConfig load_nemochonk_config(const GGUFFile & file);
-std::vector<NemoChonkWeight> plan_nemochonk_weights(const GGUFFile & file, const NemoChonkConfig & cfg);
-NemoChonkFit fit_nemochonk(const GGUFFile & file, const NemoChonkConfig & cfg);
+NemoChonkConfig split_nemochonk_config(const NemoChonkConfig & full);
+std::vector<NemoChonkWeight> plan_nemochonk_weights(const GGUFFile & file, const NemoChonkConfig & cfg, int n_cards = 1);
+void slice_nemochonk_tensor(const NemoChonkWeight & weight, const uint8_t * src, int rank,
+                            const NemoChonkConfig & full, std::vector<uint8_t> & out);
+NemoChonkFit fit_nemochonk(const GGUFFile & file, const NemoChonkConfig & cfg, int n_cards = 1);
+bool parse_nemochonk_rsplit(const char * env, int n_devices, int & dev0, int & dev1);
+int32_t merge_nemochonk_argmax(NemoArgmax r0, NemoArgmax r1);
 
 } // namespace g9
