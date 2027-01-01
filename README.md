@@ -142,6 +142,19 @@ is faster than upstream here: 30.3 tok/s on UD-IQ3_XXS at 190 W, where Ruby ran 
 </details>
 
 <details>
+<summary><b>Gemma 4 26B-A4B</b> · 216 tok/s · 1.6× llama.cpp · text, images</summary>
+
+| Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> |
+|---|--:|--:|--:|--:|
+| **unsloth UD-Q4_K_XL** | 17.0 GB | **119 (1.5×)** | **216 (1.6×)** ¹ | **1,543 (1.2×)** |
+
+Measured by slvragon on one MI50 at 150 W. ¹ With the separate MTP head file, six prompts in all: 283 tok/s rewriting a text, 156 on prose. One chat, one 32 GB card. Images need the separate projector. [Setup and limits](models/gemma4/README.md)
+
+Thanks to [@slvragon](https://github.com/slvragon) for the engine ([#144](https://github.com/G0ldd1/ruby-gfx906/pull/144)).
+
+</details>
+
+<details>
 <summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/680a76de1b8d08640089fab0/r60-JyW_pv4llgjEyDYj9.png" alt="Thinking Machines" width="20" height="20" align="absmiddle">&nbsp;<b>Inkling 2 Mini</b> · 92.4 tok/s · 2.2× llama.cpp · text, images</summary>
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
