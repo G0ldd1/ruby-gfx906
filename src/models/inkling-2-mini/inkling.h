@@ -11,6 +11,7 @@
 #include <vector>
 #include "config.h"
 #include "dgraph.h"
+#include "ink_dflash2.h"
 #include "gguf_file.h"
 #include "model.h"
 
@@ -44,7 +45,7 @@ public:
     int n_past() const { return n_past_; }
     void reset();                                          // empty sequence: conv state zero, KV length 0
     std::vector<StateRegion> state_regions();              // what a rewind needs (CheckpointStore): conv states, SWA rings
-    void set_n_past(int n) { n_past_ = n; }                // after a restore: full-attention rows past n are overwritten
+    void set_n_past(int n) { n_past_ = n; vt_ = 0; dst_.clear(); dst_.lo = dst_.hi = n; }                // after a restore: full-attention rows past n are overwritten
     const float * decode(int token) { return forward(&token, 1, false); }
     // slots (InkOptions::n_slots): every single-sequence call (forward, decode, reset, set_n_past, state_regions, the
     // greedy chain) works on the current slot. Switching is O(1): each slot's state has its own buffers (fixed addresses,
@@ -60,11 +61,16 @@ public:
     // norms their multi-token kernels (sums in another order: G9 KL check, g9-inkbatch-test).
     const float * decode_batch(const int * slots, const int * toks, int B);
     // T (2 .. n_verify) tokens of the current sequence in one step, through decode_batch's kernels: a logits row a token
-    // (topk_rows / logits_to_host(out, t) read them). verify_keep(n): the sequence keeps the first n (1 .. T) of them; the
-    // conv states go back to those n inputs (kept before the step, with each conv's rows), the cache rows past them are
-    // written again by the next tokens.
+    // (topk_rows / logits_to_host(out, t) read them). verify_keep(n): the sequence keeps the first n (1 .. T) of them: only
+    // then do the conv states move, past those n inputs (the step leaves them as they were and keeps each conv's rows). The
+    // cache rows past them are written again by the next tokens. Call it before the states are saved (state_regions).
     const float * verify_seq(const int * toks, int T);
     void verify_keep(int n);
+    // the DFlash2 drafter (ink_dflash2.h), before the first forward; one slot. draft: up to n (1 .. 7) tokens after `last`, the token
+    // the next step would take, with the drafter's chance for each; 0: none (no state for this position)
+    void drafter(const std::string & path);
+    bool has_drafter() const { return (bool) dfl_; }
+    int draft(int32_t last, int n, int32_t * out, float * conf);
     // the K (1 .. 64) largest logits of each row 0 .. B - 1 of the last decode_batch, one sync: ids / vals [B][K]
     void topk_rows(int B, int K, int32_t * ids, float * vals);
     // nt <= n_ubatch tokens at n_past ..: device logits, softcapped, of the last token, or (all) of each token
@@ -103,14 +109,18 @@ private:
     int S_ = 1, slot_ = 0;     // slots, the current one
     std::vector<int> npast_;  // each slot's n_past (npast_[slot_] stale while slot_ is current: n_past_)
     size_t convn_ = 0;        // floats of one slot's conv state (every visit the same)
+    std::unique_ptr<InkDFlash2> dfl_;
+    InkDflState dst_;
+    DevBuf taps_, dlog_, demb_;   // a pass's tap rows, the drafts' logits, {anchor, MASK} embeddings (raw, normed)
+    const float * tapp_[3] = {};
+    void visit(int vi, const float * const * msgs) { if (dfl_) { const int k = dfl_->tap_index(vi); if (k >= 0 && k < 3) tapp_[k] = curp_; } layer(vi, msgs); }
+    void topk_of(const float * lg, int B, int K, int32_t * ids, float * vals);
     bool seq_ = false;        // verify_seq running: bat_ with the columns one sequence (convs in order, one slot)
     int C_ = 1, vt_ = 0;      // columns a step can have (max(n_slots, n_verify)); tokens of the last verify_seq
-    DevBuf cbak_;             // verify_seq: every visit's conv state before the step
-    DevBuf chist_;            // verify_seq: each conv's input rows of the step
-    struct SeqConv { size_t off; float * st; int C; };
-    std::vector<SeqConv> sconv_;
-    size_t chist_n_ = 0;
-    void seq_note(const float * x, float * st, int C);   // keeps x ([T][C]) for verify_keep
+    int vslot_ = 0;           // its slot
+    DevBuf chist_;            // verify_seq: each conv's input rows of the step, [visit][8 tokens] of K, V, attention out, ffn out
+    DevBuf cst_;              // each visit's conv state (pointers), for verify_keep's one launch
+    void settle() { if (vt_) verify_keep(vt_); }   // a verify_seq whose verify_keep did not come: all of it stays
     bool bat_ = false;        // decode_batch running: kernels take their slot and position from step_ (column t)
     void layer(int vi, const float * const * msgs);
     const float * const * img_rows_ = nullptr;   // forward_rows: this chunk's image rows (null: text only)
@@ -121,6 +131,7 @@ private:
     void attn_res(const std::vector<const float *> & states, const float * q, int nq, float * out);   // out [nq][T][n]
     void control(int nc, const float * const * x, const float * const * msg, const std::string * pre, float * const * out);   // nc <= 4 at once
     void mvx(const DevMat & W, const float * x, float * out);                 // quantizes x ([T][K])
+    int seq_cols() const;
     void mvq(const DevMat & W, const float * x, const void * xq, float * out);   // x's q8_1 given (K = n_embd)
     // prefill (8+ tokens): out = W . xq through the MMQ kernel (one matrix, items of up to mv_mmq_cols(W) token rows,
     // the row count padded to 8: rows nt_ .. of out are scratch). False (nothing run): not a MMQ type, or off

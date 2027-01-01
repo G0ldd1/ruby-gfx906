@@ -2,13 +2,31 @@
 
 [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), file `Inkling-2-Mini-UD-Q4_K_XL.gguf`.
 Text and still images, up to 8 requests at once (`SLOTS=8`). For images, download `mmproj-BF16.gguf` from the same page
-and set `MMPROJ` (`--mmproj`). There is no MTP for this model. With one chat, g9-server copies draft tokens from the context when the reply repeats it (rewrites, proofreading, code edits); `G9_INK_SPEC=0` turns that off.
+and set `MMPROJ` (`--mmproj`). Ruby has no MTP for this model, but it can run a [DFlash2 drafter](#faster-writing-with-a-dflash2-drafter). With one chat, g9-server copies draft tokens from the context when the reply repeats it (rewrites, proofreading, code edits); `G9_INK_SPEC=0` turns that off.
 
 The code is in [src/models/inkling-2-mini](../../src/models/inkling-2-mini): `inkling.hip` holds the depth attention
 residuals, the short convs with state, the relative-bias attention with a sink logit, the sigmoid-routed MoE and
 the looped core layers, with decode and chunked prefill through the same kernels. Decode runs the selected experts
 in grouped launches without a host sync; prefill groups the tokens by expert and runs each expert's matrices once
 for all its tokens (`mv_mmq.inc` in [src/kernels](../../src/kernels)).
+
+## Faster writing with a DFlash2 drafter
+
+With one chat (`--slots 1`, the default), [Inco's DFlash2 drafter](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) proposes up to 7 tokens a step and the model checks them, so the text is the one it writes without it. Ruby takes a Q8_0 GGUF of it, such as [this one](https://huggingface.co/ethanwtodd/Inkling-2-Mini-DFlash2-Q8_0-GGUF) (0.54 GB). Put it next to the model and add `--dflash /models/Inkling-2-Mini-DFlash2-Q8_0.gguf` (Docker: in `ARGS`).
+
+UD-Q4_K_XL, one MI50 at 150 W, tok/s against 2.2.5, through the server, 350 to 500 tokens a reply:
+
+| | 2.2.5, greedy | with the drafter | 2.2.5, temperature 0.7 | with the drafter |
+|---|--:|--:|--:|--:|
+| Story (French) | 92.8 | **109.8** | 91.7 | **102.6** |
+| Explanation (French) | 93.0 | **128.5** | 91.9 | **112.6** |
+| Python class | 93.0 | **138.1** | 91.7 | **114.8** |
+| Maths, with the steps | 93.6 | **166.1** | 100.3 | **177.6** |
+| Commenting a program | 98.0 | **130.6** | 90.2 | **117.8** |
+| Summary of 10.7K tokens | 89.6 | **115.6** | 84.4 | **93.1** |
+
+- It takes about 0.6 GB of VRAM, and prompts are read about 2.5 % slower.
+- It is off with a grammar, logprobs, a forced tool call, penalties or top_k above 64 or unset with sampling, as the copied drafts are.
 
 ## Optional expert reuse
 

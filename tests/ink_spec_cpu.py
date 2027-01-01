@@ -1,5 +1,6 @@
-"""Inkling's copied drafts (G9_INK_SPEC) on the CPU, without a model or a card: g9-server's reply loop, verify_seq, verify_keep and the
-conv kernels are taken from the sources as they are and run on a small made-up model, next to one token a step. The text, the finish
+"""Inkling's drafts (copied ones, G9_INK_SPEC, and a DFlash2 drafter's) on the CPU, without a model or a card: g9-server's reply loop,
+verify_seq, verify_keep and the conv kernels are taken from the sources as they are and run on a small made-up model, next to one token
+a step. The drafter is a stand-in that is right most of the time. The text, the finish
 and the state (convs, position, tokens held) must be the same, and no picture's placeholder id (negative) may reach the model."""
 import re
 import subprocess
@@ -10,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 ink = (ROOT / "src/models/inkling-2-mini/inkling.hip").read_text()
 srv = (ROOT / "tools/g9-server.cpp").read_text()
+dfl = (ROOT / "src/models/inkling-2-mini/ink_dflash2.h").read_text()
 
 
 def body(text, start):
@@ -34,11 +36,11 @@ def host(code):   # kernel<<<grid, 256, 0, st_>>>(args) -> LAUNCH(kernel, grid, 
 
 
 kernels = "\n".join(body(ink, s) for s in ("__device__ __forceinline__ float conv1(", "__global__ void k_conv(", "__device__ __forceinline__ float conv1r(",
-                                           "__global__ void k_conv_n(", "__global__ void k_conv_shift("))
-methods = "\n".join(host(body(ink, s)) for s in ("const float * Inkling::verify_seq(", "void Inkling::seq_note(", "void Inkling::verify_keep("))
+                                           "__global__ void k_conv_n(", "__global__ void k_conv_shift(", "__global__ void k_conv_keep("))
+methods = "\n".join(host(body(ink, s)) for s in ("const float * Inkling::verify_seq(", "void Inkling::verify_keep("))
 at = srv.index("INK_SPEC_DEFAULT), o.n_ubatch")
 at = srv.index("const bool spec = is_.dmax > 0", at)
-loop = body(srv[at:], "if (spec) {").replace("if (drafts > 0) fprintf(", "if (0) fprintf(")   # not a line a reply
+loop = body(srv[at:], "if (spec) {").replace("if (drafts > 0) fprintf(", "if (0) fprintf(").replace("if (dfl_drafts > 0) fprintf(", "if (0) fprintf(")   # not a line a reply
 
 CPP = r'''
 #include "flint_spec.h"
@@ -65,13 +67,14 @@ template <class F, class... A> void launch(F f, dim3 g, A... a) {
     for (int y = 0; y < g.y; ++y) for (int x = 0; x < g.x; ++x) for (int t = 0; t < 256; ++t) { blockIdx = dim3(x, y); threadIdx = dim3(t); f(a...); }
 }
 static int nb(int c) { return (c + 255) / 256; }
-enum { hipMemcpyDeviceToDevice };
+enum { hipMemcpyDeviceToDevice, hipMemcpyHostToDevice };
+static int hipMemcpy(void * d, const void * s, size_t n, int) { std::memcpy(d, s, n); return 0; }
 static int hipMemcpyAsync(void * d, const void * s, size_t n, int, int) { std::memcpy(d, s, n); return 0; }
 @KERNELS@
 struct DevBuf {
     void * p = nullptr; size_t n = 0; std::vector<float> v;
     void alloc(size_t b) { v.assign(b / 4 + 1, NAN); p = v.data(); n = b; }
-    template <class T> T * as() { return (T *) p; }
+    template <class T> T * as() const { return (T *) p; }
 };
 constexpr int E = 288, CK = 300, VOCAB = 40, VISITS = 3;   // more than one block of 256 a conv
 static int bad_id = 0;
@@ -88,6 +91,8 @@ struct Step {
     int * tok(int t) { return t_ + t; }
 };
 struct InklingConfig { int n_embd = E; };
+struct Dfl { template <class... A> void feed(A...) {} };   // the drafter's ring is not modelled
+@PACE@;
 struct Inkling {
     InklingConfig c_;
     struct { int n_verify = 8, n_ctx = 100000; } o_;
@@ -97,12 +102,25 @@ struct Inkling {
     std::vector<Visit> vis_{VISITS};
     std::vector<int> npast_{0};
     size_t convn_ = 3 * (2 * CK + 2 * E);
-    int slot_ = 0, n_past_ = 0, T_ = 64, C_ = 8, st_ = 0, nt_ = 1, vt_ = 0;
+    int slot_ = 0, n_past_ = 0, T_ = 64, C_ = 8, st_ = 0, nt_ = 1, vt_ = 0, vslot_ = 0;
     bool chain_ = true, bat_ = false, seq_ = false, asplit_ = false, dsl_ = false, all_ = false;
-    DevBuf cbak_, chist_, stg_, logit_;
-    struct SeqConv { size_t off; float * st; int C; };
-    std::vector<SeqConv> sconv_;
-    size_t chist_n_ = 0;
+    DevBuf chist_, cst_, stg_, logit_, taps_, dst_;
+    Dfl * dfl_ = nullptr;
+    void settle() { if (vt_) verify_keep(vt_); }
+    // the stand-in drafter: the plain reply's next tokens, some of them wrong
+    const std::vector<int> * told = nullptr; int first = 0; std::mt19937 dg{11}; long drafted = 0;
+    bool has_drafter() const { return told != nullptr; }
+    int n_past() const { return n_past_; }
+    int draft(int32_t last, int n, int32_t * out, float * conf) {
+        const int at = n_past_ - first;
+        if (at < 0 || at >= (int) told->size() || (*told)[at] != last) return 0;
+        for (int i = 0; i < n; ++i) {
+            const bool ok = at + 1 + i < (int) told->size() && dg() % 5;
+            out[i] = ok ? (*told)[at + 1 + i] : (int) (dg() % VOCAB); conf[i] = 0.5f + 0.49f * (dg() % 100) / 100.0f;
+        }
+        ++drafted;
+        return n;
+    }
     Step step_;
     std::vector<float> w;
     long steps = 0;
@@ -118,18 +136,23 @@ struct Inkling {
     void run(const float * rows, int T, bool) {
         nt_ = T; ++steps;
         std::vector<float> x(rows, rows + (size_t) T * E), k((size_t) T * CK), y((size_t) T * CK), o((size_t) T * E);
-        for (auto & v : vis_) {
+        for (size_t vi = 0; vi < vis_.size(); ++vi) {
+            auto & v = vis_[vi];
             float * cs = v.conv.as<float>() + slot_ * convn_;
             for (int part = 0; part < 4; ++part) {
                 const int C = part < 2 ? CK : E;
                 float * st = cs + (part < 2 ? (size_t) part * 3 * CK : (size_t) 6 * CK + (size_t) (part - 2) * 3 * E);
                 if (part < 2) for (int t = 0; t < T; ++t) for (int c = 0; c < C; ++c) k[(size_t) t * C + c] = std::tanh(x[(size_t) t * E + (c * 7 + part) % E]);
-                const float * in = part < 2 ? k.data() : x.data(); float * out = part < 2 ? y.data() : o.data();
+                const float * in = part < 2 ? k.data() : x.data();
+                if (seq_) {   // verify_seq: a conv's input stands in the visit's rows of chist_, as the layer writes it
+                    float * h = chist_.as<float>() + vi * convn_ / 3 * 8 + 8 * (part < 2 ? part * CK : 2 * CK + (part - 2) * E);
+                    std::copy(in, in + (size_t) T * C, h); in = h;
+                }
+                float * out = part < 2 ? y.data() : o.data();
                 if (T == 1) launch(k_conv, dim3(nb(C)), in, w.data(), st, C, (const float *) nullptr, 1, 0.5f, out, (const float *) nullptr, 1, (const DStepSlot *) nullptr, (int64_t) 0);
                 else {
                     launch(k_conv_n, dim3(nb(C), T), in, w.data(), st, C, 0.5f, out, (const float *) nullptr);
-                    if (seq_) seq_note(in, st, C);
-                    launch(k_conv_shift, dim3(nb(C)), in, T, st, C);
+                    if (!seq_) launch(k_conv_shift, dim3(nb(C)), in, T, st, C);
                 }
                 for (int t = 0; t < T; ++t) for (int c = 0; c < E; ++c) x[(size_t) t * E + c] = std::tanh(1.7f * out[(size_t) t * C + c % C] + (part < 2 ? 0.3f * x[(size_t) t * E + c] : 0.f));
             }
@@ -137,7 +160,7 @@ struct Inkling {
         for (int t = 0; t < T; ++t) for (int i = 0; i < VOCAB; ++i) logit_.as<float>()[t * VOCAB + i] = x[(size_t) t * E + i * 7] * 3 + rows[(size_t) t * E + (i * 5) % E] * 4;
     }
     void decode(int y) { launch(k_embed_q8, dim3(1), emb_table, (int64_t) 0, &y, stg_.as<float>(), E); run(stg_.as<float>(), 1, false); ++n_past_; npast_[0] = n_past_; }
-    const float * verify_seq(const int * toks, int T); void verify_keep(int n); void seq_note(const float *, float *, int);
+    const float * verify_seq(const int * toks, int T); void verify_keep(int n);
     void topk_rows(int B, int K, int32_t * ids, float * vals) {
         for (int b = 0; b < B; ++b) {
             std::vector<int> o(VOCAB); for (int i = 0; i < VOCAB; ++i) o[i] = i;
@@ -169,10 +192,11 @@ static bool trim_new_stop(std::string & t, size_t before, const std::vector<std:
     for (auto & s : stop) { const size_t p = t.find(s, std::max(from, before > s.size() ? before - s.size() : 0)); if (p != std::string::npos) { word = s; t.resize(p); return true; } }
     return false;
 }
-struct Res { Out out; std::vector<int> took; std::vector<int32_t> cur; std::vector<float> st; int past; long steps, kept; std::vector<std::string> sent; };
-static Res reply(const std::vector<int32_t> & prompt, int dmax, bool fixed, double temp, uint32_t seed, int max_new, int eog, std::vector<std::string> stop, int leave) {
-    Inkling m; FlintSpec is_; is_.dmax = dmax; is_.mn = 4; is_.fixed = fixed;
+struct Res { Out out; std::vector<int> took; std::vector<int32_t> cur; std::vector<float> st; int past; long steps, kept; std::vector<std::string> sent; long drafted = 0; };
+static Res reply(const std::vector<int32_t> & prompt, int dmax, bool fixed, double temp, uint32_t seed, int max_new, int eog, std::vector<std::string> stop, int leave, const std::vector<int> * told = nullptr) {
+    Inkling m; InkPace ip_; const int n_ctx_ = 100000; FlintSpec is_; is_.dmax = dmax; is_.mn = 4; is_.fixed = fixed;
     std::vector<int32_t> cur_; for (int t : prompt) { if (t < 0) { std::vector<float> img(E, 0.01f * (float) (-t % 13)); m.run(img.data(), 1, false); ++m.n_past_; } else m.decode(t); cur_.push_back(t); }
+    m.told = told; m.first = m.n_past_;
     Smp smp{temp, seed}; Tx txs{eog}, * tx = &txs; Req r; r.stop = stop; Out out; Res R;
     const int tkK = temp > 0 ? 8 : 1; int32_t tki[64]; float tkv[64];
     auto fetch = [&] { m.topk_rows(1, tkK, tki, tkv); }; fetch();
@@ -193,13 +217,13 @@ static Res reply(const std::vector<int32_t> & prompt, int dmax, bool fixed, doub
         if (!on_text(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)), false)) { out.finish = "cancelled"; break; }
         m.decode(y); cur_.push_back(y); fetch();
     }
-    R.out = out; R.took = smp.took; R.cur = cur_; R.past = m.n_past_; R.steps = m.steps - before; R.kept = is_.kept;
+    R.out = out; R.took = smp.took; R.cur = cur_; R.past = m.n_past_; R.steps = m.steps - before; R.kept = is_.kept; R.drafted = m.drafted;
     for (auto & v : m.vis_) R.st.insert(R.st.end(), v.conv.v.begin(), v.conv.v.begin() + m.convn_);
     return R;
 }
 #define NEED(c) do { if (!(c)) { fprintf(stderr, "FAIL case %d: %s\n", n, #c); return 1; } } while (0)
 int main() {
-    std::mt19937 g(@SEED@); int n = 0; long fewer = 0, kept = 0, ends[4] = {};
+    std::mt19937 g(@SEED@); int n = 0; long fewer = 0, kept = 0, drafted = 0, ends[4] = {};
     // verify_keep(k) of every length, against the same tokens read one at a time
     for (int T = 2; T <= 8; ++T) for (int k = 1; k <= T; ++k, ++n) {
         Inkling a, b; int t[8]; for (int & x : t) x = (int) (g() % VOCAB);
@@ -219,7 +243,7 @@ int main() {
         if (q % 4 == 0 && q % 3 != 1) p.push_back(39);
         const double temp = q % 2 ? 0.7 : 0; const uint32_t seed = g(); const int mx = 1 + (int) (g() % 60), eog = q % 5 ? -1 : (int) (g() % VOCAB), leave = q % 7 ? 0 : 1 + (int) (g() % 20);
         std::vector<std::string> stop; if (q % 4 == 0) stop = {std::string(1, (char) ('A' + g() % 26)) + std::string(1, (char) ('A' + g() % 26))};
-        const Res a = reply(p, 0, false, temp, seed, mx, eog, stop, leave), b = reply(p, 1 + q % 7, q % 2 == 0, temp, seed, mx, eog, stop, leave);
+        const Res a = reply(p, 0, false, temp, seed, mx, eog, stop, leave), b = reply(p, 1 + q % 7, q % 2 == 0, temp, seed, mx, eog, stop, leave, q % 11 < 5 ? &a.took : nullptr);   // q % 11: with the drafter or without
         NEED(bad_id == 0);
         NEED(a.out.text == b.out.text); NEED(a.out.finish == b.out.finish); NEED(a.out.n_gen == b.out.n_gen); NEED(a.took == b.took); NEED(a.sent == b.sent);
         NEED(b.past == (int) b.cur.size());
@@ -227,14 +251,14 @@ int main() {
         Inkling c; for (int t : b.cur) { if (t < 0) { std::vector<float> img(E, 0.01f * (float) (-t % 13)); c.run(img.data(), 1, false); } else c.decode(t); }
         size_t o = 0; for (auto & v : c.vis_) { NEED(!std::memcmp(v.conv.p, &b.st[o], c.convn_ * 4)); o += c.convn_; }
         NEED(b.cur.size() >= a.cur.size() && b.cur.size() <= a.cur.size() + 1 && std::equal(a.cur.begin(), a.cur.end(), b.cur.begin()));
-        fewer += a.steps - b.steps; kept += b.kept; ++ends[a.out.finish == "stop" ? 0 : a.out.finish == "length" ? 1 : 2];
+        fewer += a.steps - b.steps; kept += b.kept; drafted += b.drafted; ++ends[a.out.finish == "stop" ? 0 : a.out.finish == "length" ? 1 : 2];
     }
-    NEED(kept > 100); NEED(ends[0] && ends[1] && ends[2]);
-    printf("ink spec: %d cases PASS (%ld drafts kept, %ld steps fewer; ended by stop %ld, length %ld, client %ld)\n", n, kept, fewer, ends[0], ends[1], ends[2]);
+    NEED(kept > 100); NEED(drafted > 100); NEED(ends[0] && ends[1] && ends[2]);
+    printf("ink spec: %d cases PASS (%ld copied drafts kept, %ld passes of the drafter, %ld steps fewer; ended by stop %ld, length %ld, client %ld)\n", n, kept, drafted, fewer, ends[0], ends[1], ends[2]);
 }
 '''
 code = CPP
-for k, v in (("KERNELS", kernels), ("METHODS", methods), ("LOOP", loop), ("CASES", "1200"), ("SEED", sys.argv[1] if len(sys.argv) > 1 else "1")):
+for k, v in (("KERNELS", kernels), ("PACE", body(dfl, "struct InkPace {")), ("METHODS", methods), ("LOOP", loop), ("CASES", "1200"), ("SEED", sys.argv[1] if len(sys.argv) > 1 else "1")):
     code = code.replace("@%s@" % k, v)
 with tempfile.TemporaryDirectory() as d:
     (Path(d) / "t.cpp").write_text(code)
