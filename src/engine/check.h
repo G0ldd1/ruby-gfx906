@@ -39,6 +39,7 @@ public:
         one("save and load", [&] { saves(); });
         one("other slots", [&] { slots(); });
         one("a second chat joins", [&] { joins(); });
+        one("a prompt after a step for two", [&] { prompt_next(); });
         if (native) one("native generation rollback", [&] { native_loop(max_drafts); });
         printf("%s: %d failed\n", bad_ ? "FAILED" : "PASSED", bad_);
         return bad_;
@@ -336,6 +337,34 @@ private:
         note_ = std::to_string(i_.slots) + (i_.batch > 1 ? ", " + std::to_string(i_.batch) + " a step" : ", in turns");
     }
 
+    // two chats draft and write in one step, and the next call is a new prompt: what the drafts prepared for a step alone is left over
+    void prompt_next() {
+        if (i_.slots < 2 || i_.batch < 2 || i_.drafts == 0 || i_.rows < 4) { note_ = "no drafts for two"; return; }
+        const int z = i_.slots - 1;
+        const std::vector<int32_t> B = tokens((int) A_.size() / 2 + 3, 4);
+        const Reply rb = plain(z, B);
+        auto * w = dynamic_cast<Writers *>(&e_);
+        e_.go_back(0, 0); e_.go_back(z, 0);
+        feed(0, A_, 0); feed(z, B, 0);
+        if (w) w->writers(2);
+        int32_t a[2] = {ref_.tok[0], 0}, b[2] = {rb.tok[0], 0};
+        const int na = std::min(1, e_.draft(0, a[0], &a[1], 1)), nb = std::min(1, e_.draft(z, b[0], &b[1], 1));
+        const Run u[2] = {{0, a, 1 + na}, {z, b, 1 + nb}};
+        e_.step(u, 2, 0);
+        e_.commit(0, 1); e_.commit(z, 1);
+        if (w) w->writers(1);
+        const std::vector<int32_t> more = tokens(20, 6);
+        e_.read(z, more.data(), (int) more.size(), true);   // the chat goes on with a new turn
+        const std::vector<float> got = row(0);
+        e_.go_back(z, 0);
+        feed(z, B, 0);
+        const Run one_{z, b, 1};
+        e_.step(&one_, 1, 0); (void) row(0); e_.commit(z, 1);
+        e_.read(z, more.data(), (int) more.size(), true);
+        need(equal(got, row(0)), "the new prompt's logits are not the ones it has alone");
+        note_ = std::to_string(na + nb) + " drafts";
+    }
+
     // one chat writes alone with right drafts, then a second one joins it, with a draft each: after an odd and an even number of steps alone
     void joins() {
         if (i_.slots < 2 || i_.batch < 2 || i_.drafts == 0 || i_.rows < 4) { note_ = "no drafts for two"; return; }
@@ -344,19 +373,26 @@ private:
         const Reply rb = plain(z, B);
         auto * w = dynamic_cast<Writers *>(&e_);
         int drafted = 0;
-        for (int alone : {0, 1, 2, 3}) {
+        // both: the second chat is read before the first one's steps alone, which then ask for their best token only, as the server does
+        for (const auto & [alone, both] : {std::pair{0, false}, {1, false}, {2, false}, {3, false}, {1, true}, {2, true}}) {
             e_.go_back(0, 0); e_.go_back(z, 0);
             if (w) w->writers(1);
             Reply x, y;
             feed(0, A_, 0); take(x, row(0));
+            if (both) { feed(z, B, 0); take(y, row(0)); }
             for (int k = 0; k < alone; ++k) {
                 const int at = (int) x.tok.size() - 1;
                 const Run u{0, &ref_.tok[at], wide};
-                e_.step(&u, 1, 0);
-                for (int j = 0; j < wide; ++j) take(x, row(j));
+                e_.step(&u, 1, both ? 1 : 0);
+                for (int j = 0; j < wide; ++j) {
+                    if (!both) { take(x, row(j)); continue; }
+                    int32_t id; float v;   // no row(): reading every score would end the short step this is about
+                    e_.top(j, 1, &id, &v);
+                    x.tok.push_back(id); x.row.push_back(ref_.row[at + 1 + j]);
+                }
                 e_.commit(0, wide);
             }
-            feed(z, B, 0); take(y, row(0));
+            if (!both) { feed(z, B, 0); take(y, row(0)); }
             if (w) w->writers(2);
             for (int turn = 0; (int) std::max(x.tok.size(), y.tok.size()) < GEN - 2; ++turn) {
                 Reply * r[2] = {&x, &y};
@@ -381,7 +417,7 @@ private:
                 for (int i = 0; i < 2; ++i) e_.commit(sl[i], keep[i]);
             }
             if (w) w->writers(1);
-            const std::string at = " after " + std::to_string(alone) + " steps alone";
+            const std::string at = " after " + std::to_string(alone) + (both ? " short steps alone" : " steps alone");
             x.tok.resize(std::min<size_t>(x.tok.size(), GEN)); y.tok.resize(std::min<size_t>(y.tok.size(), GEN));
             for (int i = 0; i < 2; ++i) {
                 const Reply & r = i ? y : x, & f = i ? rb : ref_;

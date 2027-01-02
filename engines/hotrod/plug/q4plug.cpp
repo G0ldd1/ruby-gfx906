@@ -233,6 +233,7 @@ public:
     }
     void run(const g9plug::Run * r, int nr, int top) {
         int C = 0, rows = 0;
+        short_ = 0;   // also before a step for two: logits() would put the last short step's rows over its scores
         for (int i = 0; i < nr; ++i) {
             Slot & S = S_[r[i].slot];
             S.row = rows; rows += r[i].n;
@@ -245,7 +246,6 @@ public:
         int cols;
         if (nr == 1) {
             m_->use_slot(r[0].slot);
-            short_ = 0;
             {
                 Steps fast(fast_, r[0].n);
                 full330 = top < 1 || top > 2;

@@ -2658,6 +2658,8 @@ void Qwen35::ple_gather() {
     ple_pre_ = nullptr;
     if (pla_need_) while (pla_->at < pla_need_) std::this_thread::sleep_for(std::chrono::microseconds(50));
     if(!live40 && !ple_B_ && ahead102.rust.owner){
+        // rows a draft prepared for a step alone that became a step for two: a prompt right after it drops them
+        if(!shadow180 && !ahead102.pending){ahead102.discarded+=ahead102.count;ahead102.count=0;}
         auto &p=bulk180(n_past_,n,ple_all_.data());
         auto &r=p.rust;
         r.same(this,c,pemb_t_,base);
