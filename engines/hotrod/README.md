@@ -1,6 +1,6 @@
-# hotrod: a fast Qwen4-35B-A3B engine
+# Hotrod: a fast Qwen4-35B-A3B engine
 
-hotrod is an engine for one file, `Qwen4-35B-A3B-UD-Q4_K_XL`, on one MI50 32 GB, behind Ruby's server ([how that works](../../docs/engine-slot.md)). It writes the same greedy replies as Ruby's own engine, faster.
+Hotrod is an engine for one file, `Qwen4-35B-A3B-UD-Q4_K_XL`, on one MI50 32 GB, behind Ruby's server ([how that works](../../docs/engine-slot.md)). It writes the same greedy replies as Ruby's own engine, faster.
 It is **off unless you ask for it**:
 
 ```sh
@@ -59,5 +59,8 @@ It keeps the file's 11.5 GB n-gram table locked in RAM, which is what `--ulimit 
 | `fast/` | The fast kernels and the steps around them |
 | `ruby/` | The Ruby code the kernels were tuned on, kept as it was. It is an older copy of `src/`, so a change there does not reach this engine |
 | `build.py`, `code_fetch.py`, `engine.cmake` | The build. Everything ends up in one object in which two names are visible, so the two copies of Ruby never meet |
+
+It's open: change it, and send what you find as a pull request. It builds on Ruby's Qwen4 kernels, several of them by
+[@aberthondeleo](https://github.com/aberthondeleo) ([changelog](../../CHANGELOG.md)).
 
 Licence: MIT, as Ruby. Parts that follow other MIT projects say so at the top of the file, and their licences are in [`third_party/`](../../third_party).

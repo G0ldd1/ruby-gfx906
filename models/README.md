@@ -8,7 +8,7 @@
 
 - **[NemoChonk Nano 95B-A7B](nemochonk/README.md)** runs one chat on one 32 GB card, with its MTP head. Thanks to @akashskypatel for the engine in [#112](https://github.com/G0ldd1/ruby-gfx906/pull/112).
 - **[Nemotron-Labs-Cascade-3 30B-A3B](nemotron-cascade3/README.md)** runs one chat on one 32 GB card. Thanks to @akashskypatel for the engine in [#111](https://github.com/G0ldd1/ruby-gfx906/pull/111).
-- **[Gemma 4 26B-A4B](gemma4/README.md)** runs one chat on one 32 GB card, text and pictures, with its MTP head. Thanks to @slvragon for the engine in [#144](https://github.com/G0ldd1/ruby-gfx906/pull/144).
+- **[Gemma 4 26B-A4B](gemma4/README.md)** runs one chat on one 32 GB card, text and pictures, with its MTP head. Thanks to @MivraDev for the engine in [#144](https://github.com/G0ldd1/ruby-gfx906/pull/144).
 
 ## Experimental ports
 
@@ -24,12 +24,13 @@ The table below is Ruby against upstream llama.cpp at 150 W, with the version ea
 | Model | Decode, Ruby vs llama.cpp | Ruby |
 |---|--:|--:|
 | [NemoChonk Nano 95B-A7B](nemochonk/README.md) (UD-IQ2_XXS) | 67.1 vs 55.1 tok/s (1.2×); 79.1 with MTP (1.4×) | 2.2.5 |
+| [Agnes 3.1 Flash 42B-A4B](agnes-3.1-flash/README.md) (Q4_K_M) | 114 vs 50.5 tok/s (2.3×); 178 with MTP (3.5×) | 2.2.6 |
 | [Flint 40B](flint/README.md) (UD-Q4_K_XL) | 132 tok/s (1.6×) | 2.2.2 |
 | [Qwen4-35B-A3B](qwen4-35b-a3b/README.md) (UD-Q4_K_XL; 7 files in the README) | 139 vs 69.4 tok/s (2.0×); 257 with MTP (3.7×) | 2.2.2 |
-| [Nemotron-Labs-Cascade-3 30B-A3B](nemotron-cascade3/README.md) (IQ4_NL) | 129 vs 111 tok/s (1.2×) | 2.2.5 |
+| [Nemotron-Labs-Cascade-3 30B-A3B](nemotron-cascade3/README.md) (IQ4_NL) | 194 vs 111 tok/s (1.7×) | 2.2.6 |
 | [Muse Glimmer 1.5 30B](../docs/muse-glimmer.md) (Q4_K_M) | 33.6 vs 24.6 tok/s (1.4×); 70.1 with DFlash-2 (2.8×) | 2.2.5 |
 | [Qwen3.8-27B](qwen3.8-27b/README.md) (unsloth UD-IQ3_XXS; 4 files in the README) | 36.7 vs 18.9 tok/s (1.9×); 58.8 with MTP (3.1×) | 2.2.2 |
-| [Gemma 4 26B-A4B](gemma4/README.md) (unsloth UD-Q4_K_XL) | 119 vs 80.8 tok/s (1.5×); 216 with MTP (2.7×) | 2.2.5 |
+| [Gemma 4 26B-A4B](gemma4/README.md) (unsloth UD-Q4_K_XL) | 129 vs 80.8 tok/s (1.6×); 259 with MTP (3.2×) | 2.2.6 |
 | [Inkling 2 Mini](inkling-2-mini/README.md) (unsloth UD-Q4_K_XL; 2 files in the README) | 92.4 vs 42.2 tok/s (2.2×) | 2.2.2 |
 | [Qwen3.5-9B](qwen3.5/README.md) (IQ4_XS) | 104 vs 85.8 tok/s (1.2×); 141 with MTP (1.6×) | 2.2.2 |
 | [Qwen3.5-4B](qwen3.5/README.md) (IQ4_XS) | 164 vs 115 tok/s (1.4×); 210 with MTP (1.8×) | 2.2.2 |
@@ -61,6 +62,6 @@ Decode feeds one token at a time, prefill a whole prompt at once.
 | Inkling 2 Mini | [unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | 0.00589 (97.2 %) | 0.00541 (97.1 %) | 0.00278 (99.1 %) | 0.00284 (99.2 %) |
 | Inkling 2 Mini | [GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) | 0.00532 (96.4 %) | 0.00479 (96.8 %) | | |
 
-Short context is 4 × 512 tokens (Gemma 4: 16 × 512, measured by slvragon); 128K is one 131,072-token window, scored at its end.
+Short context is 4 × 512 tokens (Gemma 4: 16 × 512, measured by MivraDev); 128K is one 131,072-token window, scored at its end.
 
 Fine-tunes that pass the same checks: [docs/fine-tunes.md](../docs/fine-tunes.md).

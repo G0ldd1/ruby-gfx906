@@ -13,7 +13,7 @@ batched steps, whichever is faster. One card or two: see [docs/multi-gpu.md](../
 All seven files use a set of [faster decode kernels](../../docs/env.md#faster-qwen4-kernels): UD-Q4_K_XL and UD-Q5_K_XL since 2.2.2, the other five since 2.2.3.
 `G9_FAST=0` turns them off. The tables below were measured before that. [2.2.2 tests](../../bench/2.2.2.md#faster-qwen4-by-default)
 
-**hotrod, a faster engine for one chat:** with UD-Q4_K_XL and the separate MTP head on one MI50 32 GB, `--engine hotrod` writes 396 tok/s instead of 248 over six tasks, with the same replies. It is off by default. [What it needs](../../engines/hotrod/README.md)
+**Hotrod, a faster engine for one chat:** with UD-Q4_K_XL and the separate MTP head on one MI50 32 GB, `--engine hotrod` writes 396 tok/s instead of 248 over six tasks, with the same replies. It is off by default. [What it needs](../../engines/hotrod/README.md)
 
 The server warms itself up at load (a second or two), so the first request is as fast as the rest.
 `G9_WARMUP=0` skips it.

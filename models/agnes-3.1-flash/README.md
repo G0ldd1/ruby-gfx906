@@ -30,17 +30,31 @@ It doesn't fit one 16 GB card.
 
 ## Speed
 
-One MI50 32 GB at 150 W, one chat, MTP on: **156 to 220 tok/s** over nine replies (code, maths, a tool call, a summary of 4,300 tokens, two
-pictures). Without the faster kernels (`G9_FAST=0`) the same replies took 136 to 187 tok/s. It hasn't been compared with llama.cpp yet.
+Q4_K_M, one chat on one MI50 32 GB at 150 W, 2 January 2027, tok/s:
+
+| | Ruby | llama.cpp | |
+|---|--:|--:|--:|
+| **Writing with MTP**, six tasks of up to 400 tokens | **178** | | 3.5× |
+| **Writing without MTP** | **114** | 50.5 | 2.3× |
+| **Reading** 512 tokens | **1,738** | 849 | 2.0× |
+
+llama.cpp is upstream 80d05b1 (`llama-bench`, n-gram table in system RAM), without MTP, its best run. By task, Ruby with MTP wrote 242 tok/s rewriting a file,
+203 on JSON, 179 on a tool call, 174 on code, 161 on maths and 142 on prose.
+
+Without the faster kernels (`G9_FAST=0`) nine replies took 136 to 187 tok/s instead of 156 to 220.
 
 ## Checks
 
 - **Accuracy** against llama.cpp on the CPU, 8 × 512 tokens, same file: mean KLD 0.0087 and the same top token 96.6 % of the time. Reading in batches: 0.0084 and 96.5 %.
 - **Same replies** with and without the faster kernels: nine of nine.
 - **Several chats at once:** 4 chats with 48 requests and 8 chats with 64 requests, every reply the same as when asked alone.
+- **Tools and agents:** 282 of 287 tool requests, all 37 short ones, and a main chat with three subagents at once. The five that failed are the first limit below.
+- **Chats kept between turns**, with and without pictures: read again only from where they changed, with the same replies.
+- **Long context:** two facts found in a text of 100,000 tokens, with the KV cache in system RAM.
 
 ## Limits
 
 - Only Q4_K_M was run. Preyazz's IQ4_XS has the same layers and the same kernels, but nobody has tested it on Ruby yet.
 - Asked to write a file that contains its own tool-call tags (`</parameter>`), it can repeat itself until the token limit. This happens with the faster kernels on or off.
+- With thinking off, it sometimes thinks out loud in the reply instead of answering, for example about a picture with a long text beside it. That is the model too: it does the same with the faster kernels off.
 - Two cards (`G9_SPLIT`, `G9_RSPLIT`) have not been tested with this model yet.

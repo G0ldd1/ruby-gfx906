@@ -18,12 +18,14 @@
     {
       "name": "Agnes 3.1 Flash 42B-A4B",
       "logo": ["Agnes AI", "https://cdn-avatars.huggingface.co/v1/production/uploads/695fa41c18729d7dc9a21b5c/91L1ZXlyTEwq0iMNLjNgJ.png"],
-      "page": "models/agnes-3.1-flash/README.md", "takes": "text, images",
-      "table": [
-        ["Quant", "Size", "On the card", "Writes with MTP", "Reads 4,300 tokens", "Quality (KLD)"],
-        ["**Q4_K_M**", "38.7 GB", "26.4 GB", "156 to 220 tok/s", "1,750 tok/s", "0.0087"]
+      "page": "models/agnes-3.1-flash/README.md", "takes": "text, images", "drafter": "MTP", "ruby": "2.2.6",
+      "files": [
+        {"quant": "Q4_K_M", "main": true, "size": "38.7 GB", "kld": "0.0087",
+         "write": {"ruby": 114, "llama": 50.5},
+         "draft": {"ruby": 178, "llama": 50.5, "note": "With the MTP head in the file, average of six tasks of up to 400 tokens."},
+         "read": {"ruby": 1738, "llama": 849}}
       ],
-      "text": "Ruby 2.2.6, one MI50 at 150 W. Writing speed is the slowest and the fastest of nine replies. It isn't compared with llama.cpp yet. Several chats, context to 1M tokens. [Setup and limits](models/agnes-3.1-flash/README.md)"
+      "text": "26.4 GB goes on the card, the rest stays in system RAM. Several chats, and context to 1M tokens. [Setup and limits](models/agnes-3.1-flash/README.md)"
     },
     {
       "name": "Clef-2",
@@ -73,9 +75,9 @@
       "page": "models/nemotron-cascade3/README.md", "takes": "text", "ruby": "2.2.5",
       "files": [
         {"quant": "IQ4_NL", "main": true, "size": "18.49 GB", "kld": "0.008871",
-         "write": {"ruby": 129, "llama": 111}, "draft": "No head", "read": {"ruby": 1039, "llama": 1075}}
+         "write": {"ruby": 194, "llama": 111, "with": "2.2.6", "by": "MivraDev"}, "draft": "No head", "read": {"ruby": 1039, "llama": 1075}}
       ],
-      "text": "One chat, one 32 GB card. A reply that repeats part of the chat, such as an edited file, is written faster. [Setup and limits](models/nemotron-cascade3/README.md)",
+      "text": "One chat, one 32 GB card. A reply that repeats part of the chat, such as an edited file, is written at 382 tok/s in Ruby 2.2.6. [Setup and limits](models/nemotron-cascade3/README.md)",
       "thanks": "Thanks to [@akashskypatel](https://github.com/akashskypatel) for the engine ([#111](https://github.com/G0ldd1/ruby-gfx906/pull/111))."
     },
     {
@@ -111,16 +113,16 @@
     {
       "name": "Gemma 4 26B-A4B",
       "logo": ["Google", "https://cdn-avatars.huggingface.co/v1/production/uploads/5dd96eb166059660ed1ee413/WtA3YYitedOr9n02eHfJe.png"],
-      "page": "models/gemma4/README.md", "takes": "text, images", "drafter": "MTP", "ruby": "2.2.5", "by": "slvragon",
+      "page": "models/gemma4/README.md", "takes": "text, images", "drafter": "MTP", "ruby": "2.2.6", "by": "MivraDev",
       "files": [
         {"quant": "unsloth UD-Q4_K_XL", "main": true, "size": "17.0 GB", "kld": "0.317 (0.354)",
-         "write": {"ruby": 119, "llama": 80.8},
-         "draft": {"ruby": 216, "llama": 80.8, "note": "With the separate MTP head file, six prompts in all: 283 tok/s rewriting a text, 156 on prose. llama.cpp can use the head too: 135 tok/s, so Ruby is 1.6× as fast then."},
-         "read": {"ruby": 1543, "llama": 1319}}
+         "write": {"ruby": 129, "llama": 80.8},
+         "draft": {"ruby": 259, "llama": 80.8, "note": "With the separate MTP head file, six prompts in all: 366 tok/s rewriting a text, 185 on prose. llama.cpp can use the head too: 135 tok/s, so Ruby is 1.9× as fast then."},
+         "read": {"ruby": 1735, "llama": 1319}}
       ],
       "text": "Quality in brackets is llama.cpp's own noise. One chat, one 32 GB card. Images need the separate projector. [Setup and limits](models/gemma4/README.md)",
-      "thanks": "Thanks to [@slvragon](https://github.com/slvragon) for the engine ([#144](https://github.com/G0ldd1/ruby-gfx906/pull/144)).",
-      "faq": [["upstream llama.cpp, both with the MTP head", "216 tok/s", "135 tok/s"]]
+      "thanks": "Thanks to [@MivraDev](https://github.com/MivraDev) for the engine ([#144](https://github.com/G0ldd1/ruby-gfx906/pull/144)).",
+      "faq": [["upstream llama.cpp, both with the MTP head", "259 tok/s", "135 tok/s"]]
     },
     {
       "name": "Inkling 2 Mini", "pull": "inkling",
@@ -132,7 +134,7 @@
         {"quant": "ISTA-DASLab GSQ-RCO IQ3_S", "size": "11.4 GB", "kld": "0.00532",
          "write": {"ruby": 80.5, "times": 1.8}, "draft": "No head", "read": {"ruby": 244, "times": 0.5, "note": "Slow prompts on this file are a [known issue](https://github.com/G0ldd1/ruby-gfx906/issues/24)."}}
       ],
-      "text": "Prefill is a 1.5K-token prompt. Fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md). Details: [models/inkling-2-mini](models/inkling-2-mini/README.md)."
+      "text": "Prefill is a 1.5K-token prompt. With an optional [DFlash2 drafter](models/inkling-2-mini/README.md#faster-writing-with-a-dflash2-drafter), Ruby 2.2.6 writes a story at 110 tok/s instead of 93 and maths at 166 instead of 94 (UD-Q4_K_XL, measured by MivraDev). Fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md). Details: [models/inkling-2-mini](models/inkling-2-mini/README.md)."
     },
     {
       "name": "Qwen3.5-9B",

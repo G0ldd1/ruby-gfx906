@@ -95,7 +95,7 @@ def details(data):
                     if isinstance(c, str):
                         row.append(c)
                         continue
-                    note = " ".join(n for n in ((f'Ruby {c["with"]}.' if c.get("with", "dev") != "dev" else ""), c.get("note", "")) if n)
+                    note = " ".join(n for n in ((f'Ruby {c["with"]}' + (f', measured by {c["by"]}' if "by" in c else "") + "." if c.get("with", "dev") != "dev" else ""), c.get("note", "")) if n)
                     if note and note not in notes:
                         notes.append(note)
                     cell = num(c["ruby"]) + (f" ({times(c)})" if times(c) else "")
@@ -128,7 +128,7 @@ def models_page(data):
             s += f'; {num(d["ruby"])} with {m["drafter"]} ({times(d)})'
         n = len(m["files"])
         page = os.path.relpath(path(m["page"]), path("models"))
-        out.append(f'| [{m["name"]}]({page}) ({f["quant"]}{f"; {n} files in the README" if n > 1 else ""}) | {s} | {m["ruby"]} |')
+        out.append(f'| [{m["name"]}]({page}) ({f["quant"]}{f"; {n} files in the README" if n > 1 else ""}) | {s} | {w.get("with", m["ruby"])} |')
     return out
 
 
@@ -139,10 +139,11 @@ def faq(data):
         if not f or "llama" not in f["write"]:
             continue
         name = f'{m["name"]} {f["quant"]}'
+        one = f', measured by {f["write"]["by"]}' if "by" in f["write"] else ""
         by = f', measured by {m["by"]}' if "by" in m else ""
         d = f["draft"]
         row = num(f["write"]["ruby"]) + " tok/s" + (f' ({num(d["ruby"])} with {m["drafter"]})' if isinstance(d, dict) else "")
-        out.append(f'| {name} | upstream llama.cpp, decode{by} | {row} | {num(f["write"]["llama"])} tok/s | {m["ruby"]} |')
+        out.append(f'| {name} | upstream llama.cpp, decode{by}{one} | {row} | {num(f["write"]["llama"])} tok/s | {f["write"].get("with", m["ruby"])} |')
         r = f["read"]
         if "llama" in r:
             out.append(f'| {name} | upstream llama.cpp, prefill {m.get("prompt", "512")}{by} | {num(r["ruby"])} tok/s | {num(r["llama"])} tok/s | {r.get("with", m["ruby"])} |')
@@ -247,9 +248,10 @@ def picture(data):
         say.append(f'{title}: {", ".join(part)}.')
     used = sorted({v for m in data["models"] if main_file(m) and not m.get("experimental") for v in (headline(m).get("with", m["ruby"]), main_file(m)["read"].get("with", m["ruby"]))}, reverse=True)
     by = [f'{m["name"]} was measured by {m["by"]}.' for m in data["models"] if "by" in m]
+    by += [f'{m["name"]}\'s writing speed was measured by {headline(m)["by"]}.' for m in data["models"] if main_file(m) and "by" in headline(m)]
     return ["<p>", "<picture>", '  <source media="(max-width: 600px)" srcset="assets/look/versus-narrow.svg">',
             f'  <img alt="Ruby against llama.cpp on one MI50, tokens per second. {" ".join(say)}" src="assets/look/versus.svg" width="100%">', "</picture>", "</p>", "",
-            f'Ruby {" and ".join(used)} and upstream llama.cpp, one chat on the same MI50 32 GB and the same files, at 150 W. llama.cpp ran without MTP or a drafter. {" ".join(by)}',
+            f'Ruby {", ".join(used)} and upstream llama.cpp, one chat on the same MI50 32 GB and the same files, at 150 W. llama.cpp ran without MTP or a drafter. {" ".join(by)}',
             "[How the numbers were measured](docs/faq.md#how-were-the-numbers-measured)"]
 
 

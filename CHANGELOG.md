@@ -2,32 +2,38 @@
 
 ## 2.2.6
 
-Not released yet.
+Not released yet. [All the docs](docs/README.md)
 
 ### A new model: Agnes 3.1 Flash
 
-- **[Agnes 3.1 Flash 42B-A4B](models/agnes-3.1-flash/README.md)** runs with text, pictures, tool calls, several chats, its MTP head and up to 1M tokens of context. Q4_K_M needs one 32 GB card. It uses the faster Qwen4 kernels from the start; `G9_FAST=0` goes back.
+- **[Agnes 3.1 Flash 42B-A4B](models/agnes-3.1-flash/README.md)** runs with text, pictures, tool calls, several chats, its MTP head and up to 1M tokens of context. Q4_K_M needs one 32 GB card. On one MI50 at 150 W it writes 178 tok/s with its MTP head and 114 without, against 50 in llama.cpp, and reads 512 tokens at 1,738 against 849. It uses the faster Qwen4 kernels from the start; `G9_FAST=0` goes back.
 - Agnes runs some layers three times. Ruby stores such layers once, which saves 0.4 GB of VRAM. `G9_SHARE_LAYERS=0` goes back.
+
+### Hotrod, an optional faster engine for Qwen4
+
+- **[Hotrod](engines/hotrod/README.md)** is a second engine for Qwen4-35B-A3B. Off unless you start the server with `--engine hotrod`; Ruby's own engine stays the default.
+- It writes 396 tok/s instead of 248 over six tasks, with the same replies: one MI50 at 150 W, UD-Q4_K_XL with the separate MTP head, one chat.
+- Its code is in `engines/hotrod`, under MIT like the rest of Ruby.
+- The [engine plug-in point](docs/engine-slot.md) can now pass pictures, a layer split over two cards and a KV cache in system RAM to engines that say they take them.
 
 ### Faster models
 
-- **Nemotron Cascade-3** writes 223 tok/s instead of 153 over six tasks, with the same replies. Measured by slvragon on one MI50 at 150 W with IQ4_NL. `G9_CASCADE_ONE=0` goes back. By slvragon ([#162](https://github.com/G0ldd1/ruby-gfx906/pull/162)).
-- **Gemma 4 26B-A4B** writes 259 tok/s instead of 216 with its MTP head, and 129 instead of 119 without. It reads 8,358 tokens at 2,223 tok/s instead of 1,933. Measured by slvragon on one MI50 at 150 W with UD-Q4_K_XL. Replies can be worded differently from 2.2.5's. By slvragon ([#168](https://github.com/G0ldd1/ruby-gfx906/pull/168)).
-- **hotrod, a second, faster engine for Qwen4-35B-A3B**, off unless you start the server with `--engine hotrod`: 396 tok/s instead of 248 over six tasks, with the same replies. One MI50 at 150 W, UD-Q4_K_XL with the separate MTP head, one chat. [What it needs](engines/hotrod/README.md)
-- **Qwen4-35B-A3B** in g9-server keeps its launch arguments in VRAM and fetches kernel code ahead. `G9_R23_KARG=0` and `G9_R23_CODE=0` go back. Found by slvragon ([#163](https://github.com/G0ldd1/ruby-gfx906/pull/163)).
+- **Nemotron Cascade-3** writes 223 tok/s instead of 153 over six tasks, with the same replies. Measured by MivraDev on one MI50 at 150 W with IQ4_NL. `G9_CASCADE_ONE=0` goes back. By MivraDev ([#162](https://github.com/G0ldd1/ruby-gfx906/pull/162)).
+- **Gemma 4 26B-A4B** writes 259 tok/s instead of 216 with its MTP head, and 129 instead of 119 without. It reads 8,358 tokens at 2,223 tok/s instead of 1,933. Measured by MivraDev on one MI50 at 150 W with UD-Q4_K_XL. Replies can be worded differently from 2.2.5's. By MivraDev ([#168](https://github.com/G0ldd1/ruby-gfx906/pull/168)).
+- **Qwen4-35B-A3B** in g9-server keeps its launch arguments in VRAM and fetches kernel code ahead. In MivraDev's test that gave 277 tok/s instead of 261 with MTP. `G9_R23_KARG=0` and `G9_R23_CODE=0` go back. Found by MivraDev ([#163](https://github.com/G0ldd1/ruby-gfx906/pull/163)).
+- **Inkling 2 Mini** can write with [Inco's DFlash2 drafter](models/inkling-2-mini/README.md#faster-writing-with-a-dflash2-drafter): 110 tok/s instead of 93 on a story and 166 instead of 94 on maths, with the same replies. Measured by MivraDev on one MI50 at 150 W with UD-Q4_K_XL. One chat, off unless you give it the file with `--dflash`. Checking drafts also costs less without it. By MivraDev ([#176](https://github.com/G0ldd1/ruby-gfx906/pull/176)).
 
-- **Inkling 2 Mini** can write with [Inco's DFlash2 drafter](models/inkling-2-mini/README.md#faster-writing-with-a-dflash2-drafter): 110 tok/s instead of 93 on a story and 166 instead of 94 on maths, with the same replies. Measured by slvragon on one MI50 at 150 W with UD-Q4_K_XL. One chat, off unless you give it the file with `--dflash`. Checking drafts also costs less without it. By slvragon ([#176](https://github.com/G0ldd1/ruby-gfx906/pull/176)).
+### Pictures, and closer to the exact result
 
-### Closer to the exact result
-
-- **Pictures read on the card** for Qwen4, Gemma 4 and Inkling 2 Mini: the encoder's output is 0.1 to 1.4 % from the CPU's instead of 2 to 21 %. Encoding takes up to 40 % longer. By slvragon ([#173](https://github.com/G0ldd1/ruby-gfx906/pull/173)).
-- **Q4_1 and Q5_1 matrices** no longer lose digits where the numbers are small. It changes two matrices of Cascade-3 IQ4_NL; replies can be worded differently. By slvragon ([#174](https://github.com/G0ldd1/ruby-gfx906/pull/174)).
+- **Pictures are read on the card by default** for every model when there is room, which shortens the wait for the first word several times over. Qwen used the CPU before. `G9_VISION_GPU=0` goes back.
+- **Pictures read on the card** for Qwen4, Gemma 4 and Inkling 2 Mini: the encoder's output is 0.1 to 1.4 % from the CPU's instead of 2 to 21 %. Encoding takes up to 40 % longer. By MivraDev ([#173](https://github.com/G0ldd1/ruby-gfx906/pull/173)).
+- **Q4_1 and Q5_1 matrices** no longer lose digits where the numbers are small. It changes two matrices of Cascade-3 IQ4_NL; replies can be worded differently. By MivraDev ([#174](https://github.com/G0ldd1/ruby-gfx906/pull/174)).
 
 ### More than one card
 
 - A layer split can use three or four cards: `G9_SPLIT=a,b,c[,d]`. By randomdreft ([#164](https://github.com/G0ldd1/ruby-gfx906/pull/164)).
 - NemoChonk can run on two cards with `G9_RSPLIT=0,1`, so larger files fit, such as UD-Q4_K_XL. By brabsmit ([#172](https://github.com/G0ldd1/ruby-gfx906/pull/172)).
-- **Fixed:** on a layer split with MTP, a waiting request could stop every chat that was writing ([#166](https://github.com/G0ldd1/ruby-gfx906/issues/166)). Found and fixed by lailalaod ([#167](https://github.com/G0ldd1/ruby-gfx906/pull/167)), with slvragon's rule for when a round may end early.
+- **Fixed:** on a layer split with MTP, a waiting request could stop every chat that was writing ([#166](https://github.com/G0ldd1/ruby-gfx906/issues/166)). Found and fixed by lailalaod ([#167](https://github.com/G0ldd1/ruby-gfx906/pull/167)), with MivraDev's rule for when a round may end early.
 
 ### Fixed
 
@@ -35,13 +41,12 @@ Not released yet.
 
 ### Console
 
-- It works on a phone, and has a button for the light or dark theme ([#154](https://github.com/G0ldd1/ruby-gfx906/pull/154)), French ([#155](https://github.com/G0ldd1/ruby-gfx906/pull/155)) and the thinking level in the Playground ([#156](https://github.com/G0ldd1/ruby-gfx906/pull/156)). By slvragon.
-
+- It works on a phone, and has a button for the light or dark theme ([#154](https://github.com/G0ldd1/ruby-gfx906/pull/154)), French ([#155](https://github.com/G0ldd1/ruby-gfx906/pull/155)) and the thinking level in the Playground ([#156](https://github.com/G0ldd1/ruby-gfx906/pull/156)). By MivraDev.
 - The speed panel shows the real speed of finished requests. It used to show a spike when a long reply ended. By lailalaod ([#175](https://github.com/G0ldd1/ruby-gfx906/pull/175)).
 
 ### Docs and tests
 
-- The pages catch up with 2.2.1 to 2.2.5 ([#169](https://github.com/G0ldd1/ruby-gfx906/pull/169)), the README's speeds come from one file, `models/speeds.json` ([#170](https://github.com/G0ldd1/ruby-gfx906/pull/170)), and `g9-cascade3-test` no longer counts a near tie as a wrong token ([#171](https://github.com/G0ldd1/ruby-gfx906/pull/171)). By slvragon.
+- The pages catch up with 2.2.1 to 2.2.5 ([#169](https://github.com/G0ldd1/ruby-gfx906/pull/169)), the README's speeds come from one file, `models/speeds.json` ([#170](https://github.com/G0ldd1/ruby-gfx906/pull/170)), and `g9-cascade3-test` no longer counts a near tie as a wrong token ([#171](https://github.com/G0ldd1/ruby-gfx906/pull/171)). By MivraDev.
 
 ## 2.2.5
 
@@ -49,9 +54,9 @@ Not released yet.
 
 ### A new model: Gemma 4 26B-A4B
 
-Text and pictures, one chat, on one 32 GB card. By slvragon ([#144](https://github.com/G0ldd1/ruby-gfx906/pull/144), [#145](https://github.com/G0ldd1/ruby-gfx906/pull/145), [#146](https://github.com/G0ldd1/ruby-gfx906/pull/146)). [Model page](models/gemma4/README.md)
+Text and pictures, one chat, on one 32 GB card. By MivraDev ([#144](https://github.com/G0ldd1/ruby-gfx906/pull/144), [#145](https://github.com/G0ldd1/ruby-gfx906/pull/145), [#146](https://github.com/G0ldd1/ruby-gfx906/pull/146)). [Model page](models/gemma4/README.md)
 
-- It writes 216 tok/s with its MTP head and 119 without, against 135 and 81 for llama.cpp. It reads 8,192 tokens at 1,933 tok/s, against 1,153. Measured by slvragon on one MI50 at 150 W with UD-Q4_K_XL.
+- It writes 216 tok/s with its MTP head and 119 without, against 135 and 81 for llama.cpp. It reads 8,192 tokens at 1,933 tok/s, against 1,153. Measured by MivraDev on one MI50 at 150 W with UD-Q4_K_XL.
 - How many tokens the head drafts is learnt as the reply is written, which made a story 4 % faster. `G9_GEMMA_DRAFT_WORTH=0` always drafts the full depth.
 - The whole context of 262,144 tokens fits, with pictures too (`--mmproj`).
 - Thinking, tool calls and JSON schemas work, and a chat is kept between turns.
@@ -60,8 +65,8 @@ Text and pictures, one chat, on one 32 GB card. By slvragon ([#144](https://gith
 ### Faster prompts
 
 - **NemoChonk** reads a prompt of 5,115 tokens in 9.4 s, down from 20.1 s, and one of 512 at 616 tok/s instead of 289. Without the MTP head, new text is written about 3 % slower than in 2.2.4 (68.7 instead of 70.8 tok/s). Replies can be worded slightly differently from 2.2.4's. `G9_NEMO_UB=64` goes back.
-- **Nemotron Cascade-3** reads a prompt of 512 tokens at 1,039 tok/s instead of 612, and no longer slows down in long chats. In slvragon's test on 2.2.4, reading 29,481 tokens went from 114 s to 30 s, and writing after them from 43.5 to 115 tok/s. Replies can be worded differently from 2.2.4's. `G9_CASCADE_GEMM=0` and `G9_CASCADE_KEYS=0` go back. By slvragon ([#147](https://github.com/G0ldd1/ruby-gfx906/pull/147)).
-- **Nemotron Cascade-3** writes faster where a reply repeats part of the chat, such as a file being edited: 306 tok/s instead of 128 on slvragon's rewrite test. New text is about 1 % slower. `G9_CASCADE_LOOKUP=0` goes back. By slvragon ([#148](https://github.com/G0ldd1/ruby-gfx906/pull/148)).
+- **Nemotron Cascade-3** reads a prompt of 512 tokens at 1,039 tok/s instead of 612, and no longer slows down in long chats. In MivraDev's test on 2.2.4, reading 29,481 tokens went from 114 s to 30 s, and writing after them from 43.5 to 115 tok/s. Replies can be worded differently from 2.2.4's. `G9_CASCADE_GEMM=0` and `G9_CASCADE_KEYS=0` go back. By MivraDev ([#147](https://github.com/G0ldd1/ruby-gfx906/pull/147)).
+- **Nemotron Cascade-3** writes faster where a reply repeats part of the chat, such as a file being edited: 306 tok/s instead of 128 on MivraDev's rewrite test. New text is about 1 % slower. `G9_CASCADE_LOOKUP=0` goes back. By MivraDev ([#148](https://github.com/G0ldd1/ruby-gfx906/pull/148)).
 - **Nemotron Cascade-3** reads prompts closer to how it writes: `ssm_out` stays in full precision and rounding matches. In akashskypatel's test the top token agreed 95.98 % of the time, up from 95.49 %. It uses 42 MB more VRAM. `G9_CASCADE_SSM_OUT_F32=0` goes back to half precision. By akashskypatel ([#147](https://github.com/G0ldd1/ruby-gfx906/pull/147#issuecomment-8244325029)).
 - The kernels for IQ2 and IQ3 experts behind both are by glock2how.
 - **NemoChonk in long chats:** past 2,048 tokens it chooses the earlier tokens to look at 4 to 6 times faster, for prompts and for every reply token, with the same choice. Prompts score them in one matrix product (`G9_NEMO_SCORES`). Both by akashskypatel ([#126](https://github.com/G0ldd1/ruby-gfx906/pull/126)).
@@ -88,8 +93,8 @@ On my MI50 at 150 W, Q4_K_M writes 70.1 tok/s with the DFlash-2 drafter instead 
 
 ### Faster Inkling 2 Mini
 
-- With one chat, it writes faster where a reply repeats part of the chat, such as a text being corrected: 108 to 178 tok/s instead of 87 in slvragon's test. New text is about as fast as before, and the replies stay the same. `G9_INK_SPEC=0` goes back. By slvragon ([#159](https://github.com/G0ldd1/ruby-gfx906/pull/159)).
-- Short prompts are read faster, such as the next turn of a chat or a tool result: 233 instead of 163 tok/s at 32 tokens and 343 instead of 258 at 64 in slvragon's test. Long prompts are about as fast as before. By slvragon ([#161](https://github.com/G0ldd1/ruby-gfx906/pull/161)).
+- With one chat, it writes faster where a reply repeats part of the chat, such as a text being corrected: 108 to 178 tok/s instead of 87 in MivraDev's test. New text is about as fast as before, and the replies stay the same. `G9_INK_SPEC=0` goes back. By MivraDev ([#159](https://github.com/G0ldd1/ruby-gfx906/pull/159)).
+- Short prompts are read faster, such as the next turn of a chat or a tool result: 233 instead of 163 tok/s at 32 tokens and 343 instead of 258 at 64 in MivraDev's test. Long prompts are about as fast as before. By MivraDev ([#161](https://github.com/G0ldd1/ruby-gfx906/pull/161)).
 
 ### System prompts kept in RAM and on the disk
 
@@ -100,10 +105,10 @@ On my MI50 at 150 W, Q4_K_M writes 70.1 tok/s with the DFlash-2 drafter instead 
 - NemoChonk with MTP read prompts a token at a time near its longest context. At `--ctx 335872`, 2,087 tokens now take 7.3 s instead of 30.2 s.
 - A JSON schema that can't be enforced is no longer dropped in silence. The reply says so in the `X-Ruby-Warning` header, and chat completions list it in `warnings`. [API](docs/api.md#structured-output)
 - Qwen4 says at the start when there is too little free RAM for its n-gram table, and names the setting that helps.
-- Numbers in JSON replies and tool calls have a digit limit again, so a model that keeps writing digits no longer runs to the token limit. Whole numbers can have 20 digits, enough for any 64-bit ID. Found by slvragon ([#124](https://github.com/G0ldd1/ruby-gfx906/issues/124)).
-- With `RUBY_ADMISSION_QUEUE=1`, `ruby top` and other status reads no longer wait behind a running reply or take a place in the queue. By slvragon ([#157](https://github.com/G0ldd1/ruby-gfx906/pull/157)).
-- `ruby doctor --fix` removes a missing MTP head completely, `ruby profile import` keeps numbers as numbers, `ruby pull` no longer waits before the checksum, and `ruby add --env` and `--vram` explain a wrong value. By slvragon ([#157](https://github.com/G0ldd1/ruby-gfx906/pull/157)).
-- The console's "Check fit" works with up to eight cards. It refused more than two. Found by slvragon ([#157](https://github.com/G0ldd1/ruby-gfx906/pull/157)).
+- Numbers in JSON replies and tool calls have a digit limit again, so a model that keeps writing digits no longer runs to the token limit. Whole numbers can have 20 digits, enough for any 64-bit ID. Found by MivraDev ([#124](https://github.com/G0ldd1/ruby-gfx906/issues/124)).
+- With `RUBY_ADMISSION_QUEUE=1`, `ruby top` and other status reads no longer wait behind a running reply or take a place in the queue. By MivraDev ([#157](https://github.com/G0ldd1/ruby-gfx906/pull/157)).
+- `ruby doctor --fix` removes a missing MTP head completely, `ruby profile import` keeps numbers as numbers, `ruby pull` no longer waits before the checksum, and `ruby add --env` and `--vram` explain a wrong value. By MivraDev ([#157](https://github.com/G0ldd1/ruby-gfx906/pull/157)).
+- The console's "Check fit" works with up to eight cards. It refused more than two. Found by MivraDev ([#157](https://github.com/G0ldd1/ruby-gfx906/pull/157)).
 
 ### Smaller things
 

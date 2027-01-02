@@ -19,7 +19,7 @@ provider. The selected model needs `image` in its input capabilities.
 OpenCode v2 accepts `"capabilities": {"input": ["text", "image"]}` in
 the model's entry in `opencode.json` when an explicit override is needed.
 
-The encoder runs on the CPU by default. The Qwen4 image prefill uses the model's
+The encoder runs on the card when there is room, else on the CPU. The Qwen4 image prefill uses the model's
 PLE image token for each embedding row and applies the encoder's
 M-RoPE grid in both attention and the QSA indexer. MTP also consumes
 the image rows before generating text. Repeated images can reuse the
@@ -36,12 +36,13 @@ cmake -S . -B build -DGGML_HIP=ON
 cmake --build build --target g9-server
 ```
 
-With `--mmproj`, the vision encoder and projector run on the CPU by default.
-`G9_VISION_GPU=1` runs them on Ruby's HIP device (2-9x faster per image, see
-the A/B below). In the 2.0 release gate its replies were worded differently
-from the CPU encoder's on 3 of 4 test images (the CPU encoder's match 1.1.x
-exactly), and it has not been checked numerically yet, so it is opt-in.
-`G9_VISION_GPU=auto` uses the GPU when, after the model is loaded, the free
+With `--mmproj`, the vision encoder and projector run on the card since 2.2.6
+when there is room. `G9_VISION_GPU=0` always uses the CPU and `G9_VISION_GPU=1`
+always the card. The card's output is 0.1 to 0.3 % from the CPU's for Qwen4's F16
+projector (5.7 to 21 % before 2.2.6), so a reply can be worded differently, and
+encoding takes 15 to 40 % longer than in 2.2.5
+([#173](https://github.com/G0ldd1/ruby-gfx906/pull/173)).
+The default, `G9_VISION_GPU=auto`, uses the GPU when, after the model is loaded, the free
 VRAM holds the projector file plus about 2 GB, else the CPU with a note in the log
 (with Docker, `-e G9_VISION_GPU=1`). `GGML_HIP` controls which backend
 is built, and defaults to `OFF` in a fresh build; without it the encoder
@@ -51,7 +52,7 @@ images separately from the full image preparation time.
 
 On one MI50, the GPU encoder used at most 925 MiB more VRAM (a
 2048×2048 image, the largest Qwen3-VL input), and cut the time to first
-token on an image 4 to 15 times:
+token on an image 4 to 15 times (measured before 2.2.6):
 
 | Model | Image | CPU encoder | GPU encoder |
 |---|---|---:|---:|

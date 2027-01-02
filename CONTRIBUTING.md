@@ -41,8 +41,9 @@ Bram Mittendorff ([@pescheck-bram](https://github.com/pescheck-bram)),
 Bryan Smith ([@brabsmit](https://github.com/brabsmit)),
 [@glock2how](https://github.com/glock2how),
 [@iskyun](https://github.com/iskyun),
+[@lailalaod](https://github.com/lailalaod),
+[@MivraDev](https://github.com/MivraDev),
 [@randomdreft](https://github.com/randomdreft),
-[@slvragon](https://github.com/slvragon),
 [@tolylee](https://github.com/tolylee),
 [@urani-dev](https://github.com/urani-dev) and
 [@zk35-de](https://github.com/zk35-de).

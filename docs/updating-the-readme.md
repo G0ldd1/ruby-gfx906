@@ -39,7 +39,7 @@ Don't edit between the marks: the next run overwrites it. Everything outside the
 |---|---|
 | `main` | The file shown in the model list and the chart. One a model |
 | `note` | A footnote under the table. Files with the same note share its number |
-| `by` | Who measured it, if it wasn't G0ldd1 |
+| `by` | Who measured it, if it wasn't G0ldd1. On the model for all of its figures, on one figure (with `with`) for that one |
 | `text`, `thanks` | The lines under the table, in Markdown |
 | `prompt` | The prompt's length, if it isn't 512 tokens |
 | `headline` | `"write"`: show the speed without the drafter, for a head nobody can download |

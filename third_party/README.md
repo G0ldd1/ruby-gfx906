@@ -32,6 +32,12 @@ Local changes:
 `src/models/qwen4-35b-a3b/dflash2.hip` and `qwen4_mixn.inc` follow kernels of
 [gfx906-quartz](https://github.com/iacopPBK/gfx906-quartz), MIT licence ([LICENSE](quartz/LICENSE)).
 
+## Hotrod
+
+[`engines/hotrod`](../engines/hotrod/README.md) has its own copy of the Ruby code it was tuned on, so the notes on this page hold there too. In it,
+`fast/rerank245.hip` and `ruby/src/kernels/draft_short.hip` use parts of llamacpp-gfx906-furnace, MIT licence, "The ggml authors"
+([LICENSE](llama.cpp/LICENSE)).
+
 ## Libraries vendored by llama.cpp
 
 Each keeps its own licence:

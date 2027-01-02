@@ -151,7 +151,7 @@ docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
 
 If your command uses the local name `ruby`, repeat `docker tag ghcr.io/g0ldd1/ruby-gfx906:latest ruby` first.
 Recreate the container with the same settings. Each release is also tagged by number
-(`ghcr.io/g0ldd1/ruby-gfx906:2.2.5`). Glimmer needs 2.2.2 or later. [`ruby update`](utilities.md#update) can do the swap for you, and undo it.
+(`ghcr.io/g0ldd1/ruby-gfx906:2.2.6`). Glimmer needs 2.2.2 or later. [`ruby update`](utilities.md#update) can do the swap for you, and undo it.
 
 Since 2.2.4 the image holds only what Ruby needs: about 2 GB on disk instead of 9.8 GB. It has no compilers, so build from a clone, not inside it.
 
