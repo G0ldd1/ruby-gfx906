@@ -124,7 +124,7 @@ cache with `G9_KV_HOST=1`.
 **`config: unsupported architecture X`** or **`g9-server: unsupported architecture`**
 
 - Cause: the file is not one of the architectures Ruby runs: Qwen3.8-27B and Qwen3.5 (`qwen35`), Qwen4-35B-A3B, Inkling 2
-  Mini (`inkling2`), [Muse Glimmer](muse-glimmer.md), [NemoChonk](../models/nemochonk/README.md), [Nemotron Cascade-3](../models/nemotron-cascade3/README.md), [Gemma 4 26B-A4B](../models/gemma4/README.md) (`gemma4`) and Flint, with their fine-tunes. Clef-2 starts with `--clef`, and embedding or reranker models with
+  Mini (`inkling2`), [Muse Glimmer](muse-glimmer.md), [NemoChonk](../models/nemochonk/README.md), [Nemotron Cascade-3](../models/nemotron-cascade3/README.md), [Gemma 4 26B-A4B](../models/gemma4/README.md) (`gemma4`), [Dory 2.0 4B](../models/dory2/README.md) (`dory2`) and Flint, with their fine-tunes. Clef-2 starts with `--clef`, and embedding or reranker models with
   `--embed` / `--rerank`.
 - Fix: check with `g9-info MODEL.gguf`; its second line names the architecture. For other models, use llama.cpp.
   You can ask for a model in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions/new?category=ideas).

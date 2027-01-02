@@ -3807,6 +3807,7 @@ static int run(int argc, char ** argv) {
     float gap_arg = -1;
     int kv_type = 0;
     bool think_default = true, ctx_given = false, bmax_given = false;
+    bool temp_given = false, top_k_given = false;
     SamplerParams sp_def;   // --temp ... --repeat-last-n: what a request gets for the fields it leaves out
     g9rag::Rag rag;
     for (int i = 2; i < argc; ++i) {
@@ -3858,9 +3859,9 @@ static int run(int argc, char ** argv) {
         else if (a == "--no-warmup") setenv("G9_WARMUP", "0", 1);   // no load-time warm-up (Engine / InkEngine warmup)
         else if (a == "--alias") alias = next();
         else if (a == "--no-think") think_default = false;
-        else if (a == "--temp") sp_def.temp = std::stof(next());
+        else if (a == "--temp") { sp_def.temp = std::stof(next()); temp_given = true; }
         else if (a == "--top-p") sp_def.top_p = std::stof(next());
-        else if (a == "--top-k") sp_def.top_k = std::stoi(next());
+        else if (a == "--top-k") { sp_def.top_k = std::stoi(next()); top_k_given = true; }
         else if (a == "--min-p") sp_def.min_p = std::stof(next());
         else if (a == "--presence-penalty") sp_def.pres_pen = std::stof(next());
         else if (a == "--frequency-penalty") sp_def.freq_pen = std::stof(next());
@@ -3950,6 +3951,10 @@ static int run(int argc, char ** argv) {
         }
         if (base_mb > 0 && arch != Arch::GLIMMER && arch != Arch::QWEN35) { fprintf(stderr, "g9-server: --base-cache: Qwen models and Muse Glimmer only, not used\n"); base_mb = 0; }
         if (base_mb > 0) { sys_checkpoint = true; base_key = base_prompt_key(argv[1], dflash_path, mtp_file, kv_type); }
+        if (arch == Arch::DORY2) {   // the model card's own: temperature 1, top_p 0.95, no top_k
+            if (!temp_given) sp_def.temp = 1.f;
+            if (!top_k_given) sp_def.top_k = 0;
+        }
         if (arch == Arch::QWEN35) kv_type = qwen_kv_type(kv_type);
         if (!adapter_specs.empty()) {
             if (arch != Arch::QWEN35) throw std::runtime_error("lora: Qwen models only");
@@ -3969,7 +3974,7 @@ static int run(int argc, char ** argv) {
         vision_prefix = !mmproj.empty() && !sys_checkpoint && !getenv("G9_SYS_CHECKPOINT") && !edit_checkpoint &&
                         n_slots == 1 && dflash_path.empty() && arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                         mc.qwen.n_layer == 32 && (mc.qwen.n_embd == 2560 || mc.qwen.n_embd == 4096);
-        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::FLINT && arch != Arch::GLIMMER && arch != Arch::NEMOCHONK && arch != Arch::GEMMA4 && !cascade) throw std::runtime_error("unsupported architecture");
+        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::FLINT && arch != Arch::GLIMMER && arch != Arch::NEMOCHONK && arch != Arch::GEMMA4 && arch != Arch::DORY2 && !cascade) throw std::runtime_error("unsupported architecture");
         if (const char * ad = getenv("G9_ADAPTER"); ad && *ad && strcmp(ad, "off") && arch != Arch::QWEN35)
             throw std::runtime_error("--adapter: Qwen models only");
         {   // an engine written for this file and card goes first, before any HIP call; without one everything below is as ever
@@ -4004,6 +4009,7 @@ static int run(int argc, char ** argv) {
             engp = plug_engine(w, plug_family(arch, cascade), many || cards_arg.empty() ? 0 : std::stoi(cards_arg), not_for, need, for_what, n_ctx, mtp_d);
             if (engine_check && !engp) { fprintf(stderr, "g9-server: --engine-check: no plugged-in engine to check\n"); return 2; }
         }
+        if (!engp && arch == Arch::DORY2) throw std::runtime_error("Dory 2.0 runs on the engine dory2 only, which did not take this start");
         if (!engp) {   // the context Ruby's own engine has room for, and its drafter
         if (arch == Arch::GLIMMER) {
             if (n_slots > 8) { fprintf(stderr, "g9-server: Muse Glimmer: --slots 8 at most\n"); n_slots = 8; }
@@ -4193,7 +4199,7 @@ static int run(int argc, char ** argv) {
         strftime(b, sizeof b, "%Y-%m-%d", &lt);
         glim_date = getenv("G9_GL_DATE") ? getenv("G9_GL_DATE") : b;
     }
-    const std::string arch_label = cascade ? "nemotron_h_moe" : arch == Arch::NEMOCHONK ? "nemochonk" : arch == Arch::GEMMA4 ? "gemma4" : arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35";
+    const std::string arch_label = cascade ? "nemotron_h_moe" : arch == Arch::NEMOCHONK ? "nemochonk" : arch == Arch::DORY2 ? "dory2" : arch == Arch::GEMMA4 ? "gemma4" : arch == Arch::INKLING ? "inkling" : arch == Arch::FLINT ? "flint" : glim ? "muse-glimmer" : "qwen35";
     g9diag::Diag diag({argv[1], alias, arch_label, glim ? glimmer_kv_name(glimmer_kv_env(kv_type)) : kv_type == 2 ? "tq4" : kv_type == 1 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });

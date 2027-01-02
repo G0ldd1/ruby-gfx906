@@ -145,6 +145,8 @@ struct NativeLoop {
 // length lies inside one. Needs Entry::can & CAN_IMAGES.
 struct ImageReader {
     virtual void read_image(int slot, const int32_t * ids, const float * rows, int nx, int ny, bool last) = 0;
+    // true: the model has no grid of positions. A picture's rows stand at ordinary places one after another: nx = the rows, ny = 1.
+    virtual bool in_line() const { return false; }
     virtual ~ImageReader() = default;
 };
 // Optional side interface: how many chats the next step() runs together, before draft() is asked for them.
@@ -153,6 +155,12 @@ struct Writers {
     virtual ~Writers() = default;
 };
 
+// Optional side interface: top() with the weight of the whole row, the sum of exp(logit - the largest) over the vocabulary. Sampling
+// with top_p or min_p and no small top_k then needs no whole rows.
+struct RowWeight {
+    virtual float top_weight(int row, int k, int32_t * ids, float * vals) = 0;
+    virtual ~RowWeight() = default;
+};
 // Start options an engine takes itself (Entry::can); without the flag the server keeps such a start for Ruby's own engine.
 enum Can : unsigned {
     CAN_IMAGES = 1,    // --mmproj: it is an ImageReader

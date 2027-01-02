@@ -15,9 +15,9 @@ static bool no_hip = false;   // the plugged-in engine talks to the card itself:
 
 // How a model's replies are written: what ends one, which control tokens stay in its text, how its thinking is closed. The same
 // rules as the engine Ruby has for that family.
-enum class PlugFamily { QWEN, FLINT, SOLO, INKLING, GLIMMER };   // SOLO: NemoChonk, Cascade-3, Gemma 4
+enum class PlugFamily { QWEN, FLINT, SOLO, INKLING, GLIMMER };   // SOLO: NemoChonk, Cascade-3, Gemma 4, Dory 2.0
 static PlugFamily plug_family(Arch a, bool cascade) {
-    return cascade || a == Arch::NEMOCHONK || a == Arch::GEMMA4 ? PlugFamily::SOLO : a == Arch::FLINT ? PlugFamily::FLINT : a == Arch::INKLING ? PlugFamily::INKLING :
+    return cascade || a == Arch::NEMOCHONK || a == Arch::GEMMA4 || a == Arch::DORY2 ? PlugFamily::SOLO : a == Arch::FLINT ? PlugFamily::FLINT : a == Arch::INKLING ? PlugFamily::INKLING :
            a == Arch::GLIMMER ? PlugFamily::GLIMMER : PlugFamily::QWEN;
 }
 
@@ -27,7 +27,8 @@ public:
                bool native, int drafts)
         : e_(std::move(e)), i_(e_->info()), name_(std::move(name)), fam_(family),
           native_(native ? dynamic_cast<g9plug::NativeLoop *>(e_.get()) : nullptr), pic_(dynamic_cast<g9plug::ImageReader *>(e_.get())),
-          writers_(dynamic_cast<g9plug::Writers *>(e_.get())), drafts_(drafts) {
+          writers_(dynamic_cast<g9plug::Writers *>(e_.get())),
+          weight_(dynamic_cast<g9plug::RowWeight *>(e_.get())), drafts_(drafts) {
         tx = std::make_unique<Text>(path);
         if (native && !native_) fprintf(stderr, "g9-server: engine %s has no generation loop of its own; G9_ENGINE_LOOP=1 changes nothing\n", name_.c_str());
         if (i_.n_vocab != tx->n_vocab()) throw std::runtime_error("its vocabulary is " + std::to_string(i_.n_vocab) + " tokens, the file's " + std::to_string(tx->n_vocab()));
@@ -70,7 +71,7 @@ public:
         if (T.empty()) throw std::runtime_error("empty prompt");
         if ((int) T.size() + 8 > i_.n_ctx) throw std::runtime_error("prompt longer than the context (" + std::to_string(i_.n_ctx) + ")");
         if (!r.imgs.empty() && !pic_) throw std::runtime_error("the engine " + name_ + " takes text only");
-        for (const ImgSpan & im : r.imgs) if (im.seq || !im.embd || im.at < 0 || im.at + im.nx * im.ny >= (int) T.size()) throw std::runtime_error("internal: a picture outside the prompt");
+        for (const ImgSpan & im : r.imgs) if (im.seq != pic_->in_line() || !im.embd || im.at < 0 || im.at + im.nx * im.ny >= (int) T.size()) throw std::runtime_error("internal: a picture outside the prompt");
         auto j = std::make_shared<Job>();
         j->T = T; j->r = r;
         { std::lock_guard<std::mutex> lk(qm_); if (stop_) throw std::runtime_error("the server is stopping"); q_.push_back(j); }
@@ -396,10 +397,15 @@ private:
         const GenReq & r = S.job->r;
         if (S.gl) return pick_glimmer(S, row);
         const int K = S.smp->topk_needed();
-        const bool whole = r.logprobs >= 0 || K <= 0 || K > i_.top;
-        int32_t t;
+        bool whole = r.logprobs >= 0 || K <= 0 || K > i_.top;
+        int32_t t = -1;
+        if (const int W = whole && K <= 0 && weight_ && r.logprobs < 0 ? S.smp->wide_top(i_.top) : 0; W > 0) {
+            ki_.resize(W); kv_.resize(W);
+            const float w = weight_->top_weight(row, W, ki_.data(), kv_.data());
+            whole = !S.smp->sample_wide(ki_.data(), kv_.data(), W, w, t);
+        }
         if (whole) { lg_.resize(i_.n_vocab); e_->logits(row, lg_.data()); t = S.smp->sample(lg_.data()); }
-        else { ki_.resize(K); kv_.resize(K); e_->top(row, K, ki_.data(), kv_.data()); t = S.smp->sample_topk(ki_.data(), kv_.data(), K); }
+        else if (t < 0) { ki_.resize(K); kv_.resize(K); e_->top(row, K, ki_.data(), kv_.data()); t = S.smp->sample_topk(ki_.data(), kv_.data(), K); }
         if (r.ink_call >= 0 && (t == r.ink_text || (t == r.ink_think && S.thought))) t = r.ink_call;   // Inkling: a tool call was asked for
         if (fam_ == PlugFamily::INKLING && t == r.ink_think) S.thought = true;
         if (!S.smp->allowed(t) && (fam_ == PlugFamily::INKLING || !S.smp->release_if_cut(t))) {
@@ -608,6 +614,7 @@ private:
     g9plug::NativeLoop * const native_;
     g9plug::ImageReader * const pic_;
     g9plug::Writers * const writers_;
+    g9plug::RowWeight * const weight_;
     const int drafts_;
     std::vector<Slot> S_;
     std::unique_ptr<LiveSlot[]> live_;

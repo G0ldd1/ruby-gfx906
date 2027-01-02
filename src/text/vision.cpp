@@ -61,7 +61,17 @@ Vision::Vision(const std::string & mmproj, llama_model * model, int n_threads) {
             const int64_t w = gguf_find_tensor(g, "mm.input_projection.weight");
             if (w >= 0) proj_width = (int) gguf_get_tensor_ne(g, w)[1];
         }
+        else if (proj_type == "nemotron_omni") {
+            const int64_t k = gguf_find_key(g, "clip.vision.projection_dim");
+            if (k >= 0) proj_width = (int) gguf_get_val_u32(g, k);
+        }
         gguf_free(g);
+    }
+    // mtmd writes this projector's marks as Nemotron Omni's text, "<img>" and "</img>"; Dory 2.0 has two control tokens for them
+    if (proj_type == "nemotron_omni") {
+        const auto ids = [&](const char * t) { return common_tokenize(vocab_, t, false, true); };
+        const auto a = ids("<SPECIAL_19>"), b = ids("<SPECIAL_20>");
+        if (ids("<img>").size() > 1 && a.size() == 1 && b.size() == 1) { mark_from_[0] = ids("<img>"); mark_from_[1] = ids("</img>"); mark_to_[0] = a[0]; mark_to_[1] = b[0]; }
     }
 }
 
@@ -182,9 +192,9 @@ std::vector<VisionSeg> Vision::segments(const common_chat_params & p, const std:
     // sequential image rows (Inkling, Gemma 4): only the projectors whose layout is checked here (inkling2v: one row a 2x2
     // patch group, raster order, proj_width floats; gemma4v: one row a pooled patch), and only at the decoder's width; refused before anything is
     // encoded, cached or handed to the decoder
-    if (sequential() && ((proj_type != "inkling2v" && proj_type != "gemma4v") || proj_width != n_embd))
+    if (sequential() && ((proj_type != "inkling2v" && proj_type != "gemma4v" && proj_type != "nemotron_omni") || proj_width != n_embd))
         throw std::runtime_error("image input: projector " + (proj_type.empty() ? std::string("?") : proj_type) + " output width " +
-                                 std::to_string(proj_width) + " does not fit this decoder (inkling2v or gemma4v, width " + std::to_string(n_embd) + ")");
+                                 std::to_string(proj_width) + " does not fit this decoder (inkling2v, gemma4v or nemotron_omni, width " + std::to_string(n_embd) + ")");
     std::unique_ptr<mtmd_input_chunks, ChFree> ch(chunks(p, media));
     std::vector<VisionSeg> out;
     encode_ms = 0;
@@ -254,6 +264,17 @@ std::vector<VisionSeg> Vision::segments(const common_chat_params & p, const std:
         }
         out.push_back(std::move(s));
     }
+    if (!mark_from_[0].empty())
+        for (size_t i = 0; i < out.size(); ++i) {
+            if (!out[i].image) continue;
+            const std::vector<int32_t> & a = mark_from_[0], & b = mark_from_[1];
+            if (i == 0 || i + 1 == out.size() || out[i - 1].image || out[i + 1].image) throw std::runtime_error("an image without its marks");
+            std::vector<int32_t> & x = out[i - 1].toks, & y = out[i + 1].toks;
+            if (x.size() < a.size() || y.size() < b.size() || !std::equal(a.rbegin(), a.rend(), x.rbegin()) || !std::equal(b.begin(), b.end(), y.begin()))
+                throw std::runtime_error("an image without its marks");
+            x.resize(x.size() - a.size()); x.push_back(mark_to_[0]);
+            y.erase(y.begin(), y.begin() + b.size()); y.insert(y.begin(), mark_to_[1]);
+        }
     return out;
 }
 

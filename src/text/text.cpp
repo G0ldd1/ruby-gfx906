@@ -76,7 +76,7 @@ Text::Text(const std::string & path, const std::string & chat_template_override)
             const std::string arch = k < 0 ? "" : gguf_get_val_str(g, k);
             const char * vocab_arch = arch == "inkling2_loop" ? "inkling2" :
                                       arch == "clef2" ? "qwen35" :
-                                      arch == "nemochonk" ? "nemotron_h_moe" : nullptr;
+                                      arch == "nemochonk" || arch == "dory2" ? "nemotron_h_moe" : nullptr;
             if (vocab_arch) {
                 llama_model_kv_override o{};
                 o.tag = LLAMA_KV_OVERRIDE_TYPE_STR;
@@ -458,6 +458,7 @@ Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
         ctr_ = true;   // the draw itself: draw_ctr
         seed_ = p.seed == 0xFFFFFFFFu ? ((uint64_t) std::random_device{}() << 32 | std::random_device{}()) : p.seed;
     }
+    temp_ = p.temp; top_p_ = p.top_p; min_p_ = p.min_p; top_k_ = p.top_k;
     k_need_ = p.temp <= 0.f ? 1 : p.top_k > 0 && p.top_k <= 64 ? p.top_k : 0;
     if (pen_ && k_need_ <= 48 && !getenv("G9_NO_TOPK")) pen_need_ = k_need_;   // topk_try / sample_top
     if (pen_) win_max_ = (size_t) p.pen_window();
@@ -609,6 +610,32 @@ int32_t Sampler::sample_topk(const int32_t * ids, const float * vals, int k) {
     llama_token_data_array a{c, (size_t) k, -1, true};   // sorted, largest first
     llama_sampler_apply(chain_, &a);
     return ctr_ ? draw_ctr(a) : a.data[a.selected].id;
+}
+
+int Sampler::wide_top(int max) const {
+    static const bool off = getenv("G9_NO_TOPK") != nullptr;
+    if (off || pen_ || !ctr_ || k_need_ > 0 || max < 1) return 0;
+    if (top_k_ > 0) return top_k_ <= max ? top_k_ : 0;
+    return top_p_ < 1.f || min_p_ > 0.f ? max : 0;
+}
+
+bool Sampler::sample_wide(const int32_t * ids, const float * vals, int k, float weight, int32_t & tok) {
+    if (top_k_ > 0) { tok = sample_topk(ids, vals, top_k_); return true; }   // wide_top gave all of them
+    int n = -1;   // tokens kept; the steps of llama.cpp's top_p and then min_p
+    if (top_p_ < 1.f) {
+        float sum = 0.f;
+        for (int i = 0; i < k && n < 0; ++i) if ((sum += expf(vals[i] - vals[0]) / weight) >= top_p_) n = i + 1;
+    }
+    if (min_p_ > 0.f) {
+        const float low = vals[0] + logf(min_p_);
+        const int all = n < 0 ? k : n;
+        for (int i = 1; i < all; ++i) if (vals[i] < low) { n = i; break; }
+    }
+    if (n < 0) return false;
+    auto * c = cand_buf((size_t) n);
+    for (int i = 0; i < n; ++i) c[i] = {ids[i], vals[i] / temp_, 0.f};
+    tok = draw_ctr({c, (size_t) n, -1, true});
+    return true;
 }
 
 int Sampler::topk_try(int rows) const {

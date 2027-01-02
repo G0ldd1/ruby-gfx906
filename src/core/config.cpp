@@ -662,6 +662,8 @@ ModelConfig load_config(const GGUFFile & f) {
     } else if (f.arch() == "muse-glimmer") {
         m.arch = Arch::GLIMMER;
         m.glim = load_glimmer(f);
+    } else if (f.arch() == "dory2") {   // its engine checks the sizes (engines/dory2)
+        m.arch = Arch::DORY2;
     } else if (f.arch() == "nemochonk") {
         m.arch = Arch::NEMOCHONK;
         m.nemo = load_nemochonk_config(f);
@@ -687,6 +689,7 @@ ModelConfig load_config_or_exit(const GGUFFile & f, const char * who) {
 }
 std::string ModelConfig::summary() const {
     std::ostringstream o;
+    if (arch == Arch::DORY2) return "Dory 2.0 (a plugged-in engine runs it)";
     if (arch == Arch::NEMOCHONK) return nemo.summary();
     if (arch == Arch::GEMMA4) return gemma.summary();
     if (qwen.n_layer_all > 0) {
