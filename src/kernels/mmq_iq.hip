@@ -405,7 +405,53 @@ static __device__ __forceinline__ void nl_block(const uint32_t (&w)[NW], int B0,
         }
     __builtin_amdgcn_sched_barrier(0);
 }
-template <int NC, int TB, bool REM>
+// Q2_0: blocks of 64 weights, 18 bytes: a scale and 64 two-bit codes (crumb k of byte i: weight 4 i + k), value code - 1
+static __device__ __forceinline__ int crumbs(uint32_t b) {   // one byte's four codes -> four int8
+    b = (b | (b << 12)) & 0x000F000Fu;
+    b = (b | (b << 6)) & 0x03030303u;
+    return (int) (((b | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
+}
+template <int NC, int TB, int NW>
+static __device__ __forceinline__ void q2_block(const uint32_t (&w)[NW], int B0, const CAS int * yb, int64_t yc, int nr, float (&acc)[NC]) {
+    const float s = h2f_bits(rd16_(w, B0));
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {   // 32 weights, one activation block
+        int q[8];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t n = rd32_(w, B0 + 2 + 8 * h + 4 * i);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) q[4 * i + j] = crumbs(__builtin_amdgcn_ubfe(n, 8 * j, 8));
+        }
+#pragma unroll
+        for (int cc = 0; cc < NC / 8; ++cc)
+            if (cc * 8 < nr) {
+#pragma unroll
+                for (int t0 = 0; t0 < 8; t0 += TB) {
+                    int y[TB][9];
+#pragma unroll
+                    for (int u = 0; u < TB; ++u)
+#pragma unroll
+                        for (int i = 0; i < 9; ++i) y[u][i] = yb[(int64_t) (cc * 8 + t0 + u) * yc + 9 * h + i];
+#pragma unroll
+                    for (int u = 0; u < TB; ++u) {
+                        int t = 0;
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) t = __builtin_amdgcn_sdot4(q[i], y[u][1 + i], t, false);
+                        acc[cc * 8 + t0 + u] = fmaf(s * (float) t, h2f_bits((uint32_t) y[u][0] & 0xFFFFu), acc[cc * 8 + t0 + u]);
+                    }
+                }
+            }
+        __builtin_amdgcn_sched_barrier(0);
+    }
+}
+// Q2: Q2_0's blocks, else IQ4_NL's; both are 18 bytes, two a superblock
+template <bool Q2, int NC, int TB, int NW>
+static __device__ __forceinline__ void b18_block(const uint32_t (&w)[NW], int B0, const CAS int * yb, int64_t yc, int nr, float (&acc)[NC]) {
+    if constexpr (Q2) q2_block<NC, TB, NW>(w, B0, yb, yc, nr, acc);
+    else nl_block<NC, TB, NW>(w, B0, yb, yc, nr, acc);
+}
+template <bool Q2, int NC, int TB, bool REM>
 __global__ void __launch_bounds__(64) k_mmq_nl_items(
         const uint8_t * __restrict__ W0, size_t mat_bytes, const int2 * __restrict__ items,
         const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
@@ -425,16 +471,17 @@ __global__ void __launch_bounds__(64) k_mmq_nl_items(
     for (int j = 0; j < nsb; ++j) {
         uint32_t w[9];
         mmqiq_load<9, 0, 9>(base + (size_t) j * 9 * 256, lane, w);
-        const CAS int * yj = y0 + (int64_t) j * 2 * 9;
-        nl_block<NC, TB, 9>(w, 0, yj, yc, nr, acc);
-        nl_block<NC, TB, 9>(w, 18, yj + 9, yc, nr, acc);
+        constexpr int YB = Q2 ? 18 : 9;   // activation words a block
+        const CAS int * yj = y0 + (int64_t) j * 2 * YB;
+        b18_block<Q2, NC, TB, 9>(w, 0, yj, yc, nr, acc);
+        b18_block<Q2, NC, TB, 9>(w, 18, yj + YB, yc, nr, acc);
     }
     if constexpr (REM) {
         uint32_t w[5];
         const uint8_t * sb = base + (size_t) nsb * 9 * 256;
 #pragma unroll
         for (int i = 0; i < 5; ++i) w[i] = i < W_tail ? ((const GAS uint32_t *) (sb + (size_t) i * 256))[lane] : 0u;
-        nl_block<NC, TB, 5>(w, 0, y0 + (int64_t) nsb * 2 * 9, yc, nr, acc);
+        b18_block<Q2, NC, TB, 5>(w, 0, y0 + (int64_t) nsb * 2 * (Q2 ? 18 : 9), yc, nr, acc);
     }
     const int row = blockIdx.x * 64 + lane;
     if (row >= N) return;
@@ -446,6 +493,7 @@ __global__ void __launch_bounds__(64) k_mmq_nl_items(
             for (int t = 0; t < 8; ++t) o[(int64_t) (c * 8 + t) * os] = acc[c * 8 + t];
 }
 
+template <bool Q2>
 static void dispatch_mmq_nl(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1 * y, int64_t ys,
                             float * out, int64_t os, hipStream_t s, const int * slot_table) {
     const V4Layout & L = W.L;
@@ -453,11 +501,11 @@ static void dispatch_mmq_nl(const DevMat & W, int nc, const int2 * it, int n, co
         const dim3 grid((unsigned) L.n_rg, (unsigned) std::min(65535, n - i0));
 #define G9_NLA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes, L.W_tail, slot_table
         if (L.rem) {
-            if (nc == 32) k_mmq_nl_items<32, 4, true><<<grid, 64, 0, s>>>(G9_NLA);
-            else          k_mmq_nl_items<16, 4, true><<<grid, 64, 0, s>>>(G9_NLA);
+            if (nc == 32) k_mmq_nl_items<Q2, 32, 4, true><<<grid, 64, 0, s>>>(G9_NLA);
+            else          k_mmq_nl_items<Q2, 16, 4, true><<<grid, 64, 0, s>>>(G9_NLA);
         } else {
-            if (nc == 32) k_mmq_nl_items<32, 4, false><<<grid, 64, 0, s>>>(G9_NLA);
-            else          k_mmq_nl_items<16, 4, false><<<grid, 64, 0, s>>>(G9_NLA);
+            if (nc == 32) k_mmq_nl_items<Q2, 32, 4, false><<<grid, 64, 0, s>>>(G9_NLA);
+            else          k_mmq_nl_items<Q2, 16, 4, false><<<grid, 64, 0, s>>>(G9_NLA);
         }
 #undef G9_NLA
     }
@@ -539,6 +587,7 @@ int mmq_iq_cols(const DevMat & W) {
         case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q2_0:
             break;
         default:
             return 0;
@@ -559,7 +608,8 @@ bool launch_mmq_iq(const DevMat & W, int nc, const int * items, int n, const voi
         case GGML_TYPE_IQ2_XS:  dispatch_mmq_iq<GGML_TYPE_IQ2_XS> (W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
         case GGML_TYPE_IQ2_S:   dispatch_mmq_iq<GGML_TYPE_IQ2_S>  (W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
         case GGML_TYPE_IQ1_S:   dispatch_mmq_iq<GGML_TYPE_IQ1_S>  (W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
-        case GGML_TYPE_IQ4_NL:  dispatch_mmq_nl(W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
+        case GGML_TYPE_Q2_0:    dispatch_mmq_nl<true>(W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
+        case GGML_TYPE_IQ4_NL:  dispatch_mmq_nl<false>(W, nc, it, n, yb, ys, out, os, s, slot_table); return true;
         default: return false;
     }
 }

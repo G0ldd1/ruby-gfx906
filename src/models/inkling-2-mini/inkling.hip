@@ -7,13 +7,16 @@
 #include "device.h"
 #include "upload.h"
 #include "mv.h"
+#include "mmq_iq.h"
 #include "ink_group_options.h"
 #include <hip/hip_fp16.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <stdexcept>
+#include <utility>
 
 namespace g9 {
 
@@ -152,12 +155,15 @@ __global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nquery, in
     }
 }
 
+#include "one.cuh"
+
 // One wave writes 64 columns of a single-query decode. All S x 9 chunk pairs fit
 // in one wave. Lanes 0..S-1 reduce their state's chunks in the reference order,
 // then broadcast the normalized weights to the lanes holding the state values.
 template<int S>
-__global__ void k_mix_wave(Ptrs st, const float * __restrict__ part, float * __restrict__ out) {
+__global__ void k_mix_wave(Ptrs st, const float * __restrict__ part, float * __restrict__ out, Ahead ah) {
     static_assert(S * 9 <= 64, "one lane per chunk");
+    if (blockIdx.x >= 36) { fetch_block(ah, blockIdx.x - 36); return; }   // one token only
     const int t = blockIdx.y, l = threadIdx.x, i = t * 2304 + blockIdx.x * 64 + l;
     float state[S];
 #pragma unroll
@@ -197,16 +203,17 @@ __global__ void k_mix_wave(Ptrs st, const float * __restrict__ part, float * __r
 // A 2304-wide decode uses nine chunks. Specialize the small reductions
 // without changing the order of the softmax or weighted sum.
 template<int Fixed = 0>
-__global__ void k_ares_out(Ptrs st, int states, int chunks, const float * __restrict__ part, int nq, int n, float eps, float * __restrict__ out) {
+__global__ void k_ares_out(Ptrs st, int states, int chunks, const float * __restrict__ part, int nq, int n, float eps, float * __restrict__ out, Ahead ah = Ahead{}) {
+    if constexpr (Fixed != 0) if (blockIdx.x >= 9) { fetch_block(ah, blockIdx.x - 9); return; }   // one token only
     const int S = Fixed ? Fixed : states, CH = Fixed ? 9 : chunks;
     constexpr int limit = Fixed ? Fixed : MAXS;
     __shared__ float wt[4][limit], lg[4][limit], scs[limit], pv[Fixed ? Fixed * 9 * 5 : MAXS * 16 * 5];
     const int t = threadIdx.x, tok = blockIdx.y, T = gridDim.y, i = blockIdx.x * 256 + t;
     part += (int64_t) tok * S * CH * 5;
-    for (int k = t; k < S * CH * 5; k += 256) pv[k] = part[k];
     float v[limit];
 #pragma unroll
     for (int s = 0; s < limit; ++s) v[s] = s < S && i < n ? st.p[s][(int64_t) tok * n + i] : 0.0f;
+    for (int k = t; k < S * CH * 5; k += 256) pv[k] = part[k];
     __syncthreads();
     if (t < S) {
         float a[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -411,12 +418,17 @@ __global__ void __launch_bounds__(64) k_ctl_out16(Ctl t, int n, const float * __
     constexpr int R = 64;
     __shared__ float g[R], gs[16][R + 1], fs[16][R + 1];
     const int c = blockIdx.y, tok = blockIdx.z, i0 = blockIdx.x * 16, tid = threadIdx.x;
-    g[tid] = cg[((int64_t) tok * 4 + c) * R + tid];
     const float4 * gw = (const float4 *) (t.gain[c] + (int64_t) i0 * R), * fw = (const float4 *) (t.fgt[c] + (int64_t) i0 * R);
+    const int64_t o = (int64_t) tok * n + i0 + (tid & 15);
+    float4 ga[4], fa[4];   // every load before the first wait
+#pragma unroll
+    for (int u = 0; u < 4; ++u) { ga[u] = gw[tid + u * 64]; fa[u] = fw[tid + u * 64]; }
+    const float gv = cg[((int64_t) tok * 4 + c) * R + tid], x = t.x[c][o], mo = t.m[c][o];
+    g[tid] = gv;
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
         const int k = tid + u * 64, row = k >> 4, r4 = k & 15;
-        const float4 a = gw[k], b = fw[k];
+        const float4 a = ga[u], b = fa[u];
         gs[row][4 * r4] = a.x; gs[row][4 * r4 + 1] = a.y; gs[row][4 * r4 + 2] = a.z; gs[row][4 * r4 + 3] = a.w;
         fs[row][4 * r4] = b.x; fs[row][4 * r4 + 1] = b.y; fs[row][4 * r4 + 2] = b.z; fs[row][4 * r4 + 3] = b.w;
     }
@@ -425,9 +437,7 @@ __global__ void __launch_bounds__(64) k_ctl_out16(Ctl t, int n, const float * __
         float a = 0.0f, f = 0.0f;
 #pragma unroll 16
         for (int r = 0; r < R; ++r) { a += gs[tid][r] * g[r]; f += fs[tid][r] * g[r]; }
-        const int64_t o = (int64_t) tok * n + i0 + tid;
-        const float x = t.x[c][o];
-        t.out[c][o] = x - tanhf(f) * x + tanhf(a) * t.m[c][o];
+        t.out[c][o] = x - tanhf(f) * x + tanhf(a) * mo;
     }
 }
 
@@ -865,7 +875,8 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
         const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int R, int T,
         const int * __restrict__ dpos, float * __restrict__ q, const float * __restrict__ qs, const float * __restrict__ rr,
         const float * __restrict__ rs, int nr, float rthr, const float * __restrict__ taus, const float * __restrict__ bias, int ext,
-        float * __restrict__ tbl, int H, const DStepSlot * __restrict__ bs = nullptr, int64_t cst = 0, int64_t kvs = 0) {
+        float * __restrict__ tbl, int H, const DStepSlot * __restrict__ bs, int64_t cst, int64_t kvs, Ahead ah) {
+    if ((int) blockIdx.x >= 2 * HK + 2 * H) { fetch_block(ah, blockIdx.x - 2 * HK - 2 * H); return; }   // one token only
     if (dpos) pos0 = *dpos;
     if ((int) blockIdx.x < 2 * HK) {
         const int bx = blockIdx.x;
@@ -911,6 +922,12 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
         float * tb = tbl + ((int64_t) tok * H + h) * ext;
         for (int d = t; d < nd; d += 128) {
             float a = 0.0f;
+            if (nr == 16 && ((uintptr_t) bias & 15) == 0) {   // the row's 16 values at once (the same order)
+                const float4 * b4 = (const float4 *) bias + d * 4;
+                const float4 u[4] = {b4[0], b4[1], b4[2], b4[3]};
+#pragma unroll
+                for (int r = 0; r < 4; ++r) { a += u[r].x * rv[4 * r]; a += u[r].y * rv[4 * r + 1]; a += u[r].z * rv[4 * r + 2]; a += u[r].w * rv[4 * r + 3]; }
+            } else
             for (int r = 0; r < nr; ++r) a += bias[(int64_t) d * nr + r] * rv[r];
             tb[d] = a;
         }
@@ -981,13 +998,21 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
         if constexpr (DecodeQ8) if (dist < ext) bias = tbl[(int64_t) h * ext + dist];
         const int64_t row = ((int64_t) hk * R + (ring ? kp % ring : kp)) * D + part * DL;
         float s = 0.0f;
-        uint4 vw[KQ ? 2 : 1];
+        uint4 vw[KQ ? 2 : 4];
         float dv = 0.0f;
         if constexpr (KQ == 0) {
             const uint4 * kr = (const uint4 *) (kc + row);
+            uint4 kw[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) kw[c] = kr[c];
+            if constexpr (DecodeQ8) {   // V with K (the bias is on its way): a step waits for memory once
+                const uint4 * vr = (const uint4 *) (vc + row);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) vw[c] = vr[c];
+            }
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
-                const uint4 u = kr[c];
+                const uint4 u = kw[c];
                 const __half2 * hh = (const __half2 *) &u;
 #pragma unroll
                 for (int t = 0; t < 4; ++t) { const float2 f = __half22float2(hh[t]); s += qr[c * 8 + 2 * t] * f.x + qr[c * 8 + 2 * t + 1] * f.y; }
@@ -1032,7 +1057,7 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
             const uint4 * vr = (const uint4 *) (vc + row);
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
-                const uint4 u = vr[c];
+                const uint4 u = DecodeQ8 ? vw[c] : vr[c];
                 const __half2 * hh = (const __half2 *) &u;
 #pragma unroll
                 for (int t = 0; t < 4; ++t) {
@@ -1455,7 +1480,8 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float * __restrict__ q, 
 
 // k_attn for the cache type (kvq_: 0 f16, 1 / 2 q8_0)
 template <bool SP>
-static decltype(&k_attn<SP, 0>) attn_kernel(int kq, bool decode) {
+static decltype(&k_attn<SP, 0>) attn_kernel(int kq, bool decode, bool one = false) {
+    if (one && kq == 0) return k_attn<SP, 0, true>;
     if (decode && kq == 1) return k_attn<SP, 1, true>;
     return kq == 2 ? k_attn<SP, 2> : kq == 1 ? k_attn<SP, 1> : k_attn<SP, 0>;
 }
@@ -1804,7 +1830,7 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     rows_max_ = T * KU + 7 * c.n_expert;   // prefill MoE rows: the (token, slot) pairs, each expert padded to 8
     dn_.alloc((size_t) rows_max_ * E * 4); q8h_.alloc(q8_bytes((int64_t) rows_max_ * F) + 64);
     in3_.alloc((size_t) 3 * T * E * 4); xn3_.alloc((size_t) 3 * T * E * 4); ctl3_.alloc((size_t) 3 * T * E * 4);
-    msg_.alloc((size_t) 4 * T * E * 4);
+    msg_.alloc((size_t) 4 * std::max(T, c.loop_end - c.loop_start) * E * 4);
     kc_.alloc((size_t) T * CK * 4); vc_.alloc((size_t) T * CK * 4);
     rr_.alloc((size_t) T * H * c.rel_length * 4); sink_.alloc((size_t) T * H * 4); rvb_.alloc((size_t) T * H * c.rel_length * 4);
     dk_.alloc((size_t) T * 4 * HK * 4); dv_.alloc((size_t) T * 4 * HK * 4);
@@ -1832,25 +1858,39 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     apart_.alloc((size_t) C_ * H * std::max(att_sp_, 16) * (c.head_dim + 2) * 4); acnt_.alloc((size_t) C_ * H * 4);   // a column each
     G9_CK(hipMemsetAsync(acnt_.p, 0, (size_t) S_ * H * 4, st_));   // on st_: ordered before the first attention launch
     // greedy chain: the q8_0 embedding on the device (after the buffers above, which keep their addresses)
-    chain_ = emb_->type == GGML_TYPE_Q8_0 && emb_->ne[0] == E && (!getenv("G9_INK_CHAIN") || atoi(getenv("G9_INK_CHAIN")) != 0);
+    // or a BF16 table (the GSQ files), read a row a token from pinned host memory
+    chain_ = (emb_->type == GGML_TYPE_Q8_0 || emb_->type == GGML_TYPE_BF16) && emb_->ne[0] == E && (!getenv("G9_INK_CHAIN") || atoi(getenv("G9_INK_CHAIN")) != 0);
     if (chain_) {
         const size_t eb = ggml_row_size(emb_->type, emb_->ne[0]) * emb_->ne[1];
-        emb_dev_.alloc(eb);
-        // Avoid registering the entire file-backed embedding with KFD at startup.
-        upload_pageable(emb_dev_.p, f.data(*emb_), eb, st_);
+        if (emb_->type == GGML_TYPE_BF16) {
+            G9_CK(hipHostMalloc((void **) &emb_host_, eb, hipHostMallocDefault));
+            std::memcpy(emb_host_, f.data(*emb_), eb);
+        } else {
+            emb_dev_.alloc(eb);
+            // Avoid registering the entire file-backed embedding with KFD at startup.
+            upload_pageable(emb_dev_.p, f.data(*emb_), eb, st_);
+        }
         step_.alloc();
         amp_.alloc((size_t) nb(c.n_vocab) * 8 + 64);
         G9_CK(hipMemset(amp_.p, 0, amp_.n));
         G9_CK(hipHostMalloc((void **) &hst_, (4 + 32) * sizeof(int), hipHostMallocDefault));
         for (auto & e : ev_) G9_CK(hipEventCreateWithFlags(&e, hipEventDisableTiming));
     }
+    if (T_ > 1 && getenv("G9_INK_GEMM") && atoi(getenv("G9_INK_GEMM")) != 0)
+        for (int b = 0; b < c.n_block && !gemm_; ++b)
+            for (const char * n : {"attn_q.weight", "attn_gate.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"}) {
+                const DevMat & W = M("blk." + std::to_string(b) + "." + n);
+                if (W.quant() && W.L.type != GGML_TYPE_NVFP4 && W.L.type != GGML_TYPE_Q8_0 && Gemm::int8_path(W)) { gemm_ = std::make_unique<Gemm>(st_); break; }
+            }
     if (!step_.ok()) step_.alloc();   // decode_batch's columns (the chain allocated it above)
     reset();
 }
 
 Inkling::~Inkling() {
     for (auto & e : ev_) if (e) (void) hipEventDestroy(e);
+    gemm_.reset();
     if (hst_) (void) hipHostFree(hst_);
+    if (emb_host_) (void) hipHostFree(emb_host_);
     if (tkh_) (void) hipHostFree(tkh_);
     if (st_) (void) hipStreamDestroy(st_);
 }
@@ -1887,7 +1927,21 @@ float * Inkling::pool_new() {
     return pool_.as<float>() + (size_t) pool_n_++ * T_ * c_.n_embd;
 }
 
-void Inkling::attn_res(const std::vector<const float *> & states, const float * q, int nq, float * out) {
+// G9_INK_ONE (default 1): one token's small steps through the kernels of one.cuh
+static bool one_env() { static const bool on = !getenv("G9_INK_ONE") || atoi(getenv("G9_INK_ONE")) != 0; return on; }
+// G9_INK_AHEAD: KB of the next matrix fetched into L2 beside a small step
+static int ahead_kb() { static const int kb = !one_env() ? 0 : getenv("G9_INK_AHEAD") ? std::max(0, atoi(getenv("G9_INK_AHEAD"))) : 2048; return kb; }
+static Ahead ahead(std::initializer_list<std::pair<const void *, size_t>> m) {   // the matrices share ahead_kb()
+    Ahead a{};
+    int i = 0;
+    for (const auto & x : m) { a.p[i] = (const uint8_t *) x.first; a.waves[i++] = (int) std::min(x.second / 16384, (size_t) ahead_kb() / 16 / m.size()); }
+    return a;
+}
+static int ahead_blocks(const Ahead & a, int waves) { return (a.waves[0] + a.waves[1] + a.waves[2] + a.waves[3] + waves - 1) / waves; }
+
+bool Inkling::one() const { return nt_ == 1 && !bat_ && c_.n_embd == 2304 && one_env(); }
+
+void Inkling::attn_res(const std::vector<const float *> & states, const float * q, int nq, float * out, const Ahead & ah) {
     if (states.size() > MAXS || nq > 4 || c_.n_embd > 16 * 256) throw std::runtime_error("inkling: attn_res sizes");
     Ptrs ps{};
     for (size_t i = 0; i < states.size(); ++i) ps.p[i] = states[i];
@@ -1899,28 +1953,58 @@ void Inkling::attn_res(const std::vector<const float *> & states, const float * 
             cv = ConvP{pend_.x, pend_.w, pend_.st, pend_.res, pend_.scale, m.dn, m.ids, m.w, m.sc, m.K};
             pend_ = PendConv{};
         }
-        else flush();
+        // the sum waits for the mix that reads it (the loop messages mix other states)
+        else if (!one() || std::find(states.begin(), states.end(), pend_.out) != states.end()) flush();
     }
-    if ((nt_ == 1 || bat_) && nq == 1)
+    const bool fit1 = one() && (!cv.x || ((uintptr_t) cv.w % 16 == 0 && (!cv.dn || cv.K == 8)));
+    if (fit1 && nq == 1) k_ares_dot_1<1><<<dim3(S, CH), 256, 0, st_>>>(ps, q, ares_.as<float>(), cv);
+    else if (fit1 && nq == 3) k_ares_dot_1<3><<<dim3(S, CH), 256, 0, st_>>>(ps, q, ares_.as<float>(), cv);
+    else if (fit1 && nq == 4) k_ares_dot_1<4><<<dim3(S, CH), 256, 0, st_>>>(ps, q, ares_.as<float>(), cv);
+    else if ((nt_ == 1 || bat_) && nq == 1)
         k_ares_dot<1><<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
     else k_ares_dot<0><<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
     if (n == 2304 && (nt_ == 1 || bat_)) {
         if (nq == 1) {
             switch (S) {
-                case 2: k_mix_wave<2><<<dim3(36, nt_), 64, 0, st_>>>(ps, ares_.as<float>(), out); return;
-                case 3: k_mix_wave<3><<<dim3(36, nt_), 64, 0, st_>>>(ps, ares_.as<float>(), out); return;
-                case 4: k_mix_wave<4><<<dim3(36, nt_), 64, 0, st_>>>(ps, ares_.as<float>(), out); return;
-                case 5: k_mix_wave<5><<<dim3(36, nt_), 64, 0, st_>>>(ps, ares_.as<float>(), out); return;
+                case 2: k_mix_wave<2><<<dim3(36 + ahead_blocks(ah, 1), nt_), 64, 0, st_>>>(ps, ares_.as<float>(), out, ah); return;
+                case 3: k_mix_wave<3><<<dim3(36 + ahead_blocks(ah, 1), nt_), 64, 0, st_>>>(ps, ares_.as<float>(), out, ah); return;
+                case 4: k_mix_wave<4><<<dim3(36 + ahead_blocks(ah, 1), nt_), 64, 0, st_>>>(ps, ares_.as<float>(), out, ah); return;
+                case 5: k_mix_wave<5><<<dim3(36 + ahead_blocks(ah, 1), nt_), 64, 0, st_>>>(ps, ares_.as<float>(), out, ah); return;
             }
         }
         switch (S) {
-            case 2: k_ares_out<2><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
-            case 3: k_ares_out<3><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
-            case 4: k_ares_out<4><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
-            case 5: k_ares_out<5><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
+            case 2: k_ares_out<2><<<dim3(CH + ahead_blocks(ah, 4), nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out, ah); return;
+            case 3: k_ares_out<3><<<dim3(CH + ahead_blocks(ah, 4), nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out, ah); return;
+            case 4: k_ares_out<4><<<dim3(CH + ahead_blocks(ah, 4), nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out, ah); return;
+            case 5: k_ares_out<5><<<dim3(CH + ahead_blocks(ah, 4), nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out, ah); return;
         }
     }
-    k_ares_out<0><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out);
+    k_ares_out<0><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out, Ahead{});
+}
+
+// the messages of every core block of a pass in two launches (they mix the same states): out [block][4][n]. False: not this shape
+bool Inkling::pass_messages(const std::vector<const float *> & states, float * out) {
+    const int G = c_.loop_end - c_.loop_start, S = (int) states.size();
+    if (!one() || G != MSG_G || S < 2 || S > 6) return false;
+    MsgQ q{};
+    for (int g = 0; g < G; ++g) q.q[g] = V("blk." + std::to_string(c_.loop_start + g) + ".loop_msg_query.weight");
+    Ptrs ps{};
+    for (int i = 0; i < S; ++i) ps.p[i] = states[i];
+    ConvP cv{};
+    if (pend_.out) {
+        const PendMoe & m = pend_.m;
+        if (states.back() == pend_.out && (uintptr_t) pend_.w % 16 == 0 && (!m.dn || m.K == 8)) {
+            cv = ConvP{pend_.x, pend_.w, pend_.st, pend_.res, pend_.scale, m.dn, m.ids, m.w, m.sc, m.K};
+            pend_ = PendConv{};
+        } else flush();
+    }
+    k_msg_dot<<<dim3(S, 9), 256, 0, st_>>>(ps, q, ares_.as<float>(), cv);
+    switch (S) {
+#define C(N) case N: k_msg_out<N><<<dim3(9, G), 256, 0, st_>>>(ps, ares_.as<float>(), 1e-6f, out); break;
+        C(2) C(3) C(4) C(5) C(6)
+#undef C
+    }
+    return true;
 }
 
 void Inkling::mvd(const float * W, int K, int N, const float * x, float * out) {
@@ -2030,18 +2114,47 @@ void Inkling::mvq(const DevMat & W, const float * x, const void * xq, float * ou
     mv_q8(W, 0, xq, W.L.K / QK8, out, W.L.N, seq_cols(), st_);
 }
 
-void Inkling::rms_q8(int nr, const float * const * x, const float * const * w, float * y, void * yq) {
+bool Inkling::gemm_takes(const DevMat & W) const {
+    static const int least = getenv("G9_INK_GEMM_MIN") ? atoi(getenv("G9_INK_GEMM_MIN")) : 32;
+    return gemm_ && !bat_ && nt_ >= least && W.quant() && W.L.type != GGML_TYPE_NVFP4 && W.L.type != GGML_TYPE_Q8_0 && Gemm::int8_path(W);
+}
+
+// one token: the ROW matrices among the 4 and the fp32 jobs in one launch; the mask of the matrices it took (0: nothing run)
+int Inkling::mixed(const DevMat * const * W, const void * const * y, float * const * o, const F32Jobs & f) {
+    const DevMat * w[4]; const void * yy[4]; float * oo[4];
+    int n = 0, mask = 0;
+    for (int i = 0; i < 4; ++i) if (mv_row_mix_ok(*W[i]) && W[i]->L.K == f.K) { w[n] = W[i]; yy[n] = y[i]; oo[n++] = o[i]; mask |= 1 << i; }
+    if (n) mv_row_mix(w, yy, oo, n, &f, st_);
+    return mask;
+}
+
+void Inkling::project(int n, const DevMat * const * W, const float * const * x, const void * const * xq, float * const * out) {
+    bool done[4] = {};
+    for (int i = 0; i < n; ++i) {
+        if (done[i]) continue;
+        if (!gemm_takes(*W[i])) { mvq(*W[i], x[i], xq[i], out[i]); continue; }
+        const DevMat * g[4]; float * o[4];
+        int m = 0;
+        for (int j = i; j < n; ++j)
+            if (x[j] == x[i] && gemm_takes(*W[j])) { g[m] = W[j]; o[m++] = out[j]; done[j] = true; }
+        gemm_->run_multi(g, m, x[i], W[i]->L.K, o, nt_);
+    }
+}
+
+void Inkling::rms_q8(int nr, const float * const * x, const float * const * w, float * y, void * yq, const Ahead & ah) {
     const int E = c_.n_embd;
     RmsRows r{};
     for (int j = 0; j < nr; ++j) {
         r.x[j] = x[j]; r.w[j] = w[j]; r.y[j] = y + (size_t) j * nt_ * E; r.q[j] = (Q8B *) yq + (size_t) j * nt_ * (E / QK8);
     }
+    if (one()) { k_rms_q8_1<<<9 * nr + ahead_blocks(ah, 4), 256, 0, st_>>>(r, nr, c_.eps, ah); return; }
     k_rms_q8<<<dim3(nb(E), nr, nt_), 256, 0, st_>>>(r, E, c_.eps);
 }
 
 void Inkling::mvx(const DevMat & W, const float * x, float * out) {
     const int64_t K = W.L.K;
     if (!W.quant()) { mv_f32(W, 0, x, K, out, W.L.N, nt_, st_); return; }
+    if (gemm_takes(W)) { gemm_->run(W, x, K, out, W.L.N, nt_); return; }
     quantize_q8_1(x, q8_.p, K, nt_, st_);
     if (mmq_dense(W, q8_.p, out)) return;
     mv_q8(W, 0, q8_.p, K / QK8, out, W.L.N, seq_cols(), st_);
@@ -2136,7 +2249,16 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
         // its weights loaded and decoded once an item (the items kernel: once 8 rows). Measured (UD, 3 rotated rounds):
         // prefill 1.5K 369 -> 387 tok/s, 6.2K 372 -> 391 (16 rows an item; 32 even, 64 -11 %). G9_INK_MMQ=0: the items kernel.
         static const bool mmq = !getenv("G9_INK_MMQ") || atoi(getenv("G9_INK_MMQ")) != 0;
-        const int mg = mmq && items ? mv_mmq_cols(Wgu) : 0, md = mmq && items ? mv_mmq_cols(Wdn) : 0;
+        // IQ1_S / IQ2 / IQ4_NL / Q2_0 experts (the GSQ files): the prompt kernels of mmq_iq.hip. On with G9_INK_IQ=1; else the items kernel.
+        // 2: IQ3 there too (default: mv_mmq_items, the items matvec's sums)
+        static const int iqm = getenv("G9_INK_IQ") ? atoi(getenv("G9_INK_IQ")) : 0;
+        auto in_iq = [&](const DevMat & W) { return iqm && mmq_iq_cols(W) && (iqm == 2 || !mv_mmq_cols(W)); };
+        auto cols = [&](const DevMat & W) { return !mmq || !items ? 0 : in_iq(W) ? mmq_iq_cols(W) : mv_mmq_cols(W); };
+        auto run_mmq = [&](const DevMat & W, const int * it, int n, const void * y, int64_t ys, float * o, int64_t os) {
+            if (in_iq(W)) launch_mmq_iq(W, mmq_iq_cols(W), it, n, y, ys, o, os, st_);
+            else mv_mmq_items(W, it, n, y, ys, o, os, st_);
+        };
+        const int mg = cols(Wgu), md = cols(Wdn);
         static bool mmq_said = false;
         if ((mg || md) && !mmq_said) { mmq_said = true; fprintf(stderr, "inkling: MoE MMQ on (gate_up %d, down %d columns an item)\n", mg, md); }
         // G9_INK_MOE_DEV (default 1): with MMQ for both matrices the rows and items are built on the device (k_moe_group)
@@ -2151,9 +2273,9 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
             int * cn = d + 6 * rows_max_ + T_ * K;
             k_moe_group<<<1, 1024, 0, st_>>>(ids, ns, K, c.n_expert, mg, md, gmax, dmax, rtok, rexp, srow, (int2 *) igu, (int2 *) idn, cn);
             k_gather<<<nrmax, 256, 0, st_>>>((const uint32_t *) xq, rtok, (int) (q8_bytes(E) / 4), (uint32_t *) yg_.p, cn);
-            mv_mmq_items(Wgu, igu, gmax, yg_.p, E / QK8, gu_.as<float>(), 2 * F, st_);
+            run_mmq(Wgu, igu, gmax, yg_.p, E / QK8, gu_.as<float>(), 2 * F);
             k_situ<<<dim3(nb(F), nrmax), 256, 0, st_>>>(gu_.as<float>(), F, rexp, sgu, c.situ_beta, c.situ_linear_beta, nullptr, (Q8B *) q8h_.p, cn);
-            mv_mmq_items(Wdn, idn, dmax, q8h_.p, F / QK8, dn_.as<float>(), E, st_);
+            run_mmq(Wdn, idn, dmax, q8h_.p, F / QK8, dn_.as<float>(), E);
             k_moe_sum<<<dim3(nb(E), T), 256, 0, st_>>>(dn_.as<float>(), K, E, ids, wts, sdn, srow, out);
             return;
         }
@@ -2215,7 +2337,7 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
                     blk, name, ggml_type_name(W.L.type), T, nr, n_it, mdf, mr, different);
         };
         if (mg) {
-            mv_mmq_items(Wgu, igu, n_gu, yg_.p, E / QK8, gu_.as<float>(), 2 * F, st_);
+            run_mmq(Wgu, igu, n_gu, yg_.p, E / QK8, gu_.as<float>(), 2 * F);
             if (mmq_chk) mmq_check(Wgu, "gate_up", yg_.p, E / QK8, gu_.as<float>(), 2 * F, n_gu);
         }
         else if (items) mv_q8_items(Wgu, igu, n_gu, yg_.p, E / QK8, gu_.as<float>(), 2 * F, st_);
@@ -2224,7 +2346,7 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
                 if (cnt[e]) mv_q8(Wgu, e, (const char *) yg_.p + (size_t) off[e] * nwe * 4, E / QK8, gu_.as<float>() + (size_t) off[e] * 2 * F, 2 * F, cnt[e], st_);
         k_situ<<<dim3(nb(F), nr), 256, 0, st_>>>(gu_.as<float>(), F, rexp, sgu, c.situ_beta, c.situ_linear_beta, nullptr, (Q8B *) q8h_.p);
         if (md) {
-            mv_mmq_items(Wdn, idn, n_dn, q8h_.p, F / QK8, dn_.as<float>(), E, st_);
+            run_mmq(Wdn, idn, n_dn, q8h_.p, F / QK8, dn_.as<float>(), E);
             if (mmq_chk) mmq_check(Wdn, "down", q8h_.p, F / QK8, dn_.as<float>(), E, n_dn);
         }
         else if (items) mv_q8_items(Wdn, idn, n_dn, q8h_.p, F / QK8, dn_.as<float>(), E, st_);
@@ -2254,7 +2376,10 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
                     Wgu.L.row ? "row" : "v4", md, mr);
         }
     }
-    k_situ<<<dim3(nb(F), K), 256, 0, st_>>>(gu_.as<float>(), F, ids, sgu, c.situ_beta, c.situ_linear_beta, check ? hh_.as<float>() : nullptr,
+    if (one() && !check)
+        k_situ_1<<<dim3(nb(F) + (int) std::min((size_t) ahead_kb() / 64 / K, Wdn.L.mat_bytes / 65536), K), 256, 0, st_>>>(gu_.as<float>(), F, ids, sgu,
+            c.situ_beta, c.situ_linear_beta, (Q8B *) q8h_.p, Wdn.d, Wdn.L.mat_bytes);
+    else k_situ<<<dim3(nb(F), K), 256, 0, st_>>>(gu_.as<float>(), F, ids, sgu, c.situ_beta, c.situ_linear_beta, check ? hh_.as<float>() : nullptr,
                                            (Q8B *) q8h_.p);
     if (!mv_q8_ids(Wdn, ids, K, q8h_.p, F / QK8, dn_.as<float>(), E, st_)) throw std::runtime_error("inkling: no grouped kernel for down");
     if (check && n_past_ == 0) {
@@ -2292,6 +2417,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
     const std::string p = "blk." + std::to_string(b) + ".";
     std::vector<const float *> & blocks = blocks_;
     const float * inp = curp_;   // inpSA: pool rows, never rewritten this chunk (they may become a block state)
+    const size_t cdown = (size_t) c.gate_rank * 2 * E * 4;
     // attention inputs
     const float * in[3] = {inp, inp, inp};
     float * in3 = in3_.as<float>();
@@ -2299,7 +2425,9 @@ void Inkling::layer(int vi, const float * const * msgs) {
     if (b > 0) {
         const int nq = vs.swa ? 1 : 3;
         std::vector<const float *> st = blocks; st.push_back(inp);
-        attn_res(st, V(p + "attn_res_query.weight"), nq, in3);
+        Ahead dh{};
+        if (msgs && one()) dh = ahead({{V(p + "loop_q_ctrl_down.weight"), cdown}, {V(p + "loop_k_ctrl_down.weight"), cdown}, {V(p + "loop_v_ctrl_down.weight"), cdown}});
+        attn_res(st, V(p + "attn_res_query.weight"), nq, in3, dh);
         for (int j = 0; j < 3; ++j) in[j] = in3 + (vs.swa ? 0 : j) * TE;
     }
     float * xn = xn3_.as<float>();
@@ -2316,7 +2444,10 @@ void Inkling::layer(int vi, const float * const * msgs) {
     const float * nw[3];
     if (vs.swa) nw[0] = nw[1] = nw[2] = V(p + "attn_norm.weight");
     else { nw[0] = V(p + "attn_q_inp_norm.weight"); nw[1] = V(p + "attn_k_inp_norm.weight"); nw[2] = V(p + "attn_v_inp_norm.weight"); }
-    rms_q8(nr, in, nw, xn, q8n_.p);
+    {
+        const DevMat & Wq = M(p + "attn_q.weight");
+        rms_q8(nr, in, nw, xn, q8n_.p, one() ? ahead({{Wq.d, Wq.L.mat_bytes}}) : Ahead{});
+    }
     const size_t qr = (size_t) T * (E / QK8) * Q8_BYTES;   // q8_1 bytes of one norm output
     const float * xq = xn, * xk = nr == 3 ? xn + TE : xn, * xv = nr == 3 ? xn + 2 * TE : xn;
     const char * qb = (const char *) q8n_.p;
@@ -2355,8 +2486,15 @@ void Inkling::layer(int vi, const float * const * msgs) {
     const bool fq = fz || (bat_ && bquad);
     const bool qf = fq && quad && quadf && fp32_multi && E >= 1024;
     bool fdone = false;
+    static const bool mixed_off = getenv("G9_INK_MIX") && atoi(getenv("G9_INK_MIX")) == 0;   // a launch a matrix (A/B)
     if (fq && quad && mv_q8_quad(qW, qY, qO, st_, qf ? &J : nullptr, T)) fdone = qf;
-    else {
+    else if (T > 1 && !bat_) {
+        const float * qX[4] = {xq, xq, xk, xv};
+        project(4, qW, qX, qY, qO);
+    } else if (const int k = one() && qf && !mixed_off ? mixed(qW, qY, qO, J) : 0) {   // matrices of several types (the GSQ files)
+        fdone = true;
+        for (int i = 0; i < 4; ++i) if (!(k >> i & 1)) mvq(*qW[i], i < 2 ? xq : i == 2 ? xk : xv, qY[i], qO[i]);
+    } else {
         if (!(fz && mv_q8_pair(M(p + "attn_q.weight"), qq, q, M(p + "attn_gate.weight"), qq, gate_.as<float>(), st_))) {
             mvq(M(p + "attn_q.weight"), xq, qq, q);
             mvq(M(p + "attn_gate.weight"), xq, qq, gate_.as<float>());
@@ -2404,7 +2542,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
         kkv<<<dim3(2 * HK + 2 * H, T), 128, 0, st_>>>(kcv, vcv, V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
             dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, nullptr, q, V(p + "attn_q_clip.weight"), rr,
             V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext,
-            tbl_.as<float>(), H, bs, (int64_t) convn_, kvs);
+            tbl_.as<float>(), H, bs, (int64_t) convn_, kvs, Ahead{});
     } else if (bat_) {   // decode_batch: a block a (kv head, K or V) and column
         auto * kkv = kvq_ ? k_kv<true> : k_kv<false>;
         kkv<<<dim3(2 * HK, T), 128, 0, st_>>>(kcv, vcv, V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
@@ -2418,10 +2556,12 @@ void Inkling::layer(int vi, const float * const * msgs) {
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(vcv, T, sv, CK);
     } else if (fz) {
         auto * kkv = kvq_ ? k_kvqr<true> : k_kvqr<false>;
-        kkv<<<2 * HK + 2 * H, 128, 0, st_>>>(kcv, vcv, V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
+        const DevMat & Wa = M(p + "attn_output.weight");
+        const Ahead oh = one() ? ahead({{Wa.d, Wa.L.mat_bytes}}) : Ahead{};
+        kkv<<<2 * HK + 2 * H + ahead_blocks(oh, 2), 128, 0, st_>>>(kcv, vcv, V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
             dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, dpos_, q, V(p + "attn_q_clip.weight"), rr,
             V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext,
-            tbl_.as<float>(), H, nullptr, 0, 0);
+            tbl_.as<float>(), H, nullptr, 0, 0, oh);
     } else {
         auto * kkv = kvq_ ? k_kv<true> : k_kv<false>;
         kkv<<<2 * HK, 128, 0, st_>>>(kcv, vcv, V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK, dk, dv,
@@ -2475,7 +2615,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
             vs.kv_rows, tbl_.as<float>(), ext, sink_.as<float>(), sc, gate_.as<float>(), att_.as<float>(), nullptr, nullptr, att_smin_,
             apart_.as<float>(), (unsigned *) acnt_.p, bs, kvs, dlo, slo);
     } else {
-    auto * katt = nsp > 1 ? attn_kernel<true>(kvq_, true) : attn_kernel<false>(kvq_, T == 1);
+    auto * katt = nsp > 1 ? attn_kernel<true>(kvq_, true, one()) : attn_kernel<false>(kvq_, T == 1, one());
     katt<<<dim3(H, T, nsp), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring, vs.kv_rows,
                                         tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), gate_.as<float>(), att_.as<float>(), dpos_,
                                         aq ? (Q8B *) q8_.p : nullptr, att_smin_, apart_.as<float>(), (unsigned *) acnt_.p, nullptr, 0, 0, 0);
@@ -2490,7 +2630,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
     // MoE
     std::vector<const float *> st = blocks; st.push_back(rk);
     float * mi = xm_.as<float>();
-    attn_res(st, V(p + "ffn_res_query.weight"), 1, mi);
+    attn_res(st, V(p + "ffn_res_query.weight"), 1, mi, msgs && one() ? ahead({{V(p + "loop_ffn_ctrl_down.weight"), cdown}}) : Ahead{});
     if (msgs) {
         const std::string pre = p + "loop_ffn_ctrl_";
         const float * xs[1] = {mi}, * ms[1] = {msgs[3]};
@@ -2500,7 +2640,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
     }
     float * xf = inp_.as<float>();
     const float * mis[1] = {mi}, * fw[1] = {V(p + "ffn_norm.weight")};
-    rms_q8(1, mis, fw, xf, q8n_.p);
+    rms_q8(1, mis, fw, xf, q8n_.p, one() ? ahead({{V(p + "ffn_gate_inp.weight"), (size_t) c.n_expert * E * 4}}) : Ahead{});
     moe(b, xf, q8n_.p, mov);
     float * out = pool_new();
     conv(mov, V(p + "ffn_post_conv.weight"), sf, E, nullptr, 1, out, rk);
@@ -2564,6 +2704,11 @@ const float * Inkling::forward_rows(const int * toks, const float * const * rows
     return logit_.as<float>();
 }
 
+void Inkling::embed_step(int t, float * out) {
+    if (emb_host_) k_embed_bf16<<<1, 256, 0, st_>>>(emb_host_, step_.tok(t), out, c_.n_embd);
+    else k_embed_q8<<<1, 256, 0, st_>>>((const uint8_t *) emb_dev_.p, (int64_t) ggml_row_size(emb_->type, emb_->ne[0]), step_.tok(t), out, c_.n_embd);
+}
+
 void Inkling::launch_decode() {
     const InklingConfig & c = c_;
     static const bool da = !getenv("G9_INK_DA") || atoi(getenv("G9_INK_DA")) != 0;
@@ -2572,8 +2717,7 @@ void Inkling::launch_decode() {
     dsl_ = da && kvq_ == 0 && c.head_dim == 128 && n_past_ + 1 > damin;
     const int gi = dsl_ ? 2 : asplit_ ? 1 : 0;
     auto step = [&] {   // the whole step: embed step_'s token, the layers, the argmax into step_ (next token, position)
-        k_embed_q8<<<1, 256, 0, st_>>>((const uint8_t *) emb_dev_.p, (int64_t) ggml_row_size(emb_->type, emb_->ne[0]),
-                                       step_.tok(), stg_.as<float>(), c.n_embd);
+        embed_step(0, stg_.as<float>());
         run(stg_.as<float>(), 1, false);
     };
     dpos_ = step_.pos();   // the position from the step struct
@@ -2609,8 +2753,7 @@ const float * Inkling::decode_batch(const int * slots, const int * toks, int B) 
         if (chain_) {   // the rows embedded on the device from the step struct: one graph a B
             auto step = [&] {
                 for (int b = 0; b < B; ++b)
-                    k_embed_q8<<<1, 256, 0, st_>>>((const uint8_t *) emb_dev_.p, (int64_t) ggml_row_size(emb_->type, emb_->ne[0]), step_.tok(b),
-                                                   stg_.as<float>() + (size_t) b * E, E);
+                    embed_step(b, stg_.as<float>() + (size_t) b * E);
                 run(stg_.as<float>(), B, false);
             };
             if (ink_graphs()) dg_.launch(DGraphs::key(B, 0), st_, step);
@@ -2649,8 +2792,7 @@ const float * Inkling::verify_seq(const int * toks, int T) {
     bat_ = true; seq_ = true; asplit_ = false; dsl_ = false;
     try {
         for (int t = 0; t < T; ++t)
-            k_embed_q8<<<1, 256, 0, st_>>>((const uint8_t *) emb_dev_.p, (int64_t) ggml_row_size(emb_->type, emb_->ne[0]), step_.tok(t),
-                                           stg_.as<float>() + (size_t) t * E, E);
+            embed_step(t, stg_.as<float>() + (size_t) t * E);
         run(stg_.as<float>(), T, false);
     } catch (...) { bat_ = false; seq_ = false; throw; }
     bat_ = false; seq_ = false;
@@ -2775,6 +2917,7 @@ void Inkling::run(const float * in, int nt, bool all) {
     const InklingConfig & c = c_;
     const int E = c.n_embd;
     nt_ = nt; all_ = all;
+    if (gemm_ && nt > 1 && !bat_) gemm_->begin();
     pool_n_ = 0;
     float * h0 = pool_new();
     k_rms<<<nt, 256, 0, st_>>>(in, V("token_embd_norm.weight"), h0, E, c.eps);
@@ -2796,18 +2939,21 @@ void Inkling::run(const float * in, int nt, bool all) {
         const float * pre_h = curp_;   // pool rows are written once a chunk: pointers, no copies
         const std::vector<const float *> pre_blocks = blocks;
         std::vector<const float *> bank; const float * last = nullptr;
+        bool many = false;
         for (int pass = 0; pass < c.loop_count; ++pass) {
             if (pass > 0) {
                 bank.assign(blocks.begin() + pre_blocks.size() + 1, blocks.end());
                 last = curp_;
                 curp_ = pre_h;
                 blocks = pre_blocks;
+                std::vector<const float *> st = bank; st.push_back(last);
+                many = pass_messages(st, msg_.as<float>());
             }
             for (int b = c.loop_start; b < c.loop_end; ++b) {
                 if (pass == 0) { visit(vi++, nullptr); continue; }
                 std::vector<const float *> st = bank; st.push_back(last);
-                float * m = msg_.as<float>();   // 4 messages: q, k, v, ffn
-                attn_res(st, V("blk." + std::to_string(b) + ".loop_msg_query.weight"), 4, m);
+                float * m = msg_.as<float>() + (many ? (b - c.loop_start) * 4 * TE : 0);   // 4 messages: q, k, v, ffn
+                if (!many) attn_res(st, V("blk." + std::to_string(b) + ".loop_msg_query.weight"), 4, m);
                 const float * msgs[4] = {m, m + TE, m + 2 * TE, m + 3 * TE};
                 visit(vi++, msgs);
             }
