@@ -2,6 +2,15 @@
 
 ## 2.2.7
 
+### Security
+
+Update if other people or programs can reach your server.
+
+- **Fixed:** a very long run of one letter in a request could crash the server on Muse Glimmer and Inkling. Reported by randomdreft.
+- **Fixed:** a small picture file with huge sides could take up gigabytes of RAM. The size is now checked before a picture is opened: at most 16,384 pixels a side and 100 million in all, and 400 million for all pictures of one request (`G9_IMAGE_TOTAL_MP`). Reported by randomdreft.
+- **Fixed:** `/v1/messages`, Gemini and Ollama ignored `X-Ruby-Session`, so the count of reused tokens could show that another session had sent the same text. They now keep sessions apart, as the OpenAI routes do, and like those refuse the header on a server without an API key. Reported by randomdreft.
+- **Fixed in 2.2.6:** `ruby serve` read the body of a GET or HEAD request as a second request. Behind a proxy that shares connections between clients, answers could reach the wrong client. Reported by MivraDev.
+
 ### A new model: Nemotron-Labs-Dory2.0-4B
 
 - **[Nemotron-Labs-Dory2.0-4B](models/dory2/README.md)**, NVIDIA's 4B looped hybrid, runs on an engine of its own that starts by itself: up to 8 chats on one card, tool calls, 262,144 tokens of context and, with the Omni files, pictures. On one MI50 at 150 W it writes 182 tok/s over six tasks with NVIDIA's DFlash2 drafter and 122 without, with the same replies, and reads 8,464 tokens at 1,447 (Q4_K_M).
