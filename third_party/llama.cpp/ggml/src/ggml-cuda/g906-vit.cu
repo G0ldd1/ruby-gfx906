@@ -10,6 +10,7 @@ int64_t ggml_cuda_g906_vit_launches(const int kind) {
 
 #if defined(GGML_USE_HIP)
 #include "g906-vit-attn.cuh"
+#include "g906-vit-mm.cuh"
 
 #include <cstdlib>
 #include <cstring>
@@ -61,6 +62,43 @@ bool ggml_cuda_g906_vit_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     return true;
 #else
     GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
+    return false;
+#endif // defined(GGML_USE_HIP)
+}
+
+bool ggml_cuda_g906_vit_mm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+#if defined(GGML_USE_HIP)
+    const int64_t K = src0->ne[0], M = src0->ne[1], N = src1->ne[1];
+
+    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_VEGA20) {
+        return false;
+    }
+    const int  mode = g906_vit_env("G9_VISION_MM", 1);
+    const ggml_prec prec = ggml_prec_get_acc(dst);
+    const bool bf16 = src0->type == GGML_TYPE_BF16;
+    if (mode == 0 || (src0->type != GGML_TYPE_F16 && !(bf16 && mode == 2)) ||
+            src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || (prec != GGML_PREC_UNDEFINED && prec != GGML_PREC_F16)) {
+        return false;
+    }
+    if (K < 64 || K % 8 != 0 || M < 64 || N < 64 || K > INT_MAX/2 || M > INT_MAX/2 || N > INT_MAX/2 ||
+            ggml_nrows(src0) != M || ggml_nrows(src1) != N ||
+            src0->nb[0] != sizeof(uint16_t) || src0->nb[1] % 4 != 0 || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    const dim3 grid((M + 63)/64, (N + 63)/64);
+    const auto launch = bf16 ? k_g906_vit_mm<true> : k_g906_vit_mm<false>;
+    launch<<<grid, 256, 0, ctx.stream()>>>(
+        (const uint16_t *) src0->data, (const float *) src1->data, (float *) dst->data,
+        src0->nb[1]/sizeof(uint16_t), src1->nb[1]/sizeof(float), dst->nb[1]/sizeof(float), (int) K, (int) M, (int) N);
+    CUDA_CHECK(cudaGetLastError());
+    g906_vit_count[1]++;
+    return true;
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(src0);
+    GGML_UNUSED(src1);
     GGML_UNUSED(dst);
     return false;
 #endif // defined(GGML_USE_HIP)

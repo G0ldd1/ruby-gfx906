@@ -1,4 +1,4 @@
-// The image encoder's gfx906 kernels (ggml-cuda/g906-vit-attn.cuh) run on the CPU: every thread of a block
+// The image encoder's gfx906 kernels (ggml-cuda/g906-vit-attn.cuh, -mm.cuh) run on the CPU: every thread of a block
 // is a fiber, a barrier waits for the whole block, a shuffle for its wave. Each result is compared with the same sums in
 // fp64. This checks indices, edges and ends of a matrix, and the size of the rounding; not speed, and not what the card's
 // own instructions do with fp16 subnormals (tools/g9-vision-ops does that on a card).
@@ -90,6 +90,7 @@ static void  __syncthreads() { sim::barrier(); }
 static float __shfl_xor(float v, int mask, int) { return sim::shuffle(v, mask); }
 
 #include "g906-vit-attn.cuh"
+#include "g906-vit-mm.cuh"
 
 static std::mt19937 rng(1);
 static std::vector<float> normals(size_t n, float sd) {
@@ -144,6 +145,40 @@ static void attention(int N, int H, float sharp) {
     report(name, std::sqrt(e / r), 2e-3, clean);   // the weights are rounded to fp16: 2^-12 each
 }
 
+template <bool BF16>
+static void product(int K, int M, int N) {
+    const int64_t wr = K + 8, xr = K + 3, dr = M + 5;
+    auto wf = normals(wr * M, 0.02f), x = normals(xr * N, 1);
+    std::vector<uint16_t> w(wf.size());
+    std::vector<double> wd(wf.size());
+    for (size_t i = 0; i < wf.size(); ++i) {
+        if (BF16) { uint32_t u; memcpy(&u, &wf[i], 4); w[i] = u >> 16; u &= 0xffff0000u; float f; memcpy(&f, &u, 4); wd[i] = f; }
+        else { const _Float16 h = (_Float16) wf[i]; memcpy(&w[i], &h, 2); wd[i] = h; }
+    }
+    // what lies between the rows must not be read into a sum
+    const uint16_t nan16 = BF16 ? 0x7fc0 : 0x7e00;
+    for (int m = 0; m < M; ++m) for (int k = K; k < wr; ++k) w[m * wr + k] = nan16;
+    for (int n = 0; n < N; ++n) for (int k = K; k < xr; ++k) x[n * xr + k] = std::numeric_limits<float>::quiet_NaN();
+    const float mark = 1234.5f;
+    std::vector<float> out(dr * N, mark);
+    sim::launch((M + 63) / 64, (N + 63) / 64, [&] { k_g906_vit_mm<BF16>(w.data(), x.data(), out.data(), wr, xr, dr, K, M, N); });
+    double e = 0, r = 0;
+    bool clean = true;
+    for (int n = 0; n < N; ++n) {
+        for (int m = 0; m < M; ++m) {
+            double s = 0;
+            for (int k = 0; k < K; ++k) s += wd[m * wr + k] * (double) (_Float16) x[n * xr + k];
+            const double d = out[n * dr + m] - s;
+            e += d * d;
+            r += s * s;
+        }
+        for (int m = M; m < dr; ++m) clean &= out[n * dr + m] == mark;
+    }
+    char name[96];
+    snprintf(name, sizeof(name), "product, %s, %d x %d x %d", BF16 ? "bf16" : "fp16", K, M, N);
+    report(name, std::sqrt(e / r), 2e-6, clean && !std::isnan(e));
+}
+
 int main() {
     for (float sharp : {0.1f, 1.0f, 12.0f}) {
         attention<72>(64, 2, sharp);
@@ -152,6 +187,11 @@ int main() {
     }
     attention<72>(321, 1, 1);
     attention<64>(256, 1, 1);
+    product<false>(1152, 130, 70);
+    product<false>(4304, 64, 65);
+    product<false>(4304, 129, 64);
+    product<false>(72, 256, 129);
+    product<true>(1096, 100, 64);
     printf("vit-kernels: %s\n", fails ? "FAILED" : "all passed");
     return fails != 0;
 }
