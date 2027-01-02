@@ -1,3 +1,4 @@
+// g9-video-test MODEL.gguf MMPROJ.gguf --images FILE...: the pictures of one request, read or refused, and the peak memory.
 // g9-video-test MODEL.gguf MMPROJ.gguf VIDEO [--encode] [--fps F] [--max N]: CPU, no GPU. Ruby's video path
 // (src/text/video.cpp) against llama.cpp mtmd's own video helper on the same file, in one user turn: the same text
 // tokens, the same frame pairs (grid, rows), and with --encode the same encoder rows (bitwise). With --fps / --max other
@@ -17,6 +18,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <sys/resource.h>
 
 using namespace g9;
 
@@ -59,7 +61,8 @@ int main(int argc, char ** argv) {
     if (argc < 4) { fprintf(stderr, "usage: g9-video-test MODEL.gguf MMPROJ.gguf VIDEO [--encode] [--fps F] [--max N]\n"); return 1; }
     bool encode = false;
     VideoOpts vo; vo.fps = 2.0f; vo.max_frames = 768;
-    for (int i = 4; i < argc; ++i) {
+    const bool images = argc > 4 && !strcmp(argv[3], "--images");
+    for (int i = 4; i < argc && !images; ++i) {
         if (!strcmp(argv[i], "--encode")) encode = true;
         else if (!strcmp(argv[i], "--fps")) vo.fps = (float) atof(argv[++i]);
         else if (!strcmp(argv[i], "--max")) vo.max_frames = atoi(argv[++i]);
@@ -67,7 +70,22 @@ int main(int argc, char ** argv) {
     }
     Text tx(argv[1]);
     Vision vis(argv[2], tx);
-    if (!vis.video()) { fprintf(stderr, "no video support (projector or ffmpeg)\n"); return 1; }
+    if (!images && !vis.video()) { fprintf(stderr, "no video support (projector or ffmpeg)\n"); return 1; }
+    if (images) {   // the pictures of one request: read, or refused with the reason; the peak memory either way
+        std::vector<std::string> im;
+        std::string q;
+        for (int i = 4; i < argc; ++i) {
+            std::ifstream f(argv[i], std::ios::binary);
+            std::stringstream b; b << f.rdbuf();
+            im.push_back(b.str()); q += vis.marker();
+        }
+        int code = 0;
+        try { mtmd_input_chunks_free(vis.chunks(tx.chat_params({{"user", q + "What is this?"}}, true, false), im)); printf("read %zu pictures", im.size()); }
+        catch (const std::exception & e) { printf("refused: %s", e.what()); code = 3; }
+        struct rusage ru; getrusage(RUSAGE_SELF, &ru);
+        printf(" (peak %ld MB)\n", ru.ru_maxrss / 1024);
+        return code;
+    }
     std::ifstream fi(argv[3], std::ios::binary);
     std::stringstream ss; ss << fi.rdbuf();
     const std::string bytes = ss.str();

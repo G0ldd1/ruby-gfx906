@@ -30,6 +30,12 @@ int main() {
         auto refused = [](int w, int h) { try { check_image_size(w, h); } catch (const std::invalid_argument &) { return true; } return false; };
         CHECK(!refused(16384, 14)); CHECK(!refused(10000, 10000)); CHECK(!refused(1, 1));
         CHECK(refused(16385, 14)); CHECK(refused(14, 57344)); CHECK(refused(10001, 10000)); CHECK(refused(0, 5));
+        // and of all pictures of a request together
+        ImageBudget b(250);
+        auto over = [&](int w, int h) { try { b.add(w, h); } catch (const std::invalid_argument &) { return true; } return false; };
+        CHECK(over(26000, 26000)); CHECK(!over(10000, 10000)); CHECK(!over(10000, 10000)); CHECK(!over(5000, 10000)); CHECK(over(1, 1));
+        ImageBudget many;
+        for (int i = 0; i < 190; ++i) many.add(1920, 1080);   // a long chat's screenshots pass
     }
     {   // a cached image comes back while another is being encoded, and an image asked for twice is encoded once
         ImageCache c(1 << 20);

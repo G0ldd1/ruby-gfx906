@@ -5292,6 +5292,7 @@ static int run(int argc, char ** argv) {
                                 ? body["model"].get<std::string>() : alias;
         Prep p;
         try {
+            const auto cache = cache_request(rq, body);
             if (gen) {
                 g9api::drop_nulls(body);
                 const bool has_img = body.is_object() && body.contains("images") && body["images"].is_array() && !body["images"].empty();
@@ -5312,6 +5313,7 @@ static int run(int argc, char ** argv) {
                     } else p = prepare(o);
                 }
             } else p = prepare(g9api::ollama_chat_to_oai(body));
+            cache_bind(cache, p);
         } catch (const std::exception & e) { ollama_err(res, 400, e.what()); return; }
         if (too_long(p)) { ollama_err(res, 400, too_long_msg(p)); return; }
         warn(res, p);
@@ -5452,9 +5454,11 @@ static int run(int argc, char ** argv) {
         Prep p;
         std::vector<std::string> user_stops;
         try {
+            const auto cache = cache_request(rq, body);
             const json o = g9api::anthropic_to_oai(body);
             if (o.contains("stop")) for (auto & s : o["stop"]) user_stops.push_back(s.get<std::string>());
             p = prepare(o);
+            cache_bind(cache, p);
         } catch (const std::exception & e) { anth_err(res, 400, e.what()); return; }
         if (too_long(p)) {
             too_long_msg(p);   // the log line

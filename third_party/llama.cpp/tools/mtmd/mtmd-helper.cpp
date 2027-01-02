@@ -926,6 +926,11 @@ static mtmd_bitmap * decode_still_image(const char * path, const unsigned char *
     if (placeholder) {
         return mtmd_bitmap_init(src.width, src.height, nullptr);
     }
+    // Ruby: the limits of src/text/image_size.h, before a frame of this size is asked for
+    if (src.width < 1 || src.height < 1 || src.width > 16384 || src.height > 16384 || (uint64_t) src.width * src.height > 100000000u) {
+        LOG_ERR("%s: image of %ux%u pixels: at most 16384 a side and 100 million in all\n", __func__, src.width, src.height);
+        return nullptr;
+    }
     // still image: the fps filter would output no frame, so disable it
     vctx->configure({MTMD_VIDEO_TEMPLATE_DEFAULT, 0.0f, 0, 0, 0}, src, 0.0f);
     if (!vctx->start(src, 0.0f)) {

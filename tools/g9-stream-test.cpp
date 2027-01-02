@@ -1,6 +1,7 @@
 // g9-stream-test: CPU only. Drives tools/g9-stream.h with scripted parses: steps that lose a tool call or text, parses
 // that throw, and the final-step fallback.
 #include "g9-stream.h"
+#include "g9-pretok-test.h"
 #include <cstdio>
 #include <stdexcept>
 
@@ -208,6 +209,7 @@ int main() {
         printf("%s %s\n", ok ? "PASS" : "FAIL", "no parser: the same content as the parser's");
         fails += !ok;
     }
+    fails += pretok::checks(2000, 227);   // the tokenizer's word splitters
     printf(fails ? "FAILED: %d\n" : "all passed\n", fails);
     return fails ? 1 : 0;
 }

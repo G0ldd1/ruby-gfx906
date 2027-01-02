@@ -744,6 +744,24 @@ def sessions__reuse_is_counted():
         assert r2["n_reused"] >= 300 and r1["slot"] == r2["slot"], (name, r2["n_reused"])
 
 
+@check(alone=True)
+def sessions__a_header_keeps_chats_apart():
+    """X-Ruby-Session on every API that writes a reply: the same chat is never reused across sessions, and is within one"""
+    gem = "/v1beta/models/ruby-testbed:generateContent"
+    routes = [(n, a.path, lambda k, a=a: dict(a.body([("user", k)]), stream=False)) for n, a in APIS.items()]
+    routes += [("gemini", gem, lambda k: {"contents": [{"role": "user", "parts": [{"text": k}]}]}),
+               ("ollama generate", "/api/generate", lambda k: {"model": "m", "prompt": k, "stream": False}),
+               ("completions", "/v1/completions", lambda k: {"model": "m", "prompt": k, "stream": False, "max_tokens": 20})]
+    for name, path, body in routes:
+        k = key("private " + "word " * 300)
+        E.say(k, "Yes.")
+        for h in ("a", "b", "b", None):
+            S.post(path, body(k), 200, {"X-Ruby-Session": h * 64} if h else None)
+        got = [r["n_reused"] for r in E.log(k)]
+        assert got[:2] == [0, 0] and got[2] >= 300 and got[3] == 0, f"{name}: tokens reused by session a, b, b again and none: {got}"
+        S.post(path, body(k), 400, {"X-Ruby-Session": "not-a-session"})
+
+
 # ======================================================================================= keep-alives and slow tokens
 @check
 def keepalive__while_reading():

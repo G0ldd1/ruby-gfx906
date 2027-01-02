@@ -24,7 +24,9 @@
         if (!parse_body(rq, body).empty()) { gemini_error(res, 400, "invalid JSON"); return; }
         Prep p;
         json chat;
+        g9cache::Request cache;
         try {
+            if (!count) cache = cache_request(rq, body);
             chat = g9gemini::request(std::move(body), alias, count, stream);
             g9api::ParallelCalls::order_results(chat);
         } catch (const json::exception &) {
@@ -57,6 +59,7 @@
             return;
         }
         if (too_long(p)) { gemini_error(res, 400, too_long_msg(p)); return; }
+        cache_bind(cache, p);
         warn(res, p);
         const std::string id = rand_id("gem_");
         p.g.gone = std::make_shared<std::atomic<bool>>(false);

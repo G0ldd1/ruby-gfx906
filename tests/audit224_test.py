@@ -5,6 +5,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -404,6 +405,28 @@ class Stops(unittest.TestCase):
             s = (ROOT / "tools" / f).read_text()
             self.assertNotRegex(s, r"for \(auto & \w+ : (j\.)?r\.stop\) *\{", f)
             self.assertIn("trim_new_stop(", s, f)
+
+
+class Untrusted(unittest.TestCase):
+    def test_the_splitters_know_the_vocabularies_patterns(self):
+        """a pattern of Ruby's models that no splitter takes goes to std::regex, which ends the process on a long run of one
+        character. The splitting itself is tested in g9-stream-test (tools/g9-pretok-test.h)"""
+        src = ROOT / "third_party/llama.cpp/src"
+        vocab, uni = (src / "llama-vocab.cpp").read_text(encoding="utf-8"), (src / "unicode.cpp").read_text(encoding="utf-8")
+        known = re.search(r"unicode_regex_split_custom\(const std::string & text, const std::string & regex_expr.*?\n}\n", uni, re.S)[0]
+        for pre in ("GPT4O", "TEKKEN", "TEKKEN_NUM3", "FLINT", "QWEN2", "QWEN35", "GEMMA4", "LLAMA3"):
+            part = re.search(r"case LLAMA_VOCAB_PRE_TYPE_%s:.*?regex_exprs = \{(.*?)\n\s*\};" % pre, vocab, re.S)[1]
+            rules = [x.strip().rstrip(",") for x in part.split("\n") if x.strip().startswith('"')]
+            self.assertTrue(rules, pre)
+            for r in rules:
+                if r != '"\\\\p{N}{1,3}"':   # Flint's first: three characters at most
+                    self.assertIn(r, known, pre)
+
+    def test_pictures_are_measured_before_they_are_decoded(self):
+        s = (ROOT / "src/text/vision.cpp").read_text()
+        s = s[s.index("mtmd_input_chunks * Vision::chunks(const common_chat_params & p, const std::vector<VisionMedia>"):]
+        self.assertLess(s.index("pixels.add("), s.index("mtmd_helper_bitmap_init_from_buf("))
+        self.assertLess(s.index("sound_file("), s.index("mtmd_helper_bitmap_init_from_buf("))
 
 
 if __name__ == "__main__":

@@ -10,12 +10,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-// before an image is decoded, from its header alone: at most 16,384 pixels a side and 100 million in all
-inline void check_image_size(int w, int h) {
-    if (w < 1 || h < 1 || w > 16384 || h > 16384 || (long long) w * h > 100000000ll)
-        throw std::invalid_argument("image of " + std::to_string(w) + "x" + std::to_string(h) + " pixels: at most 16384 a side and 100 million in all");
-}
+#include "../src/text/image_size.h"   // check_image_size
 
 class ImageCache {
 public:

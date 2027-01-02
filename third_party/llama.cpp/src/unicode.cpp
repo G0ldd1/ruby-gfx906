@@ -1216,6 +1216,161 @@ static std::vector<size_t> unicode_regex_split_custom_newlines(const std::string
     return bpe_offsets;
 }
 
+// Ruby: splitters without std::regex for the patterns of the GPT-4o, Tekken and Flint tokenizers. libstdc++'s std::regex calls
+// itself once a character, so a run of some 40,000 letters, dashes, spaces or newlines ended the process. They read the same
+// collapsed classes as unicode_regex_split() and give the same words (tools/g9-stream-test.cpp compares them).
+struct ruby_split_classes {
+    enum : uint8_t { NEWLINE = 1, SPACE = 2, NUMBER = 4, LOWER = 8, UPPER = 16, MARK = 32, SIGN = 64 };   // LOWER | UPPER: a letter without case here
+    std::vector<uint32_t> cpts;
+    std::vector<uint8_t>  cls;
+    explicit ruby_split_classes(const std::string & text) : cpts(unicode_cpts_from_utf8(text)), cls(cpts.size()) {
+        for (size_t i = 0; i < cpts.size(); ++i) {
+            const uint32_t c = cpts[i];
+            uint8_t k = 0;
+            if (c < 128) {
+                if (c == '\r' || c == '\n') k = NEWLINE | SPACE;
+                else if (c == ' ' || (c >= 9 && c <= 13)) k = SPACE;
+                else if (c >= '0' && c <= '9') k = NUMBER;
+                else if (c >= 'a' && c <= 'z') k = LOWER;
+                else if (c >= 'A' && c <= 'Z') k = UPPER;
+                else if (c > ' ' && c < 127) k = SIGN;
+            } else {
+                const auto f = unicode_cpt_flags_from_cpt(c);
+                if (f.is_whitespace) k = SPACE;
+                else switch (f.category_flag()) {
+                    case unicode_cpt_flags::NUMBER:      k = NUMBER; break;
+                    case unicode_cpt_flags::LETTER:      k = LOWER | UPPER; break;
+                    case unicode_cpt_flags::ACCENT_MARK: k = LOWER | UPPER | MARK; break;
+                    case unicode_cpt_flags::PUNCTUATION:
+                    case unicode_cpt_flags::SYMBOL:      k = SIGN; break;
+                    default: break;
+                }
+            }
+            cls[i] = k;
+        }
+    }
+    size_t run(size_t i, size_t end, uint8_t k) const { while (i < end && (cls[i] & k)) ++i; return i; }
+    // [^\r\n\p{L}\p{N}]: what may stand before a word
+    bool before_word(size_t i) const { return !(cls[i] & (NEWLINE | NUMBER)) && (!(cls[i] & (LOWER | UPPER)) || (cls[i] & MARK)); }
+    // (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?
+    size_t contraction(size_t i, size_t end) const {
+        if (i + 1 >= end || cpts[i] != '\'') return i;
+        auto low = [&](size_t j) -> uint32_t { return j < end && cpts[j] < 128 ? (cpts[j] | 32) : 0; };
+        const uint32_t a = low(i + 1), b = low(i + 2);
+        if (a == 's' || a == 't' || a == 'm' || a == 'd') return i + 2;
+        return (a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l') ? i + 3 : i;
+    }
+    // \s*[\r\n]+|\s+(?!\S)|\s+ : the end of the match at a whitespace character
+    size_t space(size_t i, size_t end) const {
+        const size_t e = run(i, end, SPACE);
+        for (size_t j = e; j > i; --j) if (cls[j - 1] & NEWLINE) return j;
+        return e == end || e == i + 1 ? e : e - 1;
+    }
+};
+
+enum ruby_split_kind { RUBY_SPLIT_GPT4O, RUBY_SPLIT_TEKKEN, RUBY_SPLIT_TEKKEN_NUM3 };
+
+static std::vector<size_t> unicode_regex_split_ruby_case(const std::string & text, const std::vector<size_t> & offsets, ruby_split_kind kind) {
+    using C = ruby_split_classes;
+    const C t(text);
+    std::vector<size_t> out;
+    out.reserve(offsets.size());
+    // U*W+ from i: U any letter or mark but a-z, W any but A-Z. Without a W after the capitals, the last of them that is one too. i: no match
+    auto upper_lower = [&](size_t i, size_t end) {
+        const size_t u = t.run(i, end, C::UPPER), w = t.run(u, end, C::LOWER);
+        if (w > u) return w;
+        for (size_t j = u; j > i; --j) if (t.cls[j - 1] & C::LOWER) return j;
+        return i;
+    };
+    size_t pos = 0;
+    for (const size_t offset : offsets) {
+        const size_t end = pos + offset;
+        while (pos < end) {
+            const size_t ini = pos;
+            const uint8_t k = t.cls[pos];
+            const bool pre = t.before_word(pos) && pos + 1 < end;
+            size_t e = ini;
+            if (pre && (e = upper_lower(ini + 1, end)) == ini + 1) e = ini;
+            if (e == ini) e = upper_lower(ini, end);
+            if (e == ini && pre && (e = t.run(ini + 1, end, C::UPPER)) == ini + 1) e = ini;   // capitals only
+            if (e == ini) e = t.run(ini, end, C::UPPER);
+            if (e > ini) {
+                if (kind == RUBY_SPLIT_GPT4O) e = t.contraction(e, end);
+            } else if (k & C::NUMBER) {
+                if (kind == RUBY_SPLIT_TEKKEN_NUM3) {   // groups of three from the right: the whole run at once
+                    const size_t last = t.run(ini, end, C::NUMBER);
+                    if (const size_t first = (last - ini) % 3) { out.push_back(first); pos += first; }
+                    for (; pos < last; pos += 3) out.push_back(3);
+                    continue;
+                }
+                const size_t most = kind == RUBY_SPLIT_TEKKEN ? 1 : 3;
+                e = t.run(ini, std::min(end, ini + most), C::NUMBER);
+            } else {   //  ?[^\s\p{L}\p{N}]+[\r\n/]*
+                auto other = [&](size_t i) { return i < end && (!(t.cls[i] & (C::SPACE | C::NUMBER | C::LOWER | C::UPPER)) || (t.cls[i] & C::MARK)); };
+                e = ini + (t.cpts[ini] == ' ');
+                if (other(e)) {
+                    while (other(e)) ++e;
+                    while (e < end && ((t.cls[e] & C::NEWLINE) || t.cpts[e] == '/')) ++e;
+                } else e = t.space(ini, end);
+            }
+            out.push_back(e - ini);
+            pos = e;
+        }
+    }
+    return out;
+}
+
+// Flint's second pattern: runs of [一-龥぀-ゟ゠-ヿ]
+static std::vector<size_t> unicode_regex_split_ruby_flint_cjk(const std::string & text, const std::vector<size_t> & offsets) {
+    const auto cpts = unicode_cpts_from_utf8(text);
+    auto cjk = [&](size_t i) { const uint32_t c = cpts[i]; return (c >= 0x4E00 && c <= 0x9FA5) || (c >= 0x3040 && c <= 0x30FF); };
+    std::vector<size_t> out;
+    out.reserve(offsets.size());
+    size_t pos = 0;
+    for (const size_t offset : offsets) {
+        const size_t end = pos + offset;
+        while (pos < end) {
+            const size_t ini = pos;
+            const bool k = cjk(pos);
+            while (pos < end && cjk(pos) == k) ++pos;
+            out.push_back(pos - ini);
+        }
+    }
+    return out;
+}
+
+// Flint's last pattern. Upper and lower case are one class there, and what no branch takes stays one piece up to the next match
+static std::vector<size_t> unicode_regex_split_ruby_flint(const std::string & text, const std::vector<size_t> & offsets) {
+    using C = ruby_split_classes;
+    const C t(text);
+    const uint8_t word = C::LOWER | C::UPPER;
+    std::vector<size_t> out;
+    out.reserve(offsets.size());
+    size_t pos = 0;
+    for (const size_t offset : offsets) {
+        const size_t end = pos + offset;
+        size_t gap = pos;
+        while (pos < end) {
+            size_t e = pos;
+            if (t.before_word(pos) && pos + 1 < end && (t.cls[pos + 1] & word)) e = t.run(pos + 1, end, word);
+            else e = t.run(pos, end, word);
+            if (e > pos) e = t.contraction(e, end);
+            else {
+                const size_t s = pos + (t.cpts[pos] == ' ');
+                e = t.run(s, end, C::SIGN);
+                if (e > s) e = t.run(e, end, C::NEWLINE);
+                else e = t.cls[pos] & C::SPACE ? t.space(pos, end) : pos;
+            }
+            if (e == pos) { ++pos; continue; }
+            if (pos > gap) out.push_back(pos - gap);
+            out.push_back(e - pos);
+            gap = pos = e;
+        }
+        if (end > gap) out.push_back(end - gap);
+    }
+    return out;
+}
+
 static std::vector<size_t> unicode_regex_split_custom(const std::string & text, const std::string & regex_expr, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
 
@@ -1242,6 +1397,16 @@ static std::vector<size_t> unicode_regex_split_custom(const std::string & text, 
     } else if (regex_expr == "\\p{AFMoE_digits}") {
         // AFMOE digit pattern - use custom implementation for proper splitting
         bpe_offsets = unicode_regex_split_custom_afmoe(text, offsets);
+    } else if (regex_expr == "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        bpe_offsets = unicode_regex_split_ruby_case(text, offsets, RUBY_SPLIT_GPT4O);
+    } else if (regex_expr == "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        bpe_offsets = unicode_regex_split_ruby_case(text, offsets, RUBY_SPLIT_TEKKEN);
+    } else if (regex_expr == "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        bpe_offsets = unicode_regex_split_ruby_case(text, offsets, RUBY_SPLIT_TEKKEN_NUM3);
+    } else if (regex_expr == "[一-龥぀-ゟ゠-ヿ]+") {
+        bpe_offsets = unicode_regex_split_ruby_flint_cjk(text, offsets);
+    } else if (regex_expr == "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        bpe_offsets = unicode_regex_split_ruby_flint(text, offsets);
     } else if (regex_expr == "[^\\n]+|[\\n]+") {
         bpe_offsets = unicode_regex_split_custom_newlines(text, offsets);
     } else if (regex_expr == "\\d{1,3}(?=(?:\\d{3})*\\b)") {

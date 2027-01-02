@@ -5,6 +5,8 @@
 #include "mtmd-helper.h"
 #include "hash/hash.h"
 #include "gguf.h"
+#include "image_size.h"
+#include "stb/stb_image.h"
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -62,6 +64,13 @@ mtmd_input_chunks * Vision::chunks(const common_chat_params & p, const std::vect
     return chunks(p, m);
 }
 
+// WAV, MP3 or FLAC by its first bytes, as mtmd-helper.cpp tells them
+static bool sound_file(const std::string & b) {
+    if (b.size() < 12) return false;
+    return (b.compare(0, 4, "RIFF") == 0 && b.compare(8, 4, "WAVE") == 0) || b.compare(0, 3, "ID3") == 0 || b.compare(0, 4, "fLaC") == 0 ||
+           ((unsigned char) b[0] == 0xFF && ((unsigned char) b[1] & 0xE0) == 0xE0);
+}
+
 mtmd_input_chunks * Vision::chunks(const common_chat_params & p, const std::vector<VisionMedia> & media) {
     // bitmaps, in order; each media's items: a bitmap index, or -1 and a text (a video's timestamps)
     struct BmFree { void operator()(mtmd_bitmap * b) const { mtmd_bitmap_free(b); } };
@@ -69,9 +78,21 @@ mtmd_input_chunks * Vision::chunks(const common_chat_params & p, const std::vect
     std::vector<std::vector<std::pair<int, std::string>>> items(media.size());
     videos.clear();
     int left = video_budget;
+    // every picture's size before the first one is decoded. stb does not read WebP and AVIF: those are counted once decoded
+    ImageBudget pixels;
+    std::vector<char> counted(media.size(), 0);
+    for (size_t i = 0; i < media.size(); ++i) {
+        const std::string & b = media[i].bytes;
+        int w = 0, h = 0, n = 0;
+        if (media[i].video || !stbi_info_from_memory((const unsigned char *) b.data(), (int) b.size(), &w, &h, &n)) continue;
+        pixels.add(w, h);
+        counted[i] = 1;
+    }
     for (size_t i = 0; i < media.size(); ++i) {
         const VisionMedia & md = media[i];
         if (!md.video) {
+            // sound would be decoded whole before it is refused
+            if (sound_file(md.bytes)) throw std::runtime_error("audio input is not supported");
             auto opt = mtmd_helper_init_opt_default();
             opt.allow_video = false;
             mtmd_helper_bitmap_wrapper w = mtmd_helper_bitmap_init_from_buf(ctx_,
@@ -80,6 +101,7 @@ mtmd_input_chunks * Vision::chunks(const common_chat_params & p, const std::vect
             if (mtmd_bitmap_is_audio(w.bitmap)) { mtmd_bitmap_free(w.bitmap); throw std::runtime_error("audio input is not supported"); }
             items[i].push_back({(int) bms.size(), std::string()});
             bms.emplace_back(w.bitmap);
+            if (!counted[i]) pixels.add((int) mtmd_bitmap_get_nx(w.bitmap), (int) mtmd_bitmap_get_ny(w.bitmap));
             continue;
         }
         if (!video_) throw std::runtime_error("video input is not available with this model's projector or without ffmpeg");
