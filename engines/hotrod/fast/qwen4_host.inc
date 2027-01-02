@@ -3554,10 +3554,13 @@ bool Qwen35::q4_moe(int il, int nt, bool w2_verify) {
         }
         static const bool pair_gu = q4_opt("G9_Q4_W2_PAIR");
         static const bool pair5 = q4_opt("G9_Q4_W2_Q5_GU");
-        const bool paired5 = pair5 && w2_verify && nt == 2 && il < c.n_layer && r25 && td == GGML_TYPE_Q6_K &&
+        // two rows outside the fast steps (a prompt piece of two tokens, as between two pictures): the pair kernels there
+        // step from one expert to the next by a fixed size, so with spread experts the general kernel below reads them
+        const bool fixed_ok = pair33 || live40 || !expert_slot(Wg.d);
+        const bool paired5 = fixed_ok && pair5 && w2_verify && nt == 2 && il < c.n_layer && r25 && td == GGML_TYPE_Q6_K &&
                              q5_w2_pair_layout(tight(Wg.L)) && q5_w2_pair_layout(tight(Wu.L)) &&
                              q4_w2_pair_layout(Sg.L, true) && q4_w2_pair_layout(Su.L, true);
-        const bool paired = paired5 || (pair_gu && w2_verify && il < c.n_layer &&
+        const bool paired = paired5 || (fixed_ok && pair_gu && w2_verify && il < c.n_layer &&
                             q4_w2_pair_layout(tight(Wg.L), false) && q4_w2_pair_layout(tight(Wu.L), false) &&
                             q4_w2_pair_layout(Sg.L, true) && q4_w2_pair_layout(Su.L, true));
 
