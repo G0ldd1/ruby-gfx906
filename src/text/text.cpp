@@ -76,7 +76,7 @@ Text::Text(const std::string & path, const std::string & chat_template_override)
             const std::string arch = k < 0 ? "" : gguf_get_val_str(g, k);
             const char * vocab_arch = arch == "inkling2_loop" ? "inkling2" :
                                       arch == "clef2" ? "qwen35" :
-                                      arch == "nemochonk" ? "nemotron_h_moe" : nullptr;
+                                      arch == "nemochonk" || arch == "dory2" ? "nemotron_h_moe" : nullptr;
             if (vocab_arch) {
                 llama_model_kv_override o{};
                 o.tag = LLAMA_KV_OVERRIDE_TYPE_STR;

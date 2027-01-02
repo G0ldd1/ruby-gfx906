@@ -1,0 +1,861 @@
+#include "dory2.h"
+#include "device.h"
+#include "dgraph.h"
+#include "gemm.h"
+#include "model.h"
+#include "mv.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <stdexcept>
+#include <vector>
+#include <hip/hip_fp16.h>
+
+namespace g9 {
+namespace {
+
+constexpr int D = Dory2::width, FF = 4 * D, V = Dory2::vocab;
+constexpr int HV = 96, DV = 32, HK = 8, DK = 64, STEPS = 3;          // GDP: value heads x width, key heads x width, writes a token
+constexpr int N_V = STEPS * D, N_K = STEPS * HK * DK, N_Q = HK * DK;
+constexpr int O_K = N_V, O_Q = O_K + N_K, CONV = O_Q + N_Q;          // v, k, q go through the convolution
+constexpr int O_Z = CONV, O_B = O_Z + D, O_A = O_B + STEPS * HV, IN = O_A + HV;
+// The six input matrices of a GDP layer leave their outputs one after another, each packed: part at O with N numbers a row is at
+// n O + t N for row t of n.
+constexpr int STATE = HV * DV * DK, CELL = STATE + 3 * CONV;         // floats of one GDP visit
+constexpr int QH = 24, KH = 8, HD = 128, KV = KH * HD;               // attention
+constexpr int RANK = 256;
+constexpr int MV_ROWS = Dory2::max_rows;
+constexpr int QB = 36;                                               // bytes of 32 packed activations
+
+constexpr char PATTERN[] = "M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M-M*-M-M-M-M-";
+constexpr int N_IN = 14, N_LOOP = 24, N_OUT = 14, N_LAYER = 52;
+static_assert(sizeof(PATTERN) == N_LAYER + 1);
+
+// One row of a pass. first: the row its run begins at. src: the state the run starts from; dst: where the state after this row goes, or -1.
+struct Row { int tok, slot, pos, first, n, src, dst, pad; };
+struct Rows { Row r[MV_ROWS]; };
+
+struct Q8 { __half2 ds; int8_t q[32]; };
+static_assert(sizeof(Q8) == QB);
+
+#define UNIFORM __attribute__((address_space(4)))   // constant memory: uniform reads become scalar loads
+
+template <int C> __device__ __forceinline__ float dpp(float v) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), C, 0xF, 0xF, false));
+#else
+    return v;
+#endif
+}
+template <int C> __device__ __forceinline__ int dpp(int v) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __builtin_amdgcn_mov_dpp(v, C, 0xF, 0xF, false);
+#else
+    return v;
+#endif
+}
+__device__ __forceinline__ float lane_at(float v, int lane) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), lane));
+#else
+    return v;
+#endif
+}
+struct Add { __device__ __forceinline__ float operator()(float a, float b) const { return a + b; } };
+struct Max { __device__ __forceinline__ float operator()(float a, float b) const { return fmaxf(a, b); } };
+// over a row of 16 lanes, and over the wave
+template <class T, class F> __device__ __forceinline__ T fold16(T a, F f) {
+    a = f(a, dpp<0xB1>(a));
+    a = f(a, dpp<0x4E>(a));
+    a = f(a, dpp<0x141>(a));
+    return f(a, dpp<0x128>(a));
+}
+template <class F> __device__ __forceinline__ float fold64(float a, F f) {
+    a = fold16(a, f);
+    return f(f(lane_at(a, 0), lane_at(a, 16)), f(lane_at(a, 32), lane_at(a, 48)));
+}
+__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float silu(float x) { return x * sigmoid(x); }
+
+// v of 32 neighbouring lanes, as quantize_q8_1 packs it: i is the value's place in the row
+__device__ __forceinline__ void pack32(Q8 * out, int i, float v) {
+    float m = fold16(fabsf(v), Max());
+    m = fmaxf(m, __shfl_xor(m, 16, 32));
+    const float d = m / 127.f;
+    const int q = m ? (int) roundf(v / d) : 0;
+    int n = q;
+    n += dpp<0xB1>(n);
+    n += dpp<0x4E>(n);
+    n += dpp<0x141>(n);
+    n += dpp<0x128>(n);
+    n += __shfl_xor(n, 16, 32);
+    out[i / 32].q[i % 32] = q;
+    if (!(i % 32)) out[i / 32].ds = make_half2(d, d * n);
+}
+
+__global__ void set_rows(Row * dst, Rows v, int n) {
+    if ((int) threadIdx.x < n) dst[threadIdx.x] = v.r[threadIdx.x];
+}
+// the rows of a prompt pass: one run
+__global__ void prompt_rows(Row * dst, const int * tok, int slot, int pos, int n, int src, int out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = {tok[i], slot, pos + i, 0, n, src, i == n - 1 ? out : -1, 0};
+}
+
+__device__ float half_at(const uint8_t * p) { return __half2float(*(const __half *) p); }
+// weight i of a row in the file's own layout
+__device__ float weight(const uint8_t * w, int type, int i) {
+    if (type == GGML_TYPE_F16) return __half2float(((const __half *) w)[i]);
+    if (type == GGML_TYPE_BF16) return __uint_as_float((uint32_t) ((const uint16_t *) w)[i] << 16);
+    if (type == GGML_TYPE_Q8_0) {
+        const uint8_t * b = w + i / 32 * 34;
+        return half_at(b) * (int8_t) b[2 + i % 32];
+    }
+    const int j = i % 256, k = i % 32;
+    if (type == GGML_TYPE_Q6_K) {
+        const uint8_t * b = w + i / 256 * 210;
+        const int lo = b[j / 128 * 64 + j % 64] >> (4 * (j / 64 % 2)) & 15, hi = b[128 + j / 128 * 32 + k] >> (2 * (j / 32 % 4)) & 3;
+        return half_at(b + 208) * (int8_t) b[192 + j / 16] * (lo + 16 * hi - 32);
+    }
+    const bool five = type == GGML_TYPE_Q5_K;   // else Q4_K
+    const uint8_t * b = w + i / 256 * (five ? 176 : 144), * s = b + 4;
+    const int g = j / 32;
+    const int scale = g < 4 ? s[g] & 63 : (s[g + 4] & 15) | (s[g - 4] >> 6) << 4;
+    const int low = g < 4 ? s[g + 4] & 63 : (s[g + 4] >> 4) | (s[g] >> 6) << 4;
+    int q = b[(five ? 48 : 16) + j / 64 * 32 + k] >> (4 * (g % 2)) & 15;
+    if (five) q += (b[16 + k] >> g & 1) * 16;
+    return half_at(b) * scale * q - half_at(b + 2) * low;
+}
+bool embed_type(ggml_type t) {
+    return t == GGML_TYPE_F16 || t == GGML_TYPE_BF16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q4_K;
+}
+__global__ void embed(float * x, const uint8_t * w, int type, size_t row_bytes, const Row * rows) {
+    const int i = blockIdx.x * 64 + threadIdx.x;
+    x[(size_t) blockIdx.y * D + i] = weight(w + rows[blockIdx.y].tok * row_bytes, type, i);
+}
+
+// What lies between two matrices that change layers, a block a row: the last mixer's output z joins the residual x (x += gate z; z
+// null: nothing to add), then y = norm(x) w + b, packed as well when q is given.
+constexpr int BT = 1024, BM = D / BT;
+__global__ void __launch_bounds__(BT) between(float * __restrict__ x, const float * __restrict__ z, const float * __restrict__ gate, const float * __restrict__ w,
+                                              const float * __restrict__ b, float * __restrict__ y, Q8 * __restrict__ q) {
+    __shared__ float part[BT / 64];
+    const int t = threadIdx.x;
+    const size_t row = blockIdx.x;
+    x += row * D; y += row * D;
+    float v[BM], a = 0;
+#pragma unroll
+    for (int k = 0; k < BM; ++k) v[k] = x[t + k * BT];
+    if (z) {
+        z += row * D;
+#pragma unroll
+        for (int k = 0; k < BM; ++k) {
+            v[k] = fmaf(z[t + k * BT], gate[t + k * BT], v[k]);
+            x[t + k * BT] = v[k];
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < BM; ++k) a = fmaf(v[k], v[k], a);
+    a = fold64(a, Add());
+    if (!(t % 64)) part[t / 64] = a;
+    __syncthreads();
+    a = 0;
+#pragma unroll
+    for (int k = 0; k < BT / 64; ++k) a += part[k];
+    const float s = rsqrtf(a / D + 1e-5f);
+#pragma unroll
+    for (int k = 0; k < BM; ++k) {
+        const int i = t + k * BT;
+        const float u = fmaf(v[k] * s, w[i], b[i]);
+        y[i] = u;
+        if (q) pack32(q + row * (D / 32), i, u);
+    }
+}
+// the input layers' end: x + gate z, twice
+__global__ void add_two(const float * __restrict__ x, const float * __restrict__ z, const float * __restrict__ gate, float * __restrict__ h, float * __restrict__ state) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const size_t at = (size_t) blockIdx.y * D + i;
+    h[at] = state[at] = fmaf(z[at], gate[i], x[at]);
+}
+// the adapter: t = r (down y), then y += up t
+__global__ void scale(float * t, const float * r, Q8 * q) {
+    const int i = threadIdx.x;
+    const size_t row = blockIdx.x;
+    const float v = t[row * RANK + i] * r[i];
+    t[row * RANK + i] = v;
+    if (q) pack32(q + row * (RANK / 32), i, v);
+}
+__global__ void plus(float * y, const float * u, Q8 * q) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const size_t row = blockIdx.y;
+    const float v = y[row * D + i] + u[row * D + i];
+    y[row * D + i] = v;
+    if (q) pack32(q + row * (D / 32), i, v);
+}
+__global__ void square(float * x, Q8 * q) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const size_t row = blockIdx.y;
+    float v = fmaxf(x[row * FF + i], 0.f);
+    v *= v;
+    x[row * FF + i] = v;
+    if (q) pack32(q + row * (FF / 32), i, v);
+}
+
+// The start of a loop. e = state + h; x = e in the first loop, else norm(e) w + b + mix h. e is packed for the update gate.
+__global__ void __launch_bounds__(BT) enter(const float * __restrict__ state, const float * __restrict__ h, const float * __restrict__ w, const float * __restrict__ b,
+                                            const float * __restrict__ mix, float * __restrict__ e, Q8 * __restrict__ q, float * __restrict__ x) {
+    __shared__ float part[BT / 64];
+    const int t = threadIdx.x;
+    const size_t row = blockIdx.x;
+    state += row * D; h += row * D; e += row * D; x += row * D;
+    float v[BM], a = 0;
+#pragma unroll
+    for (int k = 0; k < BM; ++k) {
+        const int i = t + k * BT;
+        v[k] = state[i] + h[i];
+        e[i] = v[k];
+        if (q) pack32(q + row * (D / 32), i, v[k]);
+        a = fmaf(v[k], v[k], a);
+    }
+    if (!w) {
+#pragma unroll
+        for (int k = 0; k < BM; ++k) x[t + k * BT] = v[k];
+        return;
+    }
+    a = fold64(a, Add());
+    if (!(t % 64)) part[t / 64] = a;
+    __syncthreads();
+    a = 0;
+#pragma unroll
+    for (int k = 0; k < BT / 64; ++k) a += part[k];
+    const float s = rsqrtf(a / D + 1e-5f);
+#pragma unroll
+    for (int k = 0; k < BM; ++k) {
+        const int i = t + k * BT;
+        x[i] = fmaf(mix[i], h[i], fmaf(v[k] * s, w[i], b[i]));
+    }
+}
+// Its end: the last mixer joins x, and state += g sigmoid(u + bias) (x - state)
+__global__ void leave(float * __restrict__ state, const float * __restrict__ x, const float * __restrict__ z, const float * __restrict__ gate,
+                      const float * __restrict__ u, const float * __restrict__ bias, const float * __restrict__ g) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const size_t at = (size_t) blockIdx.y * D + i;
+    const float v = fmaf(z[at], gate[i], x[at]), s = state[at];
+    state[at] = fmaf(g[i] * sigmoid(u[at] + bias[i]), v - s, s);
+}
+
+// SiLU of a four-tap convolution over the v, k and q of a run, 64 channels a wave. A wave of k or q is one key: it leaves with length 1
+// (q also times 1 / sqrt(64)). state: a visit's cell of state 0; stride: floats from a state to the next.
+__global__ void __launch_bounds__(64) convolve(const float * __restrict__ in, float * __restrict__ out, float * state, size_t stride, const float * __restrict__ w,
+                                               const Row * rows, int n) {
+    const int c = blockIdx.x * 64 + threadIdx.x, t = blockIdx.y;
+    const Row r = rows[t];
+    const float * old = state + r.src * stride + STATE;
+    const int part = c < O_K ? 0 : c < O_Q ? O_K : O_Q, each = c < O_K ? N_V : c < O_Q ? N_K : N_Q;
+    in += (size_t) n * part + (c - part);
+    float v[4];   // v[3]: this row's
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int at = t - 3 + j;
+        v[j] = at >= r.first ? in[(size_t) at * each] : old[(3 + at - r.first) * CONV + c];
+    }
+    if (r.dst >= 0) {
+        float * to = state + r.dst * stride + STATE;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) to[j * CONV + c] = v[j + 1];
+    }
+    const float4 f = ((const float4 *) w)[c];
+    float a = silu(fmaf(v[3], f.w, fmaf(v[2], f.z, fmaf(v[1], f.y, v[0] * f.x))));
+    if (c >= O_K) {
+        const float s = rsqrtf(fold64(a * a, Add()) + 1e-6f);
+        a *= c >= O_Q ? s * 0.125f : s;
+    }
+    out[(size_t) t * CONV + c] = a;
+}
+
+// The GDP state of two value heads, which share a key head: a lane is a value column with its 64 numbers in registers, and the keys are
+// the same for all lanes. Rows of a run one after another; blocks of rows that do not begin a run have nothing to do.
+// A state is [48 pairs][64 key places][2 heads x 32 columns].
+__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(1, 2))) gdp(const float * __restrict__ in, const float * __restrict__ c, float * state, size_t stride,
+        const float * __restrict__ rate, const float * __restrict__ dt_bias, float * __restrict__ out, const Row * rows, int n) {
+    typedef const UNIFORM float * U;
+    const int pair = blockIdx.x, lane = threadIdx.x, t0 = blockIdx.y;
+    const Row r0 = rows[t0];
+    if (r0.first != t0) return;
+    const int head = pair * 2 + lane / 32, col = head * DV + lane % 32, kh = pair / 6;
+    float s[DK];
+    const float * from = state + r0.src * stride + pair * (DK * 64) + lane;
+#pragma unroll
+    for (int i = 0; i < DK; ++i) s[i] = from[i * 64];
+    const float ra = rate[head], bias = dt_bias[head];
+    for (int t = t0; t < t0 + r0.n; ++t) {
+        const float * v = c + (size_t) t * CONV, * b = in + (size_t) n * O_B + (size_t) t * STEPS * HV + head;
+        const U key = (U) (v + O_K + kh * DK), query = (U) (v + O_Q + kh * DK);
+        const float dt = in[(size_t) n * O_A + (size_t) t * HV + head] + bias;
+        const float decay = expf((fmaxf(dt, 0.0f) + log1pf(expf(-fabsf(dt)))) * ra);
+        float beta[STEPS], val[STEPS];
+#pragma unroll
+        for (int j = 0; j < STEPS; ++j) { beta[j] = sigmoid(b[j * HV]); val[j] = v[j * D + col]; }
+        // each pass applies the write before it and gathers the next dot product
+        float dot = 0;
+#pragma unroll
+        for (int i = 0; i < DK; ++i) { s[i] *= decay; dot = fmaf(s[i], key[i], dot); }
+#pragma unroll
+        for (int j = 0; j < STEPS; ++j) {
+            const float e = (val[j] - dot) * beta[j];
+            const U k = key + j * N_Q, next = j + 1 < STEPS ? k + N_Q : query;
+            dot = 0;
+#pragma unroll
+            for (int i = 0; i < DK; ++i) { s[i] = fmaf(k[i], e, s[i]); dot = fmaf(s[i], next[i], dot); }
+        }
+        out[(size_t) t * D + col] = dot * silu(in[(size_t) n * O_Z + (size_t) t * D + col]);
+        const int dst = rows[t].dst;
+        if (dst >= 0) {
+            float * to = state + dst * stride + pair * (DK * 64) + lane;
+#pragma unroll
+            for (int i = 0; i < DK; ++i) to[i * 64] = s[i];
+        }
+    }
+}
+// RMS norm over 8 groups of 384, a wave each, and the packed row
+__global__ void __launch_bounds__(64) group_norm(float * __restrict__ x, const float * __restrict__ w, Q8 * __restrict__ q) {
+    constexpr int G = D / HK, M = G / 64;
+    const int at = blockIdx.x * G + threadIdx.x;
+    const size_t row = blockIdx.y;
+    x += row * D;
+    float v[M], a = 0;
+#pragma unroll
+    for (int j = 0; j < M; ++j) v[j] = x[at + j * 64];
+#pragma unroll
+    for (int j = 0; j < M; ++j) a = fmaf(v[j], v[j], a);
+    const float s = rsqrtf(fold64(a, Add()) / G + 1e-5f);
+#pragma unroll
+    for (int j = 0; j < M; ++j) {
+        const float u = v[j] * s * w[at + j * 64];
+        x[at + j * 64] = u;
+        if (q) pack32(q + row * (D / 32), at + j * 64, u);
+    }
+}
+
+// kv: a visit's rows, [chat][keys, values][place][KV]
+__global__ void kv_save(__half * kv, const float * __restrict__ k, const float * __restrict__ v, const Row * rows, int n_ctx) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const size_t row = blockIdx.y;
+    const Row r = rows[row];
+    __half * to = kv + ((size_t) r.slot * 2 * n_ctx + r.pos) * KV + i;
+    to[0] = __float2half_rn(k[row * KV + i]);
+    to[(size_t) n_ctx * KV] = __float2half_rn(v[row * KV + i]);
+}
+// Attention without positions, in two launches as Cascade-3's: a wave takes one piece of a key head's rows for the three queries that
+// share them, 64 rows at a time, first a lane a key (the scores), then a lane two of the 128 values. The pieces are cut by the row's
+// position alone, so every pass adds the keys in the same order. part [row][piece][query]: 128 sums, the maximum, the weights' sum.
+constexpr int PIECES = 128, PART = HD + 2, GQ = QH / KH;
+__device__ __forceinline__ int piece_keys(int n) { return ((n + PIECES - 1) / PIECES + 63) / 64 * 64; }
+__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2))) attention_pieces(float * __restrict__ part, const float * __restrict__ q, const __half * __restrict__ kv,
+                                                                                               const Row * rows, int n_ctx) {
+    typedef const UNIFORM float * U;
+    __shared__ float weight[64][GQ];
+    const int kh = blockIdx.x, row = blockIdx.y, piece = blockIdx.z, lane = threadIdx.x;
+    const Row r = rows[row];
+    const int n = r.pos + 1, len = piece_keys(n), j0 = min(n, piece * len), j1 = min(n, j0 + len);
+    if (j0 >= j1) return;
+    const __half * keys = kv + (size_t) r.slot * 2 * n_ctx * KV + kh * HD, * vals = keys + (size_t) n_ctx * KV;
+    float * p = part + (((size_t) row * PIECES + piece) * QH + kh * GQ) * PART;
+    const U qs = (U) (q + ((size_t) row * QH + kh * GQ) * HD);
+    float a[GQ][2], m[GQ], d[GQ];
+#pragma unroll
+    for (int g = 0; g < GQ; ++g) { m[g] = -INFINITY; d[g] = a[g][0] = a[g][1] = 0; }
+    for (int t = j0; t < j1; t += 64) {
+        const int cnt = min(64, j1 - t);
+        const bool mine = lane < cnt;
+        const __half * k = keys + (size_t) (t + (mine ? lane : 0)) * KV;
+        float s[GQ];
+#pragma unroll
+        for (int g = 0; g < GQ; ++g) s[g] = 0;
+        for (int i = 0; i < HD; i += 32) {
+            uint4 b[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) b[c] = *(const uint4 *) (k + i + 8 * c);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const uint32_t h[4] = {b[c].x, b[c].y, b[c].z, b[c].w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 f = __half22float2(__builtin_bit_cast(__half2, h[j]));
+#pragma unroll
+                    for (int g = 0; g < GQ; ++g) s[g] = fmaf(f.y, qs[g * HD + i + 8 * c + 2 * j + 1], fmaf(f.x, qs[g * HD + i + 8 * c + 2 * j], s[g]));
+                }
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < GQ; ++g) {
+            const float sc = s[g] * 0.08838834765f;
+            const float mx = fmaxf(fold64(mine ? sc : -INFINITY, Max()), m[g]);
+            const float u = expf(m[g] - mx), e = mine ? expf(sc - mx) : 0.0f;
+            weight[lane][g] = e;
+            d[g] = d[g] * u + fold64(e, Add());
+            m[g] = mx;
+            a[g][0] *= u;
+            a[g][1] *= u;
+        }
+        __syncthreads();
+        for (int j = 0; j < 64; j += 4) {
+            if (j >= cnt) break;
+            uint32_t b[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) b[c] = ((const uint32_t *) (vals + (size_t) (t + min(j + c, cnt - 1)) * KV))[lane];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float2 f = __half22float2(__builtin_bit_cast(__half2, b[c]));
+#pragma unroll
+                for (int g = 0; g < GQ; ++g) {
+                    const float e = weight[j + c][g];   // 0 past the last key
+                    a[g][0] = fmaf(f.x, e, a[g][0]);
+                    a[g][1] = fmaf(f.y, e, a[g][1]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int g = 0; g < GQ; ++g) {
+        p[g * PART + 2 * lane] = a[g][0];
+        p[g * PART + 2 * lane + 1] = a[g][1];
+        if (lane < 2) p[g * PART + HD + lane] = lane ? d[g] : m[g];
+    }
+}
+__global__ void __launch_bounds__(64) attention_sum(float * __restrict__ out, Q8 * __restrict__ packed, const float * __restrict__ part, const Row * rows) {
+    const int head = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
+    const int n = rows[row].pos + 1, len = piece_keys(n), used = (n + len - 1) / len;
+    const float * p = part + ((size_t) row * PIECES * QH + head) * PART;
+    constexpr size_t step = (size_t) QH * PART;
+    float mx = -INFINITY;
+    for (int j = lane; j < used; j += 64) mx = fmaxf(mx, p[j * step + HD]);
+    mx = fold64(mx, Max());
+    float a[2] = {0, 0}, d = 0;
+    for (int j = 0; j < used; j += 4) {
+        float m[4], t[4], v[4][2];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float * o = p + min(j + c, used - 1) * step;
+            m[c] = o[HD]; t[c] = o[HD + 1]; v[c][0] = o[lane]; v[c][1] = o[64 + lane];
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if (j + c >= used) break;
+            const float u = expf(m[c] - mx);
+            d = fmaf(t[c], u, d);
+            a[0] = fmaf(v[c][0], u, a[0]);
+            a[1] = fmaf(v[c][1], u, a[1]);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const float u = a[k] / d;
+        out[((size_t) row * QH + head) * HD + 64 * k + lane] = u;
+        if (packed) pack32(packed + (size_t) row * (D / 32), head * HD + 64 * k + lane, u);
+    }
+}
+
+// ---- on the host: what the loop conditioning comes to
+
+std::vector<float> rows_of(const GGUFFile & f, const std::string & name) {
+    const TensorInfo & t = f.at(name);
+    std::vector<float> v(t.ne[0] * t.ne[1]);
+    for (int64_t i = 0; i < t.ne[1]; ++i) embed_row(f, t, i, v.data() + i * t.ne[0]);
+    return v;
+}
+// weight . x + bias + one
+std::vector<float> linear(const GGUFFile & f, const std::string & name, const std::vector<float> & x, float one = 0) {
+    const std::vector<float> w = rows_of(f, name + ".weight");
+    std::vector<float> y = rows_of(f, name + ".bias");
+    const size_t k = x.size();
+    if (w.size() != k * y.size()) throw std::runtime_error("dory2: shape of " + name);
+    for (size_t i = 0; i < y.size(); ++i) {
+        double s = 0;
+        for (size_t j = 0; j < k; ++j) s += (double) w[i * k + j] * x[j];
+        y[i] = (float) (s + y[i] + one);
+    }
+    return y;
+}
+// the vector every conditioning head reads, for loop t of K
+std::vector<float> condition(const GGUFFile & f, int t, int K) {
+    std::vector<float> x;
+    for (const float v : {(float) (t + 1) / K, (float) std::min(K, 4) / 4}) {
+        for (int part = 0; part < 2; ++part)
+            for (int i = 0; i < 128; ++i) {
+                const double a = 100.0 * v * exp(-log(100.0) * i / 128);
+                x.push_back((float) (part ? sin(a) : cos(a)));
+            }
+    }
+    std::vector<float> y = linear(f, "loop_cond_up", x);
+    for (float & v : y) v = v / (1 + expf(-v));
+    return linear(f, "loop_cond_down", y);
+}
+
+} // namespace
+
+struct Dory2::Impl {
+    struct Layer {
+        char kind = 0;
+        const DevMat * in[6] = {};   // GDP: v k q z b a; attention: q k v; feed-forward: up
+        const DevMat * out = nullptr, * down = nullptr, * up = nullptr;   // down, up: the adapter
+        const float * conv = nullptr, * rate = nullptr, * dt = nullptr, * gnorm = nullptr;
+    } L[N_LAYER];
+    // one run of a layer: its constants (card) and its place among the states or the attention rows
+    struct Visit { int layer; const float * w, * b, * gate, * r; int cell; };
+    struct Seam { const float * w, * b, * mix, * g; };
+    std::vector<Visit> visits;
+    std::vector<Seam> seams;
+    int loops, n_ctx, slots, n_gdp = 0, n_attn = 0;
+    size_t stride = 0;   // floats of one state
+    Weights W;
+    DevBuf embedding, consts, states, kv, work, rowbuf, tokbuf;
+    const float * out_norm, * su_bias;
+    const DevMat * head, * su;
+    ggml_type embed_t;
+    size_t embed_row_bytes;
+    hipStream_t s = nullptr;
+    std::unique_ptr<Gemm> gemm;
+    DGraphs graph;
+    int * tok_host = nullptr;
+    struct Chat { int len = 0, cur = 0, pending = 0; };   // cur: the state in use; pending: tokens of the last step not yet kept or dropped
+    std::vector<Chat> chats;
+    // work
+    float * x, * y, * z, * a, * c, * t, * h, * st, * e, * u, * ffn, * part, * logit;
+    Q8 * q, * qt, * qe, * qf;
+    float * zero, * ones;
+
+    static constexpr int RING = Dory2::run_rows + 1;
+    static size_t work_floats(float ** base, Impl * m) {
+        size_t n = 0;
+        auto take = [&](auto *& p, size_t floats) { if (base) p = (std::remove_reference_t<decltype(p)>) (*base + n); n += (floats + 63) / 64 * 64; };
+        constexpr size_t C = Dory2::chunk, R = MV_ROWS;
+        Impl & i = *m;
+        take(i.x, C * D); take(i.y, C * D); take(i.z, C * D); take(i.a, C * IN); take(i.c, C * CONV); take(i.t, C * RANK);
+        take(i.h, C * D); take(i.st, C * D); take(i.e, C * D); take(i.u, C * D); take(i.ffn, C * FF);
+        take(i.part, R * PIECES * QH * PART); take(i.logit, R * V);
+        take(i.q, R * D / 32 * 9); take(i.qt, R * RANK / 32 * 9); take(i.qe, R * D / 32 * 9); take(i.qf, R * FF / 32 * 9);
+        return n;
+    }
+
+    Impl(const GGUFFile & f, int K, int ctx, int n_slots) : loops(K), n_ctx(ctx), slots(n_slots), chats(n_slots) {
+        const TensorInfo & emb = f.at("token_embd.weight");
+        embed_t = emb.type;
+        embed_row_bytes = emb.row_bytes();
+        embedding.alloc(emb.nbytes);
+        upload(embedding.p, f.data(emb), emb.nbytes);
+        W.load(f, [](const TensorInfo & i) { return i.type != GGML_TYPE_F32; }, host_only);
+        head = &W.mat("output.weight");
+        out_norm = W.vec("output_norm.weight");
+        su = &W.mat("state_update.weight");
+        su_bias = W.vec("state_update.bias");
+        for (int i = 0; i < N_LAYER; ++i) {
+            Layer & l = L[i];
+            const std::string n = "blk." + std::to_string(i) + ".";
+            auto mat = [&](const char * s) { return &W.mat(n + s + ".weight"); };
+            l.kind = PATTERN[i];
+            if (l.kind == 'M') {
+                const char * in[] = {"attn_v", "attn_k", "attn_q", "attn_gate", "ssm_beta", "ssm_alpha"};
+                for (int j = 0; j < 6; ++j) l.in[j] = mat(in[j]);
+                l.out = mat("ssm_out");
+                l.conv = W.vec(n + "ssm_conv1d.weight");
+                l.rate = W.vec(n + "ssm_a");
+                l.dt = W.vec(n + "ssm_dt.bias");
+                l.gnorm = W.vec(n + "ssm_norm.weight");
+            } else if (l.kind == '*') {
+                const char * in[] = {"attn_q", "attn_k", "attn_v"};
+                for (int j = 0; j < 3; ++j) l.in[j] = mat(in[j]);
+                l.out = mat("attn_output");
+            } else {
+                l.in[0] = mat("ffn_up");
+                l.out = mat("ffn_down");
+            }
+            if (i >= N_IN) { l.down = mat("loop_adapter_down"); l.up = mat("loop_adapter_up"); }
+        }
+        constants(f);
+        stride = (size_t) n_gdp * CELL;
+        states.alloc(stride * 4 * RING * slots);
+        kv.alloc((size_t) n_attn * slots * 2 * n_ctx * KV * 2);
+        work.alloc(work_floats(nullptr, this) * 4);
+        float * base = work.as<float>();
+        work_floats(&base, this);
+        rowbuf.alloc(chunk * sizeof(Row));
+        tokbuf.alloc(chunk * 4);
+        G9_CK(hipHostMalloc((void **) &tok_host, chunk * 4, hipHostMallocDefault));
+        G9_CK(hipStreamCreateWithFlags(&s, hipStreamNonBlocking));
+        gemm = std::make_unique<Gemm>(s);
+        for (int i = 0; i < slots; ++i) reset(i);
+        G9_CK(hipStreamSynchronize(s));
+    }
+    ~Impl() {
+        if (s) (void) hipStreamSynchronize(s);
+        graph.invalidate();
+        gemm.reset();
+        if (s) (void) hipStreamDestroy(s);
+        if (tok_host) (void) hipHostFree(tok_host);
+    }
+    static bool host_only(const TensorInfo & t) {   // read at load only
+        if (t.name == "token_embd.weight" || t.name == "state_alpha.weight") return true;
+        return t.name.find("loop_") != std::string::npos && t.name.find("loop_adapter_up") == std::string::npos && t.name.find("loop_adapter_down") == std::string::npos;
+    }
+    static void upload(void * dst, const void * src, size_t n) { G9_CK(hipMemcpy(dst, src, n, hipMemcpyHostToDevice)); }
+
+    void constants(const GGUFFile & f) {
+        std::vector<float> all;
+        auto put = [&](const std::vector<float> & v) { const size_t at = all.size(); all.insert(all.end(), v.begin(), v.end()); all.resize((all.size() + 63) / 64 * 64); return at; };
+        const size_t at0 = put(std::vector<float>(D, 0.f)), at1 = put(std::vector<float>(D, 1.f));
+        struct V4 { int layer; size_t w, b, gate, r; int cell; };
+        struct S4 { size_t w, b, mix, g; };
+        std::vector<V4> vs;
+        std::vector<S4> ss;
+        auto norm = [&](int i) { return rows_of(f, "blk." + std::to_string(i) + ".attn_norm.weight"); };
+        auto visit = [&](int i, const std::vector<float> * cond) {
+            V4 v{i, 0, at0, at1, at0, PATTERN[i] == 'M' ? n_gdp++ : PATTERN[i] == '*' ? n_attn++ : -1};
+            std::vector<float> w = norm(i);
+            if (cond) {
+                const std::string n = "blk." + std::to_string(i) + ".loop_";
+                const std::vector<float> g = linear(f, n + "gamma", *cond, 1);
+                for (int j = 0; j < D; ++j) w[j] *= g[j];
+                v.b = put(linear(f, n + "beta", *cond));
+                v.gate = put(linear(f, n + "gate", *cond, 1));
+                v.r = put(linear(f, n + "adapter_gate", *cond));
+            }
+            v.w = put(w);
+            vs.push_back(v);
+        };
+        for (int i = 0; i < N_IN; ++i) visit(i, nullptr);
+        std::vector<float> alpha = rows_of(f, "state_alpha.weight"), cond;
+        for (float & v : alpha) v = log1pf(expf(-fabsf(v))) + std::max(v, 0.f);
+        for (int t = 0; t < loops; ++t) {
+            cond = condition(f, t, loops);
+            S4 se{at0, at0, at0, 0};
+            if (t) {
+                std::vector<float> w = rows_of(f, "loop_entry_norm.weight");
+                const std::vector<float> g = linear(f, "loop_entry_gamma", cond, 1);
+                for (int j = 0; j < D; ++j) w[j] *= g[j];
+                se.w = put(w);
+                se.b = put(linear(f, "loop_entry_beta", cond));
+                se.mix = put(linear(f, "loop_input_mix", cond));
+            }
+            std::vector<float> g = linear(f, "loop_exit_gate", cond, t ? 0.f : 1.f);
+            for (int j = 0; j < D; ++j) g[j] *= alpha[j];
+            se.g = put(g);
+            ss.push_back(se);
+            for (int i = 0; i < N_LOOP; ++i) visit(N_IN + i, &cond);
+        }
+        for (int i = 0; i < N_OUT; ++i) visit(N_IN + N_LOOP + i, &cond);
+        consts.alloc(all.size() * 4);
+        upload(consts.p, all.data(), all.size() * 4);
+        float * k = consts.as<float>();
+        zero = k + at0; ones = k + at1;
+        for (const V4 & v : vs) visits.push_back({v.layer, k + v.w, k + v.b, k + v.gate, k + v.r, v.cell});
+        for (size_t t = 0; t < ss.size(); ++t) seams.push_back({t ? k + ss[t].w : nullptr, k + ss[t].b, k + ss[t].mix, k + ss[t].g});
+    }
+
+    float * state(int slot, int i) const { return states.as<float>() + ((size_t) slot * RING + i) * stride; }
+    void reset(int slot) {
+        chats[slot].len = chats[slot].pending = 0;
+        G9_CK(hipMemsetAsync(state(slot, chats[slot].cur), 0, stride * 4, s));
+    }
+
+    // m x: rows of in (floats) or qin (packed) to out, ld floats apart
+    void mul(const DevMat & m, const float * in, const Q8 * qin, float * out, int ld, int n, bool wide) {
+        if (wide) gemm->run(m, in, m.L.K, out, ld, n);
+        else if (m.quant()) mv_q8(m, 0, qin, m.L.K / 32, out, ld, n, s);
+        else mv_f32(m, 0, in, m.L.K, out, ld, n, s);
+    }
+
+    // one pass over n rows. wide: a prompt's, through the matrix-times-matrix kernels (its rows are one run). pieces: of the longest row.
+    void pass(int n, bool wide, int pieces, int pos, int slot, int want) {
+        Row * rows = rowbuf.as<Row>();
+        const auto pk = [&](Q8 * p) { return wide ? nullptr : p; };
+        if (wide) gemm->begin();
+        embed<<<dim3(D / 64, n), 64, 0, s>>>(x, embedding.as<uint8_t>(), embed_t, embed_row_bytes, rows);
+        const float * gate = nullptr;   // of the mixer whose output waits in z
+        size_t vi = 0;
+        const auto layers = [&](int count) {
+            for (int j = 0; j < count; ++j, ++vi) {
+                const Visit & v = visits[vi];
+                const Layer & l = L[v.layer];
+                between<<<n, BT, 0, s>>>(x, gate ? z : nullptr, gate, v.w, v.b, y, pk(q));
+                if (l.down) {
+                    mul(*l.down, y, q, t, RANK, n, wide);
+                    scale<<<n, RANK, 0, s>>>(t, v.r, pk(qt));
+                    mul(*l.up, t, qt, u, D, n, wide);
+                    plus<<<dim3(D / 256, n), 256, 0, s>>>(y, u, pk(q));
+                }
+                if (l.kind == 'M') {
+                    static constexpr int at[] = {0, O_K, O_Q, O_Z, O_B, O_A};
+                    if (wide) {
+                        float * o[6];
+                        for (int i = 0; i < 6; ++i) o[i] = a + (size_t) n * at[i];
+                        gemm->run_multi(l.in, 4, y, D, o, n);
+                        gemm->run_multi(l.in + 4, 2, y, D, o + 4, n);
+                    } else
+                        for (int i = 0; i < 6; ++i) mul(*l.in[i], y, q, a + (size_t) n * at[i], (int) l.in[i]->L.N, n, false);
+                    float * cell = states.as<float>() + (size_t) v.cell * CELL;
+                    convolve<<<dim3(CONV / 64, n), 64, 0, s>>>(a, c, cell, stride, l.conv, rows, n);
+                    gdp<<<dim3(HV / 2, wide ? 1 : n), 64, 0, s>>>(a, c, cell, stride, l.rate, l.dt, y, rows, n);
+                    group_norm<<<dim3(HK, n), 64, 0, s>>>(y, l.gnorm, pk(q));
+                    mul(*l.out, y, q, z, D, n, wide);
+                } else if (l.kind == '*') {
+                    float * k = a + (size_t) n * D, * val = k + (size_t) n * KV;
+                    __half * rowsk = kv.as<__half>() + (size_t) v.cell * slots * 2 * n_ctx * KV;
+                    mul(*l.in[0], y, q, a, D, n, wide);
+                    mul(*l.in[1], y, q, k, KV, n, wide);
+                    mul(*l.in[2], y, q, val, KV, n, wide);
+                    kv_save<<<dim3(KV / 256, n), 256, 0, s>>>(rowsk, k, val, rows, n_ctx);
+                    if (wide) {
+                        const __half * kc = rowsk + (size_t) slot * 2 * n_ctx * KV;
+                        gemm->attn(a, kc, kc + (size_t) n_ctx * KV, nullptr, y, n, pos, QH, KH, HD, 0.08838834765f, 0);
+                    } else {
+                        attention_pieces<<<dim3(KH, n, pieces), 64, 0, s>>>(part, a, rowsk, rows, n_ctx);
+                        attention_sum<<<dim3(QH, n), 64, 0, s>>>(y, q, part, rows);
+                    }
+                    mul(*l.out, y, q, z, D, n, wide);
+                } else {
+                    mul(*l.in[0], y, q, ffn, FF, n, wide);
+                    square<<<dim3(FF / 256, n), 256, 0, s>>>(ffn, pk(qf));
+                    mul(*l.out, ffn, qf, z, D, n, wide);
+                }
+                gate = v.gate;
+            }
+        };
+        layers(N_IN);
+        add_two<<<dim3(D / 256, n), 256, 0, s>>>(x, z, gate, h, st);
+        for (const Seam & m : seams) {
+            enter<<<n, BT, 0, s>>>(st, h, m.w, m.b, m.mix, e, pk(qe), x);
+            gate = nullptr;
+            layers(N_LOOP);
+            mul(*su, e, qe, u, D, n, wide);
+            leave<<<dim3(D / 256, n), 256, 0, s>>>(st, x, z, gate, u, su_bias, m.g);
+        }
+        std::swap(x, st);   // the output layers go on from the state; swapped back below, as a graph keeps its pointers
+        gate = nullptr;
+        layers(N_OUT);
+        if (want) {
+            const size_t skip = (size_t) (n - want) * D;
+            between<<<want, BT, 0, s>>>(x + skip, z + skip, gate, out_norm, zero, y, q);
+            mul(*head, y, q, logit, V, want, false);
+        }
+        std::swap(x, st);
+    }
+    static int pieces_for(int n) {   // enough for n keys, a power of two: few graphs
+        int p = 1;
+        while (p < PIECES && p * 64 < n) p *= 2;
+        return p;
+    }
+};
+
+Dory2Plan Dory2::plan(const GGUFFile & f, int loops) {
+    Dory2Plan p;
+    p.loops = loops;
+    auto key = [&](const char * k, int64_t want) { if (p.no.empty() && f.get_int(k, -1) != want) p.no = std::string("another Dory: ") + k + " is not " + std::to_string(want); };
+    key(".block_count", N_LAYER); key(".embedding_length", D); key(".feed_forward_length", FF); key(".attention.head_count", QH); key(".attention.head_count_kv", KH);
+    key(".attention.key_length", HD); key(".input_layer_count", N_IN); key(".recurrent_layer_count", N_LOOP); key(".output_layer_count", N_OUT);
+    key(".loop_conditioning.hidden_size", RANK); key(".loop_conditioning.max_loops", 4); key(".loop_adapter_rank", RANK); key(".ssm.conv_kernel", 4);
+    key(".ssm.inner_size", D); key(".ssm.state_size", DK); key(".ssm.time_step_rank", HV); key(".ssm.group_count", HK); key(".ssm.householder_count", STEPS);
+    if (p.no.empty() && f.get_str(".layer_pattern", "") != PATTERN) p.no = "another Dory: its layer pattern";
+    if (!p.no.empty()) return p;
+    const TensorInfo * emb = f.find("token_embd.weight");
+    if (!emb || emb->ne[0] != D || emb->ne[1] != V || !embed_type(emb->type)) { p.no = "the token embedding's type"; return p; }
+    for (const TensorInfo & t : f.tensors()) {
+        if (t.name.size() > 6 && t.name.compare(t.name.size() - 6, 6, ".scale") == 0) { p.no = "NVFP4 files"; return p; }
+        if (&t == emb) { p.weights += t.nbytes; continue; }
+        if (Impl::host_only(t)) continue;
+        p.weights += (t.type == GGML_TYPE_F32 ? t.nbytes : weight_layout(t).bytes) + 512;
+    }
+    const size_t cells = 12 + 11 * (size_t) loops, caches = 3 + 3 * (size_t) loops;
+    p.per_chat = cells * CELL * 4 * Impl::RING;
+    p.per_token = caches * 2 * KV * 2;
+    p.fixed = ((size_t) chunk * (8 * D + IN + CONV + RANK + FF) + (size_t) MV_ROWS * (PIECES * QH * PART + V)) * 4 + ((size_t) 1 << 30);   // and the prompt kernels' own
+    return p;
+}
+Dory2::Dory2(const GGUFFile & f, int loops, int n_ctx, int slots) {
+    const Dory2Plan pl = plan(f, loops);
+    if (!pl.no.empty()) throw std::runtime_error("dory2: " + pl.no);
+    if (loops < 1 || loops > 4 || n_ctx < 1 || n_ctx > max_ctx || slots < 1 || slots > max_rows) throw std::runtime_error("dory2: sizes");
+    p = std::make_unique<Impl>(f, loops, n_ctx, slots);
+}
+Dory2::~Dory2() = default;
+
+void Dory2::read(int slot, const int32_t * tok, int n, bool last) {
+    Impl & m = *p;
+    Impl::Chat & c = m.chats.at(slot);
+    if (n < 1 || n > chunk || c.len + n > m.n_ctx) throw std::runtime_error("dory2: length of a read");
+    c.pending = 0;
+    G9_CK(hipStreamSynchronize(m.s));   // tok_host is free again
+    std::copy(tok, tok + n, m.tok_host);
+    G9_CK(hipMemcpyAsync(m.tokbuf.p, m.tok_host, (size_t) n * 4, hipMemcpyHostToDevice, m.s));
+    const int from = slot * Impl::RING + c.cur, next = (c.cur + 1) % Impl::RING;
+    static const int narrow = getenv("G9_DORY_GEMM") && !atoi(getenv("G9_DORY_GEMM")) ? 1 : 0;   // G9_DORY_GEMM=0: the prompt through the decode kernels
+    if (n >= 16 && !narrow) {
+        prompt_rows<<<(n + 63) / 64, 64, 0, m.s>>>(m.rowbuf.as<Row>(), m.tokbuf.as<int>(), slot, c.len, n, from, slot * Impl::RING + next);
+        m.pass(n, true, 0, c.len, slot, last);
+        c.cur = next;
+        c.len += n;
+    } else
+        for (int i = 0; i < n; i += MV_ROWS) {
+            const int k = std::min(MV_ROWS, n - i), to = (c.cur + 1) % Impl::RING;
+            prompt_rows<<<1, 64, 0, m.s>>>(m.rowbuf.as<Row>(), m.tokbuf.as<int>() + i, slot, c.len, k, slot * Impl::RING + c.cur, slot * Impl::RING + to);
+            m.pass(k, false, Impl::pieces_for(c.len + k), c.len, slot, last && i + k == n);
+            c.cur = to;
+            c.len += k;
+        }
+    G9_CK(hipGetLastError());
+}
+
+void Dory2::step(const Run * runs, int n_runs) {
+    Impl & m = *p;
+    Rows r{};
+    int n = 0, longest = 0;
+    for (auto & c : m.chats) c.pending = 0;
+    for (int i = 0; i < n_runs; ++i) {
+        const Run & u = runs[i];
+        Impl::Chat & c = m.chats.at(u.slot);
+        if (u.n < 1 || u.n > run_rows || n + u.n > max_rows || c.len + u.n > m.n_ctx || c.pending) throw std::runtime_error("dory2: a step's rows");
+        for (int j = 0; j < u.n; ++j)
+            r.r[n + j] = {u.tok[j], u.slot, c.len + j, n, u.n, u.slot * Impl::RING + c.cur, u.slot * Impl::RING + (c.cur + 1 + j) % Impl::RING, 0};
+        n += u.n;
+        c.pending = u.n;
+        longest = std::max(longest, c.len + u.n);
+    }
+    const int pieces = Impl::pieces_for(longest);
+    set_rows<<<1, MV_ROWS, 0, m.s>>>(m.rowbuf.as<Row>(), r, n);
+    const auto run = [&] { m.pass(n, false, pieces, 0, 0, n); };
+    if (DGraphs::enabled()) m.graph.launch(DGraphs::key(n, pieces), m.s, run);
+    else run();
+    G9_CK(hipGetLastError());
+}
+void Dory2::keep(int slot, int n) {
+    Impl::Chat & c = p->chats.at(slot);
+    if (n < 0 || n > c.pending) throw std::runtime_error("dory2: more tokens kept than run");
+    c.cur = (c.cur + n) % Impl::RING;
+    c.len += n;
+    c.pending = 0;
+}
+void Dory2::logits(int row, float * out) {
+    if (row < 0 || row >= max_rows) throw std::runtime_error("dory2: no such row");
+    G9_CK(hipMemcpyAsync(out, p->logit + (size_t) row * vocab, (size_t) vocab * 4, hipMemcpyDeviceToHost, p->s));
+    G9_CK(hipStreamSynchronize(p->s));
+}
+int Dory2::length(int slot) const { return p->chats.at(slot).len; }
+void Dory2::reset(int slot) { (void) p->chats.at(slot); p->reset(slot); }
+size_t Dory2::state_bytes() const { return p->stride * 4; }
+void Dory2::save(int slot, void * dst) {
+    G9_CK(hipMemcpyAsync(dst, p->state(slot, p->chats.at(slot).cur), p->stride * 4, hipMemcpyDeviceToHost, p->s));
+    G9_CK(hipStreamSynchronize(p->s));
+}
+void Dory2::load(int slot, const void * src, int n) {
+    Impl::Chat & c = p->chats.at(slot);
+    if (n < 0 || n > p->n_ctx) throw std::runtime_error("dory2: length of a saved chat");
+    G9_CK(hipStreamSynchronize(p->s));
+    G9_CK(hipMemcpyAsync(p->state(slot, c.cur), src, p->stride * 4, hipMemcpyHostToDevice, p->s));
+    G9_CK(hipStreamSynchronize(p->s));
+    c.len = n;
+    c.pending = 0;
+}
+
+} // namespace g9
