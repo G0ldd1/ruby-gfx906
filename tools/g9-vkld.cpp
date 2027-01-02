@@ -85,7 +85,7 @@ static common_chat_params case_params(const Text & tx, const Vision & vis, const
 }
 
 static int run(int argc, char ** argv) {
-    if (argc < 5) { fprintf(stderr, "usage: g9-vkld MODEL.gguf MMPROJ.gguf CASES.txt REF.vref [--ref] [-n N] [--ctx N] [--threads N]\n"); return 1; }
+    if (argc < 5) { fprintf(stderr, "usage: g9-vkld MODEL.gguf MMPROJ.gguf CASES.txt REF.vref [--ref] [-n N] [--ctx N] [--threads N] [--ubatch N]\n"); return 1; }
     bool ref = false;
     int n_gen = 64, n_ctx = 8192, n_ub = 2048, nth = (int) std::thread::hardware_concurrency();
     for (int i = 5; i < argc; ++i) {
