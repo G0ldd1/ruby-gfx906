@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import json
 import math
 import os
+import re
 import secrets
 import socket
 import time
@@ -32,10 +33,21 @@ class Request:
     downstream: object = field(default=None, repr=False)
     cancelled: bool = False
     reading: bool = False   # a GET or HEAD: it reads a ready model and never waits for a slot
+    results: frozenset = field(default=frozenset(), repr=False)   # ids of the tool results it brings back
+    calls: object = field(default=None, repr=False)               # ToolCalls: what its reply asked for
+    turn: int = 1           # its place in the turns one task has taken in a row
     queue_ms: float = None
     first_byte_ms: float = None
     first_token_ms: float = None
     timings: dict = field(default_factory=dict)
+
+
+@dataclass
+class Hold:
+    """A slot kept for the next request of a task that is running its tools."""
+    ids: frozenset
+    until: float
+    turn: int
 
 
 class Operations:
@@ -47,6 +59,9 @@ class Operations:
         self.generations = {name: secrets.token_hex(16) for name in names}
         self.queue_enabled = os.environ.get("RUBY_ADMISSION_QUEUE") == "1"
         self.queue_limit = max(0, int(os.environ.get("RUBY_ADMISSION_QUEUE_LIMIT", "64")))
+        self.hold_s = max(0, float(os.environ.get("RUBY_ADMISSION_QUEUE_HOLD", "0"))) if self.queue_enabled else 0
+        self.hold_turns = max(1, int(os.environ.get("RUBY_ADMISSION_QUEUE_HOLD_TURNS", "8")))
+        self.holds = {}
         self.switch_timeout = max(0, float(os.environ.get("RUBY_SWITCH_DRAIN_TIMEOUT", "60")))
         recovery = os.environ.get("RUBY_AUTO_RESTART")
         # Existing inference-only launches reload on the next request after an exit.
@@ -57,13 +72,38 @@ class Operations:
 
     def rotate(self, name):
         self.generations[name] = secrets.token_hex(16)
+        self.holds.pop(name, None)
 
     def blocked(self, name):
         return self.transition is not None and name in self.transition
 
-    def begin(self, router, name, reading=False):
+    def held(self, name):
+        """The slots still kept for a model. Caller holds the router's condition."""
+        now = time.monotonic()
+        live = [h for h in self.holds.get(name, ()) if h.until > now]
+        if live:
+            self.holds[name] = live
+        else:
+            self.holds.pop(name, None)
+        return live
+
+    def hold_for(self, req):
+        return next((h for h in self.held(req.model) if not h.ids.isdisjoint(req.results)), None) if req.results else None
+
+    def take_hold(self, req):
+        """An admitted follow-up uses up the slot that was kept for it."""
+        if self.hold_s and not req.reading:
+            hold = self.hold_for(req)
+            if hold:
+                req.turn = hold.turn + 1
+                self.holds[req.model].remove(hold)
+
+    def begin(self, router, name, reading=False, body=b""):
         with router.cond:
             req = Request(secrets.token_hex(16), name, self.generations[name], time.monotonic(), reading=reading)
+            if self.hold_s and not reading:
+                req.results = frozenset(TOOL_RESULT.findall(body))
+                req.calls = ToolCalls()
             if self.queue_enabled and not reading:
                 cap = max(1, int(router.backends[name].entry.get("slots") or 1))
                 waiting = sum(r.state == "queued" and r.model == name and not r.cancelled and not r.reading
@@ -78,15 +118,22 @@ class Operations:
     def eligible(self, req, backend):
         if not self.queue_enabled or req is None or req.reading:
             return True
-        if backend.inflight >= max(1, int(backend.entry.get("slots") or 1)):
+        free = max(1, int(backend.entry.get("slots") or 1)) - backend.inflight
+        if free <= 0:
             return False
+        if self.hold_s:
+            if self.hold_for(req):
+                return True
+            if free <= len(self.held(req.model)):
+                return False
         now = time.monotonic()
 
         def rank(r):
             return (r.priority + int((now - r.created) / AGE_STEP_S), -r.created)
 
         waiting = (r for r in self.requests.values()
-                   if r.model == req.model and r.state == "queued" and not r.cancelled and not r.reading)
+                   if r.model == req.model and r.state == "queued" and not r.cancelled and not r.reading
+                   and not (self.hold_s and self.hold_for(r)))
         return max(waiting, key=rank, default=None) is req
 
     def finish(self, router, req, backend):
@@ -98,6 +145,10 @@ class Operations:
                 self.recent.append(row)
             if backend is not None:
                 router.release(backend)
+                # Same lock as the release: nobody can take the slot in between.
+                if req.calls and req.calls.pending() and not req.cancelled and req.turn < self.hold_turns:
+                    self.holds.setdefault(req.model, []).append(
+                        Hold(frozenset(req.calls.ids), time.monotonic() + self.hold_s, req.turn))
             router.cond.notify_all()
 
 
@@ -126,7 +177,7 @@ def snapshot(router):
             if state == "ready" and backend.proc and backend.proc.poll() is not None:
                 state = "crashed"
             models[name] = {"state": state, "inflight": backend.inflight,
-                            "recovery_failures": backend.recovery_failures}
+                            "recovery_failures": backend.recovery_failures, "held": len(ops.held(name))}
         return {"schema_version": 1, "requests": requests, "requests_total": len(ops.requests),
                 "recent": deepcopy(list(ops.recent)),
                 "generations": dict(ops.generations), "models": models, "default": router.default,
@@ -204,6 +255,33 @@ def chat_timings(data):
     if draft_data:
         out["draft"] = draft_data
     return out
+
+
+TOOL_RESULT = re.compile(rb'"(?:tool_call_id|tool_use_id|call_id)"\s*:\s*"([^"\\]{1,200})"')
+
+
+class ToolCalls:
+    """Find the ids of the tool calls a reply ends in, as it passes. Keeps the ids, never the text or the arguments."""
+    ID = re.compile(rb'"(?:id|call_id)"\s*:\s*"([^"\\]{1,200})"')
+    END = re.compile(rb'"finish_reason"\s*:\s*"tool_calls"|"stop_reason"\s*:\s*"tool_use"|"type"\s*:\s*"function_call"')
+    TAIL = 512          # longer than any match, so one cut between two chunks is still seen
+    MAX_IDS = 256
+
+    def __init__(self):
+        self.ids = set()
+        self.ended = False
+        self.tail = b""
+
+    def feed(self, chunk):
+        data = self.tail + chunk
+        for found in self.ID.findall(data):
+            if len(self.ids) < self.MAX_IDS:
+                self.ids.add(found)
+        self.ended = self.ended or self.END.search(data) is not None
+        self.tail = data[-self.TAIL:]
+
+    def pending(self):
+        return self.ended and bool(self.ids)
 
 
 class StreamTimings:

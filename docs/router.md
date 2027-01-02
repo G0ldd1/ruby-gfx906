@@ -7,6 +7,8 @@ model's server crashes. All of them are environment variables, and you can use e
 |---|---|---|
 | `RUBY_ADMISSION_QUEUE` | off | `1`: requests wait for a free slot in the router, where you can move one up or cancel it |
 | `RUBY_ADMISSION_QUEUE_LIMIT` | 64 | Waiting requests for each model. More get HTTP 429 |
+| `RUBY_ADMISSION_QUEUE_HOLD` | 0 (off) | Seconds a slot is kept for a task that is running its tools. Needs the queue |
+| `RUBY_ADMISSION_QUEUE_HOLD_TURNS` | 8 | Turns in a row one task can take that way |
 | `RUBY_SWITCH_DRAIN_TIMEOUT` | 60 | Seconds a switch waits for running requests before it gives up and stays on the old model |
 | `RUBY_AUTO_RESTART` | see below | `1`: the next request starts a crashed model again, with a growing pause. After three failures in a row it stops trying |
 | `RUBY_BACKEND_KEY` | off | `1`: give each model server a private API key (written to `<RUBY_LOG_DIR>/.backend-key`, mode 0600; never in argv or logs) and send it on every backend request. Clients still authenticate to the router with its key. Enables keyed backends behind `ruby serve`: `X-Ruby-Session` prompt cache, Responses history/compaction, and the model list/snapshots endpoints. |
@@ -89,7 +91,20 @@ semantics after the transition.
 `RUBY_ADMISSION_QUEUE=1` enables per-model admission based on configured
 slots. `RUBY_ADMISSION_QUEUE_LIMIT` defaults to 64 waiting requests per model
 and admission rejects excess requests with HTTP 429. Waiting requests gain a
-priority step every five seconds. `RUBY_SWITCH_DRAIN_TIMEOUT` defaults to 60
+priority step every five seconds.
+
+`RUBY_ADMISSION_QUEUE_HOLD=30` keeps a slot for a task between its tool calls.
+When a reply ends in tool calls, the slot stays reserved for up to that many
+seconds. The next request that brings back one of those tool call ids takes it
+first, ahead of the queue. Without one, the slot opens again when the time is
+up. After `RUBY_ADMISSION_QUEUE_HOLD_TURNS` turns in a row nothing is kept, so
+waiting clients get in. Free slots stay open to everyone. It works for OpenAI
+chat, Anthropic Messages and OpenAI Responses. Gemini and Ollama requests carry
+no tool call ids, so nothing is kept for them. The router remembers the ids
+only, and only while the slot is kept. `held` in the status counts the kept
+slots.
+
+`RUBY_SWITCH_DRAIN_TIMEOUT` defaults to 60
 seconds. With `RUBY_AUTO_RESTART=1`, a later request can start a dead backend
 after its backoff. Three failures without a sustained healthy run quarantine
 it. With the setting unset, an inference-only deployment keeps the 2.2.3

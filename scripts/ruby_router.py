@@ -374,6 +374,7 @@ class Router:
                     b.last_used = time.time()
                     if req is not None:
                         req.state = "running"
+                        self.ops.take_hold(req)
                         req.generation = self.ops.generations[name]
                         if self.ops.collect_timings:
                             req.queue_ms = round((time.monotonic() - req.created) * 1000, 3)
@@ -1234,7 +1235,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         try:
             reading = self.command in ("GET", "HEAD")   # /metrics, /slots, /v1/diag: what ruby top, bench and doctor poll
-            req = R.ops.begin(R, name, reading)
+            req = R.ops.begin(R, name, reading, body)
             if R.play_turns and self.headers.get("X-Ruby-Play"):
                 R.play_turns.bind(self.headers["X-Ruby-Play"], req)
             b = R.acquire(name, req, ready_only=reading)
@@ -1266,6 +1267,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return
                 if length is not None and response.getheader("Transfer-Encoding") is None:
                     data = response.read()
+                    if req.calls and response.status == 200:
+                        req.calls.feed(data)
                     if native:
                         data = json.dumps(ruby_ops.native_fim_result(data)).encode()
                     timings = (ruby_ops.chat_timings(data) if R.ops.collect_timings and response.status == 200 and
@@ -1288,7 +1291,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if (R.ops.collect_timings and response.status == 200 and
                         urllib.parse.urlsplit(self.path).path in ("/v1/chat/completions", "/chat/completions")):
                     observe = ruby_ops.StreamTimings()
+                calls = req.calls if response.status == 200 else None
                 for chunk in chunks:
+                    if calls:
+                        calls.feed(chunk)
                     if observe:
                         observe.feed(chunk, req, R.cond)
                     if cancelled():
