@@ -78,6 +78,9 @@ void sync_all(hipStream_t s, const std::vector<StateRegion> & a) {
     for (auto & r : a) if (r.s) G9_CK(hipStreamSynchronize(r.s));
 }
 
+std::mutex g_all_mu;              // held while flush_all() waits, so that no cache ends under it
+std::vector<BaseCache *> g_all;
+
 } // namespace
 
 BaseCache::BaseCache(Options o, size_t state_bytes) : o_(std::move(o)), state_(state_bytes) {
@@ -86,9 +89,12 @@ BaseCache::BaseCache(Options o, size_t state_bytes) : o_(std::move(o)), state_(s
         try { open_dir(); } catch (...) { if (lock_fd_ >= 0) ::close(lock_fd_); throw; }
     }
     th_ = std::thread([this] { run(); });
+    std::lock_guard<std::mutex> lk(g_all_mu);
+    g_all.push_back(this);
 }
 
 BaseCache::~BaseCache() {
+    { std::lock_guard<std::mutex> lk(g_all_mu); g_all.erase(std::remove(g_all.begin(), g_all.end(), this), g_all.end()); }
     { std::lock_guard<std::mutex> lk(mu_); stop_ = true; }
     cv_.notify_all();
     th_.join();   // writes what is not on the disk yet
@@ -364,6 +370,9 @@ void BaseCache::run() {
         lk.lock();
     }
 }
+
+bool BaseCache::any() { std::lock_guard<std::mutex> lk(g_all_mu); return !g_all.empty(); }
+void BaseCache::flush_all() { std::lock_guard<std::mutex> lk(g_all_mu); for (BaseCache * b : g_all) b->flush(); }
 
 void BaseCache::flush() {
     std::unique_lock<std::mutex> lk(mu_);

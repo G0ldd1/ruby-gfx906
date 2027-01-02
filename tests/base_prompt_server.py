@@ -3,7 +3,7 @@
 
   tests/base_prompt_server.py SERVER_BINARY MODEL.gguf [server options ...]        (standard library only; about 2 minutes)
 
-Starts the server four times on --port 18099 with a new directory for the files. The system prompt is made from this repository's
+Starts the server eight times on --port 18099 with a new directory for the files. The system prompt is made from this repository's
 docs (about 3,000 tokens; BASE_CHARS=38000 in the environment: 11,800, for the times). Greedy replies; "same reply" means the same
 text and exactly the same logprobs, the chosen token's and the five likeliest ones' at every step. Checked:
   counter-check   without --base-cache the second chat is read whole, after other clients had both slots
@@ -11,6 +11,7 @@ text and exactly the same logprobs, the chosen token's and the five likeliest on
   changed         one other word early in the system prompt: read from the start, not taken from the kept one
   disk            after a restart the first chat comes from the file, same reply
   damaged         a damaged file is not used: read whole, same reply
+  stopped at once four servers stopped right after their first reply have the prompt on the disk
 """
 import glob, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, urllib.request
 
@@ -124,6 +125,15 @@ def main():
         s = Server(kept, tmp + "/bad.log")
         got, _, n, used = s.ask(BASE, q2)
         check(used < 100 and "damaged" in s.lines() and got == want, "damaged: the file is not used, same reply")
+        s.stop()
+
+        left = 0
+        for i in range(4):
+            s = Server(plain + ["--base-cache", "2048", "--base-dir", f"{tmp}/once{i}"], f"{tmp}/once{i}.log")
+            s.ask(BASE, q1, 1)
+            s.stop()
+            left += len(glob.glob(f"{tmp}/once{i}/*.base")) == 1
+        check(left == 4, f"stopped at once: the prompt is on the disk ({left} of 4)")
     finally:
         if s and s.p.poll() is None:
             s.stop()

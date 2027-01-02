@@ -45,6 +45,11 @@
 #include "text.h"
 #include "ckpt.h"
 #include "base_cache.h"
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <poll.h>
+#include <unistd.h>
 #include "img_ident.h"
 #include "vision.h"
 #include "g9-stream.h"
@@ -404,6 +409,32 @@ static std::string base_dir, base_key;
 static bool base_per_card = false;   // --cards A,B: an engine a card, each with a directory of its own below base_dir
 
 // The store of one engine; who: its name in the log. `state`: a checkpoint's bytes. several: rows or state on two cards.
+// SIGTERM and SIGINT: the base prompts not on the disk yet are written first (a second signal, or 30 s, ends the server without that).
+// A handler and a pipe, not a blocked signal: a program the server starts would inherit the mask. Inside a container the server is
+// process 1, which ignores a signal without a handler: `docker stop` then took its full 10 s.
+static int g_stop_pipe[2] = {-1, -1};
+static void on_stop(int sig) { const int e = errno; const char c = (char) sig; (void) !write(g_stop_pipe[1], &c, 1); errno = e; }
+static void stop_cleanly() {
+    if (pipe2(g_stop_pipe, O_CLOEXEC) != 0) return;
+    std::thread([] {
+        char c = 0;
+        while (read(g_stop_pipe[0], &c, 1) != 1) if (errno != EINTR) return;
+        if (g9guard::serving && BaseCache::any()) {
+            static std::atomic<bool> saved{false};
+            std::thread([] { BaseCache::flush_all(); saved = true; (void) !write(g_stop_pipe[1], "", 1); }).detach();
+            pollfd f{g_stop_pipe[0], POLLIN, 0};
+            (void) poll(&f, 1, 30000);
+            if (!saved) fprintf(stderr, "g9-server: stopped before every base prompt was on the disk\n");
+        }
+        signal(c, SIG_DFL);
+        kill(getpid(), c);
+        usleep(200000);
+        _exit(0);   // process 1
+    }).detach();
+    struct sigaction a{};
+    a.sa_handler = on_stop; a.sa_flags = SA_RESTART;
+    sigaction(SIGTERM, &a, nullptr); sigaction(SIGINT, &a, nullptr);
+}
 static std::unique_ptr<BaseCache> make_base_cache(const char * who, size_t state, int dev, bool several) {
     BaseCache::Options o;
     o.ram = base_mb << 20; o.card = several ? 0 : base_card_mb << 20; o.disk = base_disk_mb << 20;
@@ -5556,6 +5587,7 @@ static int run(int argc, char ** argv) {
 // An unsupported or metadata-only model must be reported and exit 1, never end the process on an uncaught throw.
 int main(int argc, char ** argv) {
     try {
+        stop_cleanly();
         return run(argc, argv);
     } catch (const std::exception & e) {
         fprintf(stderr, "g9-server: %s\n", e.what());

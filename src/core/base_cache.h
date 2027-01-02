@@ -56,6 +56,8 @@ public:
     Stats stats() const;
     void idle_check();                             // what the timer does every few seconds (public for the test)
     void flush();                                  // waits until every file is written
+    static void flush_all();                       // the same for every cache of the process (one a card with --cards): before it ends
+    static bool any();
 
 private:
     using Clock = std::chrono::steady_clock;
