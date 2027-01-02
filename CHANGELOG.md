@@ -20,6 +20,7 @@
 - Replies after a picture can use up to seven drafted tokens instead of four.
 - At `--ctx 196608` pictures are read on the card instead of the CPU. `G9_VISION_GPU_KEEP_MB` sets how much VRAM stays free beside the encoder.
 - **Fixed:** after a step that stopped with an error, a prompt of 9 to 26 tokens could start from that step's leftover state.
+- **Fixed:** with more than one slot, a request that arrived right after two chats wrote in the same step could fail with a server error (`PLE906 prompt`).
 
 ### Measuring
 
