@@ -52,6 +52,15 @@ Otherwise the engine still runs, with Ruby's own kernels and Ruby's own speed: s
 
 After a picture it guesses at most four tokens ahead, so replies about pictures are a little slower than the table.
 
+## Room on the card
+
+The fast steps need VRAM beside the model, and reserve it while it loads:
+
+- 0.52 GB for the scores of the words. Without this room there are no fast steps: the log says so and names a `--ctx` that has it. The chat then runs at Ruby's own speed.
+- up to 1.40 GB (Qwen4) or 1.67 GB (Agnes) for a copy of some weights in the order the kernels read them. A long context leaves room for a part of it or none: the same replies, a little slower.
+
+With `--mmproj` the picture encoder comes before the copy, because it is many times faster on the card. If it doesn't fit even without the copy, it runs on the CPU. `G9_VISION_GPU=1` puts it on the card in any case, `G9_VISION_GPU=0` leaves its room to the copy.
+
 It keeps the file's 11.5 GB n-gram table locked in RAM, which is what `--ulimit memlock=-1` is for. Without it the log says so, and a pass can wait for the disk.
 
 ## Switches
@@ -61,6 +70,8 @@ It keeps the file's 11.5 GB n-gram table locked in RAM, which is what `--ulimit 
 | `G9_HOTROD_FAST` | 1 | `0`: none of the fast steps |
 | `G9_HOTROD_RULE` | 1 | `0`: Ruby's rule for how many tokens to guess, not the learned one |
 | `G9_HOTROD_TRACE` | 0 | `1`: prints each round: time, guesses, how many were right |
+| `G9_HOTROD_KEEP_MB` | 768 | VRAM left free after loading for what the first chats still take |
+| `G9_HOTROD_LINES_MB` | as much as fits | At most this much for the line copy of the weights, `0`: none. The replies are the same |
 | `G9_PLE_LOCK` | 1 | `0`: do not lock the n-gram table in RAM |
 
 `-DG9_HOTROD=OFF` leaves the engine out of the build.

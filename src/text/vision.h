@@ -32,6 +32,9 @@ struct VisionMedia {             // one marker's media: an image file, or a vide
     VideoOpts vo;
 };
 
+// the free VRAM an encoder of a projector file this large asks for, to run on the card. forced: G9_VISION_GPU=1, which keeps nothing spare
+size_t vision_gpu_need(size_t file, bool forced);
+
 class Vision {
 public:
     // n_threads: encoder CPU threads (0: all cores)

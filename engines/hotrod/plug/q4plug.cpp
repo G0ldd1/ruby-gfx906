@@ -10,6 +10,7 @@
 #include "mtp_head.h"
 #include "spec_ctl.h"
 #include "device.h"
+#include "../fast/room.h"
 #include <cstring>
 #include <chrono>
 #include <thread>
@@ -81,6 +82,7 @@ class Q4 final : public g9plug::Engine, public g9plug::ImageReader, public g9plu
         bool judge = false, lone = false;   // judge: the last drafts wait for ctl.seen
         int kept = 0;
     };
+public:
     // why the fast steps cannot run here; empty: they can. Without them the engine runs Ruby's own kernels
     static std::string no_fast(const g9plug::Want & w, bool guesses, bool separate) {
         const auto set = [](const char * v) { const char * e = getenv(v); return e && *e && strcmp(e, "0"); };
@@ -99,13 +101,13 @@ class Q4 final : public g9plug::Engine, public g9plug::ImageReader, public g9plu
         if (p.multiProcessorCount != 60 || p.warpSize != 64 || p.totalGlobalMem < (30ull << 30)) return "they are for a card with 60 compute units and 32 GB (MI50)";
         return "";
     }
-public:
     Q4(const g9plug::Want & w, int n_ctx) : dev_(w.card.id) {
         G9_CK(hipSetDevice(dev_));
         f_.open(w.path);
         mc_ = load_config(f_);
         ms_ = settings(f_, mc_, w, mtp_);
-        const std::string no = no_fast(w, ms_.depth > 0, !mtp_.empty());
+        std::string no = no_fast(w, ms_.depth > 0, !mtp_.empty());
+        if (no.empty()) no = no_room(w, n_ctx);
         fast_ = no.empty();
         if (fast_ && w.print == AGNES_PRINT) { setenv("G9_LINE80_LAYERS", "48", 1); setenv("G9_LINE80_IN", "36", 0); fast_apply(); }   // the model classes know Qwen4s files only, and turn G9_FASTs switches on for no other
         if (fast_) for (const auto & v : Q4_ENV) setenv(v[0], v[1], 0);
@@ -125,6 +127,35 @@ public:
         pair3_ = pair2_ && m_->can_verify_batch(2, 3);
         for (int s = w.slots - 1; s >= 0; --s) { m_->use_slot(s); m_->reset(); }
         G9_CK(hipStreamSynchronize(m_->stream()));
+        if (fast_) reserve(w);
+    }
+
+    // ---- room for the fast steps (fast/room.h)
+    static constexpr size_t MiB = (size_t) 1 << 20;
+    // left free for what still comes in the first chats: kernel code, their scratch, the prompt's weight buffers, the output head in
+    // another order (0.42 GB, for replies that are sampled)
+    static size_t keep() { const char * e = getenv("G9_HOTROD_KEEP_MB"); return (size_t) (e ? std::max(0, atoi(e)) : 768) * MiB; }
+    // before the model loads, because the fast steps decide how it is stored. The fit's figure has the same spare as for Ruby's own engine
+    std::string no_room(const g9plug::Want & w, int n_ctx) const {
+        const FitPlan p = fit_qwen(f_, mc_.qwen, ms_.depth > 0, w.kv_q8, 0, ms_.depth > 0 ? mtp_ : "");
+        const size_t need = p.need(n_ctx, w.slots) + short330::room();
+        if (need <= p.free) return "";
+        char b[256];
+        const size_t per = p.per_token + p.per_token_all, over = (need - p.free + per - 1) / per;
+        const int most = (size_t) n_ctx > over + 4096 ? (int) (n_ctx - over) / 1024 * 1024 : 0;
+        const int k = snprintf(b, sizeof b, "no room for them at --ctx %d: with their %.1f GB it needs %.1f GB, and %.1f is free", n_ctx, short330::room() / 1e9, need / 1e9, p.free / 1e9);
+        if (most && k > 0) snprintf(b + k, sizeof b - k, "; --ctx %d or less", most);
+        return b;
+    }
+    void reserve(const g9plug::Want & w) {
+        if (!short330::reserve()) throw std::runtime_error("no block of " + std::to_string(short330::room() / MiB) + " MiB for the fast steps (a shorter --ctx gives them room, G9_HOTROD_FAST=0 does without)");
+        const size_t whole = line_room(), free = device_free_bytes();
+        const char * e = getenv("G9_HOTROD_LINES_MB");
+        size_t n = line_share(free, whole, keep(), w.pictures, w.pictures_first);
+        if (e) n = std::min(n, (size_t) std::max(0, atoi(e)) * MiB);
+        if (!line_reserve(n)) n = 0;
+        fprintf(stderr, "hotrod: room: %.2f GB for the word scores, %.2f of %.2f GB for the line copy of the weights%s; %.2f GB left free\n",
+                short330::room() / 1e9, n / 1e9, whole / 1e9, n < whole ? " (less --ctx gives it more; the same replies, a little slower)" : "", device_free_bytes() / 1e9);
     }
     ~Q4() override { hipSetDevice(dev_); S_.clear(); m_.reset(); if (pin_) hipHostFree(pin_); }
 
@@ -351,6 +382,7 @@ public:
     // ---- going back
     void go_back(int s, int n) override {
         if (n != 0) throw std::runtime_error("qwen4: goes back to saved places only");
+        if (fast_) ple_forget();
         m_->drop_n();
         Slot & S = on(s);
         m_->reset(); m_->set_n_past(0); m_->set_pos_off(0);
@@ -484,7 +516,10 @@ g9plug::Offer q4fast_check(const g9plug::Want & w) {
     hipSetDevice(w.card.id);
     std::string mtp;
     const MtpSettings ms = Q4::settings(f, mc, w, mtp);
+    // no --ctx: one that leaves the fast steps their word scores (fast/room.h)
+    fit_extra = !w.ctx_given && Q4::no_fast(w, ms.depth > 0, !mtp.empty()).empty() ? short330::room() : 0;
     o.n_ctx = fit_qwen_ctx(f, mc.qwen, ms.depth > 0, w.kv_q8, 0, mtp, w.n_ctx, w.ctx_given, w.slots, w.path);
+    fit_extra = 0;
     return o;
 }
 std::unique_ptr<g9plug::Engine> q4fast_load(const g9plug::Want & w, const g9plug::Offer & o) { return std::make_unique<Q4>(w, o.n_ctx); }

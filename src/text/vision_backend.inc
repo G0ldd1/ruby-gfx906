@@ -15,6 +15,8 @@ namespace g9 {
 static constexpr size_t VISION_GPU_WORK = (size_t) 1024 << 20;
 static constexpr size_t VISION_GPU_KEEP = (size_t) 1024 << 20;
 
+size_t vision_gpu_need(size_t file, bool forced) { return file + VISION_GPU_WORK + (forced ? 0 : VISION_GPU_KEEP); }
+
 // The encoder's device. Unset or 0: the CPU (the tools' default; g9-server sets auto). 1: Ruby's HIP device.
 // auto: the HIP device when the free VRAM (the model is loaded by now) holds the projector and its buffers, else the CPU.
 static const char * configure_vision_backend(mtmd_context_params & params, const std::string & mmproj) {
@@ -39,7 +41,7 @@ static const char * configure_vision_backend(mtmd_context_params & params, const
         size_t free = 0, total = 0;
         struct stat st {};
         const size_t file = stat(mmproj.c_str(), &st) == 0 ? (size_t) st.st_size : 0;
-        const size_t need = file + VISION_GPU_WORK + VISION_GPU_KEEP;
+        const size_t need = vision_gpu_need(file, false);
         if (hipMemGetInfo(&free, &total) != hipSuccess || free < need) {
             fprintf(stderr, "Vision: image encoder on the CPU: %.1f GB of VRAM free, the GPU encoder needs %.1f GB "
                             "(a smaller --ctx leaves room; G9_VISION_GPU=0 picks the CPU without this note)\n", free / 1e9, need / 1e9);

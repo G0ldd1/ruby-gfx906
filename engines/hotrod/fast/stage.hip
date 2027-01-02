@@ -1291,9 +1291,9 @@ bool proof_start18(int n,float *R,float *&r,float *&i,float *&x,block_q8_1 *&q,h
     if(!once21){
         once21=true;
         auto start=std::chrono::steady_clock::now();
-        size_t freeb,tot;G9_CK(hipMemGetInfo(&freeb,&tot));
-        if(tot<30ull*1024*1024*1024||freeb<(getenv("G9_LAB_COMPARE18")||!getenv("G9_LINE80_LAYERS")?1024ull:128ull)*1024*1024)throw std::runtime_error("18 space");
-        if(getenv("G9_LAB_COMPARE18")){
+        if(getenv("G9_LAB_COMPARE18")){   // only the comparison takes memory
+            size_t freeb,tot;G9_CK(hipMemGetInfo(&freeb,&tot));
+            if(tot<30ull*1024*1024*1024||freeb<1024ull*1024*1024)throw std::runtime_error("18 space");
             G9_CK(hipMalloc((void**)&ref18,sizeof(Ref18)));
             G9_CK(hipMemsetAsync(ref18,0,sizeof(Ref18),st));
         }
