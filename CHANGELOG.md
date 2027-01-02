@@ -19,7 +19,7 @@
 - They stay on with more than one slot, as long as one chat is writing. Before, `--slots 2` turned them off.
 - Replies after a picture can use up to seven drafted tokens instead of four.
 - At `--ctx 196608` pictures are read on the card instead of the CPU. `G9_VISION_GPU_KEEP_MB` sets how much VRAM stays free beside the encoder.
-- When its fast steps can't run, `--engine hotrod` now starts Ruby's own engine and the log says why. That is faster: on a layer split over two cards, two chats write 360 to 402 tok/s together instead of 201. It also covers the row split, 1M context and Unsloth's newer Qwen4 files.
+- When its fast steps can't run, `--engine hotrod` now starts Ruby's own engine and the log says why. That is faster: on a layer split over two cards, two chats write 360 to 402 tok/s together instead of 271. It also covers the row split, 1M context and Unsloth's newer Qwen4 files.
 - **Fixed:** after a step that stopped with an error, a prompt of 9 to 26 tokens could start from that step's leftover state.
 - **Fixed:** with a long context or pictures, every request could fail (`18 space`), and a message with more than one picture could end in a server error. The fast steps now reserve their room while the model loads. By MivraDev ([#183](https://github.com/G0ldd1/ruby-gfx906/pull/183)).
 - **Fixed:** with more than one slot, a request that arrived right after two chats wrote in the same step could fail with a server error (`PLE906 prompt`).
