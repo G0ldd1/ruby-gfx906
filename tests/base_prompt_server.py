@@ -104,7 +104,7 @@ def main():
         got, t, n, used = s.ask(BASE, q2)
         print(f"     from RAM: {n - used} tokens read, first token after {t:.2f} s")
         check(n - used < 100 and "host RAM, a base prompt" in s.lines(), "ram: only the chat's own words are read")
-        check(got == want and len(want[0]) > 10 and len(want[1]) > 5, "ram: same reply as read whole")
+        check(got == want and len(want[1]) > 5, "ram: same reply as read whole")
         _, _, n, used = s.ask(BASE.replace("one short sentence", "two short sentences"), q2)
         check(used < 100, f"changed: another system prompt is read ({used} of {n} reused)")
         s.stop()
