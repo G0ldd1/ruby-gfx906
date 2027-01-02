@@ -278,11 +278,12 @@ LoRA adapters always use Ruby's own engine. I've tested plug-ins on a card with 
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="assets/look/two-gpus-narrow.svg">
-  <img alt="One Qwen4 chat on two cards against one: edits 390 against 305 tokens a second, reading an 8K prompt 2073 against 1717, chat 189 against 159" src="assets/look/two-gpus.svg" width="100%">
+  <img alt="One Qwen4 chat, tokens per second. Two cards against one with Ruby's own engine: editing 390 against 305, reading an 8K prompt 2,073 against 1,717, chat 189 against 159. Hotrod on one card: editing 542, chat 268." src="assets/look/two-gpus.svg" width="100%">
 </picture>
 </p>
 
 Two MI50 32 GB at 190 W with Ruby 2.1.3. Everything here is optional; without it Ruby uses one card.
+[Hotrod](engines/hotrod/README.md) is Ruby 2.2.6 on one card, on its own rewrite and prose tasks. It doesn't get faster from a second card.
 
 - **Row split:** one Qwen4 chat runs faster, on two 32 GB cards. NemoChonk can use it too, for files that don't fit one card.
 - **Tensor split:** one Qwen3.8-27B chat runs faster.
