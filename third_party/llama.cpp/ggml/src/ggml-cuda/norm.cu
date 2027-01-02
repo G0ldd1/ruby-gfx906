@@ -1,4 +1,5 @@
 #include "norm.cuh"
+#include "g906-vit.cuh"
 #include "convert.cuh"
 #include <cstdint>
 
@@ -635,6 +636,9 @@ void ggml_cuda_op_group_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 }
 
 void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_cuda_g906_vit_rms_norm(ctx, dst, nullptr, dst)) {
+        return;
+    }
     const ggml_tensor * src0 = dst->src[0];
     cudaStream_t stream = ctx.stream();
 
@@ -698,6 +702,10 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
         mul_src = mul_tensor->src[0];
     } else {
         GGML_ASSERT(false);
+    }
+
+    if (ggml_cuda_g906_vit_rms_norm(ctx, dst, mul_src, mul_tensor)) {
+        return;
     }
 
     cudaStream_t stream = ctx.stream();
