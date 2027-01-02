@@ -130,9 +130,9 @@
       "page": "models/inkling-2-mini/README.md", "takes": "text, images", "ruby": "2.2.2", "prompt": "1.5K",
       "files": [
         {"quant": "unsloth UD-Q4_K_XL", "main": true, "size": "17.6 GB", "kld": "0.00589",
-         "write": {"ruby": 92.4, "llama": 42.2}, "draft": "No head", "read": {"ruby": 642, "llama": 476}},
+         "write": {"ruby": 98.0, "llama": 42.2, "with": "2.2.7"}, "draft": "No head", "read": {"ruby": 642, "llama": 476}},
         {"quant": "ISTA-DASLab GSQ-RCO IQ3_S", "size": "11.4 GB", "kld": "0.00532",
-         "write": {"ruby": 80.5, "times": 1.8}, "draft": "No head", "read": {"ruby": 244, "times": 0.5, "note": "Slow prompts on this file are a [known issue](https://github.com/G0ldd1/ruby-gfx906/issues/24)."}}
+         "write": {"ruby": 90.4, "times": 2.0, "with": "2.2.7"}, "draft": "No head", "read": {"ruby": 244, "times": 0.5, "note": "Slow prompts on this file are a [known issue](https://github.com/G0ldd1/ruby-gfx906/issues/24)."}}
       ],
       "text": "Prefill is a 1.5K-token prompt. With an optional [DFlash2 drafter](models/inkling-2-mini/README.md#faster-writing-with-a-dflash2-drafter), Ruby 2.2.6 writes a story at 110 tok/s instead of 93 and maths at 166 instead of 94 (UD-Q4_K_XL, measured by MivraDev). Fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md). Details: [models/inkling-2-mini](models/inkling-2-mini/README.md)."
     },
@@ -155,6 +155,16 @@
          "write": {"ruby": 164, "llama": 115}, "draft": {"ruby": 210, "times": 1.8, "note": "With a separate MTP head file, which isn't published yet."}, "read": {"ruby": 1714, "times": 1.1}}
       ],
       "text": "Images and video need the separate 676 MB BF16 projector. [Setup](models/qwen3.5/README.md) · [Measurements](bench/2.2.0.md)"
+    },
+    {
+      "name": "Nemotron-Labs-Dory2.0-4B",
+      "logo": ["NVIDIA", "https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png"],
+      "page": "models/dory2/README.md", "takes": "182 tok/s · text, images",
+      "table": [
+        ["Quant", "Size", "Decode", "Decode with DFlash2", "Prefill (2.2K)", "Quality (KLD)"],
+        ["**Q4_K_M**", "2.69 GB", "**122**", "**182** ¹", "**1,505**", "0.0036"]
+      ],
+      "text": "Ruby 2.2.7, one MI50 at 150 W, 2 loops. ¹ With NVIDIA's DFlash2 drafter (386 MB), average of six tasks of 512 tokens. I haven't measured llama.cpp on the card with this model. Up to 8 chats, tool calls and 262K context. Images need the Omni files. [Setup and limits](models/dory2/README.md)"
     }
   ]
 }

@@ -152,7 +152,7 @@ Ruby writes faster than upstream llama.cpp on the models below, on the same card
 | Gemma 4 26B-A4B unsloth UD-Q4_K_XL | upstream llama.cpp, decode, measured by MivraDev | 129 tok/s (259 with MTP) | 80.8 tok/s | 2.2.6 |
 | Gemma 4 26B-A4B unsloth UD-Q4_K_XL | upstream llama.cpp, prefill 512, measured by MivraDev | 1,735 tok/s | 1,319 tok/s | 2.2.6 |
 | Gemma 4 26B-A4B unsloth UD-Q4_K_XL | upstream llama.cpp, both with the MTP head, measured by MivraDev | 259 tok/s | 135 tok/s | 2.2.6 |
-| Inkling 2 Mini unsloth UD-Q4_K_XL | upstream llama.cpp, decode | 92.4 tok/s | 42.2 tok/s | 2.2.2 |
+| Inkling 2 Mini unsloth UD-Q4_K_XL | upstream llama.cpp, decode | 98.0 tok/s | 42.2 tok/s | 2.2.7 |
 | Inkling 2 Mini unsloth UD-Q4_K_XL | upstream llama.cpp, prefill 1.5K | 642 tok/s | 476 tok/s | 2.2.2 |
 | Qwen3.5-9B IQ4_XS | upstream llama.cpp, decode | 104 tok/s (141 with MTP) | 85.8 tok/s | 2.2.2 |
 | Qwen3.5-9B IQ4_XS | upstream llama.cpp, prefill 512 | 921 tok/s | 844 tok/s | 2.2.2 |

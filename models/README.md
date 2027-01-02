@@ -33,7 +33,7 @@ The table below is Ruby against upstream llama.cpp at 150 W, with the version ea
 | [Muse Glimmer 1.5 30B](../docs/muse-glimmer.md) (Q4_K_M) | 33.6 vs 24.6 tok/s (1.4×); 70.1 with DFlash-2 (2.8×) | 2.2.5 |
 | [Qwen3.8-27B](qwen3.8-27b/README.md) (unsloth UD-IQ3_XXS; 4 files in the README) | 36.7 vs 18.9 tok/s (1.9×); 58.8 with MTP (3.1×) | 2.2.2 |
 | [Gemma 4 26B-A4B](gemma4/README.md) (unsloth UD-Q4_K_XL) | 129 vs 80.8 tok/s (1.6×); 259 with MTP (3.2×) | 2.2.6 |
-| [Inkling 2 Mini](inkling-2-mini/README.md) (unsloth UD-Q4_K_XL; 2 files in the README) | 92.4 vs 42.2 tok/s (2.2×) | 2.2.2 |
+| [Inkling 2 Mini](inkling-2-mini/README.md) (unsloth UD-Q4_K_XL; 2 files in the README) | 98.0 vs 42.2 tok/s (2.3×) | 2.2.7 |
 | [Qwen3.5-9B](qwen3.5/README.md) (IQ4_XS) | 104 vs 85.8 tok/s (1.2×); 141 with MTP (1.6×) | 2.2.2 |
 | [Qwen3.5-4B](qwen3.5/README.md) (IQ4_XS) | 164 vs 115 tok/s (1.4×); 210 with MTP (1.8×) | 2.2.2 |
 <!-- speeds: end of models -->

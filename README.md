@@ -163,14 +163,14 @@ Thanks to [@MivraDev](https://github.com/MivraDev) for the engine ([#144](https:
 </details>
 
 <details>
-<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/680a76de1b8d08640089fab0/r60-JyW_pv4llgjEyDYj9.png" alt="Thinking Machines" width="20" height="20" align="absmiddle">&nbsp;<b>Inkling 2 Mini</b> · 92.4 tok/s · 2.2× llama.cpp · text, images</summary>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/680a76de1b8d08640089fab0/r60-JyW_pv4llgjEyDYj9.png" alt="Thinking Machines" width="20" height="20" align="absmiddle">&nbsp;<b>Inkling 2 Mini</b> · 98.0 tok/s · 2.3× llama.cpp · text, images</summary>
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (1.5K) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
-| **unsloth UD-Q4_K_XL** | 17.6 GB | **92.4 (2.2×)** | No head | **642 (1.3×)** | 0.00589 |
-| ISTA-DASLab GSQ-RCO IQ3_S | 11.4 GB | 80.5 (1.8×) | No head | 244 (0.5×) ¹ | 0.00532 |
+| **unsloth UD-Q4_K_XL** | 17.6 GB | **98.0 (2.3×)** ¹ | No head | **642 (1.3×)** | 0.00589 |
+| ISTA-DASLab GSQ-RCO IQ3_S | 11.4 GB | 90.4 (2.0×) ¹ | No head | 244 (0.5×) ² | 0.00532 |
 
-Ruby 2.2.2, one MI50 at 150 W. ¹ Slow prompts on this file are a [known issue](https://github.com/G0ldd1/ruby-gfx906/issues/24). Prefill is a 1.5K-token prompt. With an optional [DFlash2 drafter](models/inkling-2-mini/README.md#faster-writing-with-a-dflash2-drafter), Ruby 2.2.6 writes a story at 110 tok/s instead of 93 and maths at 166 instead of 94 (UD-Q4_K_XL, measured by MivraDev). Fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md). Details: [models/inkling-2-mini](models/inkling-2-mini/README.md).
+Ruby 2.2.2, one MI50 at 150 W. ¹ Ruby 2.2.7. ² Slow prompts on this file are a [known issue](https://github.com/G0ldd1/ruby-gfx906/issues/24). Prefill is a 1.5K-token prompt. With an optional [DFlash2 drafter](models/inkling-2-mini/README.md#faster-writing-with-a-dflash2-drafter), Ruby 2.2.6 writes a story at 110 tok/s instead of 93 and maths at 166 instead of 94 (UD-Q4_K_XL, measured by MivraDev). Fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md). Details: [models/inkling-2-mini](models/inkling-2-mini/README.md).
 
 </details>
 
@@ -193,6 +193,17 @@ Ruby 2.2.2, one MI50 at 150 W. ¹ With a separate MTP head file, which isn't pub
 | **IQ4_XS** | 2.48 GB | **164 (1.4×)** | **210 (1.8×)** ¹ | **1,714 (1.1×)** | 0.001308 |
 
 Ruby 2.2.2, one MI50 at 150 W. ¹ With a separate MTP head file, which isn't published yet. Images and video need the separate 676 MB BF16 projector. [Setup](models/qwen3.5/README.md) · [Measurements](bench/2.2.0.md)
+
+</details>
+
+<details>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png" alt="NVIDIA" width="20" height="20" align="absmiddle">&nbsp;<b>Nemotron-Labs-Dory2.0-4B</b> · 182 tok/s · text, images</summary>
+
+| Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with DFlash2 <img width="1000" height="0"> | Prefill (2.2K) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
+|---|--:|--:|--:|--:|--:|
+| **Q4_K_M** | 2.69 GB | **122** | **182** ¹ | **1,505** | 0.0036 |
+
+Ruby 2.2.7, one MI50 at 150 W, 2 loops. ¹ With NVIDIA's DFlash2 drafter (386 MB), average of six tasks of 512 tokens. I haven't measured llama.cpp on the card with this model. Up to 8 chats, tool calls and 262K context. Images need the Omni files. [Setup and limits](models/dory2/README.md)
 
 </details>
 <!-- speeds: end of files -->

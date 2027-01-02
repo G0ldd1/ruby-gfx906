@@ -107,9 +107,9 @@
       "images": "mmproj-BF16.gguf from the same page (ruby pull does not fetch it), runs on the CPU",
       "notes": "Text and still images; no MTP head; up to 8 requests at once (SLOTS).",
       "quants": {
-        "UD-Q4_K_XL": {"speed": "92.4 tok/s", "vram": {"weights_gb": 17.2, "buffers_gb": 4.1, "kv_kib": 32},
+        "UD-Q4_K_XL": {"speed": "98.0 tok/s", "vram": {"weights_gb": 17.2, "buffers_gb": 4.1, "kv_kib": 32},
           "files": [{"path": "Inkling-2-Mini-UD-Q4_K_XL.gguf", "size": 17629760736, "sha256": "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3"}]},
-        "GSQ-RCO-IQ3_S": {"speed": "80.5 tok/s", "repo": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF", "revision": "f0da1097633dd7c2f5733e4077cff861be122245",
+        "GSQ-RCO-IQ3_S": {"speed": "90.4 tok/s", "repo": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF", "revision": "f0da1097633dd7c2f5733e4077cff861be122245",
           "vram": {"weights_gb": 11.2, "buffers_gb": 4.1, "kv_kib": 32},
           "files": [{"path": "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf", "size": 11425259648, "sha256": "8a3515374c3cd9b65a1677b17e805bb1e32df8e98756e5f0d2fe1837d62aa4cb"}]}
       },
