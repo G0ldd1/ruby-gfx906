@@ -32,12 +32,12 @@ It's more than an inference engine. You can [plug in your own](#bring-your-own-e
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="assets/look/hero-narrow.svg">
-  <img alt="Qwen4-35B-A3B on one MI50 in tokens per second: editing 349 against 67 in llama.cpp, code 233 against 68, chat 172 against 67, all six tasks 257 against 224 in Ruby 2.2.1" src="assets/look/hero.svg" width="100%">
+  <img alt="Qwen4-35B-A3B on one MI50 with the Hotrod plug-in slot engine, tokens per second: rewrite 542, maths 413, JSON 403, code 356, tool call 350, prose 268, all six tasks together 396. llama.cpp writes 69.4." src="assets/look/hero.svg" width="100%">
 </picture>
 </p>
 
-UD-Q4_K_XL, one chat on an MI50 32 GB. Ruby 2.2.2 ran at 150 W with its [MTP head](docs/mtp-head.md). llama.cpp ran without one, at 190 W and with other prompts, on 9 December.
-[Settings and all six tasks](bench/2.2.2.md)
+UD-Q4_K_XL, one chat on an MI50 32 GB at 150 W, Ruby 2.2.6 with the [MTP head](docs/mtp-head.md). Hotrod is optional: start the server with `--engine hotrod`.
+Ruby's own engine writes 248 over the same six tasks. llama.cpp ran without MTP. [About Hotrod, and both engines task by task](engines/hotrod/README.md)
 
 **New in 2.2.6:** Agnes 3.1 Flash, Hotrod (an optional, faster engine for Qwen4 and Agnes), faster Nemotron Cascade-3 and Gemma 4, a drafter for Inkling, and splits over three and four cards. [What changed](CHANGELOG.md#226)
 
@@ -267,7 +267,7 @@ Written a faster engine for a model? Put it in front of Ruby's. You write the pa
 - **You stay in control:** you choose which files and cards it takes, and it can keep its own generation loop
 - **A safety net:** if it doesn't take a file or fails to load, Ruby's own engine runs instead
 
-[Hotrod](engines/hotrod/README.md), the faster engine for Qwen4 and Agnes that comes with Ruby, is built this way, and its code is open. Over six tasks it wrote 396 tok/s instead of 248 on Qwen4, and 295 instead of 209 on Agnes. An engine can also take pictures, a layer split over two cards and very long contexts.
+[Hotrod](engines/hotrod/README.md), the faster engine for Qwen4 and Agnes that comes with Ruby, is built this way, and its code is open. On Agnes it writes 295 tok/s instead of 209 over the same kind of six tasks. An engine can also take pictures, a layer split over two cards and very long contexts.
 LoRA adapters always use Ruby's own engine. I've tested plug-ins on a card with Qwen4 and Agnes, and on the CPU with the other models and with an engine's own generation loop.
 
 [How to plug one in](docs/engine-slot.md)
