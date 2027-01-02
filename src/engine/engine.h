@@ -25,6 +25,7 @@ constexpr int API = 1;   // raised when this file changes in a way an engine mus
 struct Card {
     int id = 0;                    // the number --cards takes
     std::string isa, pci;          // "gfx906"; "0000:03:00.0"
+    std::string uuid;              // "GPU-d65a..."
     size_t vram = 0, vram_free = 0;
 };
 
@@ -59,6 +60,8 @@ struct Info {
     int top = 0;          // the k top() goes up to (0: only logits())
     bool saves = false;   // save() / load() work
     bool own_gpu = false; // the engine talks to the card without HIP: the server then makes no HIP call of its own
+    bool equal = false;   // cut what is left of a prompt into equal pieces, not full chunks and a rest. Not for an engine that goes back inside a prompt: an edited one is then cut elsewhere than a new one
+    int run = 1;          // pieces of a prompt (of at most chunk tokens) one read() may be given together; a request is only cancelled between reads
 };
 
 struct Run { int slot; const int32_t * tok; int n; };
@@ -77,7 +80,7 @@ public:
     virtual Info info() const = 0;
     virtual void begin_thread() {}   // the first call from that thread (HIP: hipSetDevice)
 
-    // The slot's next n tokens of a prompt (n <= Info::chunk), one pass. last: the row after the final token is asked for as row 0.
+    // The slot's next n tokens of a prompt (n <= Info::chunk, or Info::run such pieces), one pass a piece. last: the row after the final token is asked for as row 0.
     virtual void read(int slot, const int32_t * tok, int n, bool last) = 0;
     // One pass over the runs: a run is a slot's next token and drafts after it. The rows are numbered through the runs in order.
     // top: the k that top() is likely to be asked for (0: whole rows), so that it can be part of the pass. A hint: any row can
@@ -131,6 +134,26 @@ struct NativeLoop {
     virtual ~NativeLoop() = default;
 };
 
+// Optional side interface, found as NativeLoop is: pictures. ids: the nx * ny negative ids that stand for the picture's rows in the
+// slot's tokens; rows: its nx * ny embeddings of n_embd floats, row by row over the grid. A picture is read whole, and no saved
+// length lies inside one. Needs Entry::can & CAN_IMAGES.
+struct ImageReader {
+    virtual void read_image(int slot, const int32_t * ids, const float * rows, int nx, int ny, bool last) = 0;
+    virtual ~ImageReader() = default;
+};
+// Optional side interface: how many chats the next step() runs together, before draft() is asked for them.
+struct Writers {
+    virtual void writers(int n) = 0;
+    virtual ~Writers() = default;
+};
+
+// Start options an engine takes itself (Entry::can); without the flag the server keeps such a start for Ruby's own engine.
+enum Can : unsigned {
+    CAN_IMAGES = 1,    // --mmproj: it is an ImageReader
+    CAN_SPLIT = 2,     // G9_SPLIT=far,home[:K]: its layers over two cards
+    CAN_HOST_KV = 4,   // G9_KV_HOST=1: the chat's rows in host RAM
+};
+
 struct Entry {
     const char * name;
     int api;      // g9plug::API as the engine was written for
@@ -138,6 +161,7 @@ struct Entry {
                   // replies match Ruby's and it is the faster one (docs/engine-slot.md)
     Offer (*check)(const Want &);
     std::unique_ptr<Engine> (*load)(const Want &, const Offer &);   // may throw: Ruby's own engine then runs
+    unsigned can = 0;   // Can: the start options it takes
 };
 inline std::vector<Entry> & entries() { static std::vector<Entry> v; return v; }
 struct Register { explicit Register(const Entry & e) { entries().push_back(e); } };

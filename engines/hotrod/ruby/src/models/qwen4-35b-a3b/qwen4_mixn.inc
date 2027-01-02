@@ -1,0 +1,143 @@
+// The hc mixer for NT = 2 .. 8 columns in one launch, every weight read once for all columns (G9_HC_FN=0: k_hc_norm_b + k_hc_down_b +
+// k_hc_up_h). Each number is k_q4_hcdown<3> + k_q4_hcup<12>'s, in their order. Design after quartz's 8-row mix kernels (hc_di / hc_upq,
+// https://github.com/iacopPBK/gfx906-quartz, MIT). Not while another stream uses the card: the barriers need all 60 blocks resident.
+__device__ unsigned long long g9_hcfn_arrive;
+static __device__ __forceinline__ void hcfn_bar() {   // every block of this launch; gridDim.x fixed at 60
+    __threadfence(); __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned long long a = atomicAdd(&g9_hcfn_arrive, 1ull), G = gridDim.x, target = (a / G + 1) * G;
+        wait_ge(&g9_hcfn_arrive, target, WAIT_HCFN);
+    }
+    __syncthreads();
+    __builtin_amdgcn_buffer_wbinvl1();
+}
+// 60 blocks (5 row groups of down x 12), all resident: norm + q8_1 of each stream | barrier | down, split-K 12 | barrier | partial sums,
+// silu, inject | barrier | up, gate, mix. Weights are loaded while a block waits. yq: [NT][hc][E / 32], yl8: [NT][RK / 32] scratch
+template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * __restrict__ Wd, size_t rg_bytes, const uint8_t * __restrict__ Wu, size_t rgu_bytes,
+        float * __restrict__ R, const float * __restrict__ bo, const float * __restrict__ inj, float * __restrict__ inj_new, const float * __restrict__ w,
+        block_q8_1 * yq, float * part, int64_t ps, int NL, float * scb, float eps, block_q8_1 * yl8, float * __restrict__ xo, block_q8_1 * __restrict__ qo) {
+    constexpr int m = 3, ks = 12, NSB = Q4_E / 64, NI = (NSB + 4 * m - 1) / (4 * m), NY = Q4_RK / 32 * 9;
+    const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64, b = blockIdx.x;
+    const int bx = b % 5, by = b / 5, s = by / m, p = by % m;
+    uint32_t wv[NI][17];
+    const uint8_t * base = Wd + (size_t) bx * rg_bytes;
+#pragma unroll
+    for (int i = 0; i < NI; ++i) { const int js = p * 4 + wave + i * 4 * m; if (js < NSB) q8v4_load(base + (size_t) (s * NSB + js) * 17 * 256, lane, wv[i]); }
+    if (b < NT * Q4_HC) {
+        __shared__ float sh[4];
+        const int c = b % Q4_HC, t = b / Q4_HC;
+        float4 * x4 = (float4 *) (R + ((int64_t) t * Q4_HC + c) * Q4_E) + 2 * tid; const float4 * w4 = (const float4 *) (w + (int64_t) c * Q4_E) + 2 * tid;
+        const float wi = bo ? 2.0f * (1.0f / (1.0f + expf(-inj[t * Q4_HC + c]))) : 0.0f;
+        const float4 xa = x4[0], xb = x4[1], wa = w4[0], wb = w4[1];
+        float v[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+        const float wv8[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+        if (bo) {
+            const float4 * b4 = (const float4 *) (bo + (int64_t) t * Q4_E) + 2 * tid; const float4 ba = b4[0], bb = b4[1];
+            const float bv[8] = {ba.x, ba.y, ba.z, ba.w, bb.x, bb.y, bb.z, bb.w};
+#pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] += bv[k] * wi;
+            x4[0] = make_float4(v[0], v[1], v[2], v[3]); x4[1] = make_float4(v[4], v[5], v[6], v[7]);
+        }
+        float ss = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
+        ss = block_sum<256>(ss, sh);
+        const float sc = rsqrtf(ss / Q4_E + eps);
+        if (tid == 0) scb[t * Q4_HC + c] = sc;
+        float y[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) y[k] = sc * v[k] * wv8[k];
+        q8_1_store8(y, yq + ((int64_t) t * Q4_HC + c) * (Q4_E / 32), tid);
+    }
+    hcfn_bar();
+    {
+        __shared__ int yl[NT][4][NI][18];
+        __shared__ float red[NT][4][64];
+        for (int k = lane; k < NT * NI * 18; k += 64) {
+            const int t = k / (NI * 18), i = k / 18 % NI, js = p * 4 + wave + i * 4 * m;
+            if (js < NSB) yl[t][wave][i][k % 18] = ((const int *) (yq + ((int64_t) t * Q4_HC + s) * (Q4_E / 32) + 2 * js))[k % 18];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int i = 0; i < NI; ++i) if (p * 4 + wave + i * 4 * m < NSB) q8v4_dot(wv[i], yl[t][wave][i], acc);
+            red[t][wave][lane] = acc;
+        }
+        __syncthreads();
+        const int row = bx * 64 + lane;
+        if (row < NL) for (int t = wave; t < NT; t += 4) part[by * ps + (int64_t) t * NL + row] = ((red[t][0][lane] + red[t][1][lane]) + red[t][2][lane]) + red[t][3][lane];
+    }
+    const bool up = b < Q4_E / 64;
+    const int c = b * 64 + lane;   // stream = wave
+    uint32_t wu[Q4_RK / 64][17]; float x[NT], wc = 0;
+    if (up) {
+        const uint8_t * bu = Wu + (size_t) (wave * (Q4_E / 64) + b) * rgu_bytes;
+#pragma unroll
+        for (int j = 0; j < Q4_RK / 64; ++j) q8v4_load(bu + (size_t) j * 17 * 256, lane, wu[j]);
+        wc = w[(int64_t) wave * Q4_E + c];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) x[t] = __hip_atomic_load(R + ((int64_t) t * Q4_HC + wave) * Q4_E + c, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    hcfn_bar();
+    __shared__ int yg[NT * NY];
+    auto lo = [&](int t) {
+        const float * q0 = part + (int64_t) t * NL;
+        float pv[ks], pi[ks];
+#pragma unroll
+        for (int q = 0; q < ks; ++q) pv[q] = q0[q * ps + tid];
+        const bool in = tid < Q4_HC && (NT != 2 || b == 0);
+        if (in) {
+#pragma unroll
+            for (int q = 0; q < ks; ++q) pi[q] = q0[q * ps + Q4_RK + tid];
+        }
+        float a = 0.0f;
+#pragma unroll
+        for (int q = 0; q < ks; ++q) a += pv[q];
+        const float v = a * (1.0f / (float) Q4_HC);
+        q8_1_store_f(v / (1.0f + expf(-v)), (NT == 2 ? (block_q8_1 *)yg : yl8) + t * (Q4_RK / 32), tid);
+        if (in) {
+            float e = 0.0f;
+#pragma unroll
+            for (int q = 0; q < ks; ++q) e += pi[q];
+            inj_new[t * Q4_HC + tid] = e * (1.0f / (float) Q4_HC);
+        }
+    };
+    if constexpr (NT == 2) {
+        // The second grid barrier already published every down partial.
+        // Rebuild the two rank vectors in each consuming block's LDS,
+        // trading L2 reads for one grid barrier and the global Q8 staging.
+        // Only block zero writes the next layer's injection weights.
+        if (!up) return;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) lo(t);
+    } else {
+        if (b >= 60 - NT) lo(59 - b);
+        hcfn_bar();
+        if (!up) return;
+        for (int k = tid; k < NT * NY; k += 256) yg[k] = ((const int *) yl8)[k];
+    }
+    float sc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) sc[t] = scb[t * Q4_HC + wave];
+    __shared__ float gs[NT][Q4_HC][64];
+    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float g = 0.0f;
+#pragma unroll
+        for (int j = 0; j < Q4_RK / 64; ++j) q8v4_dot(wu[j], yg + t * NY + j * 18, g);
+        const float xn = sc[t] * x[t] * wc;
+        gs[t][wave][lane] = xn * (1.0f / (1.0f + expf(-g)));
+    }
+    __syncthreads();
+    for (int t = wave; t < NT; t += 4) {
+        float a = 0.0f;
+#pragma unroll
+        for (int k = 0; k < Q4_HC; ++k) a += gs[t][k][lane];
+        a *= 1.0f / (float) Q4_HC;
+        xo[(int64_t) t * Q4_E + c] = a;
+        q8_1_store_f(a, qo + (int64_t) t * (Q4_E / 32), c);
+    }
+}

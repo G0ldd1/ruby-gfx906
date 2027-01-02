@@ -46,8 +46,8 @@ inline std::vector<Card> list_cards(const std::string & root = "/sys") {
     for (int n : nodes) {
         std::ifstream f(base + "/" + std::to_string(n) + "/properties");
         std::string k;
-        unsigned long long v, simd = 0, ver = 0, loc = 0, dom = 0;
-        while (f >> k >> v) { if (k == "simd_count") simd = v; else if (k == "gfx_target_version") ver = v; else if (k == "location_id") loc = v; else if (k == "domain") dom = v; }
+        unsigned long long v, simd = 0, ver = 0, loc = 0, dom = 0, uid = 0;
+        while (f >> k >> v) { if (k == "simd_count") simd = v; else if (k == "gfx_target_version") ver = v; else if (k == "location_id") loc = v; else if (k == "domain") dom = v; else if (k == "unique_id") uid = v; }
         if (simd == 0 || ver == 0) continue;   // the CPU
         Card c;
         char b[64];
@@ -58,6 +58,8 @@ inline std::vector<Card> list_cards(const std::string & root = "/sys") {
         const std::string dev = root + "/bus/pci/devices/" + c.pci;
         c.vram = number(dev + "/mem_info_vram_total");
         c.vram_free = c.vram - std::min(c.vram, number(dev + "/mem_info_vram_used"));
+        snprintf(b, sizeof b, "GPU-%016llx", uid);
+        c.uuid = b;
         all.push_back(c);
     }
     for (const char * var : {"ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"}) {
@@ -66,6 +68,8 @@ inline std::vector<Card> list_cards(const std::string & root = "/sys") {
         std::vector<Card> some;
         std::istringstream in(e);
         for (std::string x; std::getline(in, x, ',');) {
+            const auto u = std::find_if(all.begin(), all.end(), [&](const Card & c) { return c.uuid == x; });   // the runtime's own name of a card
+            if (u != all.end()) { some.push_back(*u); continue; }
             char * end = nullptr;
             const long i = strtol(x.c_str(), &end, 10);
             if (x.empty() || *end) return {};

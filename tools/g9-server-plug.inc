@@ -26,7 +26,8 @@ public:
     PlugEngine(const std::string & path, std::unique_ptr<g9plug::Engine> e, std::string name, PlugFamily family,
                bool native, int drafts)
         : e_(std::move(e)), i_(e_->info()), name_(std::move(name)), fam_(family),
-          native_(native ? dynamic_cast<g9plug::NativeLoop *>(e_.get()) : nullptr), drafts_(drafts) {
+          native_(native ? dynamic_cast<g9plug::NativeLoop *>(e_.get()) : nullptr), pic_(dynamic_cast<g9plug::ImageReader *>(e_.get())),
+          writers_(dynamic_cast<g9plug::Writers *>(e_.get())), drafts_(drafts) {
         tx = std::make_unique<Text>(path);
         if (native && !native_) fprintf(stderr, "g9-server: engine %s has no generation loop of its own; G9_ENGINE_LOOP=1 changes nothing\n", name_.c_str());
         if (i_.n_vocab != tx->n_vocab()) throw std::runtime_error("its vocabulary is " + std::to_string(i_.n_vocab) + " tokens, the file's " + std::to_string(tx->n_vocab()));
@@ -68,7 +69,8 @@ public:
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
         if (T.empty()) throw std::runtime_error("empty prompt");
         if ((int) T.size() + 8 > i_.n_ctx) throw std::runtime_error("prompt longer than the context (" + std::to_string(i_.n_ctx) + ")");
-        if (!r.imgs.empty()) throw std::runtime_error("the engine " + name_ + " takes text only");
+        if (!r.imgs.empty() && !pic_) throw std::runtime_error("the engine " + name_ + " takes text only");
+        for (const ImgSpan & im : r.imgs) if (im.seq || !im.embd || im.at < 0 || im.at + im.nx * im.ny >= (int) T.size()) throw std::runtime_error("internal: a picture outside the prompt");
         auto j = std::make_shared<Job>();
         j->T = T; j->r = r;
         { std::lock_guard<std::mutex> lk(qm_); if (stop_) throw std::runtime_error("the server is stopping"); q_.push_back(j); }
@@ -284,13 +286,25 @@ private:
         Job & j = *S.job;
         if (j.cancel || j.gone()) { j.out.finish = "cancelled"; end(S); return; }   // what was read is kept
         const int N = (int) S.T.size(), a = (int) S.cur.size();
-        const bool cut = S.first && i_.saves && N > SAVE_MIN;
-        const int keep = cut && j.r.tool_prefix > SAVE_MIN && j.r.tool_prefix < N - 1 ? j.r.tool_prefix : 0;
-        const int e = a < keep ? keep : cut && a < N - 1 ? N - 1 : N, n = std::min(i_.chunk, e - a);
-        e_->read(S.id, &S.T[a], n, a + n == N);
+        const bool cut = S.first && i_.saves && N > 1, kept = cut && N > SAVE_MIN;   // a short prompt is read in the same two parts, not saved
+        const int keep = kept && j.r.imgs.empty() && j.r.tool_prefix > SAVE_MIN && j.r.tool_prefix < N - 1 ? j.r.tool_prefix : 0;
+        int e = a < keep ? keep : cut && a < N - 1 ? N - 1 : N, n = 0;
+        const ImgSpan * pic = nullptr;   // the first picture from a on: read whole, and the text before it ends where it begins
+        for (const ImgSpan & im : j.r.imgs) if (im.at >= a && (!pic || im.at < pic->at)) pic = &im;
+        if (pic && pic->at == a) {
+            n = pic->nx * pic->ny;
+            pic_->read_image(S.id, &S.T[a], pic->embd->data(), pic->nx, pic->ny, a + n == N);
+        } else {
+            if (pic) e = std::min(e, pic->at);
+            // Info::equal: as Ruby's own prefill cuts a range. Other pieces are other rounding, and now and then another word
+            const int pieces = (e - a + i_.chunk - 1) / i_.chunk;
+            // a run of them in one read where the engine asks for it: their sizes stay as they were (the larger ones come first)
+            for (int k = 0, left = e - a; k < std::min(pieces, std::max(1, i_.run)); ++k) { const int m = i_.equal ? (left + pieces - k - 1) / (pieces - k) : std::min(left, i_.chunk); n += m; left -= m; }
+            e_->read(S.id, &S.T[a], n, a + n == N);
+        }
         S.cur.insert(S.cur.end(), S.T.begin() + a, S.T.begin() + a + n);
         if (S.first) { live_[S.id].n_prompt_processed = a + n - j.out.n_reused; g_pf.mark(S.id, a + n); }
-        if (cut && (a + n == N - 1 || a + n == keep)) S.ck->save(S.cur);
+        if (kept && (a + n == N - 1 || a + n == keep)) S.ck->save(S.cur);
         if (a + n < N) return;
         S.ready = true;
         if (S.first) {
@@ -511,6 +525,7 @@ private:
         std::vector<g9plug::Run> runs;
         int left = i_.rows - (int) g.size(), top = 0;
         bool whole = false;
+        if (writers_) writers_->writers((int) g.size());
         for (Slot * p : g) {
             Slot & S = *p;
             Job & j = *S.job;
@@ -546,12 +561,12 @@ private:
                 t.more = emit(S, u);
                 if (!t.more || j.wrap) break;
             }
-            // With native generation enabled, ordinary fallback keeps the same prefix at a stop.
-            // A draft that filled the thinking budget is also left pending for close_think().
-            const bool discard_stop = native_ && !t.more;
+            // The token that ends a reply is never kept, whether it was a guess or not: the next turn then goes on from the same
+            // place as with Ruby's own engine. A draft that filled the thinking budget is left pending for close_think().
+            const bool discard_stop = !t.more;
             t.keep = discard_stop || (t.more && j.wrap) ? k : 1 + k;
             if (t.more && j.wrap) S.y = S.d[k];
-            const int accepted = discard_stop ? k - 1 : k;
+            const int accepted = native_ && discard_stop ? k - 1 : k;   // as the native loop counts
             j.out.cycles += nd > 0; j.out.accepted += accepted;
             j.out.by[0].cycles += nd > 0; j.out.by[0].tokens += nd; j.out.by[0].kept += accepted;
             row += 1 + nd;
@@ -591,6 +606,8 @@ private:
     const std::string name_;
     const PlugFamily fam_;
     g9plug::NativeLoop * const native_;
+    g9plug::ImageReader * const pic_;
+    g9plug::Writers * const writers_;
     const int drafts_;
     std::vector<Slot> S_;
     std::unique_ptr<LiveSlot[]> live_;
@@ -607,7 +624,8 @@ private:
 
 // The plugged-in engine for this file, card and start options, loaded, or null: Ruby's own engine runs then. not_for: a start
 // option the plug-in point has no part for, or empty.
-static std::unique_ptr<GenEngine> plug_engine(g9plug::Want w, PlugFamily family, int card, const std::string & not_for, int & n_ctx, int & drafts) {
+// need: the options only some engines take (g9plug::Can), for_what: their names.
+static std::unique_ptr<GenEngine> plug_engine(g9plug::Want w, PlugFamily family, int card, const std::string & not_for, unsigned need, const std::string & for_what, int & n_ctx, int & drafts) {
     const std::string & mode = engine_mode ? *engine_mode : engine_env_mode;
     const std::vector<g9plug::Entry> v = g9plug::to_try(mode);
     const bool named = mode != "auto" && mode != "off";
@@ -639,6 +657,7 @@ static std::unique_ptr<GenEngine> plug_engine(g9plug::Want w, PlugFamily family,
         const std::string tag = std::string("engine ") + e.name;
         try {
             if (e.api != g9plug::API) throw std::runtime_error("written for version " + std::to_string(e.api) + " of the plug-in point, this is " + std::to_string(g9plug::API));
+            if (need & ~e.can) throw std::runtime_error("not with " + for_what);
             const g9plug::Offer o = e.check(w);
             if (!o.no.empty()) throw std::runtime_error(o.no);
             if (o.n_ctx < 256 || o.n_ctx > w.n_ctx || (w.ctx_given && o.n_ctx < w.n_ctx)) throw std::runtime_error("no room for a context of " + std::to_string(w.n_ctx) + " tokens");

@@ -3975,9 +3975,16 @@ static int run(int argc, char ** argv) {
         {   // an engine written for this file and card goes first, before any HIP call; without one everything below is as ever
             const char * ad = getenv("G9_ADAPTER");
             const bool many = cards_arg.find(',') != std::string::npos;
-            std::string not_for = !mmproj.empty() ? "--mmproj" : ad && *ad && strcmp(ad, "off") ? "--adapter" : many ? "--cards of two or more" : !dflash_path.empty() ? "--dflash" :
+            std::string not_for = ad && *ad && strcmp(ad, "off") ? "--adapter" : many ? "--cards of two or more" : !dflash_path.empty() ? "--dflash" :
                                   edit_checkpoint ? "--edit-checkpoint" : sys_checkpoint ? "--sys-checkpoint" : chat_resume_mb > 0 ? "--chat-resume" : "";
-            for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_KV_HOST"}) if (const char * e = getenv(v); not_for.empty() && e && *e && strcmp(e, "0")) not_for = v;
+            const auto set = [](const char * v) { const char * e = getenv(v); return e && *e && strcmp(e, "0"); };
+            for (const char * v : {"G9_TSPLIT", "G9_RSPLIT"}) if (not_for.empty() && set(v)) not_for = v;
+            unsigned need = 0;   // what only some plugged-in engines take
+            std::string for_what;
+            const auto needs = [&](bool on, unsigned can, const char * what) { if (on) { need |= can; for_what += (for_what.empty() ? "" : ", ") + std::string(what); } };
+            needs(!mmproj.empty(), g9plug::CAN_IMAGES, "--mmproj");
+            needs(set("G9_SPLIT"), g9plug::CAN_SPLIT, "G9_SPLIT");
+            needs(set("G9_KV_HOST"), g9plug::CAN_HOST_KV, "G9_KV_HOST");
             // The plug-in sees the unmodified GGUF. Only the native engine applies the stack.
             if (not_for.empty() && !adapter_specs.empty()) not_for = "--lora";
             const GlimmerKvMode gl_kv = arch == Arch::GLIMMER ? glimmer_kv_env(kv_type) : GlimmerKvMode::F16;   // --kv or G9_KV
@@ -3987,7 +3994,7 @@ static int run(int argc, char ** argv) {
             g9plug::Want w;
             w.path = argv[1]; w.file = &ff; w.n_ctx = n_ctx; w.ctx_given = ctx_given; w.slots = n_slots; w.drafts = mtp_d < 0 ? -1 : mtp_d;
             w.mtp_file = mtp_file; w.kv_q8 = kv_type == 1 || gl_kv == GlimmerKvMode::Q8_0; w.hip_in_use = rag.any();
-            engp = plug_engine(w, plug_family(arch, cascade), many || cards_arg.empty() ? 0 : std::stoi(cards_arg), not_for, n_ctx, mtp_d);
+            engp = plug_engine(w, plug_family(arch, cascade), many || cards_arg.empty() ? 0 : std::stoi(cards_arg), not_for, need, for_what, n_ctx, mtp_d);
             if (engine_check && !engp) { fprintf(stderr, "g9-server: --engine-check: no plugged-in engine to check\n"); return 2; }
         }
         if (!engp) {   // the context Ruby's own engine has room for, and its drafter

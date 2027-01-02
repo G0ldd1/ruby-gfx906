@@ -13,6 +13,7 @@ Not released yet.
 
 - **Nemotron Cascade-3** writes 223 tok/s instead of 153 over six tasks, with the same replies. Measured by slvragon on one MI50 at 150 W with IQ4_NL. `G9_CASCADE_ONE=0` goes back. By slvragon ([#162](https://github.com/G0ldd1/ruby-gfx906/pull/162)).
 - **Gemma 4 26B-A4B** writes 259 tok/s instead of 216 with its MTP head, and 129 instead of 119 without. It reads 8,358 tokens at 2,223 tok/s instead of 1,933. Measured by slvragon on one MI50 at 150 W with UD-Q4_K_XL. Replies can be worded differently from 2.2.5's. By slvragon ([#168](https://github.com/G0ldd1/ruby-gfx906/pull/168)).
+- **hotrod, a second, faster engine for Qwen4-35B-A3B**, off unless you start the server with `--engine hotrod`: 396 tok/s instead of 248 over six tasks, with the same replies. One MI50 at 150 W, UD-Q4_K_XL with the separate MTP head, one chat. [What it needs](engines/hotrod/README.md)
 - **Qwen4-35B-A3B** in g9-server keeps its launch arguments in VRAM and fetches kernel code ahead. `G9_R23_KARG=0` and `G9_R23_CODE=0` go back. Found by slvragon ([#163](https://github.com/G0ldd1/ruby-gfx906/pull/163)).
 
 - **Inkling 2 Mini** can write with [Inco's DFlash2 drafter](models/inkling-2-mini/README.md#faster-writing-with-a-dflash2-drafter): 110 tok/s instead of 93 on a story and 166 instead of 94 on maths, with the same replies. Measured by slvragon on one MI50 at 150 W with UD-Q4_K_XL. One chat, off unless you give it the file with `--dflash`. Checking drafts also costs less without it. By slvragon ([#176](https://github.com/G0ldd1/ruby-gfx906/pull/176)).

@@ -3,7 +3,7 @@
 An engine written for one model file on one kind of card can run behind Ruby's server. Ruby keeps the APIs, chat templates, tool
 calls, stop strings, slots, queue and streaming. Ruby picks each token, or the engine keeps [its own generation loop](#an-engine-with-its-own-generation-loop).
 
-Ruby comes with no such engine. The plug-in point has been tested on a card with a private one for Qwen4. The other models, and an engine's
+Ruby comes with one, [hotrod, for Qwen4](../engines/hotrod/README.md), and uses it only when you ask for it. The other models, and an engine's
 own loop, have only been tested on the CPU with a made-up engine that writes each model's real format.
 
 ## What the server does
@@ -20,8 +20,14 @@ runs. If none does, or loading fails, Ruby's own engine runs as always, and the 
 
 `G9_ENGINE` sets the same as `--engine`.
 
-A plugged-in engine is not used with `--mmproj`, `--adapter`, `--lora`, `--kv tq4`, `--dflash`, `--chat-resume`, `--sys-checkpoint`, `--edit-checkpoint`, two
-or more cards, or `G9_KV_HOST`. Text only, so no images either.
+A plugged-in engine is not used with `--adapter`, `--lora`, `--kv tq4`, `--dflash`, `--chat-resume`, `--sys-checkpoint`, `--edit-checkpoint`,
+`--cards` with two or more, `G9_TSPLIT` or `G9_RSPLIT`. Three more options need an engine that says it takes them, in the last field of its entry:
+
+| Option | Flag | What the engine does |
+|---|---|---|
+| `--mmproj` | `CAN_IMAGES` | implements `g9plug::ImageReader`: Ruby turns the picture into rows, the engine reads them in place |
+| `G9_SPLIT=far,home[:K]` | `CAN_SPLIT` | puts its layers on two cards |
+| `G9_KV_HOST=1` | `CAN_HOST_KV` | keeps the chat's rows in host RAM, for very long contexts |
 
 It works for every chat model Ruby runs: Qwen4, Qwen3.8, Qwen3.5, Muse Glimmer, NemoChonk, Nemotron Cascade-3, Inkling, Gemma 4 and Flint. Each of
 them writes its thinking, tool calls and message ends in its own way. Ruby handles that, so an engine only returns the model's tokens. A model
