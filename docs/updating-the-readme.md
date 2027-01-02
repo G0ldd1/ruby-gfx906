@@ -13,7 +13,7 @@ It needs Python and nothing else: no card, no packages.
 
 | It writes | Where |
 |---|---|
-| The chart, the model list and every file's table | [README.md](../README.md), between `<!-- speeds: ... -->` marks |
+| The chart and every model's table | [README.md](../README.md), between `<!-- speeds: ... -->` marks |
 | Decode against llama.cpp | [models/README.md](../models/README.md), between its marks |
 | Ruby against other engines | [docs/faq.md](faq.md), between its marks |
 | What `ruby catalog` shows | `"speed"` in [models/manifest.json](../models/manifest.json) |

@@ -29,50 +29,25 @@ Nemotron Cascade, Inkling and Gemma 4 GGUF files with its own GPU kernels, and s
 
 It's more than an inference engine. You can [plug in your own](#bring-your-own-engine): Ruby gives it the APIs, tool calls, streaming and apps, and the engine stays yours.
 
-<!-- speeds: chart, from models/speeds.json by scripts/readme.py -->
 <p>
 <picture>
-  <source media="(max-width: 600px)" srcset="assets/look/versus-narrow.svg">
-  <img alt="Ruby against llama.cpp on one MI50, tokens per second. Writing: NemoChonk Nano 95B-A7B with MTP 79.1 against 55.1, Agnes 3.1 Flash 42B-A4B with MTP 178 against 50.5, Qwen4-35B-A3B with MTP 257 against 69.4, Nemotron-Labs-Cascade-3 30B-A3B 194 against 111, Muse Glimmer 1.5 30B with DFlash-2 70.1 against 24.6, Qwen3.8-27B with MTP 58.8 against 18.9, Gemma 4 26B-A4B with MTP 259 against 80.8, Inkling 2 Mini 92.4 against 42.2, Qwen3.5-9B 104 against 85.8, Qwen3.5-4B 164 against 115. Reading a prompt: NemoChonk Nano 95B-A7B 616 against 501, Agnes 3.1 Flash 42B-A4B 1,738 against 849, Qwen4-35B-A3B 2,207 against 1,102, Nemotron-Labs-Cascade-3 30B-A3B 1,039 against 1,075, Muse Glimmer 1.5 30B 412 against 273, Qwen3.8-27B 307 against 211, Gemma 4 26B-A4B 1,735 against 1,319, Inkling 2 Mini 642 against 476, Qwen3.5-9B 921 against 844, Qwen3.5-4B 1,714." src="assets/look/versus.svg" width="100%">
+  <source media="(max-width: 600px)" srcset="assets/look/hero-narrow.svg">
+  <img alt="Qwen4-35B-A3B on one MI50 in tokens per second: editing 349 against 67 in llama.cpp, code 233 against 68, chat 172 against 67, all six tasks 257 against 224 in Ruby 2.2.1" src="assets/look/hero.svg" width="100%">
 </picture>
 </p>
 
-Ruby 2.2.6, 2.2.5, 2.2.2 and upstream llama.cpp, one chat on the same MI50 32 GB and the same files, at 150 W. llama.cpp ran without MTP or a drafter. Gemma 4 26B-A4B was measured by MivraDev. Nemotron-Labs-Cascade-3 30B-A3B's writing speed was measured by MivraDev.
-[How the numbers were measured](docs/faq.md#how-were-the-numbers-measured)
-<!-- speeds: end of chart -->
+UD-Q4_K_XL, one chat on an MI50 32 GB. Ruby 2.2.2 ran at 150 W with its [MTP head](docs/mtp-head.md). llama.cpp ran without one, at 190 W and with other prompts, on 9 December.
+[Settings and all six tasks](bench/2.2.2.md)
 
 **New in 2.2.6:** Agnes 3.1 Flash, Hotrod (an optional, faster engine for Qwen4 and Agnes), faster Nemotron Cascade-3 and Gemma 4, a drafter for Inkling, and splits over three and four cards. [What changed](CHANGELOG.md#226)
 
 ## Models
 
-Largest first. Speeds are for one chat on one MI50 at 150 W, "against" is upstream llama.cpp without MTP on the same file and card.
-
-<!-- speeds: models, from models/speeds.json by scripts/readme.py -->
-| Model | Takes | Writes, tok/s | Against llama.cpp | Reads, tok/s | Against llama.cpp |
-|---|---|--:|--:|--:|--:|
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/634c17653d11eaedd88b314d/9OgyfKstSZtbmsmuG8MbU.png" alt="Mistral AI" width="20" height="20" align="absmiddle">&nbsp;[**NemoChonk Nano 95B-A7B**](models/nemochonk/README.md) | text | **79.1** with MTP | 1.4× | **616** | 1.2× |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/695fa41c18729d7dc9a21b5c/91L1ZXlyTEwq0iMNLjNgJ.png" alt="Agnes AI" width="20" height="20" align="absmiddle">&nbsp;[**Agnes 3.1 Flash 42B-A4B**](models/agnes-3.1-flash/README.md) | text, images | **178** with MTP | 3.5× | **1,738** | 2.0× |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/650bb539ba3bc336065efadd/kMhNB7BzPxsPBeg0Kc982.png" alt="Cloudflare" width="20" height="20" align="absmiddle">&nbsp;[**Clef-2**](models/clef-2/README.md) · experimental | picks from a list of choices | – | – | – | – |
-| <img src="assets/look/flint.png" alt="RecursiveSI" width="20" height="20" align="absmiddle">&nbsp;[**Flint 40B**](models/flint/README.md) · experimental | text | **132** | 1.6× | **1,838** | 1.4× |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;[**Qwen4-35B-A3B**](models/qwen4-35b-a3b/README.md) | text, images, video | **257** with MTP | 3.7× | **2,207** | 2.0× |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png" alt="NVIDIA" width="20" height="20" align="absmiddle">&nbsp;[**Nemotron-Labs-Cascade-3 30B-A3B**](models/nemotron-cascade3/README.md) | text | **194** | 1.7× | **1,039** | 1.0× |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/64c115d1f661ace7c4022432/EbzfQisFJBEcKWDWLyV5O.png" alt="Meta" width="20" height="20" align="absmiddle">&nbsp;[**Muse Glimmer 1.5 30B**](docs/muse-glimmer.md) | text, images | **70.1** with DFlash-2 | 2.8× | **412** | 1.5× |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;[**Qwen3.8-27B**](models/qwen3.8-27b/README.md) | text, images, video | **58.8** with MTP | 3.1× | **307** | 1.5× |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/5dd96eb166059660ed1ee413/WtA3YYitedOr9n02eHfJe.png" alt="Google" width="20" height="20" align="absmiddle">&nbsp;[**Gemma 4 26B-A4B**](models/gemma4/README.md) | text, images | **259** with MTP | 3.2× | **1,735** | 1.3× |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/680a76de1b8d08640089fab0/r60-JyW_pv4llgjEyDYj9.png" alt="Thinking Machines" width="20" height="20" align="absmiddle">&nbsp;[**Inkling 2 Mini**](models/inkling-2-mini/README.md) | text, images | **92.4** | 2.2× | **642** | 1.3× |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;[**Qwen3.5-9B**](models/qwen3.5/README.md) | text, images, video | **104** | 1.2× | **921** | 1.1× |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;[**Qwen3.5-4B**](models/qwen3.5/README.md) | text, images, video | **164** | 1.4× | **1,714** | 1.1× |
-<!-- speeds: end of models -->
-
-[7 fine-tunes](docs/fine-tunes.md) are tested too.
-
-### Every file tested
-
-Click a model for its quants, sizes and quality. Brackets show the speed-up over llama.cpp. A lower KLD means closer agreement with it.
+Click a model for its files. The models with the most parameters come first. Speeds are for one chat on one MI50 at 150 W. NemoChonk, Agnes, Qwen4, Qwen3.8 and Gemma 4 are shown with MTP, Muse Glimmer with its drafter.
 
 <!-- speeds: files, from models/speeds.json by scripts/readme.py -->
 <details>
-<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/634c17653d11eaedd88b314d/9OgyfKstSZtbmsmuG8MbU.png" alt="Mistral AI" width="20" height="20" align="absmiddle">&nbsp;<b>NemoChonk Nano 95B-A7B</b> · 1 file</summary>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/634c17653d11eaedd88b314d/9OgyfKstSZtbmsmuG8MbU.png" alt="Mistral AI" width="20" height="20" align="absmiddle">&nbsp;<b>NemoChonk Nano 95B-A7B</b> · 79.1 tok/s · 1.4× llama.cpp · text</summary>
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
@@ -85,7 +60,7 @@ Thanks to [@akashskypatel](https://github.com/akashskypatel) for the engine ([#1
 </details>
 
 <details>
-<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/695fa41c18729d7dc9a21b5c/91L1ZXlyTEwq0iMNLjNgJ.png" alt="Agnes AI" width="20" height="20" align="absmiddle">&nbsp;<b>Agnes 3.1 Flash 42B-A4B</b> · 1 file</summary>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/695fa41c18729d7dc9a21b5c/91L1ZXlyTEwq0iMNLjNgJ.png" alt="Agnes AI" width="20" height="20" align="absmiddle">&nbsp;<b>Agnes 3.1 Flash 42B-A4B</b> · 178 tok/s · 3.5× llama.cpp · text, images</summary>
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
@@ -96,7 +71,7 @@ Ruby 2.2.6, one MI50 at 150 W. ¹ With the MTP head in the file, average of six 
 </details>
 
 <details>
-<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/650bb539ba3bc336065efadd/kMhNB7BzPxsPBeg0Kc982.png" alt="Cloudflare" width="20" height="20" align="absmiddle">&nbsp;<b>Clef-2</b> · 1 file · experimental</summary>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/650bb539ba3bc336065efadd/kMhNB7BzPxsPBeg0Kc982.png" alt="Cloudflare" width="20" height="20" align="absmiddle">&nbsp;<b>Clef-2</b> · picks from a list of choices · experimental</summary>
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Weights on GPU <img width="1000" height="0"> | Projector <img width="1000" height="0"> | Context tested <img width="1000" height="0"> | Labels matched <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
@@ -107,7 +82,7 @@ Clef scores supplied choices with one inference at a time. The reference check i
 </details>
 
 <details>
-<summary><img src="assets/look/flint.png" alt="RecursiveSI" width="20" height="20" align="absmiddle">&nbsp;<b>Flint 40B</b> · 1 file · experimental</summary>
+<summary><img src="assets/look/flint.png" alt="RecursiveSI" width="20" height="20" align="absmiddle">&nbsp;<b>Flint 40B</b> · 132 tok/s · 1.6× llama.cpp · text · experimental</summary>
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
@@ -118,7 +93,7 @@ Ruby 2.2.2, one MI50 at 150 W. Flint missed the quality target and can repeat to
 </details>
 
 <details>
-<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;<b>Qwen4-35B-A3B</b> · 7 files</summary>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;<b>Qwen4-35B-A3B</b> · 257 tok/s · 3.7× llama.cpp · text, images, video</summary>
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
@@ -135,7 +110,7 @@ Ruby 2.2.2, one MI50 at 150 W. ¹ Ruby 2.2.3. Tasks of up to 400 tokens. ² Ruby
 </details>
 
 <details>
-<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png" alt="NVIDIA" width="20" height="20" align="absmiddle">&nbsp;<b>Nemotron-Labs-Cascade-3 30B-A3B</b> · 1 file</summary>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png" alt="NVIDIA" width="20" height="20" align="absmiddle">&nbsp;<b>Nemotron-Labs-Cascade-3 30B-A3B</b> · 194 tok/s · 1.7× llama.cpp · text</summary>
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
@@ -148,7 +123,7 @@ Thanks to [@akashskypatel](https://github.com/akashskypatel) for the engine ([#1
 </details>
 
 <details>
-<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/64c115d1f661ace7c4022432/EbzfQisFJBEcKWDWLyV5O.png" alt="Meta" width="20" height="20" align="absmiddle">&nbsp;<b>Muse Glimmer 1.5 30B</b> · 1 file</summary>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/64c115d1f661ace7c4022432/EbzfQisFJBEcKWDWLyV5O.png" alt="Meta" width="20" height="20" align="absmiddle">&nbsp;<b>Muse Glimmer 1.5 30B</b> · 70.1 tok/s · 2.8× llama.cpp · text, images</summary>
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with DFlash-2 <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
@@ -161,7 +136,7 @@ Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the engine,
 </details>
 
 <details>
-<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;<b>Qwen3.8-27B</b> · 4 files</summary>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;<b>Qwen3.8-27B</b> · 58.8 tok/s · 3.1× llama.cpp · text, images, video</summary>
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
@@ -175,7 +150,7 @@ Ruby 2.2.2, one MI50 at 150 W. ¹ Older runs on development builds, 30 November 
 </details>
 
 <details>
-<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/5dd96eb166059660ed1ee413/WtA3YYitedOr9n02eHfJe.png" alt="Google" width="20" height="20" align="absmiddle">&nbsp;<b>Gemma 4 26B-A4B</b> · 1 file</summary>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/5dd96eb166059660ed1ee413/WtA3YYitedOr9n02eHfJe.png" alt="Google" width="20" height="20" align="absmiddle">&nbsp;<b>Gemma 4 26B-A4B</b> · 259 tok/s · 3.2× llama.cpp · text, images</summary>
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
@@ -188,7 +163,7 @@ Thanks to [@MivraDev](https://github.com/MivraDev) for the engine ([#144](https:
 </details>
 
 <details>
-<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/680a76de1b8d08640089fab0/r60-JyW_pv4llgjEyDYj9.png" alt="Thinking Machines" width="20" height="20" align="absmiddle">&nbsp;<b>Inkling 2 Mini</b> · 2 files</summary>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/680a76de1b8d08640089fab0/r60-JyW_pv4llgjEyDYj9.png" alt="Thinking Machines" width="20" height="20" align="absmiddle">&nbsp;<b>Inkling 2 Mini</b> · 92.4 tok/s · 2.2× llama.cpp · text, images</summary>
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (1.5K) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
@@ -200,7 +175,7 @@ Ruby 2.2.2, one MI50 at 150 W. ¹ Slow prompts on this file are a [known issue](
 </details>
 
 <details>
-<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;<b>Qwen3.5-9B</b> · 1 file</summary>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;<b>Qwen3.5-9B</b> · 104 tok/s · 1.2× llama.cpp · text, images, video</summary>
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
@@ -211,7 +186,7 @@ Ruby 2.2.2, one MI50 at 150 W. ¹ With a separate MTP head file, which isn't pub
 </details>
 
 <details>
-<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;<b>Qwen3.5-4B</b> · 1 file</summary>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;<b>Qwen3.5-4B</b> · 164 tok/s · 1.4× llama.cpp · text, images, video</summary>
 
 | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|--:|
@@ -221,6 +196,9 @@ Ruby 2.2.2, one MI50 at 150 W. ¹ With a separate MTP head file, which isn't pub
 
 </details>
 <!-- speeds: end of files -->
+
+Speeds are Ruby 2.2.2 on a cool MI50 32 GB at 150 W unless a table names another version, in tokens per second. Brackets show the speed-up over upstream llama.cpp without MTP, on the same file and card. A lower KLD means closer agreement with llama.cpp.
+[7 fine-tunes](docs/fine-tunes.md) are tested too.
 
 ## Quickstart
 
@@ -253,20 +231,17 @@ I develop and test on MI50 32 GB cards, and a user runs two Radeon Pro VII 16 GB
 
 ## Speed on the MI50
 
-The chart at the top has every model against llama.cpp. This is Qwen4-35B-A3B task by task, because drafting helps some texts more than others:
-
+<!-- speeds: chart, from models/speeds.json by scripts/readme.py -->
 <p>
 <picture>
-  <source media="(max-width: 600px)" srcset="assets/look/hero-narrow.svg">
-  <img alt="Qwen4-35B-A3B on one MI50 in tokens per second: editing 349 against 67 in llama.cpp, code 233 against 68, chat 172 against 67, all six tasks 257 against 224 in Ruby 2.2.1" src="assets/look/hero.svg" width="100%">
+  <source media="(max-width: 600px)" srcset="assets/look/versus-narrow.svg">
+  <img alt="Ruby against llama.cpp on one MI50, tokens per second. Writing: NemoChonk Nano 95B-A7B with MTP 79.1 against 55.1, Agnes 3.1 Flash 42B-A4B with MTP 178 against 50.5, Qwen4-35B-A3B with MTP 257 against 69.4, Nemotron-Labs-Cascade-3 30B-A3B 194 against 111, Muse Glimmer 1.5 30B with DFlash-2 70.1 against 24.6, Qwen3.8-27B with MTP 58.8 against 18.9, Gemma 4 26B-A4B with MTP 259 against 80.8, Inkling 2 Mini 92.4 against 42.2, Qwen3.5-9B 104 against 85.8, Qwen3.5-4B 164 against 115. Reading a prompt: NemoChonk Nano 95B-A7B 616 against 501, Agnes 3.1 Flash 42B-A4B 1,738 against 849, Qwen4-35B-A3B 2,207 against 1,102, Nemotron-Labs-Cascade-3 30B-A3B 1,039 against 1,075, Muse Glimmer 1.5 30B 412 against 273, Qwen3.8-27B 307 against 211, Gemma 4 26B-A4B 1,735 against 1,319, Inkling 2 Mini 642 against 476, Qwen3.5-9B 921 against 844, Qwen3.5-4B 1,714." src="assets/look/versus.svg" width="100%">
 </picture>
 </p>
 
-UD-Q4_K_XL, one chat on an MI50 32 GB. Ruby 2.2.2 ran at 150 W with its [MTP head](docs/mtp-head.md). llama.cpp ran without one, at 190 W and with other prompts, on 9 December.
-[Settings and all six tasks](bench/2.2.2.md)
-
-**Want it faster?** [Hotrod](engines/hotrod/README.md) is a second engine for this file, off unless you start the server with `--engine hotrod`. On longer replies it wrote 396 tok/s
-over the same kind of six tasks, where Ruby's own engine wrote 248, with the same text. It runs Agnes 3.1 Flash too: 295 tok/s instead of 209. It's for one chat on one MI50 32 GB.
+Ruby 2.2.6, 2.2.5, 2.2.2 and upstream llama.cpp, one chat on the same MI50 32 GB and the same files, at 150 W. llama.cpp ran without MTP or a drafter. Gemma 4 26B-A4B was measured by MivraDev. Nemotron-Labs-Cascade-3 30B-A3B's writing speed was measured by MivraDev.
+[How the numbers were measured](docs/faq.md#how-were-the-numbers-measured)
+<!-- speeds: end of chart -->
 
 [2.2.2 results](bench/2.2.2.md) · [2.2.0 results](bench/2.2.0.md) · [Releases](https://github.com/G0ldd1/ruby-gfx906/releases) · [Changelog](CHANGELOG.md)
 
@@ -292,8 +267,8 @@ Written a faster engine for a model? Put it in front of Ruby's. You write the pa
 - **You stay in control:** you choose which files and cards it takes, and it can keep its own generation loop
 - **A safety net:** if it doesn't take a file or fails to load, Ruby's own engine runs instead
 
-[Hotrod](engines/hotrod/README.md), the faster engine for Qwen4 and Agnes that comes with Ruby, is built this way, and its code is open. An engine can also take pictures, a layer split over two cards and very long contexts.
-LoRA adapters always use Ruby's own engine. I've tested plug-ins on a card with Qwen4, and on the CPU with the other models and with an engine's own generation loop.
+[Hotrod](engines/hotrod/README.md), the faster engine for Qwen4 and Agnes that comes with Ruby, is built this way, and its code is open. Over six tasks it wrote 396 tok/s instead of 248 on Qwen4, and 295 instead of 209 on Agnes. An engine can also take pictures, a layer split over two cards and very long contexts.
+LoRA adapters always use Ruby's own engine. I've tested plug-ins on a card with Qwen4 and Agnes, and on the CPU with the other models and with an engine's own generation loop.
 
 [How to plug one in](docs/engine-slot.md)
 

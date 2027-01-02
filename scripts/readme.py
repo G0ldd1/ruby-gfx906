@@ -64,25 +64,13 @@ def logo(m, root=""):
     return f'<img src="{src if "://" in src else root + src}" alt="{who}" width="20" height="20" align="absmiddle">'
 
 
-def glance(data):
-    out = ["| Model | Takes | Writes, tok/s | Against llama.cpp | Reads, tok/s | Against llama.cpp |", "|---|---|--:|--:|--:|--:|"]
-    for m in data["models"]:
-        f, name = main_file(m), f'{logo(m)}&nbsp;[**{m["name"]}**]({m["page"]})' + (" · experimental" if m.get("experimental") else "")
-        if not f:
-            out.append(f'| {name} | {m["takes"]} | – | – | – | – |')
-            continue
-        w = headline(m)
-        how = f' with {m["drafter"]}' if w is f["draft"] else ""
-        out.append(f'| {name} | {m["takes"]} | **{num(w["ruby"])}**{how} | {times(w)} | **{num(f["read"]["ruby"])}** | {times(f["read"])} |')
-    return out
-
-
 def details(data):
     out = []
     for m in data["models"]:
         f = main_file(m)
-        n = len(m["files"] if f else m["table"][1:])
-        head = f'{logo(m)}&nbsp;<b>{m["name"]}</b> · {n} file{"s" if n > 1 else ""}' + (" · experimental" if m.get("experimental") else "")
+        w = headline(m) if f else None
+        say = [f"<b>{m['name']}</b>"] + ([f"{num(w['ruby'])} tok/s", f"{times(w)} llama.cpp"] if f else []) + [m["takes"]] + (["experimental"] if m.get("experimental") else [])
+        head = f'{logo(m)}&nbsp;{" · ".join(say)}'
         out += ["<details>", f"<summary>{head}</summary>", ""]
         notes = []
         if f:
@@ -258,7 +246,7 @@ def picture(data):
 def pages(data):
     readme, models, ask = text("README.md"), text("models/README.md"), text("docs/faq.md")
     return {
-        "README.md": put(put(put(readme, "chart", picture(data)), "models", glance(data)), "files", details(data)),
+        "README.md": put(put(readme, "chart", picture(data)), "files", details(data)),
         "models/README.md": put(models, "models", models_page(data)),
         "docs/faq.md": put(ask, "engines", faq(data)),
         "models/manifest.json": manifest(data, text("models/manifest.json")),
