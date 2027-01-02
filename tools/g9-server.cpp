@@ -3646,6 +3646,7 @@ struct Prep {
     std::vector<int32_t> toks;
     GenReq g;
     bool stream = false;
+    bool open_think = false;  // Dory 2.0: a reply that ends inside its thinking is the answer (answer_in_thinking)
     std::function<common_chat_msg(const std::string &, bool)> parse;
     std::function<size_t(const std::string &)> consumed;   // Inkling: see StreamGuard::consumed_end
 };
@@ -3675,17 +3676,26 @@ static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request *
     if (p.tools.active) {
         p.tools.final(guard, r.o.text, r.o.finish, p.parse, [] { return rand_id("call_"); });
         r.msg = guard.prev;
+        if (p.open_think && answer_in_thinking(r.msg, r.o.finish)) { r.msg.content = r.msg.reasoning_content; r.msg.reasoning_content.clear(); }
         return r;
     }
     guard.step(r.o.text, true, p.parse);
     r.msg = guard.prev;
     r.msg.role = "assistant";
     if ((r.o.finish == "stop" && guard.unfinished_call()) || cut_in_call(guard, r.o.finish)) { r.msg.tool_calls.clear(); r.msg.content = text_after_thinking(r.o.text, r.msg); }
+    if (p.open_think && answer_in_thinking(r.msg, r.o.finish)) { r.msg.content = r.msg.reasoning_content; r.msg.reasoning_content.clear(); }
     return r;
 }
 // streamed: each delta to on_diff (false: the client is gone, the request is cancelled); guard holds what was sent
 static GenOut run_streamed(GenEngine & eng, const Prep & p, StreamGuard & guard, const std::function<bool(const common_chat_msg_diff &)> & on_diff) {
     guard.consumed_end = p.consumed;
+    auto answer = [&](GenOut & out) {   // the client has the thinking already: the same text again, as the answer
+        if (!p.open_think || !answer_in_thinking(guard.prev, out.finish)) return;
+        common_chat_msg_diff d;
+        d.content_delta = guard.prev.reasoning_content;
+        guard.prev.content = d.content_delta;
+        if (!on_diff(d)) out.finish = "cancelled";
+    };
     if (p.tools.active) {   // calls are held, then checked and sent as one batch
         GenOut out = gen_counted(eng, p.toks, p.g, [&](const std::string & text, bool final) {
             return final || g9api::ToolGuard::live(guard, text, p.parse, on_diff);
@@ -3693,12 +3703,15 @@ static GenOut run_streamed(GenEngine & eng, const Prep & p, StreamGuard & guard,
         if (out.finish == "cancelled" || (p.g.gone && p.g.gone->load())) { out.finish = "cancelled"; return out; }
         for (auto & d : p.tools.final(guard, out.text, out.finish, p.parse, [] { return rand_id("call_"); }))
             if (!on_diff(d)) { out.finish = "cancelled"; break; }
+        answer(out);
         return out;
     }
-    return gen_counted(eng, p.toks, p.g, [&](const std::string & text, bool final) {
+    GenOut out = gen_counted(eng, p.toks, p.g, [&](const std::string & text, bool final) {
         for (auto & d : guard.step(text, final, p.parse)) if (!on_diff(d)) return false;
         return true;
     });
+    answer(out);
+    return out;
 }
 // the reply message as OpenAI JSON, every tool call with an id
 static std::string utf8_clean(const std::string & s) {   // invalid UTF-8 bytes as U+FFFD (a model can write any bytes)
@@ -4729,6 +4742,9 @@ static int run(int argc, char ** argv) {
         if (default_tmpl_kwargs.contains("enable_thinking")) think = default_tmpl_kwargs["enable_thinking"].get<bool>();
         if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("enable_thinking")) { think = body["chat_template_kwargs"]["enable_thinking"].get<bool>(); think_set = true; }
         if (body.contains("enable_thinking")) { think = body["enable_thinking"].get<bool>(); think_set = true; }
+        // Dory 2.0 does not close its thinking in a chat with a picture (llama.cpp's neither): off there unless someone asked for it
+        if (arch == Arch::DORY2 && !images.empty() && !think_set && !default_tmpl_kwargs.contains("enable_thinking")) think = false;
+        p.open_think = arch == Arch::DORY2;
         in.enable_thinking = think;
         json re;
         // the server's own effort gives way to a request that turns thinking on or off

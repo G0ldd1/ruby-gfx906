@@ -36,6 +36,8 @@ PY
       n=$(python3 -c "import json, sys; d = json.load(open(sys.argv[1])); print(sum(bool(v) for v in d.values()), 'circle' in str(d).lower() and 'chart' in str(d).lower())" "$OUT/SO-$name-pictures.json" 2> /dev/null)
       if [ $rc = 0 ] && [ "$n" = "4 True" ] && ! grep -q "^FAIL" "$OUT/SO-$name-pictures.txt"; then res SO.$name.pictures PASS "four picture requests read right"
       else res SO.$name.pictures FAIL "exit $rc, ${n:-no result} (SO-$name-pictures.txt)"; fi
+      if timeout 900 python3 -I "$T/open_think.py" $PORT "$T/img" > "$OUT/SO-$name-open-think.txt" 2>&1; then res SO.$name.picture-answers PASS "an answer to every picture question, whatever the client says about thinking"
+      else res SO.$name.picture-answers FAIL "$(grep -c ^FAIL "$OUT/SO-$name-open-think.txt") without an answer (SO-$name-open-think.txt)"; fi
     else res SO.$name.pictures FAIL "the Omni server did not come up ($name-omni-server.log)"; fi
     srv_stop "$name-omni"
   fi

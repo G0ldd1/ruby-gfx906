@@ -54,6 +54,7 @@ The middle 24 of the 52 layers run several times for each token. `G9_DORY_LOOPS`
 ## What works
 
 - Chat, thinking on and off, tool calls (several at once too) and JSON schemas.
+- In a chat with a picture, thinking is off unless the request or the server's settings turn it on. With it on, the model rarely gets from its thinking to an answer; when it ends there, Ruby gives that text as the answer.
 - Up to 8 chats at once. Chats that write at the same time do so without the drafter: together they are faster that way.
 - The next turn of a chat goes on from where the last prompt ended.
 - 262,144 tokens of context. The card needs about 5.5 GB at 16K.
@@ -63,7 +64,7 @@ The middle 24 of the 52 layers run several times for each token. `G9_DORY_LOOPS`
 ## Limits
 
 - gfx906 only, one card, f16 KV cache. No LoRA, no split over two cards.
-- Two pictures in one message can be described as the same picture. llama.cpp does this too. One picture a message is read right.
+- Two pictures in one message: with 2 loops both are often described as the same picture, with 4 loops both are seen but can be named in the wrong order. llama.cpp does this too. Send one picture a message.
 - No audio, though the Omni projector has an encoder for it, and no video.
 - A chat can only go back to where a prompt ended. Editing an earlier message reads the chat again.
 - Tested: the text model's Q4_K_M and Q8_0, and the Omni Q4_K_M. NVIDIA's NVFP4 file is refused.

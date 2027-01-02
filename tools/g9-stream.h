@@ -252,6 +252,13 @@ inline std::string text_after_thinking(const std::string & text, const common_ch
     return text;
 }
 
+// A model that ended its reply without ever closing its thinking (Dory 2.0, asked about a picture): what it wrote there is the
+// answer. True: msg has no text of its own and ended by itself, so the client would see an empty answer.
+inline bool answer_in_thinking(const common_chat_msg & msg, const std::string & finish) {
+    return finish == "stop" && msg.tool_calls.empty() && msg.content.find_first_not_of(" \t\r\n") == std::string::npos &&
+           msg.reasoning_content.find_first_not_of(" \t\r\n") != std::string::npos;
+}
+
 // A reply cut right after the tag that opens its thinking: the parser gives the tag as the answer.
 inline common_chat_msg drop_lone_think_tag(common_chat_msg m) {
     if (m.tool_calls.empty() && (m.content == "[THINK]" || m.content == "<think>")) m.content.clear();

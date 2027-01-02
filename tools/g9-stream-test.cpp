@@ -169,6 +169,9 @@ int main() {
         common_chat_msg m; m.reasoning_content = "plan";
         bool ok = text_after_thinking("[THINK]plan[/THINK]\n[TOOL_CALLS]f[ARGS]{", m) == "[TOOL_CALLS]f[ARGS]{" && text_after_thinking("plan</think>\n\n<tool_call>", m) == "<tool_call>" &&
                   text_after_thinking("plan</think>", common_chat_msg{}) == "plan</think>";
+        common_chat_msg a; a.reasoning_content = "a bar chart"; ok = ok && answer_in_thinking(a, "stop") && !answer_in_thinking(a, "length");
+        a.content = "\n"; ok = ok && answer_in_thinking(a, "stop"); a.content = "x"; ok = ok && !answer_in_thinking(a, "stop");
+        a.content = ""; a.tool_calls.push_back({"f", "{}", "1"}); ok = ok && !answer_in_thinking(a, "stop");
         common_chat_msg t; t.content = "[THINK]"; ok = ok && drop_lone_think_tag(t).content.empty();
         t.content = "[THINK] is a tag"; ok = ok && drop_lone_think_tag(t).content == "[THINK] is a tag";
         StreamGuard g;
