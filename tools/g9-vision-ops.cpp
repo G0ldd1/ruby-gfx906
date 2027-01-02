@@ -1,8 +1,8 @@
 // g9-vision-ops [--quick]: the image encoder's gfx906 kernels on a card (ggml-cuda/g906-vit*.cuh), without a model.
-// Every size runs with them (G9_VISION_ATTN=1) and without (0), on the same random tensors. One line a size: the
+// Every size runs with them (G9_VISION_ATTN=1, G9_VISION_MM=2) and without (0), on the same random tensors. One line a size: the
 // relative error of both against fp64, and the time of both (median, the card waited for). PASS: the kernel asked for ran every
 // time and the other never did (ggml-cuda counts its launches), and the new kernel's error is under the bound or the other's.
-// Graph recording is off here: two graphs at the same addresses look the same to ggml-cuda, which would replay the first one.
+// Graph recording is off here: two graphs at the same addresses look the same to ggml-cuda, which would replay the first one. The last cases hold fp16 subnormals and large values.
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -88,6 +88,35 @@ static void line(const std::string & name, double e1, double e0, double bound, d
 }
 static void use(bool on) {
     setenv("G9_VISION_ATTN", on ? "1" : "0", 1);
+    setenv("G9_VISION_MM", on ? "2" : "0", 1);
+}
+
+// checked against fp64 on a sample of rows: the whole product of a large picture takes minutes on a CPU
+static void product(const char * what, ggml_type type, int K, int M, int N, float wsd, float xsd, int runs) {
+    const auto w = normals((size_t) K * M, wsd), x = normals((size_t) K * N, xsd);
+    const auto wr = rounded(w, type), xr = rounded(x, type == GGML_TYPE_BF16 ? GGML_TYPE_F32 : GGML_TYPE_F16);
+    std::vector<float> y[2];
+    double ms[2], err[2];
+    for (int on = 0; on < 2; ++on) {
+        use(on);
+        const int64_t n0 = launches(1);
+        y[on] = compute({{type, {K, M}, &w}, {GGML_TYPE_F32, {K, N}, &x}},
+                        [](ggml_context * c, std::vector<ggml_tensor *> & t) { return ggml_mul_mat(c, t[0], t[1]); }, runs, ms[on]);
+        ran[on] = launches(1) - n0;
+    }
+    double e[2] = {0, 0}, r = 0;
+    const int step = std::max(1, (int) ((int64_t) M * N / 20000) | 1);   // odd: walks all rows of a block
+    for (int64_t i = 0; i < (int64_t) M * N; i += step) {
+        const int64_t n = i / M, m = i % M;
+        double s = 0;
+        for (int k = 0; k < K; ++k) s += (double) wr[m * K + k] * (double) xr[n * K + k];
+        r += s * s;
+        for (int on = 0; on < 2; ++on) { const double d = y[on][i] - s; e[on] += d * d; }
+    }
+    for (int on = 0; on < 2; ++on) err[on] = std::sqrt(e[on] / r);
+    char name[128];
+    snprintf(name, sizeof(name), "product %s [%d x %d] x [%d]%s", ggml_type_name(type), K, M, N, what);
+    line(name, err[1], err[0], type == GGML_TYPE_BF16 ? 3e-4 : 3e-6, ms[1], ms[0], runs);
 }
 
 static void attention(int D, int N, int H, float sharp, int runs) {
@@ -147,10 +176,18 @@ int main(int argc, char ** argv) {
         const int runs = quick ? 3 : 7;
         for (int N : quick ? std::vector<int>{1200} : std::vector<int>{96, 400, 784, 1200, 2816, 5184, 10080}) {
             attention(72, N, 16, 1, runs);
+            product("", GGML_TYPE_F16, 1152, 3456, N, 0.02f, 1, runs);
+            product("", GGML_TYPE_F16, 1152, 1152, N, 0.02f, 1, runs);
+            product("", GGML_TYPE_F16, 1152, 4304, N, 0.02f, 1, runs);
+            product("", GGML_TYPE_F16, 4304, 1152, N, 0.02f, 1, runs);
         }
         for (int N : quick ? std::vector<int>{} : std::vector<int>{1025, 4097}) attention(64, N, 16, 1, runs);
         attention(72, 1333, 16, 0.1f, runs);
         attention(72, 1333, 16, 12, runs);
+        product("", GGML_TYPE_F16, 4608, 4608, 300, 0.02f, 1, runs);
+        product("", GGML_TYPE_BF16, 1152, 4304, 1200, 0.02f, 1, runs);
+        product(", weights under 6e-5", GGML_TYPE_F16, 1152, 1152, 1200, 2e-5f, 1, runs);
+        product(", inputs to 2e4", GGML_TYPE_F16, 1152, 1152, 1200, 0.02f, 5e3f, runs);
         ggml_backend_free(card);
         printf("g9-vision-ops: %s\n", fails ? "FAILED" : "all passed");
         return fails != 0;
