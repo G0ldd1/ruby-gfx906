@@ -90,15 +90,15 @@ static int run(int argc, char ** argv) {
         const auto cp = tx.chat_params({{"user", std::string(vis.marker()) + "Describe this picture."}}, true, false);
         std::vector<double> all, enc;
         std::vector<float> got;
-        const int64_t a0 = launches ? launches(0) : 0, m0 = launches ? launches(1) : 0;
-        int64_t a1 = a0, m1 = m0;
+        const int64_t a0 = launches ? launches(0) : 0, m0 = launches ? launches(1) : 0, n0 = launches ? launches(2) : 0;
+        int64_t a1 = a0, m1 = m0, n1 = n0;
         for (int r = 0; r < runs; ++r) {
             if (prof) fprintf(stderr, "G9_VISION_PROF picture run=%d %s\n", r, name.c_str());
             const auto t0 = clk::now();
             auto segs = vis.segments(cp, bytes, E);
             all.push_back(std::chrono::duration<double, std::milli>(clk::now() - t0).count());
             enc.push_back(vis.encode_ms);
-            if (r == 0 && launches) { a1 = launches(0); m1 = launches(1); }
+            if (r == 0 && launches) { a1 = launches(0); m1 = launches(1); n1 = launches(2); }
             std::vector<float> now;
             for (auto & s : segs) if (s.image) now.insert(now.end(), s.embd.begin(), s.embd.end());
             if (r > 0 && (now.size() != got.size() || memcmp(now.data(), got.data(), now.size() * 4) != 0))
@@ -129,7 +129,7 @@ static int run(int argc, char ** argv) {
             }
             printf(", relative error %.5f, worst cosine %.6f", std::sqrt(e / r2), worst);
         }
-        if (launches) printf(", g906 kernels: %lld attention, %lld products", (long long) (a1 - a0), (long long) (m1 - m0));
+        if (launches) printf(", g906 kernels: %lld attention, %lld products, %lld norms", (long long) (a1 - a0), (long long) (m1 - m0), (long long) (n1 - n0));
         printf("\n");
         fflush(stdout);
     }

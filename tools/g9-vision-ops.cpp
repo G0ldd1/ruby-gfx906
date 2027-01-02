@@ -1,5 +1,5 @@
 // g9-vision-ops [--quick]: the image encoder's gfx906 kernels on a card (ggml-cuda/g906-vit*.cuh), without a model.
-// Every size runs with them (G9_VISION_ATTN=1, G9_VISION_MM=2) and without (0), on the same random tensors. One line a size: the
+// Every size runs with them (G9_VISION_ATTN=1, G9_VISION_MM=2, G9_VISION_NORM=1) and without (0), on the same random tensors. One line a size: the
 // relative error of both against fp64, and the time of both (median, the card waited for). PASS: the kernel asked for ran every
 // time and the other never did (ggml-cuda counts its launches), and the new kernel's error is under the bound or the other's.
 // Graph recording is off here: two graphs at the same addresses look the same to ggml-cuda, which would replay the first one. The last cases hold fp16 subnormals and large values.
@@ -42,7 +42,7 @@ static std::vector<float> rounded(const std::vector<float> & x, ggml_type t) {
 }
 
 static ggml_backend_t card = nullptr;
-static int64_t (*launches)(int) = nullptr;   // 0: attention, 1: products
+static int64_t (*launches)(int) = nullptr;   // 0: attention, 1: products, 2: norms
 struct Input { ggml_type type; std::vector<int64_t> ne; const std::vector<float> * x; };
 
 // one operation on the card -> its result and its median time
@@ -89,6 +89,7 @@ static void line(const std::string & name, double e1, double e0, double bound, d
 static void use(bool on) {
     setenv("G9_VISION_ATTN", on ? "1" : "0", 1);
     setenv("G9_VISION_MM", on ? "2" : "0", 1);
+    setenv("G9_VISION_NORM", on ? "1" : "0", 1);
 }
 
 // checked against fp64 on a sample of rows: the whole product of a large picture takes minutes on a CPU
@@ -163,6 +164,35 @@ static void attention(int D, int N, int H, float sharp, int runs) {
     line(name, err[1], err[0], 2e-3, ms[1], ms[0], runs);
 }
 
+static void norm(int D, int H, int N, bool scaled, int runs) {
+    const auto x = normals((size_t) D * H * N, 2), m = normals(D, 1);
+    const float eps = 1e-6f;
+    std::vector<float> y[2];
+    double ms[2], err[2], e[2] = {0, 0}, r = 0;
+    for (int on = 0; on < 2; ++on) {
+        use(on);
+        const int64_t n0 = launches(2);
+        y[on] = compute({{GGML_TYPE_F32, {D, H, N}, &x}, {GGML_TYPE_F32, {D}, &m}}, [&](ggml_context * c, std::vector<ggml_tensor *> & t) {
+            ggml_tensor * n = ggml_rms_norm(c, t[0], eps);
+            return scaled ? ggml_mul(c, n, t[1]) : n;
+        }, runs, ms[on]);
+        ran[on] = launches(2) - n0;
+    }
+    for (size_t i = 0; i < x.size(); i += D) {
+        double s = 0;
+        for (int d = 0; d < D; ++d) s += (double) x[i + d] * x[i + d];
+        for (int d = 0; d < D; ++d) {
+            const double w = x[i + d] / std::sqrt(s / D + eps) * (scaled ? m[d] : 1.0f);
+            r += w * w;
+            for (int on = 0; on < 2; ++on) { const double g = y[on][i + d] - w; e[on] += g * g; }
+        }
+    }
+    for (int on = 0; on < 2; ++on) err[on] = std::sqrt(e[on] / r);
+    char name[128];
+    snprintf(name, sizeof(name), "rms norm [%d %d %d]%s", D, H, N, scaled ? " x weights" : "");
+    line(name, err[1], err[0], 3e-7, ms[1], ms[0], runs);
+}
+
 int main(int argc, char ** argv) {
     try {
         setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
@@ -188,6 +218,11 @@ int main(int argc, char ** argv) {
         product("", GGML_TYPE_BF16, 1152, 4304, 1200, 0.02f, 1, runs);
         product(", weights under 6e-5", GGML_TYPE_F16, 1152, 1152, 1200, 2e-5f, 1, runs);
         product(", inputs to 2e4", GGML_TYPE_F16, 1152, 1152, 1200, 0.02f, 5e3f, runs);
+        for (int N : quick ? std::vector<int>{1201} : std::vector<int>{96, 693, 1989, 8280}) {
+            norm(72, 16, N, true, runs);
+            norm(72, 16, N, false, runs);
+        }
+        norm(64, 16, 1201, true, runs);
         ggml_backend_free(card);
         printf("g9-vision-ops: %s\n", fails ? "FAILED" : "all passed");
         return fails != 0;

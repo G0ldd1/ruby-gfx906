@@ -3444,6 +3444,11 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         return false;
     }
 
+    // rows of an attention head: the fused kernel starts a block a row, the encoder's norm and the rope alone are faster
+    if (ggml_cuda_g906_vit_rms_norm_takes(rms_norm, mul->src[0] == rms_norm ? mul->src[1] : mul->src[0])) {
+        return false;
+    }
+
     //if rms norm is the B operand, then we don't handle broadcast
     if (rms_norm == mul->src[1] && !ggml_are_same_shape(mul->src[0], rms_norm)) {
         return false;

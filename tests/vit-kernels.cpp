@@ -1,4 +1,4 @@
-// The image encoder's gfx906 kernels (ggml-cuda/g906-vit-attn.cuh, -mm.cuh) run on the CPU: every thread of a block
+// The image encoder's gfx906 kernels (ggml-cuda/g906-vit-attn.cuh, -mm.cuh, -norm.cuh) run on the CPU: every thread of a block
 // is a fiber, a barrier waits for the whole block, a shuffle for its wave. Each result is compared with the same sums in
 // fp64. This checks indices, edges and ends of a matrix, and the size of the rounding; not speed, and not what the card's
 // own instructions do with fp16 subnormals (tools/g9-vision-ops does that on a card).
@@ -22,6 +22,10 @@ using std::max;
 #define __forceinline__ inline
 #define __shared__ static
 #define __launch_bounds__(...)
+
+struct float4 { float x, y, z, w; };
+static float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
+static float rsqrtf(float x) { return 1.0f / std::sqrt(x); }
 
 struct Dim3 { int x = 0, y = 0, z = 0; };
 static Dim3 blockIdx, threadIdx;
@@ -91,6 +95,7 @@ static float __shfl_xor(float v, int mask, int) { return sim::shuffle(v, mask); 
 
 #include "g906-vit-attn.cuh"
 #include "g906-vit-mm.cuh"
+#include "g906-vit-norm.cuh"
 
 static std::mt19937 rng(1);
 static std::vector<float> normals(size_t n, float sd) {
@@ -179,6 +184,31 @@ static void product(int K, int M, int N) {
     report(name, std::sqrt(e / r), 2e-6, clean && !std::isnan(e));
 }
 
+template <int D>
+static void norm(int R, int C, bool scaled) {
+    const int64_t row = D + 4, channel = row * R + 8;
+    const auto x = normals(channel * C, 2), m = normals(D, 1);
+    const float mark = 1234.5f, eps = 1e-6f;
+    std::vector<float> out((size_t) D * R * C + 64, mark);
+    sim::launch((R * C + 255) / 256, 1, [&] { k_g906_vit_rms<D>(x.data(), scaled ? m.data() : nullptr, out.data(), row, channel, R, C, eps); });
+    double e = 0, r = 0;
+    for (int c = 0; c < C; ++c) for (int i = 0; i < R; ++i) {
+        const float * a = &x[c * channel + i * row];
+        double s = 0;
+        for (int d = 0; d < D; ++d) s += (double) a[d] * a[d];
+        for (int d = 0; d < D; ++d) {
+            const double w = a[d] / std::sqrt(s / D + eps) * (scaled ? m[d] : 1.0f), g = out[((size_t) c * R + i) * D + d] - w;
+            e += g * g;
+            r += w * w;
+        }
+    }
+    bool clean = true;
+    for (int i = 0; i < 64; ++i) clean &= out[(size_t) D * R * C + i] == mark;
+    char name[96];
+    snprintf(name, sizeof(name), "rms norm, rows of %d, %d x %d%s", D, R, C, scaled ? ", scaled" : "");
+    report(name, std::sqrt(e / r), 3e-7, clean);
+}
+
 int main() {
     for (float sharp : {0.1f, 1.0f, 12.0f}) {
         attention<72>(64, 2, sharp);
@@ -192,6 +222,9 @@ int main() {
     product<false>(4304, 129, 64);
     product<false>(72, 256, 129);
     product<true>(1096, 100, 64);
+    norm<72>(16, 97, true);
+    norm<72>(16, 32, false);
+    norm<64>(16, 21, true);
     printf("vit-kernels: %s\n", fails ? "FAILED" : "all passed");
     return fails != 0;
 }
