@@ -42,6 +42,8 @@ struct Want {
     std::string mtp_file;                  // --mtp-file, or empty
     bool kv_q8 = false;                    // --kv q8_0
     bool hip_in_use = false;               // something else in this process already uses the GPU through HIP (--embed, --rerank)
+    size_t pictures = 0;                   // --mmproj: the free VRAM its encoder asks for after load(), to run on the card; 0: none, or on the CPU
+    bool pictures_first = false;           // G9_VISION_GPU=1: it goes on the card in any case. Else it takes the CPU when that much is not free
 };
 
 // check()'s answer. It must be quick and leave the card alone.

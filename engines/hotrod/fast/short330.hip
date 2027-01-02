@@ -439,10 +439,18 @@ void step(int k,const uint32_t* tab,const uint8_t* W,const float* x,const void* 
     }
     CK3();
 }
+size_t room(){return sizeof(Work)+sizeof(Cols);}
+bool reserve(){   // room.h; the columns are filled by the first pass
+    if(!mode()||(work&&cols))return true;
+    if(hipMalloc((void**)&work,sizeof(Work))==hipSuccess&&hipMalloc((void**)&cols,sizeof(Cols))==hipSuccess)return true;
+    (void)hipGetLastError();if(work)hipFree(work);work=nullptr;cols=nullptr;return false;
+}
 static void ready(const uint8_t* W,hipStream_t s){
+    static bool filled=false;
     if(!work&&hipMalloc((void**)&work,sizeof(Work)))throw std::runtime_error("short330 memory");
     if(!sid){place_default();place_up(s);}
-    if(!cols){if(hipMalloc((void**)&cols,sizeof(Cols)))throw std::runtime_error("short330 columns memory");k330_cols<<<V,64,0,s>>>(W,cols,sid);CK3();}
+    if(!cols&&hipMalloc((void**)&cols,sizeof(Cols)))throw std::runtime_error("short330 columns memory");
+    if(!filled){k330_cols<<<V,64,0,s>>>(W,cols,sid);CK3();filled=true;}
 }
 void draft(const uint32_t* tab,const uint8_t* W,const float* x,int* ids,hipStream_t s){   // the candidates of one drafted token
     ready(W,s);k330_planes<<<1,256,0,s>>>(x,work);k330_dsigns<<<draft_groups(),64,0,s>>>(tab,cols,work,ids,sid);CK3();

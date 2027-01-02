@@ -1183,6 +1183,7 @@ experts_one(const uint8_t*wg,const uint8_t*wu,const uint8_t*sg,const uint8_t*su,
   out[t*2048+r*64+lane]=fmaf(v[8],gs[t],s);}
 #include "experts7.inc"
 #include "lineread.inc"
+#include "room.h"
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -1213,10 +1214,15 @@ static int ins_n(){static const int n=getenv("G9_LINE80_IN")?std::min(line_layer
 bool line80_all(){return ins_n()==line_layers()*3/4;}   // six and eight tokens then read the original weights
 // G9_LINE_GUESS=1: the guess layer too, and one token
 bool line_guess(){static const bool on=getenv("G9_LINE_GUESS")&&atoi(getenv("G9_LINE_GUESS"));return on;}
+size_t line_room(){return((size_t)ins_n()*192*32+(size_t)(line_layers()+(line_guess()?2:0))*32*64+(size_t)(line_layers()/4+(line_guess()?1:0))*144*32)*4352;}
+// what q4plug.cpp set aside at load, before the thread that runs the passes started (room.h)
+static bool line_set=false;static uint8_t*line_mem=nullptr;static size_t line_cap=0;
+bool line_reserve(size_t bytes){line_set=true;line_cap=0;if(!bytes)return true;if(hipMalloc((void**)&line_mem,bytes)){(void)hipGetLastError();line_mem=nullptr;return false;}line_cap=bytes;return true;}
 static uint8_t*line_copy(const uint8_t*key,size_t n,bool&fresh){static thread_local const uint8_t*had[112]={};static thread_local uint8_t*to[112]={};static thread_local int k=0;static thread_local uint8_t*ar=nullptr;static thread_local size_t used=0;static thread_local bool no=false;
-  const size_t cap=((size_t)ins_n()*192*32+(size_t)(line_layers()+(line_guess()?2:0))*32*64+(size_t)(line_layers()/4+(line_guess()?1:0))*144*32)*4352;fresh=false;
+  const size_t cap=line_set?line_cap:line_room();fresh=false;
   for(int i=0;i<k;i++)if(had[i]==key)return to[i];
   if(no)return nullptr;
+  if(line_set){if(!line_mem||k==112||used+n>cap)return nullptr;ar=line_mem;}   // no room for this one; a smaller one may still fit
   if(!ar&&line_layers()==48){size_t fr=0,tt=0;if(hipMemGetInfo(&fr,&tt)||fr<cap+(size_t(700)<<20)){(void)hipGetLastError();no=true;fprintf(stderr,"qwen4: no card memory for the line copy of the weights (%.2f GB, %.2f free): a shorter --ctx gives it room\n",cap/1e9,fr/1e9);return nullptr;}}
   if(!ar&&hipMalloc((void**)&ar,cap)){(void)hipGetLastError();ar=nullptr;no=true;fprintf(stderr,"qwen4: no card memory for the line copy of the weights\n");return nullptr;}
   if(k==112||used+n>cap){no=true;fprintf(stderr,"qwen4: the line copy of the weights is full\n");return nullptr;}

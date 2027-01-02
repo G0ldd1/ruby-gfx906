@@ -3994,6 +3994,12 @@ static int run(int argc, char ** argv) {
             g9plug::Want w;
             w.path = argv[1]; w.file = &ff; w.n_ctx = n_ctx; w.ctx_given = ctx_given; w.slots = n_slots; w.drafts = mtp_d < 0 ? -1 : mtp_d;
             w.mtp_file = mtp_file; w.kv_q8 = kv_type == 1 || gl_kv == GlimmerKvMode::Q8_0; w.hip_in_use = rag.any();
+            struct stat pj;
+            const char * vg = getenv("G9_VISION_GPU");   // unset: auto, as below
+            if (!mmproj.empty() && !(vg && !strcmp(vg, "0")) && stat(mmproj.c_str(), &pj) == 0) {
+                w.pictures_first = vg && !strcmp(vg, "1");
+                w.pictures = vision_gpu_need((size_t) pj.st_size, w.pictures_first);
+            }
             engp = plug_engine(w, plug_family(arch, cascade), many || cards_arg.empty() ? 0 : std::stoi(cards_arg), not_for, need, for_what, n_ctx, mtp_d);
             if (engine_check && !engp) { fprintf(stderr, "g9-server: --engine-check: no plugged-in engine to check\n"); return 2; }
         }

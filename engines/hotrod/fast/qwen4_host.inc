@@ -1356,6 +1356,13 @@ static bool enabled(int n) {
                (table || freeB >= sizeof(Table)+sizeof(Audit)+(size_t(256)<<20)));
     return available!=0;
 }
+// eight words have no mask bit: the same room, asked for once. Without it the matrix is read as it is, the same bits
+static bool table_room() {
+    static thread_local int ok=-1;
+    if(table)return true;
+    if(ok<0){size_t f=0,t=0;G9_CK(hipMemGetInfo(&f,&t));ok=f>=sizeof(Table)+(size_t(256)<<20);}
+    return ok!=0;
+}
 __global__ void __launch_bounds__(64) prepare(const block_q8_1 *__restrict__ y,Panel *__restrict__ out) {
     const unsigned l=threadIdx.x,n=blockIdx.x;
     const unsigned c=l%8, sub=c%4;
@@ -1627,6 +1634,7 @@ struct Rows102{
     long long cost=0;
 };
 static thread_local Rows102 ahead102;
+void ple_forget(){ahead102.pending=0;ahead102.count=0;ahead102.past=-1;ahead102.rust.past=-1;}   // room.h
 // Cancellation proof only. The active draft keeps its original Rows102 object.
 struct Shadow180 {
     Rows102 scratch{};
@@ -3086,7 +3094,7 @@ void Qwen35::q4_forward_n(const int32_t * toks, int n, bool verify) {
         }
         ++called[n];
     }
-    else if(live40==8){
+    else if(live40==8 && head101::packed::table_room()){
         using namespace head101;
         const DevMat &W=M(q4_lm(f_));
         if(n!=8||n>mv_cols_||rs_||comm_||split_||ts_rank_==1||q8_src_!=xn_.as<float>()||
