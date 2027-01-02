@@ -5169,7 +5169,72 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     return 0;
 }
 
+// G9_VISION_PROF=2: the time of every operation of a graph, on stderr. The card is waited for before and after each one, so
+// nothing overlaps and a launch's own overhead counts: the sum is above the time of the graph without it. Graphs are not
+// recorded then: a replay has no operations to time.
+struct ggml_cuda_op_prof {
+    struct entry { int n = 0; double ms = 0; };
+    std::map<std::string, entry> ops;
+    ggml_backend_cuda_context * ctx = nullptr;
+
+    static bool enabled() {
+        static const bool on = [] { const char * v = getenv("G9_VISION_PROF"); return v && atoi(v) >= 2; }();
+        return on;
+    }
+
+    static std::string label(const ggml_tensor * t) {
+        char buf[256];
+        const ggml_tensor * a = t->src[0];
+        const ggml_tensor * b = t->src[1];
+        if (t->op == GGML_OP_MUL_MAT) {
+            snprintf(buf, sizeof(buf), "MUL_MAT %s [%d x %d] x %s [%d]", ggml_type_name(a->type), (int) a->ne[0], (int) a->ne[1],
+                ggml_type_name(b->type), (int) ggml_nrows(b));
+        } else if (t->op == GGML_OP_FLASH_ATTN_EXT) {
+            snprintf(buf, sizeof(buf), "FLASH_ATTN head %d, %d x %d, %d heads", (int) a->ne[0], (int) a->ne[1], (int) b->ne[1], (int) a->ne[2]);
+        } else {
+            snprintf(buf, sizeof(buf), "%s %s [%d %d %d]", ggml_op_desc(t), ggml_type_name(t->type), (int) t->ne[0], (int) t->ne[1], (int) (t->ne[2]*t->ne[3]));
+        }
+        return buf;
+    }
+
+    // one operation, or the operations fused with it: from the constructor to the end of the scope
+    struct scope {
+        ggml_cuda_op_prof * p = nullptr;
+        const ggml_tensor * node = nullptr;
+        int64_t t0 = 0;
+        scope(ggml_cuda_op_prof & prof, const ggml_tensor * t) {
+            if (enabled()) {
+                p = &prof;
+                node = t;
+                CUDA_CHECK(cudaStreamSynchronize(p->ctx->stream()));
+                t0 = ggml_time_us();
+            }
+        }
+        ~scope() {
+            if (p) {
+                CUDA_CHECK(cudaStreamSynchronize(p->ctx->stream()));
+                entry & e = p->ops[label(node)];
+                e.n++;
+                e.ms += (ggml_time_us() - t0)/1e3;
+            }
+        }
+    };
+
+    explicit ggml_cuda_op_prof(ggml_backend_cuda_context * c) : ctx(c) {}
+    ~ggml_cuda_op_prof() {
+        if (ops.empty()) {
+            return;
+        }
+        std::vector<std::pair<std::string, entry>> v(ops.begin(), ops.end());
+        std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second.ms > b.second.ms; });
+        for (const auto & o : v) {
+            fprintf(stderr, "G9_VISION_PROF op ms=%.3f n=%d %s\n", o.second.ms, o.second.n, o.first.c_str());
+        }
+    }
+};
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+    ggml_cuda_op_prof op_prof(cuda_ctx);
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
@@ -5325,6 +5390,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                ggml_cuda_op_prof::scope op_scope(op_prof, node);
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
@@ -5430,7 +5496,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
+    if (graph->is_enabled() && !ggml_cuda_op_prof::enabled()) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);

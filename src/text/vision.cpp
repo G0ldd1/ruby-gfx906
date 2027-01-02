@@ -17,6 +17,19 @@
 
 namespace g9 {
 
+// G9_VISION_PROF=1 or 2: wall time of a request's picture work, on stderr (the encoder's own parts: mtmd-subcontext.cpp)
+struct PartTimer {
+    using clock = std::chrono::steady_clock;
+    const bool on = [] { const char * v = std::getenv("G9_VISION_PROF"); return v && std::atoi(v) > 0; }();
+    clock::time_point t = on ? clock::now() : clock::time_point();
+    void part(const char * name) {
+        if (!on) return;
+        const auto now = clock::now();
+        fprintf(stderr, "G9_VISION_PROF part ms=%.3f %s\n", std::chrono::duration<double, std::milli>(now - t).count(), name);
+        t = now;
+    }
+};
+
 Vision::Vision(const std::string & mmproj, const Text & tx, int n_threads) : Vision(mmproj, tx.model(), n_threads) {}
 
 Vision::Vision(const std::string & mmproj, llama_model * model, int n_threads) {
@@ -72,6 +85,7 @@ static bool sound_file(const std::string & b) {
 }
 
 mtmd_input_chunks * Vision::chunks(const common_chat_params & p, const std::vector<VisionMedia> & media) {
+    PartTimer prof;
     // bitmaps, in order; each media's items: a bitmap index, or -1 and a text (a video's timestamps)
     struct BmFree { void operator()(mtmd_bitmap * b) const { mtmd_bitmap_free(b); } };
     std::vector<std::unique_ptr<mtmd_bitmap, BmFree>> bms;
@@ -119,6 +133,7 @@ mtmd_input_chunks * Vision::chunks(const common_chat_params & p, const std::vect
         left -= vi.est_tokens;
         videos.push_back(vi);
     }
+    prof.part("decode the files");
     const std::string mk = marker();
     std::vector<std::string> texts;
     std::vector<std::pair<int, bool>> plan;   // (text index or -1 - bitmap index, parse_special)
@@ -152,6 +167,7 @@ mtmd_input_chunks * Vision::chunks(const common_chat_params & p, const std::vect
         mtmd_input_chunks_free(ch);
         throw std::runtime_error("could not tokenize the prompt with images");
     }
+    prof.part("resize, normalize, tokenize");
     return ch;
 }
 
@@ -222,6 +238,7 @@ std::vector<VisionSeg> Vision::segments(const common_chat_params & p, const std:
             const auto t0 = std::chrono::steady_clock::now();
             if (mtmd_encode_chunk(ctx_, c) != 0) throw std::runtime_error("image encoding failed");
             encode_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            PartTimer prof;
             const float * e = mtmd_get_output_embd(ctx_);
             s.embd.assign(e, e + ne);
             if (s.seq) {   // the rows the decoder will take: finite, and an identity for prefix reuse
@@ -233,6 +250,7 @@ std::vector<VisionSeg> Vision::segments(const common_chat_params & p, const std:
                 cache_bytes_ += ne * sizeof(float);
                 while (cache_bytes_ > cache_max) { cache_bytes_ -= cache_.back().second.size() * sizeof(float); cache_.pop_back(); }
             }
+            prof.part("rows checked and cached");
         }
         out.push_back(std::move(s));
     }
