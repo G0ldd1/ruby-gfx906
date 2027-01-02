@@ -2,6 +2,7 @@
 // on whole rows of logits. It says nothing about whether the engine's numbers are the model's: tests/engine_match.py does.
 #pragma once
 #include "engine.h"
+#include "../core/pipe_groups.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -40,6 +41,7 @@ public:
         one("other slots", [&] { slots(); });
         one("a second chat joins", [&] { joins(); });
         one("a prompt after a step for two", [&] { prompt_next(); });
+        one("two groups in flight", [&] { piped(); });
         if (native) one("native generation rollback", [&] { native_loop(max_drafts); });
         printf("%s: %d failed\n", bad_ ? "FAILED" : "PASSED", bad_);
         return bad_;
@@ -373,6 +375,75 @@ private:
         e_.read(z, more.data(), (int) more.size(), true);
         need(equal(got, row(0)), "the new prompt's logits are not the ones it has alone");
         note_ = std::to_string(na + nb) + " drafts";
+    }
+
+    // Pipeline: two groups of chats in flight, with right and wrong guesses in every width, each chat as when it is alone
+    void piped() {
+        auto * p = dynamic_cast<Pipeline *>(&e_);
+        const int rows = p ? p->pipe_rows() : 0, lanes = rows ? p->pipe_lanes() : 0;
+        if (rows < 2 || i_.slots < 2) { note_ = "none"; return; }
+        auto * w = dynamic_cast<Writers *>(&e_);
+        int shapes = 0, own = 0;
+        for (int n = 1; n <= std::min(lanes, i_.slots / 2); ++n) {
+            std::vector<Reply> f;
+            std::vector<std::vector<int32_t>> T;
+            for (int s = 0; s < 2 * n; ++s) {
+                T.push_back(s ? tokens((int) A_.size() / 2 + 3 + 5 * s, 40 + s) : A_);
+                f.push_back(s ? plain(s, T[s]) : ref_);
+            }
+            // d guesses a chat; 0: the engine's own ones
+            for (int d = 0; d <= rows / n - 1; ++d) {
+                std::vector<Reply> r(2 * n);
+                std::vector<std::vector<int32_t>> t(2 * n);
+                std::vector<int> keep(2 * n);
+                for (int s = 0; s < 2 * n; ++s) { e_.go_back(s, 0); feed(s, T[s], 0); take(r[s], row(0)); }
+                int turn[2] = {};
+                std::vector<Run> u[2];
+                g9::pipe_groups(
+                    [&](int g) {
+                        for (int s = g * n; s < (g + 1) * n; ++s) if ((int) r[s].tok.size() >= GEN) return false;
+                        if (w) w->writers(n);
+                        u[g].clear();
+                        for (int s = g * n; s < (g + 1) * n; ++s) {
+                            const int at = (int) r[s].tok.size() - 1;
+                            t[s].assign(1, f[s].tok[at]);
+                            if (d == 0) { t[s].resize(rows / n); const int k = e_.draft(s, t[s][0], &t[s][1], rows / n - 1); t[s].resize(1 + k); own += k; }
+                            else {
+                                (void) e_.draft(s, t[s][0], &(t[s].resize(1 + d), t[s])[1], d);   // as the server does
+                                // chats of a group may have guesses of other lengths
+                                const int k = std::min(std::max(0, d - (s - g * n + turn[g]) % 2), GEN - 1 - at);
+                                t[s].assign(f[s].tok.begin() + at, f[s].tok.begin() + at + 1 + k);
+                                if (k > 0 && turn[g] % 2) { const int b = 1 + (turn[g] + s) % k; t[s][b] = (t[s][b] + 1) % i_.n_vocab; }
+                            }
+                            u[g].push_back({s, t[s].data(), (int) t[s].size()});
+                        }
+                        ++turn[g];
+                        return true;
+                    },
+                    [&](int g) { p->far(g, u[g].data(), (int) u[g].size()); },
+                    [&](int g) { p->home(g, 0); },
+                    [&](int g) {
+                        int a = 0;
+                        for (int s = g * n; s < (g + 1) * n; ++s) {
+                            const int k = (int) t[s].size(), at = (int) r[s].tok.size();
+                            int j = 0;
+                            for (;; ++j) { if (at + j < GEN) take(r[s], row(a + j)); if (j + 1 >= k || at + j >= GEN || t[s][j + 1] != f[s].tok[at + j]) break; }
+                            keep[s] = 1 + j;
+                            a += k;
+                        }
+                        for (int s = g * n; s < (g + 1) * n; ++s) e_.commit(s, keep[s]);
+                    });
+                if (w) w->writers(1);
+                for (int s = 0; s < 2 * n; ++s) {
+                    Reply x = f[s];
+                    x.tok.resize(r[s].tok.size()); x.row.resize(r[s].row.size());
+                    same(r[s], x, "chat " + std::to_string(s) + " of " + std::to_string(2 * n) + ", " + (d ? std::to_string(d) : std::string("its own")) + " guesses");
+                }
+                ++shapes;
+            }
+        }
+        same(plain(0, A_), ref_, "a chat alone after it");
+        note_ = std::to_string(shapes) + " shapes, " + std::to_string(own) + " guesses of its own";
     }
 
     // one chat writes alone with right drafts, then a second one joins it, with a draft each: after an odd and an even number of steps alone
