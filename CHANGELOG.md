@@ -9,10 +9,10 @@ Not released yet. [All the docs](docs/README.md)
 - **[Agnes 3.1 Flash 42B-A4B](models/agnes-3.1-flash/README.md)** runs with text, pictures, tool calls, several chats, its MTP head and up to 1M tokens of context. Q4_K_M needs one 32 GB card. On one MI50 at 150 W it writes 178 tok/s with its MTP head and 114 without, against 50 in llama.cpp, and reads 512 tokens at 1,738 against 849. It uses the faster Qwen4 kernels from the start; `G9_FAST=0` goes back.
 - Agnes runs some layers three times. Ruby stores such layers once, which saves 0.4 GB of VRAM. `G9_SHARE_LAYERS=0` goes back.
 
-### Hotrod, an optional faster engine for Qwen4
+### Hotrod, an optional faster engine for Qwen4 and Agnes
 
-- **[Hotrod](engines/hotrod/README.md)** is a second engine for Qwen4-35B-A3B. Off unless you start the server with `--engine hotrod`; Ruby's own engine stays the default.
-- It writes 396 tok/s instead of 248 over six tasks, with the same replies: one MI50 at 150 W, UD-Q4_K_XL with the separate MTP head, one chat.
+- **[Hotrod](engines/hotrod/README.md)** is a second engine for Qwen4-35B-A3B and Agnes 3.1 Flash. Off unless you start the server with `--engine hotrod`; Ruby's own engine stays the default.
+- Over six tasks it writes 396 tok/s instead of 248 on Qwen4 (UD-Q4_K_XL with the separate MTP head) and 295 instead of 209 on Agnes (Q4_K_M), with the same replies. One chat on one MI50 at 150 W.
 - Its code is in `engines/hotrod`, under MIT like the rest of Ruby.
 - The [engine plug-in point](docs/engine-slot.md) can now pass pictures, a layer split over two cards and a KV cache in system RAM to engines that say they take them.
 

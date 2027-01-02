@@ -36,7 +36,7 @@ New here? Start with the [quickstart](quickstart.md). If something doesn't work,
 | [Fine-tunes](fine-tunes.md) | Tested ones, and how to try your own |
 | [MTP head files](mtp-head.md) | Faster writing on Qwen |
 | [Plugging in an engine](engine-slot.md) | Run your own engine behind Ruby's server |
-| [Hotrod](../engines/hotrod/README.md) | The faster Qwen4 engine that comes with Ruby, and how to turn it on |
+| [Hotrod](../engines/hotrod/README.md) | The faster engine for Qwen4 and Agnes that comes with Ruby, and how to turn it on |
 
 ## Optional API features
 

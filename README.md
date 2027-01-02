@@ -41,7 +41,7 @@ Ruby 2.2.6, 2.2.5, 2.2.2 and upstream llama.cpp, one chat on the same MI50 32 GB
 [How the numbers were measured](docs/faq.md#how-were-the-numbers-measured)
 <!-- speeds: end of chart -->
 
-**New in 2.2.6:** Agnes 3.1 Flash, Hotrod (an optional, faster engine for Qwen4), faster Nemotron Cascade-3 and Gemma 4, a drafter for Inkling, and splits over three and four cards. [What changed](CHANGELOG.md#226)
+**New in 2.2.6:** Agnes 3.1 Flash, Hotrod (an optional, faster engine for Qwen4 and Agnes), faster Nemotron Cascade-3 and Gemma 4, a drafter for Inkling, and splits over three and four cards. [What changed](CHANGELOG.md#226)
 
 ## Models
 
@@ -266,7 +266,7 @@ UD-Q4_K_XL, one chat on an MI50 32 GB. Ruby 2.2.2 ran at 150 W with its [MTP hea
 [Settings and all six tasks](bench/2.2.2.md)
 
 **Want it faster?** [Hotrod](engines/hotrod/README.md) is a second engine for this file, off unless you start the server with `--engine hotrod`. On longer replies it wrote 396 tok/s
-over the same kind of six tasks, where Ruby's own engine wrote 248, with the same text. It's for one chat on one MI50 32 GB.
+over the same kind of six tasks, where Ruby's own engine wrote 248, with the same text. It runs Agnes 3.1 Flash too: 295 tok/s instead of 209. It's for one chat on one MI50 32 GB.
 
 [2.2.2 results](bench/2.2.2.md) · [2.2.0 results](bench/2.2.0.md) · [Releases](https://github.com/G0ldd1/ruby-gfx906/releases) · [Changelog](CHANGELOG.md)
 
@@ -292,7 +292,7 @@ Written a faster engine for a model? Put it in front of Ruby's. You write the pa
 - **You stay in control:** you choose which files and cards it takes, and it can keep its own generation loop
 - **A safety net:** if it doesn't take a file or fails to load, Ruby's own engine runs instead
 
-[Hotrod](engines/hotrod/README.md), the faster Qwen4 engine that comes with Ruby, is built this way, and its code is open. An engine can also take pictures, a layer split over two cards and very long contexts.
+[Hotrod](engines/hotrod/README.md), the faster engine for Qwen4 and Agnes that comes with Ruby, is built this way, and its code is open. An engine can also take pictures, a layer split over two cards and very long contexts.
 LoRA adapters always use Ruby's own engine. I've tested plug-ins on a card with Qwen4, and on the CPU with the other models and with an engine's own generation loop.
 
 [How to plug one in](docs/engine-slot.md)

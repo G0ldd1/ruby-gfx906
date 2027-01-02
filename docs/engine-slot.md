@@ -3,7 +3,7 @@
 An engine written for one model file on one kind of card can run behind Ruby's server. Ruby keeps the APIs, chat templates, tool
 calls, stop strings, slots, queue and streaming. Ruby picks each token, or the engine keeps [its own generation loop](#an-engine-with-its-own-generation-loop).
 
-Ruby comes with one, [Hotrod, for Qwen4](../engines/hotrod/README.md), and uses it only when you ask for it. The other models, and an engine's
+Ruby comes with one, [Hotrod, for Qwen4 and Agnes](../engines/hotrod/README.md), and uses it only when you ask for it. The other models, and an engine's
 own loop, have only been tested on the CPU with a made-up engine that writes each model's real format.
 
 ## What the server does

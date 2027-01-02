@@ -41,6 +41,9 @@ Q4_K_M, one chat on one MI50 32 GB at 150 W, 2 January 2027, tok/s:
 llama.cpp is upstream 80d05b1 (`llama-bench`, n-gram table in system RAM), without MTP, its best run. By task, Ruby with MTP wrote 242 tok/s rewriting a file,
 203 on JSON, 179 on a tool call, 174 on code, 161 on maths and 142 on prose.
 
+**Faster with Hotrod:** `--engine hotrod` wrote 295 tok/s where Ruby's own engine wrote 209, over six longer tasks (700 to 1,800 tokens) at 128K context,
+with the same replies, and 301 at 64K. It's off by default and for one chat. [What it needs](../../engines/hotrod/README.md)
+
 Without the faster kernels (`G9_FAST=0`) nine replies took 136 to 187 tok/s instead of 156 to 220.
 
 ## Checks
