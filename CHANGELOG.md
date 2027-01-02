@@ -2,7 +2,7 @@
 
 ## 2.2.6
 
-Not released yet. [All the docs](docs/README.md)
+[Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.6) · [All the docs](docs/README.md)
 
 ### A new model: Agnes 3.1 Flash
 
