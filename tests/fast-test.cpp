@@ -54,7 +54,12 @@ int main(int argc, char ** argv) {
             ok(!fast_head(h), "same metadata and size, changed real payload");
             h.payload.clear();
         }
-        auto x = h; x.name = "Qwen4-35B-A3B"; ok(!fast_head_metadata(x), "another head's name"); x = h; x.src = "other"; ok(!fast_head_metadata(x), "a head from other weights"); x = h; x.a = "dflash"; ok(!fast_head_metadata(x), "a DFlash drafter");
+        auto x = h; x.name = "Qwen4-35B-A3B"; ok(!fast_head_metadata(x), "another head's name"); x = h; x.src = "other"; ok(!fast_head_metadata(x), "a head from other weights");
+        x = h; x.name = "Qwen4-35B-A3B MTP head (trained for Ruby, 2027-01-02)"; ok(!fast_head_metadata(x), "the trained heads name on Qwens weights");
+        x.src += ", trained further"; ok(fast_head_metadata(x), "the trained head");
+        x.data["blk.40.ffn_gate_exps.weight"].type = x.data["blk.40.ffn_up_exps.weight"].type = GGML_TYPE_Q4_K; ok(!fast_head_metadata(x), "only two of its expert matrices smaller");
+        x.data["blk.40.ffn_down_exps.weight"].type = GGML_TYPE_Q5_K; ok(fast_head_metadata(x), "the trained head with smaller experts");
+        x.name = h.name; x.src = h.src; ok(!fast_head_metadata(x), "Qwen's head with smaller experts"); x = h; x.a = "dflash"; ok(!fast_head_metadata(x), "a DFlash drafter");
         x = h; x.data["blk.40.ffn_down_exps.weight"].type = GGML_TYPE_Q4_K; ok(!fast_head_metadata(x), "a head with other expert types");
         x = h; x.data["extra"] = {GGML_TYPE_F32, 0, {}}; ok(!fast_head_metadata(x), "a head with more tensors");
     }

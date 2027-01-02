@@ -3228,13 +3228,13 @@ static void q4_fast(const GGUFFile & f, const QwenConfig & c, const QwenOptions 
             hipMemGetInfo(&available, &total) != hipSuccess) { (void) hipGetLastError(); return; }
         if (fast_layer_split(o.replicas)) {   // the memory check below is one card's; nothing here takes more than the plain kernels
             if (!fast_device(prop.gcnArchName, 1, 1, false)) return;
-            if (head && !fast_head(*mapped)) { off("MTP head does not match the 1207 Q8_0 manifest"); return; }
+            if (head && !fast_head(*mapped)) { off("the MTP head is not one of the files in docs/mtp-head.md"); return; }
             fast_apply(true);
             return;
         }
         const auto fit = fit_qwen_est(f, c, o.load_mtp, o.kv_type ? o.kv_type : (int) o.kv_q8, o.fit_checkpoints, head ? o.mtp_path : std::string(), 0, c.n_layer, true, mapped.get());
         if (!fast_device(prop.gcnArchName, available, fit.need(o.n_ctx, o.n_slots), fast_cache(q5, o.load_mtp, o.fit_draft_vocab))) { off("not a gfx906 card, or not enough free memory"); return; }
-        if (head && !fast_head(*mapped)) { off("MTP head does not match the 1207 Q8_0 manifest"); return; }
+        if (head && !fast_head(*mapped)) { off("the MTP head is not one of the files in docs/mtp-head.md"); return; }
     } catch (const std::runtime_error &) {
         return; // optional metadata or estimate unavailable: leave normal loader validation in charge
     }

@@ -42,6 +42,8 @@ static std::string mismatch(const std::string & path, const GGUFFile & f, const 
         h->depth = (int) m.get_int("ruby.mtp.depth", 0);
         h->gap = (float) m.get_f("ruby.mtp.gap", 0.0);
         h->vocab = (int) m.get_int("ruby.mtp.draft_vocab", 0);
+        h->release = (int) m.get_int("ruby.mtp.release", m.get_str("ruby.mtp.source").empty() ? 0 : 1);
+        h->lead_shift = (float) m.get_f("ruby.mtp.lead_shift", 0.0);
     }
     return "";
 }
@@ -75,23 +77,29 @@ static MtpHead resolve_file(const std::string & model_path, const GGUFFile & f, 
     }
     std::vector<std::string> ok;
     MtpHead pick;
+    int top = 0;
+    bool tie = false;   // several heads match: Ruby's latest wins, but only among files that all carry Ruby's number
     for (const auto & p : cand) {
         MtpHead t;
         const std::string why = mismatch(p, f, c, &t);
         if (!why.empty()) { h.note += (h.note.empty() ? "" : "; ") + ("skipped " + p + ": " + why); continue; }
         ok.push_back(p);
+        tie = ok.size() > 1 && (tie || !t.release || !pick.release || t.release == top);
+        if (ok.size() > 1 && t.release < top) continue;
+        top = t.release;
         pick = t;
         pick.path = p;
     }
-    if (ok.size() > 1) {
+    if (ok.size() > 1 && tie) {
         std::string l;
         for (const auto & p : ok) l += (l.empty() ? "" : ", ") + p;
         h.note += (h.note.empty() ? "" : "; ") + ("several MTP head files match the model (" + l + "): none loaded, pass --mtp-file");
         return h;
     }
-    if (ok.size() == 1) {
+    if (!ok.empty()) {
         pick.autop = true;
         pick.note = h.note;
+        for (const auto & p : ok) if (p != pick.path) pick.note += (pick.note.empty() ? "" : "; ") + ("older head not used: " + p);
         return pick;
     }
     return h;

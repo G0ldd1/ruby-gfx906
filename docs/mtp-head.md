@@ -37,12 +37,12 @@ g9-server: MTP head: /models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf (found next to the
 
 - **Auto-pickup.** g9-server and g9-gen look for `mtp-*.gguf` in the model's folder. A file is used when its
   architecture and `n_embd` match the model and it holds the model's MTP block. A file that doesn't match is skipped
-  and the log says why. When two files match, neither is loaded: pass `--mtp-file` to choose.
+  and the log says why. When two files match, the latest of Ruby's own head files is used. If one of them is not Ruby's, neither is loaded: pass `--mtp-file` to choose.
 - **`--mtp-file F`** uses F, and wins over auto-pickup. A file that doesn't match the model is refused with an error
   rather than loaded.
 - **`--mtp-file none`** turns auto-pickup off; a head built into the model is then used, as before.
 - With a separate head in use, the model's built-in head is not loaded.
-- The [faster Qwen4 kernels](env.md#faster-qwen4-kernels) stay on with this exact file. With any other separate head they turn off, and the
+- The [faster Qwen4 kernels](env.md#faster-qwen4-kernels) stay on with this exact file and with the [trained head](#the-trained-head-optional). With any other separate head they turn off, and the
   log says so.
 - Tensor split (`G9_TSPLIT`) doesn't support a separate head yet. Auto-pickup is off there and the log says so.
 
@@ -64,6 +64,12 @@ requests too; the gap applies to greedy requests.
 
 MTP stays lossless with the new head: the verify step checks every draft, so the output is what the model picks
 without MTP.
+
+## The trained head (optional)
+
+`mtp-Qwen4-35B-A3B-0102-Q8_0.gguf`, on the same [download page](https://huggingface.co/Goldd1/Qwen4-35B-A3B-MTP-GGUF), is this head trained further on replies written by Qwen4-35B-A3B, in English and five other languages. It needs Ruby 2.2.7 or later. `ruby pull` does not fetch it.
+
+With hotrod it writes prose about 6 % faster (277 instead of 261 tok/s), code and rewriting about 2 % slower, and all six tasks at the same speed (385 and 387). In Ruby's own engine the two heads are level. The replies are the same. Two runs each on one MI50 with UD-Q4_K_XL; the 150 W power cap dropped to as low as 122 W for part of the test.
 
 ## Measured
 

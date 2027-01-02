@@ -134,14 +134,17 @@ const FastFile * fast_agnes_file(const Table & f, int file_type) {
 // Any other head file: no automatic FAST.
 template<class File>
 bool fast_head_metadata(const File & h) {
+    const std::string name = h.get_str("general.name"), from = h.get_str("ruby.mtp.source");
+    const std::string qwen = "Qwen/Qwen4-35B-A3B@e45bb9529f2e6c3f4c2c91984926a3e1619f296d mtp.* (Apache-2.0)";
     if (h.arch() != "qwen4exp" || h.tensors().size() != 30 ||
-        h.get_str("general.name") != "Qwen4-35B-A3B MTP head (2026-12-07 update)" ||
-        h.get_str("ruby.mtp.source") != "Qwen/Qwen4-35B-A3B@e45bb9529f2e6c3f4c2c91984926a3e1619f296d mtp.* (Apache-2.0)") return false;
-    for (auto n : {"blk.40.ffn_gate_exps.weight", "blk.40.ffn_up_exps.weight", "blk.40.ffn_down_exps.weight", "blk.40.ffn_gate_shexp.weight", "blk.40.nextn.eh_proj.weight"}) {
-        const auto * t = h.find(n);
-        if (!t || t->type != GGML_TYPE_Q8_0) return false;
-    }
-    return true;
+        !((name == "Qwen4-35B-A3B MTP head (2026-12-07 update)" && from == qwen) ||
+          (name == "Qwen4-35B-A3B MTP head (trained for Ruby, 2027-01-02)" && from == qwen + ", trained further"))) return false;
+    const auto is = [&](const char * n, ggml_type type) { const auto * t = h.find(n); return t && t->type == type; };
+    if (!is("blk.40.ffn_gate_shexp.weight", GGML_TYPE_Q8_0) || !is("blk.40.nextn.eh_proj.weight", GGML_TYPE_Q8_0)) return false;
+    const auto experts = [&](ggml_type gate_up, ggml_type down) {
+        return is("blk.40.ffn_gate_exps.weight", gate_up) && is("blk.40.ffn_up_exps.weight", gate_up) && is("blk.40.ffn_down_exps.weight", down);
+    };
+    return experts(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0) || (from != qwen && experts(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K));   // the trained head also with smaller experts
 }
 // Match models/manifest.json on the same read-only mapping used for the upload.
 // Never reuse a decision by name, inode or timestamp across loads.
@@ -154,6 +157,8 @@ bool fast_head_matches(const File & h, size_t bytes, const char * sha256) {
 
 template<class File>
 bool fast_head(const File & h) {
-    return fast_head_matches(h, 915170816, "da9dd83a653cb3cc92aa60e8dee2feacc6ac3ea6204912f5480c2b093f8ae265");
+    return fast_head_matches(h, 915170816, "da9dd83a653cb3cc92aa60e8dee2feacc6ac3ea6204912f5480c2b093f8ae265") ||   // Qwen's of 2026-12-07
+           fast_head_matches(h, 915170912, "8d79956ac7f093c942bd8523d765e0022abe9a6963b8f882de766b9423ada9a2") ||   // the same, trained further for Ruby (docs/mtp-head.md)
+           fast_head_matches(h, 546072160, "93d272d225c52dcbc4b273b0b8974de0c4fb3abc58a25d66729f8cb395034c41");     // and that one with smaller experts
 }
 } // namespace g9

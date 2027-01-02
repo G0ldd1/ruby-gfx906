@@ -20,6 +20,8 @@ struct MtpHead {
     int def_depth = 0;   // --mtp auto's depth when no head file gives one (Qwen4: 2, the speculation controller picks 1 or 2)
     float def_gap = 0;   // the model's default gap at depth >= 3 when nothing else sets one (Qwen3.8-27B: 2)
     int vocab = 0;       // recommended draft vocab
+    int release = 0;     // Ruby's own head files: the later of two wins (0: no such number)
+    float lead_shift = 0;   // what hotrod's guessing rule adds to this head's leads: a trained head is right at smaller ones
     std::string note;    // what was found or skipped, for the log (may be empty)
 };
 

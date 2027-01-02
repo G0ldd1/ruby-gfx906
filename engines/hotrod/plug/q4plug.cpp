@@ -167,6 +167,7 @@ public:
         fprintf(stderr, "qwen4: %s\n", mtp_settings(hd, mc.qwen.has_mtp || !hd.path.empty(), drafts, g ? (float) atof(g) : -1.f, v ? atoi(v) : -1, true, true, ms).c_str());
         if (ms.depth > NM - 1) ms.depth = NM - 1;
         path = ms.depth > 0 ? hd.path : "";
+        if (!path.empty() && hd.lead_shift > 0) setenv("G9_LEAD_SHIFT", std::to_string(hd.lead_shift).c_str(), 0);
         return ms;
     }
 
