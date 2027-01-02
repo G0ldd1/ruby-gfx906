@@ -1,4 +1,5 @@
-// g9-vkld MODEL.gguf MMPROJ.gguf CASES.txt REF.vref [--ref] [-n N] [--ctx N] [--threads N]
+// g9-vkld MODEL.gguf MMPROJ.gguf CASES.txt REF.vref [--ref] [-n N] [--ctx N] [--threads N] [--ubatch N]
+// Qwen (qwen35), Gemma 4 and Inkling 2 Mini files. G9_VKLD_ZERO=1: the control, every picture row set to zero.
 // The image-input quality gate against llama.cpp. CASES.txt: one case a line, "IMG[,IMG...]<TAB>PROMPT" (the images
 // go before the prompt in one user turn; thinking off).
 // --ref: llama.cpp (vendored, CPU) runs every case with its own mtmd evaluation (encoder, positions, chunking),
@@ -8,6 +9,8 @@
 #include "gguf_file.h"
 #include "config.h"
 #include "qwen35.h"
+#include "gemma4.h"
+#include "inkling.h"
 #include "text.h"
 #include "vision.h"
 #include "chat.h"
@@ -19,8 +22,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -66,18 +71,22 @@ static common_chat_params case_params(const Text & tx, const Vision & vis, const
 static int run(int argc, char ** argv) {
     if (argc < 5) { fprintf(stderr, "usage: g9-vkld MODEL.gguf MMPROJ.gguf CASES.txt REF.vref [--ref] [-n N] [--ctx N] [--threads N]\n"); return 1; }
     bool ref = false;
-    int n_gen = 64, n_ctx = 8192, nth = (int) std::thread::hardware_concurrency();
+    int n_gen = 64, n_ctx = 8192, n_ub = 2048, nth = (int) std::thread::hardware_concurrency();
     for (int i = 5; i < argc; ++i) {
         if (!strcmp(argv[i], "--ref")) ref = true;
         else if (!strcmp(argv[i], "-n")) n_gen = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ctx")) n_ctx = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--ubatch")) n_ub = atoi(argv[++i]);   // the reference's batch: another one gives the noise floor
         else if (!strcmp(argv[i], "--threads")) nth = atoi(argv[++i]);
         else { fprintf(stderr, "unknown arg %s\n", argv[i]); return 1; }
     }
     GGUFFile f;
     f.open(argv[1]);
     ModelConfig mc = load_config_or_exit(f, "g9-vkld");
-    if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-vkld: qwen35 models only (this file is %s)\n", f.arch().c_str()); return 1; }
+    if (mc.arch != Arch::QWEN35 && mc.arch != Arch::GEMMA4 && mc.arch != Arch::INKLING) {
+        fprintf(stderr, "g9-vkld: Qwen, Gemma 4 and Inkling models only (this file is %s)\n", f.arch().c_str());
+        return 1;
+    }
     const std::vector<Case> cases = load_cases(argv[3]);
     Text tx(argv[1]);
     const int V = tx.n_vocab();
@@ -88,7 +97,7 @@ static int run(int argc, char ** argv) {
         llama_model * model = llama_model_load_from_file(argv[1], mp);
         if (!model) { fprintf(stderr, "g9-vkld: llama.cpp could not load %s\n", argv[1]); return 1; }
         llama_context_params cp = llama_context_default_params();
-        cp.n_ctx = n_ctx; cp.n_batch = 2048; cp.n_ubatch = 2048; cp.n_threads = nth; cp.n_threads_batch = nth;
+        cp.n_ctx = n_ctx; cp.n_batch = 2048; cp.n_ubatch = n_ub; cp.n_threads = nth; cp.n_threads_batch = nth;
         Vision vis(argv[2], model, nth);
         std::ofstream out(argv[4], std::ios::binary);
         out.write("g9vref01", 8);
@@ -137,10 +146,29 @@ static int run(int argc, char ** argv) {
     int32_t nc = 0, rv = 0;
     in.read((char *) &nc, 4); in.read((char *) &rv, 4);
     if (!in || strcmp(magic, "g9vref01") || nc != (int32_t) cases.size() || rv != V) { fprintf(stderr, "g9-vkld: %s does not match the cases / vocab\n", argv[4]); return 1; }
-    QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = false;
-    Qwen35 m(f, mc.qwen, o);
+    // one engine a family: text tokens, a picture's rows, the logits of the last position, one more token
+    std::unique_ptr<Qwen35> q;
+    std::unique_ptr<Gemma4> g;
+    std::unique_ptr<Inkling> k;
+    int n_embd = 0;
+    if (mc.arch == Arch::QWEN35) { QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = false; q = std::make_unique<Qwen35>(f, mc.qwen, o); n_embd = mc.qwen.n_embd; }
+    else if (mc.arch == Arch::GEMMA4) { g = std::make_unique<Gemma4>(f, mc.gemma, n_ctx); n_embd = mc.gemma.n_embd; }
+    else { InkOptions o; o.n_ctx = n_ctx; k = std::make_unique<Inkling>(f, mc.ink, o); n_embd = mc.ink.n_embd; }
+    const int nv = q ? V : g ? g->n_vocab() : k->n_vocab();
+    if (nv > V) { fprintf(stderr, "g9-vkld: the engine has %d logits, the reference %d\n", nv, V); return 1; }
+    const bool zero = getenv("G9_VKLD_ZERO") && atoi(getenv("G9_VKLD_ZERO"));   // the control: every picture row set to zero, the gate must fail
     Vision vis(argv[2], tx, nth);
+    fprintf(stderr, "g9-vkld: picture encoder on the %s\n", vis.encoder_backend());
     std::vector<float> row(V);
+    const float * lg = nullptr;
+    auto read_row = [&] {
+        std::fill(row.begin(), row.end(), -1e30f);   // logits the engine does not return (padding)
+        if (q) {
+            G9_CK(hipStreamSynchronize(q->stream()));   // the engine's stream is non-blocking: wait before reading
+            G9_CK(hipMemcpy(row.data(), lg, (size_t) V * 4, hipMemcpyDeviceToHost));
+        } else if (g) g->logits_to_host(row.data());
+        else k->logits_to_host(row.data());
+    };
     double sk = 0, sk2 = 0; long nk = 0, same = 0;
     std::vector<double> all;
     for (int ci = 0; ci < nc; ++ci) {
@@ -150,20 +178,38 @@ static int run(int argc, char ** argv) {
         std::vector<float> rows((size_t) n * V);
         in.read((char *) toks.data(), (size_t) n * 4);
         in.read((char *) rows.data(), rows.size() * 4);
-        m.reset();
+        if (q) q->reset(); else if (g) g->reset(); else k->reset();
         const auto p = case_params(tx, vis, cases[ci]);
-        const auto segs = vis.segments(p, cases[ci].images, mc.qwen.n_embd);
+        auto segs = vis.segments(p, cases[ci].images, n_embd);
+        if (zero) for (auto & sg : segs) if (sg.image) std::fill(sg.embd.begin(), sg.embd.end(), 0.0f);
         int ntok = 0;
-        const float * lg = nullptr;
         for (auto & s : segs) {
-            if (s.image) { lg = m.prefill_embd(s.embd.data(), s.nx, s.ny, false); ntok += s.nx * s.ny; }
-            else if (!s.toks.empty()) { lg = m.prefill(s.toks.data(), (int) s.toks.size(), false); ntok += (int) s.toks.size(); }
+            const int ns = s.image ? s.nx * s.ny : (int) s.toks.size();
+            if (!ns) continue;
+            if (q) lg = s.image ? q->prefill_embd(s.embd.data(), s.nx, s.ny, false) : q->prefill(s.toks.data(), ns, false);
+            else if (g) {
+                if (s.image) {   // a picture is read in one pass
+                    if (!s.seq || ns > Gemma4::chunk) { fprintf(stderr, "g9-vkld: case %d: a picture of %d rows\n", ci, ns); return 1; }
+                    g->read_rows(s.embd.data(), ns, true);
+                } else for (int a = 0; a < ns; a += Gemma4::chunk) g->read(s.toks.data() + a, std::min((int) Gemma4::chunk, ns - a), true);
+            } else {
+                const int U = k->n_ubatch();
+                std::vector<int> zero(U, 0);
+                std::vector<const float *> rp(U);
+                for (int a = 0; a < ns; a += U) {
+                    const int m = std::min(U, ns - a);
+                    if (s.image) {
+                        for (int t = 0; t < m; ++t) rp[t] = s.embd.data() + (size_t) (a + t) * n_embd;
+                        k->forward_rows(zero.data(), rp.data(), m);
+                    } else k->forward(s.toks.data() + a, m, false);
+                }
+            }
+            ntok += ns;
         }
         if (ntok != npr) { fprintf(stderr, "g9-vkld: case %d: %d prompt tokens, the reference had %d\n", ci, ntok, npr); return 1; }
         double ck = 0; int cs = 0;
         for (int i = 0; i < n; ++i) {
-            G9_CK(hipStreamSynchronize(m.stream()));   // the engine's stream is non-blocking: wait before reading
-            G9_CK(hipMemcpy(row.data(), lg, (size_t) V * 4, hipMemcpyDeviceToHost));
+            read_row();
             const float * r = rows.data() + (size_t) i * V;
             const float mr = *std::max_element(r, r + V), mo = *std::max_element(row.begin(), row.end());
             double zr = 0, zo = 0;
@@ -178,7 +224,11 @@ static int run(int argc, char ** argv) {
             const int tr = (int) (std::max_element(r, r + V) - r), to = (int) (std::max_element(row.begin(), row.end()) - row.begin());
             ck += kl; cs += tr == to;
             sk += kl; sk2 += kl * kl; ++nk; same += tr == to; all.push_back(kl);
-            if (i + 1 < n) lg = m.decode(toks[i]);
+            if (i + 1 < n) {
+                if (q) lg = q->decode(toks[i]);
+                else if (g) g->decode(toks[i]);
+                else k->decode(toks[i]);
+            }
         }
         std::string fl;
         for (auto & x : cases[ci].files) fl += (fl.empty() ? "" : ",") + x;
