@@ -65,6 +65,10 @@ token on an image 4 to 15 times (measured before 2.2.6):
 
 ### gfx906 head-dimension-72 Flash Attention
 
+The encoder has an attention kernel of its own on gfx906 (`G9_VISION_ATTN`,
+on by default), and the setting below has no effect beside it. It is for
+`G9_VISION_ATTN=0`.
+
 With the HIP image encoder enabled, set `G9_VISION_FA72=1` before
 starting Ruby to use the gfx906 specialization of the 72-dimensional
 tile kernel. Set it to `0` or leave it unset to use the original path.
