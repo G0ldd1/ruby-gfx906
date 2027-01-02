@@ -19,6 +19,7 @@
 - They stay on with more than one slot, as long as one chat is writing. Before, `--slots 2` turned them off.
 - Replies after a picture can use up to seven drafted tokens instead of four.
 - At `--ctx 196608` pictures are read on the card instead of the CPU. `G9_VISION_GPU_KEEP_MB` sets how much VRAM stays free beside the encoder.
+- When its fast steps can't run, `--engine hotrod` now starts Ruby's own engine and the log says why. That is faster: on a layer split over two cards, two chats write 360 to 402 tok/s together instead of 201. It also covers the row split, 1M context and Unsloth's newer Qwen4 files.
 - **Fixed:** after a step that stopped with an error, a prompt of 9 to 26 tokens could start from that step's leftover state.
 - **Fixed:** with more than one slot, a request that arrived right after two chats wrote in the same step could fail with a server error (`PLE906 prompt`).
 
@@ -26,6 +27,10 @@
 
 - One chat writes 12 % faster on IQ3_S (80 to 90 tok/s) and 6 % faster on UD-Q4_K_XL (92 to 98 tok/s), with the same replies. One MI50 at 150 W.
 - `G9_INK_IQ=1 G9_INK_GEMM=1` reads prompts faster on IQ3_S. Off by default, because it changes the sums slightly, within the accuracy limit ([switches](docs/env.md)).
+
+### Base prompts
+
+- **Fixed:** with `--base-cache`, a server that was stopped right after its first reply could lose the system prompt, which was then read again after the restart. It now finishes writing first.
 
 ### Measuring
 

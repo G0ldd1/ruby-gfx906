@@ -90,7 +90,7 @@ public:
         if (getenv("G9_HOTROD_FAST") && !atoi(getenv("G9_HOTROD_FAST"))) return "G9_HOTROD_FAST=0";
         const bool agnes = w.print == AGNES_PRINT;
         if (w.print != Q4_PRINT && !agnes) return "this file is laid out differently (" + w.print + ") from the two they are for: Qwen4-35B-A3B UD-Q4_K_XL (" + Q4_PRINT + ") and Agnes 3.1 Flash Q4_K_M (" + AGNES_PRINT + "). "
-            "A newer upload can have the same name: engines/hotrod/README.md names the revision";
+            "Newer uploads have the same name: `ruby pull qwen4` downloads the right one";
         if (!agnes && !(guesses && separate)) return "they need the separate MTP head file (docs/mtp-head.md) and --mtp 1 or more";
         if (agnes && (!guesses || separate)) return "they need the MTP head in the file, and --mtp 1 or more";
         if (set("G9_SPLIT")) return "G9_SPLIT";
@@ -107,7 +107,7 @@ public:
         mc_ = load_config(f_);
         ms_ = settings(f_, mc_, w, mtp_);
         std::string no = no_fast(w, ms_.depth > 0, !mtp_.empty());
-        if (no.empty()) no = no_room(w, n_ctx);
+        if (no.empty()) no = no_room(f_, mc_, ms_, mtp_, w, n_ctx);
         fast_ = no.empty();
         if (fast_ && w.print == AGNES_PRINT) { setenv("G9_LINE80_LAYERS", "48", 1); setenv("G9_LINE80_IN", "36", 0); fast_apply(); }   // the model classes know Qwen4s files only, and turn G9_FASTs switches on for no other
         if (fast_) for (const auto & v : Q4_ENV) setenv(v[0], v[1], 0);
@@ -136,8 +136,8 @@ public:
     // another order (0.42 GB, for replies that are sampled)
     static size_t keep() { const char * e = getenv("G9_HOTROD_KEEP_MB"); return (size_t) (e ? std::max(0, atoi(e)) : 768) * MiB; }
     // before the model loads, because the fast steps decide how it is stored. The fit's figure has the same spare as for Ruby's own engine
-    std::string no_room(const g9plug::Want & w, int n_ctx) const {
-        const FitPlan p = fit_qwen(f_, mc_.qwen, ms_.depth > 0, w.kv_q8, 0, ms_.depth > 0 ? mtp_ : "");
+    static std::string no_room(const GGUFFile & f, const ModelConfig & mc, const MtpSettings & ms, const std::string & mtp, const g9plug::Want & w, int n_ctx) {
+        const FitPlan p = fit_qwen(f, mc.qwen, ms.depth > 0, w.kv_q8, 0, ms.depth > 0 ? mtp : "");
         const size_t need = p.need(n_ctx, w.slots) + short330::room();
         if (need <= p.free) return "";
         char b[256];
@@ -520,8 +520,14 @@ g9plug::Offer q4fast_check(const g9plug::Want & w) {
     hipSetDevice(w.card.id);
     std::string mtp;
     const MtpSettings ms = Q4::settings(f, mc, w, mtp);
+    // Without the fast steps Ruby's own engine is the faster one: two chats on a layer split wrote 360 to 402 tok/s there and 271 here.
+    // G9_HOTROD_FAST=0 loads this one all the same, for comparisons and --engine-check
+    const std::string slow = Q4::no_fast(w, ms.depth > 0, !mtp.empty());
+    const bool asked = getenv("G9_HOTROD_FAST") && !atoi(getenv("G9_HOTROD_FAST"));
+    if (!asked) o.no = !slow.empty() ? slow : w.ctx_given ? Q4::no_room(f, mc, ms, mtp, w, w.n_ctx) : "";
+    if (!o.no.empty()) { o.no = "no fast steps: " + o.no; return o; }
     // no --ctx: one that leaves the fast steps their word scores (fast/room.h)
-    fit_extra = !w.ctx_given && Q4::no_fast(w, ms.depth > 0, !mtp.empty()).empty() ? short330::room() : 0;
+    fit_extra = !w.ctx_given && slow.empty() ? short330::room() : 0;
     o.n_ctx = fit_qwen_ctx(f, mc.qwen, ms.depth > 0, w.kv_q8, 0, mtp, w.n_ctx, w.ctx_given, w.slots, w.path);
     fit_extra = 0;
     return o;
