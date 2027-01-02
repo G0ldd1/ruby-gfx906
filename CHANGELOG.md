@@ -15,6 +15,11 @@
 - At `--ctx 196608` pictures are read on the card instead of the CPU. `G9_VISION_GPU_KEEP_MB` sets how much VRAM stays free beside the encoder.
 - **Fixed:** after a step that stopped with an error, a prompt of 9 to 26 tokens could start from that step's leftover state.
 
+### Measuring
+
+- **Fixed:** `g9-gen` ignored `G9_VRAM_LIMIT_GB` for Muse Glimmer, Gemma 4, NemoChonk and Flint. Reported by zk35-de.
+- [CONTRIBUTING.md](CONTRIBUTING.md) has rules for the noise floor, controls, step times and picture encoders (#184, zk35-de).
+
 ## 2.2.6
 
 [Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.6) · [All the docs](docs/README.md)

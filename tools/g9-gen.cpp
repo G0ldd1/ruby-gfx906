@@ -641,6 +641,8 @@ static int run(int argc, char ** argv) {
             return 0;
         } catch (const std::exception &e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     }
+    try { vram_limit_from_env(); }   // here, so that every family below sees the smaller card
+    catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     if (mc.arch == Arch::GEMMA4) {
         try {
             if (!adapter_specs.empty() || check_n || check_pf_ || batch || depth || pp || !image.empty() || kv_type || kv_host || !dflash.empty())
@@ -911,7 +913,6 @@ static int run(int argc, char ** argv) {
         if (getenv("G9_INK_UB")) io.n_ubatch = atoi(getenv("G9_INK_UB"));
         if (check_pf_) io.all_logits = true;
         try {
-        vram_limit_from_env();
         Inkling m(f, mc.ink, io);
         if (check_pf_) {
             const int V = m.n_vocab();
@@ -999,7 +1000,6 @@ static int run(int argc, char ** argv) {
         mtp_d = ms.depth; mtp_file = mtp_d > 0 ? hd.path : "";
     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     try {
-        vram_limit_from_env();
         const char * sl = getenv("G9_LAYERS");
         if (sl && *sl) {   // the slice is checked here too, so a bad combination exits cleanly before any GPU work
             if (mc.qwen.qwen4) throw std::runtime_error("G9_LAYERS: Qwen3.8 only (Qwen4 loads whole)");
