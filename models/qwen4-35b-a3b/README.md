@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B on gfx906
 
-[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), file
-`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (two parts; keep both in the same folder and point Ruby at the first).
+[unsloth/Qwen4-35B-A3B-GGUF, the version of 4 December](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c), file
+`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (two parts; keep both in the same folder and point Ruby at the first). Unsloth uploaded new files under the same names on 28 December; the figures here and [Hotrod](../../engines/hotrod/README.md) are for the version linked above, which `ruby pull qwen4` downloads.
 Text, images and video (with `--mmproj`), MTP speculative decoding (the MTP head is in the file; for Qwen's newer 2026-12-07 MTP head, put
 [the separate head file](../../docs/mtp-head.md) next to the model). Seven unsloth UD quants are tested, from UD-IQ2_M to
 UD-Q5_K_XL: see [Quants](#quants). Context goes past 2051 tokens with QSA block selection, as in llama.cpp, and up
@@ -130,7 +130,7 @@ itself uses: the per-layer embeddings (11.5 GB, in system RAM in both modes) plu
 
 1. Build Ruby (see the [quickstart](../../docs/quickstart.md)); the binaries land in `build/bin`.
 2. Build upstream llama.cpp (ROCm, gfx906) for the baseline.
-3. Download both parts of `Qwen4-35B-A3B-UD-Q4_K_XL`.
+3. Download both parts of `Qwen4-35B-A3B-UD-Q4_K_XL` from the version linked at the top, or with `ruby pull qwen4`.
 4. Speed (about 20 minutes, most of it cool-down):
    ```bash
    ./bench.sh /path/to/ruby/build/bin /path/to/llama.cpp/build/bin Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
