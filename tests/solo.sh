@@ -33,7 +33,7 @@ PY
     srv_stop "$name"
     if srv_start "$name-omni" "$dir" omni/dory2-omni-v3-Q4_K_M.gguf MMPROJ=omni/mmproj-dory2-omni-v3-f16.gguf; then
       timeout 1200 python3 -I "$T/vision.py" $PORT "$OUT/SO-$name-pictures.json" "$T/img" > "$OUT/SO-$name-pictures.txt" 2>&1; rc=$?
-      n=$(python3 -c "import json, sys; d = json.load(open(sys.argv[1])); print(sum(bool(v) for v in d.values()), circle in str(d).lower() and chart in str(d).lower())" "$OUT/SO-$name-pictures.json" 2> /dev/null)
+      n=$(python3 -c "import json, sys; d = json.load(open(sys.argv[1])); print(sum(bool(v) for v in d.values()), 'circle' in str(d).lower() and 'chart' in str(d).lower())" "$OUT/SO-$name-pictures.json" 2> /dev/null)
       if [ $rc = 0 ] && [ "$n" = "4 True" ] && ! grep -q "^FAIL" "$OUT/SO-$name-pictures.txt"; then res SO.$name.pictures PASS "four picture requests read right"
       else res SO.$name.pictures FAIL "exit $rc, ${n:-no result} (SO-$name-pictures.txt)"; fi
     else res SO.$name.pictures FAIL "the Omni server did not come up ($name-omni-server.log)"; fi
