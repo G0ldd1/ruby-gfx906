@@ -139,6 +139,8 @@ struct NativeLoop {
 // length lies inside one. Needs Entry::can & CAN_IMAGES.
 struct ImageReader {
     virtual void read_image(int slot, const int32_t * ids, const float * rows, int nx, int ny, bool last) = 0;
+    // true: the model has no grid of positions. A picture's rows stand at ordinary places one after another: nx = the rows, ny = 1.
+    virtual bool in_line() const { return false; }
     virtual ~ImageReader() = default;
 };
 // Optional side interface: how many chats the next step() runs together, before draft() is asked for them.

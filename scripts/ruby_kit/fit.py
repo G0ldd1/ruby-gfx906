@@ -21,7 +21,7 @@ ROW = {"Q4_K", "Q5_K", "IQ4_XS", "Q6_K", "IQ4_NL", "Q3_K", "IQ3_S", "Q1_0", "Q2_
 PREFILL = {"F32", "F16", "BF16", "Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "IQ4_NL", "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K",
            "Q6_K", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M"}
 FAMILY = {"qwen35": "qwen", "qwen35moe": "qwen", "qwen4exp": "qwen", "inkling2": "inkling", "inkling2_loop": "inkling",
-          "flint": "flint", "muse-glimmer": "glimmer", "nemotron_h_moe": "cascade", "nemochonk": "chonk", "gemma4": "gemma4"}
+          "flint": "flint", "muse-glimmer": "glimmer", "nemotron_h_moe": "cascade", "nemochonk": "chonk", "gemma4": "gemma4", "dory2": "dory2"}
 PLE = "per_layer_token_embd.weight"
 
 
@@ -123,7 +123,7 @@ def config(m):
     c.family, c.n_ctx_train = fam, m.dim(".context_length")
     c.E = m.dim(".embedding_length")
     m.tensor("token_embd.weight")
-    {"qwen": _qwen, "inkling": _inkling, "flint": _flint, "glimmer": _glimmer, "cascade": _cascade, "chonk": _chonk, "gemma4": _gemma4}[fam](m, c)
+    {"qwen": _qwen, "inkling": _inkling, "flint": _flint, "glimmer": _glimmer, "cascade": _cascade, "chonk": _chonk, "gemma4": _gemma4, "dory2": _dory2}[fam](m, c)
     return c
 
 
@@ -234,6 +234,17 @@ def _cascade(m, c):
     c.has_mtp, c.slots_max, c.kv_q8, c.can_split = False, 1, False, False
 
 
+def _dory2(m, c):
+    """Nemotron-Labs-Dory2.0-4B, the one shape engines/dory2 runs (Dory2::plan)."""
+    want = {".block_count": 52, ".embedding_length": 3072, ".feed_forward_length": 12288, ".attention.head_count": 24, ".attention.head_count_kv": 8,
+            ".attention.key_length": 128, ".recurrent_layer_count": 24, ".ssm.state_size": 64, ".ssm.inner_size": 3072}
+    for k, v in want.items():
+        if m.get(k, v) != v:
+            raise Unsupported("another Dory 2.0 than the 4B (%s is not %d)" % (k[1:], v))
+    c.n_layer, c.n_vocab = 52, 131072
+    c.has_mtp, c.slots_max, c.kv_q8, c.can_split = False, 8, False, False
+
+
 def _chonk(m, c):
     """load_nemochonk_config. The last block of a head's file is the draft's own."""
     total = m.dim(".block_count", most=256)
@@ -301,6 +312,8 @@ def plan(m, c, kv="f16", slots=1, mtp=True, head=None, kv_host=False, ckpt=None)
         return _glimmer_plan(m, c, q8, slots)
     if c.family == "gemma4":
         return _gemma4_plan(m, c, head if mtp else None)
+    if c.family == "dory2":
+        return _dory2_plan(m, c, head if mtp else None)
     return {"flint": _flint_plan, "cascade": _cascade_plan}[c.family](m, c)
 
 
@@ -412,6 +425,30 @@ def _cascade_plan(m, c):
     p.weights = sum(_pad(t.nbytes) if gguf.TYPES[t.type][0] == "F32" or t.name == "token_embd.weight" else mat_bytes(t) for t in m.tensors)
     p.per_token, p.per_slot = 6 * 512 * 2, 23 * (4096 * 128 + 6144 * 3) * 4
     p.fixed = (212 + 42) * MB + SPARE
+    return p
+
+
+def _dory2_plan(m, c, head):
+    """Dory2::plan in engines/dory2/dory2.hip, at 2 loops (or G9_DORY_LOOPS), and the room its check leaves."""
+    D, V, KV, loops = 3072, 131072, 1024, int(os.environ.get("G9_DORY_LOOPS") or 2)
+    p = Plan()
+    for t in m.tensors:
+        if t.name == "token_embd.weight":
+            p.weights += t.nbytes
+        elif t.name == "state_alpha.weight" or "loop_" in t.name and "loop_adapter_up" not in t.name and "loop_adapter_down" not in t.name:
+            continue   # read at load only
+        else:
+            name = gguf.TYPES[t.type][0]
+            p.weights += (t.nbytes if name == "F32" else layout_bytes(name, t.ne[0], t.ne[1], 1, name in ("Q4_K", "Q5_K", "Q8_0"))) + 512
+    p.weights += 38 * 2 * 256 * D * 4
+    conv = 3 * D + 3 * 512 + 512
+    p.per_slot = (12 + 11 * loops) * (96 * 32 * 64 + 3 * conv) * 4 * 9
+    p.per_token = (3 + 3 * loops) * 4 * KV
+    p.fixed = (1024 * (7 * D + 24 * 4 * 132 + conv + D + 4 * 96 + conv + 256 + 4 * D) + 8 * (128 * 24 * 130 + V)) * 4 + 1024 * MB + SPARE
+    if head is not None:
+        p.weights += sum(t.nbytes + t.nbytes // 32 + 512 for t in head.tensors)
+        p.per_token += 3 * 4 * KV
+        p.fixed += (1024 * 5 * D + 6 * (V + 8 * D + 4 * 6144) + 8 * 5 * D) * 4
     return p
 
 
@@ -668,7 +705,7 @@ def _rs_cut(c, t):
 
 def find_head(m, c):
     """the separate MTP head g9-server would load from the model's folder: (Model or None, note)."""
-    if c.family not in ("qwen", "chonk", "gemma4"):
+    if c.family not in ("qwen", "chonk", "gemma4", "dory2"):
         return None, ""
     d, ok, notes = os.path.dirname(os.path.abspath(m.path)), [], []
     try:
@@ -701,6 +738,8 @@ def head_mismatch(h, m, c):
     if c.family == "gemma4":   # a model of its own (arch gemma4-assistant), not a block of the trunk
         same = h.arch == "gemma4-assistant" and h.get(".embedding_length_out", -1) == c.E and h.tensor("token_embd.weight").ne[1] == c.n_vocab
         return "" if same else "it is not a drafter for this model's shape"
+    if c.family == "dory2":   # engines/dory2/guesser.py writes it
+        return "" if h.arch == "dory2-dflash2" and h.get(".embedding_length", -1) == c.E else "it is not Dory 2.0's drafter"
     if h.arch != m.arch:
         return "it is for %s, the model is %s" % (h.arch or "?", m.arch)
     if h.get(".embedding_length", -1) != c.E:
@@ -781,6 +820,8 @@ def kind(m):
         return "mtp-head", "a separate MTP head: put it next to its model (g9-server loads mtp-*.gguf from there)"
     if m.arch == "gemma4-assistant":
         return "mtp-head", "a Gemma 4 drafter: put it next to its model (g9-server loads mtp-*.gguf from there)"
+    if m.arch == "dory2-dflash2":
+        return "mtp-head", "a Dory 2.0 drafter: put it next to its model as mtp-*.gguf"
     if m.arch in FAMILY:
         return "chat", "a chat model of a kind Ruby runs"
     if m.arch == "clef2":

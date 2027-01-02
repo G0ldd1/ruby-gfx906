@@ -60,6 +60,8 @@ private:
     bool sequential() const;       // the decoder takes image rows at ordinary sequential positions (no M-RoPE)
     std::string proj_type;         // the mmproj's projector type (clip.vision.projector_type)
     int proj_width = -1;           // inkling2v: the encoder's output width (its last projection tensor); -1 unknown or inconsistent
+    std::vector<int32_t> mark_from_[2];   // an image's start and end as mtmd writes them, where the model has tokens of its own (mark_to_)
+    int32_t mark_to_[2] = {-1, -1};
     const llama_vocab * vocab_ = nullptr;
     mtmd_context * ctx_ = nullptr;
     const char * encoder_backend_ = "CPU";

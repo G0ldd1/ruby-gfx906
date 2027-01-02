@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 
 namespace {
 using namespace g9;
@@ -18,8 +19,28 @@ int loops() {
     return e && *e ? atoi(e) : 2;
 }
 
-int max_guesses(const g9plug::Want & w) {
-    if (w.mtp_file.empty() || w.mtp_file == "none" || w.drafts == 0) return 0;
+// --mtp-file, else the one mtp-*.gguf beside the model that is Dory's guesser
+std::string guesser_of(const g9plug::Want & w) {
+    if (!w.mtp_file.empty() || w.drafts == 0) return w.mtp_file == "none" || w.drafts == 0 ? "" : w.mtp_file;
+    std::string found;
+    std::error_code ec;
+    std::filesystem::path dir = std::filesystem::path(w.path).parent_path();
+    for (const auto & e : std::filesystem::directory_iterator(dir.empty() ? "." : dir, ec)) {
+        const std::string n = e.path().filename().string();
+        if (n.rfind("mtp-", 0) != 0 || e.path().extension() != ".gguf") continue;
+        try {
+            GGUFFile g;
+            g.open(e.path().string());
+            if (g.arch() != "dory2-dflash2") continue;
+        } catch (const std::exception &) { continue; }
+        if (!found.empty()) { fprintf(stderr, "dory2: several guessers beside the model: none is used; name one with --mtp-file\n"); return ""; }
+        found = e.path().string();
+    }
+    return loops() == 2 ? found : "";   // it was trained at 2 loops
+}
+
+int max_guesses(const g9plug::Want & w, const std::string & file) {
+    if (file.empty()) return 0;
     return w.drafts < 0 ? Dory2::guesses : std::min(w.drafts, Dory2::guesses);
 }
 
@@ -88,8 +109,9 @@ g9plug::Offer check(const g9plug::Want & w) {
     if (w.slots > Dory2::max_rows) return {"at most " + std::to_string(Dory2::max_rows) + " chats"};
     if (w.kv_q8) return {"f16 attention rows only (no --kv q8_0)"};
     GGUFFile g;
-    const bool guess = max_guesses(w) > 0;
-    if (guess) try { g.open(w.mtp_file); } catch (const std::exception & e) { return {e.what()}; }
+    const std::string file = guesser_of(w);
+    const bool guess = max_guesses(w, file) > 0;
+    if (guess) try { g.open(file); } catch (const std::exception & e) { return {e.what()}; }
     const Dory2Plan p = Dory2::plan(*w.file, guess ? &g : nullptr, loops());
     if (!p.no.empty()) return {p.no};
     const size_t base = p.weights + p.fixed + p.per_chat * w.slots + SPARE;
@@ -102,12 +124,12 @@ g9plug::Offer check(const g9plug::Want & w) {
     return {"", w.ctx_given ? w.n_ctx : n};
 }
 
-class Plug final : public g9plug::Engine, public g9plug::RowWeight, public g9plug::Writers {
+class Plug final : public g9plug::Engine, public g9plug::RowWeight, public g9plug::Writers, public g9plug::ImageReader {
 public:
-    Plug(const g9plug::Want & w, int n_ctx) : dev_(w.card.id), n_ctx_(n_ctx), slots_(w.slots), drafts_(max_guesses(w)) {
+    Plug(const g9plug::Want & w, int n_ctx) : dev_(w.card.id), n_ctx_(n_ctx), slots_(w.slots), file_(guesser_of(w)), drafts_(max_guesses(w, file_)) {
         G9_CK(hipSetDevice(dev_));
         GGUFFile g;
-        if (drafts_) g.open(w.mtp_file);
+        if (drafts_) { g.open(file_); fprintf(stderr, "dory2: guesses from %s\n", file_.c_str()); }
         m_ = std::make_unique<Dory2>(*w.file, drafts_ ? &g : nullptr, loops(), n_ctx, slots_);
     }
     ~Plug() override { hipSetDevice(dev_); m_.reset(); }
@@ -125,6 +147,11 @@ public:
         if (!last) return;
         if (drafts_ && getenv("G9_DORY_STATS")) pace_.print();
         pace_.begin();
+    }
+    bool in_line() const override { return true; }
+    void read_image(int slot, const int32_t *, const float * rows, int nx, int ny, bool last) override {
+        m_->read_rows(slot, rows, nx * ny, last);
+        if (last) pace_.begin();
     }
     void step(const g9plug::Run * runs, int n, int) override {
         Dory2::Run r[Dory2::max_rows];
@@ -171,7 +198,9 @@ public:
     }
 
 private:
-    int dev_, n_ctx_, slots_, drafts_;
+    int dev_, n_ctx_, slots_;
+    std::string file_;   // the guesser
+    int drafts_;
     void waited() { if (waiting_ && alone_) pace_.passed(rows_, now_ms() - t_step_); waiting_ = false; }
     std::unique_ptr<Dory2> m_;
     Pace pace_;
@@ -184,5 +213,5 @@ private:
 std::unique_ptr<g9plug::Engine> load(const g9plug::Want & w, const g9plug::Offer & o) { return std::make_unique<Plug>(w, o.n_ctx); }
 
 // Rank 1: Ruby has no engine of its own for this model.
-g9plug::Register reg({"dory2", g9plug::API, 1, check, load});
+g9plug::Register reg({"dory2", g9plug::API, 1, check, load, g9plug::CAN_IMAGES});
 }

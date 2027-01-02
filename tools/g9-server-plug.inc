@@ -71,7 +71,7 @@ public:
         if (T.empty()) throw std::runtime_error("empty prompt");
         if ((int) T.size() + 8 > i_.n_ctx) throw std::runtime_error("prompt longer than the context (" + std::to_string(i_.n_ctx) + ")");
         if (!r.imgs.empty() && !pic_) throw std::runtime_error("the engine " + name_ + " takes text only");
-        for (const ImgSpan & im : r.imgs) if (im.seq || !im.embd || im.at < 0 || im.at + im.nx * im.ny >= (int) T.size()) throw std::runtime_error("internal: a picture outside the prompt");
+        for (const ImgSpan & im : r.imgs) if (im.seq != pic_->in_line() || !im.embd || im.at < 0 || im.at + im.nx * im.ny >= (int) T.size()) throw std::runtime_error("internal: a picture outside the prompt");
         auto j = std::make_shared<Job>();
         j->T = T; j->r = r;
         { std::lock_guard<std::mutex> lk(qm_); if (stop_) throw std::runtime_error("the server is stopping"); q_.push_back(j); }

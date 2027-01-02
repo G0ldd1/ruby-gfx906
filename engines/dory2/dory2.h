@@ -38,6 +38,7 @@ public:
 
     struct Run { int slot; const int32_t * tok; int n; };
     void read(int slot, const int32_t * tok, int n, bool last);   // the next n <= chunk tokens; last: logits of the final one in row 0
+    void read_rows(int slot, const float * rows, int n, bool last);   // the same with n >= 16 rows of `width` floats in place of tokens (a picture)
     void step(const Run * runs, int n_runs);                      // the states move on with keep()
     void keep(int slot, int n);
     void logits(int row, float * out);

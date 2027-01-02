@@ -1254,12 +1254,12 @@ struct Dory2::Impl {
         prof_t = t;
     }
     // one pass over n rows. wide: a prompt's, through the matrix-times-matrix kernels (its rows are one run). pieces: of the longest row.
-    void pass(int n, bool wide, int pieces, int pos, int slot, int want) {
+    void pass(int n, bool wide, int pieces, int pos, int slot, int want, bool given = false) {   // given: x holds the rows already
         Row * rows = rowbuf.as<Row>();
         const auto pk = [&](Q8 * p) { return wide ? nullptr : p; };
         mark(wide, -1);
         if (wide) gemm->begin();
-        embed<<<dim3(D / 64, n), 64, 0, s>>>(x, embedding.as<uint8_t>(), embed_t, embed_row_bytes, rows);
+        if (!given) embed<<<dim3(D / 64, n), 64, 0, s>>>(x, embedding.as<uint8_t>(), embed_t, embed_row_bytes, rows);
         mark(wide, EMBED);
         const float * gate = nullptr;   // of the mixer whose output waits in z
         size_t vi = 0;
@@ -1456,6 +1456,27 @@ void Dory2::read(int slot, const int32_t * tok, int n, bool last) {
             c.len += k;
         }
     G9_CK(hipGetLastError());
+}
+
+void Dory2::read_rows(int slot, const float * rows, int n, bool last) {
+    Impl & m = *p;
+    Impl::Chat & c = m.chats.at(slot);
+    if (n < 16 || c.len + n > m.n_ctx) throw std::runtime_error("dory2: length of a picture");
+    c.pending = 0;
+    const int parts = (n + chunk - 1) / chunk;
+    for (int i = 0, at = 0; i < parts; ++i) {
+        const int k = n / parts + (i < n % parts), next = (c.cur + 1) % Impl::RING;
+        G9_CK(hipStreamSynchronize(m.s));
+        std::fill(m.tok_host, m.tok_host + k, 0);
+        G9_CK(hipMemcpyAsync(m.tokbuf.p, m.tok_host, (size_t) k * 4, hipMemcpyHostToDevice, m.s));
+        G9_CK(hipMemcpyAsync(m.x, rows + (size_t) at * D, (size_t) k * D * 4, hipMemcpyHostToDevice, m.s));
+        prompt_rows<<<(k + 63) / 64, 64, 0, m.s>>>(m.rowbuf.as<Row>(), m.tokbuf.as<int>(), slot, c.len, k, slot * Impl::RING + c.cur, slot * Impl::RING + next);
+        m.pass(k, true, 0, c.len, slot, last && i == parts - 1, true);
+        G9_CK(hipStreamSynchronize(m.s));   // the caller's rows are free again
+        c.cur = next;
+        c.len += k;
+        at += k;
+    }
 }
 
 void Dory2::step(const Run * runs, int n_runs) {

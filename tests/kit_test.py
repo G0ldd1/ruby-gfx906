@@ -927,7 +927,7 @@ class ImageContext(unittest.TestCase):
 
 
 class Engines(unittest.TestCase):
-    SHIPPED = ["hotrod"]   # engines written for one model that this release has, off unless asked for (docs/engine-slot.md)
+    SHIPPED = ["dory2", "hotrod"]   # engines written for one model that this release has (docs/engine-slot.md)
 
     def test_only_the_named_engines_ship(self):
         root = Path(__file__).resolve().parents[1] / "engines"
