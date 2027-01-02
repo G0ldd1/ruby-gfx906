@@ -6,12 +6,14 @@
 #include "repack.h"
 #include "mv.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <map>
 #include <stdexcept>
 #include <vector>
 #include <hip/hip_fp16.h>
+#include <rocblas/rocblas.h>
 
 namespace g9 {
 namespace {
@@ -333,6 +335,75 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(1, 2)))
         }
     }
 }
+// The same for a prompt's one run: the keys of 16 rows at a time wait in LDS and a row's other inputs are loaded a row ahead, so the
+// waves, far too few to fill the card, do not stand still for memory. The arithmetic and its order are gdp()'s.
+struct RowIn { float val[STEPS], beta[STEPS], dt, z; };
+__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(1))) gdp_read(const float * __restrict__ in, const float * __restrict__ c, float * state, size_t stride,
+        const float * __restrict__ rate, const float * __restrict__ dt_bias, float * __restrict__ out, const Row * rows, int n, Parts where) {
+    constexpr int W = 16, EACH = (STEPS + 1) * DK;
+    __shared__ float4 keys[W][EACH / 4];
+    const int pair = blockIdx.x, lane = threadIdx.x, head = pair * 2 + lane / 32, col = head * DV + lane % 32, kh = pair / 6;
+    float s[DK];
+    const float * from = state + rows[0].src * stride + pair * (DK * 64) + lane;
+#pragma unroll
+    for (int i = 0; i < DK; ++i) s[i] = from[i * 64];
+    const float ra = rate[head], bias = dt_bias[head];
+    const auto fetch = [&](int t) {
+        RowIn r;
+        const float * v = c + (size_t) t * CONV + col, * b = in + where.at(4, n, t) + head;
+#pragma unroll
+        for (int j = 0; j < STEPS; ++j) { r.val[j] = v[j * D]; r.beta[j] = b[j * HV]; }
+        r.dt = in[where.at(5, n, t) + head];
+        r.z = in[where.at(3, n, t) + col];
+        return r;
+    };
+    RowIn next = fetch(0);
+    for (int t0 = 0; t0 < n; t0 += W) {
+        const int m = min(W, n - t0);
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < W * EACH / 4 / 64; ++k) {
+            const int i = lane + 64 * k, w = i / (EACH / 4), at = i % (EACH / 4);
+            const size_t t = t0 + min(w, m - 1);
+            keys[w][at] = *(const float4 *) (c + t * CONV + O_K + at / (DK / 4) * N_Q + kh * DK + at % (DK / 4) * 4);
+        }
+        __syncthreads();
+        for (int w = 0; w < m; ++w) {
+            const int t = t0 + w;
+            const RowIn r = next;
+            next = fetch(min(t + 1, n - 1));
+            const float dt = r.dt + bias;
+            const float decay = expf((fmaxf(dt, 0.0f) + log1pf(expf(-fabsf(dt)))) * ra);
+            float4 k[DK / 4];
+            float dot = 0;
+#pragma unroll
+            for (int i = 0; i < DK / 4; ++i) {
+                const float4 q = k[i] = keys[w][i];
+                s[4 * i] *= decay; dot = fmaf(s[4 * i], q.x, dot);
+                s[4 * i + 1] *= decay; dot = fmaf(s[4 * i + 1], q.y, dot);
+                s[4 * i + 2] *= decay; dot = fmaf(s[4 * i + 2], q.z, dot);
+                s[4 * i + 3] *= decay; dot = fmaf(s[4 * i + 3], q.w, dot);
+            }
+#pragma unroll
+            for (int j = 0; j < STEPS; ++j) {
+                const float e = (r.val[j] - dot) * sigmoid(r.beta[j]);
+                dot = 0;
+#pragma unroll
+                for (int i = 0; i < DK / 4; ++i) {
+                    const float4 o = k[i], q = k[i] = keys[w][(j + 1) * (DK / 4) + i];
+                    s[4 * i] = fmaf(o.x, e, s[4 * i]); dot = fmaf(s[4 * i], q.x, dot);
+                    s[4 * i + 1] = fmaf(o.y, e, s[4 * i + 1]); dot = fmaf(s[4 * i + 1], q.y, dot);
+                    s[4 * i + 2] = fmaf(o.z, e, s[4 * i + 2]); dot = fmaf(s[4 * i + 2], q.z, dot);
+                    s[4 * i + 3] = fmaf(o.w, e, s[4 * i + 3]); dot = fmaf(s[4 * i + 3], q.w, dot);
+                }
+            }
+            out[(size_t) t * D + col] = dot * silu(r.z);
+        }
+    }
+    float * to = state + rows[n - 1].dst * stride + pair * (DK * 64) + lane;
+#pragma unroll
+    for (int i = 0; i < DK; ++i) to[i * 64] = s[i];
+}
 // RMS norm over 8 groups of 384, a wave each, and the packed row
 __global__ void __launch_bounds__(64) group_norm(float * __restrict__ x, const float * __restrict__ w, Q8 * __restrict__ q) {
     constexpr int G = D / HK, M = G / 64;
@@ -471,6 +542,124 @@ __global__ void __launch_bounds__(64) attention_sum(float * __restrict__ out, Q8
         out[((size_t) row * QH + head) * HD + 64 * k + lane] = u;
         if (packed) pack32(packed + (size_t) row * (D / 32), head * HD + 64 * k + lane, u);
     }
+}
+
+// ---- attention of a prompt pass. A wave takes 64 queries of a key head, a lane each, over one of the pieces of the keys. Keys and
+// values are the same for all lanes: scalar loads, 16 of 2 x fp16 at a time, several ahead. No score leaves the registers.
+typedef uint32_t Words __attribute__((ext_vector_type(16)));
+__device__ __forceinline__ float mix(uint32_t a, uint32_t b, float c, bool high) {   // c + a.half * b.half
+    const _Float16 x = __builtin_bit_cast(_Float16, (uint16_t) (high ? a >> 16 : a)), y = __builtin_bit_cast(_Float16, (uint16_t) (high ? b >> 16 : b));
+    return __builtin_fmaf((float) x, (float) y, c);
+}
+__device__ __forceinline__ float mix1(uint32_t a, float b, float c, bool high) {
+    return __builtin_fmaf((float) __builtin_bit_cast(_Float16, (uint16_t) (high ? a >> 16 : a)), b, c);
+}
+constexpr int READ_PIECES = 4, READ_KEYS = 8;
+__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(1))) read_pieces(const float * __restrict__ q, const __half * __restrict__ kv, float * __restrict__ part,
+                                                                                        int n, int pos, int n_ctx) {
+    typedef const UNIFORM Words * U;
+    const int kh = blockIdx.x, at = blockIdx.y * 64 + threadIdx.x, piece = blockIdx.z;
+    const int i = min(at, n * GQ - 1), row = i / GQ, nk = pos + n, mine = pos + row + 1;
+    const int len = (nk + READ_PIECES * READ_KEYS - 1) / (READ_PIECES * READ_KEYS) * READ_KEYS, j0 = min(nk, piece * len), j1 = min(nk, j0 + len);
+    const float * from = q + (size_t) row * D + (kh * GQ + i % GQ) * HD;
+    uint32_t qs[HD / 2];
+#pragma unroll
+    for (int k = 0; k < HD / 2; k += 2) {
+        const float4 v = *(const float4 *) (from + 2 * k);
+        qs[k] = __builtin_bit_cast(uint32_t, __float22half2_rn(make_float2(v.x * 0.08838834765f, v.y * 0.08838834765f)));
+        qs[k + 1] = __builtin_bit_cast(uint32_t, __float22half2_rn(make_float2(v.z * 0.08838834765f, v.w * 0.08838834765f)));
+    }
+    float a[HD], m = -1e30f, d = 0;
+#pragma unroll
+    for (int k = 0; k < HD; ++k) a[k] = 0;
+    const __half * keys = kv + kh * HD;
+    const __half * first = keys + (size_t) min(j0, nk - 1) * KV;
+    Words w0 = *(U) first, w1 = *(U) (first + 32);
+    for (int t = j0; t < j1; t += READ_KEYS) {
+#ifdef __HIP_DEVICE_COMPILE__
+#pragma unroll
+        for (int k = 0; k < HD / 2; ++k) asm volatile("" : "+v"(qs[k]));   // stay packed: unpacked ahead of the loop they fill the registers
+#endif
+        // Half j % 2 of key t + j / 2 % READ_KEYS: first the keys' halves, then the values'. A scalar load can only be waited for with all
+        // the others, so one half is under way while another is used: it starts after the first use of the half before it.
+        constexpr int ALL = 4 * READ_KEYS;
+        const auto fetch = [&](int j, Words & a, Words & b) {
+            const int u = t + j / ALL * READ_KEYS + j / 2 % READ_KEYS;
+            const __half * from = keys + (size_t) min(u, nk - 1) * KV + (j % ALL < ALL / 2 ? 0 : (size_t) n_ctx * KV) + j % 2 * 64;
+            a = *(const volatile UNIFORM Words *) from; b = *(const volatile UNIFORM Words *) (from + 32);
+        };
+        const auto pin = [](float & x) {
+#ifdef __HIP_DEVICE_COMPILE__
+            asm volatile("" : "+v"(x));
+#endif
+        };
+        float s[READ_KEYS];
+#pragma unroll
+        for (int k = 0; k < READ_KEYS; ++k) {
+            float x = 0;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const Words w = w0, v = w1;
+                x = mix(w[0], qs[h * 32], x, false);
+                pin(x);
+                fetch(k * 2 + h + 1, w0, w1);
+                pin(x);
+                x = mix(w[0], qs[h * 32], x, true);
+#pragma unroll
+                for (int e = 1; e < 32; ++e) { const uint32_t o = e < 16 ? w[e] : v[e - 16]; x = mix(o, qs[h * 32 + e], mix(o, qs[h * 32 + e], x, false), true); }
+            }
+            s[k] = t + k < mine ? x : -INFINITY;
+        }
+        float top = m;
+#pragma unroll
+        for (int k = 0; k < READ_KEYS; ++k) top = fmaxf(top, s[k]);
+        const float u = expf(m - top);
+        m = top;
+        d *= u;
+#pragma unroll
+        for (int k = 0; k < HD; ++k) a[k] *= u;
+#pragma unroll
+        for (int k = 0; k < READ_KEYS; ++k) {
+            float e = expf(s[k] - top);
+            d += e;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const Words w = w0, v = w1;
+                a[h * 64] = mix1(w[0], e, a[h * 64], false);
+                pin(a[h * 64]);
+                fetch(ALL / 2 + k * 2 + h + 1, w0, w1);
+                pin(e);
+                a[h * 64 + 1] = mix1(w[0], e, a[h * 64 + 1], true);
+#pragma unroll
+                for (int f = 1; f < 32; ++f) {
+                    const uint32_t o = f < 16 ? w[f] : v[f - 16];
+                    a[h * 64 + 2 * f] = mix1(o, e, a[h * 64 + 2 * f], false);
+                    a[h * 64 + 2 * f + 1] = mix1(o, e, a[h * 64 + 2 * f + 1], true);
+                }
+            }
+        }
+    }
+    if (at >= n * GQ) return;
+    float * out = part + ((size_t) (row * QH + kh * GQ + i % GQ) * READ_PIECES + piece) * (HD + 4);
+#pragma unroll
+    for (int k = 0; k < HD; k += 4) *(float4 *) (out + k) = make_float4(a[k], a[k + 1], a[k + 2], a[k + 3]);
+    out[HD] = m; out[HD + 1] = d;
+}
+__global__ void __launch_bounds__(128) read_join(const float * __restrict__ part, float * __restrict__ out) {
+    const int i = threadIdx.x;
+    const size_t at = (size_t) blockIdx.y * QH + blockIdx.x;
+    const float * p = part + at * READ_PIECES * (HD + 4);
+    float m = -1e30f, a = 0, d = 0;
+#pragma unroll
+    for (int j = 0; j < READ_PIECES; ++j) m = fmaxf(m, p[j * (HD + 4) + HD]);
+#pragma unroll
+    for (int j = 0; j < READ_PIECES; ++j) {
+        const float * o = p + j * (HD + 4);
+        const float u = expf(o[HD] - m);
+        a = fmaf(o[i], u, a);
+        d = fmaf(o[HD + 1], u, d);
+    }
+    out[at * HD + i] = a / d;
 }
 
 // ---- the guesser (DFlash2): a block of GR rows, the last word and then masks, over the chat's taps
@@ -633,6 +822,7 @@ struct Dory2::Impl {
         int n_in = 0, start[6] = {};
         Parts where{};
         const DevMat * out = nullptr, * down = nullptr, * up = nullptr;   // down, up: the adapter
+        const float * down32 = nullptr, * up32 = nullptr;                 // and its fp32 rows, for prompts
         const float * conv = nullptr, * rate = nullptr, * dt = nullptr, * gnorm = nullptr;
     } L[N_LAYER];
     // one run of a layer: its constants (card) and its place among the states or the attention rows
@@ -652,6 +842,8 @@ struct Dory2::Impl {
     size_t embed_row_bytes;
     hipStream_t s = nullptr;
     std::unique_ptr<Gemm> gemm;
+    rocblas_handle blas = nullptr;
+    DevBuf adapters;
     DGraphs graph, guess_graph;
     // the guesser
     struct GuessLayer { const DevMat * qkv, * o, * conv_a, * conv_f, * gate_up, * down; const float * na, * nf, * nq, * nk, * ca, * cf; } G[GL];
@@ -681,7 +873,8 @@ struct Dory2::Impl {
         constexpr size_t C = Dory2::chunk, R = MV_ROWS;
         Impl & i = *m;
         take(i.x, C * D); take(i.y, C * D); take(i.z, C * D); take(i.a, C * IN); take(i.c, C * CONV); take(i.t, C * RANK);
-        take(i.h, C * D); take(i.st, C * D); take(i.e, C * D); take(i.u, C * D); take(i.ffn, C * FF);
+        take(i.h, C * D); take(i.st, C * D); take(i.e, C * D); take(i.u, C * QH * READ_PIECES * (HD + 4));   // also a prompt's attention pieces
+         take(i.ffn, C * FF);
         take(i.part, R * PIECES * QH * PART); take(i.logit, R * V);
         take(i.q, R * D / 32 * 9); take(i.qt, R * RANK / 32 * 9); take(i.qe, R * D / 32 * 9); take(i.qf, R * FF / 32 * 9);
         return n;
@@ -838,6 +1031,17 @@ struct Dory2::Impl {
         if (guesser) load_guesser(*guesser);
         G9_CK(hipStreamCreateWithFlags(&s, hipStreamNonBlocking));
         gemm = std::make_unique<Gemm>(s);
+        if (rocblas_create_handle(&blas) != rocblas_status_success || rocblas_set_stream(blas, s) != rocblas_status_success) throw std::runtime_error("dory2: rocblas");
+        adapters.alloc((size_t) (N_LAYER - N_IN) * 2 * RANK * D * 4);
+        for (int i = N_IN; i < N_LAYER; ++i) {
+            float * at = adapters.as<float>() + (size_t) (i - N_IN) * 2 * RANK * D;
+            const std::string n = "blk." + std::to_string(i) + ".loop_adapter_";
+            const std::vector<float> d = rows_of(f, n + "down.weight"), u = rows_of(f, n + "up.weight");
+            upload(at, d.data(), d.size() * 4);
+            upload(at + (size_t) RANK * D, u.data(), u.size() * 4);
+            L[i].down32 = at; L[i].up32 = at + (size_t) RANK * D;
+        }
+        gemm->q4v_default(!getenv("G9_DORY_Q4V") || atoi(getenv("G9_DORY_Q4V")));
         for (int i = 0; i < slots; ++i) reset(i);
         G9_CK(hipStreamSynchronize(s));
     }
@@ -846,6 +1050,7 @@ struct Dory2::Impl {
         graph.invalidate();
         guess_graph.invalidate();
         gemm.reset();
+        if (blas) (void) rocblas_destroy_handle(blas);
         if (s) (void) hipStreamDestroy(s);
         for (void * p : {(void *) tok_host, (void *) best, (void *) guess_out, (void *) pick_host, (void *) pick_vals}) if (p) (void) hipHostFree(p);
     }
@@ -953,12 +1158,31 @@ struct Dory2::Impl {
         else mv_f32(m, 0, in, m.L.K, out, ld, n, s);
     }
 
+    void product(bool t, int m, int n, int k, float alpha, const float * x, int ldx, const float * y, int ldy, float beta, float * out, int ldo) {
+        if (rocblas_sgemm(blas, t ? rocblas_operation_transpose : rocblas_operation_none, rocblas_operation_none, m, n, k, &alpha, x, ldx, y, ldy, &beta, out, ldo) != rocblas_status_success)
+            throw std::runtime_error("dory2: a matrix product failed");
+    }
+    // G9_DORY_PROF=1: where a prompt pass's time goes, each part waited for (slower than a real pass)
+    enum Kind { EMBED, JOIN, ADAPT, GDP_IN, GDP, GDP_OUT, ATT_IN, ATT, ATT_OUT, FFN, SEAM, FEED, KINDS };
+    const bool prof = getenv("G9_DORY_PROF") != nullptr;
+    double prof_ms[KINDS] = {}, prof_t = 0;
+    long prof_tokens = 0;
+    static double ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+    void mark(bool on, int kind) {
+        if (!prof || !on) return;
+        G9_CK(hipStreamSynchronize(s));
+        const double t = ms();
+        if (kind >= 0) prof_ms[kind] += t - prof_t;
+        prof_t = t;
+    }
     // one pass over n rows. wide: a prompt's, through the matrix-times-matrix kernels (its rows are one run). pieces: of the longest row.
     void pass(int n, bool wide, int pieces, int pos, int slot, int want) {
         Row * rows = rowbuf.as<Row>();
         const auto pk = [&](Q8 * p) { return wide ? nullptr : p; };
+        mark(wide, -1);
         if (wide) gemm->begin();
         embed<<<dim3(D / 64, n), 64, 0, s>>>(x, embedding.as<uint8_t>(), embed_t, embed_row_bytes, rows);
+        mark(wide, EMBED);
         const float * gate = nullptr;   // of the mixer whose output waits in z
         size_t vi = 0;
         const auto layers = [&](int count) {
@@ -968,22 +1192,33 @@ struct Dory2::Impl {
                 float * tap = nullptr;   // the outputs of visits 65, 69 and 73
                 if (taps && (vi == 66 || vi == 70 || vi == 74)) tap = taps + (2 + (vi - 66) / 4) * D;
                 between<<<n, BT, 0, s>>>(x, gate ? z : nullptr, gate, v.w, v.b, y, pk(q), tap);
-                if (l.down) {
+                mark(wide, JOIN);
+                if (l.down && wide) {
+                    product(true, RANK, n, D, 1, l.down32, D, y, D, 0, t, RANK);
+                    scale<<<n, RANK, 0, s>>>(t, v.r, nullptr);
+                    product(true, D, n, RANK, 1, l.up32, RANK, t, RANK, 1, y, D);
+                    mark(wide, ADAPT);
+                } else if (l.down) {
                     mul(*l.down, y, q, t, RANK, n, wide);
                     scale<<<n, RANK, 0, s>>>(t, v.r, pk(qt));
                     mul(*l.up, t, qt, u, D, n, wide);
                     plus<<<dim3(D / 256, n), 256, 0, s>>>(y, u, pk(q));
+                    mark(wide, ADAPT);
                 }
                 if (l.kind == 'M') {
                     float * o[6];
                     for (int i = 0; i < l.n_in; ++i) o[i] = a + (size_t) n * l.start[i];
                     if (wide) for (int i = 0; i < l.n_in; i += 4) gemm->run_multi(l.in + i, std::min(4, l.n_in - i), y, D, o + i, n);
                     else for (int i = 0; i < l.n_in; ++i) mul(*l.in[i], y, q, o[i], (int) l.in[i]->L.N, n, false);
+                    mark(wide, GDP_IN);
                     float * cell = states.as<float>() + (size_t) v.cell * CELL;
                     convolve<<<dim3(CONV / 64, n), 64, 0, s>>>(a, c, cell, stride, l.conv, rows, n, l.where);
-                    gdp<<<dim3(HV / 2, wide ? 1 : n), 64, 0, s>>>(a, c, cell, stride, l.rate, l.dt, y, rows, n, l.where);
+                    if (wide) gdp_read<<<HV / 2, 64, 0, s>>>(a, c, cell, stride, l.rate, l.dt, y, rows, n, l.where);
+                    else gdp<<<dim3(HV / 2, n), 64, 0, s>>>(a, c, cell, stride, l.rate, l.dt, y, rows, n, l.where);
                     group_norm<<<dim3(HK, n), 64, 0, s>>>(y, l.gnorm, pk(q));
+                    mark(wide, GDP);
                     mul(*l.out, y, q, z, D, n, wide);
+                    mark(wide, GDP_OUT);
                 } else if (l.kind == '*') {
                     float * k = a + (size_t) n * D, * val = k + (size_t) n * KV;
                     __half * rowsk = kv.as<__half>() + (size_t) v.cell * slots * 2 * n_ctx * KV;
@@ -991,18 +1226,23 @@ struct Dory2::Impl {
                     mul(*l.in[1], y, q, k, KV, n, wide);
                     mul(*l.in[2], y, q, val, KV, n, wide);
                     kv_save<<<dim3(KV / 256, n), 256, 0, s>>>(rowsk, k, val, rows, n_ctx);
+                    mark(wide, ATT_IN);
                     if (wide) {
                         const __half * kc = rowsk + (size_t) slot * 2 * n_ctx * KV;
-                        gemm->attn(a, kc, kc + (size_t) n_ctx * KV, nullptr, y, n, pos, QH, KH, HD, 0.08838834765f, 0);
+                        read_pieces<<<dim3(KH, (n * GQ + 63) / 64, READ_PIECES), 64, 0, s>>>(a, kc, u, n, pos, n_ctx);
+                        read_join<<<dim3(QH, n), 128, 0, s>>>(u, y);
                     } else {
                         attention_pieces<<<dim3(KH, n, pieces), 64, 0, s>>>(part, a, rowsk, rows, n_ctx, D);
                         attention_sum<<<dim3(QH, n), 64, 0, s>>>(y, q, part, rows);
                     }
+                    mark(wide, ATT);
                     mul(*l.out, y, q, z, D, n, wide);
+                    mark(wide, ATT_OUT);
                 } else {
                     mul(*l.in[0], y, q, ffn, FF, n, wide);
                     square<<<dim3(FF / 256, n), 256, 0, s>>>(ffn, pk(qf));
                     mul(*l.out, ffn, qf, z, D, n, wide);
+                    mark(wide, FFN);
                 }
                 gate = v.gate;
             }
@@ -1011,10 +1251,12 @@ struct Dory2::Impl {
         add_two<<<dim3(D / 256, n), 256, 0, s>>>(x, z, gate, h, st, taps);
         for (const Seam & m : seams) {
             enter<<<n, BT, 0, s>>>(st, h, m.w, m.b, m.mix, e, pk(qe), x);
+            mark(wide, SEAM);
             gate = nullptr;
             layers(N_LOOP);
             mul(*su, e, qe, u, D, n, wide);
             leave<<<dim3(D / 256, n), 256, 0, s>>>(st, x, z, gate, u, su_bias, m.g, taps && &m == &seams.back() ? taps + D : nullptr);
+            mark(wide, SEAM);
         }
         std::swap(x, st);   // the output layers go on from the state; swapped back below, as a graph keeps its pointers
         gate = nullptr;
@@ -1027,6 +1269,14 @@ struct Dory2::Impl {
         }
         std::swap(x, st);
         if (taps) feed(n, wide, rows);
+        mark(wide, FEED);
+        if (prof && wide && (prof_tokens += n) >= 8192) {
+            static const char * names[] = {"embed", "join", "adapter", "gdp-in", "gdp", "gdp-out", "att-in", "att", "att-out", "ffn", "seam", "feed"};
+            fprintf(stderr, "dory2: %ld tokens, ms a 512:", prof_tokens);
+            for (int k = 0; k < KINDS; ++k) { fprintf(stderr, " %s %.1f", names[k], prof_ms[k] * 512 / prof_tokens); prof_ms[k] = 0; }
+            fprintf(stderr, "\n");
+            prof_tokens = 0;
+        }
     }
     static int pieces_for(int n) {   // enough for n keys, a power of two: few graphs
         int p = 1;
@@ -1065,10 +1315,11 @@ Dory2Plan Dory2::plan(const GGUFFile & f, const GGUFFile * guesser, int loops) {
         p.per_token += GL * 2 * KV * 2;
         p.fixed += ((size_t) chunk * TAP + (size_t) GR * (V + 8 * D + 4 * GFF) + (size_t) MV_ROWS * TAP) * 4;
     }
+    p.weights += (size_t) (N_LAYER - N_IN) * 2 * RANK * D * 4;
     const size_t cells = 12 + 11 * (size_t) loops, caches = 3 + 3 * (size_t) loops;
     p.per_chat = cells * CELL * 4 * Impl::RING;
     p.per_token += caches * 2 * KV * 2;
-    p.fixed += ((size_t) chunk * (8 * D + IN + CONV + RANK + FF) + (size_t) MV_ROWS * (PIECES * QH * PART + V)) * 4 + ((size_t) 1 << 30);   // and the prompt kernels' own
+    p.fixed += ((size_t) chunk * (7 * D + QH * READ_PIECES * (HD + 4) + IN + CONV + RANK + FF) + (size_t) MV_ROWS * (PIECES * QH * PART + V)) * 4 + ((size_t) 1 << 30);   // and the prompt kernels' own
     return p;
 }
 Dory2::Dory2(const GGUFFile & f, const GGUFFile * guesser, int loops, int n_ctx, int slots) {
@@ -1076,6 +1327,25 @@ Dory2::Dory2(const GGUFFile & f, const GGUFFile * guesser, int loops, int n_ctx,
     if (!pl.no.empty()) throw std::runtime_error("dory2: " + pl.no);
     if (loops < 1 || loops > 4 || n_ctx < 1 || n_ctx > max_ctx || slots < 1 || slots > max_rows) throw std::runtime_error("dory2: sizes");
     p = std::make_unique<Impl>(f, guesser, loops, n_ctx, slots);
+    // the first pass of each kind loads its kernels, over a second in all: here, not in the first reply
+    std::vector<int32_t> t(std::min(64, n_ctx - 8), 1);
+    if (t.size() < 16) return;
+    int32_t g[guesses]; float conf[guesses];
+    for (int i = 0; i < 2; ++i) { read(0, t.data(), (int) t.size(), true); reset(0); }
+    read(0, t.data(), 16, true);
+    for (int i = 1; i <= 4; ++i) { const Run r{0, t.data(), i}; (void) guess(0, 1, g, conf); step(&r, 1); keep(0, 0); }
+    reset(0);
+    // the prompt products' outlier columns, from one read of fixed tokens (the same columns at every start)
+    if (n_ctx >= 520 && !(getenv("G9_DORY_Q4S") && !atoi(getenv("G9_DORY_Q4S")))) {
+        std::vector<int32_t> ids(512);
+        uint32_t x = 1;
+        for (auto & id : ids) { x = x * 1664525u + 1013904223u; id = (int32_t) ((x >> 8) % 100000); }
+        p->gemm->calibrate(true, 1 << 20);
+        read(0, ids.data(), (int) ids.size(), true);
+        p->gemm->calibrate(false);
+        reset(0);
+    }
+    G9_CK(hipStreamSynchronize(p->s));
 }
 Dory2::~Dory2() = default;
 
