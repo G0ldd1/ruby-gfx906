@@ -167,6 +167,7 @@ def manifest(data, page):
 
 
 # ---- the chart
+HOT = "#FFB84D"   # the bar of the optional engine, engines/hotrod
 FONT = "Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif"
 
 
@@ -178,12 +179,12 @@ def chart(data, narrow):
         if not f or not m.get("chart"):
             continue
         w = headline(m)
-        rows["Writing"].append((m["name"] + (f', with {m["drafter"]}' if w is f["draft"] else ""), w))
-        rows["Reading a prompt"].append((f'{m["name"]}, {m.get("prompt", "512")} tokens', f["read"]))
-    n, step = len(rows["Writing"]), 70
+        rows["Writing"].append((m["name"] + (f', with {m["drafter"]}' if w is f["draft"] else ""), w, f.get("hotrod"), 90 if "hotrod" in f else 70))
+        rows["Reading a prompt"].append((f'{m["name"]}, {m.get("prompt", "512")} tokens', f["read"], None, 90 if "hotrod" in f else 70))
+    tall = sum(x[3] for x in rows["Writing"])
     W, colw = (440, 384) if narrow else (880, 392)
     top = 142 if narrow else 128
-    block = 30 + n * step
+    block = 30 + tall
     H = top + block * (2 if narrow else 1) + (34 if narrow else 0) + 14
     s = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" font-family="{FONT}">',
          "<title>Ruby against llama.cpp on one MI50, tokens per second</title>",
@@ -200,18 +201,24 @@ def chart(data, narrow):
     left = 28 if narrow else 32
     t(left, 48, 24, "#fff", 700, "Ruby and llama.cpp")
     t(left, 73, 14.5, "#A9AFBC", 400, f'Tokens per second on {data["setup"]}')
-    lx, ly = (left, 100) if narrow else (W - 200, 46)
-    s.append(f'<rect x="{lx}" y="{ly - 11}" width="12" height="12" rx="3" fill="#F0335C"/><rect x="{lx + 76}" y="{ly - 11}" width="12" height="12" rx="3" fill="#6B7383"/>')
-    t(lx + 20, ly, 14.5, "#E6E8EE", 500, "Ruby")
-    t(lx + 96, ly, 14.5, "#E6E8EE", 500, "llama.cpp")
+    lx, ly = (left, 100) if narrow else (W - 296, 46)
+    for dx, col, what in ((0, HOT, "Hotrod*"), (100, "#F0335C", "Ruby"), (172, "#6B7383", "llama.cpp")):
+        s.append(f'<rect x="{lx + dx}" y="{ly - 11}" width="12" height="12" rx="3" fill="{col}"/>')
+        t(lx + dx + 20, ly, 14.5, "#E6E8EE", 500, what)
     for k, (title, items) in enumerate(rows.items()):
         x, y = (left, top + k * (block + 34)) if narrow else (left + k * (colw + 32), top)
         t(x, y, 16, "#fff", 700, title)
         y += 16
-        most, room = max(f["ruby"] for _, f in items), colw - 142
-        for name, f in items:
+        most, room = max((h or f)["ruby"] for _, f, h, _ in items), colw - 142
+        for name, f, hot, step in items:
+            row = y
             s.append(f'<path d="M{x} {y + .5}H{x + colw}" stroke="#fff" stroke-opacity=".1"/>')
             t(x, y + 23, 13.5, "#C3C8D3", 500, name)
+            if hot:
+                r = max(3, room * hot["ruby"] / most)
+                s.append(f'<rect x="{x}" y="{y + 31}" width="{r:.1f}" height="17" rx="3" fill="{HOT}"/>')
+                t(round(x + r + 9, 1), y + 45, 15, "#fff", 700, num(hot["ruby"]))
+                y += 20
             r = max(3, room * f["ruby"] / most)
             s.append(f'<rect x="{x}" y="{y + 31}" width="{r:.1f}" height="17" rx="3" fill="url(#bar)"/>')
             t(round(x + r + 9, 1), y + 45, 15, "#fff", 700, num(f["ruby"]))
@@ -220,7 +227,9 @@ def chart(data, narrow):
                 s.append(f'<rect x="{x}" y="{y + 50}" width="{b:.1f}" height="10" rx="2.5" fill="#6B7383"/>')
                 t(round(x + b + 9, 1), y + 60, 12, "#98A0AF", 500, num(f["llama"]))
             t(x + colw, y + 51, 23, "#fff", 700, times(f), "end")
-            y += step
+            if hot:
+                t(x + colw, y + 25, 23, HOT, 700, times(hot), "end")
+            y = row + step
     return "\n".join(s + ["</svg>", ""])
 
 
@@ -234,12 +243,17 @@ def picture(data):
                 c = headline(m) if k == "w" else f["read"]
                 part.append(f'{m["name"]}{" with " + m["drafter"] if c is f["draft"] else ""} {num(c["ruby"])}' + (f' against {num(c["llama"])}' if "llama" in c else ""))
         say.append(f'{title}: {", ".join(part)}.')
+    hot = [(m["name"], main_file(m)["hotrod"]) for m in data["models"] if m.get("chart") and "hotrod" in main_file(m)]
+    if hot:
+        say.insert(1, "With the Hotrod engine: " + ", ".join(f'{n} {num(h["ruby"])}' for n, h in hot) + ".")
     used = sorted({v for m in data["models"] if main_file(m) and m.get("chart") for v in (headline(m).get("with", m["ruby"]), main_file(m)["read"].get("with", m["ruby"]))}, reverse=True)
     by = [f'{m["name"]} was measured by {m["by"]}.' for m in data["models"] if "by" in m and m.get("chart")]
     by += [f'{m["name"]}\'s writing speed was measured by {headline(m)["by"]}.' for m in data["models"] if m.get("chart") and "by" in headline(m)]
     return ["<p>", "<picture>", '  <source media="(max-width: 600px)" srcset="assets/look/versus-narrow.svg">',
             f'  <img alt="Ruby against llama.cpp on one MI50, tokens per second. {" ".join(say)}" src="assets/look/versus.svg" width="100%">', "</picture>", "</p>", "",
             f'Ruby {", ".join(used)} and upstream llama.cpp, one chat on the same MI50 32 GB and the same files, at 150 W. llama.cpp ran without MTP or a drafter. {" ".join(by)}',
+            *(["\\* [Hotrod](engines/hotrod/README.md) is an optional engine. Its figures are from longer replies (700 to 1,800 tokens), where Ruby's own engine wrote "
+               + " and ".join(f'{h["own"]} on {n}' for n, h in hot) + "."] if hot else []),
             "[How the numbers were measured](docs/faq.md#how-were-the-numbers-measured)"]
 
 

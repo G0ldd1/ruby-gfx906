@@ -235,11 +235,12 @@ I develop and test on MI50 32 GB cards, and a user runs two Radeon Pro VII 16 GB
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="assets/look/versus-narrow.svg">
-  <img alt="Ruby against llama.cpp on one MI50, tokens per second. Writing: Agnes 3.1 Flash 42B-A4B with MTP 178 against 50.5, Qwen4-35B-A3B with MTP 257 against 69.4, Nemotron-Labs-Cascade-3 30B-A3B 194 against 111, Muse Glimmer 1.5 30B with DFlash-2 70.1 against 24.6. Reading a prompt: Agnes 3.1 Flash 42B-A4B 1,738 against 849, Qwen4-35B-A3B 2,207 against 1,102, Nemotron-Labs-Cascade-3 30B-A3B 1,039 against 1,075, Muse Glimmer 1.5 30B 412 against 273." src="assets/look/versus.svg" width="100%">
+  <img alt="Ruby against llama.cpp on one MI50, tokens per second. Writing: NemoChonk Nano 95B-A7B with MTP 79.1 against 55.1, Agnes 3.1 Flash 42B-A4B with MTP 178 against 50.5, Qwen4-35B-A3B with MTP 257 against 69.4, Nemotron-Labs-Cascade-3 30B-A3B 194 against 111, Muse Glimmer 1.5 30B with DFlash-2 70.1 against 24.6. With the Hotrod engine: Agnes 3.1 Flash 42B-A4B 295, Qwen4-35B-A3B 396. Reading a prompt: NemoChonk Nano 95B-A7B 616 against 501, Agnes 3.1 Flash 42B-A4B 1,738 against 849, Qwen4-35B-A3B 2,207 against 1,102, Nemotron-Labs-Cascade-3 30B-A3B 1,039 against 1,075, Muse Glimmer 1.5 30B 412 against 273." src="assets/look/versus.svg" width="100%">
 </picture>
 </p>
 
 Ruby 2.2.6, 2.2.5, 2.2.2 and upstream llama.cpp, one chat on the same MI50 32 GB and the same files, at 150 W. llama.cpp ran without MTP or a drafter. Nemotron-Labs-Cascade-3 30B-A3B's writing speed was measured by MivraDev.
+\* [Hotrod](engines/hotrod/README.md) is an optional engine. Its figures are from longer replies (700 to 1,800 tokens), where Ruby's own engine wrote 209 on Agnes 3.1 Flash 42B-A4B and 248 on Qwen4-35B-A3B.
 [How the numbers were measured](docs/faq.md#how-were-the-numbers-measured)
 <!-- speeds: end of chart -->
 

@@ -3,7 +3,7 @@
   "setup": "one MI50 at 150 W",
   "models": [
     {
-      "name": "NemoChonk Nano 95B-A7B",
+      "name": "NemoChonk Nano 95B-A7B", "chart": true,
       "logo": ["Mistral AI", "https://cdn-avatars.huggingface.co/v1/production/uploads/634c17653d11eaedd88b314d/9OgyfKstSZtbmsmuG8MbU.png"],
       "page": "models/nemochonk/README.md", "takes": "text", "drafter": "MTP", "ruby": "2.2.5",
       "files": [
@@ -22,7 +22,7 @@
       "files": [
         {"quant": "Q4_K_M", "main": true, "size": "38.7 GB", "kld": "0.0087",
          "write": {"ruby": 114, "llama": 50.5},
-         "draft": {"ruby": 178, "llama": 50.5, "note": "With the MTP head in the file, average of six tasks of up to 400 tokens."},
+         "draft": {"ruby": 178, "llama": 50.5, "note": "With the MTP head in the file, average of six tasks of up to 400 tokens."}, "hotrod": {"ruby": 295, "own": 209, "llama": 50.5},
          "read": {"ruby": 1738, "llama": 849}}
       ],
       "text": "26.4 GB goes on the card, the rest stays in system RAM. Several chats, and context to 1M tokens. [Setup and limits](models/agnes-3.1-flash/README.md)"
@@ -55,7 +55,7 @@
         {"quant": "UD-Q5_K_XL", "size": "43.2 GB", "kld": "0.0176 (0.0187)",
          "write": {"ruby": 119, "times": 1.8}, "draft": {"ruby": 232, "times": 3.4, "with": "2.2.3", "note": "Tasks of up to 400 tokens."}, "read": {"ruby": 1598, "times": 1.5}},
         {"quant": "UD-Q4_K_XL", "main": true, "size": "36.2 GB", "kld": "0.0164 (0.0176)",
-         "write": {"ruby": 139, "llama": 69.4}, "draft": {"ruby": 257, "llama": 69.4}, "read": {"ruby": 2207, "llama": 1102, "with": "2.2.5"}},
+         "write": {"ruby": 139, "llama": 69.4}, "draft": {"ruby": 257, "llama": 69.4}, "hotrod": {"ruby": 396, "own": 248, "llama": 69.4}, "read": {"ruby": 2207, "llama": 1102, "with": "2.2.5"}},
         {"quant": "UD-Q4_K_M", "size": "35.2 GB", "kld": "0.0166 (0.0183)",
          "write": {"ruby": 119, "times": 1.7}, "draft": {"ruby": 215, "times": 3.1}, "read": {"ruby": 1757, "times": 1.6}},
         {"quant": "UD-IQ4_XS", "size": "32.0 GB", "kld": "0.0185 (0.0190)",

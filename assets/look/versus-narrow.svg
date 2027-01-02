@@ -1,69 +1,92 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 810" width="440" height="810" role="img" font-family="Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 1030" width="440" height="1030" role="img" font-family="Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
 <title>Ruby against llama.cpp on one MI50, tokens per second</title>
-<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#14171E"/><stop offset="1" stop-color="#0A0B0F"/></linearGradient><linearGradient id="bar"><stop offset="0" stop-color="#8E1531"/><stop offset=".65" stop-color="#D81E4A"/><stop offset="1" stop-color="#FF5A80"/></linearGradient><radialGradient id="glow"><stop offset="0" stop-color="#D0143F" stop-opacity=".42"/><stop offset="1" stop-color="#D0143F" stop-opacity="0"/></radialGradient><clipPath id="card"><rect width="440" height="810" rx="12"/></clipPath></defs>
-<g clip-path="url(#card)"><rect width="440" height="810" fill="url(#bg)"/><circle cx="380" cy="-60" r="220" fill="url(#glow)"/></g>
-<rect x=".5" y=".5" width="439" height="809" rx="11.5" fill="none" stroke="#fff" stroke-opacity=".1"/>
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#14171E"/><stop offset="1" stop-color="#0A0B0F"/></linearGradient><linearGradient id="bar"><stop offset="0" stop-color="#8E1531"/><stop offset=".65" stop-color="#D81E4A"/><stop offset="1" stop-color="#FF5A80"/></linearGradient><radialGradient id="glow"><stop offset="0" stop-color="#D0143F" stop-opacity=".42"/><stop offset="1" stop-color="#D0143F" stop-opacity="0"/></radialGradient><clipPath id="card"><rect width="440" height="1030" rx="12"/></clipPath></defs>
+<g clip-path="url(#card)"><rect width="440" height="1030" fill="url(#bg)"/><circle cx="380" cy="-60" r="220" fill="url(#glow)"/></g>
+<rect x=".5" y=".5" width="439" height="1029" rx="11.5" fill="none" stroke="#fff" stroke-opacity=".1"/>
 <text x="28" y="48" font-size="24" fill="#fff" font-weight="700" text-anchor="start">Ruby and llama.cpp</text>
 <text x="28" y="73" font-size="14.5" fill="#A9AFBC" font-weight="400" text-anchor="start">Tokens per second on one MI50 at 150 W</text>
-<rect x="28" y="89" width="12" height="12" rx="3" fill="#F0335C"/><rect x="104" y="89" width="12" height="12" rx="3" fill="#6B7383"/>
-<text x="48" y="100" font-size="14.5" fill="#E6E8EE" font-weight="500" text-anchor="start">Ruby</text>
-<text x="124" y="100" font-size="14.5" fill="#E6E8EE" font-weight="500" text-anchor="start">llama.cpp</text>
+<rect x="28" y="89" width="12" height="12" rx="3" fill="#FFB84D"/>
+<text x="48" y="100" font-size="14.5" fill="#E6E8EE" font-weight="500" text-anchor="start">Hotrod*</text>
+<rect x="128" y="89" width="12" height="12" rx="3" fill="#F0335C"/>
+<text x="148" y="100" font-size="14.5" fill="#E6E8EE" font-weight="500" text-anchor="start">Ruby</text>
+<rect x="200" y="89" width="12" height="12" rx="3" fill="#6B7383"/>
+<text x="220" y="100" font-size="14.5" fill="#E6E8EE" font-weight="500" text-anchor="start">llama.cpp</text>
 <text x="28" y="142" font-size="16" fill="#fff" font-weight="700" text-anchor="start">Writing</text>
 <path d="M28 158.5H412" stroke="#fff" stroke-opacity=".1"/>
-<text x="28" y="181" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">Agnes 3.1 Flash 42B-A4B, with MTP</text>
-<rect x="28" y="189" width="167.6" height="17" rx="3" fill="url(#bar)"/>
-<text x="204.6" y="203" font-size="15" fill="#fff" font-weight="700" text-anchor="start">178</text>
-<rect x="28" y="208" width="47.6" height="10" rx="2.5" fill="#6B7383"/>
-<text x="84.6" y="218" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">50.5</text>
-<text x="412" y="209" font-size="23" fill="#fff" font-weight="700" text-anchor="end">3.5×</text>
+<text x="28" y="181" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">NemoChonk Nano 95B-A7B, with MTP</text>
+<rect x="28" y="189" width="48.3" height="17" rx="3" fill="url(#bar)"/>
+<text x="85.3" y="203" font-size="15" fill="#fff" font-weight="700" text-anchor="start">79.1</text>
+<rect x="28" y="208" width="33.7" height="10" rx="2.5" fill="#6B7383"/>
+<text x="70.7" y="218" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">55.1</text>
+<text x="412" y="209" font-size="23" fill="#fff" font-weight="700" text-anchor="end">1.4×</text>
 <path d="M28 228.5H412" stroke="#fff" stroke-opacity=".1"/>
-<text x="28" y="251" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">Qwen4-35B-A3B, with MTP</text>
-<rect x="28" y="259" width="242.0" height="17" rx="3" fill="url(#bar)"/>
-<text x="279.0" y="273" font-size="15" fill="#fff" font-weight="700" text-anchor="start">257</text>
-<rect x="28" y="278" width="65.3" height="10" rx="2.5" fill="#6B7383"/>
-<text x="102.3" y="288" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">69.4</text>
-<text x="412" y="279" font-size="23" fill="#fff" font-weight="700" text-anchor="end">3.7×</text>
-<path d="M28 298.5H412" stroke="#fff" stroke-opacity=".1"/>
-<text x="28" y="321" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">Nemotron-Labs-Cascade-3 30B-A3B</text>
-<rect x="28" y="329" width="182.7" height="17" rx="3" fill="url(#bar)"/>
-<text x="219.7" y="343" font-size="15" fill="#fff" font-weight="700" text-anchor="start">194</text>
-<rect x="28" y="348" width="104.5" height="10" rx="2.5" fill="#6B7383"/>
-<text x="141.5" y="358" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">111</text>
-<text x="412" y="349" font-size="23" fill="#fff" font-weight="700" text-anchor="end">1.7×</text>
-<path d="M28 368.5H412" stroke="#fff" stroke-opacity=".1"/>
-<text x="28" y="391" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">Muse Glimmer 1.5 30B, with DFlash-2</text>
-<rect x="28" y="399" width="66.0" height="17" rx="3" fill="url(#bar)"/>
-<text x="103.0" y="413" font-size="15" fill="#fff" font-weight="700" text-anchor="start">70.1</text>
-<rect x="28" y="418" width="23.2" height="10" rx="2.5" fill="#6B7383"/>
-<text x="60.2" y="428" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">24.6</text>
-<text x="412" y="419" font-size="23" fill="#fff" font-weight="700" text-anchor="end">2.8×</text>
-<text x="28" y="486" font-size="16" fill="#fff" font-weight="700" text-anchor="start">Reading a prompt</text>
-<path d="M28 502.5H412" stroke="#fff" stroke-opacity=".1"/>
-<text x="28" y="525" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">Agnes 3.1 Flash 42B-A4B, 512 tokens</text>
-<rect x="28" y="533" width="190.6" height="17" rx="3" fill="url(#bar)"/>
-<text x="227.6" y="547" font-size="15" fill="#fff" font-weight="700" text-anchor="start">1,738</text>
-<rect x="28" y="552" width="93.1" height="10" rx="2.5" fill="#6B7383"/>
-<text x="130.1" y="562" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">849</text>
-<text x="412" y="553" font-size="23" fill="#fff" font-weight="700" text-anchor="end">2.0×</text>
-<path d="M28 572.5H412" stroke="#fff" stroke-opacity=".1"/>
-<text x="28" y="595" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">Qwen4-35B-A3B, 512 tokens</text>
-<rect x="28" y="603" width="242.0" height="17" rx="3" fill="url(#bar)"/>
-<text x="279.0" y="617" font-size="15" fill="#fff" font-weight="700" text-anchor="start">2,207</text>
-<rect x="28" y="622" width="120.8" height="10" rx="2.5" fill="#6B7383"/>
-<text x="157.8" y="632" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">1,102</text>
-<text x="412" y="623" font-size="23" fill="#fff" font-weight="700" text-anchor="end">2.0×</text>
-<path d="M28 642.5H412" stroke="#fff" stroke-opacity=".1"/>
-<text x="28" y="665" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">Nemotron-Labs-Cascade-3 30B-A3B, 512 tokens</text>
-<rect x="28" y="673" width="113.9" height="17" rx="3" fill="url(#bar)"/>
-<text x="150.9" y="687" font-size="15" fill="#fff" font-weight="700" text-anchor="start">1,039</text>
-<rect x="28" y="692" width="117.9" height="10" rx="2.5" fill="#6B7383"/>
-<text x="154.9" y="702" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">1,075</text>
-<text x="412" y="693" font-size="23" fill="#fff" font-weight="700" text-anchor="end">1.0×</text>
-<path d="M28 712.5H412" stroke="#fff" stroke-opacity=".1"/>
-<text x="28" y="735" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">Muse Glimmer 1.5 30B, 512 tokens</text>
-<rect x="28" y="743" width="45.2" height="17" rx="3" fill="url(#bar)"/>
-<text x="82.2" y="757" font-size="15" fill="#fff" font-weight="700" text-anchor="start">412</text>
-<rect x="28" y="762" width="29.9" height="10" rx="2.5" fill="#6B7383"/>
-<text x="66.9" y="772" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">273</text>
-<text x="412" y="763" font-size="23" fill="#fff" font-weight="700" text-anchor="end">1.5×</text>
+<text x="28" y="251" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">Agnes 3.1 Flash 42B-A4B, with MTP</text>
+<rect x="28" y="259" width="180.3" height="17" rx="3" fill="#FFB84D"/>
+<text x="217.3" y="273" font-size="15" fill="#fff" font-weight="700" text-anchor="start">295</text>
+<rect x="28" y="279" width="108.8" height="17" rx="3" fill="url(#bar)"/>
+<text x="145.8" y="293" font-size="15" fill="#fff" font-weight="700" text-anchor="start">178</text>
+<rect x="28" y="298" width="30.9" height="10" rx="2.5" fill="#6B7383"/>
+<text x="67.9" y="308" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">50.5</text>
+<text x="412" y="299" font-size="23" fill="#fff" font-weight="700" text-anchor="end">3.5×</text>
+<text x="412" y="273" font-size="23" fill="#FFB84D" font-weight="700" text-anchor="end">5.8×</text>
+<path d="M28 318.5H412" stroke="#fff" stroke-opacity=".1"/>
+<text x="28" y="341" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">Qwen4-35B-A3B, with MTP</text>
+<rect x="28" y="349" width="242.0" height="17" rx="3" fill="#FFB84D"/>
+<text x="279.0" y="363" font-size="15" fill="#fff" font-weight="700" text-anchor="start">396</text>
+<rect x="28" y="369" width="157.1" height="17" rx="3" fill="url(#bar)"/>
+<text x="194.1" y="383" font-size="15" fill="#fff" font-weight="700" text-anchor="start">257</text>
+<rect x="28" y="388" width="42.4" height="10" rx="2.5" fill="#6B7383"/>
+<text x="79.4" y="398" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">69.4</text>
+<text x="412" y="389" font-size="23" fill="#fff" font-weight="700" text-anchor="end">3.7×</text>
+<text x="412" y="363" font-size="23" fill="#FFB84D" font-weight="700" text-anchor="end">5.7×</text>
+<path d="M28 408.5H412" stroke="#fff" stroke-opacity=".1"/>
+<text x="28" y="431" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">Nemotron-Labs-Cascade-3 30B-A3B</text>
+<rect x="28" y="439" width="118.6" height="17" rx="3" fill="url(#bar)"/>
+<text x="155.6" y="453" font-size="15" fill="#fff" font-weight="700" text-anchor="start">194</text>
+<rect x="28" y="458" width="67.8" height="10" rx="2.5" fill="#6B7383"/>
+<text x="104.8" y="468" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">111</text>
+<text x="412" y="459" font-size="23" fill="#fff" font-weight="700" text-anchor="end">1.7×</text>
+<path d="M28 478.5H412" stroke="#fff" stroke-opacity=".1"/>
+<text x="28" y="501" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">Muse Glimmer 1.5 30B, with DFlash-2</text>
+<rect x="28" y="509" width="42.8" height="17" rx="3" fill="url(#bar)"/>
+<text x="79.8" y="523" font-size="15" fill="#fff" font-weight="700" text-anchor="start">70.1</text>
+<rect x="28" y="528" width="15.0" height="10" rx="2.5" fill="#6B7383"/>
+<text x="52.0" y="538" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">24.6</text>
+<text x="412" y="529" font-size="23" fill="#fff" font-weight="700" text-anchor="end">2.8×</text>
+<text x="28" y="596" font-size="16" fill="#fff" font-weight="700" text-anchor="start">Reading a prompt</text>
+<path d="M28 612.5H412" stroke="#fff" stroke-opacity=".1"/>
+<text x="28" y="635" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">NemoChonk Nano 95B-A7B, 512 tokens</text>
+<rect x="28" y="643" width="67.5" height="17" rx="3" fill="url(#bar)"/>
+<text x="104.5" y="657" font-size="15" fill="#fff" font-weight="700" text-anchor="start">616</text>
+<rect x="28" y="662" width="54.9" height="10" rx="2.5" fill="#6B7383"/>
+<text x="91.9" y="672" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">501</text>
+<text x="412" y="663" font-size="23" fill="#fff" font-weight="700" text-anchor="end">1.2×</text>
+<path d="M28 682.5H412" stroke="#fff" stroke-opacity=".1"/>
+<text x="28" y="705" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">Agnes 3.1 Flash 42B-A4B, 512 tokens</text>
+<rect x="28" y="713" width="190.6" height="17" rx="3" fill="url(#bar)"/>
+<text x="227.6" y="727" font-size="15" fill="#fff" font-weight="700" text-anchor="start">1,738</text>
+<rect x="28" y="732" width="93.1" height="10" rx="2.5" fill="#6B7383"/>
+<text x="130.1" y="742" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">849</text>
+<text x="412" y="733" font-size="23" fill="#fff" font-weight="700" text-anchor="end">2.0×</text>
+<path d="M28 772.5H412" stroke="#fff" stroke-opacity=".1"/>
+<text x="28" y="795" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">Qwen4-35B-A3B, 512 tokens</text>
+<rect x="28" y="803" width="242.0" height="17" rx="3" fill="url(#bar)"/>
+<text x="279.0" y="817" font-size="15" fill="#fff" font-weight="700" text-anchor="start">2,207</text>
+<rect x="28" y="822" width="120.8" height="10" rx="2.5" fill="#6B7383"/>
+<text x="157.8" y="832" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">1,102</text>
+<text x="412" y="823" font-size="23" fill="#fff" font-weight="700" text-anchor="end">2.0×</text>
+<path d="M28 862.5H412" stroke="#fff" stroke-opacity=".1"/>
+<text x="28" y="885" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">Nemotron-Labs-Cascade-3 30B-A3B, 512 tokens</text>
+<rect x="28" y="893" width="113.9" height="17" rx="3" fill="url(#bar)"/>
+<text x="150.9" y="907" font-size="15" fill="#fff" font-weight="700" text-anchor="start">1,039</text>
+<rect x="28" y="912" width="117.9" height="10" rx="2.5" fill="#6B7383"/>
+<text x="154.9" y="922" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">1,075</text>
+<text x="412" y="913" font-size="23" fill="#fff" font-weight="700" text-anchor="end">1.0×</text>
+<path d="M28 932.5H412" stroke="#fff" stroke-opacity=".1"/>
+<text x="28" y="955" font-size="13.5" fill="#C3C8D3" font-weight="500" text-anchor="start">Muse Glimmer 1.5 30B, 512 tokens</text>
+<rect x="28" y="963" width="45.2" height="17" rx="3" fill="url(#bar)"/>
+<text x="82.2" y="977" font-size="15" fill="#fff" font-weight="700" text-anchor="start">412</text>
+<rect x="28" y="982" width="29.9" height="10" rx="2.5" fill="#6B7383"/>
+<text x="66.9" y="992" font-size="12" fill="#98A0AF" font-weight="500" text-anchor="start">273</text>
+<text x="412" y="983" font-size="23" fill="#fff" font-weight="700" text-anchor="end">1.5×</text>
 </svg>

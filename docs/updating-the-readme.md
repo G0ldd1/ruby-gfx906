@@ -44,6 +44,7 @@ Don't edit between the marks: the next run overwrites it. Everything outside the
 | `prompt` | The prompt's length, if it isn't 512 tokens |
 | `headline` | `"write"`: show the speed without the drafter, for a head nobody can download |
 | `chart` | `true` puts the model in the README's chart |
+| `hotrod`, on a file | The chart's Hotrod bar. `own` is what Ruby's own engine wrote in the same test |
 | `experimental` | Labels the model |
 | `pull` | The model's name in `ruby pull` |
 | `faq` | More rows for the FAQ's table: against, Ruby, the other engine |
