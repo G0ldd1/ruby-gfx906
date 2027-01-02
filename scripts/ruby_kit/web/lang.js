@@ -4,7 +4,7 @@
 // browser's; the menu next to Refresh changes it, and the choice is kept only while it differs.
 const lang=(()=>{
  const known={en:{name:'English',flag:'🇬🇧',locale:'en-US',words:{},patterns:[]}};
- const codes=['en','fr'];
+ const codes=['en','fr','de'];
  // never translated: what the model and the person write, code, file and model names
  const keep='#reply,.turn>div,pre,code,textarea,script,style,#lang,[data-keep]';
  const attrs=['placeholder','aria-label','title','data-label'];
@@ -86,7 +86,7 @@ const lang=(()=>{
 
  const menu=document.querySelector('#lang');
  if(menu){
-  const short={en:'🇬🇧 EN',fr:'🇫🇷 FR'};
+  const short={en:'🇬🇧 EN',fr:'🇫🇷 FR',de:'🇩🇪 DE'};
   for(const code of codes)menu.add(new Option(short[code],code));
   menu.onchange=()=>use(menu.value);
  }

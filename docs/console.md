@@ -68,7 +68,7 @@ A switch changes which model answers requests that name none. What happens to ru
 
 ## Languages
 
-The console is in English and French, and follows the browser's language. The menu beside the
+The console is in English, French and German, and follows the browser's language. The menu beside the
 version changes it; the choice is kept in the browser only while it differs from the browser's own language. Each language is one file,
 `scripts/ruby_kit/web/lang-xx.js`, whose keys are the console's English text. A phrase that is not in the file stays in English, and what you
 and the model write is never translated. `tests/console_lang_browser.py` opens every page in every language and lists the phrases a file lacks.
