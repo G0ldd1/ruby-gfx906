@@ -158,14 +158,14 @@ Since 2.2.4 the image holds only what Ruby needs: about 2 GB on disk instead of 
 Since 2.2.3, faster kernels are on for seven Qwen4 files. If something looks wrong after the update, try `-e G9_FAST=0` before you roll back
 ([what it does](env.md#faster-qwen4-kernels)).
 
-To go back to 2.2.4, pull the earlier image. Run the second command only if you use the local name `ruby`.
+To go back to 2.2.5, pull the earlier image. Run the second command only if you use the local name `ruby`.
 
 ```bash
-docker pull ghcr.io/g0ldd1/ruby-gfx906:2.2.6
-docker tag ghcr.io/g0ldd1/ruby-gfx906:2.2.6 ruby
+docker pull ghcr.io/g0ldd1/ruby-gfx906:2.2.5
+docker tag ghcr.io/g0ldd1/ruby-gfx906:2.2.5 ruby
 ```
 
-Recreate the container using `ghcr.io/g0ldd1/ruby-gfx906:2.2.6` or the updated local name `ruby`. Versions before 2.2.1 have a
+Recreate the container using `ghcr.io/g0ldd1/ruby-gfx906:2.2.5` or the updated local name `ruby`. Versions before 2.2.1 have a
 [media security problem](security-2.2.1.md), so leave `MMPROJ` unset on them. From a clone: `git pull`, then
 `docker build -t ruby .` again. Models and settings stay as they are. Since 2.1.2, `G9_KV_HOST=1` and `G9_PLE_LOCK=1` need
 `--ulimit memlock=-1` on `docker run`.
