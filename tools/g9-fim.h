@@ -13,7 +13,7 @@ namespace g9fim {
 using g9api::json;
 
 struct Unsupported : std::invalid_argument {
-    Unsupported() : std::invalid_argument("fill-in-the-middle is unsupported by the loaded model's tokenizer") {}
+    Unsupported() : std::invalid_argument("this model has no autocomplete (fill-in-the-middle): load one that has it, such as Qwen3.8 or Qwen4, or leave out the suffix") {}
 };
 
 struct Controls {

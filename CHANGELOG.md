@@ -28,9 +28,19 @@
 - One chat writes 12 % faster on IQ3_S (80 to 90 tok/s) and 6 % faster on UD-Q4_K_XL (92 to 98 tok/s), with the same replies. One MI50 at 150 W.
 - `G9_INK_IQ=1 G9_INK_GEMM=1` reads prompts faster on IQ3_S. Off by default, because it changes the sums slightly, within the accuracy limit ([switches](docs/env.md)).
 
+### More than one card
+
+- **Fixed:** on a layer split with MTP and two or more slots, Qwen4 could write a different text from the point where a second chat started. The first chat then kept part of its state from older rows. It happened in about half of the tests made for it, in 2.2.6 as well. One card, a row split and `G9_PIPE_MTP=0` were never affected.
+
 ### Base prompts
 
 - **Fixed:** with `--base-cache`, a server that was stopped right after its first reply could lose the system prompt, which was then read again after the restart. It now finishes writing first.
+
+### Console and error messages
+
+- **Settings** shows drafting, pictures and an adapter as parts of their own in each card's memory bar, where they take any. **Performance** shows what share of the prompts came from the cache.
+- A wrong request gets an answer that names the field, such as `temperature must be a number`. Before, it was the JSON library's own text. An empty `messages` list is refused; it used to get a made-up reply.
+- Autocomplete on a model that has none says so, and which models do.
 
 ### Measuring
 

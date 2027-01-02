@@ -202,7 +202,7 @@ function performance(m){
  const drafted=drafts.reduce((a,d)=>a+d.drafted,0);
  const accepted=drafts.reduce((a,d)=>a+d.accepted,0);
  const detail=drafted?'<p>Draft acceptance <strong>'+fmt(100*accepted/drafted,1)+'%</strong>, '+fmt(accepted)+' of '+fmt(drafted)+' draft tokens across '+fmt(drafts.length)+' recent replies.</p>':'';
- return speed(m)+panel('Cache and drafting','<div class="metrics">'+metric('Tokens read',fmt(m.read))+metric('Tokens reused',fmt(m.reused))+metric('Requested depth',fmt(m.requested_mtp))+metric('Reported depth',fmt(m.mtp))+'</div>'+detail+'<p>Counts cover the current backend lifetime. A dash means the server has no reading.</p>'+m.advice.map(a=>'<p>'+esc(a)+'</p>').join(''));
+ return speed(m)+panel('Cache and drafting','<div class="metrics">'+metric('Tokens read',fmt(m.read))+metric('Tokens reused',fmt(m.reused))+metric('Share reused',Number.isFinite(m.read)&&Number.isFinite(m.reused)&&m.read+m.reused>0?fmt(100*m.reused/(m.read+m.reused),1)+'%':fmt(null))+metric('Requested depth',fmt(m.requested_mtp))+metric('Reported depth',fmt(m.mtp))+'</div>'+detail+'<p>Counts cover the current backend lifetime. A dash means the server has no reading.</p>'+m.advice.map(a=>'<p>'+esc(a)+'</p>').join(''));
 }
 const shape=s=>fmt(s.ctx)+' tokens a chat, '+(s.slots===1?'one chat at a time':fmt(s.slots)+' chats at once');
 let fitNumber=0;
@@ -228,8 +228,10 @@ function settings(m){
  '<div class="full actions"><button class="primary">Check fit</button><small>Check the estimate before saving. Active chats stay unchanged.</small></div></form>')+
  '<div id="result" aria-live="polite"></div><div id="profile" aria-live="polite"></div>';
 }
-const parts=[['weights_gib','Weights','weights'],['kv_gib','KV cache','kv'],['work_gib','Buffers','work']];
+const allParts=[['weights_gib','Weights','weights'],['kv_gib','KV cache','kv'],['work_gib','Buffers','work'],['draft_gib','Drafting','draft'],['projector_gib','Pictures','vision'],['adapter_gib','Adapter','adapter']];
+const partsOf=cards=>allParts.filter(([k],i)=>i<3||cards.some(c=>c[k]>0));   // drafting, pictures and adapter: only where they take memory
 function fitBars(cards){
+ const parts=partsOf(cards);
  return cards.map(c=>{
   if(!(c.budget_gib>0)||parts.some(([k])=>!Number.isFinite(c[k])))return '';
   const total=Math.max(c.budget_gib,parts.reduce((sum,[k])=>sum+c[k],0));
@@ -256,7 +258,7 @@ async function plan(form){
  if(!form.isConnected||stamp!==session||sequence!==fitNumber)return;
  const title=result.fits==null?'More information needed':result.fits?'Estimated to fit':'Does not fit this configuration';
  $('#result').innerHTML=panel(title,
- '<p>'+esc(result.tradeoff)+'</p>'+fitBars(result.cards)+table(['Card','Budget','Weights','KV','Buffers','Free'],result.cards.map(c=>['GPU '+fmt(c.index),...['budget_gib','weights_gib','kv_gib','work_gib','free_gib'].map(k=>fmt(c[k],2)+' GiB')]))+
+ '<p>'+esc(result.tradeoff)+'</p>'+fitBars(result.cards)+table(['Card','Budget',...partsOf(result.cards).map(([,label])=>label),'Free'],result.cards.map(c=>['GPU '+fmt(c.index),...['budget_gib',...partsOf(result.cards).map(([k])=>k),'free_gib'].map(k=>fmt(c[k],2)+' GiB')]))+
  '<p>Estimated host allocations '+(result.host_gib==null?'unknown':fmt(result.host_gib,2)+' GiB')+'. '+(result.limiting_card==null?'':'Limiting card is GPU '+fmt(result.limiting_card)+'.')+'</p>'+
  '<dl><dt>Active settings</dt><dd>'+esc(row.id)+', '+shape(row)+'</dd><dt>Proposed settings</dt><dd>'+esc(result.settings.layout)+' layout, '+shape(result.settings)+'</dd></dl>'+
  result.warnings.map(w=>'<p>'+esc(w)+'</p>').join('')+

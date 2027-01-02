@@ -21,6 +21,30 @@ namespace g9api {
 using json = nlohmann::ordered_json;
 using bad_request = std::invalid_argument;   // the caller answers 400 in its API's error format
 
+// "" or what is wrong with a request's plain fields, by name: the JSON library's own error names no field. null is left to the reader
+inline std::string wrong_field(const json & o) {
+    if (!o.is_object()) return "the request body must be a JSON object";
+    for (const char * k : {"temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repeat_penalty", "repetition_penalty",
+                           "repeat_last_n", "max_tokens", "max_completion_tokens", "max_output_tokens"})
+        if (o.contains(k) && !o.at(k).is_number() && !o.at(k).is_null()) return std::string(k) + " must be a number";
+    if (o.contains("stream") && !o.at("stream").is_boolean() && !o.at("stream").is_null()) return "stream must be true or false";
+    return "";
+}
+
+// an OpenAI chat's messages: a list with something in it
+inline const json & chat_messages(const json & o) {
+    if (!o.is_object() || !o.contains("messages")) throw bad_request("messages is required");
+    if (!o.at("messages").is_array()) throw bad_request("messages must be a list");
+    if (o.at("messages").empty()) throw bad_request("messages must have at least one message");
+    return o.at("messages");
+}
+
+// a JSON library message without its "[json.exception.parse_error.101] "
+inline std::string plain_error(std::string m) {
+    const size_t a = m.find("[json.exception."), b = a == std::string::npos ? a : m.find("] ", a);
+    return b == std::string::npos ? m : m.erase(a, b + 2 - a);
+}
+
 // JSON is read without recursion but written and converted with it: 50000 open brackets would overrun a thread's stack.
 inline bool too_deep(const std::string & s, int limit = 512) {
     int depth = 0;

@@ -11,6 +11,7 @@
 #include <utility>
 #include <set>
 #include <map>
+#include <tuple>
 #include <vector>
 #include "config.h"
 #include "dgraph.h"
@@ -549,7 +550,7 @@ private:
     bool pipe_on_ = false;
     int pipe_g_ = -1;                      // the group of the last pipe_home
     DevBuf pb_gsv_, pb_qkvs_, pb_pn_;
-    std::map<std::pair<int, int>, DevBuf> pipe_cl_;   // (slot, first column + BMAX x group)
+    std::map<std::tuple<const void *, int, int>, DevBuf> pipe_cl_;   // (the group's saved rows, slot, first column)
     void pipe_bank(int g);
     void pipe_commit_far(int s, int col, int a);
     void q4_attn_b(int il, const int * slots, int B, const int *offsets = nullptr);

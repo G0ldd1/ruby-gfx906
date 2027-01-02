@@ -4251,15 +4251,15 @@ static int run(int argc, char ** argv) {
     // ---- error bodies in each API's own format (by path)
     auto oai_err = [](httplib::Response & res, int st, const std::string & msg, const char * type = "invalid_request_error") {
         res.status = st;
-        res.set_content(json{{"error", {{"message", msg}, {"type", type}, {"code", st}}}}.dump(), "application/json");
+        res.set_content(json{{"error", {{"message", g9api::plain_error(msg)}, {"type", type}, {"code", st}}}}.dump(), "application/json");
     };
     auto ollama_err = [](httplib::Response & res, int st, const std::string & msg) {
         res.status = st;
-        res.set_content(json{{"error", msg}}.dump(), "application/json");
+        res.set_content(json{{"error", g9api::plain_error(msg)}}.dump(), "application/json");
     };
     auto anth_err = [](httplib::Response & res, int st, const std::string & msg, const char * type = "invalid_request_error") {
         res.status = st;
-        res.set_content(g9api::anth_error(type, msg).dump(), "application/json");
+        res.set_content(g9api::anth_error(type, g9api::plain_error(msg)).dump(), "application/json");
     };
     auto gemini_error = [](httplib::Response & res, int code, const std::string & msg) {
         res.status = code;
@@ -4563,8 +4563,7 @@ static int run(int argc, char ** argv) {
             format.at("json_schema").contains("strict") && format.at("json_schema").at("strict") == true;
         if (glim) {   // Muse Glimmer: its own renderer and reply parser (src/text/glimmer_chat), no Jinja
             namespace gl = g9::glimmer;
-            const json msgs = body.at("messages");
-            if (!msgs.is_array()) throw std::invalid_argument("messages must be a list");
+            const json msgs = g9api::chat_messages(body);
             json tools = body.contains("tools") && body["tools"].is_array() ? body["tools"] : json::array();
             const std::string tchoice = body.contains("tool_choice") && body["tool_choice"].is_string() ? body["tool_choice"].get<std::string>() : "auto";
             if (tchoice == "none") tools = json::array();
@@ -4704,8 +4703,7 @@ static int run(int argc, char ** argv) {
         }
         common_chat_templates_inputs in;
         std::vector<VisionMedia> images;   // image / video file bytes, in prompt order
-        json msgs = body.at("messages");
-        if (!msgs.is_array()) throw std::invalid_argument("messages must be a list");
+        json msgs = g9api::chat_messages(body);
         for (auto & msg : msgs) {
             if (!msg.is_object() || !msg.contains("content") || !msg["content"].is_array()) continue;
             for (auto & part : msg["content"]) {
@@ -4997,8 +4995,8 @@ static int run(int argc, char ** argv) {
     };
     auto parse_body = [](const httplib::Request & rq, json & body) -> std::string {   // "" or what is wrong
         if (g9api::too_deep(rq.body)) return "bad json: nested too deeply";
-        try { body = json::parse(rq.body); } catch (const std::exception & e) { return std::string("bad json: ") + e.what(); }
-        return "";
+        try { body = json::parse(rq.body); } catch (const std::exception & e) { return "bad json: " + g9api::plain_error(e.what()); }
+        return g9api::wrong_field(body);
     };
     // G9_CTX_400 (default 1): a prompt the context cannot hold is a 400 in each API's own words before anything is sent
     // (OpenAI context_length_exceeded, Anthropic "prompt is too long: N tokens > M maximum"), which clients read as

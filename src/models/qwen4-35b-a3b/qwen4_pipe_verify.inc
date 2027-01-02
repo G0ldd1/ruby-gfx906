@@ -71,7 +71,7 @@ void Qwen35::pipe_commit_far(int s, int col, int a) {
     go_far();
     pipe_bank(g);
     if (nr_far_[0] > 0) {
-        DevBuf & cl = pipe_cl_[{s, col + g * BMAX}];
+        DevBuf & cl = pipe_cl_[{gsv_.p, s, col}];   // by its rows too: a lone chat's look-ahead (px_flip) changes group 0's
         if (!cl.p) commit_table_col(cl, col, 0, split_);
         k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr_far_[0]), 512, 0, st_>>>((const GdnCommitRow *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
             (int64_t) c.conv_dim() * (c.ssm_conv - 1), n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_);
