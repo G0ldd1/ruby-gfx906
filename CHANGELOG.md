@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.2.7 (not released)
+## 2.2.7
 
 ### A new model: Nemotron-Labs-Dory2.0-4B
 
