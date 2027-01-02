@@ -107,6 +107,7 @@ struct Inkling {
     DevBuf chist_, cst_, stg_, logit_, taps_, dst_;
     Dfl * dfl_ = nullptr;
     void settle() { if (vt_) verify_keep(vt_); }
+    void embed_step(int t, float * out) { launch(k_embed_q8, dim3(1), (const uint8_t *) emb_dev_.p, (int64_t) 0, step_.tok(t), out, c_.n_embd); }
     // the stand-in drafter: the plain reply's next tokens, some of them wrong
     const std::vector<int> * told = nullptr; int first = 0; std::mt19937 dg{11}; long drafted = 0;
     bool has_drafter() const { return told != nullptr; }

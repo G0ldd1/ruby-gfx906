@@ -194,7 +194,7 @@ def ol_meta():
 
 def ol_errors():
     for check, path, body in [("ollama.error-bad-json", "/api/chat", b"{not json"),
-                              ("ollama.error-bad-request", "/api/chat", {"model": "m"}),
+                              ("ollama.error-bad-request", "/api/chat", {"model": "m", "messages": "hi"}),   # no messages at all loads the model
                               ("ollama.error-bad-option", "/api/generate", {"prompt": "x", "options": {"temperature": "hot"}})]:
         st, _, d = req("POST", path, body)
         e = json.loads(d).get("error") if d.startswith(b"{") else None
