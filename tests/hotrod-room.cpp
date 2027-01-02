@@ -24,6 +24,12 @@ int main() {
     is("no room for pictures: the copy takes it", f(2800 * M, autom, false), whole);
     is("pictures first", f(2800 * M, forced, true), (2800 - 858 - 1024 - 768) * M);
     is("pictures first, nothing left", f(2000 * M, forced, true), 0);
+    constexpr size_t least = forced + 384 * M;
+    is("pictures on the card and no copy, 196608", g9::line_share(2317 * M, whole, keep, autom, false, least), 0);
+    is("that is the squeeze", g9::pictures_squeeze(2317 * M, autom, least, false), 1);
+    is("less than that: the encoder goes to the CPU, the copy takes the room", g9::line_share(2200 * M, whole, keep, autom, false, least), whole);
+    is("room for both: as before", g9::line_share(3500 * M, whole, keep, autom, false, least), (3500 - 858 - 2048 - 16) * M);
+    is("forced: as before", g9::line_share(2317 * M, whole, keep, forced, true, least), 0);
     for (size_t free = 0; free < 6000 * M; free += 7 * M + 4097) {   // whatever is free, what was promised stays free
         const size_t a = f(free, autom, false), b = f(free, forced, true), c = f(free, 0, false);
         if ((a && free - a < keep) || (b && free - b < forced + keep) || (c && free - c < keep) || (free >= autom + 16 * M && free - a < autom)) {

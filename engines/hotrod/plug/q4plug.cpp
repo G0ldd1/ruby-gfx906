@@ -80,7 +80,8 @@ class Q4 final : public g9plug::Engine, public g9plug::ImageReader, public g9plu
         int col = 0, ng = 0;
         int32_t md0 = -1, first = -1;
         bool judge = false, lone = false;   // judge: the last drafts wait for ctl.seen
-        int kept = 0;
+        int kept = 0, row = 0;        // row: its first row in the last step it was in
+        float best = 0; double lead = 0;   // the scores its next token was chosen from
     };
 public:
     // why the fast steps cannot run here; empty: they can. Without them the engine runs Ruby's own kernels
@@ -91,8 +92,6 @@ public:
         if (w.print != Q4_PRINT && !agnes) return "they are for Qwen4-35B-A3B UD-Q4_K_XL and Agnes 3.1 Flash Q4_K_M only";
         if (!agnes && !(guesses && separate)) return "they need the separate MTP head file (docs/mtp-head.md) and --mtp 1 or more";
         if (agnes && (!guesses || separate)) return "they need the MTP head in the file, and --mtp 1 or more";
-        if (w.slots != 1) return "one chat only (--slots 1)";
-        if (w.kv_q8) return "--kv q8";
         if (set("G9_SPLIT")) return "G9_SPLIT";
         if (set("G9_KV_HOST")) return "G9_KV_HOST";
         hipDeviceProp_t p{};
@@ -151,7 +150,8 @@ public:
         if (!short330::reserve()) throw std::runtime_error("no block of " + std::to_string(short330::room() / MiB) + " MiB for the fast steps (a shorter --ctx gives them room, G9_HOTROD_FAST=0 does without)");
         const size_t whole = line_room(), free = device_free_bytes();
         const char * e = getenv("G9_HOTROD_LINES_MB");
-        size_t n = line_share(free, whole, keep(), w.pictures, w.pictures_first);
+        size_t n = line_share(free, whole, keep(), w.pictures, w.pictures_first, w.pictures_least);
+        if (pictures_squeeze(free, w.pictures, w.pictures_least, w.pictures_first)) setenv("G9_VISION_GPU_KEEP_MB", std::to_string(g9plug::VISION_LEAST_MB).c_str(), 0);
         if (e) n = std::min(n, (size_t) std::max(0, atoi(e)) * MiB);
         if (!line_reserve(n)) n = 0;
         fprintf(stderr, "hotrod: room: %.2f GB for the word scores, %.2f of %.2f GB for the line copy of the weights%s; %.2f GB left free\n",
@@ -186,6 +186,7 @@ public:
     // ---- prompts
     void read(int s, const int32_t * t, int n, bool last) override {
         const Clock c(*this, "read", n);
+        struct Table { const Q4 & q; const double t = Qwen35::table_ms(); ~Table() { if (q.trace_) fprintf(stderr, "n-gram rows %.1f ms\n", Qwen35::table_ms() - t); } } table{*this};
         Slot & S = on(s);
         settle(S);
         if (m_->pchunk() > 0 && n > NM) lg_ = m_->prefill(t, n, mtp_on_);
@@ -230,9 +231,10 @@ public:
         if (trace_) { end_ = now(); pass_ = end_ - t0; }
     }
     void run(const g9plug::Run * r, int nr, int top) {
-        int C = 0;
+        int C = 0, rows = 0;
         for (int i = 0; i < nr; ++i) {
             Slot & S = S_[r[i].slot];
+            S.row = rows; rows += r[i].n;
             S.run.assign(r[i].tok, r[i].tok + r[i].n);
             S.first = S.run[0];
             C = std::max(C, r[i].n);
@@ -278,6 +280,7 @@ public:
     }
     void commit(int s, int n) override {
         Slot & S = S_[s];
+        if (rule_ && n > 0) lead(S, S.row + n - 1);   // before another chat's step takes the rows
         if (how_ == PLAIN) { if (n != 1) throw std::runtime_error("qwen4: a plain step is kept whole"); m_->use_slot(s); }
         else if (how_ == PAIR) { if (n < 1) throw std::runtime_error("qwen4: a paired step keeps its first token"); m_->commit_col(s, S.col, n); m_->use_slot(s); }
         else { m_->use_slot(s); if (n == 0) m_->drop_n(); else m_->commit(n); }
@@ -325,13 +328,11 @@ public:
         S.ng = 0; S.md0 = -1;
         const bool pair = nw_ == 2 && pair2_;
         if (!mtp_on_ || S.np == 0 || max < 1 || nw_ > 2 || (nw_ == 2 && !pair2_)) return 0;
-        if (fast_ && !S.imgs.empty()) max = std::min(max, 4);   // after a picture positions run apart from rows: the six- and eight-word steps do not take that
+        if (pair) max = std::min(max, pair3_ ? 2 : 1);   // two chats in one step: what it has columns for
         if (rule_) {
             if (S.guessed >= 0) { S.rule.seen(S.guessed, std::max(0, S.kept - 1)); S.guessed = -1; }
             S.hist.push_back(y);
-            int32_t t2[2]; float v2[2];
-            top(how_ == READ ? 0 : S.kept - 1, 2, t2, v2);   // the scores y was chosen from
-            const int c = S.rule.start(S.hist, v2[0], (double) v2[0] - v2[1], out, max);
+            const int c = S.rule.start(S.hist, S.best, S.lead, out, max);
             S.hist.pop_back();
             if (c) { S.judge = false; return c; }
         }
@@ -428,6 +429,7 @@ private:
         K_ = k; ids_.resize((size_t) cols * k); vals_.resize((size_t) cols * k);
         for (int a = 0; a < cols;) { const int n = std::min(cols - a, std::max(1, 512 / k)); m_->topk_rows(lg_ + (size_t) a * V_, V_, n, k, &ids_[(size_t) a * k], &vals_[(size_t) a * k]); a += n; }
     }
+    void lead(Slot & S, int row) { int32_t t[2]; float v[2]; top(row, 2, t, v); S.best = v[0]; S.lead = (double) v[0] - v[1]; }
     void judge(Slot & S, int32_t y) {
         if (!S.judge) return;
         S.judge = false;
@@ -453,7 +455,7 @@ private:
         if (last) {
             S.ctl = SpecCtl(); S.ctl.init(ms_.depth, ms_.spec, ms_.vocab);
             S.ctl.toks(S.hist.begin(), S.hist.end()); S.judge = false;
-            if (rule_) { S.rule.init(S.hist); S.guessed = -1; }
+            if (rule_) { S.rule.init(S.hist); S.guessed = -1; lead(S, 0); }
             G9_CK(hipStreamSynchronize(m_->stream()));
         }
     }

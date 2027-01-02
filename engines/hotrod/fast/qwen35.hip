@@ -1616,7 +1616,7 @@ static bool run1(const DevMat &W,const float *x,int64_t K,float *out,int nt,hipS
 // G9_BANK=1: the checking pass also leaves the state after its last token in a second bank; a pass whose guesses were all right swaps
 // banks instead of computing those sums again. 2: today's commit, then both banks compared word for word. G9_BANK_W: widths, a digit each.
 struct Bank { std::vector<DevBuf> alt; DevBuf cl; int n=0,cnt=0; unsigned long long same=0,swaps=0; ~Bank(){if(same||swaps)fprintf(stderr,"BANK swaps %llu, words compared equal %llu\n",swaps,same);} };
-static Bank &bank(){static thread_local Bank *b=new Bank;return *b;}
+static Bank &bank(int slot){static thread_local std::vector<std::unique_ptr<Bank>> *b=new std::vector<std::unique_ptr<Bank>>;if((size_t)slot>=b->size())b->resize(slot+1);auto &p=(*b)[slot];if(!p)p=std::make_unique<Bank>();return *p;}
 static int bank_mode(){static const int m=getenv("G9_BANK")?atoi(getenv("G9_BANK")):1;return m;}
 static bool bank_width(int n){static const char *w=getenv("G9_BANK_W")?getenv("G9_BANK_W"):"568";return strchr(w,'0'+n)!=nullptr;}
 __global__ void k_bank_cmp(const unsigned *a,const unsigned *b,unsigned *bad){const unsigned i=blockIdx.x*256+threadIdx.x;if(a[i]!=b[i])atomicAdd(bad,1u);}
@@ -3975,7 +3975,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
            !o.load_mtp || (o.mtp_path.empty() && c.n_layer==40) || o.plain_q4_opt || packed_router ||
            !packed_router_names.empty() || !q4_router_slot_.empty() || q4_packed_routers_.p ||
            !c.qwen4 || (c.n_layer!=40 && c.n_layer!=48) || c.n_embd!=2048 || c.n_expert!=256 || c.n_expert_used!=8 ||
-           split_ || comm_ || o.share || o.reader || o.n_slots!=1 || o.replicas!=1 || !f.low_rank.empty())
+           split_ || comm_ || o.share || o.reader || o.replicas!=1 || !f.low_rank.empty())
             throw std::runtime_error("212 unsupported profile");
         hipDeviceProp_t prop212{};int device212=-1;
         G9_CK(hipGetDevice(&device212));G9_CK(hipGetDeviceProperties(&prop212,device212));
@@ -4302,7 +4302,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         p.ts_home_ = ts_.get();
     }
     ds_init();
-if(o_.n_ctx==147456 && c.n_layer==40){
+if(o_.n_ctx==147456 && c.n_layer==40 && !kvq8_){
         const char *flag=std::getenv("G9_Q906_LONG_MEMORY");
         if(!flag || std::strcmp(flag,"1") || pm_!=1024 || !mtp_on_ || !mf_ ||
            kvh_ || kvq8_ || !qsa_on_ || !idx_on_ || qsa_dense_ || qsa_W_!=147456 ||
@@ -4808,7 +4808,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     extern bool lab_grid8(const DevMat &, const DevMat &, const DevMat &, const DevMat &,
          const float *, const void *, float *,float *,float *,float *,int,hipStream_t);
     const bool lab=lab_wide!=0;
-    if(lab&&(lab_wide!=nt || (nt!=6&&nt!=8) || !idx_on_ || !qsa_on_ || kvq8_ || img_pos_ || pos_off_ || mtp_fill_ ||
+    if(lab&&(lab_wide!=nt || (nt!=6&&nt!=8) || !idx_on_ || !qsa_on_ || img_pos_ || mtp_fill_ ||
        pbase<0 || pbase+nt>o_.n_ctx))throw std::runtime_error("wide eligibility");
     const bool r8 = c.qwen4 && q4_r8_on() && nt >= 1 && (nt <= 5 || lab) && nt <= mv_cols_ && !attn_old_ &&
         !o_.reader && (!split_ || fast_split()) && !comm_ && !rs_ && !g_q4_slots && !kvh_ && E == Q4_E && hd == 256 &&
@@ -5367,7 +5367,7 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C, const float *
                 }
                 float *next=nullptr;
                 if(bank_mode() && live40==nt && !proof && !split_ && bank_width(nt)){
-                    Bank &b=bank();
+                    Bank &b=bank(slot_);
                     if(b.alt.empty()){
                         b.alt.resize(saved(ssm_).size());
                         for(size_t i=0;i<saved(ssm_).size();++i)if(saved(ssm_)[i].n)b.alt[i].alloc(saved(ssm_)[i].n);
@@ -6028,7 +6028,8 @@ void Qwen35::commit_col(int s, int col, int a) {
     if (a < 1 || a > vc_last_ || col + a > (int) vtoks_.size()) throw std::runtime_error("qwen35: commit_col");
     use_slot(s);
     if (nr_home_ > 0) {   // layer split: the home card's layers
-        DevBuf & cl = vcl_[{s, col}];
+        // the table names the chat's state buffers, and a banked step swaps them with the spare ones: a table for each
+        DevBuf & cl = vcl_[{s + (int) park_.size() * (int) (bank(s).swaps & 1), col}];
         if (!cl.p) commit_table_col(cl, col, split_, c.n_layer);
         k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr_home_), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
             (int64_t) c.conv_dim() * (c.ssm_conv - 1), n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_);
@@ -6058,7 +6059,7 @@ void Qwen35::commit(int a) {
             const int nb = 4 * c.ssm_v_heads + (C + 511) / 512 + 1;
             (void) saved(nr); const bool apart = beside_units() > 0 && bank_mode() != 2;
             const hipStream_t sv = apart ? beside_open(st_) : st_;
-            Bank &bk = bank();
+            Bank &bk = bank(slot_);
             const bool whole = bank_mode() && bk.n == a && a == last_n_ && bk.cnt == nr;
             bk.n = bk.cnt = 0;
             if (whole && bank_mode() == 1) {
@@ -6293,10 +6294,10 @@ bool Qwen35::ds_head(const DevMat & Wo, const float * x) {
     const bool cut = mtp_vocab > 0 && mtp_vocab <= DraftShort::CUT;
     const DraftTail t = cut && draft_special_on() ? draft_tail(spg_, DraftShort::CUT, ds_.V) : DraftTail();
     dtail_ = DraftTail();
-    const bool eligible=o_.n_slots==1 && o_.replicas==1 &&
+    const bool eligible=o_.replicas==1 &&
         c_.qwen4 && (c_.n_layer==40 || c_.n_layer==48) && c_.hc==4 && c_.n_embd==2048 &&
         !split_ && !comm_ && !rs_ && !ts_fan() && !o_.reader && !o_.share &&
-        !card_shared && !kvh_ && !kvq8_ && !g_q4_slots && !mtp_fill_ &&
+        !card_shared && !kvh_ && !g_q4_slots && !mtp_fill_ &&
         !cut && !t.n && ds_.V==248320 && ds_.K==2048 && ds_.groups()==970 &&
         x==xn_.as<float>() && q8_src_==x && q8_.p && q8_.n>=2304 && mtph_.n>=32768 &&
         mtplog_.n>=1940*4 && ds_.ids.n>=1940*4 && ds_.planes.n>=257*4 &&

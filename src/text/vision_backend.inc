@@ -14,8 +14,10 @@ namespace g9 {
 // later allocations (fit counts them, but they are not all made at load)
 static constexpr size_t VISION_GPU_WORK = (size_t) 1024 << 20;
 static constexpr size_t VISION_GPU_KEEP = (size_t) 1024 << 20;
+// an engine that has taken its own room already (hotrod) may need less kept free: G9_VISION_GPU_KEEP_MB
+static size_t vision_gpu_keep() { const char * e = std::getenv("G9_VISION_GPU_KEEP_MB"); return e && *e ? (size_t) std::max(0, std::atoi(e)) << 20 : VISION_GPU_KEEP; }
 
-size_t vision_gpu_need(size_t file, bool forced) { return file + VISION_GPU_WORK + (forced ? 0 : VISION_GPU_KEEP); }
+size_t vision_gpu_need(size_t file, bool forced) { return file + VISION_GPU_WORK + (forced ? 0 : vision_gpu_keep()); }
 
 // The encoder's device. Unset or 0: the CPU (the tools' default; g9-server sets auto). 1: Ruby's HIP device.
 // auto: the HIP device when the free VRAM (the model is loaded by now) holds the projector and its buffers, else the CPU.

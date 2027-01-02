@@ -2545,7 +2545,7 @@ void Qwen35::ple_prep(const int32_t * toks, int n) {
         if(Ple906::enabled() && n_past_==0 && !ahead102.pending && !ahead102.count &&
            !ple_B_ && !ple_pre_ && pemb_t_ && mtp_on_ && !g_q4_slots &&
            !split_ && !comm_ && !rs_ && !dfl_ && !clef_dst_ &&
-           !o_.reader && !o_.share && o_.replicas==1 && o_.n_slots==1 &&
+           !o_.reader && !o_.share && o_.replicas==1 &&
            !f_.replaced() && f_.low_rank.empty())
             r906.begin(this,c,pemb_t_,(pf_?*pf_:f_).data(*pemb_t_));
     }
@@ -2785,6 +2785,7 @@ extern "C" void report122(){
  fprintf(stderr,"\n");
 }
 void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool verify) {
+    bank(slot_).n = bank(slot_).cnt = 0;   // a step that failed before its commit: its state is not the next pass's
     q5_waves::prepare(st_);
     const QwenConfig & c = c_;
     const int HW = c.hcw();
@@ -2805,7 +2806,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool verify
     static const bool pair = half_r27 || q4_opt("G9_Q4_W2_PAIR") || q4_opt("G9_Q4_W2_Q6_DOWN") || q4_opt("G9_Q4_W2_Q5_GU");
     const bool w2_verify = pair && verify && nt == 2 && mtp_on_ && !ch && !dfl_ && !clef_dst_ &&
                            !split_ && !comm_ && !rs_ && !g_q4_slots && !card_shared &&
-                           o_.n_slots == 1 && o_.replicas == 1 && !o_.share && !o_.reader &&
+                           o_.replicas == 1 && !o_.share && !o_.reader &&
                            !f_.replaced() && f_.low_rank.empty() && f_.arch() == "qwen4exp" &&
                            (c.n_layer == 40 || c.n_layer == 48) && c.n_expert == 256;
     // The separate native executable remains the fallback. This ABI deliberately
@@ -2835,7 +2836,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool verify
         static const bool blocked906=std::getenv("G9_HC_SLOW") || q4_opt("G9_LAB_SUBMIT_W2");
         bool safe906=!blocked906 && !clef_dst_ && mtp_on_ && s_lmap.empty() && st_ &&
             !ch && !split_ && !comm_ && !rs_ && !dfl_ && !g_q4_slots && !card_shared &&
-            !o_.reader && !o_.share && o_.replicas==1 && o_.n_slots==1 &&
+            !o_.reader && !o_.share && o_.replicas==1 &&
             (c.n_layer==40 || c.n_layer==48) && c.hc==4 && c.hc_rank==256 && c.n_embd==2048 && HW==8192 &&
             !f_.replaced() && f_.low_rank.empty() && nt<=mv_cols_ && q4_hc_fuse();
         if(safe906){
@@ -3054,7 +3055,7 @@ void Qwen35::q4_forward_n(const int32_t * toks, int n, bool verify) {
     }
     if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
     seen330.n=0;
-    if(short330::mode() && !full330 && !clef_dst_ && live40==n && n>=2 && n<=8 && n!=7 && verify && mtp_on_ && !o_.reader && o_.n_slots==1 &&
+    if(short330::mode() && !full330 && !clef_dst_ && live40==n && n>=2 && n<=8 && n!=7 && verify && mtp_on_ && !o_.reader &&
         !rs_ && !comm_ && !split_ && !ts_ && !g_q4_slots && lora_.empty() && !f_.replaced() && tk_mapped_ && q8_src_==xn_.as<float>()){
         const DevMat &W=M(q4_lm(f_));
         if(ds_.V!=248320||ds_.K!=2048||ds_.groups()!=970||W.L.type!=GGML_TYPE_Q6_K||!W.L.row||W.L.r4||W.L.row_bytes!=1680||W.L.K!=2048||W.L.N!=248320||W.L.n_mat!=1||W.L.cut!=1)
@@ -3065,7 +3066,7 @@ void Qwen35::q4_forward_n(const int32_t * toks, int n, bool verify) {
     }
     if (clef_dst_) clef_append(n);
     else if(live40==n && n>=2 && n<=8 && n!=7 && verify && mtp_on_ &&
-        !o_.reader && o_.n_slots==1 && !rs_ && !comm_ && !split_ && !g_q4_slots &&
+        !o_.reader && !rs_ && !comm_ && !split_ && !g_q4_slots &&
         lora_.empty() && !f_.replaced() && q8_src_==xn_.as<float>() &&
         tkv_.n>=sizeof(head101::packed::Panel) && head101::packed::enabled(n)){
         using namespace head101;
@@ -3266,7 +3267,7 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
         const int idx=pos0+n-1-n_past_,np=c.ple_ngram-1;
         if(!toks||n>8||n<1||idx<0||idx>=8||c.ple_layer!=1||np<1||np>7||!pemb_t_||
             c.n_embd!=2048||c.ple_dim!=128||np*c.ple_heads_per!=16||!q4_ple_pf()||pla_need_||
-            ple_pre_||ple_B_||!mtp_on_||g_q4_slots||split_||comm_||rs_||o_.reader||o_.n_slots!=1||!want_logits)return;
+            ple_pre_||ple_B_||!mtp_on_||g_q4_slots||split_||comm_||rs_||o_.reader||!want_logits)return;
         const auto ts102=std::chrono::steady_clock::now();
         auto &p=ahead102;
         const uint8_t* tab=(pf_?*pf_:f_).data(*pemb_t_);
@@ -3453,7 +3454,7 @@ bool Qwen35::q4_moe(int il, int nt, bool w2_verify) {
             if(want212){
                 route212::must(live40==nt && (c.n_layer==40 || c.n_layer==48) && il>=0 && il<c.n_layer && c.qwen4 &&
                     !o_.reader && !split_ && !comm_ && !rs_ && !o_.share &&
-                    !g_q4_slots && o_.n_slots==1 && o_.replicas==1 && mtp_on_ &&
+                    !g_q4_slots && o_.replicas==1 && mtp_on_ &&
                     nrb==65 && NE==256 && K==8 && E==2048 && F==512 && !e8 && !q6x &&
                     !packed_router && q4_router_slot_.empty() && q4_packed_routers_.p &&
                     q4_packed_routers_.n>=size_t(c.n_layer)*1048576 && ws && router_weights && x && mnb_>=nt &&

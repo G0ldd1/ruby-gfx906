@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.2.7 (not released)
+
+### Hotrod
+
+- The fast steps work with the 8-bit KV cache (`--kv q8_0`), so a context above 200K fits on one card with them on. Idea by MivraDev.
+- They stay on with more than one slot, as long as one chat is writing. Before, `--slots 2` turned them off.
+- Replies after a picture can use up to seven drafted tokens instead of four.
+- At `--ctx 196608` pictures are read on the card instead of the CPU. `G9_VISION_GPU_KEEP_MB` sets how much VRAM stays free beside the encoder.
+- **Fixed:** after a step that stopped with an error, a prompt of 9 to 26 tokens could start from that step's leftover state.
+
 ## 2.2.6
 
 [Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.6) · [All the docs](docs/README.md)

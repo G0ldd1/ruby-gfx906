@@ -3999,6 +3999,7 @@ static int run(int argc, char ** argv) {
             if (!mmproj.empty() && !(vg && !strcmp(vg, "0")) && stat(mmproj.c_str(), &pj) == 0) {
                 w.pictures_first = vg && !strcmp(vg, "1");
                 w.pictures = vision_gpu_need((size_t) pj.st_size, w.pictures_first);
+                w.pictures_least = vision_gpu_need((size_t) pj.st_size, true) + ((size_t) g9plug::VISION_LEAST_MB << 20);
             }
             engp = plug_engine(w, plug_family(arch, cascade), many || cards_arg.empty() ? 0 : std::stoi(cards_arg), not_for, need, for_what, n_ctx, mtp_d);
             if (engine_check && !engp) { fprintf(stderr, "g9-server: --engine-check: no plugged-in engine to check\n"); return 2; }

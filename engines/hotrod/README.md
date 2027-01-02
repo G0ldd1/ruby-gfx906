@@ -44,13 +44,11 @@ A prompt of 21,000 tokens is read at about 2,115 tok/s, the same as Ruby's own.
 The log says `hotrod: fast steps on`, or `off` and why. They need all of these:
 
 - one of these two exact files (Ruby compares their layout); for Qwen4 the separate MTP head, for Agnes the one in its file
-- one chat: `--slots 1`
+- one chat writing at a time. More may be open (`--slots 2`): while two write together, both go at Ruby's own speed
 - a card with 60 compute units and 32 GB, the first one the server sees. Tested on the MI50 only
-- no `--kv q8`, `G9_SPLIT` or `G9_KV_HOST`
+- no `G9_SPLIT` or `G9_KV_HOST`
 
-Otherwise the engine still runs, with Ruby's own kernels and Ruby's own speed: several chats, a layer split over two cards, 1M context with `G9_KV_HOST=1`, and other files of these models. There is no reason to choose it for those. Two chats at once on a layer split are slower with it: 201 tok/s together, where Ruby's own engine wrote 269 by keeping both cards busy.
-
-After a picture it guesses at most four tokens ahead, so replies about pictures are a little slower than the table.
+Otherwise the engine still runs, with Ruby's own kernels and Ruby's own speed: several chats writing at once, a layer split over two cards, 1M context with `G9_KV_HOST=1`, and other files of these models. There is no reason to choose it for those. Two chats at once on a layer split are slower with it: 201 tok/s together, where Ruby's own engine wrote 269 by keeping both cards busy.
 
 ## Room on the card
 
@@ -59,7 +57,9 @@ The fast steps need VRAM beside the model, and reserve it while it loads:
 - 0.52 GB for the scores of the words. Without this room there are no fast steps: the log says so and names a `--ctx` that has it. The chat then runs at Ruby's own speed.
 - up to 1.40 GB (Qwen4) or 1.67 GB (Agnes) for a copy of some weights in the order the kernels read them. A long context leaves room for a part of it or none: the same replies, a little slower.
 
-With `--mmproj` the picture encoder comes before the copy, because it is many times faster on the card. If it doesn't fit even without the copy, it runs on the CPU. `G9_VISION_GPU=1` puts it on the card in any case, `G9_VISION_GPU=0` leaves its room to the copy.
+With `--mmproj` the picture encoder comes before the copy, because it is many times faster on the card. Where there is no room for both, as at `--ctx 196608`, there is no copy. If it doesn't fit even without the copy, it runs on the CPU. `G9_VISION_GPU=1` puts it on the card in any case, `G9_VISION_GPU=0` leaves its room to the copy.
+
+`--kv q8_0` halves the chat memory and keeps the fast steps on, with the replies Ruby's own kernels give with that cache. Use it for a context above 200K on one card, or to give Agnes room for the whole copy at 128K.
 
 It keeps the file's 11.5 GB n-gram table locked in RAM, which is what `--ulimit memlock=-1` is for. Without it the log says so, and a pass can wait for the disk.
 

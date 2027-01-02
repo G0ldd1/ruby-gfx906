@@ -9,8 +9,14 @@ namespace g9 {
 // How much of the line copy to make. free: what the card has left, whole: the full copy, keep: what must stay free for the first chats.
 // pictures: the free VRAM the picture encoder asks for to run on the card, 0 without one. It saves more time there than the copy does, so
 // the copy takes what it leaves. Where it would not fit even without a copy it goes to the CPU by itself, and the copy may have that
-// room; pictures_first (G9_VISION_GPU=1): it goes on the card in any case.
-inline size_t line_share(size_t free, size_t whole, size_t keep, size_t pictures, bool pictures_first) {
+// room; pictures_first (G9_VISION_GPU=1): it goes on the card in any case. least: with this much free it runs on the card too, if there is
+// no copy at all: a picture takes seconds there and minutes on the CPU, and the copy is worth about 2 %.
+inline bool pictures_squeeze(size_t free, size_t pictures, size_t least, bool pictures_first) {
+    constexpr size_t spare = (size_t) 16 << 20;   // the allocator rounds up
+    return pictures && !pictures_first && least && least < pictures && free < pictures + spare && free >= least + spare;
+}
+inline size_t line_share(size_t free, size_t whole, size_t keep, size_t pictures, bool pictures_first, size_t least = 0) {
+    if (pictures_squeeze(free, pictures, least, pictures_first)) return 0;
     constexpr size_t MiB = (size_t) 1 << 20;
     size_t left = keep;
     if (pictures && pictures_first) left = pictures + keep;

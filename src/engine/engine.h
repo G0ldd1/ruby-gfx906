@@ -30,6 +30,8 @@ struct Card {
 };
 
 // What the server was started with.
+constexpr int VISION_LEAST_MB = 384;   // the spare in Want::pictures_least
+
 struct Want {
     std::string path;                      // the GGUF (a split model: its first file)
     const g9::GGUFFile * file = nullptr;   // open: metadata and tensor table; valid until load() returns
@@ -44,6 +46,8 @@ struct Want {
     bool hip_in_use = false;               // something else in this process already uses the GPU through HIP (--embed, --rerank)
     size_t pictures = 0;                   // --mmproj: the free VRAM its encoder asks for after load(), to run on the card; 0: none, or on the CPU
     bool pictures_first = false;           // G9_VISION_GPU=1: it goes on the card in any case. Else it takes the CPU when that much is not free
+    size_t pictures_least = 0;             // with this much free it still runs on the card, if the engine has taken its own room by then and sets
+                                           // G9_VISION_GPU_KEEP_MB to VISION_LEAST_MB: less than pictures, and only a little stays spare
 };
 
 // check()'s answer. It must be quick and leave the card alone.

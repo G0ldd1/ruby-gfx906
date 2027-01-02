@@ -35,8 +35,10 @@ public:
         one("wrong drafts", [&] { drafts(true); });
         one("its own drafts", [&] { own_drafts(); });
         one("going back", [&] { back(); });
+        one("a dropped step", [&] { dropped(); });
         one("save and load", [&] { saves(); });
         one("other slots", [&] { slots(); });
+        one("a second chat joins", [&] { joins(); });
         if (native) one("native generation rollback", [&] { native_loop(max_drafts); });
         printf("%s: %d failed\n", bad_ ? "FAILED" : "PASSED", bad_);
         return bad_;
@@ -200,6 +202,22 @@ private:
         }
     }
 
+    // a step that is never committed (an error, as the server meets it): short prompts after it read as on a fresh slot
+    void dropped() {
+        if (i_.rows < 2) { note_ = "one token a step"; return; }
+        for (int n : {9, 10, 17, 18, 25, 33}) {
+            const std::vector<int32_t> B = tokens(n, 77 + n);
+            const Reply fresh = plain(0, B);
+            for (int d : {1, std::min(i_.rows, GEN) - 1}) {
+                e_.go_back(0, 0);
+                feed(0, A_, 0);
+                const Run u{0, ref_.tok.data(), 1 + d};
+                e_.step(&u, 1, 0);
+                same(plain(0, B), fresh, std::to_string(n) + " tokens after a dropped step of " + std::to_string(1 + d));
+            }
+        }
+    }
+
     void own_drafts() {
         if (i_.drafts == 0) { note_ = "none"; return; }
         int steps = 0, made = 0, kept = 0;
@@ -316,6 +334,64 @@ private:
             same(y, rb, together ? "the second of two in one step" : "the second of two in turns");
         }
         note_ = std::to_string(i_.slots) + (i_.batch > 1 ? ", " + std::to_string(i_.batch) + " a step" : ", in turns");
+    }
+
+    // one chat writes alone with right drafts, then a second one joins it, with a draft each: after an odd and an even number of steps alone
+    void joins() {
+        if (i_.slots < 2 || i_.batch < 2 || i_.drafts == 0 || i_.rows < 4) { note_ = "no drafts for two"; return; }
+        const int z = i_.slots - 1, wide = std::min(i_.rows, 5);
+        const std::vector<int32_t> B = tokens((int) A_.size() / 2 + 3, 4);
+        const Reply rb = plain(z, B);
+        auto * w = dynamic_cast<Writers *>(&e_);
+        int drafted = 0;
+        for (int alone : {0, 1, 2, 3}) {
+            e_.go_back(0, 0); e_.go_back(z, 0);
+            if (w) w->writers(1);
+            Reply x, y;
+            feed(0, A_, 0); take(x, row(0));
+            for (int k = 0; k < alone; ++k) {
+                const int at = (int) x.tok.size() - 1;
+                const Run u{0, &ref_.tok[at], wide};
+                e_.step(&u, 1, 0);
+                for (int j = 0; j < wide; ++j) take(x, row(j));
+                e_.commit(0, wide);
+            }
+            feed(z, B, 0); take(y, row(0));
+            if (w) w->writers(2);
+            for (int turn = 0; (int) std::max(x.tok.size(), y.tok.size()) < GEN - 2; ++turn) {
+                Reply * r[2] = {&x, &y};
+                const Reply * f[2] = {&ref_, &rb};
+                const int sl[2] = {0, z};
+                int32_t t[2][2];
+                Run u[2];
+                int n[2], keep[2];
+                for (int i = 0; i < 2; ++i) {
+                    const int at = (int) r[i]->tok.size() - 1;
+                    t[i][0] = f[i]->tok[at];
+                    n[i] = std::min(1, e_.draft(sl[i], t[i][0], &t[i][1], 1));
+                    t[i][1] = f[i]->tok[at + 1];   // right, but for every third
+                    const bool wrong = n[i] && (turn + i) % 3 == 2;
+                    if (wrong) t[i][1] = (t[i][1] + 1) % i_.n_vocab;
+                    keep[i] = wrong ? 1 : 1 + n[i];
+                    u[i] = {sl[i], t[i], 1 + n[i]};
+                    drafted += n[i];
+                }
+                e_.step(u, 2, 0);
+                for (int i = 0, a = 0; i < 2; a += 1 + n[i], ++i) for (int k = 0; k < keep[i]; ++k) take(*r[i], row(a + k));
+                for (int i = 0; i < 2; ++i) e_.commit(sl[i], keep[i]);
+            }
+            if (w) w->writers(1);
+            const std::string at = " after " + std::to_string(alone) + " steps alone";
+            x.tok.resize(std::min<size_t>(x.tok.size(), GEN)); y.tok.resize(std::min<size_t>(y.tok.size(), GEN));
+            for (int i = 0; i < 2; ++i) {
+                const Reply & r = i ? y : x, & f = i ? rb : ref_;
+                for (size_t k = 0; k < r.tok.size(); ++k) need(r.tok[k] == f.tok[k], std::string(i ? "the second" : "the first") + " chat: token " + std::to_string(k) + " is another one" + at);
+            }
+            Reply xc = x, fc = ref_;
+            xc.row.resize(x.tok.size()); fc.row.resize(x.tok.size()); fc.tok.resize(x.tok.size());
+            same(xc, fc, "the first chat" + at);
+        }
+        note_ = std::to_string(drafted) + " drafts";
     }
 };
 
