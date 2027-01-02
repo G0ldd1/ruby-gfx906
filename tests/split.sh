@@ -28,6 +28,9 @@ else
       # a chat joins another that is writing with the head's look-ahead on: 2.2.6 changed the first one's text in half the pairs
       timeout 1200 python3 -I "$T/chat_joins.py" $PORT 3 > "$OUT/S-pipe-joins.txt" 2>&1; rc=$?
       l=$(grep -E "^joins:" "$OUT/S-pipe-joins.txt")
+      # without two groups in flight nothing joins a look-ahead, and the check would prove nothing
+      docker logs "$TPRE-qwen4-S-pipe" > "$OUT/S-pipe-joins-server.txt" 2>&1
+      { grep -q "MTP with two groups in flight on" "$OUT/S-pipe-joins-server.txt" && ! grep -q "overlapped verifies off" "$OUT/S-pipe-joins-server.txt"; } || { rc=9; l="two groups in flight were not on. $l"; }
       [ $rc = 0 ] && res S.qwen4.pipe-joins PASS "$l" || res S.qwen4.pipe-joins FAIL "${l:-no result} (S-pipe-joins.txt)"
     else res S.qwen4.pipe.start FAIL "split server with SLOTS=4 did not come up"; fi
     srv_stop qwen4-S-pipe; gpu_clean "after qwen4 S pipe" || true

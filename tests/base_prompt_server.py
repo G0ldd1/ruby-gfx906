@@ -128,6 +128,7 @@ def main():
         s.stop()
 
         left = 0
+        os.environ["G9_TEST_BASE_WRITE_MS"] = "3000"   # a slow disk, so that the file is never there by luck
         for i in range(4):
             s = Server(plain + ["--base-cache", "2048", "--base-dir", f"{tmp}/once{i}"], f"{tmp}/once{i}.log")
             s.ask(BASE, q1, 1)

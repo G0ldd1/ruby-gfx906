@@ -10,7 +10,7 @@ All are switched on with an environment variable; with Docker, pass it with `-e`
 | | Layer split (`G9_SPLIT`) | Tensor split (`G9_TSPLIT`), opt-in |
 |---|---|---|
 | How | Card A holds the first layers, card B the rest and the output head | Every layer is cut in half: each card holds half of every matrix |
-| Models | Qwen3.8-27B, Qwen4-35B-A3B | Qwen3.8-27B only (not Qwen4, see below) |
+| Models | Qwen3.8-27B, Qwen4-35B-A3B, Agnes 3.1 Flash | Qwen3.8-27B only (not Qwen4, see below) |
 | Replies | The same as one card, byte for byte (checked by the release gate) | Not byte-identical to one card (KLD within the release bound) |
 | Two 16 GB cards | **Yes: the recommended mode** (Qwen4 UD-Q4_K_XL needs both) | Works, but not recommended (below) |
 | Best for | Long prompts and several requests at once | Faster single-chat decode on Qwen3.8-27B |

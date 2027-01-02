@@ -25,7 +25,7 @@
 </p>
 
 **Ruby** is an inference engine for the AMD Instinct MI50 and MI60, Radeon VII and Radeon Pro VII (gfx906). It runs Qwen, Agnes, Muse Glimmer, NemoChonk,
-Nemotron Cascade, Inkling and Gemma 4 GGUF files with its own GPU kernels, and ships as a Docker image that speaks the OpenAI, Ollama, Anthropic and Gemini APIs.
+Nemotron Cascade, Dory 2.0, Inkling and Gemma 4 GGUF files with its own GPU kernels, and ships as a Docker image that speaks the OpenAI, Ollama, Anthropic and Gemini APIs.
 
 It's more than an inference engine. You can [plug in your own](#bring-your-own-engine): Ruby gives it the APIs, tool calls, streaming and apps, and the engine stays yours.
 
@@ -39,7 +39,7 @@ It's more than an inference engine. You can [plug in your own](#bring-your-own-e
 UD-Q4_K_XL, one chat on an MI50 32 GB at 150 W, Ruby 2.2.6 with the [MTP head](docs/mtp-head.md). Hotrod is optional: start the server with `--engine hotrod`.
 Ruby's own engine writes 248 over the same six tasks. llama.cpp ran without MTP. [About Hotrod, and both engines task by task](engines/hotrod/README.md)
 
-**New in 2.2.6:** Agnes 3.1 Flash, Hotrod (an optional, faster engine for Qwen4 and Agnes), faster Nemotron Cascade-3 and Gemma 4, a drafter for Inkling, and splits over three and four cards. [What changed](CHANGELOG.md#226)
+**New in 2.2.7:** Nemotron-Labs-Dory2.0-4B, longer contexts with Hotrod, a smaller MTP head for Qwen4, and faster Inkling, Muse Glimmer and pictures. [What changed](CHANGELOG.md#227)
 
 ## Models
 
@@ -269,7 +269,7 @@ Written a faster engine for a model? Put it in front of Ruby's. You write the pa
 - **A safety net:** if it doesn't take a file or fails to load, Ruby's own engine runs instead
 
 [Hotrod](engines/hotrod/README.md), the faster engine for Qwen4 and Agnes that comes with Ruby, is built this way, and its code is open. On Agnes it writes 295 tok/s instead of 209 over the same kind of six tasks. An engine can also take pictures, a layer split over two cards and very long contexts.
-LoRA adapters always use Ruby's own engine. I've tested plug-ins on a card with Qwen4 and Agnes, and on the CPU with the other models and with an engine's own generation loop.
+LoRA adapters always use Ruby's own engine. I've tested plug-ins on a card with Qwen4, Agnes and Dory 2.0, and on the CPU with the other models and with an engine's own generation loop.
 
 [How to plug one in](docs/engine-slot.md)
 

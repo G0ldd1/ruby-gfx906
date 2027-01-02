@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <dirent.h>
@@ -313,6 +314,7 @@ bool BaseCache::read_file(Entry & e) {   // into RAM
 }
 
 void BaseCache::write_file(Entry & e) {
+    if (const char * d = getenv("G9_TEST_BASE_WRITE_MS")) std::this_thread::sleep_for(std::chrono::milliseconds(atoi(d)));   // tests: a slow disk
     Head h{};
     memcpy(h.magic, MAGIC, 8);
     h.key = sum_of(o_.key.data(), o_.key.size());

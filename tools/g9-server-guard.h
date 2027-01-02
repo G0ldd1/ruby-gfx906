@@ -3,7 +3,8 @@
 //             Retry-After. Every waiting request holds a connection thread, so without a limit /health stopped answering too
 //   stuck     G9_HEALTH_STALL seconds (300; 0: off) with a request running and no token or prompt chunk: /health answers 503
 //   stopping  SIGTERM or SIGINT: no new requests, G9_STOP_WAIT seconds (8; docker stop kills after 10) for the running
-//             ones, then they end with an error. A second signal ends the process at once
+//             ones, then they end with an error. `save` starts with the signal and has until 1.5 s after that wait, 9.5 s by
+//             default. A second signal ends the process at once
 #pragma once
 #include <algorithm>
 #include <atomic>
@@ -13,6 +14,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -70,6 +72,8 @@ struct Running {
     Running(const Running &) = delete;
 };
 
+inline std::function<void()> save;   // what to finish before the process ends; set before install()
+
 inline int sig_pipe[2] = {-1, -1};
 inline void on_signal(int) {
     const int e = errno;
@@ -91,6 +95,10 @@ inline void stop_thread() {
     stopping = true;
     std::thread([] { char d; while (read(sig_pipe[0], &d, 1) < 0 && errno == EINTR) {} _exit(130); }).detach();
     const int n = places.load(), wait = env_int("G9_STOP_WAIT", 8);
+    const long long last = now_ms() + wait * 1000LL + 1500;
+    static std::atomic<int> saving{0};
+    const auto start_save = [] { if (save) { ++saving; std::thread([] { try { save(); } catch (...) {} --saving; }).detach(); } };
+    start_save();
     fprintf(stderr, "g9-server: stopping: %d request%s running, up to %d s to finish\n", n, n == 1 ? "" : "s", wait);
     if (!wait_empty(wait * 1000)) {
         { std::lock_guard<std::mutex> lk(run_mu); ended = true; for (auto & g : running) g->store(true); }
@@ -98,6 +106,9 @@ inline void stop_thread() {
         wait_empty(1000);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(200));   // a whole reply gives its place back just before it is written
+    start_save();   // what the last requests left
+    while (saving > 0 && now_ms() < last) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (saving > 0) fprintf(stderr, "g9-server: stopped before every base prompt was on the disk\n");
     fprintf(stderr, "g9-server: stopped\n");
     fflush(nullptr);
     _exit(0);   // the driver frees the cards; tearing HIP down by hand could wait for a card that hangs

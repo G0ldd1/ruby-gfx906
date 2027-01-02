@@ -39,7 +39,7 @@ PY
     else res SO.$name.pictures FAIL "the Omni server did not come up ($name-omni-server.log)"; fi
     srv_stop "$name-omni"
   fi
-  srv_stop "$name"
+  [ "$name" = dory2 ] || srv_stop "$name"   # stopped above, before its Omni file
   gpu_clean "after $name" || break
   # the kernels of long chats on their own: the short KLD below never gets that far
   if [ "$name" = nemochonk ]; then

@@ -145,6 +145,8 @@ def ol_generate():
     say(text == a["response"] and b[-1].get("done") is True, "ollama.generate-stream-equal", f"stream {text!r}")
     c, _ = ollama("/api/generate", {"model": "m", "stream": False})
     say(c.get("done") is True and c.get("done_reason") == "load", "ollama.generate-load", f"{c}")
+    c, _ = ollama("/api/chat", {"model": "x", "messages": [], "stream": False})
+    say(c.get("done") is True and c.get("done_reason") == "load" and c.get("message", {}).get("content") == "", "ollama.chat-load", f"{c}")
 
 
 def ol_tools():

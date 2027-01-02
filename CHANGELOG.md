@@ -21,6 +21,7 @@
 - At `--ctx 196608` pictures are read on the card instead of the CPU. `G9_VISION_GPU_KEEP_MB` sets how much VRAM stays free beside the encoder.
 - When its fast steps can't run, `--engine hotrod` now starts Ruby's own engine and the log says why. That is faster: on a layer split over two cards, two chats write 360 to 402 tok/s together instead of 201. It also covers the row split, 1M context and Unsloth's newer Qwen4 files.
 - **Fixed:** after a step that stopped with an error, a prompt of 9 to 26 tokens could start from that step's leftover state.
+- **Fixed:** with a long context or pictures, every request could fail (`18 space`), and a message with more than one picture could end in a server error. The fast steps now reserve their room while the model loads. By MivraDev ([#183](https://github.com/G0ldd1/ruby-gfx906/pull/183)).
 - **Fixed:** with more than one slot, a request that arrived right after two chats wrote in the same step could fail with a server error (`PLE906 prompt`).
 
 ### Inkling 2 Mini
@@ -33,14 +34,27 @@
 - **Agnes 3.1 Flash** is tested on a layer split over two cards, with the same replies as on one.
 - **Fixed:** on a layer split with MTP and two or more slots, Qwen4 could write a different text from the point where a second chat started. The first chat then kept part of its state from older rows. It happened in about half of the tests made for it, in 2.2.6 as well. One card, a row split and `G9_PIPE_MTP=0` were never affected.
 
+### Muse Glimmer
+
+- Prompts of Q4_K files are read 19 to 21 % faster on one card. The accuracy is as before, but replies can be worded differently. `G9_GL_ATTN_PF2=0` turns off the new attention kernel. By zk35-de ([#178](https://github.com/G0ldd1/ruby-gfx906/pull/178)).
+
+### Pictures
+
+- A 1920×1080 picture is read on the card in 1.5 s instead of 2.8 on Qwen4, 1.8 instead of 3.3 on Gemma 4 and 0.7 instead of 0.9 on Inkling 2 Mini, measured by MivraDev on one MI50 at 150 W. `G9_VISION_ATTN=0`, `G9_VISION_MM=0` and `G9_VISION_NORM=0` go back. By MivraDev ([#180](https://github.com/G0ldd1/ruby-gfx906/pull/180)).
+
+### Several agents
+
+- `RUBY_ADMISSION_QUEUE_HOLD=30` keeps a task's slot while its tools run ([how](docs/router.md)). Off by default. By MivraDev ([#181](https://github.com/G0ldd1/ruby-gfx906/pull/181)).
+
 ### Base prompts
 
 - **Fixed:** with `--base-cache`, a server that was stopped right after its first reply could lose the system prompt, which was then read again after the restart. It now finishes writing first.
 
 ### Console and error messages
 
+- The console is also in German, read by a native speaker. By zk35-de ([#182](https://github.com/G0ldd1/ruby-gfx906/pull/182)).
 - **Settings** shows drafting, pictures and an adapter as parts of their own in each card's memory bar, where they take any. **Performance** shows what share of the prompts came from the cache.
-- A wrong request gets an answer that names the field, such as `temperature must be a number`. Before, it was the JSON library's own text. An empty `messages` list is refused; it used to get a made-up reply.
+- A wrong request gets an answer that names the field, such as `temperature must be a number`. Before, it was the JSON library's own text. An empty `messages` list is refused, except by Ollama's `/api/chat`, where it loads the model; it used to get a made-up reply.
 - Autocomplete on a model that has none says so, and which models do.
 
 ### Measuring

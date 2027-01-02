@@ -63,6 +63,7 @@ The middle 24 of the 52 layers run several times for each token. `G9_DORY_LOOPS`
 ## Limits
 
 - gfx906 only, one card, f16 KV cache. No LoRA, no split over two cards.
+- Two pictures in one message can be described as the same picture. llama.cpp does this too. One picture a message is read right.
 - No audio, though the Omni projector has an encoder for it, and no video.
 - A chat can only go back to where a prompt ended. Editing an earlier message reads the chat again.
 - Tested: the text model's Q4_K_M and Q8_0, and the Omni Q4_K_M. NVIDIA's NVFP4 file is refused.

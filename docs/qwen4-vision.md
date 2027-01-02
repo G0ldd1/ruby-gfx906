@@ -39,9 +39,9 @@ cmake --build build --target g9-server
 With `--mmproj`, the vision encoder and projector run on the card since 2.2.6
 when there is room. `G9_VISION_GPU=0` always uses the CPU and `G9_VISION_GPU=1`
 always the card. The card's output is 0.1 to 0.3 % from the CPU's for Qwen4's F16
-projector (5.7 to 21 % before 2.2.6), so a reply can be worded differently, and
-encoding takes 15 to 40 % longer than in 2.2.5
-([#173](https://github.com/G0ldd1/ruby-gfx906/pull/173)).
+projector (5.7 to 21 % before 2.2.6), so a reply can be worded differently
+([#173](https://github.com/G0ldd1/ruby-gfx906/pull/173)). That took longer in 2.2.6; since 2.2.7 encoding is fast again
+([#180](https://github.com/G0ldd1/ruby-gfx906/pull/180)).
 The default, `G9_VISION_GPU=auto`, uses the GPU when, after the model is loaded, the free
 VRAM holds the projector file plus about 2 GB, else the CPU with a note in the log
 (with Docker, `-e G9_VISION_GPU=1`). `GGML_HIP` controls which backend

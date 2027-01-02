@@ -4,6 +4,8 @@
 
 [Agnes 3.1 Flash 42B-A4B](agnes-3.1-flash/README.md) runs on the Qwen4 kernels: text, pictures, tool calls and several chats on one 32 GB card.
 
+[Nemotron-Labs-Dory2.0-4B](dory2/README.md) runs several chats on one card, with tool calls, an optional drafter and, with the Omni files, pictures.
+
 ## One chat, one card
 
 - **[NemoChonk Nano 95B-A7B](nemochonk/README.md)** runs one chat on one 32 GB card, with its MTP head. Thanks to @akashskypatel for the engine in [#112](https://github.com/G0ldd1/ruby-gfx906/pull/112).
