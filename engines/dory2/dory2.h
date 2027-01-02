@@ -26,10 +26,14 @@ public:
     static constexpr int width = 3072, vocab = 131072, max_ctx = 262144;
     static constexpr int chunk = 512;     // tokens of a prompt pass
     static constexpr int run_rows = 8;    // tokens of one chat in a step
-    static constexpr int max_rows = 16;   // rows of a step
+    static constexpr int max_rows = 8;    // rows of a step
 
-    static Dory2Plan plan(const GGUFFile & f, int loops);
-    Dory2(const GGUFFile & f, int loops, int n_ctx, int slots);
+    static constexpr int top_max = 128;   // top()
+    static constexpr int guesses = 5;     // words the guesser gives
+
+    // guesser: the file engines/dory2/guesser.py makes, or null
+    static Dory2Plan plan(const GGUFFile & f, const GGUFFile * guesser, int loops);
+    Dory2(const GGUFFile & f, const GGUFFile * guesser, int loops, int n_ctx, int slots);
     ~Dory2();
 
     struct Run { int slot; const int32_t * tok; int n; };
@@ -37,6 +41,9 @@ public:
     void step(const Run * runs, int n_runs);                      // the states move on with keep()
     void keep(int slot, int n);
     void logits(int row, float * out);
+    void top(int row, int k, int32_t * ids, float * vals);        // the k largest, of equals the lower id first
+    // what may follow `last`, the chat's next word, and how sure the guesser is of each; returns how many (0 without a guesser)
+    int guess(int slot, int32_t last, int32_t * out, float * conf);
     int length(int slot) const;
     void reset(int slot);
     size_t state_bytes() const;

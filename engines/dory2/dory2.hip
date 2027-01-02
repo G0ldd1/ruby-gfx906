@@ -3,6 +3,7 @@
 #include "dgraph.h"
 #include "gemm.h"
 #include "model.h"
+#include "repack.h"
 #include "mv.h"
 #include <algorithm>
 #include <cmath>
@@ -20,12 +21,19 @@ constexpr int HV = 96, DV = 32, HK = 8, DK = 64, STEPS = 3;          // GDP: val
 constexpr int N_V = STEPS * D, N_K = STEPS * HK * DK, N_Q = HK * DK;
 constexpr int O_K = N_V, O_Q = O_K + N_K, CONV = O_Q + N_Q;          // v, k, q go through the convolution
 constexpr int O_Z = CONV, O_B = O_Z + D, O_A = O_B + STEPS * HV, IN = O_A + HV;
-// The six input matrices of a GDP layer leave their outputs one after another, each packed: part at O with N numbers a row is at
-// n O + t N for row t of n.
+constexpr int PART_N[6] = {N_V, N_K, N_Q, D, STEPS * HV, HV};         // v, k, q, z, b, a
+// Where the six parts of a GDP layer's input lie. Parts whose matrices have one type come from one joined matrix: row t of n of part
+// p begins at n start[p] + off[p] + t ld[p].
+struct Parts {
+    int start[6], off[6], ld[6];
+    __host__ __device__ size_t at(int p, int n, int t) const { return (size_t) n * start[p] + off[p] + (size_t) t * ld[p]; }
+};
 constexpr int STATE = HV * DV * DK, CELL = STATE + 3 * CONV;         // floats of one GDP visit
 constexpr int QH = 24, KH = 8, HD = 128, KV = KH * HD;               // attention
 constexpr int RANK = 256;
 constexpr int MV_ROWS = Dory2::max_rows;
+constexpr int GL = 3, GR = Dory2::guesses + 1, GFF = 6144, GRP = 96, RK = 128, TAPS = 5, TAP = TAPS * D;   // the guesser: layers, rows of its block
+constexpr int GROUPS = 512, CAND = 16;
 constexpr int QB = 36;                                               // bytes of 32 packed activations
 
 constexpr char PATTERN[] = "M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M-M*-M-M-M-M-";
@@ -33,7 +41,8 @@ constexpr int N_IN = 14, N_LOOP = 24, N_OUT = 14, N_LAYER = 52;
 static_assert(sizeof(PATTERN) == N_LAYER + 1);
 
 // One row of a pass. first: the row its run begins at. src: the state the run starts from; dst: where the state after this row goes, or -1.
-struct Row { int tok, slot, pos, first, n, src, dst, pad; };
+// lo, end: the positions attention reads.
+struct Row { int tok, slot, pos, first, n, src, dst, lo, end, pad[3]; };
 struct Rows { Row r[MV_ROWS]; };
 
 struct Q8 { __half2 ds; int8_t q[32]; };
@@ -100,7 +109,7 @@ __global__ void set_rows(Row * dst, Rows v, int n) {
 // the rows of a prompt pass: one run
 __global__ void prompt_rows(Row * dst, const int * tok, int slot, int pos, int n, int src, int out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = {tok[i], slot, pos + i, 0, n, src, i == n - 1 ? out : -1, 0};
+    if (i < n) dst[i] = {tok[i], slot, pos + i, 0, n, src, i == n - 1 ? out : -1, 0, pos + i + 1, {}};
 }
 
 __device__ float half_at(const uint8_t * p) { return __half2float(*(const __half *) p); }
@@ -136,14 +145,16 @@ __global__ void embed(float * x, const uint8_t * w, int type, size_t row_bytes, 
 }
 
 // What lies between two matrices that change layers, a block a row: the last mixer's output z joins the residual x (x += gate z; z
-// null: nothing to add), then y = norm(x) w + b, packed as well when q is given.
+// null: nothing to add; tap: a copy of the sum for the guesser), then y = norm(x) w + b, packed as well when q is given.
 constexpr int BT = 1024, BM = D / BT;
 __global__ void __launch_bounds__(BT) between(float * __restrict__ x, const float * __restrict__ z, const float * __restrict__ gate, const float * __restrict__ w,
-                                              const float * __restrict__ b, float * __restrict__ y, Q8 * __restrict__ q) {
+                                              const float * __restrict__ b, float * __restrict__ y, Q8 * __restrict__ q, float * __restrict__ tap) {
     __shared__ float part[BT / 64];
     const int t = threadIdx.x;
     const size_t row = blockIdx.x;
+    const bool copy = tap;
     x += row * D; y += row * D;
+    if (copy) tap += row * TAP;
     float v[BM], a = 0;
 #pragma unroll
     for (int k = 0; k < BM; ++k) v[k] = x[t + k * BT];
@@ -153,6 +164,7 @@ __global__ void __launch_bounds__(BT) between(float * __restrict__ x, const floa
         for (int k = 0; k < BM; ++k) {
             v[k] = fmaf(z[t + k * BT], gate[t + k * BT], v[k]);
             x[t + k * BT] = v[k];
+            if (copy) tap[t + k * BT] = v[k];
         }
     }
 #pragma unroll
@@ -173,10 +185,12 @@ __global__ void __launch_bounds__(BT) between(float * __restrict__ x, const floa
     }
 }
 // the input layers' end: x + gate z, twice
-__global__ void add_two(const float * __restrict__ x, const float * __restrict__ z, const float * __restrict__ gate, float * __restrict__ h, float * __restrict__ state) {
+__global__ void add_two(const float * __restrict__ x, const float * __restrict__ z, const float * __restrict__ gate, float * __restrict__ h, float * __restrict__ state, float * __restrict__ tap) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     const size_t at = (size_t) blockIdx.y * D + i;
-    h[at] = state[at] = fmaf(z[at], gate[i], x[at]);
+    const float v = fmaf(z[at], gate[i], x[at]);
+    h[at] = state[at] = v;
+    if (tap) tap[(size_t) blockIdx.y * TAP + i] = v;
 }
 // the adapter: t = r (down y), then y += up t
 __global__ void scale(float * t, const float * r, Q8 * q) {
@@ -238,22 +252,23 @@ __global__ void __launch_bounds__(BT) enter(const float * __restrict__ state, co
 }
 // Its end: the last mixer joins x, and state += g sigmoid(u + bias) (x - state)
 __global__ void leave(float * __restrict__ state, const float * __restrict__ x, const float * __restrict__ z, const float * __restrict__ gate,
-                      const float * __restrict__ u, const float * __restrict__ bias, const float * __restrict__ g) {
+                      const float * __restrict__ u, const float * __restrict__ bias, const float * __restrict__ g, float * __restrict__ tap) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     const size_t at = (size_t) blockIdx.y * D + i;
     const float v = fmaf(z[at], gate[i], x[at]), s = state[at];
     state[at] = fmaf(g[i] * sigmoid(u[at] + bias[i]), v - s, s);
+    if (tap) tap[(size_t) blockIdx.y * TAP + i] = v;
 }
 
 // SiLU of a four-tap convolution over the v, k and q of a run, 64 channels a wave. A wave of k or q is one key: it leaves with length 1
 // (q also times 1 / sqrt(64)). state: a visit's cell of state 0; stride: floats from a state to the next.
 __global__ void __launch_bounds__(64) convolve(const float * __restrict__ in, float * __restrict__ out, float * state, size_t stride, const float * __restrict__ w,
-                                               const Row * rows, int n) {
+                                               const Row * rows, int n, Parts where) {
     const int c = blockIdx.x * 64 + threadIdx.x, t = blockIdx.y;
     const Row r = rows[t];
     const float * old = state + r.src * stride + STATE;
-    const int part = c < O_K ? 0 : c < O_Q ? O_K : O_Q, each = c < O_K ? N_V : c < O_Q ? N_K : N_Q;
-    in += (size_t) n * part + (c - part);
+    const int p = c < O_K ? 0 : c < O_Q ? 1 : 2, each = where.ld[p];
+    in += where.at(p, n, 0) + (c - (p == 0 ? 0 : p == 1 ? O_K : O_Q));
     float v[4];   // v[3]: this row's
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -278,7 +293,7 @@ __global__ void __launch_bounds__(64) convolve(const float * __restrict__ in, fl
 // the same for all lanes. Rows of a run one after another; blocks of rows that do not begin a run have nothing to do.
 // A state is [48 pairs][64 key places][2 heads x 32 columns].
 __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(1, 2))) gdp(const float * __restrict__ in, const float * __restrict__ c, float * state, size_t stride,
-        const float * __restrict__ rate, const float * __restrict__ dt_bias, float * __restrict__ out, const Row * rows, int n) {
+        const float * __restrict__ rate, const float * __restrict__ dt_bias, float * __restrict__ out, const Row * rows, int n, Parts where) {
     typedef const UNIFORM float * U;
     const int pair = blockIdx.x, lane = threadIdx.x, t0 = blockIdx.y;
     const Row r0 = rows[t0];
@@ -290,9 +305,9 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(1, 2)))
     for (int i = 0; i < DK; ++i) s[i] = from[i * 64];
     const float ra = rate[head], bias = dt_bias[head];
     for (int t = t0; t < t0 + r0.n; ++t) {
-        const float * v = c + (size_t) t * CONV, * b = in + (size_t) n * O_B + (size_t) t * STEPS * HV + head;
+        const float * v = c + (size_t) t * CONV, * b = in + where.at(4, n, t) + head;
         const U key = (U) (v + O_K + kh * DK), query = (U) (v + O_Q + kh * DK);
-        const float dt = in[(size_t) n * O_A + (size_t) t * HV + head] + bias;
+        const float dt = in[where.at(5, n, t) + head] + bias;
         const float decay = expf((fmaxf(dt, 0.0f) + log1pf(expf(-fabsf(dt)))) * ra);
         float beta[STEPS], val[STEPS];
 #pragma unroll
@@ -309,7 +324,7 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(1, 2)))
 #pragma unroll
             for (int i = 0; i < DK; ++i) { s[i] = fmaf(k[i], e, s[i]); dot = fmaf(s[i], next[i], dot); }
         }
-        out[(size_t) t * D + col] = dot * silu(in[(size_t) n * O_Z + (size_t) t * D + col]);
+        out[(size_t) t * D + col] = dot * silu(in[where.at(3, n, t) + col]);
         const int dst = rows[t].dst;
         if (dst >= 0) {
             float * to = state + dst * stride + pair * (DK * 64) + lane;
@@ -353,16 +368,16 @@ __global__ void kv_save(__half * kv, const float * __restrict__ k, const float *
 constexpr int PIECES = 128, PART = HD + 2, GQ = QH / KH;
 __device__ __forceinline__ int piece_keys(int n) { return ((n + PIECES - 1) / PIECES + 63) / 64 * 64; }
 __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2))) attention_pieces(float * __restrict__ part, const float * __restrict__ q, const __half * __restrict__ kv,
-                                                                                               const Row * rows, int n_ctx) {
+                                                                                               const Row * rows, int n_ctx, int ld) {
     typedef const UNIFORM float * U;
     __shared__ float weight[64][GQ];
     const int kh = blockIdx.x, row = blockIdx.y, piece = blockIdx.z, lane = threadIdx.x;
     const Row r = rows[row];
-    const int n = r.pos + 1, len = piece_keys(n), j0 = min(n, piece * len), j1 = min(n, j0 + len);
+    const int n = r.end - r.lo, len = piece_keys(n), j0 = min(n, piece * len), j1 = min(n, j0 + len);
     if (j0 >= j1) return;
-    const __half * keys = kv + (size_t) r.slot * 2 * n_ctx * KV + kh * HD, * vals = keys + (size_t) n_ctx * KV;
+    const __half * keys = kv + ((size_t) r.slot * 2 * n_ctx + r.lo) * KV + kh * HD, * vals = keys + (size_t) n_ctx * KV;
     float * p = part + (((size_t) row * PIECES + piece) * QH + kh * GQ) * PART;
-    const U qs = (U) (q + ((size_t) row * QH + kh * GQ) * HD);
+    const U qs = (U) (q + (size_t) row * ld + kh * GQ * HD);
     float a[GQ][2], m[GQ], d[GQ];
 #pragma unroll
     for (int g = 0; g < GQ; ++g) { m[g] = -INFINITY; d[g] = a[g][0] = a[g][1] = 0; }
@@ -427,7 +442,7 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2))) at
 }
 __global__ void __launch_bounds__(64) attention_sum(float * __restrict__ out, Q8 * __restrict__ packed, const float * __restrict__ part, const Row * rows) {
     const int head = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
-    const int n = rows[row].pos + 1, len = piece_keys(n), used = (n + len - 1) / len;
+    const int n = rows[row].end - rows[row].lo, len = piece_keys(n), used = (n + len - 1) / len;
     const float * p = part + ((size_t) row * PIECES * QH + head) * PART;
     constexpr size_t step = (size_t) QH * PART;
     float mx = -INFINITY;
@@ -455,6 +470,121 @@ __global__ void __launch_bounds__(64) attention_sum(float * __restrict__ out, Q8
         const float u = a[k] / d;
         out[((size_t) row * QH + head) * HD + 64 * k + lane] = u;
         if (packed) pack32(packed + (size_t) row * (D / 32), head * HD + 64 * k + lane, u);
+    }
+}
+
+// ---- the guesser (DFlash2): a block of GR rows, the last word and then masks, over the chat's taps
+
+// RMS norm times w, then the rotation by the row's position, of a head of 128: pairs are 64 apart
+__device__ __forceinline__ float2 norm_rope(const float * h, const float * w, int pos) {
+    const int i = threadIdx.x;
+    const float a = h[i], b = h[i + 64], s = rsqrtf(fold64(a * a + b * b, Add()) / HD + 1e-5f);
+    float sn, cs;
+    sincosf(pos * expf(-13.815510558f / 64 * i), &sn, &cs);   // 1e6 ^ -(i / 64)
+    const float x = a * s * w[i], y = b * s * w[i + 64];
+    return make_float2(x * cs - y * sn, y * cs + x * sn);
+}
+__global__ void __launch_bounds__(64) guess_query(float * q, int ld, const float * w, const Row * rows) {
+    float * h = q + (size_t) blockIdx.y * ld + blockIdx.x * HD;
+    const float2 v = norm_rope(h, w, rows[blockIdx.y].pos);
+    h[threadIdx.x] = v.x; h[threadIdx.x + 64] = v.y;
+}
+__global__ void __launch_bounds__(64) guess_save(__half * kv, const float * __restrict__ k, const float * __restrict__ v, int ld, const float * w, const Row * rows, int n_ctx) {
+    const int i = threadIdx.x;
+    const size_t row = blockIdx.y, from = row * ld + blockIdx.x * HD;
+    const Row r = rows[row];
+    __half * to = kv + ((size_t) r.slot * 2 * n_ctx + r.pos) * KV + blockIdx.x * HD + i, * val = to + (size_t) n_ctx * KV;
+    const float2 u = norm_rope(k + from, w, r.pos);
+    to[0] = __float2half_rn(u.x); to[64] = __float2half_rn(u.y);
+    val[0] = __float2half_rn(v[from + i]); val[64] = __float2half_rn(v[from + i + 64]);
+}
+// The convolution over a row and the one before it, with a kernel the row makes itself. side 0: into a block, side 1: out of it.
+// dyn [row][side][tap][group], fixed [side][tap][D]
+__device__ __forceinline__ float two_taps(const float * x, const float * dyn, const float * fixed, int row, int side, int i) {
+    const float * d = dyn + ((size_t) row * 4 + side * 2) * GRP + i / 32, * f = fixed + side * 2 * D + i;
+    float y = (d[0] + f[0]) * x[(size_t) row * D + i];
+    if (row) y = fmaf(d[GRP] + f[D], x[(size_t) (row - 1) * D + i], y);
+    return y;
+}
+__global__ void conv_in(const float * __restrict__ x, const float * __restrict__ dyn, const float * __restrict__ fixed, Q8 * __restrict__ q) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    pack32(q + (size_t) blockIdx.y * (D / 32), i, two_taps(x, dyn, fixed, blockIdx.y, 0, i));
+}
+__global__ void conv_out(const float * __restrict__ o, const float * __restrict__ dyn, const float * __restrict__ fixed, float * __restrict__ x) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    x[(size_t) blockIdx.y * D + i] += two_taps(o, dyn, fixed, blockIdx.y, 1, i);
+}
+__global__ void gated(const float * __restrict__ g, const float * __restrict__ u, Q8 * __restrict__ q) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const size_t at = (size_t) blockIdx.y * 2 * GFF + i;   // the two come from one matrix
+    pack32(q + (size_t) blockIdx.y * (GFF / 32), i, silu(g[at]) * u[at]);
+}
+
+// The largest logit of each of 512 interleaved groups of a row: group g holds the words g + 512 j. Equal ones: the lowest word.
+struct Best { float v; int id; };
+__global__ void __launch_bounds__(64) largest(const float * logits, Best * out) {
+    const int g = blockIdx.x, row = blockIdx.y;
+    const float * x = logits + (size_t) row * V + g;
+    float v = -INFINITY; int at = V;
+#pragma unroll
+    for (int k = 0; k < V / GROUPS / 64; ++k) {
+        const int j = threadIdx.x + 64 * k;
+        const float u = x[j * GROUPS];
+        if (u > v) { v = u; at = j; }
+    }
+    const float m = fold64(v, Max());
+    int low = v == m ? at : V;
+#pragma unroll
+    for (int o = 32; o; o >>= 1) low = min(low, __shfl_xor(low, o, 64));
+    if (!threadIdx.x) out[row * GROUPS + g] = {m, g + low * GROUPS};
+}
+__global__ void __launch_bounds__(64) gather(const float * logits, int row, const int * groups, float * out) {   // whole groups of a row
+    const float * x = logits + (size_t) row * V + groups[blockIdx.x];
+#pragma unroll
+    for (int k = 0; k < V / GROUPS / 64; ++k) out[blockIdx.x * (V / GROUPS) + threadIdx.x + 64 * k] = x[(threadIdx.x + 64 * k) * GROUPS];
+}
+// The guesses, one after another: of a row's 16 best candidates the one with the largest logit + sum(h before after), where before
+// belongs to the word in front and after to the candidate. conf: its share among the 16.
+struct Guess { int id; float conf; };
+__global__ void __launch_bounds__(64) choose(const Best * best, const float * h, const __half * before, const __half * after, const Row * rows, Guess * out) {
+    __shared__ Best top[CAND];
+    const int lane = threadIdx.x;
+    int last = rows[0].tok;
+    for (int r = 0; r < GR - 1; ++r) {
+        float v[GROUPS / 64];
+#pragma unroll
+        for (int j = 0; j < GROUPS / 64; ++j) v[j] = best[r * GROUPS + j * 64 + lane].v;
+        for (int c = 0; c < CAND; ++c) {
+            float m = v[0]; int at = 0;
+#pragma unroll
+            for (int j = 1; j < GROUPS / 64; ++j) if (v[j] > m) { m = v[j]; at = j; }
+            const float all = fold64(m, Max());
+            int who = m == all ? lane : 64;
+#pragma unroll
+            for (int o = 32; o; o >>= 1) who = min(who, __shfl_xor(who, o, 64));
+            if (lane == who) {
+                top[c] = best[r * GROUPS + at * 64 + lane];
+#pragma unroll
+                for (int j = 0; j < GROUPS / 64; ++j) if (j == at) v[j] = -INFINITY;
+            }
+        }
+        __syncthreads();
+        const float * hr = h + r * RK + lane;
+        const __half * b = before + (size_t) last * RK + lane;
+        const float p0 = hr[0] * __half2float(b[0]), p1 = hr[64] * __half2float(b[64]);
+        float score[CAND], m = -INFINITY, sum = 0;
+        int id = 0;
+#pragma unroll
+        for (int c = 0; c < CAND; ++c) {
+            const __half * a = after + (size_t) top[c].id * RK + lane;
+            score[c] = top[c].v + fold64(p0 * __half2float(a[0]) + p1 * __half2float(a[64]), Add());
+            if (score[c] > m) { m = score[c]; id = top[c].id; }
+        }
+#pragma unroll
+        for (int c = 0; c < CAND; ++c) sum += expf(score[c] - m);
+        last = id;
+        if (!lane) out[r] = {id, 1.0f / sum};
+        __syncthreads();
     }
 }
 
@@ -499,7 +629,9 @@ std::vector<float> condition(const GGUFFile & f, int t, int K) {
 struct Dory2::Impl {
     struct Layer {
         char kind = 0;
-        const DevMat * in[6] = {};   // GDP: v k q z b a; attention: q k v; feed-forward: up
+        const DevMat * in[6] = {};   // GDP: n_in joined matrices; attention: q k v; feed-forward: up
+        int n_in = 0, start[6] = {};
+        Parts where{};
         const DevMat * out = nullptr, * down = nullptr, * up = nullptr;   // down, up: the adapter
         const float * conv = nullptr, * rate = nullptr, * dt = nullptr, * gnorm = nullptr;
     } L[N_LAYER];
@@ -511,6 +643,8 @@ struct Dory2::Impl {
     int loops, n_ctx, slots, n_gdp = 0, n_attn = 0;
     size_t stride = 0;   // floats of one state
     Weights W;
+    std::vector<std::unique_ptr<DevBuf>> joined_data;
+    std::vector<std::unique_ptr<DevMat>> joined_mats;
     DevBuf embedding, consts, states, kv, work, rowbuf, tokbuf;
     const float * out_norm, * su_bias;
     const DevMat * head, * su;
@@ -518,7 +652,20 @@ struct Dory2::Impl {
     size_t embed_row_bytes;
     hipStream_t s = nullptr;
     std::unique_ptr<Gemm> gemm;
-    DGraphs graph;
+    DGraphs graph, guess_graph;
+    // the guesser
+    struct GuessLayer { const DevMat * qkv, * o, * conv_a, * conv_f, * gate_up, * down; const float * na, * nf, * nq, * nk, * ca, * cf; } G[GL];
+    std::unique_ptr<Weights> GW;
+    const DevMat * g_fc = nullptr, * g_h = nullptr, * g_feed = nullptr;   // g_feed: the k and v of all layers
+    const float * g_ctx_norm = nullptr, * g_norm = nullptr;
+    DevBuf g_before, g_after, g_kv, g_work, g_rows;
+    int g_mask = 0, g_ctx = 0;
+    float * taps = nullptr, * gx, * gy, * gd, * ga, * gg, * go, * gh, * glogit;
+    Q8 * tq, * gq, * gf;
+    Best * gbest;
+    Best * best = nullptr;    // on the host: every row's groups of the last step
+    Guess * guess_out = nullptr;
+    int * pick_host = nullptr; float * pick_vals = nullptr;
     int * tok_host = nullptr;
     struct Chat { int len = 0, cur = 0, pending = 0; };   // cur: the state in use; pending: tokens of the last step not yet kept or dropped
     std::vector<Chat> chats;
@@ -540,13 +687,99 @@ struct Dory2::Impl {
         return n;
     }
 
-    Impl(const GGUFFile & f, int K, int ctx, int n_slots) : loops(K), n_ctx(ctx), slots(n_slots), chats(n_slots) {
+    static size_t guess_floats(float ** base, Impl * m) {
+        size_t n = 0;
+        auto take = [&](auto *& p, size_t floats) { if (base) p = (std::remove_reference_t<decltype(p)>) (*base + n); n += (floats + 63) / 64 * 64; };
+        constexpr size_t C = Dory2::chunk, R = GR;
+        Impl & i = *m;
+        take(i.taps, C * TAP); take(i.tq, (size_t) MV_ROWS * TAP / 32 * 9);
+        take(i.gx, R * D); take(i.gy, R * D); take(i.gd, R * 4 * GRP); take(i.ga, R * (D + 2 * KV));
+        take(i.gg, R * 2 * GFF); take(i.go, R * D); take(i.gh, R * RK); take(i.glogit, R * V);
+        take(i.gq, R * D / 32 * 9); take(i.gf, R * GFF / 32 * 9); take(i.gbest, R * GROUPS * 2);
+        return n;
+    }
+    void load_guesser(const GGUFFile & f) {
+        GW = std::make_unique<Weights>();
+        GW->load(f, [](const TensorInfo & i) { return i.type == GGML_TYPE_Q8_0; }, [](const TensorInfo & t) {
+            if (t.type == GGML_TYPE_F16) return true;
+            for (const char * n : {"q_proj", "k_proj", "v_proj", "gate_proj", "up_proj"}) if (t.name.find(n) != std::string::npos) return true;
+            return false;
+        });
+        std::vector<std::string> kv_names;
+        g_fc = &GW->mat("fc.weight");
+        g_h = &GW->mat("candidate_selector.hidden_projection.weight");
+        g_ctx_norm = GW->vec("hidden_norm.weight");
+        g_norm = GW->vec("norm.weight");
+        for (int i = 0; i < GL; ++i) {
+            const std::string n = "layers." + std::to_string(i) + ".";
+            const auto mat = [&](const char * s) { return &GW->mat(n + s + ".weight"); };
+            const auto vec = [&](const char * s) { return GW->vec(n + s); };
+            G[i] = {join(f, {n + "self_attn.q_proj.weight", n + "self_attn.k_proj.weight", n + "self_attn.v_proj.weight"}), mat("self_attn.o_proj"), mat("attention_conv.kernel_projection"),
+                    mat("mlp_conv.kernel_projection"), join(f, {n + "mlp.gate_proj.weight", n + "mlp.up_proj.weight"}), mat("mlp.down_proj"), vec("input_layernorm.weight"),
+                    vec("post_attention_layernorm.weight"), vec("self_attn.q_norm.weight"), vec("self_attn.k_norm.weight"), vec("attention_conv.base_kernel"), vec("mlp_conv.base_kernel")};
+            kv_names.push_back(n + "self_attn.k_proj.weight");
+            kv_names.push_back(n + "self_attn.v_proj.weight");
+        }
+        g_feed = join(f, kv_names);
+        const TensorInfo & b = f.at("candidate_selector.predecessor_codebook"), & a = f.at("candidate_selector.successor_codebook");
+        g_before.alloc(b.nbytes); upload(g_before.p, f.data(b), b.nbytes);
+        g_after.alloc(a.nbytes); upload(g_after.p, f.data(a), a.nbytes);
+        g_mask = (int) f.get_int(".mask_token_id");
+        g_ctx = n_ctx + GR;   // a block's own rows stand behind the chat's
+        g_kv.alloc((size_t) GL * slots * 2 * g_ctx * KV * 2);
+        g_work.alloc(guess_floats(nullptr, this) * 4);
+        float * base = g_work.as<float>();
+        guess_floats(&base, this);
+        g_rows.alloc(GR * sizeof(Row));
+    }
+    // the taps of n rows become keys and values of the guesser
+    void feed(int n, bool wide, const Row * rows) {
+        if (!wide) quantize_q8_1(taps, tq, TAP, n, s);
+        mul(*g_fc, taps, tq, u, D, n, wide);
+        between<<<n, BT, 0, s>>>(u, nullptr, nullptr, g_ctx_norm, zero, y, wide ? nullptr : q, nullptr);
+        mul(*g_feed, y, q, a, 2 * GL * KV, n, wide);
+        for (int i = 0; i < GL; ++i) guess_save<<<dim3(KH, n), 64, 0, s>>>(guess_kv(i), a + 2 * i * KV, a + (2 * i + 1) * KV, 2 * GL * KV, G[i].nk, rows, g_ctx);
+    }
+    __half * guess_kv(int layer) const { return g_kv.as<__half>() + (size_t) layer * slots * 2 * g_ctx * KV; }
+    void guess_pass(int pieces) {
+        const Row * rows = g_rows.as<Row>();
+        constexpr int n = GR;
+        embed<<<dim3(D / 64, n), 64, 0, s>>>(gx, embedding.as<uint8_t>(), embed_t, embed_row_bytes, rows);
+        for (const GuessLayer & l : G) {
+            between<<<n, BT, 0, s>>>(gx, nullptr, nullptr, l.na, zero, gy, gq, nullptr);
+            mul(*l.conv_a, gy, gq, gd, 4 * GRP, n, false);
+            conv_in<<<dim3(D / 256, n), 256, 0, s>>>(gy, gd, l.ca, gq);
+            constexpr int QKV = D + 2 * KV;
+            mul(*l.qkv, nullptr, gq, ga, QKV, n, false);
+            __half * kvs = guess_kv((int) (&l - G));
+            guess_query<<<dim3(QH, n), 64, 0, s>>>(ga, QKV, l.nq, rows);
+            guess_save<<<dim3(KH, n), 64, 0, s>>>(kvs, ga + D, ga + D + KV, QKV, l.nk, rows, g_ctx);
+            attention_pieces<<<dim3(KH, n, pieces), 64, 0, s>>>(part, ga, kvs, rows, g_ctx, QKV);
+            attention_sum<<<dim3(QH, n), 64, 0, s>>>(go, gq, part, rows);
+            mul(*l.o, nullptr, gq, go, D, n, false);
+            conv_out<<<dim3(D / 256, n), 256, 0, s>>>(go, gd, l.ca, gx);
+            between<<<n, BT, 0, s>>>(gx, nullptr, nullptr, l.nf, zero, gy, gq, nullptr);
+            mul(*l.conv_f, gy, gq, gd, 4 * GRP, n, false);
+            conv_in<<<dim3(D / 256, n), 256, 0, s>>>(gy, gd, l.cf, gq);
+            mul(*l.gate_up, nullptr, gq, gg, 2 * GFF, n, false);
+            gated<<<dim3(GFF / 256, n), 256, 0, s>>>(gg, gg + GFF, gf);
+            mul(*l.down, nullptr, gf, go, D, n, false);
+            conv_out<<<dim3(D / 256, n), 256, 0, s>>>(go, gd, l.cf, gx);
+        }
+        between<<<n - 1, BT, 0, s>>>(gx + D, nullptr, nullptr, g_norm, zero, gy, gq, nullptr);
+        mul(*g_h, gy, gq, gh, RK, n - 1, false);
+        mul(*head, gy, gq, glogit, V, n - 1, false);
+        largest<<<dim3(GROUPS, n - 1), 64, 0, s>>>(glogit, gbest);
+        choose<<<1, 64, 0, s>>>(gbest, gh, g_before.as<__half>(), g_after.as<__half>(), rows, guess_out);
+    }
+
+    Impl(const GGUFFile & f, const GGUFFile * guesser, int K, int ctx, int n_slots) : loops(K), n_ctx(ctx), slots(n_slots), chats(n_slots) {
         const TensorInfo & emb = f.at("token_embd.weight");
         embed_t = emb.type;
         embed_row_bytes = emb.row_bytes();
         embedding.alloc(emb.nbytes);
         upload(embedding.p, f.data(emb), emb.nbytes);
-        W.load(f, [](const TensorInfo & i) { return i.type != GGML_TYPE_F32; }, host_only);
+        W.load(f, [](const TensorInfo & i) { return i.type != GGML_TYPE_F32; }, [](const TensorInfo & t) { return host_only(t) || gdp_input(t); }, true, nullptr, 0, {}, layout);
         head = &W.mat("output.weight");
         out_norm = W.vec("output_norm.weight");
         su = &W.mat("state_update.weight");
@@ -558,7 +791,21 @@ struct Dory2::Impl {
             l.kind = PATTERN[i];
             if (l.kind == 'M') {
                 const char * in[] = {"attn_v", "attn_k", "attn_q", "attn_gate", "ssm_beta", "ssm_alpha"};
-                for (int j = 0; j < 6; ++j) l.in[j] = mat(in[j]);
+                int from = 0;
+                for (int j = 0; j < 6; ++j) {
+                    const ggml_type t = f.at(n + in[j] + ".weight").type;
+                    bool first = true;
+                    for (int o = 0; o < j; ++o) first &= f.at(n + in[o] + ".weight").type != t;
+                    if (!first) continue;
+                    std::vector<std::string> group;
+                    int width = 0;
+                    for (int o = j; o < 6; ++o)
+                        if (f.at(n + in[o] + ".weight").type == t) { group.push_back(n + in[o] + ".weight"); l.where.start[o] = from; l.where.off[o] = width; width += PART_N[o]; }
+                    for (int o = j; o < 6; ++o) if (f.at(n + in[o] + ".weight").type == t) l.where.ld[o] = width;
+                    l.start[l.n_in] = from;
+                    l.in[l.n_in++] = join(f, group);
+                    from += width;
+                }
                 l.out = mat("ssm_out");
                 l.conv = W.vec(n + "ssm_conv1d.weight");
                 l.rate = W.vec(n + "ssm_a");
@@ -584,6 +831,11 @@ struct Dory2::Impl {
         rowbuf.alloc(chunk * sizeof(Row));
         tokbuf.alloc(chunk * 4);
         G9_CK(hipHostMalloc((void **) &tok_host, chunk * 4, hipHostMallocDefault));
+        G9_CK(hipHostMalloc((void **) &best, (size_t) MV_ROWS * GROUPS * sizeof(Best), hipHostMallocDefault));
+        G9_CK(hipHostMalloc((void **) &guess_out, GR * sizeof(Guess), hipHostMallocDefault));
+        G9_CK(hipHostMalloc((void **) &pick_host, GROUPS * 4, hipHostMallocDefault));
+        G9_CK(hipHostMalloc((void **) &pick_vals, (size_t) V * 4, hipHostMallocDefault));
+        if (guesser) load_guesser(*guesser);
         G9_CK(hipStreamCreateWithFlags(&s, hipStreamNonBlocking));
         gemm = std::make_unique<Gemm>(s);
         for (int i = 0; i < slots; ++i) reset(i);
@@ -592,13 +844,47 @@ struct Dory2::Impl {
     ~Impl() {
         if (s) (void) hipStreamSynchronize(s);
         graph.invalidate();
+        guess_graph.invalidate();
         gemm.reset();
         if (s) (void) hipStreamDestroy(s);
-        if (tok_host) (void) hipHostFree(tok_host);
+        for (void * p : {(void *) tok_host, (void *) best, (void *) guess_out, (void *) pick_host, (void *) pick_vals}) if (p) (void) hipHostFree(p);
     }
     static bool host_only(const TensorInfo & t) {   // read at load only
         if (t.name == "token_embd.weight" || t.name == "state_alpha.weight") return true;
         return t.name.find("loop_") != std::string::npos && t.name.find("loop_adapter_up") == std::string::npos && t.name.find("loop_adapter_down") == std::string::npos;
+    }
+    static bool gdp_input(const TensorInfo & t) {   // these are joined
+        int i = -1;
+        return sscanf(t.name.c_str(), "blk.%d.", &i) == 1 && i >= 0 && i < N_LAYER && PATTERN[i] == 'M' && t.type != GGML_TYPE_F32 &&
+               t.name.find("loop_") == std::string::npos && t.name.find("ssm_out") == std::string::npos;
+    }
+    // the fast Q4_K / Q5_K readers (mv_kq) take the v4 layout
+    static V4Layout layout(const TensorInfo & t) {
+        const bool v4 = t.type == GGML_TYPE_Q4_K || t.type == GGML_TYPE_Q5_K || t.type == GGML_TYPE_Q8_0;
+        return v4 ? v4_layout(t.type, t.ne[0], t.ne[1]) : weight_layout(t);
+    }
+    // the rows of several matrices of one type and width as one matrix
+    const DevMat * join(const GGUFFile & f, const std::vector<std::string> & names) {
+        TensorInfo t = f.at(names[0]);
+        std::vector<uint8_t> rows;
+        int64_t n = 0;
+        for (const std::string & name : names) {
+            const TensorInfo & i = f.at(name);
+            if (i.type != t.type || i.ne[0] != t.ne[0]) throw std::runtime_error("dory2: cannot join " + name);
+            rows.insert(rows.end(), f.data(i), f.data(i) + i.nbytes);
+            n += i.ne[1];
+        }
+        t.ne[1] = n;
+        const V4Layout l = layout(t);
+        std::vector<uint8_t> packed(l.bytes);
+        v4_pack(l, rows.data(), packed.data());
+        joined_data.push_back(std::make_unique<DevBuf>());
+        joined_data.back()->alloc(l.bytes + 1024);   // kernels may read a superblock past a partial one
+        upload(joined_data.back()->p, packed.data(), l.bytes);
+        joined_mats.push_back(std::make_unique<DevMat>());
+        joined_mats.back()->L = l;
+        joined_mats.back()->d = joined_data.back()->as<uint8_t>();
+        return joined_mats.back().get();
     }
     static void upload(void * dst, const void * src, size_t n) { G9_CK(hipMemcpy(dst, src, n, hipMemcpyHostToDevice)); }
 
@@ -679,7 +965,9 @@ struct Dory2::Impl {
             for (int j = 0; j < count; ++j, ++vi) {
                 const Visit & v = visits[vi];
                 const Layer & l = L[v.layer];
-                between<<<n, BT, 0, s>>>(x, gate ? z : nullptr, gate, v.w, v.b, y, pk(q));
+                float * tap = nullptr;   // the outputs of visits 65, 69 and 73
+                if (taps && (vi == 66 || vi == 70 || vi == 74)) tap = taps + (2 + (vi - 66) / 4) * D;
+                between<<<n, BT, 0, s>>>(x, gate ? z : nullptr, gate, v.w, v.b, y, pk(q), tap);
                 if (l.down) {
                     mul(*l.down, y, q, t, RANK, n, wide);
                     scale<<<n, RANK, 0, s>>>(t, v.r, pk(qt));
@@ -687,17 +975,13 @@ struct Dory2::Impl {
                     plus<<<dim3(D / 256, n), 256, 0, s>>>(y, u, pk(q));
                 }
                 if (l.kind == 'M') {
-                    static constexpr int at[] = {0, O_K, O_Q, O_Z, O_B, O_A};
-                    if (wide) {
-                        float * o[6];
-                        for (int i = 0; i < 6; ++i) o[i] = a + (size_t) n * at[i];
-                        gemm->run_multi(l.in, 4, y, D, o, n);
-                        gemm->run_multi(l.in + 4, 2, y, D, o + 4, n);
-                    } else
-                        for (int i = 0; i < 6; ++i) mul(*l.in[i], y, q, a + (size_t) n * at[i], (int) l.in[i]->L.N, n, false);
+                    float * o[6];
+                    for (int i = 0; i < l.n_in; ++i) o[i] = a + (size_t) n * l.start[i];
+                    if (wide) for (int i = 0; i < l.n_in; i += 4) gemm->run_multi(l.in + i, std::min(4, l.n_in - i), y, D, o + i, n);
+                    else for (int i = 0; i < l.n_in; ++i) mul(*l.in[i], y, q, o[i], (int) l.in[i]->L.N, n, false);
                     float * cell = states.as<float>() + (size_t) v.cell * CELL;
-                    convolve<<<dim3(CONV / 64, n), 64, 0, s>>>(a, c, cell, stride, l.conv, rows, n);
-                    gdp<<<dim3(HV / 2, wide ? 1 : n), 64, 0, s>>>(a, c, cell, stride, l.rate, l.dt, y, rows, n);
+                    convolve<<<dim3(CONV / 64, n), 64, 0, s>>>(a, c, cell, stride, l.conv, rows, n, l.where);
+                    gdp<<<dim3(HV / 2, wide ? 1 : n), 64, 0, s>>>(a, c, cell, stride, l.rate, l.dt, y, rows, n, l.where);
                     group_norm<<<dim3(HK, n), 64, 0, s>>>(y, l.gnorm, pk(q));
                     mul(*l.out, y, q, z, D, n, wide);
                 } else if (l.kind == '*') {
@@ -711,7 +995,7 @@ struct Dory2::Impl {
                         const __half * kc = rowsk + (size_t) slot * 2 * n_ctx * KV;
                         gemm->attn(a, kc, kc + (size_t) n_ctx * KV, nullptr, y, n, pos, QH, KH, HD, 0.08838834765f, 0);
                     } else {
-                        attention_pieces<<<dim3(KH, n, pieces), 64, 0, s>>>(part, a, rowsk, rows, n_ctx);
+                        attention_pieces<<<dim3(KH, n, pieces), 64, 0, s>>>(part, a, rowsk, rows, n_ctx, D);
                         attention_sum<<<dim3(QH, n), 64, 0, s>>>(y, q, part, rows);
                     }
                     mul(*l.out, y, q, z, D, n, wide);
@@ -724,23 +1008,25 @@ struct Dory2::Impl {
             }
         };
         layers(N_IN);
-        add_two<<<dim3(D / 256, n), 256, 0, s>>>(x, z, gate, h, st);
+        add_two<<<dim3(D / 256, n), 256, 0, s>>>(x, z, gate, h, st, taps);
         for (const Seam & m : seams) {
             enter<<<n, BT, 0, s>>>(st, h, m.w, m.b, m.mix, e, pk(qe), x);
             gate = nullptr;
             layers(N_LOOP);
             mul(*su, e, qe, u, D, n, wide);
-            leave<<<dim3(D / 256, n), 256, 0, s>>>(st, x, z, gate, u, su_bias, m.g);
+            leave<<<dim3(D / 256, n), 256, 0, s>>>(st, x, z, gate, u, su_bias, m.g, taps && &m == &seams.back() ? taps + D : nullptr);
         }
         std::swap(x, st);   // the output layers go on from the state; swapped back below, as a graph keeps its pointers
         gate = nullptr;
         layers(N_OUT);
         if (want) {
             const size_t skip = (size_t) (n - want) * D;
-            between<<<want, BT, 0, s>>>(x + skip, z + skip, gate, out_norm, zero, y, q);
+            between<<<want, BT, 0, s>>>(x + skip, z + skip, gate, out_norm, zero, y, q, nullptr);
             mul(*head, y, q, logit, V, want, false);
+            largest<<<dim3(GROUPS, want), 64, 0, s>>>(logit, best);
         }
         std::swap(x, st);
+        if (taps) feed(n, wide, rows);
     }
     static int pieces_for(int n) {   // enough for n keys, a power of two: few graphs
         int p = 1;
@@ -749,7 +1035,7 @@ struct Dory2::Impl {
     }
 };
 
-Dory2Plan Dory2::plan(const GGUFFile & f, int loops) {
+Dory2Plan Dory2::plan(const GGUFFile & f, const GGUFFile * guesser, int loops) {
     Dory2Plan p;
     p.loops = loops;
     auto key = [&](const char * k, int64_t want) { if (p.no.empty() && f.get_int(k, -1) != want) p.no = std::string("another Dory: ") + k + " is not " + std::to_string(want); };
@@ -765,19 +1051,31 @@ Dory2Plan Dory2::plan(const GGUFFile & f, int loops) {
         if (t.name.size() > 6 && t.name.compare(t.name.size() - 6, 6, ".scale") == 0) { p.no = "NVFP4 files"; return p; }
         if (&t == emb) { p.weights += t.nbytes; continue; }
         if (Impl::host_only(t)) continue;
-        p.weights += (t.type == GGML_TYPE_F32 ? t.nbytes : weight_layout(t).bytes) + 512;
+        p.weights += (t.type == GGML_TYPE_F32 ? t.nbytes : Impl::layout(t).bytes) + 512;
+    }
+    if (guesser) {
+        const GGUFFile & g = *guesser;
+        const auto want = [&](const char * k, int64_t v) { if (p.no.empty() && g.get_int(k, -1) != v) p.no = std::string("another guesser: ") + k + " is not " + std::to_string(v); };
+        if (g.arch() != "dory2-dflash2") p.no = "the --mtp-file is not Dory's guesser (engines/dory2/guesser.py writes it)";
+        want(".embedding_length", D); want(".feed_forward_length", GFF); want(".block_count", GL); want(".attention.head_count", QH); want(".attention.head_count_kv", KH);
+        want(".block_size", GR); want(".target_visits", N_IN + N_LOOP * loops + N_OUT); want(".conv_group_size", D / GRP); want(".selector_rank", RK); want(".rope_base", 1000000);
+        if (p.no.empty() && g.get_int_arr(".target_layers") != std::vector<int64_t>{13, 61, 65, 69, 73}) p.no = "another guesser: its target layers";
+        if (!p.no.empty()) return p;
+        for (const TensorInfo & t : g.tensors()) p.weights += t.nbytes + t.nbytes / 32 + 512;
+        p.per_token += GL * 2 * KV * 2;
+        p.fixed += ((size_t) chunk * TAP + (size_t) GR * (V + 8 * D + 4 * GFF) + (size_t) MV_ROWS * TAP) * 4;
     }
     const size_t cells = 12 + 11 * (size_t) loops, caches = 3 + 3 * (size_t) loops;
     p.per_chat = cells * CELL * 4 * Impl::RING;
-    p.per_token = caches * 2 * KV * 2;
-    p.fixed = ((size_t) chunk * (8 * D + IN + CONV + RANK + FF) + (size_t) MV_ROWS * (PIECES * QH * PART + V)) * 4 + ((size_t) 1 << 30);   // and the prompt kernels' own
+    p.per_token += caches * 2 * KV * 2;
+    p.fixed += ((size_t) chunk * (8 * D + IN + CONV + RANK + FF) + (size_t) MV_ROWS * (PIECES * QH * PART + V)) * 4 + ((size_t) 1 << 30);   // and the prompt kernels' own
     return p;
 }
-Dory2::Dory2(const GGUFFile & f, int loops, int n_ctx, int slots) {
-    const Dory2Plan pl = plan(f, loops);
+Dory2::Dory2(const GGUFFile & f, const GGUFFile * guesser, int loops, int n_ctx, int slots) {
+    const Dory2Plan pl = plan(f, guesser, loops);
     if (!pl.no.empty()) throw std::runtime_error("dory2: " + pl.no);
     if (loops < 1 || loops > 4 || n_ctx < 1 || n_ctx > max_ctx || slots < 1 || slots > max_rows) throw std::runtime_error("dory2: sizes");
-    p = std::make_unique<Impl>(f, loops, n_ctx, slots);
+    p = std::make_unique<Impl>(f, guesser, loops, n_ctx, slots);
 }
 Dory2::~Dory2() = default;
 
@@ -817,7 +1115,7 @@ void Dory2::step(const Run * runs, int n_runs) {
         Impl::Chat & c = m.chats.at(u.slot);
         if (u.n < 1 || u.n > run_rows || n + u.n > max_rows || c.len + u.n > m.n_ctx || c.pending) throw std::runtime_error("dory2: a step's rows");
         for (int j = 0; j < u.n; ++j)
-            r.r[n + j] = {u.tok[j], u.slot, c.len + j, n, u.n, u.slot * Impl::RING + c.cur, u.slot * Impl::RING + (c.cur + 1 + j) % Impl::RING, 0};
+            r.r[n + j] = {u.tok[j], u.slot, c.len + j, n, u.n, u.slot * Impl::RING + c.cur, u.slot * Impl::RING + (c.cur + 1 + j) % Impl::RING, 0, c.len + j + 1, {}};
         n += u.n;
         c.pending = u.n;
         longest = std::max(longest, c.len + u.n);
@@ -840,6 +1138,45 @@ void Dory2::logits(int row, float * out) {
     if (row < 0 || row >= max_rows) throw std::runtime_error("dory2: no such row");
     G9_CK(hipMemcpyAsync(out, p->logit + (size_t) row * vocab, (size_t) vocab * 4, hipMemcpyDeviceToHost, p->s));
     G9_CK(hipStreamSynchronize(p->s));
+}
+void Dory2::top(int row, int k, int32_t * ids, float * vals) {
+    Impl & m = *p;
+    if (row < 0 || row >= max_rows || k < 1 || k > top_max) throw std::runtime_error("dory2: no such row");
+    G9_CK(hipStreamSynchronize(m.s));
+    const Best * b = m.best + row * GROUPS;
+    const auto before = [](const Best & x, const Best & y) { return x.v != y.v ? x.v > y.v : x.id < y.id; };
+    std::vector<Best> v(b, b + GROUPS);
+    std::partial_sort(v.begin(), v.begin() + k, v.end(), before);
+    if (!std::isfinite(v[0].v)) throw std::runtime_error("dory2: logits that are not numbers");
+    if (k > 1) {   // the groups that can hold one of the k largest
+        int n = 0;
+        const float low = v[k - 1].v;
+        for (int g = 0; g < GROUPS; ++g) if (b[g].v >= low) m.pick_host[n++] = g;
+        gather<<<n, 64, 0, m.s>>>(m.logit, row, m.pick_host, m.pick_vals);
+        G9_CK(hipStreamSynchronize(m.s));
+        v.clear();
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < V / GROUPS; ++j) if (const float x = m.pick_vals[i * (V / GROUPS) + j]; x >= low) v.push_back({x, m.pick_host[i] + j * GROUPS});
+        std::partial_sort(v.begin(), v.begin() + k, v.end(), before);
+    }
+    for (int i = 0; i < k; ++i) { ids[i] = v[i].id; vals[i] = v[i].v; }
+}
+int Dory2::guess(int slot, int32_t last, int32_t * out, float * conf) {
+    Impl & m = *p;
+    const Impl::Chat & c = m.chats.at(slot);
+    if (!m.taps || c.len < 1) return 0;
+    constexpr int WINDOW = 2048;   // the keys it looks back over
+    Rows r{};
+    const int lo = std::max(0, c.len - WINDOW);
+    for (int i = 0; i < GR; ++i) r.r[i] = {i ? m.g_mask : last, slot, c.len + i, 0, GR, 0, -1, lo, c.len + GR, {}};
+    set_rows<<<1, MV_ROWS, 0, m.s>>>(m.g_rows.as<Row>(), r, GR);
+    const int pieces = Impl::pieces_for(c.len + GR - lo);
+    const auto run = [&] { m.guess_pass(pieces); };
+    if (DGraphs::enabled()) m.guess_graph.launch(DGraphs::key(GR, pieces), m.s, run);
+    else run();
+    G9_CK(hipStreamSynchronize(m.s));
+    for (int i = 0; i < guesses; ++i) { out[i] = m.guess_out[i].id; conf[i] = m.guess_out[i].conf; }
+    return guesses;
 }
 int Dory2::length(int slot) const { return p->chats.at(slot).len; }
 void Dory2::reset(int slot) { (void) p->chats.at(slot); p->reset(slot); }
