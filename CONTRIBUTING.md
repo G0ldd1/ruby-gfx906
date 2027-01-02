@@ -1,5 +1,7 @@
 # Contributing
 
+Working with a coding agent? Point it to [AGENTS.md](AGENTS.md) first.
+
 ## Quality
 
 Every kernel or numerics change must pass the KLD gate: decode-path KLD against a frozen llama.cpp reference on the
