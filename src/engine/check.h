@@ -174,6 +174,16 @@ private:
             e_.top(0, k, id.data(), x.data());
             for (int j = 0; j < k; ++j) need(id[j] == o[j] && x[j] == v[o[j]], "place " + std::to_string(j) + " of " + std::to_string(k));
         }
+        if (auto * w = dynamic_cast<RowWeight *>(&e_)) {
+            const int k = std::min(i_.top, i_.n_vocab);
+            std::vector<int32_t> id(k), id2(k); std::vector<float> x(k), x2(k);
+            e_.top(0, k, id.data(), x.data());
+            const double got = w->top_weight(0, k, id2.data(), x2.data());
+            need(id == id2 && x == x2, "top_weight() gives other tokens than top()");
+            double sum = 0;
+            for (float a : v) sum += std::exp((double) a - (double) x[0]);
+            need(std::fabs(got / sum - 1) < 1e-5, "the row's weight is " + std::to_string(got) + ", not " + std::to_string(sum));
+        }
         need(equal(row(0), v), "logits() after top() gives another row");
     }
 

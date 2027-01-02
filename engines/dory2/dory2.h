@@ -42,6 +42,8 @@ public:
     void keep(int slot, int n);
     void logits(int row, float * out);
     void top(int row, int k, int32_t * ids, float * vals);        // the k largest, of equals the lower id first
+    // the same, and the sum of exp(logit - the largest) over the whole row
+    float top_weight(int row, int k, int32_t * ids, float * vals);
     // what may follow `last`, the chat's next word, and how sure the guesser is of each; returns how many (0 without a guesser)
     int guess(int slot, int32_t last, int32_t * out, float * conf);
     int length(int slot) const;

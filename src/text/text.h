@@ -108,6 +108,11 @@ public:
     // gives the same token as sample on all of them. 0: it needs them all.
     int topk_needed() const { return k_need_; }
     int32_t sample_topk(const int32_t * ids, const float * vals, int k);
+    // top_p or min_p without a small top_k: wide_top(max) is how many of the row's largest logits to fetch (0: the full row), and
+    // sample_wide gives sample's token from those k (largest first, equal ones by the lower id) and the weight of the whole row,
+    // the sum of exp(logit - the largest). false: the kept tokens reach past the k; nothing was drawn.
+    int wide_top(int max) const;
+    bool sample_wide(const int32_t * ids, const float * vals, int k, float weight, int32_t & tok);
     // The same with penalties. topk_try(rows): how many of each row's largest logits to fetch (rows x K <= 512, the GPU
     // top-k's limit; without penalties topk_needed(); 0: the full row). sample_top: the token, when those k (largest first)
     // are enough to give sample's; false: sample() on the full row, nothing was drawn. A token that is not listed must
@@ -164,6 +169,8 @@ private:
     std::vector<int32_t> top_i_;
     std::vector<float> top_v_, pen_v_;
     bool pen_ = false;   // penalties in the chain: accept() feeds it the reply's tokens
+    float temp_ = 0, top_p_ = 1, min_p_ = 0;
+    int top_k_ = 0;
     bool ctr_ = false;   // temp > 0: the counter draw ends the chain (no llama dist sampler)
     uint64_t seed_ = 0;
     int64_t pos_ = 0;    // the reply's token index

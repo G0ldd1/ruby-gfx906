@@ -147,6 +147,12 @@ struct Writers {
     virtual ~Writers() = default;
 };
 
+// Optional side interface: top() with the weight of the whole row, the sum of exp(logit - the largest) over the vocabulary. Sampling
+// with top_p or min_p and no small top_k then needs no whole rows.
+struct RowWeight {
+    virtual float top_weight(int row, int k, int32_t * ids, float * vals) = 0;
+    virtual ~RowWeight() = default;
+};
 // Start options an engine takes itself (Entry::can); without the flag the server keeps such a start for Ruby's own engine.
 enum Can : unsigned {
     CAN_IMAGES = 1,    // --mmproj: it is an ImageReader

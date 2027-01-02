@@ -27,7 +27,8 @@ public:
                bool native, int drafts)
         : e_(std::move(e)), i_(e_->info()), name_(std::move(name)), fam_(family),
           native_(native ? dynamic_cast<g9plug::NativeLoop *>(e_.get()) : nullptr), pic_(dynamic_cast<g9plug::ImageReader *>(e_.get())),
-          writers_(dynamic_cast<g9plug::Writers *>(e_.get())), drafts_(drafts) {
+          writers_(dynamic_cast<g9plug::Writers *>(e_.get())),
+          weight_(dynamic_cast<g9plug::RowWeight *>(e_.get())), drafts_(drafts) {
         tx = std::make_unique<Text>(path);
         if (native && !native_) fprintf(stderr, "g9-server: engine %s has no generation loop of its own; G9_ENGINE_LOOP=1 changes nothing\n", name_.c_str());
         if (i_.n_vocab != tx->n_vocab()) throw std::runtime_error("its vocabulary is " + std::to_string(i_.n_vocab) + " tokens, the file's " + std::to_string(tx->n_vocab()));
@@ -396,10 +397,15 @@ private:
         const GenReq & r = S.job->r;
         if (S.gl) return pick_glimmer(S, row);
         const int K = S.smp->topk_needed();
-        const bool whole = r.logprobs >= 0 || K <= 0 || K > i_.top;
-        int32_t t;
+        bool whole = r.logprobs >= 0 || K <= 0 || K > i_.top;
+        int32_t t = -1;
+        if (const int W = whole && K <= 0 && weight_ && r.logprobs < 0 ? S.smp->wide_top(i_.top) : 0; W > 0) {
+            ki_.resize(W); kv_.resize(W);
+            const float w = weight_->top_weight(row, W, ki_.data(), kv_.data());
+            whole = !S.smp->sample_wide(ki_.data(), kv_.data(), W, w, t);
+        }
         if (whole) { lg_.resize(i_.n_vocab); e_->logits(row, lg_.data()); t = S.smp->sample(lg_.data()); }
-        else { ki_.resize(K); kv_.resize(K); e_->top(row, K, ki_.data(), kv_.data()); t = S.smp->sample_topk(ki_.data(), kv_.data(), K); }
+        else if (t < 0) { ki_.resize(K); kv_.resize(K); e_->top(row, K, ki_.data(), kv_.data()); t = S.smp->sample_topk(ki_.data(), kv_.data(), K); }
         if (r.ink_call >= 0 && (t == r.ink_text || (t == r.ink_think && S.thought))) t = r.ink_call;   // Inkling: a tool call was asked for
         if (fam_ == PlugFamily::INKLING && t == r.ink_think) S.thought = true;
         if (!S.smp->allowed(t) && (fam_ == PlugFamily::INKLING || !S.smp->release_if_cut(t))) {
@@ -608,6 +614,7 @@ private:
     g9plug::NativeLoop * const native_;
     g9plug::ImageReader * const pic_;
     g9plug::Writers * const writers_;
+    g9plug::RowWeight * const weight_;
     const int drafts_;
     std::vector<Slot> S_;
     std::unique_ptr<LiveSlot[]> live_;

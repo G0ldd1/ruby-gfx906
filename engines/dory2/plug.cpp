@@ -102,7 +102,7 @@ g9plug::Offer check(const g9plug::Want & w) {
     return {"", w.ctx_given ? w.n_ctx : n};
 }
 
-class Plug final : public g9plug::Engine {
+class Plug final : public g9plug::Engine, public g9plug::RowWeight, public g9plug::Writers {
 public:
     Plug(const g9plug::Want & w, int n_ctx) : dev_(w.card.id), n_ctx_(n_ctx), slots_(w.slots), drafts_(max_guesses(w)) {
         G9_CK(hipSetDevice(dev_));
@@ -140,9 +140,13 @@ public:
     }
     void logits(int row, float * out) override { m_->logits(row, out); waited(); }
     void top(int row, int k, int32_t * ids, float * vals) override { m_->top(row, k, ids, vals); waited(); }
+    float top_weight(int row, int k, int32_t * ids, float * vals) override { const float w = m_->top_weight(row, k, ids, vals); waited(); return w; }
+    // Chats that write together get no guesses: the guesser runs for one chat at a time, and a pass for four words of four chats
+    // takes little longer than one for a single word.
+    void writers(int n) override { together_ = n; }
     int draft(int slot, int32_t pending, int32_t * out, int max) override {
         int32_t t[Dory2::guesses]; float conf[Dory2::guesses];
-        if (fixed_ < 0 && !pace_.on()) return 0;
+        if (fixed_ < 0 && (together_ > 1 || !pace_.on())) return 0;
         t_round_ = now_ms();
         int n = std::min({max, drafts_, m_->guess(slot, pending, t, conf)});
         if (n < 1) return 0;
@@ -173,7 +177,7 @@ private:
     Pace pace_;
     const int fixed_ = getenv("G9_DORY_GUESSES") ? atoi(getenv("G9_DORY_GUESSES")) : -1;   // G9_DORY_GUESSES=n: always n (measuring)
     bool alone_ = false, waiting_ = false, guessed_ = false;
-    int rows_ = 0;
+    int rows_ = 0, together_ = 1;
     double t_step_ = 0, t_round_ = 0;
 };
 

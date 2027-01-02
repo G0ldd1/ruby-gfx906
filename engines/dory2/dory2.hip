@@ -773,6 +773,34 @@ __global__ void __launch_bounds__(64) largest(const float * logits, Best * out) 
     for (int o = 32; o; o >>= 1) low = min(low, __shfl_xor(low, o, 64));
     if (!threadIdx.x) out[row * GROUPS + g] = {m, g + low * GROUPS};
 }
+// a row's 4 largest of each group, [row][place][group], and the group's sum of exp(logit - its largest)
+constexpr int LEAD = 4;
+__global__ void __launch_bounds__(64) leaders(const float * logits, Best * out, float * weight) {
+    constexpr int M = V / GROUPS / 64;
+    const int g = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
+    const float * x = logits + (size_t) row * V + g;
+    float v[M], sum = 0;
+#pragma unroll
+    for (int k = 0; k < M; ++k) v[k] = x[(lane + 64 * k) * GROUPS];
+    for (int p = 0; p < LEAD; ++p) {
+        float m = v[0]; int at = 0;
+#pragma unroll
+        for (int k = 1; k < M; ++k) if (v[k] > m) { m = v[k]; at = k; }
+        const float top = fold64(m, Max());
+        int low = m == top ? lane + 64 * at : V;
+#pragma unroll
+        for (int o = 32; o; o >>= 1) low = min(low, __shfl_xor(low, o, 64));
+        if (p == 0) {
+#pragma unroll
+            for (int k = 0; k < M; ++k) sum += expf(v[k] - top);
+            sum = fold64(sum, Add());
+            if (!lane) weight[row * GROUPS + g] = sum;
+        }
+        if (!lane) out[(row * LEAD + p) * GROUPS + g] = {top, g + low * GROUPS};
+#pragma unroll
+        for (int k = 0; k < M; ++k) if (lane + 64 * k == low) v[k] = -INFINITY;
+    }
+}
 __global__ void __launch_bounds__(64) gather(const float * logits, int row, const int * groups, float * out) {   // whole groups of a row
     const float * x = logits + (size_t) row * V + groups[blockIdx.x];
 #pragma unroll
@@ -901,12 +929,14 @@ struct Dory2::Impl {
     float * taps = nullptr, * gx, * gy, * gd, * ga, * gg, * go, * gh, * glogit;
     Q8 * tq, * gq, * gf;
     Best * gbest;
-    Best * best = nullptr;    // on the host: every row's groups of the last step
+    Best * best = nullptr;    // on the host: leaders() of every row of the last step
+    float * weight = nullptr;
     Guess * guess_out = nullptr;
     int * pick_host = nullptr; float * pick_vals = nullptr;
     int * tok_host = nullptr;
     struct Chat { int len = 0, cur = 0, pending = 0; };   // cur: the state in use; pending: tokens of the last step not yet kept or dropped
     std::vector<Chat> chats;
+    std::vector<Best> picked;
     // work
     float * x, * y, * z, * a, * c, * t, * h, * st, * e, * u, * ffn, * part, * logit;
     Q8 * q, * qt, * qe, * qf;
@@ -1070,7 +1100,8 @@ struct Dory2::Impl {
         rowbuf.alloc(chunk * sizeof(Row));
         tokbuf.alloc(chunk * 4);
         G9_CK(hipHostMalloc((void **) &tok_host, chunk * 4, hipHostMallocDefault));
-        G9_CK(hipHostMalloc((void **) &best, (size_t) MV_ROWS * GROUPS * sizeof(Best), hipHostMallocDefault));
+        G9_CK(hipHostMalloc((void **) &best, (size_t) MV_ROWS * LEAD * GROUPS * sizeof(Best), hipHostMallocDefault));
+        G9_CK(hipHostMalloc((void **) &weight, (size_t) MV_ROWS * GROUPS * 4, hipHostMallocDefault));
         G9_CK(hipHostMalloc((void **) &guess_out, GR * sizeof(Guess), hipHostMallocDefault));
         G9_CK(hipHostMalloc((void **) &pick_host, GROUPS * 4, hipHostMallocDefault));
         G9_CK(hipHostMalloc((void **) &pick_vals, (size_t) V * 4, hipHostMallocDefault));
@@ -1099,7 +1130,7 @@ struct Dory2::Impl {
         gemm.reset();
         if (blas) (void) rocblas_destroy_handle(blas);
         if (s) (void) hipStreamDestroy(s);
-        for (void * p : {(void *) tok_host, (void *) best, (void *) guess_out, (void *) pick_host, (void *) pick_vals}) if (p) (void) hipHostFree(p);
+        for (void * p : {(void *) tok_host, (void *) best, (void *) weight, (void *) guess_out, (void *) pick_host, (void *) pick_vals}) if (p) (void) hipHostFree(p);
     }
     static bool host_only(const TensorInfo & t) {   // read at load only
         if (t.name == "token_embd.weight" || t.name == "state_alpha.weight") return true;
@@ -1317,7 +1348,7 @@ struct Dory2::Impl {
             const size_t skip = (size_t) (n - want) * D;
             between<<<want, BT, 0, s>>>(x + skip, z + skip, gate, out_norm, zero, y, q, nullptr);
             mul(*head, y, q, logit, V, want, false);
-            largest<<<dim3(GROUPS, want), 64, 0, s>>>(logit, best);
+            leaders<<<dim3(GROUPS, want), 64, 0, s>>>(logit, best, weight);
         }
         std::swap(x, st);
         if (taps) feed(n, wide, rows);
@@ -1465,23 +1496,39 @@ void Dory2::top(int row, int k, int32_t * ids, float * vals) {
     Impl & m = *p;
     if (row < 0 || row >= max_rows || k < 1 || k > top_max) throw std::runtime_error("dory2: no such row");
     G9_CK(hipStreamSynchronize(m.s));
-    const Best * b = m.best + row * GROUPS;
+    const Best * b = m.best + (size_t) row * LEAD * GROUPS;
     const auto before = [](const Best & x, const Best & y) { return x.v != y.v ? x.v > y.v : x.id < y.id; };
-    std::vector<Best> v(b, b + GROUPS);
+    std::vector<Best> & v = m.picked;
+    v.assign(b, b + GROUPS);
+    std::nth_element(v.begin(), v.begin() + k - 1, v.end(), before);
+    float low = v[k - 1].v;   // the row's k largest are not below it
+    if (k > 1) {
+        v.clear();
+        for (int i = 0; i < LEAD * GROUPS; ++i) if (b[i].v >= low) v.push_back(b[i]);
+    }
     std::partial_sort(v.begin(), v.begin() + k, v.end(), before);
     if (!std::isfinite(v[0].v)) throw std::runtime_error("dory2: logits that are not numbers");
-    if (k > 1) {   // the groups that can hold one of the k largest
-        int n = 0;
-        const float low = v[k - 1].v;
-        for (int g = 0; g < GROUPS; ++g) if (b[g].v >= low) m.pick_host[n++] = g;
+    low = v[k - 1].v;
+    int n = 0;   // groups that may hold more of them than their 4
+    if (k > LEAD) for (int g = 0; g < GROUPS; ++g) if (b[(LEAD - 1) * GROUPS + g].v >= low) m.pick_host[n++] = g;
+    if (n) {
         gather<<<n, 64, 0, m.s>>>(m.logit, row, m.pick_host, m.pick_vals);
         G9_CK(hipStreamSynchronize(m.s));
         v.clear();
+        for (int i = 0; i < LEAD * GROUPS; ++i) if (b[i].v >= low && !std::binary_search(m.pick_host, m.pick_host + n, i % GROUPS)) v.push_back(b[i]);
         for (int i = 0; i < n; ++i)
             for (int j = 0; j < V / GROUPS; ++j) if (const float x = m.pick_vals[i * (V / GROUPS) + j]; x >= low) v.push_back({x, m.pick_host[i] + j * GROUPS});
         std::partial_sort(v.begin(), v.begin() + k, v.end(), before);
     }
     for (int i = 0; i < k; ++i) { ids[i] = v[i].id; vals[i] = v[i].v; }
+}
+float Dory2::top_weight(int row, int k, int32_t * ids, float * vals) {
+    top(row, k, ids, vals);
+    const Best * b = p->best + (size_t) row * LEAD * GROUPS;
+    const float * w = p->weight + (size_t) row * GROUPS;
+    double sum = 0;
+    for (int g = 0; g < GROUPS; ++g) sum += (double) w[g] * expf(b[g].v - vals[0]);
+    return (float) sum;
 }
 int Dory2::guess(int slot, int32_t last, int32_t * out, float * conf) {
     Impl & m = *p;

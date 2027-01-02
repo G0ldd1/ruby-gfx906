@@ -72,6 +72,9 @@ same way share it. The log prints it whenever an engine was asked.
 
 `--mtp N` holds in every case: Ruby never asks for more than N drafts, whatever `Info::drafts` says.
 
+`RowWeight`, an interface of its own beside `Engine`, gives the largest values with the weight of the whole row, so that `top_p` needs
+no whole rows.
+
 Only `read`, `step`, `commit`, `logits`, `go_back` and `info` are required.
 
 An engine without HIP sets `Info::own_gpu`: the server then makes no HIP call in that process, neither before the choice nor later.
