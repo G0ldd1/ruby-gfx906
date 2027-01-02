@@ -30,6 +30,7 @@
 
 ### More than one card
 
+- **Agnes 3.1 Flash** is tested on a layer split over two cards, with the same replies as on one.
 - **Fixed:** on a layer split with MTP and two or more slots, Qwen4 could write a different text from the point where a second chat started. The first chat then kept part of its state from older rows. It happened in about half of the tests made for it, in 2.2.6 as well. One card, a row split and `G9_PIPE_MTP=0` were never affected.
 
 ### Base prompts
