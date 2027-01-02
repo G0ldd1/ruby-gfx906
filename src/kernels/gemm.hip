@@ -1714,6 +1714,11 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
         if (W[j]->L.K != W[0]->L.K) throw std::runtime_error("gemm: K differs in a group");
         g.i8 = g.i8 && dq8_supported(W[j]->L.type);
     }
+    const auto glu = [&] {   // the SwiGLU product, for the paths that read it from x
+        if (!glu_u_) return;
+        k_glu<<<(unsigned) (((int64_t) nt * W[0]->L.K + 255) / 256), 256, 0, st_>>>(const_cast<float *>(x), glu_u_, (int64_t) nt * W[0]->L.K);
+        glu_u_ = nullptr;
+    };
     // Benchmark controls can force a route. Normal dispatch admits the
     // entire group against the native int8 crossover before any launch.
     if (skinny_ && !xjoin && (skinny_force_ || g.i8)) {
@@ -1724,6 +1729,7 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
             supported &= routes[j] != SkinnyRoute::None;
         }
         if (supported) {
+            glu();
             for (int j = 0; j < nw; ++j) run_skinny(*W[j], x, ldx, out[j], W[j]->L.N, nt, routes[j], st_);
             skinny_dispatches_ += nw;
             return;
@@ -1757,10 +1763,7 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
         for (int j = 0; j < nw; ++j) g.q4s = g.q4s && q4s_type(W[j]->L);
         g.q4v = !g.q4s;
     }
-    if (glu_u_ && !g.q4s) {   // the other paths read the product
-        k_glu<<<(unsigned) (((int64_t) nt * K + 255) / 256), 256, 0, st_>>>(const_cast<float *>(x), glu_u_, (int64_t) nt * K);
-        glu_u_ = nullptr;
-    }
+    if (!g.q4s) glu();
     if (g.i8 && K % 256 == 0 && K / 32 >= XC && !xjoin) {   // outlier columns: of the same matrices, whatever nt is
         const auto it = xcol_.find(W[0]);
         if (g.q4s && it != xcol_.end() && it->second->w.n == (size_t) N * XC * 4) g.xc = it->second.get();
