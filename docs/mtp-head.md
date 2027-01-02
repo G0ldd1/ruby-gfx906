@@ -67,9 +67,9 @@ without MTP.
 
 ## The trained head (optional)
 
-`mtp-Qwen4-35B-A3B-0102-Q8_0.gguf`, on the same [download page](https://huggingface.co/Goldd1/Qwen4-35B-A3B-MTP-GGUF), is this head trained further on replies written by Qwen4-35B-A3B, in English and five other languages. It needs Ruby 2.2.7 or later. `ruby pull` does not fetch it.
+`mtp-Qwen4-35B-A3B-0102-Q4_K_M.gguf` (546,072,160 bytes), on the same [download page](https://huggingface.co/Goldd1/Qwen4-35B-A3B-MTP-GGUF), is this head trained further on replies written by Qwen4-35B-A3B, in English and five other languages, with its expert matrices in Q4_K and Q5_K. It needs Ruby 2.2.7 or later. `ruby pull` does not fetch it.
 
-With hotrod it writes prose about 6 % faster (277 instead of 261 tok/s), code and rewriting about 2 % slower, and all six tasks at the same speed (385 and 387). In Ruby's own engine the two heads are level. The replies are the same. Two runs each on one MI50 with UD-Q4_K_XL; the 150 W power cap dropped to as low as 122 W for part of the test.
+With hotrod it writes prose about 7 % faster (284 instead of 266 tok/s) and all six tasks at about the same speed (395 and 392). In Ruby's own engine the two heads are level (271 and 266, with runs of the same head up to 23 apart). It takes 352 MiB less room. The replies are the same. Two runs each on one MI50 at a 150 W cap with UD-Q4_K_XL.
 
 ## Measured
 
