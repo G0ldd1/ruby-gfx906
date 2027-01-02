@@ -753,12 +753,12 @@ def sessions__a_header_keeps_chats_apart():
                ("ollama generate", "/api/generate", lambda k: {"model": "m", "prompt": k, "stream": False}),
                ("completions", "/v1/completions", lambda k: {"model": "m", "prompt": k, "stream": False, "max_tokens": 20})]
     for name, path, body in routes:
-        k = key("private " + "word " * 300)
+        k = key("private")   # first in the text: two APIs' chats share only the template's opening
         E.say(k, "Yes.")
         for h in ("a", "b", "b", None):
-            S.post(path, body(k), 200, {"X-Ruby-Session": h * 64} if h else None)
+            S.post(path, body(k + " word" * 300), 200, {"X-Ruby-Session": h * 64} if h else None)
         got = [r["n_reused"] for r in E.log(k)]
-        assert got[:2] == [0, 0] and got[2] >= 300 and got[3] == 0, f"{name}: tokens reused by session a, b, b again and none: {got}"
+        assert max(got[0], got[1], got[3]) < 40 and got[2] >= 300, f"{name}: tokens reused by session a, b, b again and none: {got}"
         S.post(path, body(k), 400, {"X-Ruby-Session": "not-a-session"})
 
 
