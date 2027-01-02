@@ -4927,10 +4927,12 @@ static int run(int argc, char ** argv) {
         for (auto & s : cp.additional_stops) g.stop.push_back(s);
         const bool ic = ink_chat;
         const bool empty_parser = !ic && pp->parser.empty();
-        p.parse = [pp, ic, empty_parser, ink_tools](const std::string & text, bool partial) {
+        const size_t think_a = cp.generation_prompt.rfind("<think>"), think_b = cp.generation_prompt.rfind("</think>");
+        const bool closed = !ic && think_b != std::string::npos && (think_a == std::string::npos || think_a < think_b);   // thinking off
+        p.parse = [pp, ic, empty_parser, closed, ink_tools](const std::string & text, bool partial) {
             if (ic) return Text::inkling_parse(text, ink_tools, partial);
-            if (empty_parser) return drop_lone_think_tag(content_only_parse(text, partial, *pp));
-            return drop_lone_think_tag(common_chat_parse(common_chat_input(text), partial, *pp));
+            auto m = drop_lone_think_tag(empty_parser ? content_only_parse(text, partial, *pp) : common_chat_parse(common_chat_input(text), partial, *pp));
+            return closed ? drop_stray_think_end(std::move(m), partial) : m;
         };
         // Inkling: where its last consumed <|end_message|> ends, so the final step never re-sends the delimiter
         if (ink_chat) p.consumed = [ink_tools](const std::string & text) { size_t e; Text::inkling_parse(text, ink_tools, false, &e); return e; };

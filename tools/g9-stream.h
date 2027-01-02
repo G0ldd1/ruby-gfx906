@@ -10,6 +10,8 @@
 #pragma once
 #include "chat.h"
 #include "unicode.h"
+#include <cstring>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -253,6 +255,31 @@ inline std::string text_after_thinking(const std::string & text, const common_ch
 // A reply cut right after the tag that opens its thinking: the parser gives the tag as the answer.
 inline common_chat_msg drop_lone_think_tag(common_chat_msg m) {
     if (m.tool_calls.empty() && (m.content == "[THINK]" || m.content == "<think>")) m.content.clear();
+    return m;
+}
+
+// With thinking off the prompt holds an empty thinking block, and Qwen4 now and then closes it once more in the middle of its
+// answer ("Describe each image.</think>1. The first ..."): the tag goes, the text on both sides stays, with an empty line between.
+// Only the first one, and not where the answer writes about the tag (in code, in quotes, or after an opening tag). A longer
+// text only ever adds to what a shorter one gave, so streams and whole replies agree.
+inline common_chat_msg drop_stray_think_end(common_chat_msg m, bool partial) {
+    static const std::string tag = "</think>";
+    std::string & c = m.content;
+    size_t p = c.find(tag), end = p;
+    if (p == std::string::npos) {   // a tag that arrives in pieces waits until it is whole
+        if (!partial) return m;
+        for (size_t n = std::min(tag.size() - 1, c.size()); n >= 2; n--)
+            if (c.compare(c.size() - n, n, tag, 0, n) == 0) { p = c.size() - n; end = std::string::npos; break; }
+        if (p == std::string::npos) return m;
+    }
+    const std::string before = c.substr(0, p);
+    if (before.find("<think>") != std::string::npos || std::count(before.begin(), before.end(), '`') % 2) return m;
+    if (!before.empty() && strchr("\"'(", before.back())) return m;
+    if (end == std::string::npos) { c = before; return m; }
+    const size_t b = c.find_first_not_of(" \t\r\n", p + tag.size());
+    if (b == std::string::npos) { c = before; return m; }
+    const size_t nl = before.size() - (before.find_last_not_of('\n') + 1);
+    c = before + (before.empty() || nl >= 2 ? "" : nl == 1 ? "\n" : "\n\n") + c.substr(b);
     return m;
 }
 

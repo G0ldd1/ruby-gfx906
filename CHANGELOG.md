@@ -21,7 +21,7 @@ Not released yet. [All the docs](docs/README.md)
 - **Nemotron Cascade-3** writes 223 tok/s instead of 153 over six tasks, with the same replies. Measured by MivraDev on one MI50 at 150 W with IQ4_NL. `G9_CASCADE_ONE=0` goes back. By MivraDev ([#162](https://github.com/G0ldd1/ruby-gfx906/pull/162)).
 - **Gemma 4 26B-A4B** writes 259 tok/s instead of 216 with its MTP head, and 129 instead of 119 without. It reads 8,358 tokens at 2,223 tok/s instead of 1,933. Measured by MivraDev on one MI50 at 150 W with UD-Q4_K_XL. Replies can be worded differently from 2.2.5's. By MivraDev ([#168](https://github.com/G0ldd1/ruby-gfx906/pull/168)). Its MTP head drafts a little further: `G9_GEMMA_DRAFT_WORTH` is 0.5 instead of 0.6.
 - **Qwen4-35B-A3B** in g9-server keeps its launch arguments in VRAM and fetches kernel code ahead. In MivraDev's test that gave 277 tok/s instead of 261 with MTP. `G9_R23_KARG=0` and `G9_R23_CODE=0` go back. Found by MivraDev ([#163](https://github.com/G0ldd1/ruby-gfx906/pull/163)).
-- **Inkling 2 Mini** can write with [Inco's DFlash2 drafter](models/inkling-2-mini/README.md#faster-writing-with-a-dflash2-drafter): 110 tok/s instead of 93 on a story and 166 instead of 94 on maths, with the same replies. Measured by MivraDev on one MI50 at 150 W with UD-Q4_K_XL. One chat, off unless you give it the file with `--dflash`. Checking drafts also costs less without it. By MivraDev ([#176](https://github.com/G0ldd1/ruby-gfx906/pull/176)).
+- **Inkling 2 Mini** can write with [Inco's DFlash2 drafter](models/inkling-2-mini/README.md#faster-writing-with-a-dflash2-drafter): 110 tok/s instead of 93 on a story and 166 instead of 94 on maths, Measured by MivraDev on one MI50 at 150 W with UD-Q4_K_XL, with the same replies. A long reply can still come out differently from one run to the next, as with the copied drafts since 2.2.5. One chat, off unless you give it the file with `--dflash`. Checking drafts also costs less without it. By MivraDev ([#176](https://github.com/G0ldd1/ruby-gfx906/pull/176)).
 
 ### Pictures, and closer to the exact result
 
@@ -37,6 +37,7 @@ Not released yet. [All the docs](docs/README.md)
 
 ### Fixed
 
+- With thinking off, Qwen4 could write a stray `</think>` in the middle of an answer. It's left out now, streamed or not.
 - **g9-server** could quit at start-up with Qwen4-type models when several chats and a large context left too little VRAM for the prompt reader. It now reads prompts in turns instead, as the docs say.
 - `G9_SPLIT_P2P=1` (off by default): the first card could overwrite rows the second was still copying. It now waits.
 

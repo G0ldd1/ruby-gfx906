@@ -151,6 +151,19 @@ int main() {
         printf("%s %s\n", ok ? "PASS" : "FAIL", "a call cut by max_tokens is a cut reply; whole calls and stop ends are not");
         if (!ok) ++fails;
     }
+    {   // thinking off: a closing tag in the middle of the answer goes, the text stays, and a stream says the same
+        auto f = [](const std::string & x, bool partial) { common_chat_msg c; c.content = x; return drop_stray_think_end(c, partial).content; };
+        bool ok = f("Describe each.</think>1. A circle.", false) == "Describe each.\n\n1. A circle." && f("One\n</think>\n\nTwo", false) == "One\n\nTwo" &&
+                  f("</think>Yes.", false) == "Yes." && f("Yes.</think>", false) == "Yes." && f("Yes.</think>\n\n", true) == "Yes." && f("a < b </", false) == "a < b </";
+        for (const char * q : {"`</think>` ends it", "```\n<b></think>\n```", "the tag \"</think>\" ends it", "<think>x</think>y"}) ok = ok && f(q, false) == q && f(q, true) == q;
+        for (const std::string w : {"Describe each.</think>1. A circle.</think>2", "One\n</think>\n\nTwo", "a <b </think>\n", "no tag </b> here"}) {
+            std::string prev;
+            for (size_t n = 1; n <= w.size(); n++) { const std::string cur = f(w.substr(0, n), true); ok = ok && cur.compare(0, prev.size(), prev) == 0; prev = cur; }
+            ok = ok && prev == f(w, false);
+        }
+        printf("%s %s\n", ok ? "PASS" : "FAIL", "thinking off: a stray closing tag goes, one written about stays, streamed or whole");
+        fails += !ok;
+    }
     {   // a cut call goes back as text without the thinking; a lone opening tag is not an answer
         common_chat_msg m; m.reasoning_content = "plan";
         bool ok = text_after_thinking("[THINK]plan[/THINK]\n[TOOL_CALLS]f[ARGS]{", m) == "[TOOL_CALLS]f[ARGS]{" && text_after_thinking("plan</think>\n\n<tool_call>", m) == "<tool_call>" &&
