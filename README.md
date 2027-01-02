@@ -129,7 +129,7 @@ Thanks to [@akashskypatel](https://github.com/akashskypatel) for the engine ([#1
 |---|--:|--:|--:|--:|--:|
 | **Q4_K_M** | 19.25 GB | **33.6 (1.4×)** | **70.1 (2.8×)** ¹ | **412 (1.5×)** | 0.000772 |
 
-Ruby 2.2.5, one MI50 at 150 W. ¹ The optional DFlash-2 drafter (1.88 GB), average of six tasks of up to 400 tokens: 165 tok/s rewriting a file, 42.3 on prose. On two cards, set `G9_TSPLIT=0,1`. Still images need the 3.85 GB BF16 projector. [Docker example and limits](docs/muse-glimmer.md)
+Ruby 2.2.5, one MI50 at 150 W. ¹ The optional DFlash-2 drafter (1.88 GB), average of six tasks of up to 400 tokens: 165 tok/s rewriting a file, 42.3 on prose. Prompts got faster in 2.2.7, so the prefill speed is on the low side: 8,083 tokens are now read at 439 tok/s instead of 370. On two cards, set `G9_TSPLIT=0,1`. Still images need the 3.85 GB BF16 projector. [Docker example and limits](docs/muse-glimmer.md)
 
 Thanks to Bryan Smith ([@brabsmit](https://github.com/brabsmit)) for the engine, DFlash-2, ATEM chat and vision contributions (#60–63).
 
