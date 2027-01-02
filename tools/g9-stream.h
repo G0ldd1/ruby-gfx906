@@ -268,7 +268,7 @@ inline common_chat_msg drop_stray_think_end(common_chat_msg m, bool partial) {
     size_t p = c.find(tag), end = p;
     if (p == std::string::npos) {   // a tag that arrives in pieces waits until it is whole
         if (!partial) return m;
-        for (size_t n = std::min(tag.size() - 1, c.size()); n >= 2; n--)
+        for (size_t n = std::min(tag.size() - 1, c.size()); n >= 1; n--)
             if (c.compare(c.size() - n, n, tag, 0, n) == 0) { p = c.size() - n; end = std::string::npos; break; }
         if (p == std::string::npos) return m;
     }
