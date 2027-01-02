@@ -8,6 +8,7 @@
 #include "text.h"
 #include "vision.h"
 #include "chat.h"
+#include "ggml-backend.h"
 #include "gguf.h"
 #include <algorithm>
 #include <chrono>
@@ -78,6 +79,10 @@ static int run(int argc, char ** argv) {
     std::ifstream ref;
     if (!save.empty()) { out.open(save, std::ios::binary); if (!out) throw std::runtime_error("cannot write " + save); }
     if (!rows.empty()) { ref.open(rows, std::ios::binary); if (!ref) throw std::runtime_error("cannot read " + rows); }
+    // which attention and product kernels ran: ggml-cuda counts the launches of its gfx906 ones
+    int64_t (*launches)(int) = nullptr;
+    if (ggml_backend_dev_t dev = ggml_backend_dev_by_name(vis.encoder_backend()))
+        launches = (int64_t (*)(int)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "g9_vit_launches");
     const bool prof = std::getenv("G9_VISION_PROF") != nullptr;
     for (size_t p = 2; p < pos.size(); ++p) {
         const std::vector<std::string> bytes = {slurp(pos[p])};
@@ -85,12 +90,15 @@ static int run(int argc, char ** argv) {
         const auto cp = tx.chat_params({{"user", std::string(vis.marker()) + "Describe this picture."}}, true, false);
         std::vector<double> all, enc;
         std::vector<float> got;
+        const int64_t a0 = launches ? launches(0) : 0, m0 = launches ? launches(1) : 0;
+        int64_t a1 = a0, m1 = m0;
         for (int r = 0; r < runs; ++r) {
             if (prof) fprintf(stderr, "G9_VISION_PROF picture run=%d %s\n", r, name.c_str());
             const auto t0 = clk::now();
             auto segs = vis.segments(cp, bytes, E);
             all.push_back(std::chrono::duration<double, std::milli>(clk::now() - t0).count());
             enc.push_back(vis.encode_ms);
+            if (r == 0 && launches) { a1 = launches(0); m1 = launches(1); }
             std::vector<float> now;
             for (auto & s : segs) if (s.image) now.insert(now.end(), s.embd.begin(), s.embd.end());
             if (r > 0 && (now.size() != got.size() || memcmp(now.data(), got.data(), now.size() * 4) != 0))
@@ -121,6 +129,7 @@ static int run(int argc, char ** argv) {
             }
             printf(", relative error %.5f, worst cosine %.6f", std::sqrt(e / r2), worst);
         }
+        if (launches) printf(", g906 kernels: %lld attention, %lld products", (long long) (a1 - a0), (long long) (m1 - m0));
         printf("\n");
         fflush(stdout);
     }
