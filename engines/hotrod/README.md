@@ -1,13 +1,13 @@
-# Hotrod: a fast Qwen4-35B-A3B engine
+# Hotrod: a fast engine for Qwen4-35B-A3B and Agnes 3.1 Flash
 
-Hotrod is an engine for one file, `Qwen4-35B-A3B-UD-Q4_K_XL`, on one MI50 32 GB, behind Ruby's server ([how that works](../../docs/engine-slot.md)). It writes the same greedy replies as Ruby's own engine, faster.
+Hotrod is an engine for two files, `Qwen4-35B-A3B-UD-Q4_K_XL` and `Agnes-3.1-Flash-Q4_K_M`, on one MI50 32 GB, behind Ruby's server ([how that works](../../docs/engine-slot.md)). It writes the same greedy replies as Ruby's own engine, faster.
 It is **off unless you ask for it**:
 
 ```sh
 g9-server Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --engine hotrod
 ```
 
-In Docker: `-e ARGS="--engine hotrod"`, and add `--ulimit memlock=-1`. Needed next to the model: [the separate MTP head file](../../docs/mtp-head.md). Leave `--mtp` unset: the engine then guesses up to seven tokens ahead and decides how many each time.
+In Docker: `-e ARGS="--engine hotrod"`, and add `--ulimit memlock=-1`. Needed next to Qwen4: [the separate MTP head file](../../docs/mtp-head.md). Agnes has its head in the file. Leave `--mtp` unset: the engine then guesses up to seven tokens ahead and decides how many each time.
 
 ## Speed
 
@@ -23,18 +23,32 @@ One MI50 at 150 W, greedy, one chat, replies of 700 to 1,800 tokens, over the AP
 | Maths | 259 | 413 |
 | **All six** | 248 | 396 |
 
+Agnes 3.1 Flash, the same way, with 128K context:
+
+| tok/s | Ruby's own | `--engine hotrod` |
+|---|--:|--:|
+| Code | 201 | 275 |
+| Rewrite | 252 | 404 |
+| Tool call | 201 | 265 |
+| JSON | 218 | 308 |
+| Prose | 161 | 208 |
+| Maths | 195 | 266 |
+| **All six** | 209 | 295 |
+
+With 64K context it is 301: at 128K one of the fast steps has no room on the card for its copy of the weights, and the log says so.
+
 A prompt of 21,000 tokens is read at about 2,115 tok/s, the same as Ruby's own.
 
 ## When the fast steps run
 
 The log says `hotrod: fast steps on`, or `off` and why. They need all of these:
 
-- this exact file (Ruby compares its layout), and the separate MTP head
+- one of these two exact files (Ruby compares their layout); for Qwen4 the separate MTP head, for Agnes the one in its file
 - one chat: `--slots 1`
 - a card with 60 compute units and 32 GB, the first one the server sees. Tested on the MI50 only
 - no `--kv q8`, `G9_SPLIT` or `G9_KV_HOST`
 
-Otherwise the engine still runs, with Ruby's own kernels and Ruby's own speed: several chats, a layer split over two cards, 1M context with `G9_KV_HOST=1`, and the other Qwen4 files. There is no reason to choose it for those.
+Otherwise the engine still runs, with Ruby's own kernels and Ruby's own speed: several chats, a layer split over two cards, 1M context with `G9_KV_HOST=1`, and other files of these models. There is no reason to choose it for those.
 
 After a picture it guesses at most four tokens ahead, so replies about pictures are a little slower than the table.
 

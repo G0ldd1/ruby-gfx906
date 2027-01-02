@@ -582,4 +582,5 @@ __global__ void __launch_bounds__(512) k_hc_mix_pq4(const float * __restrict__ R
 #include "qwen4_r11.inc"     // same-size packed K experts (G9_R11_PACK)
 #include "qwen4_w2_pair.inc" // paired packed Q4_K expert gate/up (G9_Q4_W2_PAIR)
 #include "qwen4_q6x.inc"     // stock-order all-Q6_K experts (G9_Q6_EXACT)
+#include "qwen4_q4x.inc"     // stock-order all-Q4_K experts (G9_Q4_DOWN4)
 #include "qwen4_mixn.inc"    // the mixer for 2 .. 8 columns in one launch

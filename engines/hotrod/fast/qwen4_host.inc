@@ -2304,7 +2304,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
             if(!duo48 || auditDuo)k_hc_norm_b<<<dim3(Q4_HC, nt), 256, 0, st_>>>(R, bo, io, nw, yqd, sc, c.eps);
             const dim3 gdb((unsigned) Wd.L.n_rg, 12);
             if(live40==4||live40==8){
-              if(nt!=live40 || (NL!=260 && NL!=256) || ps!=nt*NL || Wd.L.n_rg!=(NL+63)/64 || ++n43>81)
+              if(nt!=live40 || (NL!=260 && NL!=256) || ps!=nt*NL || Wd.L.n_rg!=(NL+63)/64 || ++n43>2*c.n_layer+1)
                 throw std::runtime_error("43 down layout");
               static const bool test43=getenv("G9_LAB_COMPARE40")!=nullptr;
               if(test43&&!other43){
@@ -2799,7 +2799,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool verify
                            !split_ && !comm_ && !rs_ && !g_q4_slots && !card_shared &&
                            o_.n_slots == 1 && o_.replicas == 1 && !o_.share && !o_.reader &&
                            !f_.replaced() && f_.low_rank.empty() && f_.arch() == "qwen4exp" &&
-                           c.n_layer == 40 && c.n_expert == 256;
+                           (c.n_layer == 40 || c.n_layer == 48) && c.n_expert == 256;
     // The separate native executable remains the fallback. This ABI deliberately
     // refuses incompatible layouts and multi-user scheduling before submission.
     const bool lab122=q4tx::mi50_tx_binding_v1()->owner==this;   // the lab program drives: its fixed profile holds
@@ -2809,7 +2809,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool verify
        c.n_embd!=2048 || c.ple_layer!=1 || HW!=8192 || mode<0 || mode>2))
         throw std::runtime_error("122 unsupported model or topology");
     uint64_t mask122=0;
-    for(int i=0;i<40;++i)mask122|=uint64_t(bool(c.is_recr[i]))<<i;
+    for(int i=0;i<c.n_layer;++i)mask122|=uint64_t(bool(c.is_recr[i]))<<i;
     RGraph122 graph={0x10122u,unsigned(mode),unsigned(pbase),unsigned(nt),unsigned(o_.n_ctx),
                      c.ple_layer,mask122,nullptr,nullptr,{}};
     if(lab122 && (o_.n_ctx!=147456 || qsa_W_!=o_.n_ctx || kvh_ || kvq8_ || !idx_on_ || !qsa_on_ ||
@@ -2828,7 +2828,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool verify
         bool safe906=!blocked906 && !clef_dst_ && mtp_on_ && s_lmap.empty() && st_ &&
             !ch && !split_ && !comm_ && !rs_ && !dfl_ && !g_q4_slots && !card_shared &&
             !o_.reader && !o_.share && o_.replicas==1 && o_.n_slots==1 &&
-            c.n_layer==40 && c.hc==4 && c.hc_rank==256 && c.n_embd==2048 && HW==8192 &&
+            (c.n_layer==40 || c.n_layer==48) && c.hc==4 && c.hc_rank==256 && c.n_embd==2048 && HW==8192 &&
             !f_.replaced() && f_.low_rank.empty() && nt<=mv_cols_ && q4_hc_fuse();
         if(safe906){
             if(!q906bind::table || q906bind::table->model!=this || q906bind::table->stream!=st_){
@@ -2844,11 +2844,11 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool verify
             }
         }
         if(safe906){
-            auto prefix906=[](int i)->std::string{
-                if(i==80)return "output_hc_";
+            auto prefix906=[&c](int i)->std::string{
+                if(i==2*c.n_layer)return "output_hc_";
                 return L(i/2,i%2?"hc_ffn_":"hc_attn_");
             };
-            auto *t906=q906bind::prepare(this,st_,target906 && opt906==2,prefix906,
+            auto *t906=q906bind::prepare(this,st_,target906 && opt906==2,2*c.n_layer+1,prefix906,
                 [&](const std::string &name)->const DevMat&{return M(name);},
                 [&](const std::string &name){return Vv(name);});
             if(target906)bound906=t906;
@@ -2874,12 +2874,12 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool verify
         int seq=seq122++;
         if(seq==4){
             if(op!=1||il!=1)return -21;
-        }else if(seq<161){
+        }else if(seq<4*c.n_layer+1){
             int p=seq-(seq>4);
             if(il!=p/4)return -22;
             int expected[]={2,c.is_recr[il]?3:4,5,6};
             if(op!=expected[p%4])return -23;
-        }else if(il!=40||op!=seq-154||seq>162)return -24;
+        }else if(il!=c.n_layer||op!=seq-(4*c.n_layer-6)||seq>4*c.n_layer+2)return -24;
         switch(op){
         case 1:
             cross(il);
@@ -2929,7 +2929,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool verify
             break;
         case 7:
             if(bound906){
-                q906bind::dispatch(bound906,80,[&](const std::string &prefix){hc_pre(prefix,hres_.as<float>(),nt,false,pend);});
+                q906bind::dispatch(bound906,2*c.n_layer,[&](const std::string &prefix){hc_pre(prefix,hres_.as<float>(),nt,false,pend);});
                 ++count906;
             }else hc_pre("output_hc_",hres_.as<float>(),nt,false,pend);
             break;
@@ -2949,10 +2949,10 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool verify
             if(il==c.ple_layer)go(1,il,0);
             go(2,il,mode);go(c.is_recr[il]?3:4,il,mode);go(5,il,0);go(6,il,il<16?45:il<24?46:56);
         }
-        go(7,40,0);go(8,40,nt);
+        go(7,c.n_layer,0);go(8,c.n_layer,nt);
     }
-    if(bound906 && count906!=81)throw std::runtime_error("906 incomplete binding");
-    if(seq122!=163)throw std::runtime_error("122 stage order");
+    if(bound906 && count906!=unsigned(2*c.n_layer+1))throw std::runtime_error("906 incomplete binding");
+    if(seq122!=4*c.n_layer+3)throw std::runtime_error("122 stage order");
     ++book122[mode];book122[3+mode]+=nt;
     for(int i=1;i<=8;i++)book122[5+i]+=graph.receipt[i];
 
@@ -3372,6 +3372,7 @@ bool Qwen35::q4_moe(int il, int nt, bool w2_verify) {
     // The first fused path changed greedy output for Q5_K_XL's all-Q6_K layers, so they stay on layer_moe,
     // unless q4_r11_names packed them for G9_Q6_EXACT (qwen4_q6x.inc). Readers inherit the owner's layout.
     const bool q6x = tg == GGML_TYPE_Q6_K && Wg.L.r11 && Wu.L.r11 && Wd.L.r11 && td == GGML_TYPE_Q6_K;
+    const bool q4x = tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q4_K && Wg.L.r11 && Wu.L.r11 && Wd.L.r11;   // qwen4_q4x.inc
     if (tg == GGML_TYPE_Q6_K && !q6x) {
         static const bool requested = getenv("G9_Q6_FUSE") && atoi(getenv("G9_Q6_FUSE")) != 0;
         if (requested) {
@@ -3382,7 +3383,7 @@ bool Qwen35::q4_moe(int il, int nt, bool w2_verify) {
     }
     if (e8) { if (!q8e(Wg, E, F) || !q8e(Wu, E, F) || !q8e(Wd, F, E) || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes) return false; }
     else {
-    if (!(tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K || q6x) || !(td == GGML_TYPE_Q5_K || td == GGML_TYPE_Q6_K)) return false;
+    if (!(tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K || q6x) || !(td == GGML_TYPE_Q5_K || td == GGML_TYPE_Q6_K || (q4x && NE <= 256 && nt <= 64))) return false;
     if (!kq(Wg, tg, E, F) || !kq(Wu, tg, E, F) || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes || !kq(Wd, td, F, E)) return false;
     }
     const ggml_type ts = Sg.L.type;   // the shared expert: Q8_0, or Q5_K (blk.40, the MTP layer)
@@ -3400,7 +3401,7 @@ bool Qwen35::q4_moe(int il, int nt, bool w2_verify) {
                                                 : Vv(L(il, "ffn_gate_inp.weight"));
     const float * ws = Vv(L(il, "ffn_gate_inp_shexp.weight"));
     static const bool droute=!getenv("G9_DROUTE") || atoi(getenv("G9_DROUTE"));
-    const uint4 *draft41=droute && il==40 && !live40 && nt>=1 && nt<=8 && nt!=7 && mnb_>=8 && r1 && NE==256 && K==8 && E==2048 && ws && !packed_router && !o_.reader && !q6x
+    const uint4 *draft41=droute && il==c.n_layer && !live40 && nt>=1 && nt<=8 && nt!=7 && mnb_>=8 && r1 && NE==256 && K==8 && E==2048 && ws && !packed_router && !o_.reader && !q6x
         ? route212::draft_router(router_weights,st_) : nullptr;
     if(draft41){   // one token runs the two-token kernel; its second column is spare
         float *lg=mlog_.as<float>();const float sc=c.expert_weights_scale;
@@ -3409,7 +3410,8 @@ bool Qwen35::q4_moe(int il, int nt, bool w2_verify) {
 #undef D41
         G9_CK(hipGetLastError());
     } else
-    if (packed_router && q4_plain_step_ && nt == 1 && r1 && NE == 256 && K == 8 && ws) {
+    if (q4x) q4x_router(nt, router_weights, packed_router != nullptr, x, NE, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, st_);
+    else if (packed_router && q4_plain_step_ && nt == 1 && r1 && NE == 256 && K == 8 && ws) {
         q4_router_v2::k_parallel_router<<<65, 256, 0, st_>>>(packed_router, x, NE, mlog_.as<float>(),
                                                            K, c.expert_weights_scale, ws, ids, wts, sg, 0);
         G9_CK(hipGetLastError());
@@ -3441,12 +3443,12 @@ bool Qwen35::q4_moe(int il, int nt, bool w2_verify) {
             const bool want212=arm212 && live40 && nt>=2 && nt<=8 &&
                 (route212::s.mask&(1u<<nt))!=0;
             if(want212){
-                route212::must(live40==nt && c.n_layer==40 && il>=0 && il<40 && c.qwen4 &&
+                route212::must(live40==nt && (c.n_layer==40 || c.n_layer==48) && il>=0 && il<c.n_layer && c.qwen4 &&
                     !o_.reader && !split_ && !comm_ && !rs_ && !o_.share &&
                     !g_q4_slots && o_.n_slots==1 && o_.replicas==1 && mtp_on_ &&
                     nrb==65 && NE==256 && K==8 && E==2048 && F==512 && !e8 && !q6x &&
                     !packed_router && q4_router_slot_.empty() && q4_packed_routers_.p &&
-                    q4_packed_routers_.n>=40ull*1048576 && ws && router_weights && x && mnb_>=nt &&
+                    q4_packed_routers_.n>=size_t(c.n_layer)*1048576 && ws && router_weights && x && mnb_>=nt &&
                     ((uintptr_t(q4_packed_routers_.p)|uintptr_t(ws)|uintptr_t(x)|uintptr_t(router_weights))&15u)==0);
                 const bool proof=route212::s.proof;
                 if(proof){
@@ -3523,6 +3525,10 @@ bool Qwen35::q4_moe(int il, int nt, bool w2_verify) {
             q6x_moe(nt, Wg, Wu, Wd, Sg, Su, Sd, ids, wts, sg, y8, hq, shq, out, st_);
             return true;
         }
+        if (q4x) {
+            q4x_moe(nt, Wg, Wu, Wd, Sg, Su, Sd, ids, wts, sg, y8, hq, shq, out, st_);
+            return true;
+        }
         if (nt==1 && il==c.n_layer && !live40 && tg==GGML_TYPE_Q4_K && (td==GGML_TYPE_Q5_K||td==GGML_TYPE_Q6_K) && expert_join_on(1,false,td==GGML_TYPE_Q5_K) &&
             q4_w2_pair_layout(tight(Wg.L),false) && q4_w2_pair_layout(tight(Wu.L),false) && q4_w2_pair_layout(Sg.L,true) && q4_w2_pair_layout(Su.L,true) && Sd.L.rg_bytes==34816 &&
             (td==GGML_TYPE_Q5_K ? Wd.L.W==44&&Wd.L.rg_bytes==22528&&tight(Wd.L).mat_bytes==720896 : q4_w2_q6_down_layout(tight(Wd.L),Sd.L))){
@@ -3556,7 +3562,7 @@ bool Qwen35::q4_moe(int il, int nt, bool w2_verify) {
            (gate5 ? q5_w2_pair_layout(tight(Wg.L))&&q5_w2_pair_layout(tight(Wu.L)) : tg==GGML_TYPE_Q4_K&&q4_w2_pair_layout(tight(Wg.L),false)&&q4_w2_pair_layout(tight(Wu.L),false)) &&
            q4_w2_pair_layout(Sg.L,true) && q4_w2_pair_layout(Su.L,true) && Sd.L.rg_bytes==34816 &&
            (down5 ? Wd.L.W==44&&Wd.L.rg_bytes==22528&&tight(Wd.L).mat_bytes==720896 : q4_w2_q6_down_layout(tight(Wd.L),Sd.L))){
-            if(!gate5){if(++n40>24)throw std::runtime_error("joined experts count");++totals40[nt];}
+            if(!gate5){if(++n40>(c.n_layer==40?24:c.n_layer))throw std::runtime_error("joined experts count");++totals40[nt];}
             if(test56)++hist56[nt][gate5];
             if(paired5){++n25;++total25;}
             static thread_local unsigned said=0;if(!(said&(1u<<nt))){said|=1u<<nt;fprintf(stderr,"EXPERT JOIN width %d\n",nt);}
@@ -3571,7 +3577,7 @@ bool Qwen35::q4_moe(int il, int nt, bool w2_verify) {
                (tg!=GGML_TYPE_Q5_K || !q5_w2_pair_layout(tight(Wg.L)) || !q5_w2_pair_layout(tight(Wu.L)))))
                 throw std::runtime_error("56 guard");
             if(q4){
-                if(++n40>24)throw std::runtime_error("56 gate");
+                if(++n40>(c.n_layer==40?24:c.n_layer))throw std::runtime_error("56 gate");
                 ++totals40[nt];
             }
             static const bool ck56=getenv("G9_LAB_COMPARE40")!=nullptr;
@@ -3598,7 +3604,7 @@ bool Qwen35::q4_moe(int il, int nt, bool w2_verify) {
         }else if(test40){
             if(live40!=nt || nt<2 || nt>8 || nt==7 || il>=c.n_layer || paired5 || paired!=(nt==2) ||
                !q4_w2_pair_layout(tight(Wg.L),false) || !q4_w2_pair_layout(tight(Wu.L),false) ||
-               !q4_w2_pair_layout(Sg.L,true) || !q4_w2_pair_layout(Su.L,true) || ++n40>24)
+               !q4_w2_pair_layout(Sg.L,true) || !q4_w2_pair_layout(Su.L,true) || ++n40>(c.n_layer==40?24:c.n_layer))
                 throw std::runtime_error("40 gate layout");
             ++totals40[nt];
             static const bool check40=getenv("G9_LAB_COMPARE40")!=nullptr;
@@ -3692,6 +3698,16 @@ bool Qwen35::q4_moe(int il, int nt, bool w2_verify) {
                 throw std::runtime_error("Q5 waves layout");
             q5_waves::launch(nt,il,st_,Wd.d,a.mat_bytes,a.rg_bytes,ids,wts,sg,hq,
                             Sd.mat(0),b.rg_bytes,shq,out);
+        }else if(td==GGML_TYPE_Q4_K){   // 4-bit gates and a 4-bit down: the ordinary gate unless a fast one ran, then the packed down
+            const bool many=nt>1;
+            if(!paired && !test40){
+                auto *gu=many?k_q4_r11_gu<GGML_TYPE_Q4_K,true,false>:r19_ic()?k_q4_r11_gu<GGML_TYPE_Q4_K,false,true>:k_q4_r11_gu<GGML_TYPE_Q4_K,false,false>;
+                gu<<<many?dim3(nt,9,8):dim3(8,9),512,0,st_>>>(Wg.d,Wu.d,Wg.L.mat_bytes,Wg.L.rg_bytes,ids,y8,Sg.mat(0),Su.mat(0),Sg.L.rg_bytes,hq,shq);
+                G9_CK(hipGetLastError());
+            }
+            auto *dn=many?k_q4_r11_down<GGML_TYPE_Q4_K,true,false,false>:k_q4_r11_down<GGML_TYPE_Q4_K,false,false,false>;
+            dn<<<many?dim3(nt,32):dim3(32,1),576,0,st_>>>(Wd.d,Wd.L.mat_bytes,Wd.L.rg_bytes,ids,wts,sg,hq,Sd.mat(0),Sd.L.rg_bytes,shq,out);
+            G9_CK(hipGetLastError());
         }else{
             run(nt, Wg, Wu, Wd, Sg, Su, Sd, ids, wts, sg, y8, hq, shq, out, st_, paired || test40);
         }

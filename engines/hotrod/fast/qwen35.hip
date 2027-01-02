@@ -3647,6 +3647,8 @@ static bool q4_r11_mmq_ok(const V4Layout & v) {
 }
 
 // Opt in a whole layer at a time, before the one and only upload. Never repack shared or draft weights.
+// G9_Q4_DOWN4: 4-bit down matrices packed too (Agnes), run by qwen4_q4x.inc in layer_moe's rounding. 0: left as they are
+static bool down4(const QwenConfig & c) { static const bool on = !getenv("G9_Q4_DOWN4") || atoi(getenv("G9_Q4_DOWN4")); return on && c.n_layer == 48; }
 static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig & c, int from = 0, int to = -1) {
     std::set<std::string> names;
     const char * flag = getenv("G9_R11_PACK");
@@ -3666,12 +3668,14 @@ static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig &
         const auto & g = f.at(L(i, "ffn_gate_exps.weight")), & u = f.at(L(i, "ffn_up_exps.weight")), & d = f.at(L(i, "ffn_down_exps.weight"));
         const bool exact = q6x && g.type == GGML_TYPE_Q6_K && d.type == GGML_TYPE_Q6_K;
         if (g.type != u.type || !(g.type == GGML_TYPE_Q4_K || g.type == GGML_TYPE_Q5_K || exact) ||
-            !(d.type == GGML_TYPE_Q5_K || d.type == GGML_TYPE_Q6_K)) continue;
+            !(d.type == GGML_TYPE_Q5_K || d.type == GGML_TYPE_Q6_K || (d.type == GGML_TYPE_Q4_K && g.type == GGML_TYPE_Q4_K && down4(c)))) continue;
         if (!fits(g, E, F, ne) || !fits(u, E, F, ne) || !fits(d, F, E, ne) ||
             !fits(f.at(L(i, "ffn_gate_shexp.weight")), E, F, 1) || !fits(f.at(L(i, "ffn_up_shexp.weight")), E, F, 1) ||
             !fits(f.at(L(i, "ffn_down_shexp.weight")), F, E, 1)) continue;
         // Q6x replays these stock reductions. Leave other wave tunings on layer_moe.
-        if (exact && (mv_q8_waves(weight_layout(g), true) != 3 ||
+        const bool four = g.type == GGML_TYPE_Q4_K && d.type == GGML_TYPE_Q4_K;   // qwen4_q4x.inc: the same, 2 waves for down
+        if (four && mv_q8_waves(weight_layout(d), true) != 2) continue;
+        if ((exact || four) && (mv_q8_waves(weight_layout(g), true) != 3 ||
                       mv_q8_waves(weight_layout(f.at(L(i, "ffn_gate_shexp.weight"))), false) != 8 ||
                       mv_q8_waves(weight_layout(f.at(L(i, "ffn_down_shexp.weight"))), false) != 8)) continue;
         names.insert({g.name, u.name, d.name});
@@ -3764,7 +3768,8 @@ struct Item{
 struct Table{
     const void *model=nullptr;
     const void *stream=nullptr;
-    Item slots[81];
+    Item slots[97];
+    int n=81;   // two a layer and the last: 81, or 97 with 48 layers
 };
 static thread_local Table *table=nullptr;
 static thread_local const Item *active=nullptr;
@@ -3788,16 +3793,16 @@ static bool layout(const DevMat &m,int k,int n){
 struct Span { uintptr_t p; size_t n; };
 static void add(Span *sp,int &count,const void *data,size_t bytes){
     uintptr_t p=reinterpret_cast<uintptr_t>(data);
-    need(p && !(p&3u) && bytes && p<=UINTPTR_MAX-bytes && count<243,"906 mixer span");
+    need(p && !(p&3u) && bytes && p<=UINTPTR_MAX-bytes && count<291,"906 mixer span");
     for(int j=0;j<count;++j)
         need(p+bytes<=sp[j].p || sp[j].p+sp[j].n<=p,"906 mixer overlap");
     sp[count++]={p,bytes};
 }
 template<class Prefix,class Matrix,class Vector>
 static void resolve(Table &t,bool proof,Prefix prefix,Matrix matrix,Vector vector){
-    Span spans[243];int count=0;
-    for(int i=0;i<81;++i){
-        const bool inject=i<80;
+    Span spans[291];int count=0;
+    for(int i=0;i<t.n;++i){
+        const bool inject=i<t.n-1;
         std::string p=prefix(i);
         const DevMat &d=matrix(p+(inject?"down_inject.weight":"down.weight"));
         const DevMat &u=matrix(p+"up.weight");
@@ -3815,16 +3820,16 @@ static void resolve(Table &t,bool proof,Prefix prefix,Matrix matrix,Vector vecto
             b={p,&d,&u,d.d,u.d,n,inject};
         }
     }
-    need(proof || count==243,"906 mixer count");
+    need(proof || count==3*t.n,"906 mixer count");
 }
 template<class Prefix,class Matrix,class Vector>
-static Table *prepare(const void *model,const void *stream,bool proof,
+static Table *prepare(const void *model,const void *stream,bool proof,int n,
                       Prefix prefix,Matrix matrix,Vector vector){
-    need(model && stream && !active,"906 mixer scope");
+    need(model && stream && !active && (n==81 || n==97),"906 mixer scope");
     if(table && (table->model!=model || table->stream!=stream))invalidate(table->model);
     if(!table){
         Table *fresh=new Table;
-        fresh->model=model;fresh->stream=stream;
+        fresh->model=model;fresh->stream=stream;fresh->n=n;
         try {resolve(*fresh,false,prefix,matrix,vector);}
         catch(...){delete fresh;throw;}
         table=fresh;
@@ -3846,7 +3851,7 @@ struct Call{
 };
 template<class Work>
 static inline void dispatch(Table *t,int i,Work work){
-    need(t && t==table && unsigned(i)<81,"906 mixer slot");
+    need(t && t==table && i>=0 && i<t->n,"906 mixer slot");
     const auto &b=t->slots[i];
     Call scope(b);
     work(b.prefix);
@@ -3967,9 +3972,9 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     // Separate use of packed_router_names is forbidden. Retain the owner's normal allocation lifetime.
     if(getenv("G9_ROUTE212")){
         if(!getenv("G9_Q906_LONG_MEMORY") || strcmp(getenv("G9_Q906_LONG_MEMORY"),"1") ||
-           !o.load_mtp || o.mtp_path.empty() || o.plain_q4_opt || packed_router ||
+           !o.load_mtp || (o.mtp_path.empty() && c.n_layer==40) || o.plain_q4_opt || packed_router ||
            !packed_router_names.empty() || !q4_router_slot_.empty() || q4_packed_routers_.p ||
-           !c.qwen4 || c.n_layer!=40 || c.n_embd!=2048 || c.n_expert!=256 || c.n_expert_used!=8 ||
+           !c.qwen4 || (c.n_layer!=40 && c.n_layer!=48) || c.n_embd!=2048 || c.n_expert!=256 || c.n_expert_used!=8 ||
            split_ || comm_ || o.share || o.reader || o.n_slots!=1 || o.replicas!=1 || !f.low_rank.empty())
             throw std::runtime_error("212 unsupported profile");
         hipDeviceProp_t prop212{};int device212=-1;
@@ -3979,12 +3984,12 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
            (prop212.gcnArchName[6] && prop212.gcnArchName[6]!=':'))
             throw std::runtime_error("212 device");
         auto exact212=q4_load_packed_routers();
-        bool complete212=exact212.size()==40 && q4_router_slot_.size()==40 &&
-            q4_packed_routers_.p && q4_packed_routers_.n>=40ull*1048576;
-        for(int j=0;j<40 && complete212;++j)complete212=q4_router_slot_[j]==j;
+        bool complete212=int(exact212.size())==c.n_layer && int(q4_router_slot_.size())==c.n_layer &&
+            q4_packed_routers_.p && q4_packed_routers_.n>=size_t(c.n_layer)*1048576;
+        for(int j=0;j<c.n_layer && complete212;++j)complete212=q4_router_slot_[j]==j;
         q4_router_slot_.clear();
         if(!complete212)throw std::runtime_error("212 inexact or incomplete router set");
-        fprintf(stderr,"PACK212 40 41943040\n");
+        fprintf(stderr,"PACK212 %d %d\n",c.n_layer,c.n_layer*1048576);
     }
     auto is_mat = [&](const TensorInfo & t) { return qwen35_is_mat(t, c.qwen4); };
     auto far_layer = [&](const TensorInfo & t) { return split_ && t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) < split_; };
@@ -4024,7 +4029,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                 if (b < 0 || ((!o.load_mtp || ext_head) && b >= n_trunk)) return true;   // ext_head: --mtp-file replaces the built-in head
             }
             return far_layer(t);
-        }, true, cut, ts_rank_, (split_ && !fast_split()) || comm_ ? std::set<std::string>{} : q4_r11_names(f, c));
+        }, true, cut, ts_rank_, (split_ && !fast_split()) || comm_ ? std::set<std::string>{} : q4_r11_names(f, c, 0, c.n_layer + (c.n_layer == 48 && c.qwen4 && c.has_mtp && o.load_mtp && !ext_head)));
     trunk_extra = expert_extra();
     if (split_) {
         DevScope d(dev_far_);
@@ -4297,7 +4302,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         p.ts_home_ = ts_.get();
     }
     ds_init();
-if(o_.n_ctx==147456){
+if(o_.n_ctx==147456 && c.n_layer==40){
         const char *flag=std::getenv("G9_Q906_LONG_MEMORY");
         if(!flag || std::strcmp(flag,"1") || pm_!=1024 || !mtp_on_ || !mf_ ||
            kvh_ || kvq8_ || !qsa_on_ || !idx_on_ || qsa_dense_ || qsa_W_!=147456 ||
@@ -6289,7 +6294,7 @@ bool Qwen35::ds_head(const DevMat & Wo, const float * x) {
     const DraftTail t = cut && draft_special_on() ? draft_tail(spg_, DraftShort::CUT, ds_.V) : DraftTail();
     dtail_ = DraftTail();
     const bool eligible=o_.n_slots==1 && o_.replicas==1 &&
-        c_.qwen4 && c_.n_layer==40 && c_.hc==4 && c_.n_embd==2048 &&
+        c_.qwen4 && (c_.n_layer==40 || c_.n_layer==48) && c_.hc==4 && c_.n_embd==2048 &&
         !split_ && !comm_ && !rs_ && !ts_fan() && !o_.reader && !o_.share &&
         !card_shared && !kvh_ && !kvq8_ && !g_q4_slots && !mtp_fill_ &&
         !cut && !t.n && ds_.V==248320 && ds_.K==2048 && ds_.groups()==970 &&

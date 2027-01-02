@@ -1292,7 +1292,7 @@ bool proof_start18(int n,float *R,float *&r,float *&i,float *&x,block_q8_1 *&q,h
         once21=true;
         auto start=std::chrono::steady_clock::now();
         size_t freeb,tot;G9_CK(hipMemGetInfo(&freeb,&tot));
-        if(tot<30ull*1024*1024*1024||freeb<1024ull*1024*1024)throw std::runtime_error("18 space");
+        if(tot<30ull*1024*1024*1024||freeb<(getenv("G9_LAB_COMPARE18")||!getenv("G9_LINE80_LAYERS")?1024ull:128ull)*1024*1024)throw std::runtime_error("18 space");
         if(getenv("G9_LAB_COMPARE18")){
             G9_CK(hipMalloc((void**)&ref18,sizeof(Ref18)));
             G9_CK(hipMemsetAsync(ref18,0,sizeof(Ref18),st));
@@ -1307,7 +1307,7 @@ bool proof_start18(int n,float *R,float *&r,float *&i,float *&x,block_q8_1 *&q,h
 }
 void trial_step18(int nt,const uint8_t *Wd,const uint8_t *Wu,float *R,const float *bo,const float *inj,float *inn,const float *nw,float *hl,float *sc,float eps,float *xo,block_q8_1 *qo,hipStream_t st){
     int k=count18++;
-    if(k>=80||trial18!=nt)throw std::runtime_error("18 count");
+    if(k>=96||trial18!=nt)throw std::runtime_error("18 count");
     if((nt==5||nt==6)&&mix_join_on(nt)&&live40==nt&&duo_enabled(nt)&&!duo_proof(nt)&&!ref18){duo_count(nt);mix_join(nt,Wd,Wu,R,bo,inj,inn,nw,hl,sc,eps,xo,qo,st);return;}
 
 

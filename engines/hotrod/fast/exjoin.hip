@@ -1207,21 +1207,24 @@ void expert_join(int nt,bool g5,bool d5,const uint8_t*wg,const uint8_t*wu,const 
   G9_CK(hipGetLastError());}
 // second copies of the matrices, in the order one moving line reads them
 // of the 30 input projections these many get a second copy: MEM906 leaves room for 8 beside the middle copy, 30 needs every width in line order
-static int ins_n(){static const int n=getenv("G9_LINE80_IN")?std::min(30,std::max(0,atoi(getenv("G9_LINE80_IN")))):8;return n;}
-bool line80_all(){return ins_n()==30;}   // six and eight tokens then read the original weights
+// G9_LINE80_LAYERS=48: a model of 48 layers (three in four are linear), not 40
+static int line_layers(){static const int n=getenv("G9_LINE80_LAYERS")&&atoi(getenv("G9_LINE80_LAYERS"))==48?48:40;return n;}
+static int ins_n(){static const int n=getenv("G9_LINE80_IN")?std::min(line_layers()*3/4,std::max(0,atoi(getenv("G9_LINE80_IN")))):8;return n;}
+bool line80_all(){return ins_n()==line_layers()*3/4;}   // six and eight tokens then read the original weights
 // G9_LINE_GUESS=1: the guess layer too, and one token
 bool line_guess(){static const bool on=getenv("G9_LINE_GUESS")&&atoi(getenv("G9_LINE_GUESS"));return on;}
-static uint8_t*line_copy(const uint8_t*key,size_t n,bool&fresh){static thread_local const uint8_t*had[96]={};static thread_local uint8_t*to[96]={};static thread_local int k=0;static thread_local uint8_t*ar=nullptr;static thread_local size_t used=0;static thread_local bool no=false;
-  const size_t cap=((size_t)ins_n()*192*32+(size_t)(line_guess()?42:40)*32*64+(size_t)(line_guess()?11:10)*144*32)*4352;fresh=false;
+static uint8_t*line_copy(const uint8_t*key,size_t n,bool&fresh){static thread_local const uint8_t*had[112]={};static thread_local uint8_t*to[112]={};static thread_local int k=0;static thread_local uint8_t*ar=nullptr;static thread_local size_t used=0;static thread_local bool no=false;
+  const size_t cap=((size_t)ins_n()*192*32+(size_t)(line_layers()+(line_guess()?2:0))*32*64+(size_t)(line_layers()/4+(line_guess()?1:0))*144*32)*4352;fresh=false;
   for(int i=0;i<k;i++)if(had[i]==key)return to[i];
   if(no)return nullptr;
+  if(!ar&&line_layers()==48){size_t fr=0,tt=0;if(hipMemGetInfo(&fr,&tt)||fr<cap+(size_t(700)<<20)){(void)hipGetLastError();no=true;fprintf(stderr,"qwen4: no card memory for the line copy of the weights (%.2f GB, %.2f free): a shorter --ctx gives it room\n",cap/1e9,fr/1e9);return nullptr;}}
   if(!ar&&hipMalloc((void**)&ar,cap)){(void)hipGetLastError();ar=nullptr;no=true;fprintf(stderr,"qwen4: no card memory for the line copy of the weights\n");return nullptr;}
-  if(k==96||used+n>cap){no=true;fprintf(stderr,"qwen4: the line copy of the weights is full\n");return nullptr;}
+  if(k==112||used+n>cap){no=true;fprintf(stderr,"qwen4: the line copy of the weights is full\n");return nullptr;}
   had[k]=key;to[k]=ar+used;used+=n;fresh=true;return to[k++];}
 static bool line_width(const char*env,int nt){const char*w=getenv(env)?getenv(env):"23";return nt>1&&nt<9&&nt!=7&&strchr(w,'0'+nt)!=nullptr;}
 bool line80(const uint8_t*W,const void*y,unsigned ys,float*out,int64_t os,unsigned nsb,unsigned groups,int nt,hipStream_t st){static const bool on=getenv("G9_LINE80")&&atoi(getenv("G9_LINE80"));static const unsigned ws=[]{unsigned m=0;for(int i=2;i<9;i++)if(line_width("G9_LINE80_W",i))m|=1u<<i;return m;}();
   if(!on||!(nt==1?line_guess():ws>>nt&1)||!((nsb==32&&groups==192&&nt<6)||(nsb==64&&groups==32)))return false;
-  if(nsb==32){static thread_local const uint8_t*in[30]={};const int I=ins_n();int i=0;while(i<I&&in[i]&&in[i]!=W)i++;if(i==I)return false;in[i]=W;}
+  if(nsb==32){static thread_local const uint8_t*in[36]={};const int I=ins_n();int i=0;while(i<I&&in[i]&&in[i]!=W)i++;if(i==I)return false;in[i]=W;}
   bool f;uint8_t*d=line_copy(W,(size_t)groups*nsb*4352,f);if(!d)return false;
   if(f)pl_convert2<<<groups*nsb,64,0,st>>>(W,d,nsb,32u,0u,1);
   auto*k=nt==1?pl_line2<1,false>:nt==2?pl_line2<2,false>:nt==3?pl_line2<3,false>:nt==4?pl_line2<4,false>:nt==5?pl_line2<5,false>:nt==6?pl_line2<6,false>:pl_line2<8,false>;k<<<32,512,nt==1?40000:0,st>>>(d,y,ys,out,os,nsb==32?6u:2u,nsb==32?1u:2u,32u,nullptr);G9_CK(hipGetLastError());return true;}

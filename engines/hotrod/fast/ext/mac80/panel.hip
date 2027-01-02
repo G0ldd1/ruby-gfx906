@@ -33607,7 +33607,8 @@ bool r22_seg(const DevMat & Wd, const void * y, int64_t ys, float * out, int64_t
 #define R22_N(N) case N: if (P == 1) R22_P(N, 1); else if (P == 4) R22_P(N, 4); else R22_P(N, 2); return true
 #define PACK_P(N, PP) k_row42<N, PP><<<(unsigned) L.n_rg, 64 * (8 / PP), ld, s>>>(Wd.d, panel, (unsigned) (nt * L.nsb_full * 64), out, os, (unsigned) L.nsb_full, rot)
 #define SHADOW_P(N, PP) k_mv_r22_seg<N, PP><<<(unsigned) L.n_rg, 64 * (8 / PP), ld, s>>>(Wd.d, y, (unsigned) (ys * Q8_BYTES), scratch20, shadowStride20, (unsigned) L.nsb_full, rot)
-    if(live40){
+    const bool table=L.K==2048&&(L.N==8192||L.N==2048);   // the word table's key and value in 8 bits (Agnes): the ordinary kernel
+    if(live40&&!table){
       if(live40!=nt||nt<2||nt>8||nt==7||(P!=1&&P!=2)||os<L.N||os>16777216||
          flag20!=(nt>=4?nt:0)||ys<L.K/32||ys>65536||L.nsb_full!=L.K/64||
          !((L.K==2048&&L.N==12288)||(L.K==4096&&L.N==2048))||
@@ -33650,7 +33651,7 @@ bool r22_seg(const DevMat & Wd, const void * y, int64_t ys, float * out, int64_t
       return true;
     }
 
-    if(flag20){
+    if(flag20&&!table){
       if(nt!=flag20 || nt<4 || nt>8 || nt==7 || (P!=1 && P!=2) || os<L.N || os>16777216 ||
          ys<L.K/32 || ys>65536 || L.nsb_full!=L.K/64 ||
          !((L.K==2048 && L.N==12288)||(L.K==4096 && L.N==2048)))throw std::runtime_error("43 projection layout");

@@ -6,6 +6,7 @@
 #include "config.h"
 #include "qwen35.h"
 #include "fit.h"
+#include "fast.h"
 #include "mtp_head.h"
 #include "spec_ctl.h"
 #include "device.h"
@@ -27,8 +28,9 @@ extern thread_local int redo330;
 
 namespace {
 
-// UD-Q4_K_XL only: the fast steps read its weights in an order of their own
-constexpr const char * Q4_PRINT = "25504330ba88feb8";
+// these two files only: the fast steps read their weights in an order of their own
+constexpr const char * Q4_PRINT = "25504330ba88feb8";      // Qwen4-35B-A3B UD-Q4_K_XL
+constexpr const char * AGNES_PRINT = "4849aeae09ecd1d0";   // Agnes 3.1 Flash Q4_K_M: the same layers, eight of them repeated, and a guesser in the file
 const char * const Q4_ENV[][2] = {
     {"G9_Q4_CHAIN", "0"}, {"G9_Q4_W2_DENSE", "0"}, {"G9_Q4_ROUTER_PACKED", "0"}, {"G9_Q4_PLAIN_DENSE", "0"}, {"G9_Q4_R27_TILE32", "0"},
     {"G9_R11_PACK", "1"}, {"G9_R13_GDN", "1"}, {"G9_R19_IC", "1"}, {"G9_R20_GDN", "1"}, {"G9_R22_SEG", "1"}, {"G9_R17_COMMIT", "1"}, {"G9_R25_ASM", "1"},
@@ -80,11 +82,13 @@ class Q4 final : public g9plug::Engine, public g9plug::ImageReader, public g9plu
         int kept = 0;
     };
     // why the fast steps cannot run here; empty: they can. Without them the engine runs Ruby's own kernels
-    static std::string no_fast(const g9plug::Want & w, bool head) {
+    static std::string no_fast(const g9plug::Want & w, bool guesses, bool separate) {
         const auto set = [](const char * v) { const char * e = getenv(v); return e && *e && strcmp(e, "0"); };
         if (getenv("G9_HOTROD_FAST") && !atoi(getenv("G9_HOTROD_FAST"))) return "G9_HOTROD_FAST=0";
-        if (w.print != Q4_PRINT) return "they are for UD-Q4_K_XL only";
-        if (!head) return "they need the separate MTP head file (docs/mtp-head.md) and --mtp 1 or more";
+        const bool agnes = w.print == AGNES_PRINT;
+        if (w.print != Q4_PRINT && !agnes) return "they are for Qwen4-35B-A3B UD-Q4_K_XL and Agnes 3.1 Flash Q4_K_M only";
+        if (!agnes && !(guesses && separate)) return "they need the separate MTP head file (docs/mtp-head.md) and --mtp 1 or more";
+        if (agnes && (!guesses || separate)) return "they need the MTP head in the file, and --mtp 1 or more";
         if (w.slots != 1) return "one chat only (--slots 1)";
         if (w.kv_q8) return "--kv q8";
         if (set("G9_SPLIT")) return "G9_SPLIT";
@@ -101,8 +105,9 @@ public:
         f_.open(w.path);
         mc_ = load_config(f_);
         ms_ = settings(f_, mc_, w, mtp_);
-        const std::string no = no_fast(w, ms_.depth > 0 && !mtp_.empty());
+        const std::string no = no_fast(w, ms_.depth > 0, !mtp_.empty());
         fast_ = no.empty();
+        if (fast_ && w.print == AGNES_PRINT) { setenv("G9_LINE80_LAYERS", "48", 1); setenv("G9_LINE80_IN", "36", 0); fast_apply(); }   // the model classes know Qwen4s files only, and turn G9_FASTs switches on for no other
         if (fast_) for (const auto & v : Q4_ENV) setenv(v[0], v[1], 0);
         fprintf(stderr, "hotrod: fast steps %s%s\n", fast_ ? "on" : "off: ", no.c_str());
         rule_ = fast_ && ms_.depth > 0 && !(getenv("G9_HOTROD_RULE") && !atoi(getenv("G9_HOTROD_RULE")));
@@ -127,7 +132,8 @@ public:
         MtpSettings ms{};
         const MtpHead hd = resolve_mtp_head(w.path, f, mc.qwen, w.mtp_file);
         const char * v = getenv("G9_MTP_VOCAB"), * g = getenv("G9_MTP_GAP");
-        fprintf(stderr, "qwen4: %s\n", mtp_settings(hd, mc.qwen.has_mtp || !hd.path.empty(), w.drafts, g ? (float) atof(g) : -1.f, v ? atoi(v) : -1, true, true, ms).c_str());
+        const int drafts = w.drafts < 0 && w.print == AGNES_PRINT ? 4 : w.drafts;   // the head lookup knows no default for a head inside Agnes's file
+        fprintf(stderr, "qwen4: %s\n", mtp_settings(hd, mc.qwen.has_mtp || !hd.path.empty(), drafts, g ? (float) atof(g) : -1.f, v ? atoi(v) : -1, true, true, ms).c_str());
         if (ms.depth > NM - 1) ms.depth = NM - 1;
         path = ms.depth > 0 ? hd.path : "";
         return ms;
