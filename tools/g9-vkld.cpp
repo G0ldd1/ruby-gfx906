@@ -5,7 +5,7 @@
 // --ref: llama.cpp (vendored, CPU) runs every case with its own mtmd evaluation (encoder, positions, chunking),
 //        greedy-generates N tokens and writes their logits to REF.vref.
 // else:  Ruby (our prefill_embd / decode, the same CPU encoder) runs every case, teacher-forced on the reference's
-//        tokens, and reports KLD(llama.cpp || Ruby) and same-top over those positions, per case and overall.
+//        tokens (a .mp4 / .webm / .mkv / .avi / .mov file is read as a video), and reports KLD(llama.cpp || Ruby) and same-top over those positions, per case and overall.
 #include "gguf_file.h"
 #include "config.h"
 #include "qwen35.h"
@@ -61,6 +61,22 @@ static std::vector<Case> load_cases(const std::string & path) {
     return cs;
 }
 
+// a video file (by its name) is laid out by Ruby's video path at mtmd's own sampling, 2 fps and up to 768 frames
+static std::vector<VisionMedia> case_media(const Case & c) {
+    std::vector<VisionMedia> media;
+    for (size_t k = 0; k < c.images.size(); ++k) {
+        const std::string & fn = c.files[k];
+        const size_t dot = fn.rfind('.');
+        const std::string ext = dot == std::string::npos ? "" : fn.substr(dot + 1);
+        VisionMedia vm;
+        vm.bytes = c.images[k];
+        vm.video = ext == "mp4" || ext == "webm" || ext == "mkv" || ext == "avi" || ext == "mov";
+        vm.vo.fps = 2.0f; vm.vo.max_frames = 768;
+        media.push_back(std::move(vm));
+    }
+    return media;
+}
+
 static common_chat_params case_params(const Text & tx, const Vision & vis, const Case & c) {
     std::string content;
     for (size_t i = 0; i < c.images.size(); ++i) content += vis.marker();
@@ -107,7 +123,7 @@ static int run(int argc, char ** argv) {
             llama_context * lctx = llama_init_from_model(model, cp);
             if (!lctx) { fprintf(stderr, "g9-vkld: no llama context\n"); return 1; }
             const auto p = case_params(tx, vis, cases[ci]);
-            mtmd_input_chunks * ch = vis.chunks(p, cases[ci].images);
+            mtmd_input_chunks * ch = vis.chunks(p, case_media(cases[ci]));
             const size_t n_prompt = mtmd_helper_get_n_tokens(ch);
             const auto t0 = clk::now();
             llama_pos np = 0;
@@ -180,7 +196,8 @@ static int run(int argc, char ** argv) {
         in.read((char *) rows.data(), rows.size() * 4);
         if (q) q->reset(); else if (g) g->reset(); else k->reset();
         const auto p = case_params(tx, vis, cases[ci]);
-        auto segs = vis.segments(p, cases[ci].images, n_embd);
+        const std::vector<VisionMedia> media = case_media(cases[ci]);
+        auto segs = vis.segments(p, media, n_embd);
         if (zero) for (auto & sg : segs) if (sg.image) std::fill(sg.embd.begin(), sg.embd.end(), 0.0f);
         int ntok = 0;
         for (auto & s : segs) {
