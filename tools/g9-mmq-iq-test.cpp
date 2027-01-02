@@ -114,6 +114,10 @@ int main() {
     bool ok = test(GGML_TYPE_IQ4_NL, 2688, 1856, 128, 512, 6, s);   // Cascade-3's experts
     ok &= test(GGML_TYPE_IQ4_NL, 1856, 2688, 128, 512, 6, s);
     ok &= test(GGML_TYPE_IQ4_NL, 96, 320, 16, 100, 3, s);           // an odd number of blocks
+    ok &= test(GGML_TYPE_IQ4_NL, 1152, 2304, 128, 512, 8, s);       // Inkling's
+    ok &= test(GGML_TYPE_Q2_0, 1152, 2304, 128, 512, 8, s);
+    for (auto t : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ1_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S})
+        ok &= test(t, 2304, 2304, 128, 512, 8, s);
     for (auto t : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ1_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) {
         ok &= test(t, 768, 4096, 128, 128, 10, s);                  // NemoChonk's, with fewer experts
         ok &= test(t, 4096, 768, 128, 128, 10, s);

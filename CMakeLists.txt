@@ -64,7 +64,7 @@ foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/base_cache.cpp src/cor
 endforeach()
 # the matvecs: mv.hip (the dispatch) and their kernels by family and quant type, so that they compile in parallel. A kernel is
 # instantiated in exactly one of these (src/kernels/mv_common.cuh).
-set(G9_MV_UNITS src/kernels/mv.hip src/kernels/mv_wide.hip src/kernels/mv_ink.hip src/kernels/mv_rs_fold.hip)
+set(G9_MV_UNITS src/kernels/mv.hip src/kernels/mv_wide.hip src/kernels/mv_ink.hip src/kernels/mv_mix.hip src/kernels/mv_rs_fold.hip)
 foreach(u
     generic_small generic_k245 generic_iq1 generic_iq2_x generic_iq2_s generic_iq3_s generic_iq3_xxs generic_q3_k
     generic_q3_k_moe generic_q6_k generic_q6_k_moe fast_iq3_xxs fast_iq3_xxs_moe fast_iq3_s fast_iq3_s_moe fast_iq2_s

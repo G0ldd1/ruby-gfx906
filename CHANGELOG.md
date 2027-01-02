@@ -22,6 +22,11 @@
 - **Fixed:** after a step that stopped with an error, a prompt of 9 to 26 tokens could start from that step's leftover state.
 - **Fixed:** with more than one slot, a request that arrived right after two chats wrote in the same step could fail with a server error (`PLE906 prompt`).
 
+### Inkling 2 Mini
+
+- One chat writes 12 % faster on IQ3_S (80 to 90 tok/s) and 6 % faster on UD-Q4_K_XL (92 to 98 tok/s), with the same replies. One MI50 at 150 W.
+- `G9_INK_IQ=1 G9_INK_GEMM=1` reads prompts faster on IQ3_S. Off by default, because it changes the sums slightly, within the accuracy limit ([switches](docs/env.md)).
+
 ### Measuring
 
 - **Fixed:** `g9-gen` ignored `G9_VRAM_LIMIT_GB` for Muse Glimmer, Gemma 4, NemoChonk and Flint. Reported by zk35-de.

@@ -57,6 +57,10 @@ bool mv_q8_pair(const DevMat & A, const void * ya, float * oa, const DevMat & B,
 struct F32Jobs { const float * W[4]; const float * x[4]; float * y[4]; int n0[5]; int nj; int K; int nt; };
 // nt columns (1..8; y K / 32 blocks and o N floats apart), each column's sums those of nt = 1
 bool mv_q8_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s, const F32Jobs * f = nullptr, int nt = 1);
+// one column: n <= 4 matrices of one K and any of Q4_K / Q5_K / Q6_K / IQ4_XS (ROW layout, mv_row_mix_ok), and fp32 jobs, in one
+// launch; each row's sums those of its own launch
+bool mv_row_mix_ok(const DevMat & W);
+void mv_row_mix(const DevMat * const * W, const void * const * y, float * const * o, int n, const F32Jobs * f, hipStream_t s);
 // MoE prefill: n items (expert e, row r0) on the device (int pairs), one launch: out rows r0 .. r0 + nt - 1 (os floats
 // apart) = W[e] . y rows r0 .. (ys q8_1 blocks apart), nt = mv_q8_items_nt(W) columns an item (the same per-column
 // arithmetic as mv_q8). v4 quant layouts only: nt 0 / false (nothing run) for ROW or float matrices.

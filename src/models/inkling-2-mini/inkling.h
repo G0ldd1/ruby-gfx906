@@ -11,6 +11,7 @@
 #include <vector>
 #include "config.h"
 #include "dgraph.h"
+#include "gemm.h"
 #include "ink_dflash2.h"
 #include "gguf_file.h"
 #include "model.h"
@@ -18,6 +19,9 @@
 namespace g9 {
 
 bool inkling_is_mat(const TensorInfo & t);   // the tensors Inkling uploads as matrices (Weights::load is_mat)
+
+// up to 4 pieces of the next matrices that blocks beside a small decode step fetch into L2, 16 KB a wave (one.cuh)
+struct InkAhead { const uint8_t * p[4] = {}; int waves[4] = {}; };
 
 struct InkOptions {
     int n_ctx = 4096;
@@ -128,7 +132,10 @@ private:
     void launch_decode();                                   // the decode graph for n_past_ (its input staged)
     void run(const float * in, int nt, bool all);           // the forward pass on the embedded rows in (device), n_past_ unchanged        // curp_ <- visit vi on curp_ (msgs: 4 messages or null)
     float * pool_new();                                    // fresh [T][n_embd] rows for this chunk (stream / block states)
-    void attn_res(const std::vector<const float *> & states, const float * q, int nq, float * out);   // out [nq][T][n]
+    void attn_res(const std::vector<const float *> & states, const float * q, int nq, float * out, const InkAhead & ah = InkAhead{});   // out [nq][T][n]; ah: fetched beside it (one.cuh)
+    bool pass_messages(const std::vector<const float *> & states, float * out);
+    bool one() const;           // this pass is one token and G9_INK_ONE is on
+    void embed_step(int t, float * out);   // step_'s token t embedded on the device
     void control(int nc, const float * const * x, const float * const * msg, const std::string * pre, float * const * out);   // nc <= 4 at once
     void mvx(const DevMat & W, const float * x, float * out);                 // quantizes x ([T][K])
     int seq_cols() const;
@@ -137,10 +144,16 @@ private:
     // the row count padded to 8: rows nt_ .. of out are scratch). False (nothing run): not a MMQ type, or off
     // (G9_INK_DMMQ=0). Rounding differs from the matvec (sequential K): prefill KLD gate.
     bool mmq_dense(const DevMat & W, const void * xq, float * out);
+    // prefill: the K-quant and IQ projections (q, gate, k, v, attn_output) through the int8 GEMM, those on one input together;
+    // the others as mvq. Null when the file has none of these types. On with G9_INK_GEMM=1; else the matvecs.
+    std::unique_ptr<Gemm> gemm_;
+    bool gemm_takes(const DevMat & W) const;
+    int mixed(const DevMat * const * W, const void * const * y, float * const * o, const F32Jobs & f);
+    void project(int n, const DevMat * const * W, const float * const * x, const void * const * xq, float * const * out);
     DevBuf dit_;                  // mmq_dense items for every chunk size 1 .. T_ (dit_sl_ slots each), built for dit_nc_ rows an item
     std::vector<int> dit_h_;
     int dit_nc_ = 0, dit_sl_ = 0;
-    void rms_q8(int nr, const float * const * x, const float * const * w, float * y, void * yq);   // nr <= 3 [T][n_embd] inputs
+    void rms_q8(int nr, const float * const * x, const float * const * w, float * y, void * yq, const InkAhead & ah = InkAhead{});   // nr <= 3 [T][n_embd] inputs
     void mvd(const float * W, int K, int N, const float * x, float * out);   // fp32 dense [N][K], T tokens
     void conv(const float * x, const float * w, float * st, int C, const float * dyn, int heads, float * out, const float * res);   // out = res + conv
     void moe(int blk, const float * x, const void * xq, float * out);
@@ -209,6 +222,7 @@ private:
     // forward's argmax, or from the host), amp_ the argmax partials and their counter, hst_ pinned token slots
     bool chain_ = false;
     DevBuf emb_dev_, amp_;
+    uint16_t * emb_host_ = nullptr;   // a BF16 table: pinned host memory
     DStepBuf step_;   // the decode step's per-token values (slot 0: {token, position}, written by the host or the argmax)
     int * hst_ = nullptr;      // [4] tokens read back, [16][2] staged {token, position} from the host (a ring)
     int hin_ = 0;
