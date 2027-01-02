@@ -335,18 +335,39 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(1, 2)))
         }
     }
 }
-// The same for a prompt's one run: the keys of 16 rows at a time wait in LDS and a row's other inputs are loaded a row ahead, so the
-// waves, far too few to fill the card, do not stand still for memory. The arithmetic and its order are gdp()'s.
-struct RowIn { float val[STEPS], beta[STEPS], dt, z; };
-__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(1))) gdp_read(const float * __restrict__ in, const float * __restrict__ c, float * state, size_t stride,
-        const float * __restrict__ rate, const float * __restrict__ dt_bias, float * __restrict__ out, const Row * rows, int n, Parts where) {
-    constexpr int W = 16, EACH = (STEPS + 1) * DK;
-    __shared__ float4 keys[W][EACH / 4];
-    const int pair = blockIdx.x, lane = threadIdx.x, head = pair * 2 + lane / 32, col = head * DV + lane % 32, kh = pair / 6;
-    float s[DK];
-    const float * from = state + rows[0].src * stride + pair * (DK * 64) + lane;
+// The same for a prompt's one run, two tokens a step. Four waves hold a quarter of the keys' width each: they take the state's products
+// with the two tokens' 8 keys together, add their shares up through LDS, and every wave then works out the 6 writes by itself from the
+// keys' products with each other (key_products), which are the same for all columns.
+constexpr int PROD = 24, PAIR_KEYS = 2 * (STEPS + 1);
+constexpr int inside(int i, int j) { return j * (j - 1) / 2 + i; }   // key i < j of one token
+__global__ void key_products(const float * __restrict__ c, float * __restrict__ out, int n) {   // [n / 2][HK][PROD]: inside the first token, first by second, inside the second
+    const int kh = blockIdx.x, step = blockIdx.y, lane = threadIdx.x;
+    float k[PAIR_KEYS];
 #pragma unroll
-    for (int i = 0; i < DK; ++i) s[i] = from[i * 64];
+    for (int j = 0; j < PAIR_KEYS; ++j) k[j] = c[(size_t) min(step * 2 + j / (STEPS + 1), n - 1) * CONV + O_K + j % (STEPS + 1) * N_Q + kh * DK + lane];
+    float * o = out + (size_t) (step * HK + kh) * PROD;
+#pragma unroll
+    for (int j = 1; j < PAIR_KEYS; ++j)
+#pragma unroll
+        for (int i = 0; i < j; ++i) {
+            if (i == STEPS) continue;   // the reading key writes nothing
+            const float d = fold64(k[i] * k[j], Add());
+            const int at = j <= STEPS ? inside(i, j) : i < STEPS ? 6 + i * 4 + j - 4 : 18 + inside(i - 4, j - 4);
+            if (lane == 0) o[at] = d;
+        }
+}
+struct RowIn { float val[STEPS], beta[STEPS], dt, z; };
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(1))) gdp_read(const float * __restrict__ in, const float * __restrict__ c, const float * __restrict__ prod, float * state, size_t stride,
+        const float * __restrict__ rate, const float * __restrict__ dt_bias, float * __restrict__ out, const Row * rows, int n, Parts where) {
+    constexpr int W = 16, EACH = (STEPS + 1) * DK, WAVES = 4, MINE = DK / WAVES;
+    typedef const UNIFORM float * U;
+    __shared__ float4 keys[W][EACH / 4];
+    __shared__ float share[2][WAVES][PAIR_KEYS][64];
+    const int pair = blockIdx.x, wave = threadIdx.x / 64, lane = threadIdx.x % 64, head = pair * 2 + lane / 32, col = head * DV + lane % 32, kh = pair / 6;
+    float s[MINE];
+    const float * from = state + rows[0].src * stride + pair * (DK * 64) + lane + wave * MINE * 64;
+#pragma unroll
+    for (int i = 0; i < MINE; ++i) s[i] = from[i * 64];
     const float ra = rate[head], bias = dt_bias[head];
     const auto fetch = [&](int t) {
         RowIn r;
@@ -357,52 +378,78 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(1))) gd
         r.z = in[where.at(3, n, t) + col];
         return r;
     };
-    RowIn next = fetch(0);
-    for (int t0 = 0; t0 < n; t0 += W) {
-        const int m = min(W, n - t0);
-        __syncthreads();
+    const auto decay = [&](float x) { const float dt = x + bias; return expf((fmaxf(dt, 0.0f) + log1pf(expf(-fabsf(dt)))) * ra); };
+    RowIn next0 = fetch(0), next1 = fetch(min(1, n - 1));
+    for (int t = 0; t < n; t += 2) {
+        if (t % W == 0) {
+            __syncthreads();
 #pragma unroll
-        for (int k = 0; k < W * EACH / 4 / 64; ++k) {
-            const int i = lane + 64 * k, w = i / (EACH / 4), at = i % (EACH / 4);
-            const size_t t = t0 + min(w, m - 1);
-            keys[w][at] = *(const float4 *) (c + t * CONV + O_K + at / (DK / 4) * N_Q + kh * DK + at % (DK / 4) * 4);
+            for (int k = 0; k < W * EACH / 4 / 256; ++k) {
+                const int i = threadIdx.x + 256 * k, w = i / (EACH / 4), at = i % (EACH / 4);
+                keys[w][at] = *(const float4 *) (c + (size_t) min(t + w, n - 1) * CONV + O_K + at / (DK / 4) * N_Q + kh * DK + at % (DK / 4) * 4);
+            }
+            __syncthreads();
+        }
+        const RowIn r0 = next0, r1 = next1;
+        next0 = fetch(min(t + 2, n - 1)); next1 = fetch(min(t + 3, n - 1));
+        const bool both = t + 1 < n;
+        const float d0 = decay(r0.dt), d1 = both ? decay(r1.dt) : 1.0f;
+        float4 k[PAIR_KEYS][MINE / 4];
+#pragma unroll
+        for (int j = 0; j < PAIR_KEYS; ++j)
+#pragma unroll
+            for (int i = 0; i < MINE / 4; ++i) k[j][i] = keys[t % W + j / (STEPS + 1)][j % (STEPS + 1) * (DK / 4) + wave * (MINE / 4) + i];
+        auto & sh = share[t / 2 % 2];   // the other one may still be being read
+#pragma unroll
+        for (int j = 0; j < PAIR_KEYS; ++j) {
+            float x = 0;
+#pragma unroll
+            for (int i = 0; i < MINE / 4; ++i) {
+                const float4 q = k[j][i];
+                x = fmaf(s[4 * i + 3], q.w, fmaf(s[4 * i + 2], q.z, fmaf(s[4 * i + 1], q.y, fmaf(s[4 * i], q.x, x))));
+            }
+            sh[wave][j][lane] = x;
         }
         __syncthreads();
-        for (int w = 0; w < m; ++w) {
-            const int t = t0 + w;
-            const RowIn r = next;
-            next = fetch(min(t + 1, n - 1));
-            const float dt = r.dt + bias;
-            const float decay = expf((fmaxf(dt, 0.0f) + log1pf(expf(-fabsf(dt)))) * ra);
-            float4 k[DK / 4];
-            float dot = 0;
+        float x[PAIR_KEYS];
 #pragma unroll
-            for (int i = 0; i < DK / 4; ++i) {
-                const float4 q = k[i] = keys[w][i];
-                s[4 * i] *= decay; dot = fmaf(s[4 * i], q.x, dot);
-                s[4 * i + 1] *= decay; dot = fmaf(s[4 * i + 1], q.y, dot);
-                s[4 * i + 2] *= decay; dot = fmaf(s[4 * i + 2], q.z, dot);
-                s[4 * i + 3] *= decay; dot = fmaf(s[4 * i + 3], q.w, dot);
-            }
+        for (int j = 0; j < PAIR_KEYS; ++j) x[j] = (sh[0][j][lane] + sh[1][j][lane]) + (sh[2][j][lane] + sh[3][j][lane]);
+        U g = (U) (prod + (size_t) (t / 2 * HK + kh) * PROD);
+        float e[STEPS], f[STEPS];
 #pragma unroll
-            for (int j = 0; j < STEPS; ++j) {
-                const float e = (r.val[j] - dot) * sigmoid(r.beta[j]);
-                dot = 0;
+        for (int j = 0; j <= STEPS; ++j) {
+            float y = d0 * x[j];
 #pragma unroll
-                for (int i = 0; i < DK / 4; ++i) {
-                    const float4 o = k[i], q = k[i] = keys[w][(j + 1) * (DK / 4) + i];
-                    s[4 * i] = fmaf(o.x, e, s[4 * i]); dot = fmaf(s[4 * i], q.x, dot);
-                    s[4 * i + 1] = fmaf(o.y, e, s[4 * i + 1]); dot = fmaf(s[4 * i + 1], q.y, dot);
-                    s[4 * i + 2] = fmaf(o.z, e, s[4 * i + 2]); dot = fmaf(s[4 * i + 2], q.z, dot);
-                    s[4 * i + 3] = fmaf(o.w, e, s[4 * i + 3]); dot = fmaf(s[4 * i + 3], q.w, dot);
-                }
-            }
-            out[(size_t) t * D + col] = dot * silu(r.z);
+            for (int i = 0; i < j; ++i) y = fmaf(e[i], g[inside(i, j)], y);
+            if (j < STEPS) e[j] = (r0.val[j] - y) * sigmoid(r0.beta[j]);
+            else if (wave == 0) out[(size_t) t * D + col] = y * silu(r0.z);
+        }
+#pragma unroll
+        for (int j = 0; j <= STEPS; ++j) {
+            float y = d0 * x[4 + j];
+#pragma unroll
+            for (int i = 0; i < STEPS; ++i) y = fmaf(e[i], g[6 + i * 4 + j], y);
+            y *= d1;
+#pragma unroll
+            for (int i = 0; i < j; ++i) y = fmaf(f[i], g[18 + inside(i, j)], y);
+            if (j < STEPS) f[j] = both ? (r1.val[j] - y) * sigmoid(r1.beta[j]) : 0.0f;
+            else if (wave == 1 && both) out[(size_t) (t + 1) * D + col] = y * silu(r1.z);
+        }
+        const float d = d0 * d1;
+#pragma unroll
+        for (int j = 0; j < STEPS; ++j) e[j] *= d1;
+#pragma unroll
+        for (int i = 0; i < MINE; ++i) {
+            const auto at = [&](int j) { const float4 & q = k[j][i / 4]; return i % 4 == 0 ? q.x : i % 4 == 1 ? q.y : i % 4 == 2 ? q.z : q.w; };
+            float y = s[i] * d;
+#pragma unroll
+            for (int j = 0; j < STEPS; ++j) y = fmaf(at(4 + j), f[j], fmaf(at(j), e[j], y));
+            s[i] = y;
         }
     }
-    float * to = state + rows[n - 1].dst * stride + pair * (DK * 64) + lane;
+    float * to = state + rows[n - 1].dst * stride + pair * (DK * 64) + lane + wave * MINE * 64;
 #pragma unroll
-    for (int i = 0; i < DK; ++i) to[i * 64] = s[i];
+    for (int i = 0; i < MINE; ++i) to[i * 64] = s[i];
 }
 // RMS norm over 8 groups of 384, a wave each, and the packed row
 __global__ void __launch_bounds__(64) group_norm(float * __restrict__ x, const float * __restrict__ w, Q8 * __restrict__ q) {
@@ -544,8 +591,9 @@ __global__ void __launch_bounds__(64) attention_sum(float * __restrict__ out, Q8
     }
 }
 
-// ---- attention of a prompt pass. A wave takes 64 queries of a key head, a lane each, over one of the pieces of the keys. Keys and
-// values are the same for all lanes: scalar loads, 16 of 2 x fp16 at a time, several ahead. No score leaves the registers.
+// ---- attention of a prompt pass. A group takes 64 queries of a key head, a lane each, over one of the pieces of the keys; each of its
+// two waves has half of the head's width, and the halves of the scores meet in LDS. Keys and values are the same for all lanes: scalar
+// loads, 2 x 16 of 2 x fp16 at a time, the next ones under way. Small enough for two waves on a SIMD: one works while the other waits.
 typedef uint32_t Words __attribute__((ext_vector_type(16)));
 __device__ __forceinline__ float mix(uint32_t a, uint32_t b, float c, bool high) {   // c + a.half * b.half
     const _Float16 x = __builtin_bit_cast(_Float16, (uint16_t) (high ? a >> 16 : a)), y = __builtin_bit_cast(_Float16, (uint16_t) (high ? b >> 16 : b));
@@ -554,96 +602,94 @@ __device__ __forceinline__ float mix(uint32_t a, uint32_t b, float c, bool high)
 __device__ __forceinline__ float mix1(uint32_t a, float b, float c, bool high) {
     return __builtin_fmaf((float) __builtin_bit_cast(_Float16, (uint16_t) (high ? a >> 16 : a)), b, c);
 }
-constexpr int READ_PIECES = 4, READ_KEYS = 8;
-__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(1))) read_pieces(const float * __restrict__ q, const __half * __restrict__ kv, float * __restrict__ part,
-                                                                                        int n, int pos, int n_ctx) {
-    typedef const UNIFORM Words * U;
-    const int kh = blockIdx.x, at = blockIdx.y * 64 + threadIdx.x, piece = blockIdx.z;
+constexpr int READ_PIECES = 4, READ_KEYS = 8, HALF = HD / 2;
+__global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(2))) read_pieces(const float * __restrict__ q, const __half * __restrict__ kv, float * __restrict__ part,
+                                                                                         int n, int pos, int n_ctx) {
+    typedef const volatile UNIFORM Words * U;
+    __shared__ float share[2][2][READ_KEYS][64];
+    const int kh = blockIdx.x, lane = threadIdx.x % 64, half = threadIdx.x / 64, at = blockIdx.y * 64 + lane, piece = blockIdx.z;
     const int i = min(at, n * GQ - 1), row = i / GQ, nk = pos + n, mine = pos + row + 1;
     const int len = (nk + READ_PIECES * READ_KEYS - 1) / (READ_PIECES * READ_KEYS) * READ_KEYS, j0 = min(nk, piece * len), j1 = min(nk, j0 + len);
-    const float * from = q + (size_t) row * D + (kh * GQ + i % GQ) * HD;
-    uint32_t qs[HD / 2];
+    const float * from = q + (size_t) row * D + (kh * GQ + i % GQ) * HD + half * HALF;
+    uint32_t qs[HALF / 2];
 #pragma unroll
-    for (int k = 0; k < HD / 2; k += 2) {
+    for (int k = 0; k < HALF / 2; k += 2) {
         const float4 v = *(const float4 *) (from + 2 * k);
         qs[k] = __builtin_bit_cast(uint32_t, __float22half2_rn(make_float2(v.x * 0.08838834765f, v.y * 0.08838834765f)));
         qs[k + 1] = __builtin_bit_cast(uint32_t, __float22half2_rn(make_float2(v.z * 0.08838834765f, v.w * 0.08838834765f)));
     }
-    float a[HD], m = -1e30f, d = 0;
+    float a[HALF], m = -1e30f, d = 0;
 #pragma unroll
-    for (int k = 0; k < HD; ++k) a[k] = 0;
-    const __half * keys = kv + kh * HD;
-    const __half * first = keys + (size_t) min(j0, nk - 1) * KV;
-    Words w0 = *(U) first, w1 = *(U) (first + 32);
+    for (int k = 0; k < HALF; ++k) a[k] = 0;
+    const __half * keys = kv + kh * HD + __builtin_amdgcn_readfirstlane(half) * HALF;
+    // Row j of a step: its keys, then their values. A scalar load can only be waited for with all the others, so one row is under way
+    // while another is used: it starts after the first use of the row before it.
+    Words w0, w1;
+    const auto fetch = [&](int t, int j) {
+        const int u = t + j / (2 * READ_KEYS) * READ_KEYS + j % READ_KEYS;
+        const __half * o = keys + (size_t) min(u, nk - 1) * KV + (j / READ_KEYS % 2 ? (size_t) n_ctx * KV : 0);
+        w0 = *(U) o; w1 = *(U) (o + 32);
+    };
+    const auto pin = [](float & x) {
+#ifdef __HIP_DEVICE_COMPILE__
+        asm volatile("" : "+v"(x));
+#endif
+    };
+    fetch(j0, 0);
     for (int t = j0; t < j1; t += READ_KEYS) {
 #ifdef __HIP_DEVICE_COMPILE__
 #pragma unroll
-        for (int k = 0; k < HD / 2; ++k) asm volatile("" : "+v"(qs[k]));   // stay packed: unpacked ahead of the loop they fill the registers
+        for (int k = 0; k < HALF / 2; ++k) asm volatile("" : "+v"(qs[k]));   // stay packed: unpacked ahead of the loop they fill the registers
 #endif
-        // Half j % 2 of key t + j / 2 % READ_KEYS: first the keys' halves, then the values'. A scalar load can only be waited for with all
-        // the others, so one half is under way while another is used: it starts after the first use of the half before it.
-        constexpr int ALL = 4 * READ_KEYS;
-        const auto fetch = [&](int j, Words & a, Words & b) {
-            const int u = t + j / ALL * READ_KEYS + j / 2 % READ_KEYS;
-            const __half * from = keys + (size_t) min(u, nk - 1) * KV + (j % ALL < ALL / 2 ? 0 : (size_t) n_ctx * KV) + j % 2 * 64;
-            a = *(const volatile UNIFORM Words *) from; b = *(const volatile UNIFORM Words *) (from + 32);
-        };
-        const auto pin = [](float & x) {
-#ifdef __HIP_DEVICE_COMPILE__
-            asm volatile("" : "+v"(x));
-#endif
-        };
-        float s[READ_KEYS];
+        auto & sh = share[(t - j0) / READ_KEYS % 2];   // the other one may still be being read
 #pragma unroll
         for (int k = 0; k < READ_KEYS; ++k) {
-            float x = 0;
+            const Words w = w0, v = w1;
+            float x = mix(w[0], qs[0], 0.0f, false);
+            pin(x);
+            fetch(t, k + 1);
+            pin(x);
+            x = mix(w[0], qs[0], x, true);
 #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const Words w = w0, v = w1;
-                x = mix(w[0], qs[h * 32], x, false);
-                pin(x);
-                fetch(k * 2 + h + 1, w0, w1);
-                pin(x);
-                x = mix(w[0], qs[h * 32], x, true);
-#pragma unroll
-                for (int e = 1; e < 32; ++e) { const uint32_t o = e < 16 ? w[e] : v[e - 16]; x = mix(o, qs[h * 32 + e], mix(o, qs[h * 32 + e], x, false), true); }
-            }
-            s[k] = t + k < mine ? x : -INFINITY;
+            for (int e = 1; e < 32; ++e) { const uint32_t o = e < 16 ? w[e] : v[e - 16]; x = mix(o, qs[e], mix(o, qs[e], x, false), true); }
+            sh[half][k][lane] = x;
         }
-        float top = m;
+        __syncthreads();
+        float s[READ_KEYS], top = m;
 #pragma unroll
-        for (int k = 0; k < READ_KEYS; ++k) top = fmaxf(top, s[k]);
+        for (int k = 0; k < READ_KEYS; ++k) {
+            const float x = sh[0][k][lane] + sh[1][k][lane];
+            s[k] = t + k < mine ? x : -INFINITY;
+            top = fmaxf(top, s[k]);
+        }
         const float u = expf(m - top);
         m = top;
         d *= u;
 #pragma unroll
-        for (int k = 0; k < HD; ++k) a[k] *= u;
+        for (int k = 0; k < HALF; ++k) a[k] *= u;
 #pragma unroll
         for (int k = 0; k < READ_KEYS; ++k) {
             float e = expf(s[k] - top);
             d += e;
+            const Words w = w0, v = w1;
+            a[0] = mix1(w[0], e, a[0], false);
+            pin(a[0]);
+            fetch(t, READ_KEYS + k + 1);
+            pin(e);
+            a[1] = mix1(w[0], e, a[1], true);
 #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const Words w = w0, v = w1;
-                a[h * 64] = mix1(w[0], e, a[h * 64], false);
-                pin(a[h * 64]);
-                fetch(ALL / 2 + k * 2 + h + 1, w0, w1);
-                pin(e);
-                a[h * 64 + 1] = mix1(w[0], e, a[h * 64 + 1], true);
-#pragma unroll
-                for (int f = 1; f < 32; ++f) {
-                    const uint32_t o = f < 16 ? w[f] : v[f - 16];
-                    a[h * 64 + 2 * f] = mix1(o, e, a[h * 64 + 2 * f], false);
-                    a[h * 64 + 2 * f + 1] = mix1(o, e, a[h * 64 + 2 * f + 1], true);
-                }
+            for (int f = 1; f < 32; ++f) {
+                const uint32_t o = f < 16 ? w[f] : v[f - 16];
+                a[2 * f] = mix1(o, e, a[2 * f], false);
+                a[2 * f + 1] = mix1(o, e, a[2 * f + 1], true);
             }
         }
     }
     if (at >= n * GQ) return;
     float * out = part + ((size_t) (row * QH + kh * GQ + i % GQ) * READ_PIECES + piece) * (HD + 4);
 #pragma unroll
-    for (int k = 0; k < HD; k += 4) *(float4 *) (out + k) = make_float4(a[k], a[k + 1], a[k + 2], a[k + 3]);
-    out[HD] = m; out[HD + 1] = d;
+    for (int k = 0; k < HALF; k += 4) *(float4 *) (out + half * HALF + k) = make_float4(a[k], a[k + 1], a[k + 2], a[k + 3]);
+    if (!half) { out[HD] = m; out[HD + 1] = d; }
 }
 __global__ void __launch_bounds__(128) read_join(const float * __restrict__ part, float * __restrict__ out) {
     const int i = threadIdx.x;
@@ -843,7 +889,7 @@ struct Dory2::Impl {
     hipStream_t s = nullptr;
     std::unique_ptr<Gemm> gemm;
     rocblas_handle blas = nullptr;
-    DevBuf adapters;
+    DevBuf adapters, products;
     DGraphs graph, guess_graph;
     // the guesser
     struct GuessLayer { const DevMat * qkv, * o, * conv_a, * conv_f, * gate_up, * down; const float * na, * nf, * nq, * nk, * ca, * cf; } G[GL];
@@ -1032,6 +1078,7 @@ struct Dory2::Impl {
         G9_CK(hipStreamCreateWithFlags(&s, hipStreamNonBlocking));
         gemm = std::make_unique<Gemm>(s);
         if (rocblas_create_handle(&blas) != rocblas_status_success || rocblas_set_stream(blas, s) != rocblas_status_success) throw std::runtime_error("dory2: rocblas");
+        products.alloc((size_t) (chunk + 1) / 2 * HK * PROD * 4);
         adapters.alloc((size_t) (N_LAYER - N_IN) * 2 * RANK * D * 4);
         for (int i = N_IN; i < N_LAYER; ++i) {
             float * at = adapters.as<float>() + (size_t) (i - N_IN) * 2 * RANK * D;
@@ -1163,7 +1210,7 @@ struct Dory2::Impl {
             throw std::runtime_error("dory2: a matrix product failed");
     }
     // G9_DORY_PROF=1: where a prompt pass's time goes, each part waited for (slower than a real pass)
-    enum Kind { EMBED, JOIN, ADAPT, GDP_IN, GDP, GDP_OUT, ATT_IN, ATT, ATT_OUT, FFN, SEAM, FEED, KINDS };
+    enum Kind { EMBED, JOIN, ADAPT, GDP_IN, CONVOLVE, GDP, NORM, GDP_OUT, ATT_IN, ATT, ATT_OUT, FFN, SEAM, FEED, KINDS };
     const bool prof = getenv("G9_DORY_PROF") != nullptr;
     double prof_ms[KINDS] = {}, prof_t = 0;
     long prof_tokens = 0;
@@ -1213,10 +1260,15 @@ struct Dory2::Impl {
                     mark(wide, GDP_IN);
                     float * cell = states.as<float>() + (size_t) v.cell * CELL;
                     convolve<<<dim3(CONV / 64, n), 64, 0, s>>>(a, c, cell, stride, l.conv, rows, n, l.where);
-                    if (wide) gdp_read<<<HV / 2, 64, 0, s>>>(a, c, cell, stride, l.rate, l.dt, y, rows, n, l.where);
+                    mark(wide, CONVOLVE);
+                    if (wide) {
+                        key_products<<<dim3(HK, (n + 1) / 2), 64, 0, s>>>(c, products.as<float>(), n);
+                        gdp_read<<<HV / 2, 256, 0, s>>>(a, c, products.as<float>(), cell, stride, l.rate, l.dt, y, rows, n, l.where);
+                    }
                     else gdp<<<dim3(HV / 2, n), 64, 0, s>>>(a, c, cell, stride, l.rate, l.dt, y, rows, n, l.where);
-                    group_norm<<<dim3(HK, n), 64, 0, s>>>(y, l.gnorm, pk(q));
                     mark(wide, GDP);
+                    group_norm<<<dim3(HK, n), 64, 0, s>>>(y, l.gnorm, pk(q));
+                    mark(wide, NORM);
                     mul(*l.out, y, q, z, D, n, wide);
                     mark(wide, GDP_OUT);
                 } else if (l.kind == '*') {
@@ -1229,7 +1281,7 @@ struct Dory2::Impl {
                     mark(wide, ATT_IN);
                     if (wide) {
                         const __half * kc = rowsk + (size_t) slot * 2 * n_ctx * KV;
-                        read_pieces<<<dim3(KH, (n * GQ + 63) / 64, READ_PIECES), 64, 0, s>>>(a, kc, u, n, pos, n_ctx);
+                        read_pieces<<<dim3(KH, (n * GQ + 63) / 64, READ_PIECES), 128, 0, s>>>(a, kc, u, n, pos, n_ctx);
                         read_join<<<dim3(QH, n), 128, 0, s>>>(u, y);
                     } else {
                         attention_pieces<<<dim3(KH, n, pieces), 64, 0, s>>>(part, a, rowsk, rows, n_ctx, D);
@@ -1271,7 +1323,7 @@ struct Dory2::Impl {
         if (taps) feed(n, wide, rows);
         mark(wide, FEED);
         if (prof && wide && (prof_tokens += n) >= 8192) {
-            static const char * names[] = {"embed", "join", "adapter", "gdp-in", "gdp", "gdp-out", "att-in", "att", "att-out", "ffn", "seam", "feed"};
+            static const char * names[] = {"embed", "join", "adapter", "gdp-in", "convolve", "scan", "norm", "gdp-out", "att-in", "att", "att-out", "ffn", "seam", "feed"};
             fprintf(stderr, "dory2: %ld tokens, ms a 512:", prof_tokens);
             for (int k = 0; k < KINDS; ++k) { fprintf(stderr, " %s %.1f", names[k], prof_ms[k] * 512 / prof_tokens); prof_ms[k] = 0; }
             fprintf(stderr, "\n");

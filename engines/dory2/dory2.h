@@ -24,7 +24,7 @@ struct Dory2Plan {
 class Dory2 {
 public:
     static constexpr int width = 3072, vocab = 131072, max_ctx = 262144;
-    static constexpr int chunk = 512;     // tokens of a prompt pass
+    static constexpr int chunk = 1024;    // tokens of a prompt pass
     static constexpr int run_rows = 8;    // tokens of one chat in a step
     static constexpr int max_rows = 8;    // rows of a step
 
