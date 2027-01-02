@@ -435,12 +435,12 @@ def _dory2_plan(m, c, head):
     for t in m.tensors:
         if t.name == "token_embd.weight":
             p.weights += t.nbytes
-        elif t.name == "state_alpha.weight" or "loop_" in t.name and "loop_adapter_up" not in t.name and "loop_adapter_down" not in t.name:
+        elif t.name == "state_alpha.weight" or "loop_" in t.name:
             continue   # read at load only
         else:
             name = gguf.TYPES[t.type][0]
             p.weights += (t.nbytes if name == "F32" else layout_bytes(name, t.ne[0], t.ne[1], 1, name in ("Q4_K", "Q5_K", "Q8_0"))) + 512
-    p.weights += 38 * 2 * 256 * D * 4
+    p.weights += 38 * 2 * 256 * D * 5   # the loop adapters, as floats and as bytes
     conv = 3 * D + 3 * 512 + 512
     p.per_slot = (12 + 11 * loops) * (96 * 32 * 64 + 3 * conv) * 4 * 9
     p.per_token = (3 + 3 * loops) * 4 * KV

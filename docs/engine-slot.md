@@ -3,8 +3,9 @@
 An engine written for one model file on one kind of card can run behind Ruby's server. Ruby keeps the APIs, chat templates, tool
 calls, stop strings, slots, queue and streaming. Ruby picks each token, or the engine keeps [its own generation loop](#an-engine-with-its-own-generation-loop).
 
-Ruby comes with one, [Hotrod, for Qwen4 and Agnes](../engines/hotrod/README.md), and uses it only when you ask for it. The other models, and an engine's
-own loop, have only been tested on the CPU with a made-up engine that writes each model's real format.
+Ruby comes with two: [Hotrod, for Qwen4 and Agnes](../engines/hotrod/README.md), used only when you ask for it, and the engine for
+[Dory 2.0](../models/dory2/README.md), which starts by itself. The other models, and an engine's own loop, have only been tested on the CPU with a
+made-up engine that writes each model's real format.
 
 ## What the server does
 
@@ -25,7 +26,7 @@ A plugged-in engine is not used with `--adapter`, `--lora`, `--kv tq4`, `--dflas
 
 | Option | Flag | What the engine does |
 |---|---|---|
-| `--mmproj` | `CAN_IMAGES` | implements `g9plug::ImageReader`: Ruby turns the picture into rows, the engine reads them in place |
+| `--mmproj` | `CAN_IMAGES` | implements `g9plug::ImageReader`: Ruby turns the picture into rows, the engine reads them in place. `in_line()`: for a model whose positions are not a grid, all rows of a picture come as one line |
 | `G9_SPLIT=far,home[:K]` | `CAN_SPLIT` | puts its layers on two cards |
 | `G9_KV_HOST=1` | `CAN_HOST_KV` | keeps the chat's rows in host RAM, for very long contexts |
 

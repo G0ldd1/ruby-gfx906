@@ -195,19 +195,60 @@ __global__ void add_two(const float * __restrict__ x, const float * __restrict__
     if (tap) tap[(size_t) blockIdx.y * TAP + i] = v;
 }
 // the adapter: t = r (down y), then y += up t
-__global__ void scale(float * t, const float * r, Q8 * q) {
+__global__ void scale(float * t, const float * r) {
     const int i = threadIdx.x;
-    const size_t row = blockIdx.x;
-    const float v = t[row * RANK + i] * r[i];
-    t[row * RANK + i] = v;
-    if (q) pack32(q + row * (RANK / 32), i, v);
+    t[(size_t) blockIdx.x * RANK + i] *= r[i];
 }
-__global__ void plus(float * y, const float * u, Q8 * q) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
-    const size_t row = blockIdx.y;
-    const float v = y[row * D + i] + u[row * D + i];
-    y[row * D + i] = v;
-    if (q) pack32(q + row * (D / 32), i, v);
+// The same for the few rows of a step, in two launches: its matrices as bytes, laid out for these kernels (pack_adapter).
+// down: a group makes ADG of the RANK sums; lane l reads places l + 256 k. A scale for 256 places.
+constexpr int ADG = 4, ADK = D / 256;
+__global__ void __launch_bounds__(256) adapt_down(const float * __restrict__ y, const int * __restrict__ w, const UNIFORM float * __restrict__ scales, const float * __restrict__ r,
+                                                  float * __restrict__ t) {
+    __shared__ float part[4][ADG];
+    const int l = threadIdx.x, g = blockIdx.x;
+    y += (size_t) blockIdx.y * D; w += g * ADK / 4 * ADG * 256; scales += g * ADK * ADG;
+    float v[ADK];
+#pragma unroll
+    for (int k = 0; k < ADK; ++k) v[k] = y[l + 256 * k];
+#pragma unroll
+    for (int a = 0; a < ADG; ++a) {
+        float sum = 0;
+#pragma unroll
+        for (int k = 0; k < ADK; ++k) {
+            const int b = w[(k / 4 * ADG + a) * 256 + l];
+            sum = fmaf(v[k] * scales[k * ADG + a], (float) (int8_t) (b >> (8 * (k % 4))), sum);
+        }
+        sum = fold64(sum, Add());
+        if (!(l % 64)) part[l / 64][a] = sum;
+    }
+    __syncthreads();
+    if (l < ADG) t[(size_t) blockIdx.y * RANK + g * ADG + l] = (part[0][l] + part[1][l] + part[2][l] + part[3][l]) * r[g * ADG + l];
+}
+// up: 64 places a group, wave m takes t[64 m ..]
+__global__ void __launch_bounds__(256) adapt_up(const float * __restrict__ t, const int * __restrict__ w, const float * __restrict__ scales, float * __restrict__ y, Q8 * __restrict__ q) {
+    __shared__ float part[4][64];
+    const int l = threadIdx.x % 64, g = blockIdx.x;
+#ifdef __HIP_DEVICE_COMPILE__
+    const int m = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
+#else
+    const int m = 0;
+#endif
+    const UNIFORM float * in = (const UNIFORM float *) (t + (size_t) blockIdx.y * RANK + 64 * m);
+    w += (g * 4 + m) * 16 * 64;
+    float sum = 0;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        const int b = w[k * 64 + l];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) sum = fmaf(in[4 * k + i], (float) (int8_t) (b >> (8 * i)), sum);
+    }
+    part[m][l] = sum * scales[(g * 4 + m) * 64 + l];
+    __syncthreads();
+    if (m) return;
+    const int i = g * 64 + l;
+    const float v = y[(size_t) blockIdx.y * D + i] + part[0][l] + part[1][l] + part[2][l] + part[3][l];
+    y[(size_t) blockIdx.y * D + i] = v;
+    pack32(q + (size_t) blockIdx.y * (D / 32), i, v);
 }
 __global__ void square(float * x, Q8 * q) {
     const int i = blockIdx.x * 256 + threadIdx.x;
@@ -872,6 +913,30 @@ std::vector<float> linear(const GGUFFile & f, const std::string & name, const st
     }
     return y;
 }
+// a loop adapter for adapt_down and adapt_up: bytes, with a scale for 256 (down) or 64 (up) neighbours of a row
+struct AdapterBytes { std::vector<int8_t> down, up; std::vector<float> down_scale, up_scale; };
+AdapterBytes pack_adapter(const std::vector<float> & d, const std::vector<float> & u) {
+    AdapterBytes o;
+    o.down.resize((size_t) RANK * D); o.up.resize((size_t) RANK * D); o.down_scale.resize(RANK * ADK); o.up_scale.resize(D * 4);
+    const auto part = [](const float * v, int n, float & scale, auto put) {
+        float m = 0;
+        for (int i = 0; i < n; ++i) m = std::max(m, fabsf(v[i]));
+        scale = m / 127;
+        for (int i = 0; i < n; ++i) put(i, (int8_t) (m ? lrintf(v[i] / scale) : 0));
+    };
+    for (int r = 0; r < RANK; ++r)
+        for (int k = 0; k < ADK; ++k) {
+            const int g = r / ADG, a = r % ADG;
+            int8_t * to = o.down.data() + ((size_t) g * (ADK / 4) * ADG + k / 4 * ADG + a) * 1024;
+            part(&d[(size_t) r * D + 256 * k], 256, o.down_scale[(g * ADK + k) * ADG + a], [&](int l, int8_t v) { to[4 * l + k % 4] = v; });
+        }
+    for (int i = 0; i < D; ++i)
+        for (int m = 0; m < 4; ++m) {
+            int8_t * to = o.up.data() + (size_t) (i / 64 * 4 + m) * 16 * 256;
+            part(&u[(size_t) i * RANK + 64 * m], 64, o.up_scale[(i / 64 * 4 + m) * 64 + i % 64], [&](int j, int8_t v) { to[(j / 4 * 64 + i % 64) * 4 + j % 4] = v; });
+        }
+    return o;
+}
 // the vector every conditioning head reads, for loop t of K
 std::vector<float> condition(const GGUFFile & f, int t, int K) {
     std::vector<float> x;
@@ -895,8 +960,10 @@ struct Dory2::Impl {
         const DevMat * in[6] = {};   // GDP: n_in joined matrices; attention: q k v; feed-forward: up
         int n_in = 0, start[6] = {};
         Parts where{};
-        const DevMat * out = nullptr, * down = nullptr, * up = nullptr;   // down, up: the adapter
-        const float * down32 = nullptr, * up32 = nullptr;                 // and its fp32 rows, for prompts
+        const DevMat * out = nullptr;
+        const float * down32 = nullptr, * up32 = nullptr;                 // the loop adapter for prompts
+        const int * down8 = nullptr, * up8 = nullptr;                     // and for a step
+        const float * down_scale = nullptr, * up_scale = nullptr;
         const float * conv = nullptr, * rate = nullptr, * dt = nullptr, * gnorm = nullptr;
     } L[N_LAYER];
     // one run of a layer: its constants (card) and its place among the states or the attention rows
@@ -939,7 +1006,7 @@ struct Dory2::Impl {
     std::vector<Best> picked;
     // work
     float * x, * y, * z, * a, * c, * t, * h, * st, * e, * u, * ffn, * part, * logit;
-    Q8 * q, * qt, * qe, * qf;
+    Q8 * q, * qe, * qf;
     float * zero, * ones;
 
     static constexpr int RING = Dory2::run_rows + 1;
@@ -952,7 +1019,7 @@ struct Dory2::Impl {
         take(i.h, C * D); take(i.st, C * D); take(i.e, C * D); take(i.u, C * QH * READ_PIECES * (HD + 4));   // also a prompt's attention pieces
          take(i.ffn, C * FF);
         take(i.part, R * PIECES * QH * PART); take(i.logit, R * V);
-        take(i.q, R * D / 32 * 9); take(i.qt, R * RANK / 32 * 9); take(i.qe, R * D / 32 * 9); take(i.qf, R * FF / 32 * 9);
+        take(i.q, R * D / 32 * 9); take(i.qe, R * D / 32 * 9); take(i.qf, R * FF / 32 * 9);
         return n;
     }
 
@@ -1088,7 +1155,6 @@ struct Dory2::Impl {
                 l.in[0] = mat("ffn_up");
                 l.out = mat("ffn_down");
             }
-            if (i >= N_IN) { l.down = mat("loop_adapter_down"); l.up = mat("loop_adapter_up"); }
         }
         constants(f);
         stride = (size_t) n_gdp * CELL;
@@ -1110,14 +1176,23 @@ struct Dory2::Impl {
         gemm = std::make_unique<Gemm>(s);
         if (rocblas_create_handle(&blas) != rocblas_status_success || rocblas_set_stream(blas, s) != rocblas_status_success) throw std::runtime_error("dory2: rocblas");
         products.alloc((size_t) (chunk + 1) / 2 * HK * PROD * 4);
-        adapters.alloc((size_t) (N_LAYER - N_IN) * 2 * RANK * D * 4);
+        constexpr size_t BYTES = (size_t) RANK * D, SCALES = RANK * ADK + D * 4;
+        adapters.alloc((size_t) (N_LAYER - N_IN) * (2 * BYTES * 5 + SCALES * 4));
         for (int i = N_IN; i < N_LAYER; ++i) {
-            float * at = adapters.as<float>() + (size_t) (i - N_IN) * 2 * RANK * D;
+            float * at = adapters.as<float>() + (size_t) (i - N_IN) * (2 * BYTES * 5 / 4 + SCALES);
             const std::string n = "blk." + std::to_string(i) + ".loop_adapter_";
             const std::vector<float> d = rows_of(f, n + "down.weight"), u = rows_of(f, n + "up.weight");
             upload(at, d.data(), d.size() * 4);
             upload(at + (size_t) RANK * D, u.data(), u.size() * 4);
-            L[i].down32 = at; L[i].up32 = at + (size_t) RANK * D;
+            L[i].down32 = at; L[i].up32 = at + BYTES;
+            const AdapterBytes b = pack_adapter(d, u);
+            float * w = at + 2 * BYTES, * c = w + 2 * BYTES / 4;
+            upload(w, b.down.data(), BYTES);
+            upload(w + BYTES / 4, b.up.data(), BYTES);
+            upload(c, b.down_scale.data(), b.down_scale.size() * 4);
+            upload(c + b.down_scale.size(), b.up_scale.data(), b.up_scale.size() * 4);
+            L[i].down8 = (const int *) w; L[i].up8 = (const int *) (w + BYTES / 4);
+            L[i].down_scale = c; L[i].up_scale = c + b.down_scale.size();
         }
         gemm->q4v_default(!getenv("G9_DORY_Q4V") || atoi(getenv("G9_DORY_Q4V")));
         for (int i = 0; i < slots; ++i) reset(i);
@@ -1134,7 +1209,7 @@ struct Dory2::Impl {
     }
     static bool host_only(const TensorInfo & t) {   // read at load only
         if (t.name == "token_embd.weight" || t.name == "state_alpha.weight") return true;
-        return t.name.find("loop_") != std::string::npos && t.name.find("loop_adapter_up") == std::string::npos && t.name.find("loop_adapter_down") == std::string::npos;
+        return t.name.find("loop_") != std::string::npos;
     }
     static bool gdp_input(const TensorInfo & t) {   // these are joined
         int i = -1;
@@ -1271,17 +1346,14 @@ struct Dory2::Impl {
                 if (taps && (vi == 66 || vi == 70 || vi == 74)) tap = taps + (2 + (vi - 66) / 4) * D;
                 between<<<n, BT, 0, s>>>(x, gate ? z : nullptr, gate, v.w, v.b, y, pk(q), tap);
                 mark(wide, JOIN);
-                if (l.down && wide) {
+                if (l.down32 && wide) {
                     product(true, RANK, n, D, 1, l.down32, D, y, D, 0, t, RANK);
-                    scale<<<n, RANK, 0, s>>>(t, v.r, nullptr);
+                    scale<<<n, RANK, 0, s>>>(t, v.r);
                     product(true, D, n, RANK, 1, l.up32, RANK, t, RANK, 1, y, D);
                     mark(wide, ADAPT);
-                } else if (l.down) {
-                    mul(*l.down, y, q, t, RANK, n, wide);
-                    scale<<<n, RANK, 0, s>>>(t, v.r, pk(qt));
-                    mul(*l.up, t, qt, u, D, n, wide);
-                    plus<<<dim3(D / 256, n), 256, 0, s>>>(y, u, pk(q));
-                    mark(wide, ADAPT);
+                } else if (l.down32) {
+                    adapt_down<<<dim3(RANK / ADG, n), 256, 0, s>>>(y, l.down8, (const UNIFORM float *) l.down_scale, v.r, t);
+                    adapt_up<<<dim3(D / 64, n), 256, 0, s>>>(t, l.up8, l.up_scale, y, q);
                 }
                 if (l.kind == 'M') {
                     float * o[6];
@@ -1398,7 +1470,7 @@ Dory2Plan Dory2::plan(const GGUFFile & f, const GGUFFile * guesser, int loops) {
         p.per_token += GL * 2 * KV * 2;
         p.fixed += ((size_t) chunk * TAP + (size_t) GR * (V + 8 * D + 4 * GFF) + (size_t) MV_ROWS * TAP) * 4;
     }
-    p.weights += (size_t) (N_LAYER - N_IN) * 2 * RANK * D * 4;
+    p.weights += (size_t) (N_LAYER - N_IN) * 2 * RANK * D * 5;
     const size_t cells = 12 + 11 * (size_t) loops, caches = 3 + 3 * (size_t) loops;
     p.per_chat = cells * CELL * 4 * Impl::RING;
     p.per_token += caches * 2 * KV * 2;
@@ -1432,6 +1504,9 @@ Dory2::Dory2(const GGUFFile & f, const GGUFFile * guesser, int loops, int n_ctx,
 }
 Dory2::~Dory2() = default;
 
+// G9_DORY_GEMM=0: prompts through the decode kernels
+static bool narrow() { static const bool v = getenv("G9_DORY_GEMM") && !atoi(getenv("G9_DORY_GEMM")); return v; }
+
 void Dory2::read(int slot, const int32_t * tok, int n, bool last) {
     Impl & m = *p;
     Impl::Chat & c = m.chats.at(slot);
@@ -1441,8 +1516,7 @@ void Dory2::read(int slot, const int32_t * tok, int n, bool last) {
     std::copy(tok, tok + n, m.tok_host);
     G9_CK(hipMemcpyAsync(m.tokbuf.p, m.tok_host, (size_t) n * 4, hipMemcpyHostToDevice, m.s));
     const int from = slot * Impl::RING + c.cur, next = (c.cur + 1) % Impl::RING;
-    static const int narrow = getenv("G9_DORY_GEMM") && !atoi(getenv("G9_DORY_GEMM")) ? 1 : 0;   // G9_DORY_GEMM=0: the prompt through the decode kernels
-    if (n >= 16 && !narrow) {
+    if (n >= 16 && !narrow()) {
         prompt_rows<<<(n + 63) / 64, 64, 0, m.s>>>(m.rowbuf.as<Row>(), m.tokbuf.as<int>(), slot, c.len, n, from, slot * Impl::RING + next);
         m.pass(n, true, 0, c.len, slot, last);
         c.cur = next;
@@ -1463,7 +1537,7 @@ void Dory2::read_rows(int slot, const float * rows, int n, bool last) {
     Impl::Chat & c = m.chats.at(slot);
     if (n < 16 || c.len + n > m.n_ctx) throw std::runtime_error("dory2: length of a picture");
     c.pending = 0;
-    const int parts = (n + chunk - 1) / chunk;
+    const int most = narrow() ? MV_ROWS : chunk, parts = (n + most - 1) / most;
     for (int i = 0, at = 0; i < parts; ++i) {
         const int k = n / parts + (i < n % parts), next = (c.cur + 1) % Impl::RING;
         G9_CK(hipStreamSynchronize(m.s));
@@ -1471,7 +1545,7 @@ void Dory2::read_rows(int slot, const float * rows, int n, bool last) {
         G9_CK(hipMemcpyAsync(m.tokbuf.p, m.tok_host, (size_t) k * 4, hipMemcpyHostToDevice, m.s));
         G9_CK(hipMemcpyAsync(m.x, rows + (size_t) at * D, (size_t) k * D * 4, hipMemcpyHostToDevice, m.s));
         prompt_rows<<<(k + 63) / 64, 64, 0, m.s>>>(m.rowbuf.as<Row>(), m.tokbuf.as<int>(), slot, c.len, k, slot * Impl::RING + c.cur, slot * Impl::RING + next);
-        m.pass(k, true, 0, c.len, slot, last && i == parts - 1, true);
+        m.pass(k, !narrow(), narrow() ? Impl::pieces_for(c.len + k) : 0, c.len, slot, last && i == parts - 1, true);
         G9_CK(hipStreamSynchronize(m.s));   // the caller's rows are free again
         c.cur = next;
         c.len += k;

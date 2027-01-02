@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.7
+
+### A new model: Nemotron-Labs-Dory2.0-4B
+
+- **[Nemotron-Labs-Dory2.0-4B](models/dory2/README.md)**, NVIDIA's 4B looped hybrid, runs on an engine of its own that starts by itself: up to 8 chats on one card, tool calls, 262,144 tokens of context and, with the Omni files, pictures. On one MI50 at 150 W it writes 182 tok/s over six tasks with NVIDIA's DFlash2 drafter and 122 without, with the same replies, and reads 8,464 tokens at 1,447 (Q4_K_M).
+- `G9_DORY_LOOPS` sets how often its middle layers run for a token. Ruby's default is 2, NVIDIA's files say 4.
+- The [engine plug-in point](docs/engine-slot.md) takes pictures for models without a position grid (`in_line()`) and asks an engine for the weight of a whole row, so `top_p` needs no whole rows in RAM.
+
 ## 2.2.6
 
 [Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.6) · [All the docs](docs/README.md)

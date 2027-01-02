@@ -98,7 +98,7 @@ With `G9_CTX_ROOM=N` the same 400 comes as soon as the prompt leaves fewer than 
 
 ### Structured output
 
-On Qwen, Inkling, Muse Glimmer, NemoChonk, Nemotron Cascade-3 and Gemma 4, with `response_format` `{"type": "json_schema", "json_schema": {"schema": {...}}}`, the answer is sampled under a
+On Qwen, Inkling, Muse Glimmer, NemoChonk, Nemotron Cascade-3, Dory 2.0 and Gemma 4, with `response_format` `{"type": "json_schema", "json_schema": {"schema": {...}}}`, the answer is sampled under a
 grammar made from the schema by llama.cpp's `json_schema_to_grammar`. This is the same grammar engine the tool calls
 use. `json_object` allows any JSON object. Ollama's `format` (`"json"` or a schema) maps to the same thing.
 
