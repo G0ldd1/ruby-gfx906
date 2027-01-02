@@ -13,40 +13,42 @@ Not released yet. [All the docs](docs/README.md)
 
 - **[Hotrod](engines/hotrod/README.md)** is a second engine for Qwen4-35B-A3B and Agnes 3.1 Flash. Off unless you start the server with `--engine hotrod`; Ruby's own engine stays the default.
 - Over six tasks it writes 396 tok/s instead of 248 on Qwen4 (UD-Q4_K_XL with the separate MTP head) and 295 instead of 209 on Agnes (Q4_K_M), with the same replies. One chat on one MI50 at 150 W.
-- Its code is in `engines/hotrod`, under MIT like the rest of Ruby.
+- Its code is in `engines/hotrod`, under MIT like the rest of Ruby. Two chats at once on a two-card layer split are slower with it than with Ruby's own engine.
 - The [engine plug-in point](docs/engine-slot.md) can now pass pictures, a layer split over two cards and a KV cache in system RAM to engines that say they take them.
 
 ### Faster models
 
 - **Nemotron Cascade-3** writes 223 tok/s instead of 153 over six tasks, with the same replies. Measured by MivraDev on one MI50 at 150 W with IQ4_NL. `G9_CASCADE_ONE=0` goes back. By MivraDev ([#162](https://github.com/G0ldd1/ruby-gfx906/pull/162)).
-- **Gemma 4 26B-A4B** writes 259 tok/s instead of 216 with its MTP head, and 129 instead of 119 without. It reads 8,358 tokens at 2,223 tok/s instead of 1,933. Measured by MivraDev on one MI50 at 150 W with UD-Q4_K_XL. Replies can be worded differently from 2.2.5's. By MivraDev ([#168](https://github.com/G0ldd1/ruby-gfx906/pull/168)).
+- **Gemma 4 26B-A4B** writes 259 tok/s instead of 216 with its MTP head, and 129 instead of 119 without. It reads 8,358 tokens at 2,223 tok/s instead of 1,933. Measured by MivraDev on one MI50 at 150 W with UD-Q4_K_XL. Replies can be worded differently from 2.2.5's. By MivraDev ([#168](https://github.com/G0ldd1/ruby-gfx906/pull/168)). Its MTP head drafts a little further: `G9_GEMMA_DRAFT_WORTH` is 0.5 instead of 0.6.
 - **Qwen4-35B-A3B** in g9-server keeps its launch arguments in VRAM and fetches kernel code ahead. In MivraDev's test that gave 277 tok/s instead of 261 with MTP. `G9_R23_KARG=0` and `G9_R23_CODE=0` go back. Found by MivraDev ([#163](https://github.com/G0ldd1/ruby-gfx906/pull/163)).
 - **Inkling 2 Mini** can write with [Inco's DFlash2 drafter](models/inkling-2-mini/README.md#faster-writing-with-a-dflash2-drafter): 110 tok/s instead of 93 on a story and 166 instead of 94 on maths, with the same replies. Measured by MivraDev on one MI50 at 150 W with UD-Q4_K_XL. One chat, off unless you give it the file with `--dflash`. Checking drafts also costs less without it. By MivraDev ([#176](https://github.com/G0ldd1/ruby-gfx906/pull/176)).
 
 ### Pictures, and closer to the exact result
 
-- **Pictures are read on the card by default** for every model when there is room, which shortens the wait for the first word several times over. Qwen used the CPU before. `G9_VISION_GPU=0` goes back.
+- **Pictures are read on the card by default** for every model when there is room, which shortens the wait for the first word several times over. Qwen used the CPU before. `G9_VISION_GPU=0` goes back. `ruby configure` and `ruby serve` plan for it.
 - **Pictures read on the card** for Qwen4, Gemma 4 and Inkling 2 Mini: the encoder's output is 0.1 to 1.4 % from the CPU's instead of 2 to 21 %. Encoding takes up to 40 % longer. By MivraDev ([#173](https://github.com/G0ldd1/ruby-gfx906/pull/173)).
 - **Q4_1 and Q5_1 matrices** no longer lose digits where the numbers are small. It changes two matrices of Cascade-3 IQ4_NL; replies can be worded differently. By MivraDev ([#174](https://github.com/G0ldd1/ruby-gfx906/pull/174)).
 
 ### More than one card
 
-- A layer split can use three or four cards: `G9_SPLIT=a,b,c[,d]`. By randomdreft ([#164](https://github.com/G0ldd1/ruby-gfx906/pull/164)).
-- NemoChonk can run on two cards with `G9_RSPLIT=0,1`, so larger files fit, such as UD-Q4_K_XL. By brabsmit ([#172](https://github.com/G0ldd1/ruby-gfx906/pull/172)).
+- A layer split can use three or four cards: `G9_SPLIT=a,b,c[,d]`. By randomdreft ([#164](https://github.com/G0ldd1/ruby-gfx906/pull/164)). With several requests it keeps as many groups working as there are cards. In randomdreft's test on MI50s at 225 W, Qwen4 read 8,192 tokens at 2,545 tok/s on one card, 4,109 on two, 4,745 on three and 5,140 on four; one chat doesn't write faster.
+- NemoChonk can run on two cards with `G9_RSPLIT=0,1`, so larger files fit, such as UD-Q4_K_XL. By brabsmit ([#172](https://github.com/G0ldd1/ruby-gfx906/pull/172)). UD-IQ2_XXS fits on two 16 GB cards. `ruby plan` and `g9-info --fit` show what fits. Replies can be worded differently from one card's.
 - **Fixed:** on a layer split with MTP, a waiting request could stop every chat that was writing ([#166](https://github.com/G0ldd1/ruby-gfx906/issues/166)). Found and fixed by lailalaod ([#167](https://github.com/G0ldd1/ruby-gfx906/pull/167)), with MivraDev's rule for when a round may end early.
 
 ### Fixed
 
 - **g9-server** could quit at start-up with Qwen4-type models when several chats and a large context left too little VRAM for the prompt reader. It now reads prompts in turns instead, as the docs say.
+- `G9_SPLIT_P2P=1` (off by default): the first card could overwrite rows the second was still copying. It now waits.
 
 ### Console
 
-- It works on a phone, and has a button for the light or dark theme ([#154](https://github.com/G0ldd1/ruby-gfx906/pull/154)), French ([#155](https://github.com/G0ldd1/ruby-gfx906/pull/155)) and the thinking level in the Playground ([#156](https://github.com/G0ldd1/ruby-gfx906/pull/156)). By MivraDev.
+- It works on a phone, and has a button for the light or dark theme ([#154](https://github.com/G0ldd1/ruby-gfx906/pull/154)), a menu for French ([#155](https://github.com/G0ldd1/ruby-gfx906/pull/155)) and the thinking level for each chat in the Playground ([#156](https://github.com/G0ldd1/ruby-gfx906/pull/156)). By MivraDev. Spanish, Italian, German and Greek wait for a native speaker to read them.
 - The speed panel shows the real speed of finished requests. It used to show a spike when a long reply ended. By lailalaod ([#175](https://github.com/G0ldd1/ruby-gfx906/pull/175)).
 
 ### Docs and tests
 
-- The pages catch up with 2.2.1 to 2.2.5 ([#169](https://github.com/G0ldd1/ruby-gfx906/pull/169)), the README's speeds come from one file, `models/speeds.json` ([#170](https://github.com/G0ldd1/ruby-gfx906/pull/170)), and `g9-cascade3-test` no longer counts a near tie as a wrong token ([#171](https://github.com/G0ldd1/ruby-gfx906/pull/171)). By MivraDev.
+- The pages catch up with 2.2.1 to 2.2.5 ([#169](https://github.com/G0ldd1/ruby-gfx906/pull/169)), the README's speeds come from one file, `models/speeds.json` ([#170](https://github.com/G0ldd1/ruby-gfx906/pull/170)), and `g9-cascade3-test` no longer counts a near tie as a wrong token and has an accuracy limit ([#171](https://github.com/G0ldd1/ruby-gfx906/pull/171)). By MivraDev.
+- New automatic checks: cutting a model over three and four cards, waiting requests on a split, NemoChonk's two-card split, Inkling's drafts, and the README's figures and links.
 
 ## 2.2.5
 
