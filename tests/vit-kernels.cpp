@@ -1,0 +1,157 @@
+// The image encoder's gfx906 kernels (ggml-cuda/g906-vit-attn.cuh) run on the CPU: every thread of a block
+// is a fiber, a barrier waits for the whole block, a shuffle for its wave. Each result is compared with the same sums in
+// fp64. This checks indices, edges and ends of a matrix, and the size of the rounding; not speed, and not what the card's
+// own instructions do with fp16 subnormals (tools/g9-vision-ops does that on a card).
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <random>
+#include <ucontext.h>
+#include <vector>
+
+using std::min;
+using std::max;
+
+#define __device__
+#define __global__
+#define __forceinline__ inline
+#define __shared__ static
+#define __launch_bounds__(...)
+
+struct Dim3 { int x = 0, y = 0, z = 0; };
+static Dim3 blockIdx, threadIdx;
+
+namespace sim {
+constexpr int LANES = 256, WAVE = 64;
+constexpr size_t STACK = 256 << 10;
+struct Fiber { ucontext_t c; std::vector<char> stack; bool done = false; unsigned shuffles = 0; };
+static std::vector<Fiber> fibers(LANES);
+static ucontext_t main_ctx;
+static int cur = 0, waiting = 0;
+static unsigned barriers = 0;
+static uint32_t lanes[LANES / WAVE][2][WAVE];
+static int given[LANES / WAVE][2];
+static unsigned ready[LANES / WAVE];
+static const std::function<void()> * body = nullptr;
+
+static void yield() { swapcontext(&fibers[cur].c, &main_ctx); }
+static void barrier() {
+    const unsigned e = barriers;
+    if (++waiting == LANES) { waiting = 0; ++barriers; }
+    while (barriers == e) yield();
+}
+static float shuffle(float v, int mask) {
+    const int w = cur / WAVE, l = cur % WAVE;
+    const unsigned e = fibers[cur].shuffles++, p = e & 1;
+    memcpy(&lanes[w][p][l], &v, 4);
+    if (++given[w][p] == WAVE) { given[w][p] = 0; ready[w] = e + 1; }
+    while ((int) (ready[w] - e) <= 0) yield();
+    memcpy(&v, &lanes[w][p][l ^ mask], 4);
+    return v;
+}
+static void entry() {
+    (*body)();
+    fibers[cur].done = true;
+    yield();
+}
+static void launch(int gx, int gy, const std::function<void()> & f) {
+    body = &f;
+    for (int y = 0; y < gy; ++y) for (int x = 0; x < gx; ++x) {
+        blockIdx = {x, y, 0};
+        waiting = 0;
+        memset(given, 0, sizeof(given));
+        memset(ready, 0, sizeof(ready));
+        for (auto & b : fibers) {
+            b.stack.resize(STACK);
+            getcontext(&b.c);
+            b.c.uc_stack.ss_sp = b.stack.data();
+            b.c.uc_stack.ss_size = STACK;
+            b.c.uc_link = nullptr;
+            b.done = false;
+            b.shuffles = 0;
+            makecontext(&b.c, entry, 0);
+        }
+        for (int left = LANES; left > 0;) for (int i = 0; i < LANES; ++i) if (!fibers[i].done) {
+            cur = i;
+            threadIdx.x = i;
+            swapcontext(&main_ctx, &fibers[i].c);
+            left -= fibers[i].done;
+        }
+    }
+}
+} // namespace sim
+
+static void  __syncthreads() { sim::barrier(); }
+static float __shfl_xor(float v, int mask, int) { return sim::shuffle(v, mask); }
+
+#include "g906-vit-attn.cuh"
+
+static std::mt19937 rng(1);
+static std::vector<float> normals(size_t n, float sd) {
+    std::normal_distribution<float> d(0, sd);
+    std::vector<float> v(n);
+    for (auto & x : v) x = d(rng);
+    return v;
+}
+
+static int fails = 0;
+static void report(const char * name, double err, double bound, bool clean) {
+    const bool ok = err <= bound && clean;
+    fails += !ok;
+    printf("%s %s: relative error %.2e (at most %.0e)%s\n", ok ? "PASS" : "FAIL", name, err, bound, clean ? "" : ", wrote outside its result");
+}
+
+// sharp: what the scores are multiplied by; large = one key takes most of the weight, small = all keys count
+template <int D>
+static void attention(int N, int H, float sharp) {
+    const int pad = 2;   // a gap between rows, as in the encoder's qkv tensor
+    const int64_t row = D + pad, head = row * N;
+    auto q = normals(head * H, 1), kf = normals(head * H, 1), vf = normals(head * H, 3);
+    std::vector<_Float16> k(kf.begin(), kf.end()), v(vf.begin(), vf.end());
+    const float scale = sharp / std::sqrt((float) D), mark = 1234.5f;
+    std::vector<float> out((size_t) N * H * D + 64, mark);
+    sim::launch((N + 63) / 64, H, [&] { k_g906_vit_attn<D>(q.data(), k.data(), v.data(), out.data(), row, head, row, head, row, head, N, H, scale); });
+    double e = 0, r = 0;
+    std::vector<double> s(N), want(D);
+    for (int h = 0; h < H; ++h) for (int t = 0; t < N; ++t) {
+        double top = -1e300, z = 0;
+        for (int j = 0; j < N; ++j) {
+            s[j] = 0;
+            for (int d = 0; d < D; ++d) s[j] += (double) (_Float16) (q[h * head + t * row + d] * scale) * (double) k[h * head + j * row + d];
+            top = std::max(top, s[j]);
+        }
+        std::fill(want.begin(), want.end(), 0.0);
+        for (int j = 0; j < N; ++j) {
+            const double w = std::exp(s[j] - top);
+            z += w;
+            for (int d = 0; d < D; ++d) want[d] += w * (double) v[h * head + j * row + d];
+        }
+        for (int d = 0; d < D; ++d) {
+            const double x = want[d] / z, g = out[((size_t) t * H + h) * D + d];
+            e += (g - x) * (g - x);
+            r += x * x;
+        }
+    }
+    bool clean = true;
+    for (int i = 0; i < 64; ++i) clean &= out[(size_t) N * H * D + i] == mark;
+    char name[96];
+    snprintf(name, sizeof(name), "attention, head %d, %d tokens, %d heads, scores x %g", D, N, H, sharp);
+    report(name, std::sqrt(e / r), 2e-3, clean);   // the weights are rounded to fp16: 2^-12 each
+}
+
+int main() {
+    for (float sharp : {0.1f, 1.0f, 12.0f}) {
+        attention<72>(64, 2, sharp);
+        attention<72>(150, 3, sharp);
+        attention<64>(129, 2, sharp);
+    }
+    attention<72>(321, 1, 1);
+    attention<64>(256, 1, 1);
+    printf("vit-kernels: %s\n", fails ? "FAILED" : "all passed");
+    return fails != 0;
+}

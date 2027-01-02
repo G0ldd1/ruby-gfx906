@@ -1,10 +1,14 @@
 #include "common.cuh"
 #include "fattn-tile.cuh"
+#include "g906-vit.cuh"
 #include "fattn-tile-gfx906-vision72.inc"
 
 void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
+    if (ggml_cuda_g906_vit_attn(ctx, dst)) {
+        return;
+    }
     switch (K->ne[0]) {
         case  40: {
             GGML_ASSERT(V->ne[0] == K->ne[0]);
