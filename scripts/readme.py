@@ -175,7 +175,7 @@ def chart(data, narrow):
     rows = {"Writing": [], "Reading a prompt": []}
     for m in data["models"]:
         f = main_file(m)
-        if not f or m.get("experimental"):
+        if not f or not m.get("chart"):
             continue
         w = headline(m)
         rows["Writing"].append((m["name"] + (f', with {m["drafter"]}' if w is f["draft"] else ""), w))
@@ -230,13 +230,13 @@ def picture(data):
         part = []
         for m in data["models"]:
             f = main_file(m)
-            if f and not m.get("experimental"):
+            if f and m.get("chart"):
                 c = headline(m) if k == "w" else f["read"]
                 part.append(f'{m["name"]}{" with " + m["drafter"] if c is f["draft"] else ""} {num(c["ruby"])}' + (f' against {num(c["llama"])}' if "llama" in c else ""))
         say.append(f'{title}: {", ".join(part)}.')
-    used = sorted({v for m in data["models"] if main_file(m) and not m.get("experimental") for v in (headline(m).get("with", m["ruby"]), main_file(m)["read"].get("with", m["ruby"]))}, reverse=True)
-    by = [f'{m["name"]} was measured by {m["by"]}.' for m in data["models"] if "by" in m]
-    by += [f'{m["name"]}\'s writing speed was measured by {headline(m)["by"]}.' for m in data["models"] if main_file(m) and "by" in headline(m)]
+    used = sorted({v for m in data["models"] if main_file(m) and m.get("chart") for v in (headline(m).get("with", m["ruby"]), main_file(m)["read"].get("with", m["ruby"]))}, reverse=True)
+    by = [f'{m["name"]} was measured by {m["by"]}.' for m in data["models"] if "by" in m and m.get("chart")]
+    by += [f'{m["name"]}\'s writing speed was measured by {headline(m)["by"]}.' for m in data["models"] if m.get("chart") and "by" in headline(m)]
     return ["<p>", "<picture>", '  <source media="(max-width: 600px)" srcset="assets/look/versus-narrow.svg">',
             f'  <img alt="Ruby against llama.cpp on one MI50, tokens per second. {" ".join(say)}" src="assets/look/versus.svg" width="100%">', "</picture>", "</p>", "",
             f'Ruby {", ".join(used)} and upstream llama.cpp, one chat on the same MI50 32 GB and the same files, at 150 W. llama.cpp ran without MTP or a drafter. {" ".join(by)}',

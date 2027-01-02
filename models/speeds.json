@@ -16,7 +16,7 @@
       "thanks": "Thanks to [@akashskypatel](https://github.com/akashskypatel) for the engine ([#112](https://github.com/G0ldd1/ruby-gfx906/pull/112))."
     },
     {
-      "name": "Agnes 3.1 Flash 42B-A4B",
+      "name": "Agnes 3.1 Flash 42B-A4B", "chart": true,
       "logo": ["Agnes AI", "https://cdn-avatars.huggingface.co/v1/production/uploads/695fa41c18729d7dc9a21b5c/91L1ZXlyTEwq0iMNLjNgJ.png"],
       "page": "models/agnes-3.1-flash/README.md", "takes": "text, images", "drafter": "MTP", "ruby": "2.2.6",
       "files": [
@@ -48,7 +48,7 @@
       "text": "Flint missed the quality target and can repeat tool calls. [Setup and limits](models/flint/README.md)"
     },
     {
-      "name": "Qwen4-35B-A3B", "pull": "qwen4",
+      "name": "Qwen4-35B-A3B", "chart": true, "pull": "qwen4",
       "logo": ["Qwen", "https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg"],
       "page": "models/qwen4-35b-a3b/README.md", "takes": "text, images, video", "drafter": "MTP", "ruby": "2.2.2",
       "files": [
@@ -70,7 +70,7 @@
       "text": "MTP is the average of six tasks with the separate [MTP head](docs/mtp-head.md). Prompts got faster in 2.2.4, so the 2.2.2 prefill speeds are on the low side. Sizes are both file parts; the per-layer embeddings part stays in system RAM. Quality in brackets is llama.cpp's own noise (its default batch against batch 1). Context to 1M tokens, logs, and the memory table: [models/qwen4-35b-a3b](models/qwen4-35b-a3b/README.md)."
     },
     {
-      "name": "Nemotron-Labs-Cascade-3 30B-A3B",
+      "name": "Nemotron-Labs-Cascade-3 30B-A3B", "chart": true,
       "logo": ["NVIDIA", "https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png"],
       "page": "models/nemotron-cascade3/README.md", "takes": "text", "ruby": "2.2.5",
       "files": [
@@ -81,7 +81,7 @@
       "thanks": "Thanks to [@akashskypatel](https://github.com/akashskypatel) for the engine ([#111](https://github.com/G0ldd1/ruby-gfx906/pull/111))."
     },
     {
-      "name": "Muse Glimmer 1.5 30B",
+      "name": "Muse Glimmer 1.5 30B", "chart": true,
       "logo": ["Meta", "https://cdn-avatars.huggingface.co/v1/production/uploads/64c115d1f661ace7c4022432/EbzfQisFJBEcKWDWLyV5O.png"],
       "page": "docs/muse-glimmer.md", "takes": "text, images", "drafter": "DFlash-2", "ruby": "2.2.5",
       "files": [

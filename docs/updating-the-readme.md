@@ -43,7 +43,8 @@ Don't edit between the marks: the next run overwrites it. Everything outside the
 | `text`, `thanks` | The lines under the table, in Markdown |
 | `prompt` | The prompt's length, if it isn't 512 tokens |
 | `headline` | `"write"`: show the speed without the drafter, for a head nobody can download |
-| `experimental` | Labels the model, and keeps it out of the chart |
+| `chart` | `true` puts the model in the README's chart |
+| `experimental` | Labels the model |
 | `pull` | The model's name in `ruby pull` |
 | `faq` | More rows for the FAQ's table: against, Ruby, the other engine |
 

@@ -235,11 +235,11 @@ I develop and test on MI50 32 GB cards, and a user runs two Radeon Pro VII 16 GB
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="assets/look/versus-narrow.svg">
-  <img alt="Ruby against llama.cpp on one MI50, tokens per second. Writing: NemoChonk Nano 95B-A7B with MTP 79.1 against 55.1, Agnes 3.1 Flash 42B-A4B with MTP 178 against 50.5, Qwen4-35B-A3B with MTP 257 against 69.4, Nemotron-Labs-Cascade-3 30B-A3B 194 against 111, Muse Glimmer 1.5 30B with DFlash-2 70.1 against 24.6, Qwen3.8-27B with MTP 58.8 against 18.9, Gemma 4 26B-A4B with MTP 259 against 80.8, Inkling 2 Mini 92.4 against 42.2, Qwen3.5-9B 104 against 85.8, Qwen3.5-4B 164 against 115. Reading a prompt: NemoChonk Nano 95B-A7B 616 against 501, Agnes 3.1 Flash 42B-A4B 1,738 against 849, Qwen4-35B-A3B 2,207 against 1,102, Nemotron-Labs-Cascade-3 30B-A3B 1,039 against 1,075, Muse Glimmer 1.5 30B 412 against 273, Qwen3.8-27B 307 against 211, Gemma 4 26B-A4B 1,735 against 1,319, Inkling 2 Mini 642 against 476, Qwen3.5-9B 921 against 844, Qwen3.5-4B 1,714." src="assets/look/versus.svg" width="100%">
+  <img alt="Ruby against llama.cpp on one MI50, tokens per second. Writing: Agnes 3.1 Flash 42B-A4B with MTP 178 against 50.5, Qwen4-35B-A3B with MTP 257 against 69.4, Nemotron-Labs-Cascade-3 30B-A3B 194 against 111, Muse Glimmer 1.5 30B with DFlash-2 70.1 against 24.6. Reading a prompt: Agnes 3.1 Flash 42B-A4B 1,738 against 849, Qwen4-35B-A3B 2,207 against 1,102, Nemotron-Labs-Cascade-3 30B-A3B 1,039 against 1,075, Muse Glimmer 1.5 30B 412 against 273." src="assets/look/versus.svg" width="100%">
 </picture>
 </p>
 
-Ruby 2.2.6, 2.2.5, 2.2.2 and upstream llama.cpp, one chat on the same MI50 32 GB and the same files, at 150 W. llama.cpp ran without MTP or a drafter. Gemma 4 26B-A4B was measured by MivraDev. Nemotron-Labs-Cascade-3 30B-A3B's writing speed was measured by MivraDev.
+Ruby 2.2.6, 2.2.5, 2.2.2 and upstream llama.cpp, one chat on the same MI50 32 GB and the same files, at 150 W. llama.cpp ran without MTP or a drafter. Nemotron-Labs-Cascade-3 30B-A3B's writing speed was measured by MivraDev.
 [How the numbers were measured](docs/faq.md#how-were-the-numbers-measured)
 <!-- speeds: end of chart -->
 
