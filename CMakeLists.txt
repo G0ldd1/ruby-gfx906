@@ -151,6 +151,7 @@ g9_tool(g9-ggufscan llama-common vendor::hash)   # CPU only: the GGUF checks of 
 g9_tool(g9-cascade3-test g9text)
 g9_tool(g9-nemochonk-test g9text)
 g9_tool(g9-gemma4-test g9text)
+g9_tool(g9-vision-bench g9text)   # the image encoder alone: time a picture, its rows against a file's (no decoder is loaded)
 g9_tool(g9-fit-test)   # the per-position cache charge shared by the fit plan and the DSA case (no GPU needed)
 g9_tool(g9-checkpoint-test)
 g9_tool(g9-base-test)        # base prompts: the three places, their budgets, damaged and foreign files (a card, no model)

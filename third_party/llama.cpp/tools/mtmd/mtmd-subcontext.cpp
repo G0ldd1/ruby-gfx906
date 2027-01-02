@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -518,7 +519,23 @@ mtmd_subctx_enc_state * mtmd_subcontext::enc_state_init(int32_t n_frames_max) {
     return st.release();
 }
 
+// G9_VISION_PROF: 1 = wall time of an encoding's parts, 2 = of every operation too (ggml-cuda.cu), on stderr.
+// sched_graph_compute returns when the backend is done, so "compute" holds the card's whole work.
+struct g9_encode_prof {
+    using clock = std::chrono::steady_clock;
+    const bool on = [] { const char * v = std::getenv("G9_VISION_PROF"); return v && std::atoi(v) > 0; }();
+    clock::time_point t = on ? clock::now() : clock::time_point();
+    void part(const char * name) {
+        if (on) {
+            const auto now = clock::now();
+            fprintf(stderr, "G9_VISION_PROF part ms=%.3f %s\n", std::chrono::duration<double, std::milli>(now - t).count(), name);
+            t = now;
+        }
+    }
+};
+
 bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+    g9_encode_prof prof;
     const mtmd_image_f32_batch & imgs = *params->imgs;
     int n_batch_cur = imgs.entries.size();
 
@@ -531,6 +548,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     // if buffers are not allocated, we need to do a warmup run to allocate them
     if (!is_allocated) {
         warmup(*params->imgs);
+        prof.part("encoder buffers, first picture");
     }
 
     const bool needs_gen_state = params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_CODE ||
@@ -562,6 +580,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         return false;
     }
 
+    prof.part("graph");
     // set inputs
     const auto & hparams = model.hparams;
 
@@ -2286,7 +2305,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
     mtmd_backend_cpu_set_n_threads(backends.backend_cpu, params->n_threads);
 
+    prof.part("pixels and positions to the encoder");
     auto status = ggml_backend_sched_graph_compute(backends.sched.get(), gf);
+    prof.part(ggml_backend_sched_get_n_splits(backends.sched.get()) > 1 ? "compute, split over two backends" : "compute");
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;
@@ -2313,6 +2334,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 GGML_ABORT("Output buffer size mismatch");
             }
             ggml_backend_tensor_get(embeddings, out_batch_embd.data(), 0, ggml_nbytes(embeddings));
+            prof.part("rows to the host");
         } else {
             LOG_WRN("%s: output buffer is empty, skipping copy\n", __func__);
         }
