@@ -48,7 +48,7 @@ The log says `hotrod: fast steps on`, or `off` and why. They need all of these:
 - a card with 60 compute units and 32 GB, the first one the server sees. Tested on the MI50 only
 - no `--kv q8`, `G9_SPLIT` or `G9_KV_HOST`
 
-Otherwise the engine still runs, with Ruby's own kernels and Ruby's own speed: several chats, a layer split over two cards, 1M context with `G9_KV_HOST=1`, and other files of these models. There is no reason to choose it for those.
+Otherwise the engine still runs, with Ruby's own kernels and Ruby's own speed: several chats, a layer split over two cards, 1M context with `G9_KV_HOST=1`, and other files of these models. There is no reason to choose it for those. Two chats at once on a layer split are slower with it: 201 tok/s together, where Ruby's own engine wrote 269 by keeping both cards busy.
 
 After a picture it guesses at most four tokens ahead, so replies about pictures are a little slower than the table.
 
