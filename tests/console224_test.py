@@ -82,6 +82,16 @@ def fixture():
 
 
 class TestConsole(unittest.TestCase):
+    def test_numbers_over_999_in_every_language(self):
+        """A dot groups the digits in German, Spanish, Italian and Greek: a pattern without it leaves the phrase in English (#182)."""
+        import pathlib
+        web = pathlib.Path(__file__).resolve().parent.parent / "scripts/ruby_kit/web"
+        files = sorted(web.glob("lang-*.js"))
+        self.assertGreaterEqual(len(files), 5)
+        for f in files:
+            if f.name != "lang-fr.js":   # French groups with a space
+                self.assertNotIn(r"[\d\s—]", f.read_text(encoding="utf-8"), f.name)
+
     @classmethod
     def setUpClass(cls):
         cls.fixture = fixture()
