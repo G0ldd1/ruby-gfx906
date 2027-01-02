@@ -9,6 +9,8 @@ g9-server Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --engine hotrod
 
 In Docker: `-e ARGS="--engine hotrod"`, and add `--ulimit memlock=-1`. Needed next to Qwen4: [the separate MTP head file](../../docs/mtp-head.md). Agnes has its head in the file. Leave `--mtp` unset: the engine then guesses up to seven tokens ahead and decides how many each time.
 
+**Which Qwen4 file:** Unsloth uploaded new files under the same names on 28 December 2026, and the fast steps do not run on those. Use `ruby pull qwen4`, or download revision `85a51187d937d87d799be9a10fa30732ee31432c` yourself. At the start, `hotrod: fast steps on` says that it is the right one.
+
 ## Speed
 
 One MI50 at 150 W, greedy, one chat, replies of 700 to 1,800 tokens, over the API, both engines in Ruby 2.2.6's server on the same card:

@@ -89,7 +89,8 @@ public:
         const auto set = [](const char * v) { const char * e = getenv(v); return e && *e && strcmp(e, "0"); };
         if (getenv("G9_HOTROD_FAST") && !atoi(getenv("G9_HOTROD_FAST"))) return "G9_HOTROD_FAST=0";
         const bool agnes = w.print == AGNES_PRINT;
-        if (w.print != Q4_PRINT && !agnes) return "they are for Qwen4-35B-A3B UD-Q4_K_XL and Agnes 3.1 Flash Q4_K_M only";
+        if (w.print != Q4_PRINT && !agnes) return "this file is laid out differently (" + w.print + ") from the two they are for: Qwen4-35B-A3B UD-Q4_K_XL (" + Q4_PRINT + ") and Agnes 3.1 Flash Q4_K_M (" + AGNES_PRINT + "). "
+            "A newer upload can have the same name: engines/hotrod/README.md names the revision";
         if (!agnes && !(guesses && separate)) return "they need the separate MTP head file (docs/mtp-head.md) and --mtp 1 or more";
         if (agnes && (!guesses || separate)) return "they need the MTP head in the file, and --mtp 1 or more";
         if (set("G9_SPLIT")) return "G9_SPLIT";
