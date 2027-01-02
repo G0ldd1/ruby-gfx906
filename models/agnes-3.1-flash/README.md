@@ -54,11 +54,10 @@ Without the faster kernels (`G9_FAST=0`) nine replies took 136 to 187 tok/s inst
 - **Tools and agents:** 282 of 287 tool requests, all 37 short ones, and a main chat with three subagents at once. The five that failed are the first limit below.
 - **Chats kept between turns**, with and without pictures: read again only from where they changed, with the same replies.
 - **Long context:** two facts found in a text of 100,000 tokens, with the KV cache in system RAM.
-- **Two cards:** the layer split (`G9_SPLIT=0,1`) gives the same replies as one card on 13 test requests, nine of them with pictures and one with a prompt of 24,510 tokens.
+- **Two cards:** the layer split (`G9_SPLIT=0,1`) gives the same replies as one card on 13 test requests, nine of them with pictures and one with a prompt of 24,510 tokens. So does the row split (`G9_RSPLIT=0,1`).
 
 ## Limits
 
 - Only Q4_K_M was run. Preyazz's IQ4_XS has the same layers and the same kernels, but nobody has tested it on Ruby yet.
 - Asked to write a file that contains its own tool-call tags (`</parameter>`), it can repeat itself until the token limit. This happens with the faster kernels on or off.
 - With thinking off, it sometimes thinks out loud in the reply instead of answering, for example about a picture with a long text beside it. That is the model too: it does the same with the faster kernels off.
-- The row split over two cards (`G9_RSPLIT`) has not been tested with this model yet.

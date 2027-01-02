@@ -704,8 +704,10 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
                 : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K>
                 : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>
                 : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q5_K ? rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K>
-                : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K> : nullptr;
+                : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K>
+                : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q4_K ? rs::k_ffn5<GGML_TYPE_Q4_K, GGML_TYPE_Q4_K> : nullptr;   // Agnes: half of its layers
     if (!kern) return false;
+    const bool q44 = td == GGML_TYPE_Q4_K;   // k_ffn5 only: it has one card's order of sums
     const float * x = xn_.as<float>();
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
     const int r = ts_rank_;
@@ -739,7 +741,7 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
         A.st = S.d + (size_t) S.n++ * rs::Stamps::SW;
     }
     static const bool ffn2 = getenv("G9_RS_FFN2") && atoi(getenv("G9_RS_FFN2"));
-    if (ffn2 && nt <= rs::C2) {
+    if (ffn2 && !q44 && nt <= rs::C2) {
         auto * kern2 = tg == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q8_0 ? rs::k_ffn2<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>
                      : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? rs::k_ffn2<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K>
                      : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q6_K ? rs::k_ffn2<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>
@@ -765,7 +767,7 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
         return true;
     }
     static const bool ffn3 = getenv("G9_RS_FFN3") && atoi(getenv("G9_RS_FFN3"));   // default off (round 1: slower than k_ffn); =1: k_ffn3
-    if (ffn3) {
+    if (ffn3 && !q44) {
         auto * kern3 = tg == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q8_0 ? rs::k_ffn3<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>
                      : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? rs::k_ffn3<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K>
                      : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q6_K ? rs::k_ffn3<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>
@@ -780,13 +782,14 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
                    : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? rs::k_ffn5<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K>
                    : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q6_K ? rs::k_ffn5<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>
                    : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q5_K ? rs::k_ffn5<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K>
+                   : q44 ? rs::k_ffn5<GGML_TYPE_Q4_K, GGML_TYPE_Q4_K>
                    : rs::k_ffn5<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K>;
     static const bool ffn6 = [] {   // default off; =1: k_ffn6 for the K-quant layers (Q8_0 keeps the kernel chosen above)
         const bool on = getenv("G9_RS_FFN6") && atoi(getenv("G9_RS_FFN6"));
         if (on) fprintf(stderr, "rs: k_ffn6 on (G9_RS_FFN6)\n");
         return on;
     }();
-    if (ffn6 && tg != GGML_TYPE_Q8_0)
+    if (ffn6 && !q44 && tg != GGML_TYPE_Q8_0)
         kern = tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? rs::k_ffn6<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K>
              : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q6_K ? rs::k_ffn6<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>
              : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q5_K ? rs::k_ffn6<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K>

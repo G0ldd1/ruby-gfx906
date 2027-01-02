@@ -4,7 +4,7 @@ Ruby can split one model across two cards in three ways, or put a whole copy on 
 [Muse Glimmer](muse-glimmer.md) supports `G9_TSPLIT=0,1`. Its optional drafter stays on the first card unless you set `G9_GL_TS_LM=1` and `G9_DFL_TS=1`. A long prompt can be read as a pipeline of the two cards with
 [`G9_GL_PF_PIPE`](muse-glimmer.md#optional-settings), off by default.
 
-The table compares two Qwen splits. The third, the [row split](#row-split-g9_rsplit-opt-in-qwen4-and-nemochonk), makes a single Qwen4 chat faster.
+The table compares two Qwen splits. The third, the [row split](#row-split-g9_rsplit-opt-in-qwen4-agnes-and-nemochonk), makes a single Qwen4 chat faster.
 All are switched on with an environment variable; with Docker, pass it with `-e` (the container sees every card by default).
 
 | | Layer split (`G9_SPLIT`) | Tensor split (`G9_TSPLIT`), opt-in |
@@ -117,10 +117,10 @@ enough that reading the prompt again on the other one is faster (`G9_CARDS_SHARE
 - One chat alone runs at one card's speed, and so does reading one long prompt (the layer split reads it faster).
 - Qwen3.8-27B and Qwen4-35B-A3B; only Qwen4 has been tested. Not together with `G9_SPLIT` or `G9_TSPLIT`.
 
-## Row split (`G9_RSPLIT`, opt-in, Qwen4 and NemoChonk)
+## Row split (`G9_RSPLIT`, opt-in, Qwen4, Agnes and NemoChonk)
 
 ```
-docker run ... -e G9_RSPLIT=0,1 ...         # Qwen4-35B-A3B or NemoChonk: both cards work on every token
+docker run ... -e G9_RSPLIT=0,1 ...         # Qwen4-35B-A3B, Agnes 3.1 Flash or NemoChonk: both cards work on every token
 ```
 
 Both cards run every layer together. Each matrix is cut by its output rows and each card keeps half of the attention and
@@ -135,7 +135,7 @@ two 32 GB cards.
 Against one card, in 2.1.3 at 190 W: an 8K prompt was read about 21 % faster (1717 to 2073 tok/s), edits were written 28 % faster
 (305 to 390 tok/s) and chat 19 % faster (159 to 189 tok/s).
 
-- Qwen4-35B-A3B (with separate MTP head and several slots) and [NemoChonk Nano 95B-A7B](../models/nemochonk/README.md) (one slot, with optional MTP sidecar).
+- Qwen4-35B-A3B (with separate MTP head and several slots), [Agnes 3.1 Flash](../models/agnes-3.1-flash/README.md) Q4_K_M and [NemoChonk Nano 95B-A7B](../models/nemochonk/README.md) (one slot, with optional MTP sidecar).
 - On NemoChonk, `G9_RSPLIT=0,1` halves attention heads, GDP heads, FFN/expert widths and the output head across both cards (including the MTP sidecar), with graph-safe all-reduces using the same `G9_RS_P2P` / host-memory exchange. This fits UD-IQ2_XXS on two 16 GB cards and larger quants such as UD-Q4_K_XL + MTP on two 32 GB cards.
 - Works with the DFlash2 drafter (`--dflash`) on Qwen4 too.
 - Not together with `G9_SPLIT`, `G9_TSPLIT` or `--cards`.

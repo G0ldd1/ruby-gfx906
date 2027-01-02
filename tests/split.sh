@@ -80,6 +80,20 @@ else
       else res S.qwen4.$k.start FAIL "server with $v=0,1 did not come up"; fi
       srv_stop "qwen4-S-$k"; gpu_clean "after qwen4 S $k" || true
     done
+    # Agnes on a row split: its all-Q4_K layers have one card's order of sums (rs_ffn5.inc, X4), so the text is one card's; then several chats
+    read -r _ adir afile _ < <(awk '$1 == "agnes"' "$T/solo.conf")
+    if [ -f "$adir/$afile" ]; then
+      if srv_start agnes-S-one "$adir" "$afile" CTX=16384; then timeout 600 python3 -I "$T/same_text.py" $PORT "$OUT/S-agnes-one.json" > "$OUT/S-agnes-one.txt" 2>&1; fi
+      srv_stop agnes-S-one; gpu_clean "after agnes S one card" || true
+      if srv_start agnes-S-row "$adir" "$afile" G9_RSPLIT=0,1 CTX=16384 SLOTS=4; then
+        if timeout 600 python3 -I "$T/same_text.py" $PORT "$OUT/S-agnes-one.json" --compare > "$OUT/S-agnes-row.txt" 2>&1; then res S.agnes.row-same PASS "$(tail -1 "$OUT/S-agnes-row.txt") as on one card"
+        else res S.agnes.row-same FAIL "$(tail -1 "$OUT/S-agnes-row.txt" | cut -c1-200) (S-agnes-row.txt)"; fi
+        timeout 1800 python3 -I "$T/soak.py" $PORT "$OUT/S-agnes-row-soak.json" 16 4 > "$OUT/S-agnes-row-soak.txt" 2>&1
+        l=$(grep -E ^soak: "$OUT/S-agnes-row-soak.txt")
+        [[ "$l" == *" 0 failures, 0 text mismatches"* ]] && res S.agnes.row-soak PASS "$l" || res S.agnes.row-soak FAIL "${l:-no result} (S-agnes-row-soak.txt)"
+      else res S.agnes.row.start FAIL "row-split server did not come up (agnes-S-row-server.log)"; fi
+      srv_stop agnes-S-row; gpu_clean "after agnes S row" || true
+    fi
     # Issue #57: cancel between committed forward_n batches with the built-in MTP head.
     if srv_start qwen4-S-row-abort "$(dirname "$M")" "$(basename "$M")" $env G9_RSPLIT=0,1 G9_PREFILL_N=1 \
       CTX=16384 SLOTS=4 MTP=2 KV=q8_0 ALIAS=qwen4-35b-a3b; then
