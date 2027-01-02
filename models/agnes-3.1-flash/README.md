@@ -37,10 +37,10 @@ pictures). Without the faster kernels (`G9_FAST=0`) the same replies took 136 to
 
 - **Accuracy** against llama.cpp on the CPU, 8 × 512 tokens, same file: mean KLD 0.0087 and the same top token 96.6 % of the time. Reading in batches: 0.0084 and 96.5 %.
 - **Same replies** with and without the faster kernels: nine of nine.
-@@MORE@@
+- **Several chats at once:** 4 chats with 48 requests and 8 chats with 64 requests, every reply the same as when asked alone.
 
 ## Limits
 
 - Only Q4_K_M was run. Preyazz's IQ4_XS has the same layers and the same kernels, but nobody has tested it on Ruby yet.
 - Asked to write a file that contains its own tool-call tags (`</parameter>`), it can repeat itself until the token limit. This happens with the faster kernels on or off.
-@@LIMITS@@
+- Two cards (`G9_SPLIT`, `G9_RSPLIT`) have not been tested with this model yet.
