@@ -557,6 +557,9 @@ def bad_requests(api):
     n0 = len(E.log())
     for body in (b"{not json", b"[]", b"", {"model": "m"}, dict(api.body([("user", "x")]), messages="x", input=7)):
         st, ct, d = S.raw("POST", api.path, body)
+        if body == {"model": "m"} and api is APIS["ollama"]:   # no messages: Ollama loads the model
+            assert st == 200 and json.loads(d)["done_reason"] == "load", f"{body!r}: HTTP {st} {d[:200]!r}"
+            continue
         assert st == 400 and "json" in ct and api.error_ok(json.loads(d)), f"{body!r}: HTTP {st} {d[:200]!r}"
     bad = {"temperature": "hot"} if api is not APIS["ollama"] else {"options": {"temperature": "hot"}}
     assert api.error_ok(ask(api, dict(api.body([("user", "x")]), **bad), 400))

@@ -36,6 +36,8 @@ std::string NemoChonk::find_draft(const std::string &, const NemoChonkConfig &, 
 FitPlan Gemma4::fit(const GGUFFile &, const Gemma4Config &, bool, const GGUFFile *) { return some_plan(); }
 std::string Gemma4::find_draft(const std::string &, const Gemma4Config &, const std::string &) { return ""; }
 const char * glimmer_kv_name(GlimmerKvMode) { return "f16"; }
+bool BaseCache::any() { return false; }   // base_cache.cpp is not in this program: nothing to write when it stops
+void BaseCache::flush_all() {}
 bool kernels_match_device(int, std::string &) { return true; }   // fit.cpp asks before it plans: the stand-in card is one the build fits
 }
 
