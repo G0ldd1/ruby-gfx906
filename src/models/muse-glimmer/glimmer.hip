@@ -1456,9 +1456,12 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         std::vector<int32_t> ids(512);
         uint32_t r = 1;
         for (auto & t : ids) { r = r * 1664525u + 1013904223u; t = (int32_t) ((r >> 8) % (uint32_t) std::min(c0_.n_vocab, 100000)); }
+        const int low = pf_min_;
+        pf_min_ = 0;   // this read has to go through the GEMMs, whatever G9_PF_MIN says
         gemm_->calibrate(true, 8192);
         prefill(ids.data(), (int) ids.size());
         gemm_->calibrate(false);
+        pf_min_ = low;
         reset();
     }
     if (ts_) {
