@@ -107,6 +107,13 @@ int main() {
     test_response_state();
     CHECK(true, "Responses session state and history");
     test_strict_functions();
+    // wrong requests name the field (2.2.6 sent the JSON library's "[json.exception.type_error.302] type must be number")
+    CHECK(g9api::wrong_field(json{{"temperature", "hot"}}) == "temperature must be a number" && g9api::wrong_field(json{{"max_tokens", "ten"}}) == "max_tokens must be a number", "a wrong field is named");
+    CHECK(g9api::wrong_field(json{{"stream", 1}}) == "stream must be true or false" && !g9api::wrong_field(json::array()).empty(), "stream and the body itself");
+    CHECK(g9api::wrong_field(json{{"temperature", 0.5}, {"top_p", nullptr}, {"stream", false}}).empty(), "right fields and null pass");
+    CHECK(throws([] { g9api::chat_messages(json::object()); }) && throws([] { g9api::chat_messages(json{{"messages", json::array()}}); }) &&
+          throws([] { g9api::chat_messages(json{{"messages", "hi"}}); }), "messages: missing, empty, not a list");
+    CHECK(g9api::plain_error("bad json: [json.exception.parse_error.101] parse error at line 1") == "bad json: parse error at line 1" && g9api::plain_error("x] y") == "x] y", "no library prefix in an error");
     cache_checks();
     responses_stream_checks();
     g9fim::test([](bool ok, const char * label) { CHECK(ok, label); });
