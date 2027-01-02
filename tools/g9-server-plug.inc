@@ -6,7 +6,6 @@
 // writing slot one step, so a long prompt never stops the other chats for more than a chunk.
 
 #include <optional>
-#include "../src/core/pipe_groups.h"
 
 // --engine auto | off | NAME (G9_ENGINE); --engine-check: test the engine's rules (src/engine/check.h) and end
 static std::optional<std::string> engine_mode;   // command-line choice, before applying G9_ENGINE
@@ -28,7 +27,7 @@ public:
                bool native, int drafts)
         : e_(std::move(e)), i_(e_->info()), name_(std::move(name)), fam_(family),
           native_(native ? dynamic_cast<g9plug::NativeLoop *>(e_.get()) : nullptr), pic_(dynamic_cast<g9plug::ImageReader *>(e_.get())),
-          writers_(dynamic_cast<g9plug::Writers *>(e_.get())), pipe_(dynamic_cast<g9plug::Pipeline *>(e_.get())),
+          writers_(dynamic_cast<g9plug::Writers *>(e_.get())),
           weight_(dynamic_cast<g9plug::RowWeight *>(e_.get())), drafts_(drafts) {
         tx = std::make_unique<Text>(path);
         if (native && !native_) fprintf(stderr, "g9-server: engine %s has no generation loop of its own; G9_ENGINE_LOOP=1 changes nothing\n", name_.c_str());
@@ -521,7 +520,6 @@ private:
             if (S.job->cancel || S.job->gone()) { S.job->out.finish = "cancelled"; end(S); continue; }
             v.push_back(&S);
         }
-        if (piped(v)) { guard(v, [&] { pipe(v); }); return; }
         for (size_t a = 0; a < v.size() && dead_.empty();) {   // a dead engine has ended every request in v
             const size_t n = std::min<size_t>(i_.batch, v.size() - a);
             const std::vector<Slot *> g(v.begin() + a, v.begin() + a + n);
@@ -529,56 +527,16 @@ private:
             a += n;
         }
     }
-    // two groups in flight on two cards (g9plug::Pipeline): every writing chat must be able to take part, else the usual steps run
-    bool piped(const std::vector<Slot *> & v) const {
-        if (!pipe_ || pipe_->pipe_rows() < 2 || v.size() < 2 || v.size() > 2 * (size_t) pipe_->pipe_lanes()) return false;
-        return std::all_of(v.begin(), v.end(), [&](const Slot * S) { return S->job->r.imgs.empty() && pipe_room(*S); });
-    }
-    bool pipe_room(const Slot & S) const { return (int) S.cur.size() + pipe_->pipe_rows() + 2 < i_.n_ctx; }
-    // some rounds of it, fewer when a chat of a group ends or a request waits; one while a prompt is being read
-    void pipe(const std::vector<Slot *> & v) {
-        static const int most = std::max(1, (getenv("G9_PIPE_STEPS") ? atoi(getenv("G9_PIPE_STEPS")) : 16) / 2);
-        const bool reading = std::any_of(S_.begin(), S_.end(), [](const Slot & S) { return S.job && !S.ready; });
-        std::vector<Slot *> grp[2];
-        for (size_t i = 0; i < v.size(); ++i) grp[i < (v.size() + 1) / 2 ? 0 : 1].push_back(v[i]);
-        Laid laid[2];
-        PipeTurns turns(reading ? 1 : most);
-        pipe_groups(
-            [&](int g) {
-                const bool over = std::any_of(grp[g].begin(), grp[g].end(), [&](const Slot * S) { return !S->job || !S->ready || S->job->cancel || S->job->gone() || !pipe_room(*S); });
-                if (!turns.next(g, over, waiting())) return false;
-                const int n = (int) grp[g].size(), rows = pipe_->pipe_rows();
-                laid[g] = lay(grp[g], rows, rows / n - 1);
-                return true;
-            },
-            [&](int g) { pipe_->far(g, laid[g].runs.data(), (int) laid[g].runs.size()); },
-            [&](int g) { pipe_->home(g, laid[g].whole ? 0 : laid[g].top); },
-            [&](int g) { settle(grp[g]); });
-    }
-    bool waiting() {   // a request that could have a slot now
-        if (std::all_of(S_.begin(), S_.end(), [](const Slot & S) { return (bool) S.job; })) return false;
-        std::lock_guard<std::mutex> lk(qm_);
-        return !q_.empty();
-    }
-
-    struct Laid { std::vector<g9plug::Run> runs; int top = 0; bool whole = false; };
     void step(const std::vector<Slot *> & g) {
-        const Laid l = lay(g, i_.rows, drafts_);
-        e_->step(l.runs.data(), (int) l.runs.size(), l.whole ? 0 : l.top);
-        settle(g);
-    }
-    // the chats' runs for one pass of at most `rows` tokens: each its next token and up to `most` guesses
-    Laid lay(const std::vector<Slot *> & g, int rows, int most) {
-        Laid l;
-        std::vector<g9plug::Run> & runs = l.runs;
-        int left = rows - (int) g.size(), & top = l.top;
-        bool & whole = l.whole;
+        std::vector<g9plug::Run> runs;
+        int left = i_.rows - (int) g.size(), top = 0;
+        bool whole = false;
         if (writers_) writers_->writers((int) g.size());
         for (Slot * p : g) {
             Slot & S = *p;
             Job & j = *S.job;
             S.d.assign(1, S.y);
-            const int room = std::min({drafts_, most, left, S.max_new - j.out.n_gen, i_.n_ctx - (int) S.cur.size() - 2});
+            const int room = std::min({drafts_, left, S.max_new - j.out.n_gen, i_.n_ctx - (int) S.cur.size() - 2});
             if (room > 0) {
                 S.d.resize(1 + room);
                 int n = std::max(0, std::min(room, e_->draft(S.id, S.y, &S.d[1], room)));
@@ -590,10 +548,7 @@ private:
             if (j.r.logprobs >= 0 || K <= 0 || K > i_.top) whole = true; else top = std::max(top, K);
             runs.push_back({S.id, S.d.data(), (int) S.d.size()});
         }
-        return l;
-    }
-    // the pass's rows: what each chat keeps and writes, and its next token
-    void settle(const std::vector<Slot *> & g) {
+        e_->step(runs.data(), (int) runs.size(), whole ? 0 : top);
         // every row is read before a commit: an engine may use its buffers again then
         struct Then { int keep; bool more; int32_t y; };
         std::vector<Then> then;
@@ -659,7 +614,6 @@ private:
     g9plug::NativeLoop * const native_;
     g9plug::ImageReader * const pic_;
     g9plug::Writers * const writers_;
-    g9plug::Pipeline * const pipe_;
     g9plug::RowWeight * const weight_;
     const int drafts_;
     std::vector<Slot> S_;

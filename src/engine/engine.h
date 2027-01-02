@@ -161,18 +161,6 @@ struct RowWeight {
     virtual float top_weight(int row, int k, int32_t * ids, float * vals) = 0;
     virtual ~RowWeight() = default;
 };
-// Optional side interface for a model whose layers lie on two cards: two groups of chats in flight, so that neither card waits for
-// the other. A pass is cut where the chat's rows go from card to card. The order of the calls is core/pipe_groups.h's: far(g) comes
-// after the group's last commit(), home(g) after its far(), and home(g) before the other group's next far(). From home(g) to the
-// group's next draft() the rows, commit() and draft() are that group's. A chat is in one group only; on return of the server's loop
-// nothing is in flight, and no other call comes before that. After an exception go_back() ends what is still in flight.
-struct Pipeline {
-    virtual int pipe_rows() const = 0;    // the most tokens in one group's pass, each run counted as long as the longest. 0: no pipeline with this start
-    virtual int pipe_lanes() const = 0;   // the most chats in a group
-    virtual void far(int group, const Run * runs, int n_runs) = 0;   // step()'s runs: the first card's part, queued
-    virtual void home(int group, int top) = 0;                       // the rest. Then rows, commit() and top() as after step()
-    virtual ~Pipeline() = default;
-};
 // Start options an engine takes itself (Entry::can); without the flag the server keeps such a start for Ruby's own engine.
 enum Can : unsigned {
     CAN_IMAGES = 1,    // --mmproj: it is an ImageReader

@@ -63,7 +63,7 @@ struct Steps {
 
 struct Img { int at, nx, ny; };
 
-class Q4 final : public g9plug::Engine, public g9plug::ImageReader, public g9plug::Writers, public g9plug::Pipeline {
+class Q4 final : public g9plug::Engine, public g9plug::ImageReader, public g9plug::Writers {
     static constexpr int NM = Qwen35::NMAX, CAP = 2 * NM;
     struct Slot {
         std::vector<int32_t> hist;    // the tokens the state holds (image rows: the server's negative ids)
@@ -90,7 +90,7 @@ public:
         if (getenv("G9_HOTROD_FAST") && !atoi(getenv("G9_HOTROD_FAST"))) return "G9_HOTROD_FAST=0";
         const bool agnes = w.print == AGNES_PRINT;
         if (w.print != Q4_PRINT && !agnes) return "this file is laid out differently (" + w.print + ") from the two they are for: Qwen4-35B-A3B UD-Q4_K_XL (" + Q4_PRINT + ") and Agnes 3.1 Flash Q4_K_M (" + AGNES_PRINT + "). "
-            "Newer uploads have the same name: `ruby pull qwen4` downloads the right one";
+            "A newer upload can have the same name: engines/hotrod/README.md names the revision";
         if (!agnes && !(guesses && separate)) return "they need the separate MTP head file (docs/mtp-head.md) and --mtp 1 or more";
         if (agnes && (!guesses || separate)) return "they need the MTP head in the file, and --mtp 1 or more";
         if (set("G9_SPLIT")) return "G9_SPLIT";
@@ -125,8 +125,6 @@ public:
         for (Slot & s : S_) if (mtp_on_) s.hb.alloc((size_t) CAP * HW_ * 4);
         pair2_ = w.slots >= 2 && mtp_on_ && m_->can_verify_batch(2, 2);
         pair3_ = pair2_ && m_->can_verify_batch(2, 3);
-        const auto off = [](const char * v) { const char * e = getenv(v); return e && *e && !atoi(e); };
-        pipe_ = w.slots >= 2 && mtp_on_ && m_->split() && !off("G9_PIPE_MTP") && !off("G9_SPLIT_PIPE") && m_->enable_pipe_verify();
         for (int s = w.slots - 1; s >= 0; --s) { m_->use_slot(s); m_->reset(); }
         G9_CK(hipStreamSynchronize(m_->stream()));
         if (fast_) reserve(w);
@@ -245,7 +243,6 @@ public:
             C = std::max(C, r[i].n);
             if (S.np > 0 && S.ph != S.hb.as<float>()) { m_->use_slot(r[i].slot); copy(S.hb.as<float>(), S.ph, S.np); S.ph = S.hb.as<float>(); }
         }
-        if (pipe_ && nr > 1 && C > 1) { far(0, r, nr); home(0, top); return; }   // guesses of several chats on a split: one group of the two
         place_.clear();
         int cols;
         if (nr == 1) {
@@ -282,35 +279,6 @@ public:
         K_ = 0;
         cols_ = cols;
         if (short_) take_top(2, cols); else if (top > 0) take_top(std::min(top, 64), cols);
-    }
-    // ---- a layer split over two cards, two groups of chats in flight (Qwen35::pipe_far / pipe_home)
-    int pipe_rows() const override { return pipe_ ? Qwen35::BMAX : 0; }
-    int pipe_lanes() const override { return pipe_ ? Qwen35::BMAX / 2 : 0; }
-    void far(int g, const g9plug::Run * r, int nr) override {
-        Group & G = grp_[g];
-        G = Group();
-        int sl[Qwen35::BMAX]; std::vector<int32_t> in;
-        for (int i = 0; i < nr; ++i) G.C = std::max(G.C, r[i].n);
-        if (nr < 1 || nr * G.C > Qwen35::BMAX) throw std::runtime_error("qwen4: these guesses do not fit in one pass");
-        int rows = 0;
-        for (int i = 0; i < nr; ++i) {
-            Slot & S = S_[r[i].slot];
-            S.row = rows; rows += r[i].n;
-            S.run.assign(r[i].tok, r[i].tok + r[i].n);
-            S.first = S.run[0]; S.col = i * G.C;
-            sl[i] = r[i].slot; G.slots.push_back(sl[i]);
-            if (S.np > 0 && S.ph != S.hb.as<float>()) { m_->use_slot(sl[i]); copy(S.hb.as<float>(), S.ph, S.np); S.ph = S.hb.as<float>(); }
-            for (int k = 0; k < G.C; ++k) in.push_back(r[i].tok[std::min(k, r[i].n - 1)]);   // the last again where another chat has more: never kept
-            for (int k = 0; k < r[i].n; ++k) G.place.push_back(S.col + k);
-        }
-        m_->pipe_far(g, sl, nr, in.data(), G.C);
-    }
-    void home(int g, int top) override {
-        m_->pipe_home(g);
-        lg_ = m_->logits_n(0); hr_ = m_->h_n(0);
-        how_ = PAIR; short_ = 0; K_ = 0;
-        place_ = grp_[g].place; cols_ = (int) grp_[g].slots.size() * grp_[g].C;
-        if (top > 0) take_top(std::min(top, 64), cols_);
     }
     void commit(int s, int n) override {
         Slot & S = S_[s];
@@ -360,10 +328,9 @@ public:
         judge(S, y);
         S.ctl.tok(y);
         S.ng = 0; S.md0 = -1;
-        const bool pair = pipe_ ? nw_ > 1 : nw_ == 2 && pair2_;
-        if (pipe_ && nw_ > 1) max = std::min(max, Qwen35::BMAX / nw_ - 1);   // the columns of one pass
-        if (!mtp_on_ || S.np == 0 || max < 1 || (nw_ > 1 && !pair)) return 0;
-        if (pair) max = std::min(max, pair3_ || pipe_ ? 2 : 1);   // two chats in one step: what it has columns for
+        const bool pair = nw_ == 2 && pair2_;
+        if (!mtp_on_ || S.np == 0 || max < 1 || nw_ > 2 || (nw_ == 2 && !pair2_)) return 0;
+        if (pair) max = std::min(max, pair3_ ? 2 : 1);   // two chats in one step: what it has columns for
         if (rule_) {
             if (S.guessed >= 0) { S.rule.seen(S.guessed, std::max(0, S.kept - 1)); S.guessed = -1; }
             S.hist.push_back(y);
@@ -404,7 +371,7 @@ public:
             if (trace_) { std::copy_n(lead, 7, lead_); }
             return d;
         }
-        const int depth = pair ? (pair3_ || pipe_ ? 2 : 1) : S.ctl.mtp_depth();
+        const int depth = pair ? (pair3_ ? 2 : 1) : S.ctl.mtp_depth();
         const float gap = pair ? 1.0f : ms_.gap;
         int d = 1;
         while (d < depth && d < max && (gap <= 0 || v[0] - v[1] >= gap)) {
@@ -419,7 +386,6 @@ public:
     void go_back(int s, int n) override {
         if (n != 0) throw std::runtime_error("qwen4: goes back to saved places only");
         if (fast_) ple_forget();
-        if (pipe_) m_->pipe_drop();   // what an error left in flight
         m_->drop_n();
         Slot & S = on(s);
         m_->reset(); m_->set_n_past(0); m_->set_pos_off(0);
@@ -530,9 +496,7 @@ private:
     std::string mtp_;
     std::unique_ptr<Qwen35> m_;
     std::vector<Slot> S_;
-    struct Group { std::vector<int> slots, place; int C = 2; };   // C: the columns a chat in the pass (at least two)
-    Group grp_[2];
-    bool mtp_on_ = false, pair2_ = false, pair3_ = false, pipe_ = false;
+    bool mtp_on_ = false, pair2_ = false, pair3_ = false;
     int HW_ = 0, V_ = 0, nw_ = 1, K_ = 0, cols_ = 0;
     How how_ = READ;
     const float * lg_ = nullptr, * hr_ = nullptr;
