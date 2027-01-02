@@ -2,6 +2,11 @@
 
 ## 2.2.7 (not released)
 
+### Qwen4: a trained MTP head
+
+- **A smaller MTP head, trained further for Ruby** ([how to use it](docs/mtp-head.md#the-trained-head-optional)). With Hotrod it writes prose about 7 % faster, and all six tasks together at about the same speed. It takes 352 MiB less room, and replies are the same. Optional: `ruby pull` still gets the 1207 head.
+- When several of Ruby's own head files lie next to the model, the latest one is used. Before, none was.
+
 ### Hotrod
 
 - The fast steps work with the 8-bit KV cache (`--kv q8_0`), so a context above 200K fits on one card with them on. Idea by MivraDev.
