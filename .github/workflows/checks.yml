@@ -1,0 +1,34 @@
+# The tests that need no graphics card and no build. Speed and accuracy are still measured by hand (CONTRIBUTING.md).
+name: Quick checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  quick:
+    name: Tests without a graphics card
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Scripts can be read
+        run: |
+          find scripts tests bench engines tools -name '*.sh' -print0 | xargs -0 -n1 bash -n
+          python3 -m compileall -q scripts tests bench engines
+      - name: Tests
+        run: |
+          bad=""
+          for t in tests/*_test.py; do
+            case $t in */models_test.py|*/serving224_test.py) continue ;; esac   # these need a model file
+            echo "::group::$(basename "$t")"
+            PYTHONPATH=tests timeout 120 python3 -B "$t" || bad="$bad $(basename "$t")"
+            echo "::endgroup::"
+          done
+          [ -z "$bad" ] || { echo "::error::failed:$bad"; exit 1; }
